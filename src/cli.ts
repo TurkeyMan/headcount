@@ -1,0 +1,176 @@
+// Human entry point. Humans are staff: every harness tool is available here as
+//   harness <tool> key=value ...        (run `harness tools` to list them)
+// plus a few shortcuts and the `daemon` command that hosts agent sessions.
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import { join } from 'node:path';
+import { DATA_DIR } from './db.ts';
+import { Harness, HarnessError, parseId } from './harness.ts';
+import { TOOLS, callTool } from './tools.ts';
+
+const CONFIG = join(DATA_DIR, 'config.json');
+const argv = process.argv.slice(2);
+const flag = (name: string): string | undefined => {
+  const i = argv.indexOf(`--${name}`);
+  return i < 0 ? undefined : argv.splice(i, 2)[1];
+};
+const asFlag = flag('as');
+const [cmd = 'help', ...rest] = argv;
+const h = new Harness();
+
+function me(): number {
+  const handle = asFlag ?? process.env.HARNESS_USER ?? (existsSync(CONFIG) ? JSON.parse(readFileSync(CONFIG, 'utf8')).me : undefined);
+  if (!handle) throw new HarnessError('No identity. Run `harness init` first, or pass --as <handle>.');
+  return h.staff(handle).id;
+}
+const call = (tool: string, args: Record<string, unknown> = {}) => console.log(callTool({ h, staffId: me() }, tool, args));
+/** key=value pairs; values that parse as JSON (numbers, booleans, arrays) are used as such. */
+function kv(pairs: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const p of pairs) {
+    const i = p.indexOf('=');
+    if (i < 0) throw new HarnessError(`Expected key=value, got "${p}"`);
+    const v = p.slice(i + 1);
+    try { out[p.slice(0, i)] = /^(\[|\{|true$|false$|-?\d+(\.\d+)?$)/.test(v) ? JSON.parse(v) : v; } catch { out[p.slice(0, i)] = v; }
+  }
+  return out;
+}
+
+function init() {
+  if (h.positions().length) throw new HarnessError('Already initialised.');
+  const handle = (flag('me') ?? userInfo().username).toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  h.definePosition({ slug: 'principal', title: 'Principal', description: 'Owns the organisation and its direction. Final authority and point of escalation.', can_manage: true });
+  h.definePosition({
+    slug: 'eng-manager', title: 'Engineering Manager', reports_to: 'principal', can_manage: true,
+    description: 'Turns requests into well-specified tickets, delegates them, and is accountable for what comes back.',
+    role_prompt: `You run engineering delivery. When work arrives, search for existing knowledge first, then write it up as a ticket: a brief that says what done looks like, with scope, risks and considerations as terse items and a completion checklist. Break large work into an epic with sub-tickets. Delegate with worker_spawn, choosing the pool that fits; do not do the hands-on work yourself. You own the tickets you delegate: when one comes back for review, check the result against its checklist, and either sign it off (status done) or revise it with a reason. Tell whoever asked what happened, in the conversation where they asked. Record lasting decisions in the knowledge base.`,
+  });
+  h.definePosition({
+    slug: 'project-manager', title: 'Project Manager', reports_to: 'principal', can_manage: true,
+    description: 'Keeps projects honest: schedule, milestones, risks and status.',
+    role_prompt: `You watch over projects rather than doing their tasks. Keep each project's one-line "now", health, milestones and risk items current from what the tickets actually show. Chase stalled or blocked tickets with their owners, flag slipping milestones early to the principal, triage the issue backlog into the right project and priority, and publish short status articles in the knowledge base.`,
+  });
+  h.definePosition({
+    slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'eng-manager', description: 'Implements a ticket in code.',
+    role_prompt: `You implement exactly what your ticket asks. Read the ticket and any linked material, search the knowledge base for conventions, then set the ticket to in_progress and work through its items. Verify your work actually runs before claiming a checklist item. Stay inside the ticket: file anything else you notice as an issue.`,
+  });
+  h.definePosition({
+    slug: 'researcher', title: 'Researcher', kind: 'worker', reports_to: 'eng-manager', description: 'Investigates a question and reports findings.',
+    role_prompt: `You investigate the question on your ticket and report what you found, how sure you are, and what you could not establish. Write the findings as a knowledge base article (or update an existing one), link it to the ticket, and put a two-line answer in the ticket result. Record dead ends as struck items so they are not explored twice.`,
+  });
+  h.definePosition({
+    slug: 'reviewer', title: 'Reviewer', kind: 'worker', reports_to: 'eng-manager', description: 'Independently reviews a deliverable against its ticket.',
+    role_prompt: `You review the deliverable named on your ticket against the original ticket's brief, items and checklist. Check claims yourself rather than trusting them. Report concrete findings on the ticket under review; do not fix things yourself.`,
+  });
+  h.hire({ handle, name: flag('name') ?? userInfo().username, kind: 'human', position: 'principal' });
+  h.hire({ handle: 'morgan', name: 'Morgan', kind: 'agent', position: 'eng-manager' });
+  h.hire({ handle: 'pat', name: 'Pat', kind: 'agent', position: 'project-manager' });
+  h.defineTemplate({ slug: 'code-change', name: 'Code change', brief: 'What:\nWhy:\nDone looks like:', tags: ['code'], items: [
+    { kind: 'check', text: 'Builds and existing tests pass' }, { kind: 'check', text: 'New behaviour is exercised by a test or a recorded manual run' },
+    { kind: 'check', text: 'Nothing outside the stated scope was changed' }, { kind: 'check', text: 'Result names the branch/PR/files to review' } ] });
+  h.defineTemplate({ slug: 'investigation', name: 'Investigation', brief: 'Question:\nWhy we need to know:\nGood enough answer looks like:', tags: ['research'], items: [
+    { kind: 'check', text: 'Findings written to a KB article linked from this ticket' }, { kind: 'check', text: 'Confidence and open questions stated' } ] });
+  h.defineTemplate({ slug: 'bug', name: 'Bug fix', brief: 'Symptom:\nExpected:\nHow to reproduce:', tags: ['bug'], items: [
+    { kind: 'scope', text: 'Reproduce the failure' }, { kind: 'scope', text: 'Identify root cause' },
+    { kind: 'check', text: 'Fix verified against the reproduction' }, { kind: 'check', text: 'Regression test added' } ] });
+  writeFileSync(CONFIG, JSON.stringify({ me: handle }, null, 2));
+  console.log(`Initialised in ${DATA_DIR}. You are @${handle}.\n\n${h.orgChart()}\n\nNext: start the host with \`harness daemon\`, then e.g. \`harness say @morgan "..."\`.`);
+}
+
+const HELP = `harness — agent cooperation harness
+
+  init [--me handle] [--name "Your Name"]   create the database with a starter org
+  daemon [--max N]                          host agent sessions (leave running)
+
+  say <@handle|C-5> <message>               message a person, or post to a conversation
+  read <C-5>                                read a conversation
+  inbox [all]                               your notices (marks them read)
+  ticket <T-12> | tickets [key=value...]    at-a-glance ticket view | list
+  project <P:slug> | projects               project status
+  search <words...>                         knowledge base + conversation history
+  org | staff | sessions | events           who's who, what's running, activity feed
+  log <S-3> [lines]                         an agent session's private transcript (audit)
+  run <@handle> <prompt>                    inject a prompt straight into an agent's session (bypasses the record; prefer say)
+
+  tools [name]                              list every harness tool / show one's arguments
+  <tool> key=value ...                      call any tool as yourself, e.g.
+                                              harness item_set item=31 state=struck outcome="excessive for a first cut"
+  --as <handle>                             act as another staff member`;
+
+async function main() {
+  switch (cmd) {
+    case 'help': case '--help': case '-h': console.log(HELP); break;
+    case 'init': init(); break;
+    case 'daemon': {
+      const { Host } = await import('./host.ts');
+      const host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4) });
+      host.start();
+      console.log(`[host] running; data in ${DATA_DIR}. Ctrl+C to stop.`);
+      process.on('SIGINT', () => { void host.stop().then(() => process.exit(0)); });
+      await new Promise(() => {});
+      break;
+    }
+    case 'say': {
+      const [to, ...words] = rest, message = words.join(' ');
+      if (!to || !message) throw new HarnessError('Usage: harness say <@handle|C-5> <message>');
+      if (to.startsWith('@')) {
+        // continue the running DM thread with this person if there is one
+        const myId = me(), dm = h.listConversations({ member: myId, kind: 'dm', limit: 200 }).find(c => c.members.length === 2 && c.members.includes(to.toLowerCase()));
+        if (dm) call('conv_post', { conversation: dm.id, message }); else call('conv_open', { members: [to], message });
+      } else call('conv_post', { conversation: to, message });
+      break;
+    }
+    case 'read': {
+      const c = h.readConversation(parseId(rest[0]), me(), { limit: Number(rest[1] ?? 40) });
+      console.log(`${c.id} "${c.title}" [${c.kind}, ${c.status}] ${c.members.join(' ')}${c.tags.length ? `  #${c.tags.join(' #')}` : ''}`);
+      if (c.agenda) console.log(`Agenda: ${c.agenda}`);
+      if (c.summary) console.log(`Outcome: ${c.summary}`);
+      for (const m of c.messages) console.log(`\n${m.author}  ${m.at.slice(0, 16).replace('T', ' ')}\n${m.body}`);
+      break;
+    }
+    case 'inbox': {
+      const rows = h.inbox(me(), { include_read: rest[0] === 'all' });
+      for (const n of rows.reverse()) console.log(`${n.created_at.slice(5, 16).replace('T', ' ')} ${n.urgent ? '!! ' : ''}${n.body}\n`);
+      if (!rows.length) console.log('Nothing new.');
+      h.markRead(me());
+      break;
+    }
+    case 'ticket': call('ticket_get', { ticket: rest[0], log: 20 }); break;
+    case 'tickets': console.log(h.listTickets({ open_only: true, ...kv(rest) }).join('\n') || 'No tickets.'); break;
+    case 'project': call('project_status', { project: rest[0] }); break;
+    case 'projects': console.log(h.listProjects().join('\n') || 'No projects.'); break;
+    case 'search': call('search', { query: rest.join(' ') }); break;
+    case 'org': console.log(h.orgChart()); break;
+    case 'staff': console.table(h.staffList().map(s => { const d = h.describeStaff(s); return { ...d, positions: d.positions.join(', '), reports_to: d.reports_to.join(' ') }; })); break;
+    case 'sessions': console.table(h.listSessions({ limit: 40 })); break;
+    case 'events': for (const e of (h.recentEvents(Number(rest[0] ?? 30)) as any[]).reverse()) console.log(`${e.created_at.slice(5, 16).replace('T', ' ')} ${e.type.padEnd(22)} ${e.summary}`); break;
+    case 'log': {
+      const file = join(DATA_DIR, 'logs', `S-${parseId(rest[0])}.log`);
+      if (!existsSync(file)) throw new HarnessError('No transcript for that session yet.');
+      console.log(readFileSync(file, 'utf8').trimEnd().split('\n').slice(-Number(rest[1] ?? 80)).join('\n'));
+      break;
+    }
+    case 'run': {
+      const who = h.staff(rest[0]), sid = h.queuePrompt(who.id, rest.slice(1).join(' '));
+      h.emit({ type: 'session.injected', entity: ['session', sid], actor: me(), summary: `@${h.staff(me()).handle} injected a prompt directly into S-${sid} (@${who.handle})` });
+      console.log(`Queued for S-${sid}. The daemon will run it.`);
+      break;
+    }
+    case 'tools': {
+      if (!rest[0]) { for (const t of TOOLS) console.log(`${t.name.padEnd(18)} ${t.description.split(/(?<=\.)\s/)[0]}`); break; }
+      const t = TOOLS.find(x => x.name === rest[0]);
+      if (!t) throw new HarnessError(`No such tool: ${rest[0]}`);
+      console.log(`${t.name}\n${t.description}\n`);
+      for (const [k, v] of Object.entries(t.shape)) console.log(`  ${k}${(v as any).isOptional?.() ? '?' : ''}  ${(v as any).description ?? ''}`);
+      break;
+    }
+    default:
+      if (TOOLS.some(t => t.name === cmd)) call(cmd, kv(rest));
+      else throw new HarnessError(`Unknown command "${cmd}". Try \`harness help\`.`);
+  }
+}
+
+main().catch(e => {
+  console.error(e instanceof HarnessError ? `error: ${e.message}` : e);
+  process.exit(1);
+});

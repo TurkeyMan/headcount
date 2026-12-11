@@ -1,0 +1,24 @@
+{
+  "name": "harness",
+  "version": "1.0.0",
+  "description": "Agent cooperation harness: positions, staff, tickets, conversations, knowledge base, events",
+  "scripts": {
+    "harness": "node --disable-warning=ExperimentalWarning src/cli.ts",
+    "daemon": "node --disable-warning=ExperimentalWarning src/cli.ts daemon",
+    "test": "node --disable-warning=ExperimentalWarning test/smoke.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.341",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  },
+  "private": true
+}

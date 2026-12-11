@@ -1,0 +1,238 @@
+// The harness tool set. Each tool is bound to a caller identity (ctx), so an agent can only ever act as itself.
+// The same definitions serve agent sessions (as MCP tools) and humans (through the CLI).
+import { cpSync, mkdirSync } from 'node:fs';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { z } from 'zod';
+import { Harness, HarnessError, ITEM_KINDS, PRIORITIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
+import { now } from './db.ts';
+
+export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
+export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown };
+
+const id = (what: string) => z.union([z.string(), z.number()]).describe(what);
+const tags = z.array(z.string()).optional().describe('Relevance tags, lowercase (shared vocabulary across KB, conversations, tickets; see tags_list)');
+const handles = (what: string) => z.array(z.string()).describe(what);
+const defs: ToolDef[] = [];
+const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (ctx: Ctx, a: z.infer<z.ZodObject<S>>) => unknown) =>
+  defs.push({ name, description, shape, run: run as ToolDef['run'] });
+const requireManager = (c: Ctx) => { if (!c.h.canManage(c.h.staff(c.staffId))) throw new HarnessError('Your position does not carry management rights for this. Ask your manager.'); };
+const inside = (root: string, p: string) => { const r = relative(root, p); return !r.startsWith('..') && !isAbsolute(r); };
+
+// ── identity & org ──
+tool('whoami', 'Your identity, seats, managers, reports, side-context, assigned tickets and unread notice count. Start here when you wake up unsure of your state.', {}, c => {
+  const me = c.h.staff(c.staffId), seats = c.h.seatsOf(me.id);
+  return {
+    ...c.h.describeStaff(me), direct_reports: c.h.reportsOf(me).map(s => '@' + s.handle),
+    my_context: c.h.ctxList('staff', me.id).map(x => `${x.key}: ${x.value}`),
+    position_context: Object.fromEntries(seats.map(p => [p.slug, c.h.ctxList('position', p.id).map(x => `${x.key}: ${x.value}`)])),
+    assigned_tickets: c.h.listTickets({ assignee: me.handle, open_only: true }),
+    owned_tickets: c.h.listTickets({ owner: me.handle, open_only: true }),
+    unread_notices: c.h.inbox(me.id).length,
+  };
+});
+tool('staff_list', 'Everyone in the organisation: handle, kind (agent/human), positions, who they report to, and what they are working on.', { include_retired: z.boolean().optional() },
+  (c, a) => c.h.staffList(a.include_retired).map(s => c.h.describeStaff(s)));
+tool('org_chart', 'The position hierarchy with current occupants.', {}, c => c.h.orgChart());
+tool('position_define', 'Create or update a position (role). Requires management rights. kind "worker" makes it a pool that worker_spawn draws temporary staff from.', {
+  slug: z.string(), title: z.string().optional(), description: z.string().optional().describe('What the role is responsible for'),
+  role_prompt: z.string().optional().describe('Standing instructions given to any agent occupying this position'),
+  reports_to: z.string().optional().describe('Slug of the position this one reports to'), kind: z.enum(['standing', 'worker']).optional(),
+  model: z.string().optional(), can_manage: z.boolean().optional(),
+}, (c, a) => { requireManager(c); const p = c.h.definePosition(a); return `Position ${p.slug} "${p.title}" saved`; });
+tool('staff_hire', 'Add a standing staff member (agent or human) and seat them in a position. Requires management rights. For temporary task workers use worker_spawn.', {
+  handle: z.string(), name: z.string().optional(), kind: z.enum(['agent', 'human']), position: z.string().describe('Position slug'),
+  persona: z.string().optional().describe('Individual character/working style, beyond the role prompt'),
+}, (c, a) => { requireManager(c); return c.h.describeStaff(c.h.hire({ ...a, by: c.staffId })); });
+tool('seat_assign', 'Seat an existing staff member in a position, or end their seat. A position can have several occupants and a person several seats. Requires management rights.', {
+  handle: z.string(), position: z.string(), until: z.string().optional().describe('ISO date/time the seat ends (e.g. a human covering for a day)'), remove: z.boolean().optional(),
+}, (c, a) => {
+  requireManager(c);
+  const s = c.h.staff(a.handle);
+  if (a.remove) { c.h.unseat(s.id, a.position); return `@${s.handle} left ${a.position}`; }
+  c.h.seat(s.id, a.position, { until: a.until });
+  return `@${s.handle} seated in ${a.position}${a.until ? ` until ${a.until}` : ''}`;
+});
+
+// ── side-context ──
+tool('context_set', 'Pin a short note in side-context: state that should outlive this session but is not company knowledge (current focus, commitments, pointers to tickets/articles). scope "me" is private to you; a position slug is shared with everyone seated there. It is shown to you at the start of every session, so keep it small and current.', {
+  key: z.string(), value: z.string(), scope: z.string().optional().describe('"me" (default) or one of your position slugs'),
+}, (c, a) => { c.h.ctxSet(c.h.staff(c.staffId), a.scope ?? 'me', a.key, a.value); return `Saved ${a.scope ?? 'me'}/${a.key}`; });
+tool('context_delete', 'Remove a side-context note that is no longer true or needed.', { key: z.string(), scope: z.string().optional() },
+  (c, a) => { c.h.ctxDelete(c.h.staff(c.staffId), a.scope ?? 'me', a.key); return 'Deleted'; });
+
+// ── conversations ──
+tool('conv_open', 'Open a recorded conversation with one or more staff (agents or humans). Use for anything that needs a reply or a decision. For a topic you have discussed before, prefer conv_post on the earlier conversation (find it with search or conv_list) so the context stays together; open a new one when the subject is new. Give group discussions a clear title, an agenda and tags so they are discoverable later.', {
+  members: handles('Handles of the other participants'), title: z.string().optional().describe('Required for more than one other member'),
+  agenda: z.string().optional().describe('What this conversation is meant to settle'), message: z.string().optional().describe('Opening message'),
+  kind: z.enum(['dm', 'group', 'conference']).optional(), tags, about: z.array(z.string()).optional().describe('References this concerns, e.g. ["T-12","kb:deploy-process"]'),
+  urgent: z.boolean().optional(),
+}, (c, a) => `Opened C-${c.h.openConversation({ ...a, by: c.staffId })}`);
+tool('conv_post', 'Post a message to a conversation. Members are notified. @handle mentions notify that person even if they are not a member. Posting to a concluded conversation reopens it.', {
+  conversation: id('e.g. C-5'), message: z.string(), urgent: z.boolean().optional(),
+}, (c, a) => { c.h.post(parseId(a.conversation), c.staffId, a.message, a.urgent); return 'Posted'; });
+tool('conv_read', 'Read a conversation transcript (any conversation, including ones you were not part of). Returns the latest messages by default; page back with before_id.', {
+  conversation: id('e.g. C-5'), limit: z.number().optional(), before_id: z.number().optional(), after_id: z.number().optional(),
+}, (c, a) => c.h.readConversation(parseId(a.conversation), c.staffId, a));
+tool('conv_list', 'List conversations, most recently active first. Defaults to the ones you are in.', {
+  mine: z.boolean().optional().describe('Default true; false lists the whole organisation'), kind: z.enum(['dm', 'group', 'conference', 'escalation']).optional(),
+  status: z.enum(['open', 'concluded']).optional(), tags, limit: z.number().optional(),
+}, (c, a) => c.h.listConversations({ ...a, member: a.mine === false ? undefined : c.staffId }));
+tool('conv_invite', 'Bring more staff (agents or humans) into a conversation.', { conversation: id('e.g. C-5'), members: handles('Handles to invite') },
+  (c, a) => `Invited ${c.h.invite(parseId(a.conversation), c.staffId, a.members).join(', ') || 'nobody new'}`);
+tool('conv_edit', 'Retitle a conversation, revise its agenda, or set its tags so it can be found later.', {
+  conversation: id('e.g. C-5'), title: z.string().optional(), agenda: z.string().optional(), tags,
+}, (c, a) => { c.h.editConversation(parseId(a.conversation), a); return 'Updated'; });
+tool('conv_conclude', 'Mark a conversation concluded and record its outcome: what was decided and what follows. The summary is what future searches will find, so make it stand on its own.', {
+  conversation: id('e.g. C-5'), summary: z.string(),
+}, (c, a) => { c.h.concludeConversation(parseId(a.conversation), c.staffId, a.summary); return 'Concluded'; });
+
+// ── knowledge & search ──
+tool('search', 'Search company knowledge: knowledge base articles and conversation history together, by text and/or tags. Do this before starting work, before asking a colleague, and before writing a new article.', {
+  query: z.string().optional(), tags, in: z.array(z.enum(['kb', 'conversations'])).optional().describe('Default both'), limit: z.number().optional(),
+}, (c, a) => c.h.search(a));
+tool('kb_read', 'Read a knowledge base article.', { slug: z.string().describe('e.g. kb:deploy-process'), version: z.number().optional() }, (c, a) => c.h.kbRead(a.slug, a.version));
+tool('kb_write', 'Create or update a knowledge base article. The KB replaces private memory: record facts, decisions, conventions and project state others (or a future you) will need. Keep each article short and about one thing; update the existing article rather than adding a near-duplicate. Pass slug to update; omit it to create.', {
+  slug: z.string().optional(), title: z.string().optional(), body: z.string().optional().describe('Markdown. Short and factual.'), tags,
+  note: z.string().optional().describe('One line on what changed and why'), about: z.array(z.string()).optional().describe('Related references, e.g. ["C-5","T-12"]'),
+}, (c, a) => c.h.kbWrite({ ...a, by: c.staffId }));
+tool('kb_history', 'Revision history of an article.', { slug: z.string() }, (c, a) => c.h.kbHistory(a.slug));
+tool('kb_archive', 'Archive an article that is obsolete (it stops appearing in search).', { slug: z.string() }, (c, a) => { c.h.kbArchive(a.slug, c.staffId); return 'Archived'; });
+tool('tags_list', 'The tag vocabulary in use, with counts. Reuse existing tags before inventing new ones.', {}, c => c.h.tagCloud());
+tool('link_add', 'Cross-reference two records, e.g. a ticket and the conversation or article that explains it. References: T-12, C-5, kb:slug, P:slug, V-3.', {
+  from: z.string(), to: z.string(), note: z.string().optional(),
+}, (c, a) => c.h.addLink(a.from, a.to, c.staffId, a.note));
+
+// ── tickets ──
+const itemSpec = z.array(z.object({ kind: z.enum(ITEM_KINDS), text: z.string() })).optional()
+  .describe('Initial items: scope (what is in), risk, consideration, check (completion checklist). One terse line each.');
+tool('ticket_create', 'Create a ticket: a task, an epic (whose scope items are sub-tickets), or an issue. State scope, key risks and considerations as items rather than prose. Use parent to create a sub-ticket of an epic; it appears on the parent as a scope item that follows its status.', {
+  title: z.string().describe('One terse line'), kind: z.enum(TICKET_KINDS).optional(), brief: z.string().optional().describe('What is wanted and what done looks like'),
+  template: z.string().optional().describe('Template slug (see template_list): supplies brief skeleton, tags and checklist'), items: itemSpec,
+  owner: z.string().optional().describe('Responsible manager; defaults to you'), assignee: z.string().optional(), project: z.string().optional(), milestone: z.number().optional(),
+  parent: id('Parent ticket, e.g. T-3').optional(), priority: z.enum(PRIORITIES).optional(), due_at: z.string().optional().describe('ISO date'), tags,
+  workdirs: z.array(z.string()).optional().describe('Absolute directories outside the session home the assignee may modify (e.g. a repo checkout)'),
+  depends_on: z.array(id('ticket')).optional(),
+}, (c, a) => {
+  const tid = c.h.createTicket({ ...a, by: c.staffId, parent: a.parent ? parseId(a.parent) : undefined, depends_on: a.depends_on?.map(parseId) });
+  return c.h.renderTicket(tid, { log: 0 });
+});
+tool('issue_file', 'File something outside your current charter so it is not lost: a bug you noticed, a todo, future work. It lands in the backlog for triage; you carry on with your own task. Cheap: use it freely instead of expanding your scope or leaving a note nobody will find.', {
+  title: z.string().describe('One terse line'), detail: z.string().optional().describe('Enough for someone else to act on it'), priority: z.enum(PRIORITIES).optional(),
+  project: z.string().optional(), tags, found_in: id('Ticket you were working when you found it').optional(),
+}, (c, a) => {
+  const origin = a.found_in ? parseId(a.found_in) : c.sessionId ? c.h.session(c.sessionId).ticket_id ?? undefined : undefined;
+  const tid = c.h.createTicket({ by: c.staffId, kind: 'issue', title: a.title, brief: a.detail, priority: a.priority, project: a.project, tags: a.tags, origin_ticket: origin, origin_session: c.sessionId });
+  return `Filed T-${tid} in the backlog`;
+});
+tool('ticket_get', 'The at-a-glance state of a ticket: header, where it is right now, scope/risk/consideration/checklist items (struck ones shown crossed out with why), links, and recent log.', {
+  ticket: id('e.g. T-12'), log: z.number().optional().describe('How many log lines (default 8)'),
+}, (c, a) => c.h.renderTicket(parseId(a.ticket), { log: a.log }));
+tool('ticket_list', 'List tickets, soonest due and highest priority first. With no filters, lists everything open.', {
+  mine: z.boolean().optional().describe('Assigned to you'), owned: z.boolean().optional().describe('You are the responsible owner'), kind: z.enum(TICKET_KINDS).optional(),
+  status: z.enum(TICKET_STATUSES).optional(), assignee: z.string().optional(), project: z.string().optional(), unassigned: z.boolean().optional(),
+  query: z.string().optional(), tags, include_closed: z.boolean().optional(), limit: z.number().optional(),
+}, (c, a) => {
+  const me = c.h.staff(c.staffId).handle;
+  return c.h.listTickets({ ...a, assignee: a.mine ? me : a.assignee, owner: a.owned ? me : undefined, open_only: !a.include_closed && !a.status });
+});
+tool('ticket_update', 'Change a ticket. Keep `now` current: one line saying where the work is at this moment (it is overwritten, not appended). Moving to "review" or "done" requires every item to be done or struck. The assignee hands off with status "review" plus a result; the owner (or a manager/human) signs off with "done".', {
+  ticket: id('e.g. T-12'), now: z.string().optional().describe('One line: where it is at right now'), status: z.enum(TICKET_STATUSES).optional(),
+  result: z.string().optional().describe('Outcome and where the deliverable is (branch, PR, vault item, files)'), title: z.string().optional(), brief: z.string().optional(),
+  kind: z.enum(TICKET_KINDS).optional().describe('e.g. promote an issue to a task'), priority: z.enum(PRIORITIES).optional(), due_at: z.string().optional(),
+  owner: z.string().optional(), assignee: z.string().optional().describe('Handle, or "" to unassign'), project: z.string().optional(), milestone: z.number().optional(), tags,
+  workdirs: z.array(z.string()).optional(), add_depends_on: z.array(id('ticket')).optional(),
+}, (c, a) => {
+  const { ticket, ...patch } = a;
+  return c.h.updateTicket(parseId(ticket), c.staffId, { ...patch, add_depends_on: patch.add_depends_on?.map(parseId) });
+});
+tool('ticket_note', 'Append one terse line to a ticket log: a finding, a decision, a handover fact. Not for discussion (open a conversation and link it) and not for status (use ticket_update now).', {
+  ticket: id('e.g. T-12'), text: z.string().describe('One line, max 240 chars'),
+}, (c, a) => { c.h.noteTicket(parseId(a.ticket), c.staffId, a.text); return 'Noted'; });
+tool('item_add', 'Add a structured item to a ticket (or project): something determined to be in scope, a key risk, a consideration, or a completion check. One terse line. On an epic, pass sub_ticket to farm a scope item out.', {
+  on: z.string().describe('T-12 or P:slug'), kind: z.enum(ITEM_KINDS), text: z.string(), sub_ticket: id('Existing ticket that delivers this item').optional(),
+  reason: z.string().optional().describe('One line on why. Required when you change a ticket someone else is working.'),
+}, (c, a) => `Added #${c.h.addItem({ on: a.on, by: c.staffId, kind: a.kind, text: a.text, reason: a.reason, sub_ticket: a.sub_ticket ? parseId(a.sub_ticket) : undefined })}`);
+tool('item_set', 'Update an item. state "done": it has been addressed (checklist items need an outcome stating the proof). state "struck": the original assessment was wrong, excessive, or the path was abandoned; the outcome must say why so nobody repeats it. Struck items stay visible, crossed out; on a ticket already under way, striking adds a check to prove nothing of it remains in the deliverable.', {
+  item: id('Item number, e.g. #31'), state: z.enum(['open', 'done', 'struck']).optional(), outcome: z.string().optional().describe('One line: how addressed / proof / why struck'),
+  text: z.string().optional().describe('Reword the item'),
+  reason: z.string().optional().describe('One line on why. Required when you change a ticket someone else is working (for a strike, the outcome serves).'),
+}, (c, a) => c.h.setItem(parseId(a.item), c.staffId, a));
+tool('template_list', 'Ticket templates: reusable brief skeletons with default tags and checklist items.', {}, c => c.h.templates());
+tool('template_define', 'Create or update a ticket template. Requires management rights.', {
+  slug: z.string(), name: z.string().optional(), kind: z.enum(TICKET_KINDS).optional(), brief: z.string().optional(), tags, items: itemSpec,
+}, (c, a) => { requireManager(c); return `Template ${c.h.defineTemplate(a)} saved`; });
+
+// ── projects ──
+tool('project_list', 'All projects with health and their one-line current state.', {}, c => c.h.listProjects());
+tool('project_status', 'At-a-glance view of a project: health, where it is at, milestones with progress, scope and risk items, open tickets by due date.', { project: z.string().describe('P:slug') },
+  (c, a) => c.h.renderProject(a.project));
+tool('project_define', 'Create a project, or update its at-a-glance state. Project managers keep `now` (one line) and `health` current. Use item_add with on "P:slug" for project-level scope and risks, and KB articles (linked with link_add) for the charter and status reports.', {
+  slug: z.string(), name: z.string().optional(), description: z.string().optional(), lead: z.string().optional(), now: z.string().optional().describe('One line: where the project is at'),
+  health: z.enum(['green', 'amber', 'red']).optional(), status: z.enum(['active', 'paused', 'complete']).optional(),
+}, (c, a) => c.h.renderProject(c.h.defineProject({ ...a, by: c.staffId }).slug));
+tool('milestone_set', 'Add a milestone to a project (omit id), or update one (title, due date, status).', {
+  project: z.string(), id: z.number().optional(), title: z.string().optional(), due_at: z.string().optional().describe('ISO date'), status: z.enum(['open', 'done', 'dropped']).optional(),
+}, (c, a) => c.h.setMilestone({ ...a, by: c.staffId }));
+
+// ── delegation ──
+tool('worker_spawn', 'Spawn a temporary worker agent from a worker-pool position to take a ticket and work it to completion in its own session. Put the full brief on the ticket (brief plus scope/risk/check items) first: the ticket is the worker\'s whole context. You stay the ticket owner and are notified when it is blocked, revised, or ready for review. Requires management rights.', {
+  position: z.string().describe('Worker-pool position slug (see org_chart)'), ticket: id('Ticket to hand over, e.g. T-12').optional(),
+  brief: z.string().optional().describe('Extra instructions beyond the ticket, or the whole task if there is no ticket'),
+}, (c, a) => c.h.spawnWorker({ by: c.staffId, position: a.position, ticket_id: a.ticket ? parseId(a.ticket) : undefined, brief: a.brief }));
+tool('escalate', 'Raise a question, concern or problem you cannot or should not resolve alone. Opens an urgent recorded discussion with your manager (default), the nearest human, or a named person, and notes it on the ticket. Do this as soon as things go sideways rather than guessing or pushing on.', {
+  subject: z.string().describe('One line'), body: z.string().describe('What happened, what you tried, what you need decided'),
+  to: z.string().optional().describe('"manager" (default), "human", or a handle'), ticket: id('Related ticket').optional(),
+  invite: z.array(z.string()).optional().describe('Others who should be in the discussion'), block_ticket: z.boolean().optional().describe('Also set the ticket to blocked'),
+}, (c, a) => c.h.escalate({ ...a, by: c.staffId, ticket_id: a.ticket ? parseId(a.ticket) : undefined }));
+
+// ── events ──
+tool('subscribe', 'Get notices automatically when something happens. target_type: ticket (T-12), conversation (C-5), kb_article (kb:slug), project (P:slug), tag (any record carrying it, e.g. a knowledge topic), staff (anything a person does), event_type (e.g. "ticket.status", "kb.*"). You are already notified about tickets you own/are assigned and conversations you are in.', {
+  target_type: z.enum(['ticket', 'conversation', 'kb_article', 'project', 'tag', 'staff', 'event_type']), target: z.string(),
+}, (c, a) => c.h.subscribe(c.staffId, a.target_type, a.target));
+tool('unsubscribe', 'Remove a subscription by its id (see subscriptions).', { id: z.number() }, (c, a) => { c.h.unsubscribe(c.staffId, a.id); return 'Unsubscribed'; });
+tool('subscriptions', 'Your current subscriptions.', {}, c => c.h.subscriptions(c.staffId));
+tool('inbox', 'Your notices. Agents receive new notices automatically when they arrive; use this to look back.', {
+  include_read: z.boolean().optional(), limit: z.number().optional(), mark_read: z.boolean().optional(),
+}, (c, a) => { const rows = c.h.inbox(c.staffId, a); if (a.mark_read) c.h.markRead(c.staffId); return rows; });
+tool('events_recent', 'The organisation-wide activity feed, newest first. Filter by type, e.g. "ticket.*".', { type: z.string().optional(), limit: z.number().optional() },
+  (c, a) => c.h.recentEvents(a.limit, a.type));
+
+// ── workspace, vault, session ──
+tool('vault_store', 'Keep a file or directory from your workspace in the company vault so it survives your session (reports, datasets, build outputs worth keeping). Your home directory is deleted when the session ends; anything not stored here or in a granted workdir is lost.', {
+  path: z.string().describe('Path inside your home directory'), title: z.string(), description: z.string().optional(), tags, ticket: id('Related ticket').optional(),
+}, (c, a) => {
+  const src = c.home ? resolve(c.home, a.path) : resolve(a.path);
+  if (c.home && !inside(c.home, src)) throw new HarnessError('You can only store things from your own home directory.');
+  const r = c.h.vaultStore({ by: c.staffId, session_id: c.sessionId, src, title: a.title, description: a.description, tags: a.tags, ticket_id: a.ticket ? parseId(a.ticket) : undefined });
+  return `Stored as ${r.id}`;
+});
+tool('vault_search', 'Find retained outputs in the vault.', { query: z.string().optional(), tags, ticket: id('ticket').optional() },
+  (c, a) => c.h.vaultSearch({ query: a.query, tags: a.tags, ticket_id: a.ticket ? parseId(a.ticket) : undefined }));
+tool('vault_fetch', 'Copy a vault item into your home directory to use it.', { item: id('e.g. V-3') }, (c, a) => {
+  const src = c.h.vaultPath(parseId(a.item));
+  if (!c.home) return src;
+  const dest = join(c.home, 'vault', `V-${parseId(a.item)}`, basename(src));
+  mkdirSync(join(dest, '..'), { recursive: true });
+  cpSync(src, dest, { recursive: true });
+  return `Copied to ${relative(c.home, dest)}`;
+});
+tool('sessions_list', 'Agent sessions and their state (queued, running, idle, done, failed).', { active_only: z.boolean().optional() }, (c, a) => c.h.listSessions(a));
+tool('session_end', 'End your session for good: you have finished (or been told to stop) and have nothing to wait for. Before calling it: the ticket carries the result and is in "review", anything worth keeping is in the vault or a granted workdir, and lasting knowledge is in the KB. If you are only waiting on someone, do not call this; just finish your turn and you will be woken when a notice arrives.', {
+  summary: z.string().describe('What you did and where the outcome is, for your manager'), keep_home: z.boolean().optional().describe('Leave the home directory on disk for inspection'),
+}, (c, a) => {
+  if (!c.sessionId) throw new HarnessError('Not in an agent session.');
+  c.h.db.run('UPDATE sessions SET end_requested=1, summary=?, keep_home=?, updated_at=? WHERE id=?', a.summary, a.keep_home ? 1 : 0, now(), c.sessionId);
+  return 'Session will close when this turn ends. Stop here.';
+});
+
+export const TOOLS: readonly ToolDef[] = defs;
+
+/** Run a tool by name as a given caller; returns text suitable for a model or a terminal. */
+export function callTool(ctx: Ctx, name: string, args: unknown): string {
+  const def = TOOLS.find(t => t.name === name);
+  if (!def) throw new HarnessError(`No such tool: ${name}`);
+  const parsed = z.object(def.shape).safeParse(args ?? {});
+  if (!parsed.success) throw new HarnessError(`Bad arguments for ${name}: ${parsed.error.issues.map(i => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
+  const out = def.run(ctx, parsed.data);
+  return typeof out === 'string' ? out : JSON.stringify(out, null, 1);
+}

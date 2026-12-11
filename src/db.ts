@@ -1,0 +1,209 @@
+// SQLite storage for the harness. One file, WAL mode, safe for the daemon and CLI to share.
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+
+export const DATA_DIR = resolve(process.env.HARNESS_HOME ?? join(import.meta.dirname, '..', 'data'));
+
+const SCHEMA = `
+-- ── org ──
+CREATE TABLE IF NOT EXISTS positions (
+  id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '', role_prompt TEXT NOT NULL DEFAULT '',
+  reports_to INTEGER REFERENCES positions(id),
+  kind TEXT NOT NULL DEFAULT 'standing',      -- standing: persistent role | worker: pool for spawned temporary staff
+  model TEXT, can_manage INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS staff (
+  id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+  kind TEXT NOT NULL,                          -- agent | human
+  manager_id INTEGER REFERENCES staff(id),     -- explicit override (spawned workers report to their spawner)
+  status TEXT NOT NULL DEFAULT 'active',       -- active | retired
+  persona TEXT, created_at TEXT NOT NULL
+);
+-- who occupies which position, and when. Many-to-many; until NULL = open-ended.
+CREATE TABLE IF NOT EXISTS seats (
+  id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), position_id INTEGER NOT NULL REFERENCES positions(id),
+  since TEXT NOT NULL, until TEXT, note TEXT
+);
+CREATE INDEX IF NOT EXISTS seats_staff ON seats(staff_id);
+CREATE INDEX IF NOT EXISTS seats_position ON seats(position_id);
+-- a session is one agent's private working context (inner monologue), acting as a staff member in a seat
+CREATE TABLE IF NOT EXISTS sessions (
+  id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), position_id INTEGER REFERENCES positions(id),
+  sdk_session_id TEXT, status TEXT NOT NULL,   -- queued | running | idle | done | failed
+  prompt TEXT,                                 -- pending prompt for the next turn (status=queued)
+  home_dir TEXT, ticket_id INTEGER, turns INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,
+  end_requested INTEGER NOT NULL DEFAULT 0, keep_home INTEGER NOT NULL DEFAULT 0,
+  summary TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ended_at TEXT
+);
+-- side-context: small pinned notes beside sessions. Owned by a staff member (personal) or a position (shared by its occupants).
+CREATE TABLE IF NOT EXISTS context (
+  owner_type TEXT NOT NULL,                    -- staff | position
+  owner_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+  updated_by INTEGER NOT NULL REFERENCES staff(id), updated_at TEXT NOT NULL, PRIMARY KEY (owner_type, owner_id, key)
+);
+-- ── conversations ──
+CREATE TABLE IF NOT EXISTS conversations (
+  id INTEGER PRIMARY KEY, title TEXT NOT NULL, agenda TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,                          -- dm | group | conference | escalation
+  status TEXT NOT NULL DEFAULT 'open',         -- open | concluded (posting again reopens)
+  created_by INTEGER NOT NULL REFERENCES staff(id), summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conversation_members (
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id), staff_id INTEGER NOT NULL REFERENCES staff(id),
+  joined_at TEXT NOT NULL, last_read_id INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (conversation_id, staff_id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+  author_id INTEGER NOT NULL REFERENCES staff(id), body TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_conv ON messages(conversation_id, id);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body);
+CREATE VIRTUAL TABLE IF NOT EXISTS conv_fts USING fts5(title, agenda, summary, tags);   -- rowid = conversation id
+-- ── knowledge base ──
+CREATE TABLE IF NOT EXISTS kb_articles (
+  id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+  created_by INTEGER NOT NULL, updated_by INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+  archived INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kb_revisions (
+  id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES kb_articles(id), version INTEGER NOT NULL,
+  title TEXT NOT NULL, body TEXT NOT NULL, author_id INTEGER NOT NULL, note TEXT, created_at TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(title, body, tags);                 -- rowid = article id
+-- ── shared tagging and cross-references ──
+CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS taggings (
+  tag_id INTEGER NOT NULL REFERENCES tags(id), entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+  PRIMARY KEY (tag_id, entity_type, entity_id)
+);
+CREATE INDEX IF NOT EXISTS taggings_entity ON taggings(entity_type, entity_id);
+CREATE TABLE IF NOT EXISTS links (
+  id INTEGER PRIMARY KEY, from_type TEXT NOT NULL, from_id INTEGER NOT NULL, to_type TEXT NOT NULL, to_id INTEGER NOT NULL,
+  note TEXT, created_by INTEGER, created_at TEXT NOT NULL, UNIQUE (from_type, from_id, to_type, to_id)
+);
+-- ── projects ──
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+  lead_id INTEGER REFERENCES staff(id), status TEXT NOT NULL DEFAULT 'active',
+  now TEXT NOT NULL DEFAULT '',                -- one line: where the project is at
+  health TEXT NOT NULL DEFAULT 'green',        -- green | amber | red
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS milestones (
+  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), title TEXT NOT NULL,
+  due_at TEXT, status TEXT NOT NULL DEFAULT 'open',   -- open | done | dropped
+  created_at TEXT NOT NULL
+);
+-- ── tickets (tasks, epics, issues) ──
+CREATE TABLE IF NOT EXISTS ticket_templates (
+  id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'task',
+  brief TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
+  items TEXT NOT NULL DEFAULT '[]',            -- [{kind, text}] copied into items on creation
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tickets (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'task',   -- task | epic | issue
+  project_id INTEGER REFERENCES projects(id), milestone_id INTEGER REFERENCES milestones(id),
+  parent_id INTEGER REFERENCES tickets(id), template_id INTEGER REFERENCES ticket_templates(id),
+  title TEXT NOT NULL, brief TEXT NOT NULL DEFAULT '',
+  now TEXT NOT NULL DEFAULT '',                -- one line: where the work is at right now (overwritten, not appended)
+  status TEXT NOT NULL DEFAULT 'open',         -- backlog | open | in_progress | blocked | review | done | cancelled
+  priority TEXT NOT NULL DEFAULT 'normal',     -- low | normal | high | urgent
+  created_by INTEGER NOT NULL REFERENCES staff(id),
+  owner_id INTEGER REFERENCES staff(id),       -- the manager responsible for it
+  assignee_id INTEGER REFERENCES staff(id),    -- who is working it
+  origin_ticket_id INTEGER REFERENCES tickets(id), origin_session_id INTEGER,   -- where an issue was discovered
+  due_at TEXT, workdirs TEXT NOT NULL DEFAULT '[]', result TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
+);
+-- structured state of a ticket or project: what is in scope, the risks and considerations, checklist entries.
+-- open -> done when addressed; struck when the assessment turned out wrong (kept, crossed out, with the reason).
+CREATE TABLE IF NOT EXISTS items (
+  id INTEGER PRIMARY KEY, owner_type TEXT NOT NULL,   -- ticket | project
+  owner_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,                          -- scope | risk | consideration | check
+  text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open',   -- open | done | struck
+  outcome TEXT,                                -- one line: how it was addressed / why it was struck
+  sub_ticket_id INTEGER REFERENCES tickets(id),   -- farmed out: state follows that ticket
+  created_by INTEGER NOT NULL, updated_by INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS items_owner ON items(owner_type, owner_id);
+CREATE TABLE IF NOT EXISTS ticket_deps (
+  ticket_id INTEGER NOT NULL REFERENCES tickets(id), depends_on INTEGER NOT NULL REFERENCES tickets(id),
+  PRIMARY KEY (ticket_id, depends_on)
+);
+CREATE TABLE IF NOT EXISTS ticket_log (                -- terse: one short line per entry
+  id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id), author_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,                          -- note | change
+  body TEXT NOT NULL, created_at TEXT NOT NULL
+);
+-- ── signalling ──
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY, type TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+  actor_id INTEGER, summary TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id),
+  target_type TEXT NOT NULL,                   -- ticket | conversation | kb_article | project | tag | event_type | staff
+  target TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (staff_id, target_type, target)
+);
+CREATE TABLE IF NOT EXISTS notices (
+  id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), event_id INTEGER NOT NULL REFERENCES events(id),
+  urgent INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL, created_at TEXT NOT NULL, delivered_at TEXT, read_at TEXT
+);
+CREATE INDEX IF NOT EXISTS notices_pending ON notices(staff_id, delivered_at);
+-- ── retained session output ──
+CREATE TABLE IF NOT EXISTS vault (
+  id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', rel_path TEXT NOT NULL,
+  bytes INTEGER NOT NULL DEFAULT 0, staff_id INTEGER NOT NULL, session_id INTEGER, ticket_id INTEGER, created_at TEXT NOT NULL
+);
+`;
+
+export const now = () => new Date().toISOString();
+
+type P = string | number | null;
+
+export class DB {
+  raw: DatabaseSync;
+  private depth = 0;
+
+  constructor(path?: string) {
+    if (!path) {
+      mkdirSync(DATA_DIR, { recursive: true });
+      path = join(DATA_DIR, 'harness.db');
+    }
+    this.raw = new DatabaseSync(path);
+    this.raw.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+    this.raw.exec(SCHEMA);
+  }
+
+  run(sql: string, ...p: P[]) { return this.raw.prepare(sql).run(...p); }
+  insert(sql: string, ...p: P[]): number { return Number(this.run(sql, ...p).lastInsertRowid); }
+  get<T = any>(sql: string, ...p: P[]): T | undefined { return this.raw.prepare(sql).get(...p) as T | undefined; }
+  all<T = any>(sql: string, ...p: P[]): T[] { return this.raw.prepare(sql).all(...p) as T[]; }
+
+  /** Run fn in a transaction; nested calls join the outer one. */
+  tx<T>(fn: () => T): T {
+    if (this.depth > 0) return fn();
+    this.raw.exec('BEGIN IMMEDIATE');
+    this.depth++;
+    try {
+      const r = fn();
+      this.raw.exec('COMMIT');
+      return r;
+    } catch (e) {
+      this.raw.exec('ROLLBACK');
+      throw e;
+    } finally {
+      this.depth--;
+    }
+  }
+}
+
+/** Turn free text into a safe FTS5 query (any-word match, ranked). */
+export function ftsQuery(text: string): string {
+  const words = text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
+  return [...new Set(words)].map(w => `"${w}"`).join(' OR ');
+}
