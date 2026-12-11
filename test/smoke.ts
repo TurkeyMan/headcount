@@ -146,12 +146,12 @@ assert.equal(h.conversation(1).status, 'open');
 ok('KB revisions, tag subscription, search across articles and conversations, resuming a concluded conversation');
 
 // ── conferences and mentions ──
-morgan('conv_open', { kind: 'conference', title: 'Q1 transfer roadmap', agenda: 'Decide order of hardening work', members: ['manu', 'sam'], tags: ['roadmap'] });
+morgan('conv_open', { title: 'Q1 transfer roadmap', agenda: 'Decide order of hardening work', members: ['manu', 'sam'], tags: ['roadmap'] });
 morgan('conv_post', { conversation: 'C-2', message: 'Proposal: resume, then download. @coder-1 does that match what you saw?' });
 assert.match(notices('coder-1').join('\n'), /Q1 transfer roadmap/);
 manu('conv_invite', { conversation: 'C-2', members: ['coder-1'] });
 assert.equal(h.members(2).length, 4);
-ok('conference with agenda, mention reaches a non-member, invite');
+ok('group chat with agenda, mention reaches a non-member, invite');
 
 // ── escalation ──
 const esc = JSON.parse(coder('escalate', { subject: 'Prod credentials needed', body: 'Cannot verify against prod.', ticket: 'T-2', to: 'human' }));
@@ -183,17 +183,46 @@ assert.ok(known.past_work.some((t: string) => /T-1/.test(t)));
 assert.ok(!known.people.some((p: { who: string }) => p.who === '@coder-1'), 'the asker is not suggested to themselves');
 ok('who_knows ranks people by expertise, authorship and past work, and points at what is written');
 
-// ── logins and models ──
-throws(() => manu('login_define', { name: 'team-b', kind: 'api_key_env', value: 'sk-ant-secret' }), /not the key itself/);
-manu('login_define', { name: 'team-b', kind: 'api_key_env', value: 'TEAM_B_KEY' });
-manu('position_define', { slug: 'coder', model: 'claude-sonnet-5-5', login: 'team-b' });
+// ── accounts and models ──
+throws(() => manu('account_define', { name: 'team-b', kind: 'api_key_env', value: 'sk-ant-secret' }), /not the key itself/);
+manu('account_define', { name: 'team-b', kind: 'api_key_env', value: 'TEAM_B_KEY' });
+manu('position_define', { slug: 'coder', model: 'claude-sonnet-5-5', account: 'team-b' });
 const w2 = JSON.parse(morgan('worker_spawn', { position: 'coder', brief: 'hard one', model: 'claude-opus-5-5' })).worker;
 const rt = h.runtimeFor(h.staff(w2));
-assert.deepEqual([rt.model, rt.login?.name], ['claude-opus-5-5', 'team-b']);
+assert.deepEqual([rt.model, rt.account?.name], ['claude-opus-5-5', 'team-b']);
 manu('staff_set', { handle: 'sam', model: 'claude-haiku-5-5' });
 assert.equal(h.runtimeFor(h.staff('sam')).model, 'claude-haiku-5-5');
 assert.equal(h.runtimeFor(h.staff('morgan')).model, null);
-ok('logins hold references only; model and login resolve spawn > person > position > host default');
+ok('accounts hold references only; model and account resolve spawn > person > position > host default');
+
+// ── accounts decide the runtime ──
+assert.deepEqual(h.accounts().filter(a => a.kind === 'default').map(a => a.provider).sort(), ['claude', 'codex']);
+throws(() => manu('account_define', { name: 'oai-b', provider: 'codex', kind: 'api_key_env', value: 'SOME_KEY' }), /sign-in/);
+const oai = JSON.parse(manu('account_define', { name: 'oai-b', provider: 'codex', kind: 'config_dir' }));
+assert.ok(/CODEX_HOME='.*oai-b'; codex login/.test(oai.sign_in));
+const w3 = JSON.parse(morgan('worker_spawn', { position: 'coder', brief: 'on codex', account: 'oai-b' })).worker;
+const rt3 = h.runtimeFor(h.staff(w3));
+assert.deepEqual([rt3.provider, rt3.account?.name, rt3.model], ['codex', 'oai-b', null], 'a Claude model set on the pool does not carry over to a Codex account');
+assert.equal(h.runtimeFor(h.staff('morgan')).provider, 'claude');
+ok('accounts belong to a provider, which decides the runtime; models of the other provider are not inherited');
+
+// ── decisions ──
+throws(() => morgan('ask_decision', { working_on: 'Reviewing the uploader hardening work for the transfers project.', why_yours: 'It changes what we committed to the vendor.', context: 'c', question: 'q?', options: ['only one'] }), /two to four/);
+throws(() => morgan('ask_decision', { working_on: 'stuff', why_yours: 'It changes what we committed to the vendor.', context: 'c', question: 'q?', options: ['a', 'b'] }), /too thin/);
+const ask = JSON.parse(morgan('ask_decision', { working_on: 'Reviewing the uploader hardening work for the transfers project; two of three tickets are done.', why_yours: 'It changes what we committed to the vendor.', refs: ['T-1'], context: 'Uploader retries are capped at 3 but the vendor asks for 5.', question: 'Which cap do we ship?', options: ['Keep 3', 'Raise to 5'], to: 'manu' }));
+assert.equal(ask.request, 'D-1');
+assert.ok(h.inbox(h.staff('manu').id).some(n => /I need a decision from you \(D-1\)/.test(n.body)));
+const card = JSON.parse(manu('decision_list')).asked_of_you[0];
+assert.deepEqual([card.question, card.from_role, /hardening work/.test(card.working_on), /vendor asks for 5/.test(card.context)], ['Which cap do we ship?', 'Engineering Manager', true, true]);
+assert.ok('from_does' in card && card.why_yours && card.refs[0].ref === 'T-1' && card.refs[0].title);
+manu('conv_post', { conversation: ask.side_chat, message: 'Does the vendor cap apply to downloads too?' });
+assert.ok(h.db.all<{ body: string }>('SELECT body FROM notices WHERE staff_id=?', h.staff('morgan').id).some(n => /apply to downloads/.test(n.body)), 'a question in the side-chat reaches the asker');
+throws(() => manu('decision_answer', { request: 'D-1', choice: 'c' }), /No option/);
+manu('decision_answer', { request: 'D-1', choice: 'b', answer: 'only for the vendor endpoint' });
+assert.ok(h.db.all<{ body: string }>('SELECT body FROM notices WHERE staff_id=?', h.staff('morgan').id).some(n => /decided D-1.*b\) Raise to 5\. only for the vendor endpoint/.test(n.body)));
+throws(() => manu('decision_answer', { request: 'D-1', choice: 'a' }), /already answered/);
+assert.equal(h.db.get<{ status: string }>('SELECT status FROM conversations WHERE id=?', Number(ask.side_chat.slice(2)))!.status, 'concluded');
+ok('a decision request carries what the asker is working on, the context, the question and options; the answer goes straight back to the asker');
 
 assert.ok(TOOLS.length > 40);
 h.db.raw.close();

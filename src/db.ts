@@ -21,10 +21,10 @@ CREATE TABLE IF NOT EXISTS staff (
   status TEXT NOT NULL DEFAULT 'active',       -- active | retired
   persona TEXT, created_at TEXT NOT NULL
 );
--- a login is a named reference to credentials an agent session runs under. The secret itself is never stored here:
--- kind 'default' = this machine's own Claude login; 'config_dir' = a separately signed-in profile directory;
+-- a account is a named reference to credentials an agent session runs under. The secret itself is never stored here:
+-- kind 'default' = this machine's own Claude account; 'config_dir' = a separately signed-in profile directory;
 -- 'api_key_env' = the NAME of an environment variable (set where the host runs) that holds an API key.
-CREATE TABLE IF NOT EXISTS logins (
+CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, provider TEXT NOT NULL DEFAULT 'claude',
   kind TEXT NOT NULL DEFAULT 'default', value TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
 );
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS context (
 -- ── conversations ──
 CREATE TABLE IF NOT EXISTS conversations (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, agenda TEXT NOT NULL DEFAULT '',
-  kind TEXT NOT NULL,                          -- dm | group | conference | escalation
+  kind TEXT NOT NULL,                          -- chat | escalation | decision. A chat is whoever was selected: two people or many
   status TEXT NOT NULL DEFAULT 'open',         -- open | concluded (posting again reopens)
   created_by INTEGER NOT NULL REFERENCES staff(id), summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
@@ -161,6 +161,14 @@ CREATE TABLE IF NOT EXISTS notices (
   urgent INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL, created_at TEXT NOT NULL, delivered_at TEXT, read_at TEXT
 );
 CREATE INDEX IF NOT EXISTS notices_pending ON notices(staff_id, delivered_at);
+-- a decision someone needs from someone else before they can go on: situation, one question, a few options
+CREATE TABLE IF NOT EXISTS requests (
+  id INTEGER PRIMARY KEY, asker_id INTEGER NOT NULL REFERENCES staff(id), to_id INTEGER NOT NULL REFERENCES staff(id),
+  session_id INTEGER REFERENCES sessions(id), ticket_id INTEGER REFERENCES tickets(id),
+  situation TEXT NOT NULL, question TEXT NOT NULL, options TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'open', answer TEXT, answered_by INTEGER REFERENCES staff(id), created_at TEXT NOT NULL, answered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS requests_open ON requests(status, to_id);
 -- ── retained session output ──
 CREATE TABLE IF NOT EXISTS vault (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', rel_path TEXT NOT NULL,
@@ -185,11 +193,20 @@ export class DB {
     this.raw.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     this.raw.exec(SCHEMA);
     // columns added after the first release
-    this.ensureColumn('positions', 'login_id', 'INTEGER REFERENCES logins(id)');
+    this.ensureColumn('positions', 'account_id', 'INTEGER REFERENCES accounts(id)');
     this.ensureColumn('staff', 'model', 'TEXT');
-    this.ensureColumn('staff', 'login_id', 'INTEGER REFERENCES logins(id)');
+    this.ensureColumn('staff', 'account_id', 'INTEGER REFERENCES accounts(id)');
     this.ensureColumn('sessions', 'model', 'TEXT');
-    this.ensureColumn('sessions', 'login_id', 'INTEGER REFERENCES logins(id)');
+    this.ensureColumn('sessions', 'account_id', 'INTEGER REFERENCES accounts(id)');
+    this.ensureColumn('accounts', 'usage_json', 'TEXT');   // last reading of identity, limits and models
+    this.ensureColumn('accounts', 'usage_at', 'TEXT');
+    this.ensureColumn('requests', 'working_on', "TEXT NOT NULL DEFAULT ''");   // what the asker is in the middle of
+    this.ensureColumn('requests', 'refs', "TEXT NOT NULL DEFAULT '[]'");   // tickets, conversations, articles the decider may need to open
+    this.ensureColumn('requests', 'why_yours', "TEXT NOT NULL DEFAULT ''");   // why the asker cannot settle it themselves
+    this.ensureColumn('requests', 'conversation_id', 'INTEGER REFERENCES conversations(id)');   // the side-chat for questions before deciding
+    this.ensureColumn('sessions', 'runtime', 'TEXT');
+    this.run(`UPDATE conversations SET kind='chat' WHERE kind IN ('dm','group','conference')`);   // claude | codex, fixed at first run
+    this.ensureColumn('sessions', 'token', 'TEXT');     // lets this session's out-of-process tool server prove who it is
   }
 
   private ensureColumn(table: string, column: string, decl: string) {

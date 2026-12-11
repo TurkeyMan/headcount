@@ -96,6 +96,7 @@ const HELP = `harness — agent cooperation harness
   log <S-3> [lines]                         an agent session's private transcript (audit)
   run <@handle> <prompt>                    inject a prompt straight into an agent's session (bypasses the record; prefer say)
 
+  mcp                                       serve the harness tools over stdio (MCP), acting as you: attach your own agent to it
   tools [name]                              list every harness tool / show one's arguments
   <tool> key=value ...                      call any tool as yourself, e.g.
                                               harness item_set item=31 state=struck outcome="excessive for a first cut"
@@ -129,12 +130,19 @@ async function main() {
       await new Promise(() => {});
       break;
     }
+    case 'mcp': {
+      // stdout is the protocol channel here: nothing else may print to it
+      const { identify, serveStdio } = await import('./mcp.ts');
+      await serveStdio(identify(h, process.env, me));
+      await new Promise(() => {});
+      break;
+    }
     case 'say': {
       const [to, ...words] = rest, message = words.join(' ');
       if (!to || !message) throw new HarnessError('Usage: harness say <@handle|C-5> <message>');
       if (to.startsWith('@')) {
         // continue the running DM thread with this person if there is one
-        const myId = me(), dm = h.listConversations({ member: myId, kind: 'dm', limit: 200 }).find(c => c.members.length === 2 && c.members.includes(to.toLowerCase()));
+        const myId = me(), dm = h.listConversations({ member: myId, kind: 'chat', limit: 200 }).find(c => c.members.length === 2 && c.members.includes(to.toLowerCase()));
         if (dm) call('conv_post', { conversation: dm.id, message }); else call('conv_open', { members: [to], message });
       } else call('conv_post', { conversation: to, message });
       break;

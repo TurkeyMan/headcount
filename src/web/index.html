@@ -38,10 +38,37 @@ nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } n
 .person { display: grid; grid-template-columns: 14px 1fr; gap: 8px; align-items: start; padding: 6px 16px; color: var(--ink); }
 .person .sub { font-size: 12px; color: var(--muted); font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dot { width: 9px; height: 9px; border-radius: 50%; margin-top: 6px; background: var(--line); }
-.dot.working { background: var(--good); animation: pulse 1.4s ease-in-out infinite; } .dot.queued { background: var(--warn); }
-.dot.waiting { background: #6c8fb5; } .dot.failed { background: var(--bad); } .dot.human { background: none; border: 2px solid var(--muted); }
-@keyframes pulse { 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { .dot.working { animation: none; } }
+.dot.working { background: var(--good); animation: pulse 1.2s ease-in-out infinite; }
+.dot.queued { background: none; border: 2px solid var(--good); animation: pulse 1.2s ease-in-out infinite; }
+.dot.stopped { background: #6c8fb5; }
+.dot.sleeping { background: none; border: 2px dotted var(--muted); opacity: .6; }
+.dot.failed { background: var(--bad); border-radius: 2px; }
+.dot.human { background: none; border: 2px solid var(--muted); }
+.dot.needs_input { width: 15px; height: 15px; margin: 3px 0 0 -3px; background: var(--warn); color: #fff; font: 700 11px/15px system-ui; text-align: center; animation: nudge 2s ease-in-out infinite; }
+.dot.needs_input::before { content: "?"; }
+@keyframes pulse { 50% { opacity: .3; transform: scale(.8); } }
+@keyframes nudge { 0%, 80%, 100% { transform: none; } 90% { transform: scale(1.25); } }
+@media (prefers-reduced-motion: reduce) { .dot { animation: none !important; } }
+.ask { color: var(--warn); font-weight: 600; }
+.decision { border-left: 4px solid var(--warn); }
+.decision .q { font-size: 16px; font-weight: 650; margin: 0 0 4px; }
+.decision .opt { display: flex; gap: 6px; align-items: baseline; } .decision .refs { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.decision .side { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 14px; } .side-msgs { max-height: 260px; overflow: auto; } .side-msgs .msg { margin: 6px 0; }
+.askbar a { display: block; padding: 8px 24px; background: var(--warn); color: #fff; } .askbar a:hover { text-decoration: none; }
+.decision .head { margin-bottom: 4px; } .decision .part { margin: 10px 0; }
+.decision .part .lab { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; margin-bottom: 1px; }
+.decision .opts { display: grid; gap: 6px; margin-bottom: 10px; }
+.decision .opts button { text-align: left; padding: 8px 12px; }
+.decision .opts button b { display: inline-block; width: 1.4em; color: var(--accent); }
+.meter { margin: 6px 0; }
+.meter .lab { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
+.meter .track { height: 6px; border-radius: 3px; background: var(--soft); border: 1px solid var(--line); overflow: hidden; }
+.meter .fill { height: 100%; background: var(--good); } .meter .fill.mid { background: var(--warn); } .meter .fill.high { background: var(--bad); }
+.offline { margin: 6px 12px 4px; padding: 8px 10px; border-radius: 6px; background: var(--bad); color: #fff; font-size: 12.5px; line-height: 1.4; } .offline code { font-family: var(--mono); background: rgba(0,0,0,.2); padding: 0 4px; border-radius: 3px; }
+#limits { border-top: 1px solid var(--line); padding: 8px 16px 12px; max-height: 38vh; overflow: auto; }
+#limits a { color: var(--ink); display: block; } #limits a:hover { text-decoration: none; }
+#limits .acct { font-size: 12px; font-weight: 600; margin-top: 8px; display: flex; justify-content: space-between; }
+code.cmd { display: block; font: 12.5px/1.5 var(--mono); background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; overflow-wrap: anywhere; user-select: all; }
 @media (max-width: 760px) {
   body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } #side { border-right: none; border-bottom: 1px solid var(--line); max-height: 40vh; }
   main { height: auto; min-height: 60vh; } .split { grid-template-columns: 1fr; } .split > .list { border-right: none; border-bottom: 1px solid var(--line); max-height: 34vh; } .grid2 { grid-template-columns: 1fr; }
@@ -51,7 +78,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; heigh
 .top { padding: 16px 24px 0; border-bottom: 1px solid var(--line); background: var(--panel); }
 .top .meta { color: var(--muted); margin: 2px 0 10px; }
 .pill { display: inline-block; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font-size: 12px; margin-right: 4px; background: var(--soft); }
-.pill.working { color: var(--good); border-color: var(--good); } .pill.failed { color: var(--bad); border-color: var(--bad); } .pill.queued { color: var(--warn); border-color: var(--warn); }
+.pill.working, .pill.queued { color: var(--good); border-color: var(--good); } .pill.failed { color: var(--bad); border-color: var(--bad); } .pill.needs_input { color: #fff; background: var(--warn); border-color: var(--warn); font-weight: 600; }
 .tabs { display: flex; gap: 2px; } .tabs a { padding: 6px 12px; color: var(--muted); border-bottom: 2px solid transparent; }
 .tabs a.on { color: var(--ink); border-color: var(--accent); font-weight: 600; text-decoration: none; }
 .body { flex: 1; min-height: 0; overflow: auto; padding: 18px 24px 24px; }
@@ -75,7 +102,7 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
 .composer { border-top: 1px solid var(--line); padding: 12px 24px; display: flex; gap: 8px; background: var(--panel); } .composer textarea { min-height: 44px; height: 44px; }
 .log .entry { border-left: 3px solid var(--line); padding: 2px 0 2px 12px; margin-bottom: 10px; max-width: 900px; }
 .log .entry .k { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-.entry.PROMPT { border-color: #6c8fb5; } .entry.TOOL { border-color: var(--accent); } .entry.USES { border-color: var(--warn); } .entry.THINKS .text { font-style: italic; }
+.entry.PROMPT, .entry.STEER { border-color: #6c8fb5; } .entry.STEER { border-left-style: dashed; } .entry.TOOL { border-color: var(--accent); } .entry.USES { border-color: var(--warn); } .entry.THINKS .text { font-style: italic; }
 .entry .text { white-space: pre-wrap; overflow-wrap: anywhere; } .entry.TOOL .text, .entry.USES .text { font: 12.5px/1.5 var(--mono); }
 .tree a { display: block; padding: 6px 16px; color: var(--ink); } .tree a:hover { background: var(--soft); text-decoration: none; } .tree a.on { background: var(--soft); font-weight: 600; }
 .chips { display: flex; flex-wrap: wrap; gap: 5px; } .chip { border: 1px solid var(--line); border-radius: 12px; padding: 0 9px; font-size: 12px; cursor: pointer; background: var(--panel); }
@@ -86,9 +113,11 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
 <body>
 <aside id="side">
   <header>Harness<small id="whoami"></small></header>
+  <div id="hoststate"></div>
   <nav id="nav"></nav>
   <h2>Team</h2>
   <div id="team"></div>
+  <div id="limits"></div>
 </aside>
 <main id="main"></main>
 <script>
@@ -103,8 +132,8 @@ function el(tag, attrs, ...kids) {
   for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k.nodeType ? k : document.createTextNode(String(k)));
   return e;
 }
-async function api(path) {
-  const r = await fetch('/api/' + path); const j = await r.json();
+async function api(path, body) {
+  const r = await fetch('/api/' + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : undefined); const j = await r.json();
   if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
 async function tool(name, args) {
@@ -135,23 +164,73 @@ function act(label, fn, cls = 'primary') {
 const field = (label, control) => el('div', {}, el('label', {}, label), control);
 
 // ── state, sidebar, routing ──
-let S = { me: '', staff: [], unread: 0, retired: 0 }, viewTimer = null;
+let S = { me: '', staff: [], unread: 0, retired: 0, decisions: [], accounts: [] }, viewTimer = null;
 const main = document.getElementById('main');
-const STATE_LABEL = { working: 'working', queued: 'queued', waiting: 'waiting', asleep: 'asleep', failed: 'failed', human: 'human' };
+const STATE_LABEL = { working: 'working', queued: 'starting', needs_input: 'needs input', stopped: 'stopped', sleeping: 'asleep', failed: 'failed', human: 'human' };
+const STATE_HELP = { working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
+function ago(at) { if (!at) return ''; const m = Math.round((Date.now() - Date.parse(at)) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; }
+function until(at) { if (!at) return ''; const m = Math.round((Date.parse(at) - Date.now()) / 60000); return m <= 0 ? 'resetting' : m < 60 ? `resets in ${m} min` : m < 1440 ? `resets in ${Math.round(m / 60)} h` : `resets in ${Math.round(m / 1440)} d`; }
+function meter(w) {
+  const pct = w.used_pct == null ? null : Math.max(0, Math.min(100, w.used_pct));
+  return el('div', { class: 'meter', title: `${w.label}: ${pct == null ? 'unknown' : Math.round(pct) + '% used'}${w.resets_at ? ', ' + until(w.resets_at) : ''}` },
+    el('div', { class: 'lab' }, el('span', {}, w.label), el('span', {}, (pct == null ? '?' : Math.round(pct) + '%') + (w.resets_at ? ' · ' + until(w.resets_at).replace('resets in ', '') : ''))),
+    el('div', { class: 'track' }, el('div', { class: 'fill' + (pct >= 90 ? ' high' : pct >= 70 ? ' mid' : ''), style: `width:${pct || 0}%` })));
+}
+/** The recorded side-chat of a decision request: questions and answers before the choice is made. */
+function sideChat(r) {
+  const msgs = el('div', { class: 'side-msgs' }), box = el('input', { placeholder: `Ask ${r.from === '@' + S.me ? r.to : r.from} a question before deciding. Enter to send.` });
+  let count = -1;
+  const load = async () => {
+    if (!msgs.isConnected && count >= 0) return clearInterval(timer);
+    const c = await api('conversation/' + r.side_chat), rest = c.messages.slice(1);          // the first message is the request itself
+    if (rest.length === count) return; count = rest.length;
+    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, linkify(m.body)))));
+    if (!rest.length) msgs.append(el('div', { class: 'muted' }, 'No questions yet.'));
+  };
+  const send = async () => { const text = box.value.trim(); if (!text) return; box.disabled = true; try { await tool('conv_post', { conversation: r.side_chat, message: text }); box.value = ''; await load(); } catch (e) { alert(e.message); } finally { box.disabled = false; box.focus(); } };
+  box.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); send(); } });
+  const timer = setInterval(() => load().catch(() => {}), 2500); load().catch(() => {});
+  return el('div', { class: 'part side' }, el('div', { class: 'lab' }, 'Questions before deciding · ', el('a', { href: hrefFor(r.side_chat) }, r.side_chat)), msgs, el('div', { class: 'composer', style: 'padding:0;border:0;margin-top:6px' }, box, el('button', { onclick: send }, 'Ask')));
+}
+/** A decision someone is waiting on: situation, the question, lettered options, or a free answer. */
+function decisionCard(r, canAnswer) {
+  const other = el('input', { placeholder: 'Something else: write your own answer, or add a note to the option you pick' });
+  const answer = (choice) => async () => { await tool('decision_answer', { request: r.id, choice, answer: other.value.trim() || undefined }); await refresh(); route(); return 'Answered'; };
+  const optLabel = (o, i) => { const cut = o.indexOf(': '); return el('span', { class: 'opt' }, el('b', {}, 'abcd'[i]), el('span', {}, cut > 0 ? [el('strong', {}, o.slice(0, cut)), el('div', { class: 'muted' }, o.slice(cut + 2))] : o)); };
+  const part = (label, ...kids) => el('div', { class: 'part' }, el('div', { class: 'lab' }, label), el('div', {}, kids));
+  return el('div', { class: 'card decision' },
+    el('div', { class: 'head' }, el('a', { href: hrefFor(r.from), style: 'font-weight:650' }, r.from_name || r.from), el('span', { class: 'muted' }, ` ${r.from} · ${r.from_role || 'no seat'}${r.from_kind === 'agent' ? ' (agent)' : ''}${(r.from_reports_to || []).length ? ' · reports to ' : ''}`), linkify((r.from_reports_to || []).join(', ')), el('span', { class: 'muted' }, ` · ${r.id} · asked ${ago(r.asked_at)}`),
+      r.from_does ? el('div', { class: 'muted' }, 'Role: ' + r.from_does) : null),
+    part('Working on', r.working_on ? linkify(r.working_on) : el('span', { class: 'muted' }, 'Not stated.'),
+      r.ticket ? el('div', { class: 'muted' }, linkify(r.ticket), ` ${r.ticket_title || ''}${r.ticket_now ? ' · now: ' + r.ticket_now : ''}`) : null),
+    part('Context', el('div', { style: 'white-space:pre-wrap' }, linkify(r.context)),
+      (r.refs || []).length ? el('div', { class: 'refs' }, 'Related: ', r.refs.map(x => el('a', { class: 'chip', href: hrefFor(x.ref) }, x.ref + (x.title ? ' ' + x.title : '')))) : null),
+    r.why_yours ? part('Why this is yours to decide', linkify(r.why_yours)) : null,
+    part('Decision needed', el('div', { class: 'q' }, r.question)),
+    el('div', { class: 'opts' }, r.options.map((o, i) => canAnswer ? act(optLabel(o, i), answer('abcd'[i]), '')[0] : el('div', {}, optLabel(o, i)))),
+    canAnswer ? [other, el('div', { class: 'actions' }, act('Send my own answer', answer(undefined), ''))] : null,
+    r.side_chat && r.status === 'open' ? sideChat(r) : null);
+}
 function every(fn, ms = 2500) { clearInterval(viewTimer); viewTimer = setInterval(() => { fn().catch(() => {}); }, ms); }
 function parts() { return location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent); }
 
 function renderSide() {
   const [section, id] = parts();
   document.getElementById('whoami').textContent = 'signed in as @' + S.me;
+  document.getElementById('hoststate').replaceChildren(S.host === false ? el('div', { class: 'offline', title: 'This page only shows and records. Agents run when the host process is running: start the harness with `harness serve`.' },
+    el('strong', {}, 'Agents are not running. '), `Messages are recorded${S.waiting_on_host ? `; ${S.waiting_on_host} waiting to be delivered` : ''}. Start the harness with `, el('code', {}, 'harness serve'), '.') : '');
   const link = (hash, label, extra) => el('a', { href: '#/' + hash, class: section === hash ? 'on' : '' }, label, extra);
-  document.getElementById('nav').replaceChildren(
+  document.getElementById('nav').replaceChildren(...[
     link('inbox', 'Inbox', S.unread ? el('span', { class: 'badge' }, S.unread) : null), link('conversations', 'Conversations'),
-    link('tickets', 'Tickets'), link('kb', 'Knowledge base'), link('roles', 'Roles & logins'));
-  document.getElementById('team').replaceChildren(...S.staff.map(p => el('a', { class: 'person' + (section === 'team' && id === p.handle ? ' on' : ''), href: '#/team/' + p.handle, title: STATE_LABEL[p.state] },
+    S.decisions.length ? link('decisions', el('span', { class: 'ask' }, 'Decisions needed'), el('span', { class: 'badge', style: 'background:var(--warn);color:#fff' }, S.decisions.length)) : null,
+    link('tickets', 'Tickets'), link('kb', 'Knowledge base'), link('roles', 'Roles'), link('accounts', 'Accounts')].filter(Boolean));
+  document.getElementById('limits').replaceChildren(el('a', { href: '#/accounts' }, el('h2', { style: 'margin:4px 0 0' }, 'Usage limits'),
+    S.accounts.map(a => [el('div', { class: 'acct' }, el('span', {}, a.name), el('span', { class: 'muted', style: 'font-weight:400' }, a.provider)),
+      a.ok === null ? el('div', { class: 'muted', style: 'font-size:12px' }, 'not checked yet') : a.ok ? (a.windows.length ? a.windows.map(meter) : el('div', { class: 'muted', style: 'font-size:12px' }, 'no plan limits')) : el('div', { class: 'err', style: 'font-size:12px;margin:0' }, a.error || 'unavailable')])));
+  document.getElementById('team').replaceChildren(...S.staff.map(p => el('a', { class: 'person' + (section === 'team' && id === p.handle ? ' on' : ''), href: '#/team/' + p.handle, title: STATE_HELP[p.state] + (p.kind === 'agent' && p.since ? ' · last active ' + ago(p.since) : '') },
     el('span', { class: 'dot ' + p.state }),
     el('span', {}, p.name + (p.handle === S.me ? ' (you)' : ''),
-      el('div', { class: 'sub' }, [p.positions.map(x => x.title).join(', ') || 'no seat', p.kind === 'agent' ? STATE_LABEL[p.state] : null, p.ticket].filter(Boolean).join(' · '))))));
+      el('div', { class: 'sub' }, p.state === 'needs_input' ? el('span', { class: 'ask' }, 'needs input · ') : null, [p.positions.map(x => x.title).join(', ') || 'no seat', p.ticket].filter(Boolean).join(' · '))))));
 }
 async function refresh() { S = await api('state'); renderSide(); }
 
@@ -166,6 +245,8 @@ async function route() {
     else if (section === 'kb') await viewKb(id);
     else if (section === 'roles') await viewRoles(id, tab);
     else if (section === 'inbox') await viewInbox();
+    else if (section === 'accounts') await viewAccounts(id);
+    else if (section === 'decisions') await viewDecisions();
     else location.hash = '#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me);
   } catch (e) { main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
 }
@@ -199,10 +280,11 @@ async function viewStaff(handle, tab) {
   const tabs = [['chat', 'Chat'], ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
   const top = el('div', { class: 'top' }, el('h1', {}, d.name),
     el('div', { class: 'meta' }, '@' + d.handle + ' · ' + (d.positions.map(p => p.title).join(', ') || 'no seat') + ' · ',
-      el('span', { class: 'pill ' + d.state }, STATE_LABEL[d.state]), d.ticket ? el('a', { href: hrefFor(d.ticket) }, d.ticket) : null, d.now ? ' ' + d.now : ''),
+      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('span', { class: 'pill', title: d.active && d.active.started ? 'The model this session is running on' : 'What the next session will run on' }, d.active && d.active.started ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`) : null, d.ticket ? el('a', { href: hrefFor(d.ticket) }, d.ticket) : null, d.now ? ' ' + d.now : ''),
     el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label))));
   const body = el('div', { class: 'body' });
-  main.replaceChildren(top, body);
+  const asking = (d.asking || []).filter(r => r.status === 'open');
+  main.replaceChildren(...[top, asking.length ? el('div', { class: 'askbar' }, asking.map(r => el('a', { href: '#/decisions' }, el('strong', {}, `${d.name} is waiting on ${r.to === '@' + S.me ? 'your' : r.to + "'s"} decision: `), r.question, ' ', el('u', {}, 'Open ' + r.id)))) : null, body].filter(Boolean));
 
   if (tab === 'chat') {
     body.className = 'body flush';
@@ -219,11 +301,11 @@ async function viewStaff(handle, tab) {
     const picker = el('select', { style: 'width:auto', onchange: () => { current = picker.value; count = -1; load(); } },
       d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · $${s.cost_usd}${s.ticket ? ' · ' + s.ticket : ''}`)));
     const info = el('div', { class: 'muted', style: 'margin:8px 0 16px' });
-    const KIND = { PROMPT: 'received', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
+    const KIND = { PROMPT: 'received', STEER: 'received while working', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
     async function load() {
       const s = d.sessions.find(x => x.id === current), entries = await api(`session/${current}/log?tail=400`);
       info.replaceChildren('A session is the agent\'s private working context; nobody else reads it. ',
-        s.model ? `Model ${s.model}. ` : '', s.home ? `Home ${s.home}. ` : '', s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '');
+        `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.home ? `Home ${s.home}. ` : '', s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '');
       if (entries.length === count) return; count = entries.length;
       const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
       log.replaceChildren(...entries.map(e => el('div', { class: 'entry ' + e.kind }, el('div', { class: 'k' }, KIND[e.kind] + ' · ' + when(e.at)), el('div', { class: 'text' }, linkify(e.text)))));
@@ -236,21 +318,24 @@ async function viewStaff(handle, tab) {
     body.append(
       el('div', { class: 'card' }, el('dl', {}, el('dt', {}, 'Reports to'), el('dd', {}, linkify(d.reports_to.map(x => '@' + x).join(', ') || 'nobody')),
         el('dt', {}, 'Reports'), el('dd', {}, linkify(d.reports.map(x => '@' + x).join(', ') || 'none')),
-        agent ? [el('dt', {}, 'Runs on'), el('dd', {}, `${d.runtime.model || 'host default model'}, ${d.runtime.login || 'host default'} login`)] : null)),
+        agent ? [el('dt', {}, 'Runs on'), el('dd', {}, `${d.runtime.provider === 'codex' ? 'Codex' : 'Claude Code'}, ${d.runtime.account || 'default'} account, ${d.runtime.model || 'that account\'s default model'}`)] : null)),
       el('h2', {}, 'Personal side-context'), el('div', { class: 'card' }, notes(d.context.personal)),
       d.context.positions.map(p => [el('h2', {}, 'Side-context of ', el('a', { href: '#/roles/' + p.slug }, p.title)), el('div', { class: 'card' }, notes(p.notes))]),
       el('h2', {}, 'Open work'), el('div', { class: 'card' }, el('pre', {}, linkify([...d.tickets.map(t => 'assigned  ' + t), ...d.owned.map(t => 'owns      ' + t)].join('\n') || 'Nothing open.'))),
       d.persona ? [el('h2', {}, 'Persona'), el('div', { class: 'card' }, el('pre', {}, d.persona))] : null,
       agent ? [el('h2', {}, 'Standing prompt for the next turn'), el('div', { class: 'card' }, el('pre', {}, d.system_prompt))] : null);
   } else if (tab === 'settings') {
-    const logins = await tool('login_list');
-    const name = el('input', { value: d.name }), model = el('input', { value: d.model, placeholder: d.runtime.model ? `inherits ${d.runtime.model}` : 'inherits position or host default' });
-    const login = el('select', {}, el('option', { value: '' }, 'inherit from position'), logins.map(l => el('option', { value: l.name, selected: l.name === d.login }, l.name)));
+    const name = el('input', { value: d.name });
+    const { account, model, says } = await runtimePicker(d.account, d.model, d.fallback);
+    const live = d.active && d.active.started ? d.active : null;
     const persona = el('textarea', { value: d.persona || '', style: 'min-height:120px' }), expertise = el('input', { value: d.expertise.join(', '), placeholder: 'repos, subsystems, domains (comma separated)' });
-    body.append(el('div', { class: 'card' }, el('div', { class: 'grid2' }, field('Name', name), field('Model override', model), field('Login override', login), field('Expertise: what others should ask this person about', expertise)),
-      field('Persona (individual character and working style, on top of the role prompt)', persona),
-      el('div', { class: 'actions' }, act('Save', async () => { await tool('staff_set', { handle, name: name.value, model: model.value.trim(), login: login.value, persona: persona.value, expertise: list(expertise.value) }); refresh(); return 'Saved. Applies from the next session.'; }))),
-      el('p', { class: 'muted' }, 'Roles, their prompts and default model are managed under ', el('a', { href: '#/roles/' + ((d.positions[0] || {}).slug || '') }, 'Roles & logins'), '.'));
+    body.append(live ? el('div', { class: 'card', style: 'border-left:4px solid var(--good)' }, el('strong', {}, `Running now: ${live.model || 'model not reported yet'}`),
+        ` · ${live.provider === 'codex' ? 'Codex' : 'Claude Code'} on the ${live.account || 'default'} account · session ${live.session}`,
+        el('div', { class: 'muted' }, 'A session keeps the account and model it started with. What you set below applies from this agent\'s next session.')) : null,
+      el('div', { class: 'card' }, el('div', { class: 'grid2' }, field('Name', name), field('Account for the next session', account), field('Model for the next session', model), field('Expertise: what others should ask this person about', expertise)),
+      says, field('Persona (individual character and working style, on top of the role prompt)', persona),
+      el('div', { class: 'actions' }, act('Save', async () => { await tool('staff_set', { handle, name: name.value, model: model.querySelector('input').value.trim(), account: account.value, persona: persona.value, expertise: list(expertise.value) }); refresh(); return 'Saved. Applies from the next session.'; }))),
+      el('p', { class: 'muted' }, 'Roles, their prompts and default account and model are managed under ', el('a', { href: '#/roles/' + ((d.positions[0] || {}).slug || '') }, 'Roles'), '.'));
   }
 }
 
@@ -259,26 +344,25 @@ async function viewConversations(id) {
   const all = await api('conversations');
   const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: '#/conversations/new' }, el('button', { class: 'primary' }, 'New conversation'))),
     all.map(c => el('a', { class: 'row' + (c.id === id ? ' on' : ''), href: '#/conversations/' + c.id }, c.title,
-      el('div', { class: 'sub' }, `${c.id} · ${c.kind} · ${c.status} · ${c.messages} msgs · ${c.members.join(' ')}${c.tags.length ? ' · #' + c.tags.join(' #') : ''}`))),
+      el('div', { class: 'sub' }, `${c.id}${c.kind === 'chat' ? '' : ' · ' + c.kind} · ${c.status} · ${c.messages} msgs · ${c.members.join(' ')}${c.tags.length ? ' · #' + c.tags.join(' #') : ''}`))),
     all.length ? null : el('div', { class: 'empty' }, 'No conversations yet.'));
   const detail = el('div', { class: 'detail' });
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Conversations'), el('div', { class: 'meta' }, 'Every exchange between staff, human or agent, is recorded here.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
   if (id === 'new') {
     const title = el('input'), agenda = el('textarea'), tags = el('input', { placeholder: 'comma separated' }), message = el('textarea');
-    const kind = el('select', {}, ['group', 'conference', 'dm'].map(k => el('option', {}, k)));
     const boxes = S.staff.filter(s => s.handle !== S.me).map(s => [s.handle, el('input', { type: 'checkbox' })]);
     detail.append(el('div', { style: 'padding:18px 24px' }, el('div', { class: 'card' },
-      el('div', { class: 'grid2' }, field('Title', title), field('Kind', kind)),
-      field('Members', el('div', { class: 'chips' }, boxes.map(([h, box]) => el('label', { style: 'margin:0;color:inherit;font-size:14px' }, box, ' @' + h + ' ')))),
-      field('Agenda: what this should settle', agenda), field('Tags', tags), field('Opening message', message),
+      field('Who is in it: pick one person or several', el('div', { class: 'chips' }, boxes.map(([h, box]) => el('label', { style: 'margin:0;color:inherit;font-size:14px' }, box, ' @' + h + ' ')))),
+      field('Opening message', message), field('Title (optional: otherwise named after the people in it)', title),
+      field('Agenda (optional): what this should settle', agenda), field('Tags (optional)', tags),
       el('div', { class: 'actions' }, act('Open', async () => {
-        const r = await tool('conv_open', { title: title.value || undefined, kind: kind.value, agenda: agenda.value || undefined, tags: list(tags.value), message: message.value || undefined, members: boxes.filter(b => b[1].checked).map(b => b[0]) });
+        const r = await tool('conv_open', { title: title.value || undefined, agenda: agenda.value || undefined, tags: list(tags.value), message: message.value || undefined, members: boxes.filter(b => b[1].checked).map(b => b[0]) });
         location.hash = '#/conversations/' + String(r).replace('Opened ', ''); return 'Opened';
       })))));
   } else if (id) {
     const c = await api('conversation/' + id);
     const pane = chatPane(id, async text => { await tool('conv_post', { conversation: id, message: text }); });
-    detail.append(el('div', { class: 'bar', style: 'flex-wrap:wrap' }, el('div', { style: 'flex:1;min-width:240px' }, el('strong', {}, c.title), ' ', el('span', { class: 'pill' }, c.kind), el('span', { class: 'pill' }, c.status),
+    detail.append(el('div', { class: 'bar', style: 'flex-wrap:wrap' }, el('div', { style: 'flex:1;min-width:240px' }, el('strong', {}, c.title), ' ', c.kind === 'chat' ? null : el('span', { class: 'pill' }, c.kind), el('span', { class: 'pill' }, c.status),
         el('div', { class: 'muted' }, linkify(c.members.join(' ')), c.tags.length ? ' · #' + c.tags.join(' #') : '', c.about.length ? [' · about ', linkify(c.about.join('; '))] : ''),
         c.agenda ? el('div', {}, el('span', { class: 'muted' }, 'Agenda: '), c.agenda) : null, c.summary ? el('div', {}, el('span', { class: 'muted' }, 'Outcome: '), linkify(c.summary)) : null),
       el('button', { onclick: async () => { const who = prompt('Handles to invite (comma separated)'); if (who) { await tool('conv_invite', { conversation: id, members: list(who) }).catch(e => alert(e.message)); route(); } } }, 'Invite'),
@@ -342,52 +426,115 @@ async function viewKb(slug) {
   } else detail.append(el('div', { class: 'muted' }, 'Pick an article, search, or write a new one.'));
 }
 
-// ── roles & logins ──
+// ── account + model picker: the account decides the runtime, and offers the models to choose from ──
+/** `fallback` says what leaving both on default comes to: { account, model, account_source, model_source }. */
+async function runtimePicker(accountName, modelName, fallback) {
+  const { accounts } = await api('accounts');
+  const runs = a => a ? (a.provider === 'codex' ? 'Codex' : 'Claude Code') : '';
+  const account = el('select', {}, el('option', { value: '' }, `Default: ${fallback.account || 'none'} (${fallback.account_source})`),
+    accounts.map(a => el('option', { value: a.name, selected: a.name === accountName }, `${a.name} · ${runs(a)}`)));
+  const id = 'models-' + Math.random().toString(36).slice(2), options = el('datalist', { id }), model = el('input', { value: modelName || '', list: id });
+  const says = el('div', { class: 'muted', style: 'font-size:12px;margin-top:3px' });
+  const sync = () => {
+    const chosen = accounts.find(x => x.name === account.value), a = chosen || accounts.find(x => x.name === fallback.account);
+    const models = a && a.usage ? a.usage.models : [];
+    options.replaceChildren(...models.map(m => el('option', { value: m.id }, m.name || m.id)));
+    // with another account picked, an inherited model no longer applies: the default is that account's own
+    const dflt = chosen ? { model: (chosen.usage && chosen.usage.default_model) || null, source: `${chosen.name}'s own default` } : { model: fallback.model, source: fallback.model_source };
+    model.placeholder = `Default: ${dflt.model || 'chosen by the account'} (${dflt.source})`;
+    says.textContent = `Will run in ${runs(a) || 'Claude Code'} on ${a ? a.name : 'the default account'}, model ${model.value.trim() || dflt.model || 'chosen by the account when it starts'}.`;
+  };
+  account.addEventListener('change', () => { model.value = ''; sync(); }); model.addEventListener('input', sync); sync();
+  return { account, model: el('span', {}, model, options), says, get modelValue() { return model.value.trim(); } };
+}
+
+// ── accounts ──
+async function viewAccounts(name) {
+  const { accounts, default: dflt } = await api('accounts');
+  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: '#/accounts/new' }, el('button', { class: 'primary' }, 'Register account')),
+      act('Check all now', async () => { await api('accounts/refresh', {}); route(); return ''; }, '')),
+    accounts.map(a => el('a', { class: 'row' + (a.name === name ? ' on' : ''), href: '#/accounts/' + a.name }, a.name + (a.name === dflt ? ' (default)' : ''),
+      el('div', { class: 'sub' }, `${a.provider === 'codex' ? 'Codex' : 'Claude Code'} · ${a.usage ? (a.usage.ok ? [a.usage.plan, a.usage.identity].filter(Boolean).join(' · ') || 'signed in' : a.usage.error || 'unavailable') : 'not checked yet'}`),
+      a.usage && a.usage.ok ? a.usage.windows.map(meter) : null)));
+  const detail = el('div', { class: 'detail', style: 'padding:18px 24px;overflow:auto' });
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Accounts'), el('div', { class: 'meta' }, 'The sign-ins agent sessions run under. Each account belongs to Claude Code or Codex, which decides the runtime; several can be signed in at once. Pick account and model per role, per person, or per spawned worker.')),
+    el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  if (!name) return detail.append(el('div', { class: 'muted' }, 'Pick an account to see its limits and how to sign it in, or register another.'));
+
+  const isNew = name === 'new', a = accounts.find(x => x.name === name) || { name: '', provider: 'claude', kind: 'config_dir', value: '', note: '' };
+  if (!isNew && !a.name) return detail.append(el('div', { class: 'err' }, 'No such account.'));
+  if (!isNew) {
+    const u = a.usage;
+    detail.append(el('div', { class: 'card' }, el('h1', {}, a.name), el('div', { class: 'muted' }, `${a.provider === 'codex' ? 'Codex' : 'Claude Code'} · ${{ default: 'this machine\'s own sign-in', config_dir: 'separate profile', api_key_env: 'API key from the environment' }[a.kind]}${a.checked_at ? ' · checked ' + ago(a.checked_at) : ''}`),
+      !u ? el('p', { class: 'muted' }, 'Not checked yet.') : !u.ok ? el('p', { class: 'err' }, u.error || 'Unavailable') : [
+        el('dl', {}, el('dt', {}, 'Signed in as'), el('dd', {}, u.identity || 'unknown'), el('dt', {}, 'Plan'), el('dd', {}, u.plan || 'unknown')),
+        u.windows.length ? el('div', { style: 'max-width:420px' }, u.windows.map(meter)) : el('p', { class: 'muted' }, u.note || 'No plan limits reported.'),
+        u.note && u.windows.length ? el('p', { class: 'muted' }, u.note) : null,
+        u.models.length ? el('p', { class: 'muted' }, 'Models: ' + u.models.map(m => m.id + (m.default ? ' (default)' : '')).join(', ')) : null],
+      el('div', { class: 'actions' }, act('Check now', async () => { await api('accounts/refresh', { name: a.name }); route(); return ''; }, ''))));
+    if (a.kind !== 'api_key_env') detail.append(el('h2', {}, u && u.ok ? 'To sign in as someone else' : 'Sign in'), el('div', { class: 'card' },
+      el('p', { class: 'muted', style: 'margin-top:0' }, a.kind === 'config_dir' ? `This account keeps its own sign-in in ${a.value}, apart from every other account. Run this once in a terminal${a.provider === 'claude' ? ', then type /login' : ''}; the harness never sees the password.` : `This account uses whatever ${a.provider === 'codex' ? 'Codex' : 'Claude Code'} is signed in to on this machine.${a.provider === 'claude' ? ' Run it and type /login to change that.' : ''}`),
+      el('code', { class: 'cmd' }, a.sign_in)));
+  }
+  const nameIn = el('input', { value: a.name, disabled: !isNew, placeholder: 'e.g. team-b' }), value = el('input', { value: a.kind === 'default' ? '' : a.value }), note = el('input', { value: a.note });
+  const provider = el('select', {}, [['claude', 'Claude Code (Anthropic)'], ['codex', 'Codex (OpenAI)']].map(([k, label]) => el('option', { value: k, selected: a.provider === k }, label)));
+  const kind = el('select', {}, [['config_dir', 'Its own sign-in, kept in a separate profile'], ['default', 'The sign-in this machine already has'], ['api_key_env', 'An API key held in an environment variable (Claude only)']].map(([k, label]) => el('option', { value: k, selected: a.kind === k }, label)));
+  const hint = el('div', { class: 'muted', style: 'margin-top:4px' }), valueField = field('Value', value);
+  const showHint = () => {
+    valueField.style.display = kind.value === 'default' ? 'none' : '';
+    valueField.firstChild.textContent = kind.value === 'api_key_env' ? 'Environment variable name' : 'Profile directory (leave empty and one is created)';
+    hint.textContent = { default: 'Nothing else to set.', config_dir: 'After saving you get the one command to sign this profile in. That is how several Anthropic or OpenAI accounts stay signed in side by side.', api_key_env: 'The NAME of a variable set where the host runs. The key itself is never stored here.' }[kind.value];
+  };
+  kind.addEventListener('change', showHint); showHint();
+  detail.append(el('h2', {}, isNew ? 'Register an account' : 'Settings'), el('div', { class: 'card' },
+    el('div', { class: 'grid2' }, field('Account name', nameIn), field('Runs in', provider), field('Sign-in', kind), valueField), hint, field('Note', note),
+    el('div', { class: 'actions' }, act('Save', async () => {
+        const r = await tool('account_define', { name: nameIn.value, provider: provider.value, kind: kind.value, value: value.value, note: note.value });
+        api('accounts/refresh', { name: r.name }).then(() => { refresh(); if (location.hash === '#/accounts/' + r.name) route(); }).catch(() => {});
+        if (isNew) location.hash = '#/accounts/' + r.name; else route(); return 'Saved';
+      }),
+      isNew ? null : act('Remove', async () => { if (!confirm('Remove this account? Roles and people using it fall back to the default. The profile directory and its sign-in are left on disk.')) return ''; await tool('account_delete', { name: a.name }); location.hash = '#/accounts'; refresh(); return ''; }, ''))));
+}
+
+// ── decisions asked of me ──
+async function viewDecisions() {
+  const draw = async () => { const d = await tool('decision_list'); body.replaceChildren(...(d.asked_of_you.length ? d.asked_of_you.map(r => decisionCard(r, true)) : [el('div', { class: 'empty' }, 'Nobody is waiting on you.')]),
+    d.asked_by_you.length ? [el('h2', {}, 'You are waiting on'), d.asked_by_you.map(r => decisionCard(r, false))] : null); };
+  const body = el('div', { class: 'body' });
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Decisions needed'), el('div', { class: 'meta' }, 'Each is someone stopped on a choice that is yours to make: pick an option or write your own answer. They are told at once.')), body);
+  await draw();
+}
+
+// ── roles ──
 async function viewRoles(slug, sub) {
-  const [positions, logins] = await Promise.all([api('positions'), tool('login_list')]);
+  const positions = await api('positions');
   const depth = p => { let d = 0; for (let x = p; x && x.reports_to && d < 20; x = positions.find(y => y.slug === x.reports_to)) d++; return d; };
   const ordered = []; const walk = parent => positions.filter(p => p.reports_to === parent).forEach(p => { ordered.push(p); walk(p.slug); }); walk('');
   const listEl = el('div', { class: 'list tree' }, el('div', { class: 'bar' }, el('a', { href: '#/roles/new' }, el('button', { class: 'primary' }, 'New role'))),
-    ordered.map(p => el('a', { href: '#/roles/' + p.slug, class: slug === p.slug && sub !== 'login' ? 'on' : '', style: `padding-left:${16 + depth(p) * 16}px` }, p.title,
-      el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, (p.kind === 'worker' ? 'worker pool · ' : '') + (p.occupants.map(h => '@' + h).join(' ') || 'vacant')))),
-    el('h2', { style: 'margin:18px 16px 6px' }, 'Logins'),
-    logins.map(l => el('a', { href: `#/roles/${l.name}/login`, class: slug === l.name && sub === 'login' ? 'on' : '' }, l.name, el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, l.kind))),
-    el('a', { href: '#/roles/new/login' }, '+ Add login'));
+    ordered.map(p => el('a', { href: '#/roles/' + p.slug, class: slug === p.slug ? 'on' : '', style: `padding-left:${16 + depth(p) * 16}px` }, p.title,
+      el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, (p.kind === 'worker' ? 'worker pool · ' : '') + (p.occupants.map(h => '@' + h).join(' ') || 'vacant')))));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Roles & logins'), el('div', { class: 'meta' }, 'Positions define the role an agent assumes: its prompt, reporting line, model and login.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Roles'), el('div', { class: 'meta' }, 'Positions define the role an agent assumes: its prompt, reporting line, and the account and model it runs on.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
 
-  if (sub === 'login') {
-    const l = logins.find(x => x.name === slug) || { name: '', kind: 'default', value: '', note: '' }, isNew = slug === 'new';
-    const name = el('input', { value: l.name, disabled: !isNew }), value = el('input', { value: l.value }), note = el('input', { value: l.note });
-    const kind = el('select', {}, [['default', 'This machine\'s own Claude sign-in'], ['config_dir', 'A separately signed-in profile directory'], ['api_key_env', 'An API key held in an environment variable']].map(([k, label]) => el('option', { value: k, selected: l.kind === k }, label)));
-    const hint = el('div', { class: 'muted', style: 'margin-top:4px' });
-    const showHint = () => { hint.textContent = { default: 'No value needed.', config_dir: 'Value: the directory of that profile (sign in there once with the Claude CLI).', api_key_env: 'Value: the NAME of the environment variable, set where the host runs. The key itself is never stored here.' }[kind.value]; };
-    kind.addEventListener('change', showHint); showHint();
-    return detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New login' : 'Login: ' + l.name), el('p', { class: 'muted' }, 'A login is a named reference to the credentials agent sessions run under. Assign it to a role, a person, or a single spawned worker.'),
-      el('div', { class: 'grid2' }, field('Name', name), field('Kind', kind)), field('Value', value), hint, field('Note', note),
-      el('div', { class: 'actions' }, act('Save', async () => { await tool('login_define', { name: name.value, kind: kind.value, value: value.value, note: note.value }); location.hash = `#/roles/${name.value.toLowerCase().replace(/[^a-z0-9]+/g, '-')}/login`; route(); return 'Saved'; }),
-        isNew ? null : act('Delete', async () => { if (!confirm('Delete this login? Roles and staff using it fall back to the host default.')) return ''; await tool('login_delete', { name: l.name }); location.hash = '#/roles'; return 'Deleted'; }, ''))));
-  }
   if (!slug) return detail.append(el('div', { class: 'muted' }, 'Pick a role to edit it, add people to it, or spawn workers into it.'));
 
-  const isNew = slug === 'new', p = positions.find(x => x.slug === slug) || { slug: '', title: '', description: '', role_prompt: '', kind: 'standing', model: '', login: '', reports_to: '', can_manage: false, occupants: [], context: [], past: 0 };
+  const isNew = slug === 'new', p = positions.find(x => x.slug === slug) || { slug: '', title: '', description: '', role_prompt: '', kind: 'standing', model: '', account: '', reports_to: '', can_manage: false, occupants: [], context: [], past: 0 };
   if (!isNew && !p.slug) return detail.append(el('div', { class: 'err' }, 'No such role.'));
+  const rt = await runtimePicker(p.account, p.model, isNew ? { account: (await api('accounts')).default, account_source: 'the default account', model: null, model_source: "the account's own default" } : { ...p.resolved, ...(p.account ? { account: (await api('accounts')).default, account_source: 'the default account' } : {}), ...(p.model ? { model: null, model_source: "the account's own default" } : {}) });
   const f = {
     slug: el('input', { value: p.slug, disabled: !isNew, placeholder: 'short-id' }), title: el('input', { value: p.title }),
     kind: el('select', {}, [['standing', 'Standing role (persistent)'], ['worker', 'Worker pool (temporary agents per task)']].map(([k, label]) => el('option', { value: k, selected: p.kind === k }, label))),
     reports_to: el('select', {}, el('option', { value: '' }, 'nobody (top of the chart)'), positions.filter(x => x.slug !== p.slug).map(x => el('option', { value: x.slug, selected: x.slug === p.reports_to }, x.title))),
     description: el('textarea', { value: p.description }), role_prompt: el('textarea', { value: p.role_prompt, style: 'min-height:220px' }),
-    model: el('input', { value: p.model, placeholder: 'host default, e.g. claude-opus-5-5' }),
-    login: el('select', {}, el('option', { value: '' }, 'host default'), logins.map(l => el('option', { value: l.name, selected: l.name === p.login }, l.name))),
     can_manage: el('input', { type: 'checkbox', checked: p.can_manage }),
     expertise: el('input', { value: (p.expertise || []).join(', '), placeholder: 'repos, subsystems, domains (comma separated)' }),
   };
   detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New role' : p.title),
-    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to), field('Default model', f.model), field('Default login', f.login)),
+    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to), field('Account', rt.account), field('Model', rt.model)), rt.says,
     field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
     el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
     el('div', { class: 'actions' }, act(isNew ? 'Create role' : 'Save', async () => {
-      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind: f.kind.value, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, model: f.model.value.trim(), login: f.login.value, can_manage: f.can_manage.checked, expertise: list(f.expertise.value) });
+      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind: f.kind.value, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, model: rt.modelValue, account: rt.account.value, can_manage: f.can_manage.checked, expertise: list(f.expertise.value) });
       if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'); else refresh(); return 'Saved. Applies to each agent from its next turn.';
     }))));
   if (isNew) return;
@@ -395,12 +542,12 @@ async function viewRoles(slug, sub) {
   detail.append(el('h2', {}, p.kind === 'worker' ? `In this pool now (${p.past} spawned in total)` : 'Seated in this role'),
     el('div', { class: 'card' }, p.occupants.length ? el('div', { class: 'chips' }, p.occupants.map(h => el('a', { class: 'chip', href: '#/team/' + h }, '@' + h))) : el('span', { class: 'muted' }, p.kind === 'worker' ? 'No workers running.' : 'Vacant.')));
   if (p.kind === 'worker') {
-    const brief = el('textarea', { placeholder: 'What this worker should do. If you name a ticket, the ticket is its brief and this is extra instruction.' }), ticket = el('input', { placeholder: 'T-12 (optional)' }), model = el('input', { placeholder: p.model || 'pool default' });
-    const login = el('select', {}, el('option', { value: '' }, 'pool default'), logins.map(l => el('option', { value: l.name }, l.name)));
+    const brief = el('textarea', { placeholder: 'What this worker should do. If you name a ticket, the ticket is its brief and this is extra instruction.' }), ticket = el('input', { placeholder: 'T-12 (optional)' });
+    const wr = await runtimePicker('', '', { ...p.resolved, account_source: p.account ? 'set on this pool' : 'the default account', model_source: p.model ? 'set on this pool' : p.resolved.model_source });
     detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, field('Brief', brief),
-      el('div', { class: 'grid2' }, field('Ticket to hand over', ticket), field('Model for this worker', model), field('Login for this worker', login)),
+      el('div', { class: 'grid2' }, field('Account', wr.account), field('Model', wr.model), field('Ticket to hand over', ticket)), wr.says,
       el('div', { class: 'actions' }, act('Spawn', async () => {
-        const r = await tool('worker_spawn', { position: p.slug, brief: brief.value || undefined, ticket: ticket.value.trim() || undefined, model: model.value.trim() || undefined, login: login.value || undefined });
+        const r = await tool('worker_spawn', { position: p.slug, brief: brief.value || undefined, ticket: ticket.value.trim() || undefined, model: wr.modelValue || undefined, account: wr.account.value || undefined });
         await refresh(); location.hash = '#/team/' + r.worker.slice(1) + '/session'; return 'Spawned ' + r.worker;
       }), el('span', { class: 'muted' }, 'The worker reports to you, runs in its own home directory, and leaves when it is done.'))));
   } else {

@@ -6,17 +6,20 @@ import { DB, DATA_DIR, ftsQuery, now } from './db.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
-  reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; login_id: number | null;
+  reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null;
 };
-export type Login = { id: number; name: string; provider: string; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string };
+export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null };
+export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
+/** Whether a model name belongs to a provider. Claude models are named claude-*; anything else is taken to be Codex's. */
+export const modelFits = (provider: string, model: string | null | undefined) => !model || (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
 export type Staff = {
   id: number; handle: string; name: string; kind: 'agent' | 'human';
-  manager_id: number | null; status: 'active' | 'retired'; persona: string | null; model: string | null; login_id: number | null;
+  manager_id: number | null; status: 'active' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
 };
 export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
-  end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; login_id: number | null;
+  end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
 };
 export type Ticket = {
   id: number; kind: string; project_id: number | null; milestone_id: number | null; parent_id: number | null;
@@ -57,7 +60,7 @@ const closed = (status: string) => status === 'done' || status === 'cancelled';
 
 export class Harness {
   db: DB;
-  constructor(db: DB = new DB()) { this.db = db; }
+  constructor(db: DB = new DB()) { this.db = db; this.ensureDefaultAccounts(); }
 
   // ───────────────────────────── references ─────────────────────────────
 
@@ -81,6 +84,7 @@ export class Harness {
       case 'conversation': return `C-${id}`;
       case 'vault': return `V-${id}`;
       case 'session': return `S-${id}`;
+      case 'request': return `D-${id}`;
       case 'kb_article': return 'kb:' + (this.db.get<{ slug: string }>('SELECT slug FROM kb_articles WHERE id=?', id)?.slug ?? id);
       case 'project': return 'P:' + (this.db.get<{ slug: string }>('SELECT slug FROM projects WHERE id=?', id)?.slug ?? id);
       default: return `${type}:${id}`;
@@ -121,67 +125,211 @@ export class Harness {
   /** Create or update a position. */
   definePosition(p: {
     slug: string; title?: string; description?: string; role_prompt?: string; reports_to?: string;
-    kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; login?: string; expertise?: string[];
+    kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[];
   }): Position {
     const existing = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', p.slug);
-    const loginId = p.login === undefined ? existing?.login_id ?? null : p.login ? this.login(p.login).id : null;
+    const accountId = p.account === undefined ? existing?.account_id ?? null : p.account ? this.account(p.account).id : null;
     const parent = p.reports_to === undefined ? existing?.reports_to ?? null : p.reports_to ? this.position(p.reports_to).id : null;
     if (!existing) {
       if (!p.title) fail('A new position needs a title');
-      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,login_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, loginId, now());
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, now());
       if (p.expertise) this.setTags('position', this.position(slugify(p.slug)).id, p.expertise);
       return this.position(slugify(p.slug));
     }
-    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, login_id=? WHERE id=?',
+    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=? WHERE id=?',
       p.title ?? existing.title, p.description ?? existing.description, p.role_prompt ?? existing.role_prompt, parent, p.kind ?? existing.kind,
-      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, loginId, existing.id);
+      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, existing.id);
     if (p.expertise) this.setTags('position', existing.id, p.expertise);
     return this.position(existing.id);
   }
 
-  // ── logins and models ──
+  // ── accounts and models ──
 
-  login(ref: string | number): Login {
-    const l = typeof ref === 'number' ? this.db.get<Login>('SELECT * FROM logins WHERE id=?', ref) : this.db.get<Login>('SELECT * FROM logins WHERE name=?', ref);
-    return l ?? fail(`No such login: ${ref}. See login_list.`);
+  account(ref: string | number): Account {
+    const l = typeof ref === 'number' ? this.db.get<Account>('SELECT * FROM accounts WHERE id=?', ref) : this.db.get<Account>('SELECT * FROM accounts WHERE name=?', ref);
+    return l ?? fail(`No such account: ${ref}. See account_list.`);
   }
 
-  logins(): Login[] { return this.db.all<Login>('SELECT * FROM logins ORDER BY name'); }
+  accounts(): Account[] { return this.db.all<Account>('SELECT * FROM accounts ORDER BY name'); }
 
-  /** Create or update a login. `value` is a profile directory (config_dir) or the name of an environment variable (api_key_env), never a secret. */
-  defineLogin(p: { name: string; kind?: Login['kind']; value?: string; note?: string; provider?: string }): Login {
-    const name = slugify(p.name), existing = this.db.get<Login>('SELECT * FROM logins WHERE name=?', name);
-    const kind = p.kind ?? existing?.kind ?? 'default', value = (p.value ?? existing?.value ?? '').trim();
-    if (kind !== 'default' && !value) fail(kind === 'config_dir' ? 'A config_dir login needs the profile directory as its value' : 'An api_key_env login needs the NAME of the environment variable as its value');
-    if (kind === 'api_key_env' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) fail('For api_key_env, give the NAME of an environment variable (e.g. ANTHROPIC_API_KEY_TEAM_B), not the key itself. Keys are never stored in the harness.');
-    if (existing) this.db.run('UPDATE logins SET kind=?, value=?, note=?, provider=? WHERE id=?', kind, value, p.note ?? existing.note, p.provider ?? existing.provider, existing.id);
-    else this.db.run('INSERT INTO logins (name,provider,kind,value,note,created_at) VALUES (?,?,?,?,?,?)', name, p.provider ?? 'claude', kind, value, p.note ?? '', now());
-    return this.login(name);
+  /**
+   * Create or update an account. `value` is a profile directory (config_dir) or the name of an environment variable (api_key_env),
+   * never a secret. A config_dir account with no directory gets one under the data directory, to be signed in to once by a person.
+   */
+  defineAccount(p: { name: string; kind?: Account['kind']; value?: string; note?: string; provider?: string }): Account {
+    const name = slugify(p.name), existing = this.db.get<Account>('SELECT * FROM accounts WHERE name=?', name);
+    const provider = p.provider ?? existing?.provider ?? 'claude';
+    if (provider !== 'claude' && provider !== 'codex') fail('provider is "claude" or "codex"');
+    const kind = p.kind ?? existing?.kind ?? 'default';
+    let value = (p.value ?? (existing?.kind === kind ? existing.value : '')).trim();
+    if (kind === 'default') value = '';
+    if (kind === 'config_dir' && !value) value = join(DATA_DIR, 'accounts', name);
+    if (kind === 'api_key_env') {
+      if (provider === 'codex') fail('Codex accounts are a sign-in: use kind "default" or "config_dir". To use an API key, sign that profile in with it using the Codex CLI.');
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) fail('For api_key_env, give the NAME of an environment variable (e.g. ANTHROPIC_API_KEY_TEAM_B), not the key itself. Keys are never stored in the harness.');
+    }
+    if (kind === 'config_dir') mkdirSync(value, { recursive: true });
+    if (existing) this.db.run('UPDATE accounts SET kind=?, value=?, note=?, provider=?, usage_json=CASE WHEN kind=? AND value=? AND provider=? THEN usage_json ELSE NULL END WHERE id=?',
+      kind, value, p.note ?? existing.note, provider, kind, value, provider, existing.id);
+    else this.db.run('INSERT INTO accounts (name,provider,kind,value,note,created_at) VALUES (?,?,?,?,?,?)', name, provider, kind, value, p.note ?? '', now());
+    return this.account(name);
   }
 
-  deleteLogin(name: string) {
-    const l = this.login(name);
-    this.db.run('UPDATE positions SET login_id=NULL WHERE login_id=?', l.id);
-    this.db.run('UPDATE staff SET login_id=NULL WHERE login_id=?', l.id);
-    this.db.run('DELETE FROM logins WHERE id=?', l.id);
+  /** The account sessions use when nothing names one: HARNESS_ACCOUNT, else this machine's Claude sign-in. */
+  defaultAccount(): Account | null {
+    const named = process.env.HARNESS_ACCOUNT;
+    return (named ? this.db.get<Account>('SELECT * FROM accounts WHERE name=?', named) : undefined)
+      ?? this.db.get<Account>(`SELECT * FROM accounts WHERE provider='claude' AND kind='default' ORDER BY id LIMIT 1`) ?? null;
   }
 
-  /** Per-person overrides of the position's model and login, plus name/persona. Empty string clears an override. */
-  setStaff(handle: string, patch: { model?: string; login?: string; persona?: string; name?: string; expertise?: string[] }): Staff {
+  /** Every installation starts with the machine's own Claude and Codex sign-ins registered. */
+  ensureDefaultAccounts() {
+    for (const provider of ['claude', 'codex'])
+      if (!this.db.get(`SELECT 1 FROM accounts WHERE provider=? AND kind='default'`, provider) && !this.db.get('SELECT 1 FROM accounts WHERE name=?', provider))
+        this.db.run('INSERT INTO accounts (name,provider,kind,value,note,created_at) VALUES (?,?,?,?,?,?)', provider, provider, 'default', '', `This machine's own ${provider === 'claude' ? 'Claude' : 'Codex'} sign-in`, now());
+  }
+
+  setAccountUsage(id: number, usage: unknown) { this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify(usage), now(), id); }
+
+  /** An account as shown to people and agents: where it points, how to sign it in, and its last usage reading. */
+  accountView(a: Account) {
+    const cli = a.provider === 'codex' ? 'codex login' : 'claude', variable = a.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
+    return {
+      name: a.name, provider: a.provider, kind: a.kind, value: a.value, note: a.note,
+      sign_in: a.kind === 'config_dir' ? `$env:${variable}='${a.value}'; ${cli}` : a.kind === 'default' ? cli : `set ${a.value} where the host runs`,
+      usage: a.usage_json ? JSON.parse(a.usage_json) as { ok: boolean; windows: { label: string; used_pct: number | null; resets_at: string | null }[]; models: { id: string; name?: string; default?: boolean }[]; [k: string]: unknown } : null,
+    };
+  }
+
+  deleteAccount(name: string) {
+    const l = this.account(name);
+    this.db.run('UPDATE positions SET account_id=NULL WHERE account_id=?', l.id);
+    this.db.run('UPDATE staff SET account_id=NULL WHERE account_id=?', l.id);
+    this.db.run('DELETE FROM accounts WHERE id=?', l.id);
+  }
+
+  /** Per-person overrides of the position's model and account, plus name/persona. Empty string clears an override. */
+  setStaff(handle: string, patch: { model?: string; account?: string; persona?: string; name?: string; expertise?: string[] }): Staff {
     const s = this.staff(handle);
     if (patch.expertise) this.setTags('staff', s.id, patch.expertise);
-    this.db.run('UPDATE staff SET model=?, login_id=?, persona=?, name=? WHERE id=?',
-      patch.model === undefined ? s.model : patch.model || null, patch.login === undefined ? s.login_id : patch.login ? this.login(patch.login).id : null,
+    this.db.run('UPDATE staff SET model=?, account_id=?, persona=?, name=? WHERE id=?',
+      patch.model === undefined ? s.model : patch.model || null, patch.account === undefined ? s.account_id : patch.account ? this.account(patch.account).id : null,
       patch.persona === undefined ? s.persona : patch.persona || null, patch.name || s.name, s.id);
     return this.staff(s.id);
   }
 
   /** What a staff member's next session would run with: their own setting, else their position's, else the host default. */
-  runtimeFor(s: Staff, position?: Position): { model: string | null; login: Login | null } {
+  runtimeFor(s: Staff, position?: Position): { model: string | null; account: Account | null; provider: 'claude' | 'codex' } {
     const pos = position ?? this.seatsOf(s.id)[0];
-    const loginId = s.login_id ?? pos?.login_id ?? null;
-    return { model: s.model ?? pos?.model ?? null, login: loginId ? this.login(loginId) : null };
+    const accountId = s.account_id ?? pos?.account_id ?? null;
+    const account = accountId ? this.account(accountId) : null, provider = (account ?? this.defaultAccount())?.provider ?? 'claude';
+    // the account decides the runtime; a model inherited from elsewhere that belongs to the other provider is dropped
+    const model = [s.model, pos?.model].find(m => m && modelFits(provider, m)) ?? null;
+    return { model, account, provider };
+  }
+
+  /**
+   * What "default" comes to, in words: which account and model a person (or a role, or a fresh worker in a role) would run on
+   * and where each comes from. A model nobody set is the account's own default, named when the account has told us what that is.
+   */
+  explainRuntime(s?: Staff, position?: Position) {
+    const pos = position ?? (s ? this.seatsOf(s.id)[0] : undefined);
+    const own = s?.account_id ? this.account(s.account_id) : null, fromRole = !own && pos?.account_id ? this.account(pos.account_id) : null;
+    const account = own ?? fromRole ?? this.defaultAccount(), provider = account?.provider ?? 'claude';
+    const personModel = s?.model && modelFits(provider, s.model) ? s.model : null, roleModel = !personModel && pos?.model && modelFits(provider, pos.model) ? pos.model : null;
+    const hostModel = provider === 'codex' ? process.env.HARNESS_CODEX_MODEL : process.env.HARNESS_MODEL;
+    const accountDefault = account?.usage_json ? (JSON.parse(account.usage_json) as { default_model?: string }).default_model : undefined;
+    return {
+      account: account?.name ?? null, provider,
+      account_source: own ? 'set on this person' : fromRole ? `from the ${pos!.title} role` : 'the default account',
+      model: personModel ?? roleModel ?? hostModel ?? accountDefault ?? null,
+      model_source: personModel ? 'set on this person' : roleModel ? `from the ${pos!.title} role` : hostModel ? 'set for the whole host' : `${account?.name ?? 'the account'}'s own default`,
+    };
+  }
+
+  // ───────────────────────────── decisions asked of someone ─────────────────────────────
+
+  private titleOf(type: string, id: number): string {
+    const table = ({ ticket: 'tickets', conversation: 'conversations', kb_article: 'kb_articles', vault: 'vault', project: 'projects' } as Record<string, string>)[type];
+    if (!table) return '';
+    const row = this.db.get<Record<string, string>>(`SELECT * FROM ${table} WHERE id=?`, id);
+    return row?.title ?? row?.name ?? '';
+  }
+
+  request(id: number): Request { return this.db.get<Request>('SELECT * FROM requests WHERE id=?', id) ?? fail(`No such request: D-${id}`); }
+
+  /**
+   * Ask one person for a decision. The reader has none of the asker's context, so it reads top-down: what the asker is
+   * working on, the context that led to the question, the one question, and a few options. The answer comes back as a notice.
+   */
+  askDecision(p: { by: number; to?: string; working_on: string; why_yours: string; refs?: string[]; situation: string; question: string; options: string[]; ticket_id?: number; session_id?: number }) {
+    return this.db.tx(() => {
+      const me = this.staff(p.by);
+      const target = !p.to || p.to === 'manager' ? this.managersOf(me)[0] ?? this.nearestHuman(me) : p.to === 'human' ? this.nearestHuman(me) : this.staff(p.to);
+      if (!target || target.id === me.id) return fail('Nobody to ask: no manager or human found. Name someone with `to` (see staff_list).');
+      const options = p.options.map(o => terse(o, 300, 'Option')).filter(Boolean);
+      const context = p.situation.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+      if (!context) fail('Context cannot be empty');
+      if (context.length > 2500) fail(`Context is too long (max 2500 chars, got ${context.length}). Put the detail in a KB article or the ticket and list it under refs.`);
+      const refs = (p.refs ?? []).map(r => this.refString(this.resolveRef(r)));
+      if (options.length < 2 || options.length > 4) fail('Give two to four options. "Something else" is always offered, so do not add it.');
+      const ticketId = p.ticket_id ?? (p.session_id ? this.session(p.session_id).ticket_id : null) ?? undefined;
+      const workingOn = terse(p.working_on, 300, 'working_on');
+      if (workingOn.length < 15) fail('working_on is too thin. In one or two sentences say what you are working on and for whom: the reader has not seen your session.');
+      const id = this.db.insert('INSERT INTO requests (asker_id,to_id,session_id,ticket_id,working_on,why_yours,refs,situation,question,options,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+        me.id, target.id, p.session_id ?? null, ticketId ?? null, workingOn, terse(p.why_yours, 300, 'why_yours'), JSON.stringify(refs), context, terse(p.question, LINE, 'Question'), JSON.stringify(options), now());
+      // Every request has its own recorded side-chat: the decider can ask questions there before choosing, and the opening message is the request itself.
+      const convId = this.openConversation({
+        by: me.id, kind: 'decision', title: `Decision D-${id}: ${excerpt(p.question, 110)}`, members: [target.handle], tags: ['decision'], urgent: true,
+        about: ticketId ? [`T-${ticketId}`] : [],
+        message: `I need a decision from you (D-${id}).\n\nWorking on: ${workingOn}\nWhy it is yours: ${p.why_yours.trim()}\n\n${context}\n\nQuestion: ${p.question.trim()}\n${options.map((o, i) => `${'abcd'[i]}) ${o}`).join('\n')}\n\nAsk me anything here first. To decide, use decision_answer with D-${id}.`,
+      });
+      this.db.run('UPDATE requests SET conversation_id=? WHERE id=?', convId, id);
+      this.emit({ type: 'decision.requested', entity: ['request', id], actor: me.id, urgent: true,
+        summary: `@${me.handle} needs a decision (D-${id}${ticketId ? `, T-${ticketId}` : ''}). Working on: ${workingOn} Context: ${excerpt(context, 400)} Question: ${p.question} Options: ${options.map((o, i) => `${'abcd'[i]}) ${o}`).join('  ')}. Answer with decision_answer.` });
+      return { request: `D-${id}`, asked: '@' + target.handle, side_chat: `C-${convId}`, note: `The decider may ask you questions in C-${convId} before choosing: answer them there, briefly. The decision itself arrives as a notice. Carry on with anything that does not depend on it, otherwise end your turn and wait.` };
+    });
+  }
+
+  answerDecision(p: { by: number; id: number; choice?: string; answer?: string }) {
+    return this.db.tx(() => {
+      const r = this.request(p.id), me = this.staff(p.by);
+      if (r.status !== 'open') fail(`D-${r.id} is already ${r.status}.`);
+      if (r.to_id !== me.id && !this.canManage(me)) fail(`D-${r.id} was asked of @${this.staff(r.to_id).handle}, not you.`);
+      const options = JSON.parse(r.options) as string[], i = p.choice ? 'abcd'.indexOf(p.choice.trim().toLowerCase()[0]) : -1;
+      if (p.choice && (i < 0 || i >= options.length)) fail(`No option "${p.choice}". Options: ${options.map((o, n) => `${'abcd'[n]}) ${o}`).join('  ')}`);
+      const text = [i >= 0 ? `${'abcd'[i]}) ${options[i]}` : '', (p.answer ?? '').trim()].filter(Boolean).join('. ');
+      if (!text) fail('Pick an option, write an answer, or both.');
+      this.db.run(`UPDATE requests SET status='answered', answer=?, answered_by=?, answered_at=? WHERE id=?`, terse(text, 600, 'Answer'), me.id, now(), r.id);
+      if (r.conversation_id) this.concludeConversation(r.conversation_id, me.id, excerpt(`Decided: ${text}`, 300));
+      this.emit({ type: 'decision.answered', entity: ['request', r.id], actor: me.id, urgent: true, notify: [r.asker_id],
+        summary: `@${me.handle} decided D-${r.id} ("${excerpt(r.question, 80)}"): ${text}` });
+      if (r.ticket_id) this.noteTicket(r.ticket_id, me.id, excerpt(`Decided D-${r.id}: ${text}`, 230));
+      return `D-${r.id} answered`;
+    });
+  }
+
+  withdrawDecision(by: number, id: number) {
+    const r = this.request(id);
+    if (r.asker_id !== by) fail('Only the person who asked can withdraw a request.');
+    this.db.run(`UPDATE requests SET status='withdrawn', answered_at=? WHERE id=? AND status='open'`, now(), id);
+    return `D-${id} withdrawn`;
+  }
+
+  requestView(r: Request) {
+    const asker = this.staff(r.asker_id), t = r.ticket_id ? this.ticket(r.ticket_id) : null;
+    return { id: `D-${r.id}`, from: '@' + asker.handle, from_name: asker.name, from_role: this.seatsOf(asker.id).map(p => p.title).join(', '), from_kind: asker.kind,
+      from_does: this.seatsOf(asker.id).map(p => p.description).filter(Boolean).join(' '), from_reports_to: this.managersOf(asker).map(m => '@' + m.handle),
+      why_yours: r.why_yours, side_chat: r.conversation_id ? `C-${r.conversation_id}` : null, to: '@' + this.staff(r.to_id).handle,
+      ticket: t ? `T-${t.id}` : null, ticket_title: t?.title ?? null, ticket_now: t?.now ?? null,
+      working_on: r.working_on, context: r.situation,
+      refs: (JSON.parse(r.refs || '[]') as string[]).map(ref => { const [type, id] = this.resolveRef(ref); return { ref, title: this.titleOf(type, id) }; }), question: r.question, options: JSON.parse(r.options) as string[], status: r.status, answer: r.answer, asked_at: r.created_at };
+  }
+
+  requests(f: { to?: number; asker?: number; open_only?: boolean } = {}) {
+    return this.db.all<Request>(`SELECT * FROM requests WHERE (? IS NULL OR to_id=?) AND (? IS NULL OR asker_id=?) AND (?=0 OR status='open') ORDER BY id DESC LIMIT 50`,
+      f.to ?? null, f.to ?? null, f.asker ?? null, f.asker ?? null, f.open_only === false ? 0 : 1).map(r => this.requestView(r));
   }
 
   staff(ref: string | number): Staff {
@@ -274,7 +422,7 @@ export class Harness {
     return {
       handle: '@' + s.handle, name: s.name, kind: s.kind, status: s.status,
       positions: this.seatsOf(s.id).map(p => `${p.title} (${p.slug})`),
-      ...(s.kind === 'agent' ? (r => ({ model: r.model ?? '(host default)', login: r.login?.name ?? '(host default)' }))(this.runtimeFor(s)) : {}),
+      ...(s.kind === 'agent' ? (r => ({ model: r.model ?? '(host default)', account: r.account?.name ?? '(host default)' }))(this.runtimeFor(s)) : {}),
       reports_to: this.managersOf(s).map(m => '@' + m.handle),
       expertise: [...new Set([...this.tagsOf('staff', s.id), ...this.seatsOf(s.id).flatMap(p => this.tagsOf('position', p.id))])],
       session: sess ? `S-${sess.id} ${sess.status}` : null,
@@ -459,14 +607,15 @@ export class Harness {
   }
 
   openConversation(p: {
-    by: number; title?: string; agenda?: string; kind?: 'dm' | 'group' | 'conference' | 'escalation'; members: string[];
+    by: number; title?: string; agenda?: string; kind?: 'chat' | 'escalation' | 'decision'; members: string[];
     message?: string; tags?: string[]; about?: string[]; urgent?: boolean;
   }): number {
     return this.db.tx(() => {
       const others = [...new Set(p.members.map(h => this.staff(h).id))].filter(id => id !== p.by);
       if (!others.length) fail('A conversation needs at least one other member');
-      const kind = p.kind ?? (others.length === 1 ? 'dm' : 'group');
-      const title = p.title ?? (kind === 'dm' ? `@${this.staff(p.by).handle} ↔ @${this.staff(others[0]).handle}` : fail('Group conversations need a title'));
+      const kind = p.kind ?? 'chat';
+      // untitled chats are named after the people in them
+      const title = p.title?.trim() || (others.length === 1 ? `@${this.staff(p.by).handle} ↔ @${this.staff(others[0]).handle}` : [p.by, ...others].map(id => '@' + this.staff(id).handle).join(', '));
       const id = this.db.insert('INSERT INTO conversations (title,agenda,kind,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?)',
         title, p.agenda ?? '', kind, p.by, now(), now());
       for (const m of [p.by, ...others]) this.joinConv(id, m);
@@ -492,7 +641,7 @@ export class Harness {
       this.emit({
         type: 'message.posted', entity: ['conversation', convId], actor: authorId, urgent, tags: this.tagsOf('conversation', convId),
         notify: [...this.members(convId).map(m => m.id), ...mentioned],
-        summary: `@${this.staff(authorId).handle} in C-${convId} "${c.title}" (${c.kind}): ${excerpt(body, 700)}`,
+        summary: `@${this.staff(authorId).handle} in C-${convId} "${c.title}": ${excerpt(body, 700)}`,
       });
       return id;
     });
@@ -503,7 +652,7 @@ export class Harness {
     const added = handles.map(h => this.staff(h)).filter(s => !this.db.get('SELECT 1 FROM conversation_members WHERE conversation_id=? AND staff_id=?', convId, s.id));
     for (const s of added) this.joinConv(convId, s.id);
     if (added.length) this.emit({ type: 'conversation.invited', entity: ['conversation', convId], actor: by, notify: added.map(s => s.id),
-      summary: `@${this.staff(by).handle} invited you to C-${convId} "${c.title}" (${c.kind}). Catch up with conv_read.` });
+      summary: `@${this.staff(by).handle} invited you to C-${convId} "${c.title}". Catch up with conv_read.` });
     return added.map(s => '@' + s.handle);
   }
 
@@ -1022,8 +1171,8 @@ export class Harness {
     if (s.kind !== 'agent') fail(`@${s.handle} is a human; message them in a conversation instead.`);
     const live = this.activeSession(staffId);
     if (live) {
-      if (live.status === 'running') fail(`S-${live.id} is mid-turn; message @${s.handle} instead and it is delivered when the turn ends.`);
-      this.db.run(`UPDATE sessions SET status='queued', prompt=?, updated_at=? WHERE id=?`, live.status === 'queued' && live.prompt ? `${live.prompt}\n\n${prompt}` : prompt, now(), live.id);
+      // a running session keeps running: the prompt waits on it and is delivered as its next turn
+      this.db.run(`UPDATE sessions SET status=CASE WHEN status='running' THEN 'running' ELSE 'queued' END, prompt=?, updated_at=? WHERE id=?`, live.prompt ? `${live.prompt}\n\n${prompt}` : prompt, now(), live.id);
       return live.id;
     }
     const pos = opts.position ? this.position(opts.position) : this.seatsOf(staffId)[0];
@@ -1032,7 +1181,7 @@ export class Harness {
   }
 
   /** Create a temporary worker in a worker-pool position, hand it a ticket and/or brief, and queue its session. */
-  spawnWorker(p: { by: number; position: string; ticket_id?: number; brief?: string; model?: string; login?: string }) {
+  spawnWorker(p: { by: number; position: string; ticket_id?: number; brief?: string; model?: string; account?: string }) {
     return this.db.tx(() => {
       const boss = this.staff(p.by), pos = this.position(p.position);
       if (!this.canManage(boss)) fail('Your position is not allowed to spawn workers. Ask your manager.');
@@ -1040,7 +1189,7 @@ export class Harness {
       let n = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM seats WHERE position_id=?', pos.id)!.n + 1;
       while (this.db.get('SELECT 1 FROM staff WHERE handle=?', `${pos.slug}-${n}`)) n++;
       const worker = this.hire({ handle: `${pos.slug}-${n}`, name: `${pos.title} #${n}`, kind: 'agent', position: pos.slug, manager: boss.handle, by: p.by });
-      if (p.model || p.login) this.setStaff(worker.handle, { model: p.model, login: p.login });
+      if (p.model || p.account) this.setStaff(worker.handle, { model: p.model, account: p.account });
       let prompt = p.brief ?? '';
       if (p.ticket_id) {
         this.updateTicket(p.ticket_id, p.by, { assignee: worker.handle });

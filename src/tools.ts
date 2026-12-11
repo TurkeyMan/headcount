@@ -38,7 +38,7 @@ tool('position_define', 'Create or update a position (role). Requires management
   role_prompt: z.string().optional().describe('Standing instructions given to any agent occupying this position'),
   reports_to: z.string().optional().describe('Slug of the position this one reports to'), kind: z.enum(['standing', 'worker']).optional(),
   model: z.string().optional().describe('Default model for agents in this position, e.g. claude-opus-5-5. "" clears it.'),
-  login: z.string().optional().describe('Default login for agents in this position (see login_list). "" clears it.'), can_manage: z.boolean().optional(),
+  account: z.string().optional().describe('Default account for agents in this position (see account_list). "" clears it.'), can_manage: z.boolean().optional(),
   expertise: z.array(z.string()).optional().describe('Topics this role is the authority on (repos, subsystems, domains), so others can find its occupants with who_knows'),
 }, (c, a) => { requireManager(c); const p = c.h.definePosition(a); return `Position ${p.slug} "${p.title}" saved`; });
 tool('staff_hire', 'Add a standing staff member (agent or human) and seat them in a position. Requires management rights. For temporary task workers use worker_spawn.', {
@@ -55,17 +55,18 @@ tool('seat_assign', 'Seat an existing staff member in a position, or end their s
   return `@${s.handle} seated in ${a.position}${a.until ? ` until ${a.until}` : ''}`;
 });
 
-tool('staff_set', 'Change a staff member\'s own settings: model and login (overriding their position\'s defaults; "" clears the override), persona, or name. Takes effect from their next session. Requires management rights.', {
-  handle: z.string(), model: z.string().optional(), login: z.string().optional(), persona: z.string().optional(), name: z.string().optional(),
+tool('staff_set', 'Change a staff member\'s own settings: model and account (overriding their position\'s defaults; "" clears the override), persona, or name. Takes effect from their next session. Requires management rights.', {
+  handle: z.string(), model: z.string().optional(), account: z.string().optional(), persona: z.string().optional(), name: z.string().optional(),
   expertise: z.array(z.string()).optional().describe('Topics this person holds context on'),
 }, (c, a) => { requireManager(c); return c.h.describeStaff(c.h.setStaff(a.handle, a)); });
-tool('login_list', 'The logins agent sessions can run under. A login is a named reference to credentials; secrets are never stored or shown.', {},
-  c => c.h.logins().map(l => ({ name: l.name, provider: l.provider, kind: l.kind, value: l.value, note: l.note })));
-tool('login_define', 'Create or update a login. kind "default": this machine\'s own Claude sign-in. kind "config_dir": value is a directory holding a separately signed-in Claude profile. kind "api_key_env": value is the NAME of an environment variable, set where the host runs, that holds an API key. Never put a key itself here. Requires management rights.', {
-  name: z.string(), kind: z.enum(['default', 'config_dir', 'api_key_env']).optional(), value: z.string().optional(), note: z.string().optional(),
-}, (c, a) => { requireManager(c); const l = c.h.defineLogin(a); return `Login ${l.name} saved (${l.kind})`; });
-tool('login_delete', 'Remove a login. Positions and staff that used it fall back to the host default. Requires management rights.', { name: z.string() },
-  (c, a) => { requireManager(c); c.h.deleteLogin(a.name); return 'Deleted'; });
+tool('account_list', 'The accounts agent sessions can run under, each with its provider (claude or codex), the models it offers and its current usage limits. An account is a named sign-in; secrets are never stored or shown.', {},
+  c => c.h.accounts().map(a => { const v = c.h.accountView(a); return { name: v.name, provider: v.provider, kind: v.kind, note: v.note, signed_in: v.usage?.ok ?? null,
+    limits: v.usage?.windows.map(w => `${w.label} ${w.used_pct ?? '?'}% used`) ?? [], models: v.usage?.models.map(m => m.id) ?? [] }; }));
+tool('account_define', 'Register or update an account. provider "claude" or "codex" decides which agent runtime its sessions use. kind "default": the sign-in this machine already has for that provider. kind "config_dir": a separate profile directory (left empty, the harness creates one) that a person signs in to once. kind "api_key_env" (claude only): value is the NAME of an environment variable, set where the host runs, that holds an API key. Never put a key itself here. Requires management rights.', {
+  name: z.string(), provider: z.enum(['claude', 'codex']).optional(), kind: z.enum(['default', 'config_dir', 'api_key_env']).optional(), value: z.string().optional(), note: z.string().optional(),
+}, (c, a) => { requireManager(c); return c.h.accountView(c.h.defineAccount(a)); });
+tool('account_delete', 'Remove an account. Positions and staff that used it fall back to the host default. Requires management rights.', { name: z.string() },
+  (c, a) => { requireManager(c); c.h.deleteAccount(a.name); return 'Deleted'; });
 
 // ── side-context ──
 tool('context_set', 'Pin a short note in side-context: state that should outlive this session but is not company knowledge (current focus, commitments, pointers to tickets/articles). scope "me" is private to you; a position slug is shared with everyone seated there. It is shown to you at the start of every session, so keep it small and current.', {
@@ -76,9 +77,9 @@ tool('context_delete', 'Remove a side-context note that is no longer true or nee
 
 // ── conversations ──
 tool('conv_open', 'Open a recorded conversation with one or more staff (agents or humans). Use for anything that needs a reply or a decision. For a topic you have discussed before, prefer conv_post on the earlier conversation (find it with search or conv_list) so the context stays together; open a new one when the subject is new. Give group discussions a clear title, an agenda and tags so they are discoverable later.', {
-  members: handles('Handles of the other participants'), title: z.string().optional().describe('Required for more than one other member'),
+  members: handles('Handles of the other participants'), title: z.string().optional().describe('Optional; an untitled chat is named after the people in it'),
   agenda: z.string().optional().describe('What this conversation is meant to settle'), message: z.string().optional().describe('Opening message'),
-  kind: z.enum(['dm', 'group', 'conference']).optional(), tags, about: z.array(z.string()).optional().describe('References this concerns, e.g. ["T-12","kb:deploy-process"]'),
+  tags, about: z.array(z.string()).optional().describe('References this concerns, e.g. ["T-12","kb:deploy-process"]'),
   urgent: z.boolean().optional(),
 }, (c, a) => `Opened C-${c.h.openConversation({ ...a, by: c.staffId })}`);
 tool('conv_post', 'Post a message to a conversation. Members are notified. @handle mentions notify that person even if they are not a member. Posting to a concluded conversation reopens it.', {
@@ -88,7 +89,7 @@ tool('conv_read', 'Read a conversation transcript (any conversation, including o
   conversation: id('e.g. C-5'), limit: z.number().optional(), before_id: z.number().optional(), after_id: z.number().optional(),
 }, (c, a) => c.h.readConversation(parseId(a.conversation), c.staffId, a));
 tool('conv_list', 'List conversations, most recently active first. Defaults to the ones you are in.', {
-  mine: z.boolean().optional().describe('Default true; false lists the whole organisation'), kind: z.enum(['dm', 'group', 'conference', 'escalation']).optional(),
+  mine: z.boolean().optional().describe('Default true; false lists the whole organisation'), kind: z.enum(['chat', 'escalation', 'decision']).optional(),
   status: z.enum(['open', 'concluded']).optional(), tags, limit: z.number().optional(),
 }, (c, a) => c.h.listConversations({ ...a, member: a.mine === false ? undefined : c.staffId }));
 tool('conv_invite', 'Bring more staff (agents or humans) into a conversation.', { conversation: id('e.g. C-5'), members: handles('Handles to invite') },
@@ -199,8 +200,24 @@ tool('worker_spawn', 'Spawn a temporary worker agent from a worker-pool position
   position: z.string().describe('Worker-pool position slug (see org_chart)'), ticket: id('Ticket to hand over, e.g. T-12').optional(),
   brief: z.string().optional().describe('Extra instructions beyond the ticket, or the whole task if there is no ticket'),
   model: z.string().optional().describe('Model for this worker, overriding the pool default (e.g. a stronger model for a hard ticket)'),
-  login: z.string().optional().describe('Login for this worker, overriding the pool default'),
-}, (c, a) => c.h.spawnWorker({ by: c.staffId, position: a.position, ticket_id: a.ticket ? parseId(a.ticket) : undefined, brief: a.brief, model: a.model, login: a.login }));
+  account: z.string().optional().describe('Account for this worker (see account_list), overriding the pool default. The account decides the runtime, so pick a model that account offers'),
+}, (c, a) => c.h.spawnWorker({ by: c.staffId, position: a.position, ticket_id: a.ticket ? parseId(a.ticket) : undefined, brief: a.brief, model: a.model, account: a.account }));
+tool('ask_decision', 'Ask one person for a decision you need before you can go on. Use this, not a chat message, whenever you are stopped on a choice that is theirs to make: it shows them a card and marks you as waiting on them. The reader has not seen your session and may not know what you are doing, so the card must stand on its own: what you are working on, why the decision is theirs and not yours, the context they need to decide well, the question, the options. If you are asking, the choice is not trivial, so give real substance in the context: facts, constraints and the trade-off, not a restatement of the question. Do not ask for decisions that are within your own remit. The answer arrives as a notice. For an open-ended problem or something that needs discussion, use escalate instead.', {
+  working_on: z.string().describe('A brief of your session for someone who has not seen it, in one or two sentences: the task you are on, for whom, and how far along it is'),
+  context: z.string().describe('Everything the decider needs in order to choose without opening your session. For a simple choice, two or three sentences. For a complex one, short paragraphs: what you found, the constraints, what each direction costs or risks, and what you would do if nobody answered. Up to 2500 characters; longer material goes in refs'),
+  why_yours: z.string().describe('Why this is theirs to decide and not yours, in one line: e.g. it changes scope, spends money, trades one team against another, or goes against an instruction you were given. If you cannot say why, decide it yourself'),
+  refs: z.array(z.string()).optional().describe('Things worth opening before deciding: tickets (T-12), conversations (C-5), articles (kb:slug), vault items (V-3)'),
+  question: z.string().describe('The one question to be decided, in one line'),
+  options: z.array(z.string()).describe('Two to four concrete choices, your recommendation first. Write each as the choice, then its consequence after a colon, e.g. "Raise to 5 for the vendor only: meets the contract, no change for our users". "Something else" is always offered; do not add it'),
+  to: z.string().optional().describe('"manager" (default), "human", or a handle'), ticket: id('Related ticket').optional(),
+}, (c, a) => c.h.askDecision({ by: c.staffId, to: a.to, working_on: a.working_on, why_yours: a.why_yours, refs: a.refs, situation: a.context, question: a.question, options: a.options, ticket_id: a.ticket ? parseId(a.ticket) : undefined, session_id: c.sessionId }));
+tool('decision_answer', 'Answer a decision someone asked of you (D-n): pick one of its options by letter, write your own answer, or both. The asker is notified at once.', {
+  request: z.string().describe('D-n'), choice: z.string().optional().describe('Option letter: a, b, c or d'), answer: z.string().optional().describe('Your own answer, or a qualification of the option picked'),
+}, (c, a) => c.h.answerDecision({ by: c.staffId, id: parseId(a.request), choice: a.choice, answer: a.answer }));
+tool('decision_list', 'Decisions waiting: those asked of you, and those you asked that are still open.', {},
+  c => ({ asked_of_you: c.h.requests({ to: c.staffId }), asked_by_you: c.h.requests({ asker: c.staffId }) }));
+tool('decision_withdraw', 'Withdraw a decision request of yours that no longer needs an answer.', { request: z.string().describe('D-n') },
+  (c, a) => c.h.withdrawDecision(c.staffId, parseId(a.request)));
 tool('escalate', 'Raise a question, concern or problem you cannot or should not resolve alone. Opens an urgent recorded discussion with your manager (default), the nearest human, or a named person, and notes it on the ticket. Do this as soon as things go sideways rather than guessing or pushing on.', {
   subject: z.string().describe('One line'), body: z.string().describe('What happened, what you tried, what you need decided'),
   to: z.string().optional().describe('"manager" (default), "human", or a handle'), ticket: id('Related ticket').optional(),

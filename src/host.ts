@@ -1,12 +1,14 @@
-// Session host: runs agent sessions on the Claude Agent SDK, gives each one the harness tools bound to
+// Session host: runs agent sessions in Claude Code or Codex, gives each one the harness tools bound to
 // its identity, confines it to a home directory, and wakes it when notices arrive.
-import { appendFileSync, mkdirSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { CanUseTool, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { DATA_DIR, now } from './db.ts';
 import { Harness, HarnessError } from './harness.ts';
-import type { Position, Session, Staff } from './harness.ts';
+import type { Account, Position, Session, Staff } from './harness.ts';
+import { CodexServer, accountEnv, refreshAccounts } from './accounts.ts';
 import { TOOLS, callTool } from './tools.ts';
 import type { Ctx } from './tools.ts';
 
@@ -37,9 +39,11 @@ The same applies in the other direction. When a colleague asks you something, an
 
 **Push back when a directive does not hold up.** You are expected to use judgment, whoever the instruction comes from, human or agent. If a brief, a ticket revision or a request conflicts with common sense, with how the system is actually built, or with what you have found, do not quietly comply and do not quietly ignore it: open a conversation with the person, link the ticket, state the concern and what you propose instead, and bring in others if it needs wider agreement. Once it is settled, follow the decision and record it.
 
+**When you need a decision, ask for one properly.** If you are stopped on a choice that belongs to your manager or a human, use \`ask_decision\`: a brief of what you are working on (they have not seen your session), why the choice is theirs rather than yours, the facts and trade-offs they need to choose well, the one question, and two to four options with your recommendation first. They see it as a card and you are marked as waiting on them. Do not bury a blocking question in a chat message or in your own notes.
+
 **Escalate early.** If something goes sideways, is ambiguous in a way that matters, or exceeds your authority, \`escalate\` to your manager or a human and say what you need decided.
 
-**Notices** from the harness arrive as the opening message of a turn. When you have nothing left to do and are waiting on someone, simply end your turn: you will be woken when something happens.
+**Notices** from the harness arrive as the opening message of a turn, or in the middle of one while you are working,. When you have nothing left to do and are waiting on someone, simply end your turn: you will be woken when something happens.
 
 **Workspace.** Your current directory is your home for this session. Write only there and in the work directories your ticket grants. The home directory is deleted when the session ends: use \`vault_store\` for anything worth keeping.`;
 
@@ -72,17 +76,30 @@ export function buildSystemPrompt(h: Harness, session: Session): string {
   return out.join('\n\n');
 }
 
-export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; maxTurnsPerSession?: number; log?: (line: string) => void };
+export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; maxTurnsPerSession?: number; usageEveryMs?: number; log?: (line: string) => void };
+
+/** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
+type Live = { abort(): void; steer?(text: string, urgent: boolean): Promise<boolean> };
+type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string };
+type Outcome = { error?: string; cost: number };
+
+const noticeText = (notices: { urgent: number; body: string }[], midTurn: boolean) =>
+  `[Harness notices${midTurn ? ' arriving while you work' : ''}: ${notices.length} new]\n${notices.map((n, i) => `${i + 1}. ${n.urgent ? '(URGENT) ' : ''}${n.body}`).join('\n')}\n\n`
+  + `These are automated notices from the harness, not a person speaking in this session. `
+  + (midTurn ? `Take them into account now: if they change what you are doing, adjust; if they need an action, do it through the harness tools; then carry on with your work.`
+    : `Act on what needs acting on through the harness tools, then end your turn.`);
 
 export class Host {
   h: Harness;
-  private running = new Map<number, AbortController>();
+  private running = new Map<number, Live>();
   private timer?: ReturnType<typeof setInterval>;
   private opts: Required<HostOptions>;
+  private usageDue = 0;
+  private beatAt = 0;
 
   constructor(h: Harness, opts: HostOptions = {}) {
     this.h = h;
-    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, maxTurnsPerSession: 80, log: line => console.log(line), ...opts };
+    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, maxTurnsPerSession: 80, usageEveryMs: 10 * 60_000, log: line => console.log(line), ...opts };
   }
 
   get busy() { return this.running.size; }
@@ -91,39 +108,56 @@ export class Host {
     // sessions that were mid-turn when a previous host died are resumed
     for (const s of this.h.db.all<Session>(`SELECT * FROM sessions WHERE status='running'`))
       this.h.db.run(`UPDATE sessions SET status='queued', prompt=?, updated_at=? WHERE id=?`,
-        'The host restarted while you were mid-turn. Check where your ticket and conversations stand, then carry on.', now(), s.id);
+        'The host restarted while you were mid-turn. Check where your ticket and conversations stand, then carry on.' + (s.prompt ? `\n\n${s.prompt}` : ''), now(), s.id);
     this.timer = setInterval(() => { try { this.tick(); } catch (e) { this.opts.log(`[host] tick failed: ${e}`); } }, this.opts.pollMs);
     this.tick();
   }
 
   async stop() {
     if (this.timer) clearInterval(this.timer);
-    for (const ac of this.running.values()) ac.abort();
+    for (const live of this.running.values()) live.abort();
+    rmSync(join(DATA_DIR, 'host.alive'), { force: true });
   }
 
-  /** One scheduling pass: launch queued sessions, and turn pending notices into wake-ups. */
+  /** One scheduling pass: launch queued sessions, turn pending notices into wake-ups or mid-turn messages, keep usage readings fresh. */
   tick() {
+    // a heartbeat, so the web UI can tell people whether anything is actually running the agents
+    if (Date.now() - this.beatAt > 4000) { this.beatAt = Date.now(); try { writeFileSync(join(DATA_DIR, 'host.alive'), JSON.stringify({ pid: process.pid, at: now(), running: this.running.size })); } catch { /* not fatal */ } }
     const cutoff = new Date(Date.now() - this.opts.debounceMs).toISOString();
     const pending = this.h.db.all<{ staff_id: number; newest: string; urgent: number }>(
       `SELECT n.staff_id, MAX(n.created_at) AS newest, MAX(n.urgent) AS urgent FROM notices n JOIN staff s ON s.id=n.staff_id
        WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`);
     for (const p of pending) {
-      if (p.newest > cutoff) continue;                           // let a burst settle so it arrives as one batch
+      if (p.newest > cutoff && !p.urgent) continue;              // let a burst settle so it arrives as one batch
       const live = this.h.activeSession(p.staff_id);
-      if (live && live.status !== 'idle') continue;              // mid-turn or already queued: deliver after
+      if (live?.status === 'queued') continue;                   // about to start: delivered right after
+      if (live?.status === 'running') {
+        const steer = this.running.get(live.id)?.steer;
+        if (!steer) continue;                                    // still starting up
+        const notices = this.h.takeNotices(p.staff_id);
+        this.transcript(live.id, `STEER ${noticeText(notices, true)}`);
+        void steer(noticeText(notices, true), !!p.urgent).catch(() => false).then(ok => {
+          if (!ok) this.h.queuePrompt(p.staff_id, noticeText(notices, false));   // the turn ended first: it becomes the next turn
+        });
+        continue;
+      }
       const standing = this.h.seatsOf(p.staff_id).some(x => x.kind === 'standing');
       const notices = this.h.takeNotices(p.staff_id);
       if (!live && !standing) continue;                          // a worker with no session has nobody to wake
-      const lines = notices.map((n, i) => `${i + 1}. ${n.urgent ? '(URGENT) ' : ''}${n.body}`);
-      this.h.queuePrompt(p.staff_id,
-        `[Harness notices: ${notices.length} new]\n${lines.join('\n')}\n\nThese are automated notices from the harness, not a person speaking in this session. `
-        + `Act on what needs acting on through the harness tools, then end your turn.`);
+      this.h.queuePrompt(p.staff_id, noticeText(notices, false));
     }
     for (const s of this.h.db.all<Session>(`SELECT * FROM sessions WHERE status='queued' ORDER BY updated_at`)) {
       if (this.running.size >= this.opts.maxConcurrent) break;
       if (!this.running.has(s.id)) void this.runTurn(s.id);
     }
+    if (Date.now() >= this.usageDue) {
+      this.usageDue = Date.now() + this.opts.usageEveryMs;
+      void refreshAccounts(this.h).catch(e => this.opts.log(`[host] usage check failed: ${e}`));
+    }
   }
+
+  /** Ask for a fresh usage reading soon (a session just reported a limit moving), at most once a minute. */
+  private usageSoon() { this.usageDue = Math.min(this.usageDue, Date.now() + 60_000); }
 
   private transcript(sessionId: number, line: string) {
     mkdirSync(join(DATA_DIR, 'logs'), { recursive: true });
@@ -155,8 +189,9 @@ export class Host {
 
   /** Run one turn of a session: deliver its pending prompt and let the agent work until it stops. */
   async runTurn(sessionId: number): Promise<void> {
-    const h = this.h, ac = new AbortController();
-    this.running.set(sessionId, ac);
+    const h = this.h;
+    let aborted = false;
+    this.running.set(sessionId, { abort: () => { aborted = true; } });
     let s = h.session(sessionId);
     const me: Staff = h.staff(s.staff_id), tag = `[S-${sessionId} @${me.handle}]`;
     let prompt = s.prompt ?? 'Continue.';
@@ -173,11 +208,55 @@ export class Host {
     const home = s.home_dir ?? join(DATA_DIR, 'homes', `S-${sessionId}-${me.handle}`);
     mkdirSync(home, { recursive: true });
     h.db.run(`UPDATE sessions SET status='running', prompt=NULL, home_dir=?, updated_at=? WHERE id=?`, home, now(), sessionId);
+    // Account, runtime and model are fixed when a session first runs: its transcript lives with that sign-in, so a resume must use the same one.
+    if (!s.sdk_session_id) {
+      const rt = h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined), account = rt.account ?? h.defaultAccount();
+      h.db.run('UPDATE sessions SET model=?, account_id=?, runtime=?, token=? WHERE id=?', rt.model, account?.id ?? null, rt.provider, randomBytes(24).toString('hex'), sessionId);
+      h.emit({ type: 'session.started', entity: ['session', sessionId], actor: me.id, summary: `S-${sessionId} started for @${me.handle}${s.ticket_id ? ` on T-${s.ticket_id}` : ''}` });
+    }
     s = h.session(sessionId);
-    if (!s.sdk_session_id) h.emit({ type: 'session.started', entity: ['session', sessionId], actor: me.id, summary: `S-${sessionId} started for @${me.handle}${s.ticket_id ? ` on T-${s.ticket_id}` : ''}` });
-    this.opts.log(`${tag} turn ${s.turns + 1} ← ${prompt.split('\n')[0].slice(0, 140)}`);
+    const account = s.account_id ? h.account(s.account_id) : null;
+    this.opts.log(`${tag} turn ${s.turns + 1} (${s.runtime ?? 'claude'}${s.model ? ` ${s.model}` : ''}${account ? `, ${account.name}` : ''}) ← ${prompt.split('\n')[0].slice(0, 120)}`);
     this.transcript(sessionId, `PROMPT ${prompt}`);
 
+    let out: Outcome;
+    try {
+      const turn: Turn = { s, me, prompt, home, account, tag };
+      out = aborted ? { error: 'aborted by host', cost: 0 } : await (s.runtime === 'codex' ? this.runCodex(turn) : this.runClaude(turn));
+    } catch (e) {
+      out = { error: (e as Error).message, cost: 0 };
+    }
+    this.running.delete(sessionId);
+    const { error, cost } = out;
+
+    s = h.session(sessionId);
+    h.db.run('UPDATE sessions SET turns=turns+1, cost_usd=cost_usd+?, updated_at=? WHERE id=?', cost, now(), sessionId);
+    const managers = h.managersOf(me).map(m => m.id);
+    if (error === 'aborted by host') {
+      h.db.run(`UPDATE sessions SET status='queued', prompt=COALESCE(prompt, 'Your last turn was interrupted when the host stopped. Check where things stand, then carry on.') WHERE id=?`, sessionId);
+    } else if (error) {
+      h.db.run(`UPDATE sessions SET status='failed', error=?, ended_at=? WHERE id=?`, error, now(), sessionId);
+      h.emit({ type: 'session.failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: managers,
+        summary: `S-${sessionId} (@${me.handle}${s.ticket_id ? `, T-${s.ticket_id}` : ''}) failed: ${error}` });
+      if (s.ticket_id) h.noteTicket(s.ticket_id, me.id, `Session S-${sessionId} failed: ${error}`.slice(0, 240));
+      this.opts.log(`${tag} FAILED: ${error}`);
+    } else if (s.end_requested) {
+      this.finish(s, me, managers);
+      this.opts.log(`${tag} ended: ${s.summary ?? ''}`);
+    } else if (s.turns + 1 >= this.opts.maxTurnsPerSession) {
+      h.db.run(`UPDATE sessions SET status='failed', error='turn limit reached', ended_at=? WHERE id=?`, now(), sessionId);
+      h.emit({ type: 'session.failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: managers,
+        summary: `S-${sessionId} (@${me.handle}) was stopped after ${s.turns + 1} turns; it may be stuck in a loop.` });
+    } else {
+      // idle: waiting on events. If a prompt was queued while we ran, it becomes the next turn.
+      h.db.run(`UPDATE sessions SET status=CASE WHEN prompt IS NULL THEN 'idle' ELSE 'queued' END WHERE id=?`, sessionId);
+      this.opts.log(`${tag} idle${cost ? ` ($${cost.toFixed(3)})` : ''}`);
+    }
+  }
+
+  /** A turn in Claude Code, through the Agent SDK. The harness tools are served in-process. */
+  private async runClaude({ s, me, prompt, home, account, tag }: Turn): Promise<Outcome> {
+    const h = this.h, sessionId = s.id, ac = new AbortController();
     const ctx: Ctx = { h, staffId: me.id, sessionId, home };
     const server = createSdkMcpServer({
       name: 'harness',
@@ -194,27 +273,31 @@ export class Host {
       })),
     });
 
-    // Streaming input keeps the control channel open for the permission callback; the turn ends when the result arrives.
-    let finished!: () => void;
-    const done = new Promise<void>(r => { finished = r; });
+    // Input stays open for the whole turn so that messages can be handed to the agent while it works. Claude Code
+    // echoes each message back when it takes it in; the turn is over when a result arrives with nothing left unread.
+    const queue: SDKUserMessage[] = [];
+    let wake: (() => void) | undefined, closed = false, unread = 0;
+    const push = (text: string, priority?: 'now' | 'next') => {
+      unread++;
+      queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, ...(priority ? { priority } : {}) } as SDKUserMessage);
+      wake?.();
+    };
+    const close = () => { closed = true; wake?.(); };
     async function* input(): AsyncGenerator<SDKUserMessage> {
-      yield { type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null } as SDKUserMessage;
-      await done;
+      for (;;) {
+        while (queue.length) yield queue.shift()!;
+        if (closed) return;
+        await new Promise<void>(r => { wake = r; });
+      }
     }
-    // Model and login are fixed when a session first runs: its transcript lives with that login, so a resume must use the same one.
-    if (!s.sdk_session_id) {
-      const rt = h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined);
-      h.db.run('UPDATE sessions SET model=?, login_id=? WHERE id=?', rt.model, rt.login?.id ?? null, sessionId);
-      s = h.session(sessionId);
-    }
-    const login = s.login_id ? h.login(s.login_id) : undefined;
-    let error: string | undefined, cost = 0;
-    const env: Record<string, string | undefined> = { ...process.env };
-    if (login?.kind === 'config_dir') env.CLAUDE_CONFIG_DIR = login.value;
-    else if (login?.kind === 'api_key_env') {
-      if (process.env[login.value]) env.ANTHROPIC_API_KEY = process.env[login.value];
-      else error = `login "${login.name}" expects the environment variable ${login.value}, which is not set where the host runs`;
-    }
+    push(prompt);
+    this.running.set(sessionId, {
+      abort: () => { ac.abort(); close(); },
+      steer: async (text, urgent) => { if (closed) return false; push(text, urgent ? 'now' : 'next'); return true; },
+    });
+
+    const { env, error: envError } = accountEnv(account);
+    let error = envError, cost = 0;
     try {
       if (error) throw new Error(error);
       const run = query({
@@ -231,49 +314,95 @@ export class Host {
           env,
           resume: s.sdk_session_id ?? undefined,
           abortController: ac,
+          extraArgs: { 'replay-user-messages': null },
         },
       });
       for await (const m of run) {
-        if (m.type === 'system' && m.subtype === 'init') h.db.run('UPDATE sessions SET sdk_session_id=? WHERE id=?', m.session_id, sessionId);
+        if (m.type === 'system' && m.subtype === 'init') h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', m.session_id, m.model ?? null, sessionId);   // record the model actually in use
+        else if (m.type === 'user' && 'isReplay' in m && m.isReplay) { if (typeof m.message.content === 'string') unread = Math.max(0, unread - 1); }
+        else if (m.type === 'rate_limit_event') { if (m.rate_limit_info.status !== 'allowed') this.usageSoon(); }
         else if (m.type === 'assistant') {
           for (const block of m.message.content as { type: string; text?: string; name?: string; input?: unknown }[]) {
             if (block.type === 'text' && block.text?.trim()) this.transcript(sessionId, `THINKS ${block.text.trim()}`);
             else if (block.type === 'tool_use' && !block.name?.startsWith('mcp__harness__')) this.transcript(sessionId, `USES ${block.name} ${JSON.stringify(block.input).slice(0, 400)}`);
           }
         } else if (m.type === 'result') {
-          cost = m.total_cost_usd ?? 0;
-          if (m.subtype !== 'success' || m.is_error) error = m.subtype === 'success' ? String(m.result).slice(0, 500) : `${m.subtype}${'errors' in m && m.errors?.length ? `: ${m.errors.join('; ')}` : ''}`;
-          finished();
+          cost = m.total_cost_usd ?? cost;       // cumulative for this process
+          if (m.subtype !== 'success' || m.is_error) { error = m.subtype === 'success' ? String(m.result).slice(0, 500) : `${m.subtype}${'errors' in m && m.errors?.length ? `: ${m.errors.join('; ')}` : ''}`; close(); }
+          else if (unread === 0) close();        // otherwise a message arrived too late for this turn and Claude Code starts another on it
         }
       }
     } catch (e) {
       error = ac.signal.aborted ? 'aborted by host' : (e as Error).message;
     } finally {
-      finished();
-      this.running.delete(sessionId);
+      close();
     }
+    return { error, cost };
+  }
 
-    s = h.session(sessionId);
-    h.db.run('UPDATE sessions SET turns=turns+1, cost_usd=cost_usd+?, updated_at=? WHERE id=?', cost, now(), sessionId);
-    const managers = h.managersOf(me).map(m => m.id);
-    if (error && error !== 'aborted by host') {
-      h.db.run(`UPDATE sessions SET status='failed', error=?, ended_at=? WHERE id=?`, error, now(), sessionId);
-      h.emit({ type: 'session.failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: managers,
-        summary: `S-${sessionId} (@${me.handle}${s.ticket_id ? `, T-${s.ticket_id}` : ''}) failed: ${error}` });
-      if (s.ticket_id) h.noteTicket(s.ticket_id, me.id, `Session S-${sessionId} failed: ${error}`.slice(0, 240));
-      this.opts.log(`${tag} FAILED: ${error}`);
-    } else if (s.end_requested) {
-      this.finish(s, me, managers);
-      this.opts.log(`${tag} ended: ${s.summary ?? ''}`);
-    } else if (s.turns + 1 >= this.opts.maxTurnsPerSession) {
-      h.db.run(`UPDATE sessions SET status='failed', error='turn limit reached', ended_at=? WHERE id=?`, now(), sessionId);
-      h.emit({ type: 'session.failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: managers,
-        summary: `S-${sessionId} (@${me.handle}) was stopped after ${s.turns + 1} turns; it may be stuck in a loop.` });
-    } else {
-      // idle: waiting on events. If a prompt was queued while we ran, leave it queued.
-      h.db.run(`UPDATE sessions SET status=CASE WHEN prompt IS NULL THEN 'idle' ELSE 'queued' END WHERE id=?`, sessionId);
-      this.opts.log(`${tag} idle ($${cost.toFixed(3)})`);
+  /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
+  private async runCodex({ s, me, prompt, home, account, tag }: Turn): Promise<Outcome> {
+    const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
+    const { env } = accountEnv(account);
+    const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
+    Object.assign(env, { HARNESS_HOME: DATA_DIR, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
+    const srv = new CodexServer({ env, config: [
+      `mcp_servers.harness.command=${toml(process.execPath)}`,
+      `mcp_servers.harness.args=${toml(['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'])}`,
+      `mcp_servers.harness.env_vars=${toml(['HARNESS_HOME', 'HARNESS_SESSION', 'HARNESS_TOKEN'])}`,
+      'mcp_servers.harness.default_tools_approval_mode="approve"',
+      'mcp_servers.harness.startup_timeout_sec=60',
+      // the sandbox that confines shell commands to the session's directories; on Windows the variant that needs no administrator setup
+      ...(process.platform === 'win32' ? [`windows.sandbox=${toml(process.env.HARNESS_CODEX_WINDOWS_SANDBOX ?? 'unelevated')}`] : []),
+    ] });
+    let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false;
+    let ended!: () => void;
+    const done = new Promise<void>(r => { ended = r; });
+    srv.onNotify = (method, p) => {
+      if (method === 'item/completed') {
+        const it = p.item;
+        if (it.type === 'agentMessage' && it.text?.trim()) this.transcript(sessionId, `THINKS ${it.text.trim()}`);
+        else if (it.type === 'commandExecution') this.transcript(sessionId, `USES shell ${String(it.command).slice(0, 400)}${it.status === 'failed' || it.status === 'declined' ? ` → ${it.status}` : ''}`);
+        else if (it.type === 'fileChange') this.transcript(sessionId, `USES edit ${JSON.stringify((it.changes ?? []).map((c: { path: string }) => c.path)).slice(0, 400)}${it.status === 'failed' || it.status === 'declined' ? ` → ${it.status}` : ''}`);
+        else if (it.type === 'mcpToolCall' && it.server !== 'harness') this.transcript(sessionId, `USES ${it.server}.${it.tool} ${JSON.stringify(it.arguments).slice(0, 300)}`);
+        else if (it.type === 'webSearch') this.transcript(sessionId, `USES web search ${String(it.query ?? '').slice(0, 200)}`);
+      } else if (method === 'turn/started') turnId = p.turn.id;
+      else if (method === 'turn/completed') {
+        if (p.turn.status === 'failed') error = codexError(p.turn.error?.message);
+        else if (p.turn.status === 'interrupted' && !stopped) error = 'turn interrupted';
+        ended();
+      } else if (method === 'account/rateLimits/updated') this.usageSoon();
+    };
+    void srv.exited.then(() => { if (!error && !stopped) error = `Codex exited unexpectedly: ${srv.stderr.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').pop()?.slice(0, 300) ?? ''}`; ended(); });
+    this.running.set(sessionId, {
+      abort: () => { stopped = true; error = 'aborted by host'; if (threadId && turnId) void srv.request('turn/interrupt', { threadId, turnId }).catch(() => {}); setTimeout(() => { srv.kill(); ended(); }, 1500); },
+      steer: async text => {
+        if (!threadId || !turnId || stopped) return false;
+        try { await srv.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] }, 15_000); return true; } catch { return false; }
+      },
+    });
+    try {
+      await srv.init();
+      const common = { cwd: home, approvalPolicy: 'never', sandbox: 'workspace-write', developerInstructions: buildSystemPrompt(h, s), model: s.model ?? process.env.HARNESS_CODEX_MODEL ?? undefined };
+      if (threadId) await srv.request('thread/resume', { threadId, excludeTurns: true, ...common });
+      else {
+        // without a model named, take the account's own default: the profile's configured model may not be one this sign-in can use
+        if (!common.model) common.model = ((await srv.request('model/list', {}).catch(() => ({ data: [] }))).data as { id: string; isDefault?: boolean }[]).find(m => m.isDefault)?.id;
+        threadId = (await srv.request('thread/start', common)).thread.id;
+        h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', threadId, common.model ?? null, sessionId);
+      }
+      const extra = this.writable(s).slice(1);
+      turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }],
+        ...(extra.length ? { sandboxPolicy: { type: 'workspaceWrite', writableRoots: extra, networkAccess: false } } : {}) })).turn.id;
+      await done;
+    } catch (e) {
+      error ??= (e as Error).message;
+    } finally {
+      stopped = true;
+      srv.kill();
     }
+    void tag;
+    return { error, cost: 0 };
   }
 
   /** Close a session for good: clean the home directory and retire temporary workers. */
@@ -286,4 +415,9 @@ export class Host {
     const seats = h.seatsOf(me.id);
     if (me.manager_id && seats.length && seats.every(p => p.kind === 'worker')) h.retire(me.id);
   }
+}
+
+/** Codex reports API failures as a JSON string; pull the readable message out. */
+function codexError(raw: string | undefined): string {
+  try { return String(JSON.parse(raw ?? '').error?.message ?? raw).slice(0, 400); } catch { return String(raw ?? 'turn failed').slice(0, 400); }
 }
