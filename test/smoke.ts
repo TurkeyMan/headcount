@@ -172,6 +172,29 @@ inHome('session_end', { summary: 'Fixed and handed over.' });
 assert.equal(h.session(session.id).end_requested, 1);
 ok('vault store/fetch confined to the session home; session end requested');
 
+// ── who knows what ──
+manu('position_define', { slug: 'eng-manager', expertise: ['uploader', 'transfers'] });
+morgan('expertise_set', { topics: ['retry-policy'] });
+const known = JSON.parse(coder('who_knows', { topic: 'uploader retry' }));
+assert.equal(known.already_written[0], 'kb:uploader-retry-policy "Uploader retry policy"');
+assert.equal(known.people[0].who, '@morgan');
+assert.ok(known.people[0].because.some((b: string) => /wrote kb:uploader-retry-policy/.test(b)) && known.people[0].because.some((b: string) => /covers "uploader"/.test(b)));
+assert.ok(known.past_work.some((t: string) => /T-1/.test(t)));
+assert.ok(!known.people.some((p: { who: string }) => p.who === '@coder-1'), 'the asker is not suggested to themselves');
+ok('who_knows ranks people by expertise, authorship and past work, and points at what is written');
+
+// ── logins and models ──
+throws(() => manu('login_define', { name: 'team-b', kind: 'api_key_env', value: 'sk-ant-secret' }), /not the key itself/);
+manu('login_define', { name: 'team-b', kind: 'api_key_env', value: 'TEAM_B_KEY' });
+manu('position_define', { slug: 'coder', model: 'claude-sonnet-5-5', login: 'team-b' });
+const w2 = JSON.parse(morgan('worker_spawn', { position: 'coder', brief: 'hard one', model: 'claude-opus-5-5' })).worker;
+const rt = h.runtimeFor(h.staff(w2));
+assert.deepEqual([rt.model, rt.login?.name], ['claude-opus-5-5', 'team-b']);
+manu('staff_set', { handle: 'sam', model: 'claude-haiku-5-5' });
+assert.equal(h.runtimeFor(h.staff('sam')).model, 'claude-haiku-5-5');
+assert.equal(h.runtimeFor(h.staff('morgan')).model, null);
+ok('logins hold references only; model and login resolve spawn > person > position > host default');
+
 assert.ok(TOOLS.length > 40);
 h.db.raw.close();
 rmSync(dir, { recursive: true, force: true });

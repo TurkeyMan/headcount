@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "harness",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["--disable-warning=ExperimentalWarning", "src/cli.ts", "serve", "--port", "4780"],
+      "port": 4780
+    },
+    {
+      "name": "harness-scratch-ui",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["--disable-warning=ExperimentalWarning", "C:/Users/Manu/AppData/Local/Temp/claude/s/077574459839/scratchpad/ui.mjs"],
+      "port": 4781
+    }
+  ]
+}

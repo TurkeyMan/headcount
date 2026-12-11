@@ -67,12 +67,14 @@ function init() {
   h.hire({ handle: 'pat', name: 'Pat', kind: 'agent', position: 'project-manager' });
   h.defineTemplate({ slug: 'code-change', name: 'Code change', brief: 'What:\nWhy:\nDone looks like:', tags: ['code'], items: [
     { kind: 'check', text: 'Builds and existing tests pass' }, { kind: 'check', text: 'New behaviour is exercised by a test or a recorded manual run' },
-    { kind: 'check', text: 'Nothing outside the stated scope was changed' }, { kind: 'check', text: 'Result names the branch/PR/files to review' } ] });
+    { kind: 'check', text: 'Nothing outside the stated scope was changed' }, { kind: 'check', text: 'Result names the branch/PR/files to review' },
+    { kind: 'check', text: 'Anything learned the hard way is in the KB (or nothing new was learned)' } ] });
   h.defineTemplate({ slug: 'investigation', name: 'Investigation', brief: 'Question:\nWhy we need to know:\nGood enough answer looks like:', tags: ['research'], items: [
     { kind: 'check', text: 'Findings written to a KB article linked from this ticket' }, { kind: 'check', text: 'Confidence and open questions stated' } ] });
   h.defineTemplate({ slug: 'bug', name: 'Bug fix', brief: 'Symptom:\nExpected:\nHow to reproduce:', tags: ['bug'], items: [
     { kind: 'scope', text: 'Reproduce the failure' }, { kind: 'scope', text: 'Identify root cause' },
-    { kind: 'check', text: 'Fix verified against the reproduction' }, { kind: 'check', text: 'Regression test added' } ] });
+    { kind: 'check', text: 'Fix verified against the reproduction' }, { kind: 'check', text: 'Regression test added' },
+    { kind: 'check', text: 'Root cause recorded in the KB if it could bite again' } ] });
   writeFileSync(CONFIG, JSON.stringify({ me: handle }, null, 2));
   console.log(`Initialised in ${DATA_DIR}. You are @${handle}.\n\n${h.orgChart()}\n\nNext: start the host with \`harness daemon\`, then e.g. \`harness say @morgan "..."\`.`);
 }
@@ -80,7 +82,9 @@ function init() {
 const HELP = `harness — agent cooperation harness
 
   init [--me handle] [--name "Your Name"]   create the database with a starter org
-  daemon [--max N]                          host agent sessions (leave running)
+  serve [--port 4780] [--max N]             host agent sessions AND the web UI in one process (the usual way to run)
+  daemon [--max N]                          host agent sessions only
+  web [--port 4780]                         web UI only (when a daemon is already running elsewhere)
 
   say <@handle|C-5> <message>               message a person, or post to a conversation
   read <C-5>                                read a conversation
@@ -107,6 +111,21 @@ async function main() {
       host.start();
       console.log(`[host] running; data in ${DATA_DIR}. Ctrl+C to stop.`);
       process.on('SIGINT', () => { void host.stop().then(() => process.exit(0)); });
+      await new Promise(() => {});
+      break;
+    }
+    case 'serve': case 'web': {
+      const { startWeb } = await import('./web.ts');
+      const port = Number(flag('port') ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
+      if (cmd === 'serve') {
+        const { Host } = await import('./host.ts');
+        const host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4) });
+        host.start();
+        process.on('SIGINT', () => { void host.stop().then(() => process.exit(0)); });
+        console.log('[host] running agent sessions');
+      }
+      const web = startWeb(h, { me: who, port });
+      console.log(`[web] ${web.url}  (acting as @${who}, loopback only)`);
       await new Promise(() => {});
       break;
     }

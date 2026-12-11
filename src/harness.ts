@@ -6,16 +6,17 @@ import { DB, DATA_DIR, ftsQuery, now } from './db.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
-  reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number;
+  reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; login_id: number | null;
 };
+export type Login = { id: number; name: string; provider: string; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string };
 export type Staff = {
   id: number; handle: string; name: string; kind: 'agent' | 'human';
-  manager_id: number | null; status: 'active' | 'retired'; persona: string | null;
+  manager_id: number | null; status: 'active' | 'retired'; persona: string | null; model: string | null; login_id: number | null;
 };
 export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
-  end_requested: number; keep_home: number; summary: string | null; error: string | null;
+  end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; login_id: number | null;
 };
 export type Ticket = {
   id: number; kind: string; project_id: number | null; milestone_id: number | null; parent_id: number | null;
@@ -120,20 +121,67 @@ export class Harness {
   /** Create or update a position. */
   definePosition(p: {
     slug: string; title?: string; description?: string; role_prompt?: string; reports_to?: string;
-    kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean;
+    kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; login?: string; expertise?: string[];
   }): Position {
     const existing = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', p.slug);
+    const loginId = p.login === undefined ? existing?.login_id ?? null : p.login ? this.login(p.login).id : null;
     const parent = p.reports_to === undefined ? existing?.reports_to ?? null : p.reports_to ? this.position(p.reports_to).id : null;
     if (!existing) {
       if (!p.title) fail('A new position needs a title');
-      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model ?? null, p.can_manage ? 1 : 0, now());
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,login_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, loginId, now());
+      if (p.expertise) this.setTags('position', this.position(slugify(p.slug)).id, p.expertise);
       return this.position(slugify(p.slug));
     }
-    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=? WHERE id=?',
+    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, login_id=? WHERE id=?',
       p.title ?? existing.title, p.description ?? existing.description, p.role_prompt ?? existing.role_prompt, parent, p.kind ?? existing.kind,
-      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, existing.id);
+      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, loginId, existing.id);
+    if (p.expertise) this.setTags('position', existing.id, p.expertise);
     return this.position(existing.id);
+  }
+
+  // ── logins and models ──
+
+  login(ref: string | number): Login {
+    const l = typeof ref === 'number' ? this.db.get<Login>('SELECT * FROM logins WHERE id=?', ref) : this.db.get<Login>('SELECT * FROM logins WHERE name=?', ref);
+    return l ?? fail(`No such login: ${ref}. See login_list.`);
+  }
+
+  logins(): Login[] { return this.db.all<Login>('SELECT * FROM logins ORDER BY name'); }
+
+  /** Create or update a login. `value` is a profile directory (config_dir) or the name of an environment variable (api_key_env), never a secret. */
+  defineLogin(p: { name: string; kind?: Login['kind']; value?: string; note?: string; provider?: string }): Login {
+    const name = slugify(p.name), existing = this.db.get<Login>('SELECT * FROM logins WHERE name=?', name);
+    const kind = p.kind ?? existing?.kind ?? 'default', value = (p.value ?? existing?.value ?? '').trim();
+    if (kind !== 'default' && !value) fail(kind === 'config_dir' ? 'A config_dir login needs the profile directory as its value' : 'An api_key_env login needs the NAME of the environment variable as its value');
+    if (kind === 'api_key_env' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) fail('For api_key_env, give the NAME of an environment variable (e.g. ANTHROPIC_API_KEY_TEAM_B), not the key itself. Keys are never stored in the harness.');
+    if (existing) this.db.run('UPDATE logins SET kind=?, value=?, note=?, provider=? WHERE id=?', kind, value, p.note ?? existing.note, p.provider ?? existing.provider, existing.id);
+    else this.db.run('INSERT INTO logins (name,provider,kind,value,note,created_at) VALUES (?,?,?,?,?,?)', name, p.provider ?? 'claude', kind, value, p.note ?? '', now());
+    return this.login(name);
+  }
+
+  deleteLogin(name: string) {
+    const l = this.login(name);
+    this.db.run('UPDATE positions SET login_id=NULL WHERE login_id=?', l.id);
+    this.db.run('UPDATE staff SET login_id=NULL WHERE login_id=?', l.id);
+    this.db.run('DELETE FROM logins WHERE id=?', l.id);
+  }
+
+  /** Per-person overrides of the position's model and login, plus name/persona. Empty string clears an override. */
+  setStaff(handle: string, patch: { model?: string; login?: string; persona?: string; name?: string; expertise?: string[] }): Staff {
+    const s = this.staff(handle);
+    if (patch.expertise) this.setTags('staff', s.id, patch.expertise);
+    this.db.run('UPDATE staff SET model=?, login_id=?, persona=?, name=? WHERE id=?',
+      patch.model === undefined ? s.model : patch.model || null, patch.login === undefined ? s.login_id : patch.login ? this.login(patch.login).id : null,
+      patch.persona === undefined ? s.persona : patch.persona || null, patch.name || s.name, s.id);
+    return this.staff(s.id);
+  }
+
+  /** What a staff member's next session would run with: their own setting, else their position's, else the host default. */
+  runtimeFor(s: Staff, position?: Position): { model: string | null; login: Login | null } {
+    const pos = position ?? this.seatsOf(s.id)[0];
+    const loginId = s.login_id ?? pos?.login_id ?? null;
+    return { model: s.model ?? pos?.model ?? null, login: loginId ? this.login(loginId) : null };
   }
 
   staff(ref: string | number): Staff {
@@ -226,7 +274,9 @@ export class Harness {
     return {
       handle: '@' + s.handle, name: s.name, kind: s.kind, status: s.status,
       positions: this.seatsOf(s.id).map(p => `${p.title} (${p.slug})`),
+      ...(s.kind === 'agent' ? (r => ({ model: r.model ?? '(host default)', login: r.login?.name ?? '(host default)' }))(this.runtimeFor(s)) : {}),
       reports_to: this.managersOf(s).map(m => '@' + m.handle),
+      expertise: [...new Set([...this.tagsOf('staff', s.id), ...this.seatsOf(s.id).flatMap(p => this.tagsOf('position', p.id))])],
       session: sess ? `S-${sess.id} ${sess.status}` : null,
       working_on: sess?.ticket_id ? `T-${sess.ticket_id}` : null,
     };
@@ -562,7 +612,6 @@ export class Harness {
   search(opts: { query?: string; tags?: string[]; in?: ('kb' | 'conversations')[]; limit?: number }) {
     const limit = opts.limit ?? 8, q = opts.query ? ftsQuery(opts.query) : '', tags = opts.tags?.length ? opts.tags : undefined;
     const scope = opts.in?.length ? opts.in : ['kb', 'conversations'];
-    if (!q && !tags) fail('Give a query, tags, or both');
     const out: { articles?: unknown[]; conversations?: unknown[]; messages?: unknown[] } = {};
     if (scope.includes('kb')) {
       const tagFilter = tags ? `AND a.id IN ${this.taggedIds('kb_article', tags)}` : '';
@@ -586,6 +635,51 @@ export class Harness {
     }
     return out;
   }
+
+  // ───────────────────────────── who knows what ─────────────────────────────
+
+  /**
+   * Who already holds context on a topic, and what is already written down about it. Evidence, strongest first:
+   * declared expertise (on the person or their position), KB authorship, project leadership, tickets worked, discussions joined.
+   */
+  whoKnows(topic: string, askerId?: number, limit = 5) {
+    const q = ftsQuery(topic), words = [...new Set((topic.toLowerCase().match(/[\p{L}\p{N}_-]{3,}/gu) ?? []))];
+    const score = new Map<number, { n: number; why: string[] }>();
+    const add = (id: number | null | undefined, weight: number, why: string) => {
+      if (!id || id === askerId) return;
+      const e = score.get(id) ?? { n: 0, why: [] };
+      e.n += weight; if (!e.why.includes(why)) e.why.push(why);
+      score.set(id, e);
+    };
+    for (const w of words) {
+      for (const r of this.db.all<{ entity_type: string; entity_id: number }>(
+        `SELECT entity_type, entity_id FROM taggings JOIN tags ON tag_id=tags.id WHERE name=? AND entity_type IN ('staff','position')`, normTag(w))) {
+        if (r.entity_type === 'staff') add(r.entity_id, 6, `lists "${w}" as expertise`);
+        else for (const o of this.occupants(r.entity_id)) add(o.id, 5, `${this.position(r.entity_id).title} covers "${w}"`);
+      }
+      for (const p of this.db.all<Project>(`SELECT * FROM projects WHERE slug LIKE ? OR name LIKE ?`, `%${w}%`, `%${w}%`)) add(p.lead_id, 4, `leads P:${p.slug}`);
+    }
+    const articles = q ? this.db.all<{ id: number; slug: string; title: string }>(
+      `SELECT a.id, a.slug, a.title FROM kb_fts JOIN kb_articles a ON a.id=kb_fts.rowid WHERE kb_fts MATCH ? AND a.archived=0 ORDER BY bm25(kb_fts, 8.0, 1.0, 4.0) LIMIT 6`, q) : [];
+    for (const a of articles)
+      for (const r of this.db.all<{ author_id: number }>('SELECT DISTINCT author_id FROM kb_revisions WHERE article_id=?', a.id)) add(r.author_id, 3, `wrote kb:${a.slug}`);
+    const like = words.filter(w => w.length >= 4);
+    const tickets = like.length ? this.db.all<Ticket>(
+      `SELECT * FROM tickets WHERE ${like.map(() => '(title LIKE ? OR brief LIKE ?)').join(' OR ')} ORDER BY updated_at DESC LIMIT 12`, ...like.flatMap(w => [`%${w}%`, `%${w}%`])) : [];
+    for (const t of tickets) { add(t.assignee_id, 2, `worked T-${t.id} "${excerpt(t.title, 50)}"`); add(t.owner_id, 1, `owns T-${t.id}`); }
+    if (q) for (const c of this.db.all<{ id: number }>(`SELECT rowid AS id FROM conv_fts WHERE conv_fts MATCH ? ORDER BY rank LIMIT 6`, q))
+      for (const m of this.members(c.id)) add(m.id, 1, `took part in C-${c.id}`);
+    const people = [...score.entries()].map(([id, e]) => ({ s: this.staff(id), ...e })).filter(x => x.s.status === 'active')
+      .sort((a, b) => b.n - a.n).slice(0, limit)
+      .map(x => ({ who: '@' + x.s.handle, kind: x.s.kind, positions: this.seatsOf(x.s.id).map(p => p.title), because: x.why.slice(0, 4) }));
+    return {
+      already_written: articles.slice(0, 4).map(a => `kb:${a.slug} "${a.title}"`),
+      past_work: tickets.filter(t => closed(t.status)).slice(0, 4).map(t => `T-${t.id} "${excerpt(t.title, 60)}" (${t.status})`),
+      people,
+    };
+  }
+
+  expertiseOf(type: 'staff' | 'position', id: number) { return this.tagsOf(type, id); }
 
   // ───────────────────────────── projects ─────────────────────────────
 
@@ -938,7 +1032,7 @@ export class Harness {
   }
 
   /** Create a temporary worker in a worker-pool position, hand it a ticket and/or brief, and queue its session. */
-  spawnWorker(p: { by: number; position: string; ticket_id?: number; brief?: string }) {
+  spawnWorker(p: { by: number; position: string; ticket_id?: number; brief?: string; model?: string; login?: string }) {
     return this.db.tx(() => {
       const boss = this.staff(p.by), pos = this.position(p.position);
       if (!this.canManage(boss)) fail('Your position is not allowed to spawn workers. Ask your manager.');
@@ -946,6 +1040,7 @@ export class Harness {
       let n = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM seats WHERE position_id=?', pos.id)!.n + 1;
       while (this.db.get('SELECT 1 FROM staff WHERE handle=?', `${pos.slug}-${n}`)) n++;
       const worker = this.hire({ handle: `${pos.slug}-${n}`, name: `${pos.title} #${n}`, kind: 'agent', position: pos.slug, manager: boss.handle, by: p.by });
+      if (p.model || p.login) this.setStaff(worker.handle, { model: p.model, login: p.login });
       let prompt = p.brief ?? '';
       if (p.ticket_id) {
         this.updateTicket(p.ticket_id, p.by, { assignee: worker.handle });

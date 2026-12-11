@@ -18,6 +18,13 @@ const HOUSE_RULES = `
 
 You work inside a coordination harness shared with other agents and with humans. Its tools are named mcp__harness__*.
 
+**Do not rediscover what the organisation already knows.** Exploring a codebase or a problem from scratch is the most expensive thing you can do, and it fills your context with material you mostly will not need. Work in this order:
+1. \`search\` the knowledge base and past conversations.
+2. \`who_knows\` the topic, and ask that person a short, specific question in a conversation. Someone who already holds the context can answer in a line what would take you an hour to reconstruct. Anyone may ask anyone, across teams and projects; a factual question does not need to go through managers.
+3. Only then investigate yourself, and only as deep as the task needs.
+
+The same applies in the other direction. When a colleague asks you something, answer briefly from what you already know, and say plainly if you do not know rather than investigating on their behalf. When your work touches an area someone else is the authority on (another repo, another team's subsystem), ask them how it should be done rather than deciding it for them; coordinate changes that cross that line in a conversation with the people who own both sides. And whatever you did have to work out the hard way, write into the knowledge base before you finish, so it is the last time anyone pays for it.
+
 **This session is your private working context.** Nobody else reads it, and the text you write at the end of a turn goes nowhere. Anything another person needs has to be put into the harness: post it in a conversation, record it on the ticket, or write it into the knowledge base. Humans are staff like everyone else and are reached the same way.
 
 **Knowledge lives in the knowledge base, not in you.** You have no private memory between sessions. Before starting work or asking a colleague, \`search\` (it covers articles and past conversations). When you learn something durable (a decision, a convention, how something works, project state), write or update a short article with \`kb_write\` and tag it. Use \`context_set\` only for your own small working notes and pointers.
@@ -152,7 +159,17 @@ export class Host {
     this.running.set(sessionId, ac);
     let s = h.session(sessionId);
     const me: Staff = h.staff(s.staff_id), tag = `[S-${sessionId} @${me.handle}]`;
-    const prompt = s.prompt ?? 'Continue.';
+    let prompt = s.prompt ?? 'Continue.';
+    // A new ticket session starts with what the organisation already knows about the subject, so the first move is to read and ask, not to explore.
+    if (!s.sdk_session_id && s.ticket_id) {
+      const t = h.ticket(s.ticket_id), known = h.whoKnows(`${t.title} ${h.tagsOf('ticket', t.id).join(' ')}`, me.id, 3);
+      const lines = [
+        known.already_written.length ? `Articles: ${known.already_written.join('; ')}` : '',
+        known.past_work.length ? `Finished work on similar ground: ${known.past_work.join('; ')}` : '',
+        known.people.length ? `People with context: ${known.people.map(p => `${p.who} (${p.because.slice(0, 2).join(', ')})`).join('; ')}` : '',
+      ].filter(Boolean);
+      if (lines.length) prompt += `\n\n[Starting points the harness found for this ticket. Read and ask before exploring from scratch.]\n${lines.join('\n')}`;
+    }
     const home = s.home_dir ?? join(DATA_DIR, 'homes', `S-${sessionId}-${me.handle}`);
     mkdirSync(home, { recursive: true });
     h.db.run(`UPDATE sessions SET status='running', prompt=NULL, home_dir=?, updated_at=? WHERE id=?`, home, now(), sessionId);
@@ -184,9 +201,22 @@ export class Host {
       yield { type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null } as SDKUserMessage;
       await done;
     }
-    const position = s.position_id ? h.position(s.position_id) : undefined;
+    // Model and login are fixed when a session first runs: its transcript lives with that login, so a resume must use the same one.
+    if (!s.sdk_session_id) {
+      const rt = h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined);
+      h.db.run('UPDATE sessions SET model=?, login_id=? WHERE id=?', rt.model, rt.login?.id ?? null, sessionId);
+      s = h.session(sessionId);
+    }
+    const login = s.login_id ? h.login(s.login_id) : undefined;
     let error: string | undefined, cost = 0;
+    const env: Record<string, string | undefined> = { ...process.env };
+    if (login?.kind === 'config_dir') env.CLAUDE_CONFIG_DIR = login.value;
+    else if (login?.kind === 'api_key_env') {
+      if (process.env[login.value]) env.ANTHROPIC_API_KEY = process.env[login.value];
+      else error = `login "${login.name}" expects the environment variable ${login.value}, which is not set where the host runs`;
+    }
     try {
+      if (error) throw new Error(error);
       const run = query({
         prompt: input(),
         options: {
@@ -197,7 +227,8 @@ export class Host {
           canUseTool: this.policy(sessionId),
           permissionMode: 'default',
           settingSources: [],                    // isolated: no user/project settings, memory files or extra MCP servers leak in
-          model: position?.model ?? process.env.HARNESS_MODEL ?? undefined,
+          model: s.model ?? process.env.HARNESS_MODEL ?? undefined,
+          env,
           resume: s.sdk_session_id ?? undefined,
           abortController: ac,
         },

@@ -21,6 +21,13 @@ CREATE TABLE IF NOT EXISTS staff (
   status TEXT NOT NULL DEFAULT 'active',       -- active | retired
   persona TEXT, created_at TEXT NOT NULL
 );
+-- a login is a named reference to credentials an agent session runs under. The secret itself is never stored here:
+-- kind 'default' = this machine's own Claude login; 'config_dir' = a separately signed-in profile directory;
+-- 'api_key_env' = the NAME of an environment variable (set where the host runs) that holds an API key.
+CREATE TABLE IF NOT EXISTS logins (
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, provider TEXT NOT NULL DEFAULT 'claude',
+  kind TEXT NOT NULL DEFAULT 'default', value TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
 -- who occupies which position, and when. Many-to-many; until NULL = open-ended.
 CREATE TABLE IF NOT EXISTS seats (
   id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), position_id INTEGER NOT NULL REFERENCES positions(id),
@@ -177,6 +184,16 @@ export class DB {
     this.raw = new DatabaseSync(path);
     this.raw.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     this.raw.exec(SCHEMA);
+    // columns added after the first release
+    this.ensureColumn('positions', 'login_id', 'INTEGER REFERENCES logins(id)');
+    this.ensureColumn('staff', 'model', 'TEXT');
+    this.ensureColumn('staff', 'login_id', 'INTEGER REFERENCES logins(id)');
+    this.ensureColumn('sessions', 'model', 'TEXT');
+    this.ensureColumn('sessions', 'login_id', 'INTEGER REFERENCES logins(id)');
+  }
+
+  private ensureColumn(table: string, column: string, decl: string) {
+    if (!this.all<{ name: string }>(`PRAGMA table_info(${table})`).some(c => c.name === column)) this.raw.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
   }
 
   run(sql: string, ...p: P[]) { return this.raw.prepare(sql).run(...p); }

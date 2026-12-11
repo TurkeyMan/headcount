@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness</title>
+<style>
+:root {
+  --bg: #f6f5f2; --panel: #ffffff; --ink: #1d1c1a; --muted: #6d6a63; --line: #e2dfd8; --accent: #2f5d50; --accent-ink: #ffffff;
+  --soft: #eeece6; --warn: #b4690e; --bad: #b3261e; --good: #2e7d4f; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #171716; --panel: #1f1f1d; --ink: #e9e6df; --muted: #9a968d; --line: #33322e; --accent: #7fbfa9; --accent-ink: #10201b; --soft: #2a2927; --warn: #e0a252; --bad: #ef8a80; --good: #7fcf9c; }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 14px/1.5 system-ui, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); display: grid; grid-template-columns: 264px 1fr; }
+a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
+h1 { font-size: 20px; margin: 0; font-weight: 650; } h2 { font-size: 13px; margin: 20px 0 8px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
+button:hover { border-color: var(--muted); } button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+button.link { background: none; border: none; padding: 0; color: var(--accent); }
+input, select, textarea { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; width: 100%; }
+textarea { resize: vertical; min-height: 70px; line-height: 1.45; } input[type=checkbox] { width: auto; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 3px; }
+pre { font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+
+#side { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+#side header { padding: 14px 16px 6px; font-weight: 700; letter-spacing: .02em; }
+#side header small { display: block; font-weight: 400; color: var(--muted); }
+nav a { display: flex; justify-content: space-between; padding: 6px 16px; color: var(--ink); }
+nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } nav a.on, .person.on { background: var(--soft); font-weight: 600; }
+.badge { background: var(--accent); color: var(--accent-ink); border-radius: 10px; padding: 0 7px; font-size: 12px; font-weight: 600; }
+#team { overflow: auto; flex: 1; padding-bottom: 12px; }
+#side h2 { margin: 16px 16px 6px; }
+.person { display: grid; grid-template-columns: 14px 1fr; gap: 8px; align-items: start; padding: 6px 16px; color: var(--ink); }
+.person .sub { font-size: 12px; color: var(--muted); font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dot { width: 9px; height: 9px; border-radius: 50%; margin-top: 6px; background: var(--line); }
+.dot.working { background: var(--good); animation: pulse 1.4s ease-in-out infinite; } .dot.queued { background: var(--warn); }
+.dot.waiting { background: #6c8fb5; } .dot.failed { background: var(--bad); } .dot.human { background: none; border: 2px solid var(--muted); }
+@keyframes pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .dot.working { animation: none; } }
+@media (max-width: 760px) {
+  body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } #side { border-right: none; border-bottom: 1px solid var(--line); max-height: 40vh; }
+  main { height: auto; min-height: 60vh; } .split { grid-template-columns: 1fr; } .split > .list { border-right: none; border-bottom: 1px solid var(--line); max-height: 34vh; } .grid2 { grid-template-columns: 1fr; }
+}
+
+main { min-width: 0; min-height: 0; display: flex; flex-direction: column; height: 100vh; }
+.top { padding: 16px 24px 0; border-bottom: 1px solid var(--line); background: var(--panel); }
+.top .meta { color: var(--muted); margin: 2px 0 10px; }
+.pill { display: inline-block; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font-size: 12px; margin-right: 4px; background: var(--soft); }
+.pill.working { color: var(--good); border-color: var(--good); } .pill.failed { color: var(--bad); border-color: var(--bad); } .pill.queued { color: var(--warn); border-color: var(--warn); }
+.tabs { display: flex; gap: 2px; } .tabs a { padding: 6px 12px; color: var(--muted); border-bottom: 2px solid transparent; }
+.tabs a.on { color: var(--ink); border-color: var(--accent); font-weight: 600; text-decoration: none; }
+.body { flex: 1; min-height: 0; overflow: auto; padding: 18px 24px 24px; }
+.body.flush { padding: 0; display: flex; flex-direction: column; }
+.split { display: grid; grid-template-columns: 320px 1fr; flex: 1; min-height: 0; }
+.split > .list { border-right: 1px solid var(--line); overflow: auto; background: var(--panel); }
+.split > .detail { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+.row { display: block; padding: 9px 16px; border-bottom: 1px solid var(--line); color: var(--ink); } .row:hover { background: var(--soft); text-decoration: none; }
+.row.on { background: var(--soft); } .row .sub { font-size: 12px; color: var(--muted); }
+.bar { padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; max-width: 900px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.muted { color: var(--muted); } .err { color: var(--bad); margin-top: 8px; } .okmsg { color: var(--good); margin-top: 8px; }
+.actions { margin-top: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; } dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+
+.chat { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.msgs { flex: 1; min-height: 0; overflow: auto; padding: 16px 24px; }
+.msg { max-width: 760px; margin-bottom: 14px; } .msg .who { font-weight: 600; } .msg .when { color: var(--muted); font-size: 12px; margin-left: 6px; font-weight: 400; }
+.msg .text { white-space: pre-wrap; overflow-wrap: anywhere; } .msg.mine .who { color: var(--accent); }
+.composer { border-top: 1px solid var(--line); padding: 12px 24px; display: flex; gap: 8px; background: var(--panel); } .composer textarea { min-height: 44px; height: 44px; }
+.log .entry { border-left: 3px solid var(--line); padding: 2px 0 2px 12px; margin-bottom: 10px; max-width: 900px; }
+.log .entry .k { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.entry.PROMPT { border-color: #6c8fb5; } .entry.TOOL { border-color: var(--accent); } .entry.USES { border-color: var(--warn); } .entry.THINKS .text { font-style: italic; }
+.entry .text { white-space: pre-wrap; overflow-wrap: anywhere; } .entry.TOOL .text, .entry.USES .text { font: 12.5px/1.5 var(--mono); }
+.tree a { display: block; padding: 6px 16px; color: var(--ink); } .tree a:hover { background: var(--soft); text-decoration: none; } .tree a.on { background: var(--soft); font-weight: 600; }
+.chips { display: flex; flex-wrap: wrap; gap: 5px; } .chip { border: 1px solid var(--line); border-radius: 12px; padding: 0 9px; font-size: 12px; cursor: pointer; background: var(--panel); }
+.chip.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.empty { color: var(--muted); padding: 40px 24px; }
+</style>
+</head>
+<body>
+<aside id="side">
+  <header>Harness<small id="whoami"></small></header>
+  <nav id="nav"></nav>
+  <h2>Team</h2>
+  <div id="team"></div>
+</aside>
+<main id="main"></main>
+<script>
+'use strict';
+// ── helpers ──
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === 'class') e.className = v; else if (k === 'value') e.value = v ?? ''; else if (k === 'checked') e.checked = !!v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (v === true) e.setAttribute(k, ''); else if (v !== false && v != null) e.setAttribute(k, v);
+  }
+  for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k.nodeType ? k : document.createTextNode(String(k)));
+  return e;
+}
+async function api(path) {
+  const r = await fetch('/api/' + path); const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText); return j;
+}
+async function tool(name, args) {
+  const r = await fetch('/api/tool/' + name, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args || {}) });
+  const j = await r.json(); if (!j.ok) throw new Error(j.error || r.statusText); return j.result;
+}
+const when = iso => { const d = new Date(iso), today = new Date().toDateString() === d.toDateString();
+  return (today ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ') + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); };
+const list = s => s.split(',').map(x => x.trim()).filter(Boolean);
+const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref : '#/kb/' + ref.slice(3);
+/** Text with T-12, C-5, kb:slug and @handle turned into links. */
+function linkify(text) {
+  const frag = document.createDocumentFragment(); let last = 0;
+  for (const m of String(text).matchAll(/\b(T-\d+|C-\d+|kb:[a-z0-9-]+)|(?<![\w.])@[a-z0-9][a-z0-9_-]*/g)) {
+    frag.append(text.slice(last, m.index), el('a', { href: hrefFor(m[0]) }, m[0])); last = m.index + m[0].length;
+  }
+  frag.append(text.slice(last)); return frag;
+}
+/** Run an action from a form, showing the outcome beside its button. */
+function act(label, fn, cls = 'primary') {
+  const note = el('span'), btn = el('button', { class: cls, type: 'button', onclick: async () => {
+    btn.disabled = true; note.className = 'muted'; note.textContent = '';
+    try { const msg = await fn(); note.className = 'okmsg'; note.textContent = typeof msg === 'string' ? msg : 'Saved'; }
+    catch (e) { note.className = 'err'; note.textContent = e.message; } finally { btn.disabled = false; }
+  } }, label);
+  return [btn, note];
+}
+const field = (label, control) => el('div', {}, el('label', {}, label), control);
+
+// ── state, sidebar, routing ──
+let S = { me: '', staff: [], unread: 0, retired: 0 }, viewTimer = null;
+const main = document.getElementById('main');
+const STATE_LABEL = { working: 'working', queued: 'queued', waiting: 'waiting', asleep: 'asleep', failed: 'failed', human: 'human' };
+function every(fn, ms = 2500) { clearInterval(viewTimer); viewTimer = setInterval(() => { fn().catch(() => {}); }, ms); }
+function parts() { return location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent); }
+
+function renderSide() {
+  const [section, id] = parts();
+  document.getElementById('whoami').textContent = 'signed in as @' + S.me;
+  const link = (hash, label, extra) => el('a', { href: '#/' + hash, class: section === hash ? 'on' : '' }, label, extra);
+  document.getElementById('nav').replaceChildren(
+    link('inbox', 'Inbox', S.unread ? el('span', { class: 'badge' }, S.unread) : null), link('conversations', 'Conversations'),
+    link('tickets', 'Tickets'), link('kb', 'Knowledge base'), link('roles', 'Roles & logins'));
+  document.getElementById('team').replaceChildren(...S.staff.map(p => el('a', { class: 'person' + (section === 'team' && id === p.handle ? ' on' : ''), href: '#/team/' + p.handle, title: STATE_LABEL[p.state] },
+    el('span', { class: 'dot ' + p.state }),
+    el('span', {}, p.name + (p.handle === S.me ? ' (you)' : ''),
+      el('div', { class: 'sub' }, [p.positions.map(x => x.title).join(', ') || 'no seat', p.kind === 'agent' ? STATE_LABEL[p.state] : null, p.ticket].filter(Boolean).join(' · '))))));
+}
+async function refresh() { S = await api('state'); renderSide(); }
+
+async function route() {
+  clearInterval(viewTimer);
+  const [section, id, tab] = parts();
+  renderSide();
+  try {
+    if (section === 'team' && id) await viewStaff(id, tab || 'chat');
+    else if (section === 'conversations') await viewConversations(id);
+    else if (section === 'tickets') await viewTickets(id);
+    else if (section === 'kb') await viewKb(id);
+    else if (section === 'roles') await viewRoles(id, tab);
+    else if (section === 'inbox') await viewInbox();
+    else location.hash = '#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me);
+  } catch (e) { main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
+}
+
+// ── transcript pane shared by DMs and conversations ──
+function chatPane(convId, send) {
+  const msgs = el('div', { class: 'msgs' }), box = el('textarea', { placeholder: 'Write a message. Ctrl+Enter to send.' });
+  let count = -1;
+  async function load() {
+    if (!convId) { if (count < 0) { msgs.replaceChildren(el('div', { class: 'muted' }, 'No conversation yet. Your first message opens one; it is recorded and searchable like any other.')); count = 0; } return; }
+    const c = await api('conversation/' + convId);
+    if (c.messages.length === count) return;
+    const atBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 60 || count < 0;
+    count = c.messages.length;
+    msgs.replaceChildren(...c.messages.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') },
+      el('div', { class: 'who' }, el('a', { href: hrefFor(m.author) }, m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, linkify(m.body)))));
+    if (atBottom) msgs.scrollTop = msgs.scrollHeight;
+  }
+  async function submit() {
+    const text = box.value.trim(); if (!text) return;
+    box.disabled = true;
+    try { convId = (await send(text, convId)) || convId; box.value = ''; await load(); refresh(); } catch (e) { alert(e.message); } finally { box.disabled = false; box.focus(); }
+  }
+  box.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); } });
+  return { node: el('div', { class: 'chat' }, msgs, el('div', { class: 'composer' }, box, el('button', { class: 'primary', onclick: submit }, 'Send'))), load };
+}
+
+// ── team member ──
+async function viewStaff(handle, tab) {
+  const d = await api('staff/' + handle), agent = d.kind === 'agent';
+  const tabs = [['chat', 'Chat'], ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
+  const top = el('div', { class: 'top' }, el('h1', {}, d.name),
+    el('div', { class: 'meta' }, '@' + d.handle + ' · ' + (d.positions.map(p => p.title).join(', ') || 'no seat') + ' · ',
+      el('span', { class: 'pill ' + d.state }, STATE_LABEL[d.state]), d.ticket ? el('a', { href: hrefFor(d.ticket) }, d.ticket) : null, d.now ? ' ' + d.now : ''),
+    el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label))));
+  const body = el('div', { class: 'body' });
+  main.replaceChildren(top, body);
+
+  if (tab === 'chat') {
+    body.className = 'body flush';
+    const pane = chatPane(d.dm, async (text, conv) => {
+      if (conv) { await tool('conv_post', { conversation: conv, message: text }); return conv; }
+      return String(await tool('conv_open', { members: [handle], message: text })).replace('Opened ', '');
+    });
+    body.append(handle === S.me ? el('div', { class: 'empty' }, 'This is you.') : pane.node);
+    if (handle !== S.me) { await pane.load(); every(pane.load); }
+  } else if (tab === 'session') {
+    if (!d.sessions.length) return body.append(el('div', { class: 'empty' }, 'No session yet. This agent starts one when it receives a message or a ticket.'));
+    let current = d.sessions[0].id, count = -1;
+    const log = el('div', { class: 'log' });
+    const picker = el('select', { style: 'width:auto', onchange: () => { current = picker.value; count = -1; load(); } },
+      d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · $${s.cost_usd}${s.ticket ? ' · ' + s.ticket : ''}`)));
+    const info = el('div', { class: 'muted', style: 'margin:8px 0 16px' });
+    const KIND = { PROMPT: 'received', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
+    async function load() {
+      const s = d.sessions.find(x => x.id === current), entries = await api(`session/${current}/log?tail=400`);
+      info.replaceChildren('A session is the agent\'s private working context; nobody else reads it. ',
+        s.model ? `Model ${s.model}. ` : '', s.home ? `Home ${s.home}. ` : '', s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '');
+      if (entries.length === count) return; count = entries.length;
+      const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
+      log.replaceChildren(...entries.map(e => el('div', { class: 'entry ' + e.kind }, el('div', { class: 'k' }, KIND[e.kind] + ' · ' + when(e.at)), el('div', { class: 'text' }, linkify(e.text)))));
+      if (!entries.length) log.append(el('div', { class: 'muted' }, 'Nothing recorded yet.'));
+      if (atBottom) body.scrollTop = body.scrollHeight;
+    }
+    body.append(picker, info, log); await load(); body.scrollTop = body.scrollHeight; every(load);
+  } else if (tab === 'context') {
+    const notes = rows => rows.length ? el('dl', {}, rows.map(n => [el('dt', {}, n.key), el('dd', {}, linkify(n.value), el('span', { class: 'muted' }, `  (${n.updated_by}, ${when(n.updated_at)})`))])) : el('div', { class: 'muted' }, 'Nothing pinned.');
+    body.append(
+      el('div', { class: 'card' }, el('dl', {}, el('dt', {}, 'Reports to'), el('dd', {}, linkify(d.reports_to.map(x => '@' + x).join(', ') || 'nobody')),
+        el('dt', {}, 'Reports'), el('dd', {}, linkify(d.reports.map(x => '@' + x).join(', ') || 'none')),
+        agent ? [el('dt', {}, 'Runs on'), el('dd', {}, `${d.runtime.model || 'host default model'}, ${d.runtime.login || 'host default'} login`)] : null)),
+      el('h2', {}, 'Personal side-context'), el('div', { class: 'card' }, notes(d.context.personal)),
+      d.context.positions.map(p => [el('h2', {}, 'Side-context of ', el('a', { href: '#/roles/' + p.slug }, p.title)), el('div', { class: 'card' }, notes(p.notes))]),
+      el('h2', {}, 'Open work'), el('div', { class: 'card' }, el('pre', {}, linkify([...d.tickets.map(t => 'assigned  ' + t), ...d.owned.map(t => 'owns      ' + t)].join('\n') || 'Nothing open.'))),
+      d.persona ? [el('h2', {}, 'Persona'), el('div', { class: 'card' }, el('pre', {}, d.persona))] : null,
+      agent ? [el('h2', {}, 'Standing prompt for the next turn'), el('div', { class: 'card' }, el('pre', {}, d.system_prompt))] : null);
+  } else if (tab === 'settings') {
+    const logins = await tool('login_list');
+    const name = el('input', { value: d.name }), model = el('input', { value: d.model, placeholder: d.runtime.model ? `inherits ${d.runtime.model}` : 'inherits position or host default' });
+    const login = el('select', {}, el('option', { value: '' }, 'inherit from position'), logins.map(l => el('option', { value: l.name, selected: l.name === d.login }, l.name)));
+    const persona = el('textarea', { value: d.persona || '', style: 'min-height:120px' }), expertise = el('input', { value: d.expertise.join(', '), placeholder: 'repos, subsystems, domains (comma separated)' });
+    body.append(el('div', { class: 'card' }, el('div', { class: 'grid2' }, field('Name', name), field('Model override', model), field('Login override', login), field('Expertise: what others should ask this person about', expertise)),
+      field('Persona (individual character and working style, on top of the role prompt)', persona),
+      el('div', { class: 'actions' }, act('Save', async () => { await tool('staff_set', { handle, name: name.value, model: model.value.trim(), login: login.value, persona: persona.value, expertise: list(expertise.value) }); refresh(); return 'Saved. Applies from the next session.'; }))),
+      el('p', { class: 'muted' }, 'Roles, their prompts and default model are managed under ', el('a', { href: '#/roles/' + ((d.positions[0] || {}).slug || '') }, 'Roles & logins'), '.'));
+  }
+}
+
+// ── conversations ──
+async function viewConversations(id) {
+  const all = await api('conversations');
+  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: '#/conversations/new' }, el('button', { class: 'primary' }, 'New conversation'))),
+    all.map(c => el('a', { class: 'row' + (c.id === id ? ' on' : ''), href: '#/conversations/' + c.id }, c.title,
+      el('div', { class: 'sub' }, `${c.id} · ${c.kind} · ${c.status} · ${c.messages} msgs · ${c.members.join(' ')}${c.tags.length ? ' · #' + c.tags.join(' #') : ''}`))),
+    all.length ? null : el('div', { class: 'empty' }, 'No conversations yet.'));
+  const detail = el('div', { class: 'detail' });
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Conversations'), el('div', { class: 'meta' }, 'Every exchange between staff, human or agent, is recorded here.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  if (id === 'new') {
+    const title = el('input'), agenda = el('textarea'), tags = el('input', { placeholder: 'comma separated' }), message = el('textarea');
+    const kind = el('select', {}, ['group', 'conference', 'dm'].map(k => el('option', {}, k)));
+    const boxes = S.staff.filter(s => s.handle !== S.me).map(s => [s.handle, el('input', { type: 'checkbox' })]);
+    detail.append(el('div', { style: 'padding:18px 24px' }, el('div', { class: 'card' },
+      el('div', { class: 'grid2' }, field('Title', title), field('Kind', kind)),
+      field('Members', el('div', { class: 'chips' }, boxes.map(([h, box]) => el('label', { style: 'margin:0;color:inherit;font-size:14px' }, box, ' @' + h + ' ')))),
+      field('Agenda: what this should settle', agenda), field('Tags', tags), field('Opening message', message),
+      el('div', { class: 'actions' }, act('Open', async () => {
+        const r = await tool('conv_open', { title: title.value || undefined, kind: kind.value, agenda: agenda.value || undefined, tags: list(tags.value), message: message.value || undefined, members: boxes.filter(b => b[1].checked).map(b => b[0]) });
+        location.hash = '#/conversations/' + String(r).replace('Opened ', ''); return 'Opened';
+      })))));
+  } else if (id) {
+    const c = await api('conversation/' + id);
+    const pane = chatPane(id, async text => { await tool('conv_post', { conversation: id, message: text }); });
+    detail.append(el('div', { class: 'bar', style: 'flex-wrap:wrap' }, el('div', { style: 'flex:1;min-width:240px' }, el('strong', {}, c.title), ' ', el('span', { class: 'pill' }, c.kind), el('span', { class: 'pill' }, c.status),
+        el('div', { class: 'muted' }, linkify(c.members.join(' ')), c.tags.length ? ' · #' + c.tags.join(' #') : '', c.about.length ? [' · about ', linkify(c.about.join('; '))] : ''),
+        c.agenda ? el('div', {}, el('span', { class: 'muted' }, 'Agenda: '), c.agenda) : null, c.summary ? el('div', {}, el('span', { class: 'muted' }, 'Outcome: '), linkify(c.summary)) : null),
+      el('button', { onclick: async () => { const who = prompt('Handles to invite (comma separated)'); if (who) { await tool('conv_invite', { conversation: id, members: list(who) }).catch(e => alert(e.message)); route(); } } }, 'Invite'),
+      el('button', { onclick: async () => { const t = prompt('Tags (comma separated)', c.tags.join(', ')); if (t != null) { await tool('conv_edit', { conversation: id, tags: list(t) }).catch(e => alert(e.message)); route(); } } }, 'Tags'),
+      el('button', { onclick: async () => { const s = prompt('Outcome: what was decided and what follows?'); if (s) { await tool('conv_conclude', { conversation: id, summary: s }).catch(e => alert(e.message)); route(); } } }, 'Conclude')),
+      pane.node);
+    await pane.load(); every(pane.load);
+  } else detail.append(el('div', { class: 'empty' }, 'Pick a conversation, or start a new one.'));
+}
+
+// ── tickets ──
+async function viewTickets(id) {
+  const lines = await tool('ticket_list', { include_closed: parts()[2] === 'all', limit: 200 });
+  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: `#/tickets/${id || ''}/${parts()[2] === 'all' ? '' : 'all'}` }, parts()[2] === 'all' ? 'Hide closed' : 'Show closed')),
+    lines.map(t => { const ref = t.split(' ')[0]; return el('a', { class: 'row' + (ref === id ? ' on' : ''), href: `#/tickets/${ref}${parts()[2] === 'all' ? '/all' : ''}` }, t.split(' — ')[0], el('div', { class: 'sub' }, t.split(' — ').slice(1).join(' — '))); }),
+    lines.length ? null : el('div', { class: 'empty' }, 'No open tickets.'));
+  const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Tickets'), el('div', { class: 'meta' }, 'Tasks, epics and issues. Where each one is at, at a glance.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  if (!id) return detail.append(el('div', { class: 'muted' }, 'Pick a ticket.'));
+  const view = el('pre', {});
+  const load = async () => { const t = await api('ticket/' + id); if (view.dataset.t !== t.text) { view.dataset.t = t.text; view.replaceChildren(linkify(t.text)); } };
+  detail.append(el('div', { class: 'card' }, view)); await load(); every(load, 4000);
+}
+
+// ── knowledge base ──
+let kbQuery = '', kbTags = [];
+async function viewKb(slug) {
+  const allTags = (await tool('tags_list')).filter(t => /kb_article|conversation/.test(t.on_types));
+  const found = await tool('search', { query: kbQuery || undefined, tags: kbTags.length ? kbTags : undefined, limit: 30 });
+  const q = el('input', { value: kbQuery, placeholder: 'Search articles and past conversations', onkeydown: e => { if (e.key === 'Enter') { kbQuery = q.value.trim(); route(); } } });
+  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, q, el('a', { href: '#/kb/new' }, el('button', { class: 'primary' }, 'New'))),
+    allTags.length ? el('div', { class: 'bar' }, el('div', { class: 'chips' }, allTags.map(t => el('span', { class: 'chip' + (kbTags.includes(t.tag) ? ' on' : ''), onclick: () => { kbTags = kbTags.includes(t.tag) ? kbTags.filter(x => x !== t.tag) : [...kbTags, t.tag]; route(); } }, `${t.tag} ${t.uses}`)))) : null,
+    (found.articles || []).map(a => el('a', { class: 'row' + (a.ref === 'kb:' + slug ? ' on' : ''), href: '#/kb/' + a.ref.slice(3) }, a.title, el('div', { class: 'sub' }, `${a.tags.map(t => '#' + t).join(' ')} · ${a.updated_at}`), el('div', { class: 'sub' }, a.snippet))),
+    (found.conversations || []).length ? el('h2', { style: 'margin:14px 16px 6px' }, 'Conversations') : null,
+    (found.conversations || []).map(c => el('a', { class: 'row', href: '#/conversations/' + c.ref }, c.title, el('div', { class: 'sub' }, `${c.ref} · ${c.kind} · ${c.members.join(' ')}`), c.summary ? el('div', { class: 'sub' }, c.summary) : null)),
+    (found.messages || []).map(m => el('a', { class: 'row', href: '#/conversations/' + m.ref }, el('span', { class: 'sub' }, `${m.ref} · ${m.author} · ${m.at}`), el('div', {}, m.snippet))),
+    (found.articles || []).length + (found.conversations || []).length ? null : el('div', { class: 'empty' }, kbQuery || kbTags.length ? 'Nothing matches.' : 'The knowledge base is empty.'));
+  const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Knowledge base'), el('div', { class: 'meta' }, 'Short tagged articles holding company and project state, in place of private agent memory.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  const editor = (a) => {
+    const title = el('input', { value: a ? a.title : '' }), tags = el('input', { value: a ? a.tags.join(', ') : '', placeholder: 'comma separated' });
+    const bodyBox = el('textarea', { value: a ? a.body : '', style: 'min-height:320px;font-family:var(--mono);font-size:13px' }), note = el('input', { placeholder: 'What changed and why (one line)' });
+    return el('div', { class: 'card' }, el('div', { class: 'grid2' }, field('Title', title), field('Tags', tags)), field('Body (markdown, kept short)', bodyBox), a ? field('Change note', note) : null,
+      el('div', { class: 'actions' }, act(a ? 'Save new version' : 'Publish', async () => {
+        const r = await tool('kb_write', { slug: a ? a.slug : undefined, title: title.value, body: bodyBox.value, tags: list(tags.value), note: note.value || undefined });
+        location.hash = '#/kb/' + r.slug.slice(3); if (a) route(); return 'Saved';
+      }), a ? el('a', { href: '#/kb/' + slug }, 'Cancel') : null));
+  };
+  if (slug === 'new') detail.append(editor(null));
+  else if (slug) {
+    const editing = parts()[2] === 'edit', a = await tool('kb_read', { slug });
+    if (editing) return detail.append(editor(a));
+    const history = await tool('kb_history', { slug });
+    detail.append(el('div', { class: 'card' }, el('h1', {}, a.title),
+      el('div', { class: 'muted', style: 'margin:4px 0 12px' }, linkify(`${a.slug} · v${a.version} · ${a.updated_by} · ${when(a.updated_at)} · ${a.tags.map(t => '#' + t).join(' ')}${a.archived ? ' · archived' : ''}`)),
+      el('pre', { style: 'font:14px/1.6 system-ui,sans-serif' }, linkify(a.body)),
+      a.related.length ? el('div', { class: 'muted', style: 'margin-top:12px' }, 'Related: ', linkify(a.related.join('; '))) : null,
+      el('div', { class: 'actions' }, el('a', { href: `#/kb/${slug}/edit` }, el('button', {}, 'Edit')),
+        act('Archive', async () => { if (!confirm('Archive this article? It stops appearing in search.')) return ''; await tool('kb_archive', { slug }); location.hash = '#/kb'; return 'Archived'; }, ''))),
+      el('h2', {}, 'History'), el('div', { class: 'card' }, history.map(v => el('div', {}, `v${v.version} · ${v.author} · ${when(v.created_at)}${v.note ? ' · ' + v.note : ''}`))));
+  } else detail.append(el('div', { class: 'muted' }, 'Pick an article, search, or write a new one.'));
+}
+
+// ── roles & logins ──
+async function viewRoles(slug, sub) {
+  const [positions, logins] = await Promise.all([api('positions'), tool('login_list')]);
+  const depth = p => { let d = 0; for (let x = p; x && x.reports_to && d < 20; x = positions.find(y => y.slug === x.reports_to)) d++; return d; };
+  const ordered = []; const walk = parent => positions.filter(p => p.reports_to === parent).forEach(p => { ordered.push(p); walk(p.slug); }); walk('');
+  const listEl = el('div', { class: 'list tree' }, el('div', { class: 'bar' }, el('a', { href: '#/roles/new' }, el('button', { class: 'primary' }, 'New role'))),
+    ordered.map(p => el('a', { href: '#/roles/' + p.slug, class: slug === p.slug && sub !== 'login' ? 'on' : '', style: `padding-left:${16 + depth(p) * 16}px` }, p.title,
+      el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, (p.kind === 'worker' ? 'worker pool · ' : '') + (p.occupants.map(h => '@' + h).join(' ') || 'vacant')))),
+    el('h2', { style: 'margin:18px 16px 6px' }, 'Logins'),
+    logins.map(l => el('a', { href: `#/roles/${l.name}/login`, class: slug === l.name && sub === 'login' ? 'on' : '' }, l.name, el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, l.kind))),
+    el('a', { href: '#/roles/new/login' }, '+ Add login'));
+  const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Roles & logins'), el('div', { class: 'meta' }, 'Positions define the role an agent assumes: its prompt, reporting line, model and login.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+
+  if (sub === 'login') {
+    const l = logins.find(x => x.name === slug) || { name: '', kind: 'default', value: '', note: '' }, isNew = slug === 'new';
+    const name = el('input', { value: l.name, disabled: !isNew }), value = el('input', { value: l.value }), note = el('input', { value: l.note });
+    const kind = el('select', {}, [['default', 'This machine\'s own Claude sign-in'], ['config_dir', 'A separately signed-in profile directory'], ['api_key_env', 'An API key held in an environment variable']].map(([k, label]) => el('option', { value: k, selected: l.kind === k }, label)));
+    const hint = el('div', { class: 'muted', style: 'margin-top:4px' });
+    const showHint = () => { hint.textContent = { default: 'No value needed.', config_dir: 'Value: the directory of that profile (sign in there once with the Claude CLI).', api_key_env: 'Value: the NAME of the environment variable, set where the host runs. The key itself is never stored here.' }[kind.value]; };
+    kind.addEventListener('change', showHint); showHint();
+    return detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New login' : 'Login: ' + l.name), el('p', { class: 'muted' }, 'A login is a named reference to the credentials agent sessions run under. Assign it to a role, a person, or a single spawned worker.'),
+      el('div', { class: 'grid2' }, field('Name', name), field('Kind', kind)), field('Value', value), hint, field('Note', note),
+      el('div', { class: 'actions' }, act('Save', async () => { await tool('login_define', { name: name.value, kind: kind.value, value: value.value, note: note.value }); location.hash = `#/roles/${name.value.toLowerCase().replace(/[^a-z0-9]+/g, '-')}/login`; route(); return 'Saved'; }),
+        isNew ? null : act('Delete', async () => { if (!confirm('Delete this login? Roles and staff using it fall back to the host default.')) return ''; await tool('login_delete', { name: l.name }); location.hash = '#/roles'; return 'Deleted'; }, ''))));
+  }
+  if (!slug) return detail.append(el('div', { class: 'muted' }, 'Pick a role to edit it, add people to it, or spawn workers into it.'));
+
+  const isNew = slug === 'new', p = positions.find(x => x.slug === slug) || { slug: '', title: '', description: '', role_prompt: '', kind: 'standing', model: '', login: '', reports_to: '', can_manage: false, occupants: [], context: [], past: 0 };
+  if (!isNew && !p.slug) return detail.append(el('div', { class: 'err' }, 'No such role.'));
+  const f = {
+    slug: el('input', { value: p.slug, disabled: !isNew, placeholder: 'short-id' }), title: el('input', { value: p.title }),
+    kind: el('select', {}, [['standing', 'Standing role (persistent)'], ['worker', 'Worker pool (temporary agents per task)']].map(([k, label]) => el('option', { value: k, selected: p.kind === k }, label))),
+    reports_to: el('select', {}, el('option', { value: '' }, 'nobody (top of the chart)'), positions.filter(x => x.slug !== p.slug).map(x => el('option', { value: x.slug, selected: x.slug === p.reports_to }, x.title))),
+    description: el('textarea', { value: p.description }), role_prompt: el('textarea', { value: p.role_prompt, style: 'min-height:220px' }),
+    model: el('input', { value: p.model, placeholder: 'host default, e.g. claude-opus-5-5' }),
+    login: el('select', {}, el('option', { value: '' }, 'host default'), logins.map(l => el('option', { value: l.name, selected: l.name === p.login }, l.name))),
+    can_manage: el('input', { type: 'checkbox', checked: p.can_manage }),
+    expertise: el('input', { value: (p.expertise || []).join(', '), placeholder: 'repos, subsystems, domains (comma separated)' }),
+  };
+  detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New role' : p.title),
+    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to), field('Default model', f.model), field('Default login', f.login)),
+    field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
+    el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
+    el('div', { class: 'actions' }, act(isNew ? 'Create role' : 'Save', async () => {
+      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind: f.kind.value, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, model: f.model.value.trim(), login: f.login.value, can_manage: f.can_manage.checked, expertise: list(f.expertise.value) });
+      if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'); else refresh(); return 'Saved. Applies to each agent from its next turn.';
+    }))));
+  if (isNew) return;
+
+  detail.append(el('h2', {}, p.kind === 'worker' ? `In this pool now (${p.past} spawned in total)` : 'Seated in this role'),
+    el('div', { class: 'card' }, p.occupants.length ? el('div', { class: 'chips' }, p.occupants.map(h => el('a', { class: 'chip', href: '#/team/' + h }, '@' + h))) : el('span', { class: 'muted' }, p.kind === 'worker' ? 'No workers running.' : 'Vacant.')));
+  if (p.kind === 'worker') {
+    const brief = el('textarea', { placeholder: 'What this worker should do. If you name a ticket, the ticket is its brief and this is extra instruction.' }), ticket = el('input', { placeholder: 'T-12 (optional)' }), model = el('input', { placeholder: p.model || 'pool default' });
+    const login = el('select', {}, el('option', { value: '' }, 'pool default'), logins.map(l => el('option', { value: l.name }, l.name)));
+    detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, field('Brief', brief),
+      el('div', { class: 'grid2' }, field('Ticket to hand over', ticket), field('Model for this worker', model), field('Login for this worker', login)),
+      el('div', { class: 'actions' }, act('Spawn', async () => {
+        const r = await tool('worker_spawn', { position: p.slug, brief: brief.value || undefined, ticket: ticket.value.trim() || undefined, model: model.value.trim() || undefined, login: login.value || undefined });
+        await refresh(); location.hash = '#/team/' + r.worker.slice(1) + '/session'; return 'Spawned ' + r.worker;
+      }), el('span', { class: 'muted' }, 'The worker reports to you, runs in its own home directory, and leaves when it is done.'))));
+  } else {
+    const handle = el('input', { placeholder: 'handle' }), name = el('input', { placeholder: 'display name' }), persona = el('textarea', { placeholder: 'Optional: individual character and working style' });
+    const kind = el('select', {}, el('option', { value: 'agent' }, 'Agent'), el('option', { value: 'human' }, 'Human'));
+    const who = el('select', {}, S.staff.filter(s => !p.occupants.includes(s.handle)).map(s => el('option', { value: s.handle }, `${s.name} (@${s.handle})`))), until = el('input', { type: 'date' });
+    const leaver = el('select', {}, p.occupants.map(h => el('option', {}, h)));
+    detail.append(el('h2', {}, 'Add someone new to this role'), el('div', { class: 'card' }, el('div', { class: 'grid2' }, field('Handle', handle), field('Name', name), field('Kind', kind)), field('Persona', persona),
+        el('div', { class: 'actions' }, act('Hire', async () => { await tool('staff_hire', { handle: handle.value.trim(), name: name.value || undefined, kind: kind.value, position: p.slug, persona: persona.value || undefined }); await refresh(); route(); return 'Hired'; }))),
+      el('h2', {}, 'Seat an existing person'), el('div', { class: 'card' }, el('div', { class: 'grid2' }, field('Person', who), field('Until (optional, e.g. covering for a day)', until)),
+        el('div', { class: 'actions' }, act('Seat', async () => { await tool('seat_assign', { handle: who.value, position: p.slug, until: until.value ? new Date(until.value + 'T23:59:59').toISOString() : undefined }); await refresh(); route(); return 'Seated'; }, ''),
+          p.occupants.length ? [leaver, act('Remove from role', async () => { await tool('seat_assign', { handle: leaver.value, position: p.slug, remove: true }); await refresh(); route(); return 'Removed'; }, '')] : null)));
+  }
+  detail.append(el('h2', {}, 'Side-context shared by this role'), el('div', { class: 'card' }, p.context.length ? el('dl', {}, p.context.map(n => [el('dt', {}, n.key), el('dd', {}, linkify(n.value))])) : el('span', { class: 'muted' }, 'Nothing pinned. Occupants maintain this themselves.')));
+}
+
+// ── inbox ──
+async function viewInbox() {
+  const rows = await api('inbox');
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Inbox'), el('div', { class: 'meta' }, 'Notices addressed to you: messages, ticket changes, escalations, and anything you subscribed to.')),
+    el('div', { class: 'body' }, rows.length ? rows.map(n => el('div', { class: 'card', style: n.read ? 'opacity:.6' : '' }, el('div', { class: 'muted' }, when(n.created_at) + ' · ' + n.type + (n.urgent ? ' · urgent' : '')), el('div', {}, linkify(n.body)))) : el('div', { class: 'empty' }, 'Nothing yet.')));
+  await fetch('/api/inbox/read', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); refresh();
+}
+
+window.addEventListener('hashchange', route);
+refresh().then(route);
+setInterval(() => refresh().catch(() => {}), 3000);
+</script>
+</body>
+</html>

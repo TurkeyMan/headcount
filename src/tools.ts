@@ -37,7 +37,9 @@ tool('position_define', 'Create or update a position (role). Requires management
   slug: z.string(), title: z.string().optional(), description: z.string().optional().describe('What the role is responsible for'),
   role_prompt: z.string().optional().describe('Standing instructions given to any agent occupying this position'),
   reports_to: z.string().optional().describe('Slug of the position this one reports to'), kind: z.enum(['standing', 'worker']).optional(),
-  model: z.string().optional(), can_manage: z.boolean().optional(),
+  model: z.string().optional().describe('Default model for agents in this position, e.g. claude-opus-5-5. "" clears it.'),
+  login: z.string().optional().describe('Default login for agents in this position (see login_list). "" clears it.'), can_manage: z.boolean().optional(),
+  expertise: z.array(z.string()).optional().describe('Topics this role is the authority on (repos, subsystems, domains), so others can find its occupants with who_knows'),
 }, (c, a) => { requireManager(c); const p = c.h.definePosition(a); return `Position ${p.slug} "${p.title}" saved`; });
 tool('staff_hire', 'Add a standing staff member (agent or human) and seat them in a position. Requires management rights. For temporary task workers use worker_spawn.', {
   handle: z.string(), name: z.string().optional(), kind: z.enum(['agent', 'human']), position: z.string().describe('Position slug'),
@@ -52,6 +54,18 @@ tool('seat_assign', 'Seat an existing staff member in a position, or end their s
   c.h.seat(s.id, a.position, { until: a.until });
   return `@${s.handle} seated in ${a.position}${a.until ? ` until ${a.until}` : ''}`;
 });
+
+tool('staff_set', 'Change a staff member\'s own settings: model and login (overriding their position\'s defaults; "" clears the override), persona, or name. Takes effect from their next session. Requires management rights.', {
+  handle: z.string(), model: z.string().optional(), login: z.string().optional(), persona: z.string().optional(), name: z.string().optional(),
+  expertise: z.array(z.string()).optional().describe('Topics this person holds context on'),
+}, (c, a) => { requireManager(c); return c.h.describeStaff(c.h.setStaff(a.handle, a)); });
+tool('login_list', 'The logins agent sessions can run under. A login is a named reference to credentials; secrets are never stored or shown.', {},
+  c => c.h.logins().map(l => ({ name: l.name, provider: l.provider, kind: l.kind, value: l.value, note: l.note })));
+tool('login_define', 'Create or update a login. kind "default": this machine\'s own Claude sign-in. kind "config_dir": value is a directory holding a separately signed-in Claude profile. kind "api_key_env": value is the NAME of an environment variable, set where the host runs, that holds an API key. Never put a key itself here. Requires management rights.', {
+  name: z.string(), kind: z.enum(['default', 'config_dir', 'api_key_env']).optional(), value: z.string().optional(), note: z.string().optional(),
+}, (c, a) => { requireManager(c); const l = c.h.defineLogin(a); return `Login ${l.name} saved (${l.kind})`; });
+tool('login_delete', 'Remove a login. Positions and staff that used it fall back to the host default. Requires management rights.', { name: z.string() },
+  (c, a) => { requireManager(c); c.h.deleteLogin(a.name); return 'Deleted'; });
 
 // ── side-context ──
 tool('context_set', 'Pin a short note in side-context: state that should outlive this session but is not company knowledge (current focus, commitments, pointers to tickets/articles). scope "me" is private to you; a position slug is shared with everyone seated there. It is shown to you at the start of every session, so keep it small and current.', {
@@ -87,7 +101,13 @@ tool('conv_conclude', 'Mark a conversation concluded and record its outcome: wha
 }, (c, a) => { c.h.concludeConversation(parseId(a.conversation), c.staffId, a.summary); return 'Concluded'; });
 
 // ── knowledge & search ──
-tool('search', 'Search company knowledge: knowledge base articles and conversation history together, by text and/or tags. Do this before starting work, before asking a colleague, and before writing a new article.', {
+tool('who_knows', 'Find who already holds context on a topic, and what is already written about it. Returns existing articles and finished tickets to read first, then the people to ask, with the evidence for each (declared expertise, articles written, projects led, tickets worked). Use it after search comes up short and before investigating something yourself: a short question to the right person costs far less than rediscovering it.', {
+  topic: z.string().describe('A subsystem, repo, feature, or question in a few words'),
+}, (c, a) => c.h.whoKnows(a.topic, c.staffId));
+tool('expertise_set', 'Declare the topics you now hold real working context on (a repo, a subsystem, a domain), so colleagues can find you with who_knows. Keep it honest and current: replace the whole list each time.', {
+  topics: z.array(z.string()),
+}, (c, a) => { c.h.setStaff(c.h.staff(c.staffId).handle, { expertise: a.topics }); return `Expertise: ${a.topics.join(', ') || '(none)'}`; });
+tool('search', 'Search company knowledge: knowledge base articles and conversation history together, by text and/or tags (with neither, lists the most recent). Do this before starting work, before asking a colleague, and before writing a new article.', {
   query: z.string().optional(), tags, in: z.array(z.enum(['kb', 'conversations'])).optional().describe('Default both'), limit: z.number().optional(),
 }, (c, a) => c.h.search(a));
 tool('kb_read', 'Read a knowledge base article.', { slug: z.string().describe('e.g. kb:deploy-process'), version: z.number().optional() }, (c, a) => c.h.kbRead(a.slug, a.version));
@@ -178,7 +198,9 @@ tool('milestone_set', 'Add a milestone to a project (omit id), or update one (ti
 tool('worker_spawn', 'Spawn a temporary worker agent from a worker-pool position to take a ticket and work it to completion in its own session. Put the full brief on the ticket (brief plus scope/risk/check items) first: the ticket is the worker\'s whole context. You stay the ticket owner and are notified when it is blocked, revised, or ready for review. Requires management rights.', {
   position: z.string().describe('Worker-pool position slug (see org_chart)'), ticket: id('Ticket to hand over, e.g. T-12').optional(),
   brief: z.string().optional().describe('Extra instructions beyond the ticket, or the whole task if there is no ticket'),
-}, (c, a) => c.h.spawnWorker({ by: c.staffId, position: a.position, ticket_id: a.ticket ? parseId(a.ticket) : undefined, brief: a.brief }));
+  model: z.string().optional().describe('Model for this worker, overriding the pool default (e.g. a stronger model for a hard ticket)'),
+  login: z.string().optional().describe('Login for this worker, overriding the pool default'),
+}, (c, a) => c.h.spawnWorker({ by: c.staffId, position: a.position, ticket_id: a.ticket ? parseId(a.ticket) : undefined, brief: a.brief, model: a.model, login: a.login }));
 tool('escalate', 'Raise a question, concern or problem you cannot or should not resolve alone. Opens an urgent recorded discussion with your manager (default), the nearest human, or a named person, and notes it on the ticket. Do this as soon as things go sideways rather than guessing or pushing on.', {
   subject: z.string().describe('One line'), body: z.string().describe('What happened, what you tried, what you need decided'),
   to: z.string().optional().describe('"manager" (default), "human", or a handle'), ticket: id('Related ticket').optional(),
