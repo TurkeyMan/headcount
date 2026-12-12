@@ -12,6 +12,7 @@ import { callTool } from './tools.ts';
 import { refreshAccounts } from './accounts.ts';
 import { fullHistory, recordSize } from './records.ts';
 import { restOf, waitInputs, waitingOn } from './waiting.ts';
+import { modelOptions } from './model-options.ts';
 import type { WaitInputs } from './waiting.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
@@ -147,6 +148,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
           record_bytes: recordSize(x.id) });
 
   const routes: [method: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
+    ['GET', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET', /^\/api\/state$/, () => ({
       host: hostAlive(), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
