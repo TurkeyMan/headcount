@@ -260,6 +260,11 @@ tool('milestone_set', 'Add a milestone to a project (omit id), or update one (ti
   project: z.string(), id: z.number().optional(), title: z.string().optional(), due_at: z.string().optional().describe('ISO date'), status: z.enum(['open', 'done', 'dropped']).optional(),
 }, (c, a) => c.h.setMilestone({ ...a, by: c.staffId }));
 
+tool('status_update', 'Record a short factual progress or focus change in your activity stream. Use only for meaningful changes; avoid secrets, private conversation text and repetitive updates. Does not change ticket now/status/log or replace rest_note. Identical immediate repeats within 60 seconds return recorded=false; explicit subscribers may receive notices.', {
+  text: z.string().describe('One concise factual line, max 240 characters'),
+  ticket: id('Your currently assigned open ticket; defaults to a still-authorized current session ticket').optional(),
+}, (c, a) => c.h.statusUpdate({ by: c.staffId, session_id: c.sessionId, ticket_id: a.ticket !== undefined ? parseId(a.ticket) : undefined, text: a.text }));
+
 // ── delegation ──
 tool('worker_spawn', 'Spawn a temporary worker agent from a worker-pool position to take a ticket and work it to completion in its own session. Put the full brief on the ticket (brief plus scope/risk/check items) first: the ticket is the worker\'s whole context. You stay the ticket owner and are notified when it is blocked, revised, or ready for review. Requires management rights, except that the owner or assignee of an epic may spawn workers for that epic\'s sub-tickets; the worker then reports to you.', {
   position: z.string().describe('Worker-pool position slug (see org_chart)'), ticket: id('Ticket to hand over, e.g. T-12').optional(),
