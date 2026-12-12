@@ -161,6 +161,7 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
 .tk .meta .chip, .tk .refs .chip { cursor: auto; display: inline-flex; gap: 4px; align-items: baseline; max-width: 100%; overflow-wrap: anywhere; }
 .tk .meta .chip b, .tk .refs .chip b { font-weight: 600; color: var(--muted); }
 .chip.spend { cursor: help; display: inline-flex; gap: 4px; align-items: baseline; font-weight: 400; } .chip.spend b { font-weight: 600; color: var(--muted); } .tk a.chip { color: var(--ink); cursor: pointer; } .tk a.chip:hover { border-color: var(--accent); text-decoration: none; }
+.cacheline { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; margin-top: 6px; }
 .tk .now { margin: 12px 0 4px; padding: 8px 12px; border-left: 4px solid var(--accent); background: var(--panel); border-radius: 0 6px 6px 0; font-size: 15px; font-weight: 550; overflow-wrap: anywhere; }
 .tk .now.unset { color: var(--muted); font-weight: 400; font-style: italic; border-color: var(--line); }
 .tk .result { margin: 8px 0 4px; padding: 8px 12px; border-left: 4px solid var(--good); background: var(--panel); border-radius: 0 6px 6px 0; overflow-wrap: anywhere; }
@@ -234,16 +235,53 @@ const when = iso => { const d = new Date(iso), today = new Date().toDateString()
 const list = s => s.split(',').map(x => x.trim()).filter(Boolean);
 /** T-41: spend (sum of ledger turns) as a compact chip: cost, then tokens. The tooltip says what is counted and what is missing. */
 const tok = n => n == null ? '?' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n);
+const usd = n => '$' + n.toFixed(n < 1 ? 4 : 2);
+const expandedEstimates = new Set();
+function estimateLine(e) {
+  if (!e || !e.turns) return null;
+  const label = `API-equivalent estimate — partial: ${e.usd == null ? 'unavailable' : usd(e.usd)} · ${e.covered_turns}/${e.turns} Codex turns with priced components · writes excluded`;
+  return el('details', { class: 'apiestimate', style: 'font-size:12px;white-space:normal;overflow-wrap:anywhere', title: e.assumptions,
+    open: expandedEstimates.has(e.scope), ontoggle: event => { if (event.target.open) expandedEstimates.add(e.scope); else expandedEstimates.delete(e.scope); } },
+    el('summary', { style: 'cursor:pointer' }, label),
+    el('div', {}, `${e.assumptions} Rate version: ${e.rate_version}. ${e.unsupported_turns} unsupported-model turns; ${e.missing_token_turns} supported-model turns with missing token fields. ${e.omitted_write_tokens} reported write tokens omitted (zero may mean unreported).`),
+    e.models.map(m => el('div', {}, `${m.model || 'Unknown model'}: ${m.turns} turns; ${m.usd == null ? 'unavailable' : usd(m.usd)}. `,
+      m.rates ? el('a', { href: m.source, target: '_blank', rel: 'noopener' }, `Source: USD/M input ${m.rates.input}, cache read ${m.rates.cached_input}, output ${m.rates.output}`) : 'No verified rate.')),
+    el('a', { href: e.subscription_source, target: '_blank', rel: 'noopener' }, 'Subscription allowance and API billing are separate'));
+}
+function sessionCostLabel(s) {
+  const sp = s.spend, e = sp?.api_estimate;
+  return [sp?.cost_usd == null ? 'reported cost unknown' : `${usd(sp.cost_usd)} reported`,
+    e?.turns ? `API eq. partial ${e.usd == null ? 'unavailable' : usd(e.usd)} (${e.covered_turns}/${e.turns} turns; writes excluded)` : ''].filter(Boolean).join(' · ');
+}
 function spendChip(sp, what) {
   if (!sp || !sp.turns) return el('span', { class: 'chip spend', title: `No turns recorded for this ${what} yet. Spend is counted from the ledger, per finished turn.` }, el('b', {}, 'spend'), '—');
   const priced = sp.turns - sp.unpriced, counted = sp.turns - sp.uncounted;
-  const cost = priced ? '$' + (sp.cost_usd < 10 ? sp.cost_usd.toFixed(sp.cost_usd < 1 ? 3 : 2) : Math.round(sp.cost_usd)) : 'no cost';
+  const cost = priced ? usd(sp.cost_usd) + ' reported' : 'reported cost unknown';
   const tokens = counted ? `${tok(sp.tokens_in)} in · ${tok(sp.tokens_out)} out · ${tok((sp.cache_read || 0) + (sp.cache_write || 0))} cache` : '';
   const tip = [`${sp.estimate ? '≈ ' : ''}${sp.turns} turn${sp.turns === 1 ? '' : 's'} charged to this ${what}.`,
     sp.estimate ? 'Estimate: each turn woken by this conversation is split evenly among the conversations it handled.' : '',
     counted ? `Tokens: ${sp.tokens_in} input, ${sp.tokens_out} output, ${sp.cache_read} cache read, ${sp.cache_write} cache write.` : '',
     sp.unpriced ? `${sp.unpriced} turn(s) reported no cost (Codex reports tokens only).` : '', sp.uncounted ? `${sp.uncounted} turn(s) reported no tokens.` : ''].filter(Boolean).join('\n');
-  return el('span', { class: 'chip spend', title: tip }, el('b', {}, sp.estimate ? 'spend ≈' : 'spend'), [cost, tokens].filter(Boolean).join(' · '));
+  return el('span', {}, el('span', { class: 'chip spend', title: tip }, el('b', {}, sp.estimate ? 'spend ≈' : 'spend'), [cost, tokens].filter(Boolean).join(' · ')), estimateLine(sp.api_estimate));
+}
+/** T-78: the last completed turn's observed cache reuse, and separately whether the session can be carried on. History only:
+ *  the harness has no reading of the cache's current state or expiry, so it never shows one (kb:harness-session-cache-visibility-and-idle-warming-t74). */
+const RESUME_TEXT = { resumable: ['resumable', 'The harness can carry this session on with its conversation kept. That says nothing about the provider\'s cache.'],
+  ended: ['ended', 'This session is over; contact starts a new session, which builds its context afresh.'], not_started: ['not started', 'The runtime has not started this session yet.'] };
+function cacheLine(s) {
+  const [rlabel, rtip] = RESUME_TEXT[s.resumable] || ['unknown', ''];
+  const resume = el('span', { class: 'chip spend', title: rtip }, el('b', {}, 'session'), rlabel);
+  const c = s.cache, unknown = el('span', { class: 'muted', title: 'The harness does not probe the provider. It cannot tell whether the cache is still warm or when it expires.' }, 'Current cache availability unknown.');
+  if (!c) return el('div', { class: 'cacheline' }, resume, el('span', { class: 'chip spend', title: 'Cache reuse is read from the ledger, one row per finished turn.' }, el('b', {}, 'last turn cache'), 'no completed turn recorded'), unknown);
+  const missing = c.unreported.map(k => ({ tokens_in: 'uncached input', cache_read: 'cache read', cache_write: 'cache write' })[k]);
+  const what = c.share != null ? `${Math.round(c.share * 100)}% of input served from cache`
+    : missing.length ? `unreported (${missing.join(', ')})` : 'no input reported';
+  const counts = missing.length ? '' : ` · ${tok(c.cache_read)} read · ${tok(c.cache_write)} written${c.runtime === 'codex' && c.cache_write === 0 ? ' (Codex may not report writes)' : ''} · ${tok(c.tokens_in)} uncached`;
+  const tip = [`Last completed turn, turn aggregate${c.model ? ` (${c.model})` : ''}: ${c.cache_read ?? 'unreported'} cache read, ${c.cache_write ?? 'unreported'} cache write, ${c.tokens_in ?? 'unreported'} uncached input tokens.`,
+    'This is the share over the whole turn, not the last request\'s hit rate.', ...c.notes,
+    'Observed is when the turn was recorded as finished, not when the cache was last refreshed.'].join('\n');
+  return el('div', { class: 'cacheline' }, resume,
+    el('span', { class: 'chip spend', title: tip }, el('b', {}, 'last turn cache'), what + counts + ` · observed ${when(c.at)}`), unknown);
 }
 const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : /^D-\d+$/.test(ref) ? '#/decisions' : ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref : '#/kb/' + ref.slice(3);
 /** Text with T-12, C-5, kb:slug and @handle turned into links. */
@@ -660,8 +698,8 @@ async function viewStaff(handle, tab) {
     if (!d.sessions.length) return body.append(el('div', { class: 'empty' }, 'No session yet. This agent starts one when it receives a message or a ticket.'));
     let current = d.sessions[0].id, count = -1;
     const log = el('div', { class: 'log' });
-    const picker = el('select', { style: 'width:auto', onchange: () => { current = picker.value; count = -1; load(); } },
-      d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · $${s.cost_usd}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
+    const picker = el('select', { style: 'width:auto;max-width:100%', onchange: () => { current = picker.value; count = -1; load(); } },
+      d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · ${sessionCostLabel(s)}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
     const info = el('div', { class: 'muted', style: 'margin-top:8px' });
     const KIND = { PROMPT: 'received', STEER: 'received while working', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
     // T-7: the activity log (the harness's short notes) or the full record (every message, call and result, across runtimes)
@@ -670,24 +708,30 @@ async function viewStaff(handle, tab) {
       el('button', { 'data-v': v, class: v === view ? 'on' : '', onclick: () => { view = v; count = -1; views.querySelectorAll('button').forEach(b => b.className = b.dataset.v === view ? 'on' : ''); load(); } }, label)));
     const RKIND = { text: r => r === 'user' ? 'received' : 'said', call: () => 'called', result: () => 'result' };
     const mb = n => n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' kB';
+    let loads = 0;   // T-78: newest selection/view/poll wins, including full-record loads
     async function load() {
-      const s = d.sessions.find(x => x.id === current), sw = s.switching || {};
+      const want = current, wantView = view, mine = ++loads;
+      const [fresh, payload] = await Promise.all([api(`session/${want}`), api(`session/${want}/${wantView === 'record' ? 'record' : 'log'}?tail=400`)]);
+      if (mine !== loads || want !== current || wantView !== view || fresh.id !== want) return;
+      const i = d.sessions.findIndex(x => x.id === want);
+      if (i < 0) return;
+      const s = d.sessions[i] = fresh, sw = s.switching || {};
       info.replaceChildren(spendChip(s.spend, 'session'), ' A session is the agent\'s private working context; nobody else reads it. ',
         `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
         s.record_bytes ? `Record ${mb(s.record_bytes)}. ` : '', sw.from ? `Took over from ${sw.from}. ` : '', sw.to ? `Handed over to ${sw.to}. ` : '',
         sw.pending ? el('b', {}, `Switches to ${sw.pending.model || (sw.pending.model === null ? 'the default model' : s.model || 'the same model')}${sw.pending.account ? ' on ' + sw.pending.account : ''} at its next turn. `) : '',
         sw.handover ? el('b', {}, 'Handover asked for: waiting for the agent\'s brief. ') : '',
-        s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '');
+        s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '', cacheLine(s));
       const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
-      if (view === 'record') {
-        const r = await api(`session/${current}/record?tail=400`);
+      if (wantView === 'record') {
+        const r = payload;
         if (r.total === count) return; count = r.total;
         log.replaceChildren(...(r.total > r.entries.length ? [el('div', { class: 'muted' }, `Showing the last ${r.entries.length} of ${r.total} entries.`)] : []),
           ...r.entries.map(e => el('div', { class: 'entry ' + (e.kind === 'text' ? (e.role === 'user' ? 'PROMPT' : 'THINKS') : e.kind === 'call' ? 'USES' : 'TOOL') },
             el('div', { class: 'k' }, `#${e.n} ${RKIND[e.kind](e.role)}${e.name ? ' · ' + e.name : ''}`), el('div', { class: 'text' }, e.text.length > 4000 ? e.text.slice(0, 4000) + ` … (${e.text.length - 4000} more characters)` : e.text))));
         if (!r.total) log.append(el('div', { class: 'muted' }, 'No record for this session yet.'));
       } else {
-        const entries = await api(`session/${current}/log?tail=400`);
+        const entries = payload;
         if (entries.length === count) return; count = entries.length;
         log.replaceChildren(...entries.map(e => el('div', { class: 'entry ' + e.kind }, el('div', { class: 'k' }, KIND[e.kind] + ' · ' + when(e.at)), el('div', { class: 'text' }, linkify(e.text)))));
         if (!entries.length) log.append(el('div', { class: 'muted' }, 'Nothing recorded yet.'));
