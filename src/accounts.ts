@@ -10,7 +10,7 @@ import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { DATA_DIR, now } from './db.ts';
 import type { Account, Harness } from './harness.ts';
 
-export type UsageWindow = { label: string; used_pct: number | null; resets_at: string | null };
+export type UsageWindow = { key?: string; duration_ms?: number; label: string; used_pct: number | null; resets_at: string | null };
 export type AccountUsage = {
   ok: boolean; checked_at: string; identity?: string; plan?: string; windows: UsageWindow[];
   models: { id: string; name?: string; default?: boolean }[]; default_model?: string; note?: string; error?: string;
@@ -96,10 +96,10 @@ async function probeCodex(a: Account): Promise<AccountUsage> {
     if (!acct) return { ok: false, checked_at: now(), windows: [], models: [], error: 'Not signed in' };
     const [limits, models] = await Promise.all([srv.request('account/rateLimits/read').catch(() => null), srv.request('model/list', {}).catch(() => ({ data: [] }))]);
     const windows: UsageWindow[] = [], notes: string[] = [];
-    const byId = Object.values((limits?.rateLimitsByLimitId ?? (limits?.rateLimits ? { codex: limits.rateLimits } : {})) as Record<string, any>);
-    for (const l of byId) {
+    const byId = Object.entries((limits?.rateLimitsByLimitId ?? (limits?.rateLimits ? { codex: limits.rateLimits } : {})) as Record<string, any>);
+    for (const [limitId, l] of byId) {
       const prefix = l.limitName ? `${l.limitName}, ` : '';
-      for (const w of [l.primary, l.secondary]) if (w) windows.push({ label: prefix + spanLabel(w.windowDurationMins), used_pct: w.usedPercent ?? null, resets_at: iso(w.resetsAt) });
+      for (const [slot, w] of [['primary', l.primary], ['secondary', l.secondary]] as const) if (w) windows.push({ key: `codex:${limitId}:${slot}:${w.windowDurationMins ?? 'unknown'}`, duration_ms: w.windowDurationMins ? w.windowDurationMins * 60_000 : undefined, label: prefix + spanLabel(w.windowDurationMins), used_pct: w.usedPercent ?? null, resets_at: iso(w.resetsAt) });
       if (l.rateLimitReachedType) notes.push(String(l.rateLimitReachedType).replace(/_/g, ' '));
       if (l.credits?.hasCredits) notes.push(l.credits.unlimited ? 'unlimited credits' : `credits ${l.credits.balance}`);
     }
@@ -123,11 +123,11 @@ async function probeClaude(a: Account): Promise<AccountUsage> {
     const u = await within(q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }));
     const [info, models] = await Promise.all([within(q.accountInfo()).catch(() => null), within(q.supportedModels()).catch(() => [])]);
     const windows: UsageWindow[] = [], rl = u.rate_limits as Record<string, any> | null;
-    const add = (label: string, w: any) => { if (w && w.utilization != null) windows.push({ label, used_pct: w.utilization_precise ?? w.utilization, resets_at: w.resets_at ?? null }); };
+    const add = (label: string, w: any, key: string, duration_ms?: number) => { if (w && w.utilization != null) windows.push({ key: `claude:${key}`, duration_ms, label, used_pct: w.utilization_precise ?? w.utilization, resets_at: w.resets_at ?? null }); };
     if (rl) {
-      add('5-hour', rl.five_hour); add('Weekly', rl.seven_day); add('Weekly, Opus', rl.seven_day_opus); add('Weekly, Sonnet', rl.seven_day_sonnet);
-      for (const m of rl.model_scoped ?? []) add(m.display_name, m);
-      if (rl.extra_usage?.is_enabled) add('Extra usage', rl.extra_usage);
+      add('5-hour', rl.five_hour, 'five_hour', 5 * 3600_000); add('Weekly', rl.seven_day, 'seven_day', 7 * 86400_000); add('Weekly, Opus', rl.seven_day_opus, 'seven_day_opus', 7 * 86400_000); add('Weekly, Sonnet', rl.seven_day_sonnet, 'seven_day_sonnet', 7 * 86400_000);
+      for (const m of rl.model_scoped ?? []) add(m.display_name, m, `model:${m.model ?? m.display_name}`);
+      if (rl.extra_usage?.is_enabled) add('Extra usage', rl.extra_usage, 'extra_usage');
     }
     return { ok: true, checked_at: now(), identity: info?.email ?? info?.organization ?? undefined, plan: u.subscription_type ?? info?.subscriptionType ?? (info?.apiKeySource ? 'API key' : undefined), windows,
       models: (models ?? []).filter(m => m.value !== 'default').map(m => ({ id: m.resolvedModel || m.value, name: m.displayName })).filter((m, i, all) => all.findIndex(x => x.id === m.id) === i),
@@ -143,7 +143,7 @@ export function refreshAccount(h: Harness, a: Account): Promise<AccountUsage> {
   if (!p) {
     p = (a.provider === 'codex' ? probeCodex(a) : probeClaude(a))
       .catch((e: Error): AccountUsage => ({ ok: false, checked_at: now(), windows: [], models: [], error: e.message.slice(0, 300) }))
-      .then(u => { h.setAccountUsage(a.id, u); inFlight.delete(a.id); return u; });
+      .then(u => { h.setAccountUsage(a.id, u); return u; }).finally(() => { inFlight.delete(a.id); });
     inFlight.set(a.id, p);
   }
   return p;

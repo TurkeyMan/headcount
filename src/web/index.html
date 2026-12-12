@@ -887,6 +887,26 @@ async function runtimePicker(accountName, modelName, fallback) {
 }
 
 // ── accounts ──
+// T-57: quota history, per window; overlapping quotas share ledger spend.
+async function usagePanel(name, archived) {
+  const d = archived || await api('accounts/' + encodeURIComponent(name) + '/history');
+  const pct = n => n == null ? '—' : n.toFixed(1) + '%';
+  const spend = s => !s.turns ? 'No recorded turns' : `${s.cost_usd == null ? 'Cost unknown' : '$' + s.cost_usd.toFixed(3)} · ${s.turns} ${s.turns === 1 ? 'turn' : 'turns'} · ${s.tokens_in == null && s.tokens_out == null && s.cache_read == null && s.cache_write == null ? 'tokens unknown' : ((s.tokens_in || 0) + (s.tokens_out || 0) + (s.cache_read || 0) + (s.cache_write || 0)).toLocaleString() + ' reported tokens'}${s.unknown_cost_turns ? ' · ' + s.unknown_cost_turns + ' with unknown cost' : ''}`;
+  const table = (head, rows) => el('div', { style: 'overflow-x:auto;max-width:100%', tabindex: '0', role: 'region', 'aria-label': 'Quota history table; scroll horizontally for all columns' },
+    el('table', { class: 'stoptable', style: head.length > 3 ? 'min-width:760px' : '' }, el('tr', {}, head.map(x => el('th', {}, x))), rows.map(row => el('tr', {}, row.map(x => el('td', {}, x))))));
+  return el('div', {}, el('h2', {}, archived ? `${d.account} (${d.provider}, deleted): quota history` : 'Quota history'),
+    archived ? el('p', { class: 'muted' }, 'Historical quota observations retained after account deletion. Ledger spend is unavailable for deleted accounts.') : null,
+    el('p', { class: 'muted' }, 'Waste = average unused percentage at observed resets. Estimates use the last poll before each reset; gaps can hide usage or multiple resets. Samples: 30 days; reset history retained. Spend covers account-wide recorded turns in each observed period; overlapping and model quotas share spend. Accounts may share one sign-in.'),
+    !d.windows.length ? el('p', { class: 'muted' }, 'No valid quota samples yet.') : d.windows.map(w => el('div', { class: 'card' },
+      el('h2', {}, w.label), el('p', {}, `Waste over ${w.periods} observed periods: ${pct(w.waste_pct)}`),
+      archived ? null : el('p', { class: 'muted' }, 'Current observed period: ' + spend(w.current_spend)),
+      w.months.length ? table(['Reset month', 'Periods', 'Waste'], w.months.map(m => [m.month, String(m.periods), pct(m.waste_pct)])) : null,
+      el('h2', {}, 'Latest resets (up to 100)'), w.resets.length ? table(['Observed between', 'Timing / signal', 'Used before', 'Unused (waste)', 'Next reset', 'Period spend'], w.resets.map(r => [
+        el('span', {}, el('span', { style: 'white-space:nowrap' }, new Date(r.previous_sampled_at).toLocaleString()), el('br'), el('span', { style: 'white-space:nowrap' }, new Date(r.detected_at).toLocaleString())),
+        el('span', {}, r.timing === 'early' ? el('strong', { class: 'chip err', style: 'margin:0' }, 'early') : r.timing, ' / ' + r.reason),
+        pct(r.previous_used_pct), pct(r.unused_pct), r.resets_at ? new Date(r.resets_at).toLocaleString() : 'unknown', archived ? 'Unavailable' : spend(r.spend)])) : el('p', { class: 'muted' }, 'No resets observed yet.'))));
+}
+
 async function viewAccounts(name) {
   const { accounts, default: dflt } = await api('accounts');
   const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: '#/accounts/new' }, el('button', { class: 'primary' }, 'Register account')),
@@ -897,7 +917,11 @@ async function viewAccounts(name) {
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px;overflow:auto' });
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Accounts'), el('div', { class: 'meta' }, 'The sign-ins agent sessions run under. Each account belongs to Claude Code or Codex, which decides the runtime; several can be signed in at once. Pick account and model per role, per person, or per spawned worker.')),
     el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
-  if (!name) return detail.append(el('div', { class: 'muted' }, 'Pick an account to see its limits and how to sign it in, or register another.'));
+  if (!name) {
+    detail.append(el('div', { class: 'muted' }, 'Pick an account to see its limits and how to sign it in, or register another.'));
+    for (const archive of await api('usage-history')) detail.append(await usagePanel(archive.account, archive));
+    return;
+  }
 
   const isNew = name === 'new', a = accounts.find(x => x.name === name) || { name: '', provider: 'claude', kind: 'config_dir', value: '', note: '' };
   if (!isNew && !a.name) return detail.append(el('div', { class: 'err' }, 'No such account.'));
@@ -910,6 +934,7 @@ async function viewAccounts(name) {
         u.note && u.windows.length ? el('p', { class: 'muted' }, u.note) : null,
         u.models.length ? el('p', { class: 'muted' }, 'Models: ' + u.models.map(m => m.id + (m.default ? ' (default)' : '')).join(', ')) : null],
       el('div', { class: 'actions' }, act('Check now', async () => { await api('accounts/refresh', { name: a.name }); route(); return ''; }, ''))));
+    detail.append(await usagePanel(a.name));
     if (a.kind !== 'api_key_env') detail.append(el('h2', {}, u && u.ok ? 'To sign in as someone else' : 'Sign in'), el('div', { class: 'card' },
       el('p', { class: 'muted', style: 'margin-top:0' }, a.kind === 'config_dir' ? `This account keeps its own sign-in in ${a.value}, apart from every other account. Run this once in a terminal${a.provider === 'claude' ? ', then type /login' : ''}; the harness never sees the password.` : `This account uses whatever ${a.provider === 'codex' ? 'Codex' : 'Claude Code'} is signed in to on this machine.${a.provider === 'claude' ? ' Run it and type /login to change that.' : ''}`),
       el('code', { class: 'cmd' }, a.sign_in)));

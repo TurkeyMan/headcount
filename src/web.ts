@@ -154,6 +154,9 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
     ['GET', /^\/api\/ticket\/T?-?(\d+)$/, m => ticketDetail(Number(m[1]), 200)],
     ['GET', /^\/api\/tickets$/, (_m, _b, url) => h.findTickets({ open_only: url.searchParams.get('all') !== '1', limit: 200 }).map(ticketSummary)],
     ['GET', /^\/api\/accounts$/, () => ({ default: h.defaultAccount()?.name ?? null, accounts: h.accounts().map(a => ({ ...h.accountView(a), checked_at: a.usage_at })) })],
+    // T-57: bounded reset detail, all-time/monthly waste summaries and account ledger spend.
+    ['GET', /^\/api\/usage-history$/, () => h.archivedUsage()],
+    ['GET', /^\/api\/accounts\/([^/]+)\/history$/, m => h.usageHistory(h.account(decodeURIComponent(m[1])).id)],
     ['POST', /^\/api\/accounts\/refresh$/, async (_m, body) => { await refreshAccounts(h, body?.name); return { ok: true }; }],
     // T-22: the image behind an attachment. Only files recorded in the attachments table are served; the id is the only input.
     ['GET', /^\/api\/attachment\/A?-?(\d+)$/, m => { const a = h.attachment(Number(m[1])); return new FileReply(a.mime, readFileSync(a.file)); }],

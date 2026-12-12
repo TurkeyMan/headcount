@@ -982,6 +982,45 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   ok('idle nudge: 5 minutes, one per spell, non-urgent, silent → owner once, reset by a rest note; skips the waiting, paused and standing; re-checked at write time');
 }
 
+// T-57 / T-61: exact early usage-table shape upgrades before archive indexes and allows history detachment.
+{
+  const { DatabaseSync } = await import('node:sqlite');
+  const { DB } = await import('../src/db.ts');
+  const legacyPath = join(dir, 'legacy-usage.db');
+  const raw = new DatabaseSync(legacyPath);
+  raw.exec(`CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, provider TEXT NOT NULL DEFAULT 'claude',
+    kind TEXT NOT NULL DEFAULT 'default', value TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+    INSERT INTO accounts (id,name,provider,created_at) VALUES (1,'legacy-account','codex','2026-01-01T00:00:00.000Z');
+    CREATE TABLE usage_samples (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, window_key TEXT NOT NULL, label TEXT NOT NULL,
+      used_pct REAL NOT NULL, resets_at TEXT, sampled_at TEXT NOT NULL, duration_ms INTEGER, source TEXT NOT NULL, period_started_at TEXT NOT NULL);
+    CREATE TABLE usage_resets (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, window_key TEXT NOT NULL, label TEXT NOT NULL,
+      previous_used_pct REAL NOT NULL, unused_pct REAL NOT NULL, previous_resets_at TEXT, resets_at TEXT,
+      previous_sampled_at TEXT NOT NULL, detected_at TEXT NOT NULL, period_started_at TEXT NOT NULL, timing TEXT NOT NULL, reason TEXT NOT NULL,
+      awaiting_drop INTEGER NOT NULL DEFAULT 0);
+    INSERT INTO usage_samples VALUES (7,1,'weekly','Weekly',5,NULL,'2026-01-02T00:00:00.000Z',604800000,'source','2026-01-01T00:00:00.000Z');
+    INSERT INTO usage_resets (id,account_id,window_key,label,previous_used_pct,unused_pct,previous_sampled_at,detected_at,period_started_at,timing,reason)
+      VALUES (9,1,'weekly','Weekly',90,10,'2026-01-01T00:00:00.000Z','2026-01-02T00:00:00.000Z','2026-01-01T00:00:00.000Z','unknown','drop');`);
+  raw.close();
+  const migrated = new DB(legacyPath);
+  for (const table of ['usage_samples', 'usage_resets']) {
+    const row = migrated.get<any>(`SELECT * FROM ${table}`)!;
+    assert.equal(row.account_name, 'legacy-account'); assert.equal(row.provider, 'codex');
+    assert.equal(migrated.all<any>(`PRAGMA table_info(${table})`).find(c => c.name === 'account_id').notnull, 0);
+    assert.ok(migrated.get("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", `${table}_archive`));
+  }
+  const legacyHarness = new Harness(migrated);
+  assert.equal(legacyHarness.usageHistory(1).windows[0].periods, 1);
+  legacyHarness.deleteAccount('legacy-account');
+  assert.equal(legacyHarness.archivedUsage()[0].windows[0].resets[0].id, 9);
+  assert.equal(migrated.get<any>('SELECT * FROM usage_samples WHERE id=7')!.account_id, null);
+  migrated.raw.close();
+  const reopened = new DB(legacyPath);
+  assert.equal(reopened.get<any>('SELECT * FROM usage_resets WHERE id=9')!.unused_pct, 10);
+  assert.equal(reopened.get<any>('PRAGMA integrity_check')!.integrity_check, 'ok');
+  reopened.raw.close();
+  ok('legacy usage migration: snapshot backfill before indexes, nullable archive detach, data preserved and restart idempotent');
+}
+
 assert.ok(TOOLS.length > 40);
 h.db.raw.close();
 rmSync(dir, { recursive: true, force: true });

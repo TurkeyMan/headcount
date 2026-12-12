@@ -4,6 +4,8 @@ import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSyn
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { DB, DATA_DIR, ftsQuery, now } from './db.ts';
+import { recordUsage, usageHistory, archivedUsage } from './usage.ts';
+import type { AccountUsage } from './accounts.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
@@ -251,9 +253,16 @@ export class Harness {
 
   /** Store a usage reading. A pause set by the host (the account hit a limit) survives the new reading until it runs out. */
   setAccountUsage(id: number, usage: object) {
-    const held = this.accountPause(this.account(id));
-    this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...usage, ...(held ? { paused_until: held.until, paused_reason: held.reason } : {}) }), now(), id);
+    // T-57: observation, inferred resets, notices and latest reading commit together.
+    this.db.tx(() => {
+      const account = this.account(id), held = this.accountPause(account);
+      recordUsage(this, account, usage as Partial<AccountUsage>);
+      this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...usage, ...(held ? { paused_until: held.until, paused_reason: held.reason } : {}) }), now(), id);
+    });
   }
+
+  usageHistory(id: number) { return usageHistory(this, id); }
+  archivedUsage() { return archivedUsage(this); }
 
   /** The pause on an account, if it hit a usage limit and the reset time has not come yet. */
   accountPause(a: Account | null | undefined): { until: string; reason: string } | null {
@@ -282,9 +291,14 @@ export class Harness {
 
   deleteAccount(name: string) {
     const l = this.account(name);
-    this.db.run('UPDATE positions SET account_id=NULL WHERE account_id=?', l.id);
-    this.db.run('UPDATE staff SET account_id=NULL WHERE account_id=?', l.id);
-    this.db.run('DELETE FROM accounts WHERE id=?', l.id);
+    this.db.tx(() => {
+      // T-57: retain snapshot history without attaching it to a subsequently reused account id.
+      this.db.run('UPDATE usage_samples SET account_id=NULL WHERE account_id=?', l.id);
+      this.db.run('UPDATE usage_resets SET account_id=NULL WHERE account_id=?', l.id);
+      this.db.run('UPDATE positions SET account_id=NULL WHERE account_id=?', l.id);
+      this.db.run('UPDATE staff SET account_id=NULL WHERE account_id=?', l.id);
+      this.db.run('DELETE FROM accounts WHERE id=?', l.id);
+    });
   }
 
   /** Per-person overrides of the position's model and account, plus name/persona. Empty string clears an override. */

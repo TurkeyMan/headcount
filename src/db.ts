@@ -195,6 +195,22 @@ CREATE TABLE IF NOT EXISTS ledger (
 );
 CREATE INDEX IF NOT EXISTS ledger_session ON ledger(session_id);
 CREATE INDEX IF NOT EXISTS ledger_ticket ON ledger(ticket_id);
+-- T-57: bounded poll history; reset records survive sample pruning.
+CREATE TABLE IF NOT EXISTS usage_samples (
+  id INTEGER PRIMARY KEY, account_id INTEGER, account_name TEXT NOT NULL, provider TEXT NOT NULL, window_key TEXT NOT NULL, label TEXT NOT NULL,
+  used_pct REAL NOT NULL, resets_at TEXT, sampled_at TEXT NOT NULL, duration_ms INTEGER,
+  source TEXT NOT NULL, period_started_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_samples_window ON usage_samples(account_id,window_key,id);
+CREATE INDEX IF NOT EXISTS usage_samples_time ON usage_samples(sampled_at);
+CREATE TABLE IF NOT EXISTS usage_resets (
+  id INTEGER PRIMARY KEY, account_id INTEGER, account_name TEXT NOT NULL, provider TEXT NOT NULL, window_key TEXT NOT NULL, label TEXT NOT NULL,
+  previous_used_pct REAL NOT NULL, unused_pct REAL NOT NULL, previous_resets_at TEXT, resets_at TEXT,
+  previous_sampled_at TEXT NOT NULL, detected_at TEXT NOT NULL, period_started_at TEXT NOT NULL,
+  timing TEXT NOT NULL, reason TEXT NOT NULL, awaiting_drop INTEGER NOT NULL DEFAULT 0, awaiting_schedule INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS usage_resets_window ON usage_resets(account_id,window_key,id);
+CREATE INDEX IF NOT EXISTS ledger_account_time ON ledger(account_id,at);
 -- ── retained session output ──
 CREATE TABLE IF NOT EXISTS vault (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', rel_path TEXT NOT NULL,
@@ -239,6 +255,31 @@ export class DB {
     this.ensureColumn('sessions', 'pause_now', 'INTEGER NOT NULL DEFAULT 0');   // T-43: a "Pause now" the host has yet to carry out (stop the running turn)
     this.ensureColumn('items', 'reviewer_id', 'INTEGER REFERENCES staff(id)');   // T-36 / D-4: set on a ticket's review check: who reviews it (review_request routes rounds back to them)
     this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
+    // T-57: a database made by an earlier cut of the usage tables lacks these; the archive indexes need them, so they come after
+    for (const t of ['usage_samples', 'usage_resets']) {
+      this.ensureColumn(t, 'account_name', "TEXT NOT NULL DEFAULT ''");
+      this.ensureColumn(t, 'provider', "TEXT NOT NULL DEFAULT ''");
+      this.run(`UPDATE ${t} SET account_name=COALESCE((SELECT name FROM accounts a WHERE a.id=${t}.account_id), account_name),
+        provider=COALESCE((SELECT provider FROM accounts a WHERE a.id=${t}.account_id), provider) WHERE account_name='' OR provider=''`);
+    }
+    this.ensureColumn('usage_resets', 'awaiting_schedule', 'INTEGER NOT NULL DEFAULT 0');
+    // Early T-57 tables required account_id. Archive detachment needs NULL; SQLite cannot relax a column in place.
+    this.tx(() => {
+      for (const table of ['usage_samples', 'usage_resets']) {
+        if (!this.all<{ name: string; notnull: number }>(`PRAGMA table_info(${table})`).some(c => c.name === 'account_id' && c.notnull)) continue;
+        const original = this.get<{ sql: string }>('SELECT sql FROM sqlite_master WHERE type=\'table\' AND name=?', table)!.sql;
+        const replacement = original.replace(new RegExp(`CREATE TABLE (?:IF NOT EXISTS )?${table}`, 'i'), `CREATE TABLE ${table}_nullable`)
+          .replace(/account_id\s+INTEGER\s+NOT\s+NULL/i, 'account_id INTEGER');
+        this.raw.exec(replacement);
+        this.raw.exec(`INSERT INTO ${table}_nullable SELECT * FROM ${table}; DROP TABLE ${table}; ALTER TABLE ${table}_nullable RENAME TO ${table};`);
+      }
+    });
+    // A legacy-table rebuild drops its indexes. Create these only after columns and constraints have migrated.
+    this.raw.exec(`CREATE INDEX IF NOT EXISTS usage_samples_window ON usage_samples(account_id,window_key,id);
+      CREATE INDEX IF NOT EXISTS usage_samples_time ON usage_samples(sampled_at);
+      CREATE INDEX IF NOT EXISTS usage_resets_window ON usage_resets(account_id,window_key,id);
+      CREATE INDEX IF NOT EXISTS usage_samples_archive ON usage_samples(account_id,account_name,provider,window_key,id);
+      CREATE INDEX IF NOT EXISTS usage_resets_archive ON usage_resets(account_id,account_name,provider,window_key,id);`);
   }
 
   private ensureColumn(table: string, column: string, decl: string) {
