@@ -26,7 +26,8 @@ const model = 'gpt-6.1-sol', opus = 'claude-opus-5-5';
 const reset = new Date(Date.now() + 3600_000).toISOString();
 function usage(pct: number, id = model, extra: object = {}) {
   return { ok: true, checked_at: new Date().toISOString(), models: [{ id }],
-    windows: [{ label: '5-hour', key: 'five-hour', used_pct: pct, duration_ms: 300 * 60_000, resets_at: reset }], ...extra };
+    windows: [{ label: '5-hour', key: 'five-hour', used_pct: pct, duration_ms: 300 * 60_000, resets_at: reset },
+      { label: 'Weekly', key: id === opus ? 'claude:seven_day' : 'codex:codex:secondary:10080', used_pct: pct, duration_ms: 7 * 86400_000, resets_at: reset }], ...extra };
 }
 function reading(name: string, pct: number, provider: 'codex' | 'claude' = 'codex') {
   const a = h.defineAccount({ name, provider }); h.setAccountUsage(a.id, usage(pct, provider === 'codex' ? model : opus)); return h.account(a.id);
@@ -51,9 +52,9 @@ for (const raw of [null, '{invalid', JSON.stringify(usage(20, model, { checked_a
 assert.equal(select([withUsage(usage(100, model, { checked_at: '2001-01-01' }))]).choice, undefined, 'stale exhaustion is not treated as free quota');
 assert.equal(select([withUsage(usage(20, model, { models: [] }))]).choice?.compatibility, 'unknown');
 const otherWindow = withUsage(usage(1, model, { windows: [{ used_pct: 1, duration_ms: 10080 * 60_000, resets_at: reset }] }));
-assert.equal(select([otherWindow, b]).choice?.quota, 'unknown', 'incomparable windows do not become precise credit');
-assert.match(select([otherWindow, b]).reason, /incomparable/);
-const early = withUsage(usage(60, model, { windows: [{ used_pct: 60, duration_ms: 300 * 60_000, resets_at: new Date(Date.now() + 60_000).toISOString() }] }));
+assert.equal(select([otherWindow]).choice?.quota, 'unknown', 'unidentified weekly windows remain unknown');
+assert.equal(select([otherWindow, b]).choice?.account.id, b.id, 'known weekly pace beats unknown fallback');
+const early = withUsage(usage(60, model, { windows: [{ key: 'codex:codex:secondary:10080', used_pct: 60, duration_ms: 7 * 86400_000, resets_at: new Date(Date.now() + 60_000).toISOString() }] }));
 assert.equal(select([early, b]).choice?.account.id, a.id, 'reset breaks equal utilization ties');
 assert.equal(selectWorker([model], [a, { ...b, usage_json: a.usage_json }], new Map([[a.id, 2]])).choice?.account.id, b.id);
 console.log('PASS quota eligibility, compatibility, freshness, exhaustion, comparison and deterministic ties');
@@ -69,7 +70,8 @@ const first = h.spawnWorker({ by: boss, position: 'worker', brief: 'Work' });
 const worker = h.staff(first.worker.slice(1)), sid = Number(first.session.slice(2));
 assert.equal(worker.account_id, null); assert.equal(worker.model, null);
 assert.equal(h.session(sid).account_id, a.id); assert.equal(h.session(sid).runtime, 'codex');
-assert.equal(first.selection.model, model); assert.match(first.selection.reason, /bottleneck/);
+assert.equal(first.selection.model, model); assert.match(first.selection.reason, /Weekly cycle pace/);
+assert.equal(typeof first.selection.pace, 'number'); assert.equal(first.selection.weekly.length, 1);
 assert.equal(h.db.get<any>(`SELECT COUNT(*) n FROM events WHERE type='session.selected' AND entity_id=?`, sid).n, 1);
 h.definePosition({ slug: 'worker', worker_models: [opus] });
 assert.equal(h.queuePrompt(worker.id, 'More work'), sid); assert.equal(h.session(sid).model, model, 'existing session stays pinned');

@@ -5,7 +5,8 @@
   "scripts": {
     "harness": "node --disable-warning=ExperimentalWarning src/cli.ts",
     "daemon": "node --disable-warning=ExperimentalWarning src/cli.ts daemon",
-    "test": "node --disable-warning=ExperimentalWarning test/smoke.ts && node --disable-warning=ExperimentalWarning test/shutdown.ts && node --disable-warning=ExperimentalWarning test/shutdown-limits.ts && node --disable-warning=ExperimentalWarning test/landings.ts && node --disable-warning=ExperimentalWarning test/landing-startup.ts && node --disable-warning=ExperimentalWarning test/worker-selection.ts && node --disable-warning=ExperimentalWarning test/worker-landing-compat.ts && npm run test:db-startup",
+    "test": "node --disable-warning=ExperimentalWarning test/smoke.ts && node --disable-warning=ExperimentalWarning test/shutdown.ts && node --disable-warning=ExperimentalWarning test/shutdown-limits.ts && node --disable-warning=ExperimentalWarning test/landings.ts && node --disable-warning=ExperimentalWarning test/landing-startup.ts && node --disable-warning=ExperimentalWarning test/worker-selection.ts && npm run test:worker-pacing && node --disable-warning=ExperimentalWarning test/worker-landing-compat.ts && npm run test:db-startup",
+    "test:worker-pacing": "node --disable-warning=ExperimentalWarning test/worker-pacing.ts",
     "test:db-startup": "node --disable-warning=ExperimentalWarning test/db-startup.ts",
     "typecheck": "tsc --noEmit"
   },
