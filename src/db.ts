@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, provider TEXT NOT NULL DEFAULT 'claude',
   kind TEXT NOT NULL DEFAULT 'default', value TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
 );
+-- T-59: survives account deletion. Carry this high-water mark when moving accounts to another store.
+CREATE TABLE IF NOT EXISTS account_id_sequence (
+  singleton INTEGER PRIMARY KEY CHECK (singleton=1), last_id INTEGER NOT NULL CHECK (last_id>=0)
+);
 -- who occupies which position, and when. Many-to-many; until NULL = open-ended.
 CREATE TABLE IF NOT EXISTS seats (
   id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), position_id INTEGER NOT NULL REFERENCES positions(id),
@@ -241,59 +245,121 @@ export class DB {
       path = join(DATA_DIR, 'harness.db');
     }
     this.raw = new DatabaseSync(path);
-    this.raw.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-    this.raw.exec(SCHEMA);
-    // columns added after the first release
-    this.ensureColumn('positions', 'account_id', 'INTEGER REFERENCES accounts(id)');
-    this.ensureColumn('staff', 'model', 'TEXT');
-    this.ensureColumn('staff', 'account_id', 'INTEGER REFERENCES accounts(id)');
-    this.ensureColumn('sessions', 'model', 'TEXT');
-    this.ensureColumn('sessions', 'account_id', 'INTEGER REFERENCES accounts(id)');
-    this.ensureColumn('accounts', 'usage_json', 'TEXT');   // last reading of identity, limits and models
-    this.ensureColumn('accounts', 'usage_at', 'TEXT');
-    this.ensureColumn('requests', 'working_on', "TEXT NOT NULL DEFAULT ''");   // what the asker is in the middle of
-    this.ensureColumn('requests', 'refs', "TEXT NOT NULL DEFAULT '[]'");   // tickets, conversations, articles the decider may need to open
-    this.ensureColumn('requests', 'why_yours', "TEXT NOT NULL DEFAULT ''");   // why the asker cannot settle it themselves
-    this.ensureColumn('requests', 'conversation_id', 'INTEGER REFERENCES conversations(id)');   // the side-chat for questions before deciding
-    this.ensureColumn('sessions', 'runtime', 'TEXT');
-    this.run(`UPDATE conversations SET kind='chat' WHERE kind IN ('dm','group','conference')`);   // claude | codex, fixed at first run
-    this.ensureColumn('sessions', 'token', 'TEXT');     // lets this session's out-of-process tool server prove who it is
-    this.ensureColumn('tickets', 'label', 'TEXT');      // D-5: optional 1–2 word label shown beside people in the UI; null falls back to a trimmed title
-    this.ensureColumn('sessions', 'usage_mark', 'TEXT');   // T-41: the runtime's last running totals (JSON), to take each turn's rise from
-    this.ensureColumn('sessions', 'prompt_convs', "TEXT NOT NULL DEFAULT '[]'");   // T-41: conversations whose notices are in the pending prompt
-    this.ensureColumn('sessions', 'pause_now', 'INTEGER NOT NULL DEFAULT 0');   // T-43: a "Pause now" the host has yet to carry out (stop the running turn)
-    this.ensureColumn('sessions', 'active_prompt', 'TEXT');   // T-66: JSON { text, convs } retained until the turn outcome commits
-    this.ensureColumn('notices', 'claimed_session', 'INTEGER');   // delivery ownership, not the addressee (D-1)
-    this.ensureColumn('items', 'reviewer_id', 'INTEGER REFERENCES staff(id)');   // T-36 / D-4: set on a ticket's review check: who reviews it (review_request routes rounds back to them)
-    this.ensureColumn('items', 'landing_approval_id', 'INTEGER REFERENCES events(id)');
-    this.ensureColumn('landings', 'approval_event_id', 'INTEGER REFERENCES events(id)');
-    this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
-    this.ensureColumn('sessions', 'switch_json', 'TEXT');   // T-7: a model/account change or handover waiting to be applied, and how the session came to be (JSON)
-    // T-57: a database made by an earlier cut of the usage tables lacks these; the archive indexes need them, so they come after
-    for (const t of ['usage_samples', 'usage_resets']) {
-      this.ensureColumn(t, 'account_name', "TEXT NOT NULL DEFAULT ''");
-      this.ensureColumn(t, 'provider', "TEXT NOT NULL DEFAULT ''");
-      this.run(`UPDATE ${t} SET account_name=COALESCE((SELECT name FROM accounts a WHERE a.id=${t}.account_id), account_name),
-        provider=COALESCE((SELECT provider FROM accounts a WHERE a.id=${t}.account_id), provider) WHERE account_name='' OR provider=''`);
-    }
-    this.ensureColumn('usage_resets', 'awaiting_schedule', 'INTEGER NOT NULL DEFAULT 0');
-    // Early T-57 tables required account_id. Archive detachment needs NULL; SQLite cannot relax a column in place.
-    this.tx(() => {
-      for (const table of ['usage_samples', 'usage_resets']) {
-        if (!this.all<{ name: string; notnull: number }>(`PRAGMA table_info(${table})`).some(c => c.name === 'account_id' && c.notnull)) continue;
-        const original = this.get<{ sql: string }>('SELECT sql FROM sqlite_master WHERE type=\'table\' AND name=?', table)!.sql;
-        const replacement = original.replace(new RegExp(`CREATE TABLE (?:IF NOT EXISTS )?${table}`, 'i'), `CREATE TABLE ${table}_nullable`)
-          .replace(/account_id\s+INTEGER\s+NOT\s+NULL/i, 'account_id INTEGER');
-        this.raw.exec(replacement);
-        this.raw.exec(`INSERT INTO ${table}_nullable SELECT * FROM ${table}; DROP TABLE ${table}; ALTER TABLE ${table}_nullable RENAME TO ${table};`);
+    try {
+      // Install the busy handler before WAL can contend with another opener/writer.
+      this.raw.exec('PRAGMA busy_timeout = 5000');
+      // SQLite can return SQLITE_BUSY immediately when changing journal mode,
+      // even with a busy handler. Bound retries to the same five-second budget.
+      const deadline = performance.now() + 5000;
+      const wait = new Int32Array(new SharedArrayBuffer(4));
+      for (;;) {
+        this.raw.exec(`PRAGMA busy_timeout = ${Math.max(1, Math.ceil(deadline - performance.now()))}`);
+        try {
+          this.raw.exec('PRAGMA journal_mode = WAL');
+          break;
+        } catch (error) {
+          const remaining = deadline - performance.now();
+          if ((((error as { errcode?: number }).errcode ?? 0) & 255) !== 5 || remaining <= 0) throw error;
+          Atomics.wait(wait, 0, 0, Math.min(25, remaining));
+        }
       }
+      this.raw.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+      // Take the write lock before any schema inspection: a waiting opener must
+      // observe the previous initializer's committed migrations, not stale columns.
+      this.tx(() => {
+        this.raw.exec(SCHEMA);
+        // columns added after the first release
+        this.ensureColumn('positions', 'account_id', 'INTEGER REFERENCES accounts(id)');
+        this.ensureColumn('staff', 'model', 'TEXT');
+        this.ensureColumn('staff', 'account_id', 'INTEGER REFERENCES accounts(id)');
+        this.ensureColumn('sessions', 'model', 'TEXT');
+        this.ensureColumn('sessions', 'account_id', 'INTEGER REFERENCES accounts(id)');
+        this.ensureColumn('accounts', 'usage_json', 'TEXT');   // last reading of identity, limits and models
+        this.ensureColumn('accounts', 'usage_at', 'TEXT');
+        this.ensureColumn('requests', 'working_on', "TEXT NOT NULL DEFAULT ''");   // what the asker is in the middle of
+        this.ensureColumn('requests', 'refs', "TEXT NOT NULL DEFAULT '[]'");   // tickets, conversations, articles the decider may need to open
+        this.ensureColumn('requests', 'why_yours', "TEXT NOT NULL DEFAULT ''");   // why the asker cannot settle it themselves
+        this.ensureColumn('requests', 'conversation_id', 'INTEGER REFERENCES conversations(id)');   // the side-chat for questions before deciding
+        this.ensureColumn('sessions', 'runtime', 'TEXT');
+        this.run(`UPDATE conversations SET kind='chat' WHERE kind IN ('dm','group','conference')`);   // claude | codex, fixed at first run
+        this.ensureColumn('sessions', 'token', 'TEXT');     // lets this session's out-of-process tool server prove who it is
+        this.ensureColumn('tickets', 'label', 'TEXT');      // D-5: optional 1–2 word label shown beside people in the UI; null falls back to a trimmed title
+        this.ensureColumn('sessions', 'usage_mark', 'TEXT');   // T-41: the runtime's last running totals (JSON), to take each turn's rise from
+        this.ensureColumn('sessions', 'prompt_convs', "TEXT NOT NULL DEFAULT '[]'");   // T-41: conversations whose notices are in the pending prompt
+        this.ensureColumn('sessions', 'pause_now', 'INTEGER NOT NULL DEFAULT 0');   // T-43: a "Pause now" the host has yet to carry out (stop the running turn)
+        this.ensureColumn('sessions', 'active_prompt', 'TEXT');   // T-66: JSON { text, convs } retained until the turn outcome commits
+        this.ensureColumn('notices', 'claimed_session', 'INTEGER');   // delivery ownership, not the addressee (D-1)
+        this.ensureColumn('items', 'reviewer_id', 'INTEGER REFERENCES staff(id)');   // T-36 / D-4: set on a ticket's review check: who reviews it (review_request routes rounds back to them)
+        this.ensureColumn('items', 'landing_approval_id', 'INTEGER REFERENCES events(id)');
+        this.ensureColumn('landings', 'approval_event_id', 'INTEGER REFERENCES events(id)');
+        this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
+        this.ensureColumn('sessions', 'switch_json', 'TEXT');   // T-7: a model/account change or handover waiting to be applied, and how the session came to be (JSON)
+        // T-57: a database made by an earlier cut of the usage tables lacks these; the archive indexes need them, so they come after
+        for (const t of ['usage_samples', 'usage_resets']) {
+          this.ensureColumn(t, 'account_name', "TEXT NOT NULL DEFAULT ''");
+          this.ensureColumn(t, 'provider', "TEXT NOT NULL DEFAULT ''");
+          this.run(`UPDATE ${t} SET account_name=COALESCE((SELECT name FROM accounts a WHERE a.id=${t}.account_id), account_name),
+            provider=COALESCE((SELECT provider FROM accounts a WHERE a.id=${t}.account_id), provider) WHERE account_name='' OR provider=''`);
+        }
+        this.ensureColumn('usage_resets', 'awaiting_schedule', 'INTEGER NOT NULL DEFAULT 0');
+        // Early T-57 tables required account_id. Archive detachment needs NULL; SQLite cannot relax a column in place.
+        this.tx(() => {
+          for (const table of ['usage_samples', 'usage_resets']) {
+            if (!this.all<{ name: string; notnull: number }>(`PRAGMA table_info(${table})`).some(c => c.name === 'account_id' && c.notnull)) continue;
+            const original = this.get<{ sql: string }>('SELECT sql FROM sqlite_master WHERE type=\'table\' AND name=?', table)!.sql;
+            const replacement = original.replace(new RegExp(`CREATE TABLE (?:IF NOT EXISTS )?${table}`, 'i'), `CREATE TABLE ${table}_nullable`)
+              .replace(/account_id\s+INTEGER\s+NOT\s+NULL/i, 'account_id INTEGER');
+            this.raw.exec(replacement);
+            this.raw.exec(`INSERT INTO ${table}_nullable SELECT * FROM ${table}; DROP TABLE ${table}; ALTER TABLE ${table}_nullable RENAME TO ${table};`);
+          }
+        });
+        // A legacy-table rebuild drops its indexes. Create these only after columns and constraints have migrated.
+        this.raw.exec(`CREATE INDEX IF NOT EXISTS usage_samples_window ON usage_samples(account_id,window_key,id);
+          CREATE INDEX IF NOT EXISTS usage_samples_time ON usage_samples(sampled_at);
+          CREATE INDEX IF NOT EXISTS usage_resets_window ON usage_resets(account_id,window_key,id);
+          CREATE INDEX IF NOT EXISTS usage_samples_archive ON usage_samples(account_id,account_name,provider,window_key,id);
+          CREATE INDEX IF NOT EXISTS usage_resets_archive ON usage_resets(account_id,account_name,provider,window_key,id);`);
+        // Preserve every recoverable identity, including deleted accounts whose history survives.
+        // Reopening may raise the mark (e.g. after an import), but must never lower it.
+        this.tx(() => {
+          let high = this.get<{ id: number }>(`SELECT COALESCE(MAX(id),0) id FROM (
+            SELECT MAX(id) id FROM accounts UNION ALL SELECT MAX(account_id) FROM positions
+            UNION ALL SELECT MAX(account_id) FROM staff UNION ALL SELECT MAX(account_id) FROM sessions
+            UNION ALL SELECT MAX(account_id) FROM ledger UNION ALL SELECT MAX(account_id) FROM usage_samples
+            UNION ALL SELECT MAX(account_id) FROM usage_resets
+            UNION ALL SELECT MAX(entity_id) FROM events WHERE entity_type='account'
+            UNION ALL SELECT MAX(entity_id) FROM taggings WHERE entity_type='account'
+            UNION ALL SELECT MAX(from_id) FROM links WHERE from_type='account'
+            UNION ALL SELECT MAX(to_id) FROM links WHERE to_type='account'
+          )`)!.id;
+          // T-7 adds this column. Do not require it on installations that have not adopted switching.
+          if (this.all<{ name: string }>('PRAGMA table_info(sessions)').some(c => c.name === 'switch_json')) {
+            for (const row of this.all<{ switch_json: string }>('SELECT switch_json FROM sessions WHERE switch_json IS NOT NULL')) {
+              let state: any;
+              try { state = JSON.parse(row.switch_json); } catch { continue; } // corrupt JSON has no trustworthy identity
+              for (const id of [state?.pending?.account_id, state?.handover?.account_id])
+                if (Number.isSafeInteger(id) && id > high) high = id;
+            }
+          }
+          this.run(`INSERT INTO account_id_sequence (singleton,last_id) VALUES (1,?)
+            ON CONFLICT(singleton) DO UPDATE SET last_id=MAX(last_id,excluded.last_id)`, high);
+        });
+      });
+    } catch (error) {
+      this.raw.close();
+      throw error;
+    }
+  }
+
+  /** Allocate and insert together under the SQLite write lock; failed inserts roll back the mark too. */
+  insertAccount(name: string, provider: string, kind: string, value: string, note: string, createdAt: string): number {
+    return this.tx(() => {
+      const id = this.get<{ last_id: number }>('SELECT last_id FROM account_id_sequence WHERE singleton=1')!.last_id + 1;
+      if (!Number.isSafeInteger(id)) throw new Error('Account ID space exhausted');
+      this.run('UPDATE account_id_sequence SET last_id=? WHERE singleton=1', id);
+      this.run('INSERT INTO accounts (id,name,provider,kind,value,note,created_at) VALUES (?,?,?,?,?,?,?)', id, name, provider, kind, value, note, createdAt);
+      return id;
     });
-    // A legacy-table rebuild drops its indexes. Create these only after columns and constraints have migrated.
-    this.raw.exec(`CREATE INDEX IF NOT EXISTS usage_samples_window ON usage_samples(account_id,window_key,id);
-      CREATE INDEX IF NOT EXISTS usage_samples_time ON usage_samples(sampled_at);
-      CREATE INDEX IF NOT EXISTS usage_resets_window ON usage_resets(account_id,window_key,id);
-      CREATE INDEX IF NOT EXISTS usage_samples_archive ON usage_samples(account_id,account_name,provider,window_key,id);
-      CREATE INDEX IF NOT EXISTS usage_resets_archive ON usage_resets(account_id,account_name,provider,window_key,id);`);
   }
 
   private ensureColumn(table: string, column: string, decl: string) {

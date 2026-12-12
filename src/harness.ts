@@ -248,7 +248,7 @@ export class Harness {
     if (kind === 'config_dir') mkdirSync(value, { recursive: true });
     if (existing) this.db.run('UPDATE accounts SET kind=?, value=?, note=?, provider=?, usage_json=CASE WHEN kind=? AND value=? AND provider=? THEN usage_json ELSE NULL END WHERE id=?',
       kind, value, p.note ?? existing.note, provider, kind, value, provider, existing.id);
-    else this.db.run('INSERT INTO accounts (name,provider,kind,value,note,created_at) VALUES (?,?,?,?,?,?)', name, provider, kind, value, p.note ?? '', now());
+    else this.db.insertAccount(name, provider, kind, value, p.note ?? '', now());
     return this.account(name);
   }
 
@@ -261,9 +261,11 @@ export class Harness {
 
   /** Every installation starts with the machine's own Claude and Codex sign-ins registered. */
   ensureDefaultAccounts() {
-    for (const provider of ['claude', 'codex'])
-      if (!this.db.get(`SELECT 1 FROM accounts WHERE provider=? AND kind='default'`, provider) && !this.db.get('SELECT 1 FROM accounts WHERE name=?', provider))
-        this.db.run('INSERT INTO accounts (name,provider,kind,value,note,created_at) VALUES (?,?,?,?,?,?)', provider, provider, 'default', '', `This machine's own ${provider === 'claude' ? 'Claude' : 'Codex'} sign-in`, now());
+    this.db.tx(() => {
+      for (const provider of ['claude', 'codex'])
+        if (!this.db.get(`SELECT 1 FROM accounts WHERE provider=? AND kind='default'`, provider) && !this.db.get('SELECT 1 FROM accounts WHERE name=?', provider))
+          this.db.insertAccount(provider, provider, 'default', '', `This machine's own ${provider === 'claude' ? 'Claude' : 'Codex'} sign-in`, now());
+    });
   }
 
   /** Store a usage reading. A pause set by the host (the account hit a limit) survives the new reading until it runs out. */
