@@ -3,7 +3,7 @@
 import { cpSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
+import { Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 
@@ -270,7 +270,22 @@ tool('ask_decision', 'Ask one person for a decision you need before you can go o
   options: z.array(z.string()).describe('Two to four concrete choices, your recommendation first. Write each as the choice, then its consequence after a colon, e.g. "Raise to 5 for the vendor only: meets the contract, no change for our users". "Something else" is always offered; do not add it'),
   to: z.string().optional().describe('"manager" (default), "human", or a handle'), ticket: id('Related ticket').optional(),
 }, (c, a) => c.h.askDecision({ by: c.staffId, to: a.to, working_on: a.working_on, why_yours: a.why_yours, refs: a.refs, situation: a.context, question: a.question, options: a.options, ticket_id: a.ticket ? parseId(a.ticket) : undefined, session_id: c.sessionId }));
-tool('decision_answer', 'Answer a decision someone asked of you (D-n): pick one of its options by letter, write your own answer, or both. The asker is notified at once.', {
+tool('ask_assistance', 'Ask a human to do something only they can: arrange a physical device, sign in somewhere, grant access, approve a purchase, restart something outside your reach. They get a card with your instructions and one button per outcome (default "I did it"), and can instead write why they could not. You are marked as waiting on them; the answer arrives as a notice. Same records as ask_decision (D-n), so decision_list and decision_withdraw work on it. For a choice between options use ask_decision instead.', {
+  working_on: z.string().describe('A brief of your session for someone who has not seen it, in one or two sentences: the task you are on, for whom, and how far along it is'),
+  summary: z.string().describe('What you need done, in one line, e.g. "Plug the test phone into the build machine"'),
+  instructions: z.string().describe('Step by step, what they must do and how they can tell it worked. Up to 2500 characters; longer material goes in refs'),
+  outcomes: z.array(z.string()).optional().describe('One to four buttons they can answer with, e.g. ["Done: phone connected", "No phone available"]. Default ["I did it"]. They can always write their own answer'),
+  refs: z.array(z.string()).optional().describe('Things worth opening first: tickets (T-12), conversations (C-5), articles (kb:slug), vault items (V-3)'),
+  to: z.string().optional().describe('"human" (default: the nearest human), "manager", or a handle'), ticket: id('Related ticket').optional(),
+}, (c, a) => c.h.askAssistance({ by: c.staffId, to: a.to, working_on: a.working_on, summary: a.summary, instructions: a.instructions, outcomes: a.outcomes, refs: a.refs, ticket_id: a.ticket ? parseId(a.ticket) : undefined, session_id: c.sessionId }));
+tool('rest_note', `Before ending a turn with work still open, record why you are stopping. It shows on your waiting card until you next work, and it stops the host nudging you. Categories: ${Object.entries(REST_CATEGORIES).map(([k, v]) => `${k} (${v.help})`).join('; ')}.`, {
+  category: z.enum(Object.keys(REST_CATEGORIES) as [string, ...string[]]),
+  reason: z.string().optional().describe('One line: why. Required for blocked, needs-human, needs-restart and other'),
+  on: z.string().optional().describe('Who or what you wait on: @handle, D-n, T-n or C-n. For blocked, who can resolve it (@handle)'),
+  ticket: id('Which of your tickets this is about, if you are assigned several; default your session\'s ticket').optional(),
+}, (c, a) => c.h.restNote({ by: c.staffId, session_id: c.sessionId, category: a.category, reason: a.reason, on: a.on, ticket_id: a.ticket ? parseId(a.ticket) : undefined }));
+tool('stoppages', 'Where work is stopped: blocked tickets with the reason and who can resolve it, agents idle with no reason after a nudge, and counts of stoppage reasons (rest notes) over the last week and all time.', {}, c => c.h.stoppages());
+tool('decision_answer', 'Answer a decision or assistance request someone asked of you (D-n): pick one of its options or outcomes by letter, write your own answer (e.g. why you could not), or both. The asker is notified at once.', {
   request: z.string().describe('D-n'), choice: z.string().optional().describe('Option letter: a, b, c or d'), answer: z.string().optional().describe('Your own answer, or a qualification of the option picked'),
 }, (c, a) => c.h.answerDecision({ by: c.staffId, id: parseId(a.request), choice: a.choice, answer: a.answer }));
 tool('decision_list', 'Decisions waiting: those asked of you, and those you asked that are still open.', {},

@@ -10,7 +10,7 @@ export type Position = {
   reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null;
 };
 export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null };
-export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
+export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; kind: 'decision' | 'assistance'; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
 /** Whether a model name belongs to a provider. Claude models are named claude-*; anything else is taken to be Codex's. */
 export const modelFits = (provider: string, model: string | null | undefined) => !model || (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
 export type Staff = {
@@ -85,6 +85,22 @@ const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').repla
 /** Review affinity (T-36): the worker pool fresh reviewers come from, how many open reviews a reviewer may hold before step (c)
  *  passes them over, and how a session ended by the host's idle sweep is summarised. */
 export const REVIEW_POOL = 'reviewer', REVIEW_CAPACITY = 3, SWEEP_SUMMARY = 'Ended by the host after';
+/** T-56: why an agent stopped. `reason`/`on` set: that category requires them (the text is the error hint). Draft list (C-14), adjustable. */
+export const REST_CATEGORIES = {
+  'done-for-now': { help: 'work complete for now, waiting on nothing' },
+  'waiting-on-agent': { help: 'waiting on another agent; name them with on=@x', on: 'name the agent you wait on, e.g. on="@coder-t12"' },
+  'waiting-on-review': { help: 'your ticket is with its reviewer or owner' },
+  'waiting-on-decision': { help: 'an ask_decision of yours is open (on=D-n)' },
+  'blocked': { help: 'cannot go on: say what blocks it and who can resolve it (on=@x); sets your ticket to blocked', reason: 'say what blocks you', on: 'name who can resolve it, e.g. on="@riley"' },
+  'needs-human': { help: 'a human must do something: ask_assistance first (on=D-n)', reason: 'say what a human must do' },
+  'needs-restart': { help: 'the host or your session must restart before you can go on', reason: 'say what needs restarting and why' },
+  'waiting-on-limit': { help: 'an account usage limit stops you' },
+  'other': { help: 'anything else, with a reason', reason: 'say why you stopped' },
+} satisfies Record<string, { help: string; reason?: string; on?: string }> as Record<string, { help: string; reason?: string; on?: string }>;
+export type RestCategory = keyof typeof REST_CATEGORIES;
+export type RestNote = { id: number; staff_id: number; session_id: number | null; ticket_id: number | null; category: string; reason: string; on_ref: string | null; turns: number; created_at: string };
+/** T-56 (C-14): an idle worker with work in progress and no stated reason is nudged after this long. */
+export const NUDGE_IDLE_MS = 5 * 60_000;
 /** Hard limits on agent chatter (C-8 burned most of a 5-hour window in under an hour). Humans are not bound by them. */
 export const MAX_AGENT_CHAT = 5, AGENT_BURST = 12, AGENT_BURST_MINUTES = 10;
 /** An agent mentioned from outside a conversation sees this many messages before the mention, within this many characters. */
@@ -354,6 +370,40 @@ export class Harness {
     });
   }
 
+  /**
+   * T-56: ask a person to do something only they can (arrange a device, sign in somewhere, approve a purchase). Same records, card,
+   * side-chat and answer path as a decision (requests.kind = 'assistance'): `instructions` is what they must do, `outcomes` the buttons
+   * they can press (default "I did it"). They may also answer in text, e.g. why they could not. The asker shows as waiting on them.
+   */
+  askAssistance(p: { by: number; to?: string; working_on: string; instructions: string; summary: string; outcomes?: string[]; refs?: string[]; ticket_id?: number; session_id?: number }) {
+    return this.db.tx(() => {
+      const me = this.staff(p.by);
+      const target = !p.to || p.to === 'human' ? this.nearestHuman(me) : p.to === 'manager' ? this.managersOf(me)[0] ?? this.nearestHuman(me) : this.staff(p.to);
+      if (!target || target.id === me.id) return fail('Nobody to ask: no human found. Name someone with `to` (see staff_list).');
+      const outcomes = (p.outcomes?.length ? p.outcomes : ['I did it']).map(o => terse(o, 120, 'Outcome'));
+      if (outcomes.length > 4) fail('Give at most four outcomes. They can always answer in their own words instead.');
+      const steps = p.instructions.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+      if (!steps) fail('Instructions cannot be empty');
+      if (steps.length > 2500) fail(`Instructions are too long (max 2500 chars, got ${steps.length}). Put the detail in a KB article or the ticket and list it under refs.`);
+      const refs = (p.refs ?? []).map(r => this.refString(this.resolveRef(r)));
+      const ticketId = p.ticket_id ?? (p.session_id ? this.session(p.session_id).ticket_id : null) ?? undefined;
+      const workingOn = terse(p.working_on, 300, 'working_on');
+      if (workingOn.length < 15) fail('working_on is too thin. In one or two sentences say what you are working on and for whom: the reader has not seen your session.');
+      const ask = terse(p.summary, LINE, 'summary');
+      const id = this.db.insert(`INSERT INTO requests (kind,asker_id,to_id,session_id,ticket_id,working_on,why_yours,refs,situation,question,options,created_at) VALUES ('assistance',?,?,?,?,?,'',?,?,?,?,?)`,
+        me.id, target.id, p.session_id ?? null, ticketId ?? null, workingOn, JSON.stringify(refs), steps, ask, JSON.stringify(outcomes), now());
+      const convId = this.openConversation({
+        by: me.id, kind: 'decision', title: `Assistance D-${id}: ${excerpt(ask, 110)}`, members: [target.handle], tags: ['assistance'], urgent: true,
+        about: ticketId ? [`T-${ticketId}`] : [],
+        message: `I need your help with something only you can do (D-${id}).\n\nWorking on: ${workingOn}\n\nWhat I need: ${ask}\n\n${steps}\n\nWhen done, answer with decision_answer D-${id}: ${outcomes.map((o, i) => `${'abcd'[i]}) ${o}`).join('  ')}, or write why you could not. Ask me anything here first.`,
+      });
+      this.db.run('UPDATE requests SET conversation_id=? WHERE id=?', convId, id);
+      this.emit({ type: 'assistance.requested', entity: ['request', id], actor: me.id, urgent: true, notify: [target.id],
+        summary: `@${me.handle} needs your help (D-${id}${ticketId ? `, T-${ticketId}` : ''}): ${ask}. ${excerpt(steps, 400)} Outcomes: ${outcomes.map((o, i) => `${'abcd'[i]}) ${o}`).join('  ')}. Answer with decision_answer.` });
+      return { request: `D-${id}`, asked: '@' + target.handle, side_chat: `C-${convId}`, note: `They may ask you questions in C-${convId}: answer them there, briefly. Their answer arrives as a notice. Carry on with anything that does not depend on it, otherwise record a rest_note (needs-human, on D-${id}) and end your turn.` };
+    });
+  }
+
   answerDecision(p: { by: number; id: number; choice?: string; answer?: string }) {
     return this.db.tx(() => {
       const r = this.request(p.id), me = this.staff(p.by);
@@ -362,12 +412,13 @@ export class Harness {
       const options = JSON.parse(r.options) as string[], i = p.choice ? 'abcd'.indexOf(p.choice.trim().toLowerCase()[0]) : -1;
       if (p.choice && (i < 0 || i >= options.length)) fail(`No option "${p.choice}". Options: ${options.map((o, n) => `${'abcd'[n]}) ${o}`).join('  ')}`);
       const text = [i >= 0 ? `${'abcd'[i]}) ${options[i]}` : '', (p.answer ?? '').trim()].filter(Boolean).join('. ');
-      if (!text) fail('Pick an option, write an answer, or both.');
+      if (!text) fail(r.kind === 'assistance' ? 'Pick an outcome, write what happened (e.g. why you could not), or both.' : 'Pick an option, write an answer, or both.');
       this.db.run(`UPDATE requests SET status='answered', answer=?, answered_by=?, answered_at=? WHERE id=?`, terse(text, 600, 'Answer'), me.id, now(), r.id);
-      if (r.conversation_id) this.concludeConversation(r.conversation_id, me.id, excerpt(`Decided: ${text}`, 300));
-      this.emit({ type: 'decision.answered', entity: ['request', r.id], actor: me.id, urgent: true, notify: [r.asker_id],
-        summary: `@${me.handle} decided D-${r.id} ("${excerpt(r.question, 80)}"): ${text}` });
-      if (r.ticket_id) this.noteTicket(r.ticket_id, me.id, excerpt(`Decided D-${r.id}: ${text}`, 230));
+      const help = r.kind === 'assistance';
+      if (r.conversation_id) this.concludeConversation(r.conversation_id, me.id, excerpt(`${help ? 'Answered' : 'Decided'}: ${text}`, 300));
+      this.emit({ type: help ? 'assistance.answered' : 'decision.answered', entity: ['request', r.id], actor: me.id, urgent: true, notify: [r.asker_id],
+        summary: help ? `@${me.handle} answered your assistance request D-${r.id} ("${excerpt(r.question, 80)}"): ${text}` : `@${me.handle} decided D-${r.id} ("${excerpt(r.question, 80)}"): ${text}` });
+      if (r.ticket_id) this.noteTicket(r.ticket_id, me.id, excerpt(`${help ? 'Assistance' : 'Decided'} D-${r.id}: ${text}`, 230));
       return `D-${r.id} answered`;
     });
   }
@@ -381,7 +432,7 @@ export class Harness {
 
   requestView(r: Request) {
     const asker = this.staff(r.asker_id), t = r.ticket_id ? this.ticket(r.ticket_id) : null;
-    return { id: `D-${r.id}`, from: '@' + asker.handle, from_name: asker.name, from_role: this.seatsOf(asker.id).map(p => p.title).join(', '), from_kind: asker.kind,
+    return { id: `D-${r.id}`, kind: r.kind ?? 'decision', from: '@' + asker.handle, from_name: asker.name, from_role: this.seatsOf(asker.id).map(p => p.title).join(', '), from_kind: asker.kind,
       from_does: this.seatsOf(asker.id).map(p => p.description).filter(Boolean).join(' '), from_reports_to: this.managersOf(asker).map(m => '@' + m.handle),
       why_yours: r.why_yours, side_chat: r.conversation_id ? `C-${r.conversation_id}` : null, to: '@' + this.staff(r.to_id).handle,
       ticket: t ? `T-${t.id}` : null, ticket_title: t?.title ?? null, ticket_label: t ? shortLabel(t) : null, ticket_now: t?.now ?? null,
@@ -1795,6 +1846,145 @@ export class Harness {
       }
       return { conversation: `C-${convId}`, escalated_to: names };
     });
+  }
+
+  // ───────────────────────────── rest notes and the idle nudge (T-56) ─────────────────────────────
+
+  /**
+   * Record why this agent is stopping (T-56). Fresh while its session finishes no further turn, and shown on the waiting card meanwhile.
+   * blocked needs a reason and who can resolve it, and sets the caller's own in_progress ticket to blocked (the owner hears it as usual).
+   */
+  restNote(p: { by: number; session_id?: number; category: string; reason?: string; on?: string; ticket_id?: number }) {
+    return this.db.tx(() => {
+      const me = this.staff(p.by), cat = REST_CATEGORIES[p.category as RestCategory];
+      if (!cat) fail(`Unknown category "${p.category}". One of: ${Object.keys(REST_CATEGORIES).join(', ')}.`);
+      const reason = (p.reason ?? '').replace(/\s+/g, ' ').trim();
+      if (reason.length > LINE) fail(`reason must be one terse line (max ${LINE} chars, got ${reason.length}).`);
+      if (cat.reason && !reason) fail(`${p.category} needs a reason: ${cat.reason}`);
+      let on: string | null = null;
+      const raw = p.on?.trim();
+      if (raw) {
+        if (/^@?[a-z0-9][a-z0-9_-]*$/i.test(raw) && !/^[TDCV]-?\d+$/i.test(raw)) on = '@' + this.staff(raw.replace(/^@/, '')).handle;
+        else if (/^D-?\d+$/i.test(raw)) on = `D-${this.request(parseId(raw)).id}`;
+        else on = this.refString(this.resolveRef(raw));
+      }
+      if (cat.on && !on?.startsWith('@')) fail(`${p.category} needs \`on\`: ${cat.on}`);
+      const session = p.session_id ? this.session(p.session_id) : this.activeSession(me.id);
+      const own = this.db.all<Ticket>(`SELECT * FROM tickets WHERE assignee_id=? AND status NOT IN ('done','cancelled') ORDER BY id`, me.id);
+      let ticket: Ticket | undefined;
+      if (p.ticket_id) {
+        ticket = this.ticket(p.ticket_id);
+        if (ticket.assignee_id !== me.id) fail(`T-${ticket.id} is not assigned to you: a rest note only speaks for your own work.`);
+      } else ticket = own.find(t => t.id === session?.ticket_id) ?? (own.length === 1 ? own[0] : undefined);
+      if (p.category === 'blocked' && !ticket) fail(own.length ? `You are assigned several tickets: name the blocked one with \`ticket\` (${own.map(t => `T-${t.id}`).join(', ')}).` : 'blocked applies to a ticket you are working (in_progress), and you have none.');
+      if (p.category === 'blocked' && ticket && ticket.status !== 'in_progress' && ticket.status !== 'blocked') fail(`blocked applies to a ticket you are working (in_progress); T-${ticket.id} is ${ticket.status}.`);
+      const id = this.db.insert('INSERT INTO rest_notes (staff_id,session_id,ticket_id,category,reason,on_ref,turns,created_at) VALUES (?,?,?,?,?,?,?,?)',
+        me.id, session?.id ?? null, ticket?.id ?? null, p.category, reason, on, session?.turns ?? 0, now());
+      const line = `${p.category}${on ? ` on ${on}` : ''}${reason ? `: ${reason}` : ''}`;
+      let blocked = '';
+      if (p.category === 'blocked' && ticket) {
+        if (ticket.status === 'in_progress') {
+          this.updateTicket(ticket.id, me.id, { status: 'blocked', now: excerpt(`Blocked: ${reason} (can resolve: ${on})`, LINE) });
+          blocked = ` T-${ticket.id} is now blocked and its owner has been told; set it back to in_progress yourself when you can go on.`;
+        } else blocked = ` T-${ticket.id} was already blocked.`;
+        this.noteTicket(ticket.id, me.id, excerpt(`Blocked on ${on}: ${reason}`, 230));
+      }
+      this.emit({ type: 'rest.noted', entity: ['staff', me.id], actor: me.id, payload: { note: id, category: p.category, ticket: ticket?.id ?? null },
+        summary: `@${me.handle} stopped${ticket ? ` (T-${ticket.id})` : ''}: ${line}` });
+      const hint = p.category === 'needs-human' && !this.db.get(`SELECT 1 FROM requests WHERE asker_id=? AND status='open' AND kind='assistance'`, me.id)
+        ? ' You have no open assistance request: use ask_assistance so a human gets a card with what to do and buttons to answer.'
+        : p.category === 'waiting-on-decision' && !this.db.get(`SELECT 1 FROM requests WHERE asker_id=? AND status='open'`, me.id)
+        ? ' You have no open decision request: use ask_decision so the decider gets a card.' : '';
+      return `Rest note recorded: ${line}.${blocked}${hint} Now end your turn.`;
+    });
+  }
+
+  /** The agent's rest note that is still fresh: written in its live session, which has finished no turn after the one it was written in. */
+  freshRest(staffId: number, session?: Pick<Session, 'id' | 'turns'>): RestNote | undefined {
+    const s = session ?? this.activeSession(staffId);
+    if (!s) return undefined;
+    return this.db.get<RestNote>(`SELECT * FROM rest_notes WHERE staff_id=? AND session_id=? AND ?<=turns+1 ORDER BY id DESC LIMIT 1`, staffId, s.id, s.turns);
+  }
+
+  /**
+   * Idle workers the host should look at for a nudge (T-56): an idle session untouched for `idleMs`, a temporary worker (all seats worker
+   * pools; standing seats are never nudged, C-44), active (not paused), assigned an in_progress ticket, no fresh rest note, no open
+   * request, and no undelivered notice that is work (it will wake them anyway). The host still drops anyone T-49 shows as waiting.
+   */
+  nudgeCandidates(idleMs: number, awarenessTypes: string[] = [], onlySession?: number): (Session & { work_ticket: number })[] {
+    const cutoff = new Date(Date.now() - idleMs).toISOString(), at = now();
+    return this.db.all<Session>(
+      `SELECT x.* FROM sessions x JOIN staff s ON s.id=x.staff_id
+        WHERE x.status='idle' AND x.updated_at<? AND s.kind='agent' AND s.status='active' AND s.manager_id IS NOT NULL AND (? IS NULL OR x.id=?)
+          AND x.id=(SELECT MAX(y.id) FROM sessions y WHERE y.staff_id=s.id AND y.status IN ('queued','running','idle'))
+          AND EXISTS (SELECT 1 FROM seats st WHERE st.staff_id=s.id AND (st.until IS NULL OR st.until>?))
+          AND NOT EXISTS (SELECT 1 FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=s.id AND (st.until IS NULL OR st.until>?) AND p.kind<>'worker')
+          AND EXISTS (SELECT 1 FROM tickets t WHERE t.assignee_id=s.id AND t.status='in_progress')
+          AND NOT EXISTS (SELECT 1 FROM rest_notes r WHERE r.staff_id=s.id AND r.session_id=x.id AND x.turns<=r.turns+1)
+          AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.asker_id=s.id AND r.status='open')
+          AND NOT EXISTS (SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=s.id AND n.delivered_at IS NULL
+                          AND e.type NOT IN (SELECT value FROM json_each(?)))
+        ORDER BY x.id`, cutoff, onlySession ?? null, onlySession ?? null, at, at, JSON.stringify(awarenessTypes))
+      .map(x => { const own = this.db.all<{ id: number }>(`SELECT id FROM tickets WHERE assignee_id=? AND status='in_progress' ORDER BY id`, x.staff_id);
+        return { ...x, work_ticket: (own.find(t => t.id === x.ticket_id) ?? own[0]).id }; });
+  }
+
+  /**
+   * One step of the nudge cycle for a candidate session (T-56). Not nudged since its last rest note: nudge it (a normal notice, so it
+   * wakes once). Nudged, a turn has finished since, and still no rest note: tell the ticket owner (else the agent's managers) once,
+   * as `staff.silent`. Otherwise nothing: one nudge per idle spell, one silent notice per nudge. The next rest note resets the cycle.
+   * `recheck` (the host always passes it): eligibility is checked again inside this write transaction, so a rest note, pause, queued
+   * prompt, work notice or new waiting signal written after the candidate list was read still holds the nudge off (T-56 review, C-47).
+   */
+  nudgeStep(candidate: Session & { work_ticket: number }, recheck?: { idleMs: number; awarenessTypes: string[]; waiting?: (s: Staff) => boolean }): 'nudged' | 'silent' | null {
+    return this.db.tx(() => {
+      const x = recheck ? this.nudgeCandidates(recheck.idleMs, recheck.awarenessTypes, candidate.id)[0] : candidate;
+      if (!x) return null;
+      const me = this.staff(x.staff_id), t = this.ticket(x.work_ticket);
+      if (recheck?.waiting?.(me)) return null;
+      const note = this.db.get<{ created_at: string; id: number }>('SELECT id, created_at FROM rest_notes WHERE staff_id=? ORDER BY id DESC LIMIT 1', me.id);
+      const nudge = this.db.get<{ id: number; created_at: string; payload: string }>(
+        `SELECT id, created_at, payload FROM events WHERE type='staff.nudged' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, x.id);
+      if (!nudge || (note && note.created_at >= nudge.created_at)) {
+        this.emit({ type: 'staff.nudged', entity: ['session', x.id], notify: [me.id], payload: { turns: x.turns, ticket: t.id },
+          summary: `You have been idle over ${Math.round(NUDGE_IDLE_MS / 60_000)} minutes with T-${t.id} in progress and nothing saying why. If you can carry on, do. `
+            + `Otherwise record why with rest_note before ending your turn: waiting-on-agent/review/decision, blocked (reason, plus who can resolve it with \`on\`), needs-human (ask_assistance first), done-for-now, needs-restart, waiting-on-limit or other.` });
+        return 'nudged';
+      }
+      const turnsAtNudge = (JSON.parse(nudge.payload) as { turns?: number }).turns ?? 0;
+      if (x.turns <= turnsAtNudge) return null;   // the nudge has not been answered by a turn yet
+      if (this.db.get(`SELECT 1 FROM events WHERE type='staff.silent' AND entity_type='session' AND entity_id=? AND id>?`, x.id, nudge.id)) return null;
+      const to = t.owner_id && t.owner_id !== me.id ? [t.owner_id] : this.managersOf(me).map(m => m.id);
+      this.emit({ type: 'staff.silent', entity: ['session', x.id], actor: undefined, notify: to, payload: { staff: me.id, ticket: t.id, nudge: nudge.id }, project_id: t.project_id,
+        summary: `@${me.handle} is idle on T-${t.id} "${excerpt(t.title, 80)}" and gave no reason after a nudge. Ask them in a conversation, or check the ticket and their session.` });
+      this.noteTicket(t.id, me.id, `Idle with no rest note after a nudge; owner told (S-${x.id})`);
+      return 'silent';
+    });
+  }
+
+  /**
+   * The manager view of stoppages (T-56): blocked tickets with the reason and who can resolve it, agents silent after a nudge,
+   * and counts of rest notes by category (last 7 days and all time) so stoppage reasons can be tracked over time.
+   */
+  stoppages() {
+    const blocked = this.db.all<Ticket>(`SELECT * FROM tickets WHERE status='blocked' ORDER BY updated_at`).map(t => {
+      const r = this.db.get<RestNote>(`SELECT * FROM rest_notes WHERE ticket_id=? AND category='blocked' ORDER BY id DESC LIMIT 1`, t.id);
+      return { ticket: `T-${t.id}`, title: t.title, short: shortLabel(t), assignee: this.handleOf(t.assignee_id), owner: this.handleOf(t.owner_id), since: t.updated_at,
+        reason: r?.reason ?? null, resolve: r?.on_ref ?? null, now: t.now };
+    });
+    const silent = this.db.all<{ session_id: number; staff_id: number; ticket_id: number; at: string }>(
+      `SELECT e.entity_id session_id, json_extract(e.payload,'$.staff') staff_id, json_extract(e.payload,'$.ticket') ticket_id, e.created_at at FROM events e
+        WHERE e.type='staff.silent' AND e.id=(SELECT MAX(id) FROM events WHERE type='staff.silent' AND entity_type='session' AND entity_id=e.entity_id)
+          AND EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.entity_id AND x.status IN ('idle','queued','running'))
+          AND NOT EXISTS (SELECT 1 FROM rest_notes r WHERE r.session_id=e.entity_id AND r.created_at>=e.created_at)
+        ORDER BY e.id`).map(r => { const t = this.db.get<Ticket>('SELECT * FROM tickets WHERE id=?', r.ticket_id);
+        return { who: this.handleOf(r.staff_id), session: `S-${r.session_id}`, ticket: t ? `T-${t.id}` : null, title: t?.title ?? null, short: t ? shortLabel(t) : null, owner: this.handleOf(t?.owner_id ?? null), since: r.at }; });
+    const week = new Date(Date.now() - 7 * 86_400_000).toISOString();
+    const counts = this.db.all<{ category: string; week: number; total: number }>(
+      `SELECT category, SUM(created_at>=?) week, COUNT(*) total FROM rest_notes GROUP BY category ORDER BY total DESC`, week);
+    const nudges = this.db.get<{ week: number; total: number }>(`SELECT SUM(created_at>=?) week, COUNT(*) total FROM events WHERE type='staff.nudged'`, week)!;
+    const silents = this.db.get<{ week: number; total: number }>(`SELECT SUM(created_at>=?) week, COUNT(*) total FROM events WHERE type='staff.silent'`, week)!;
+    return { blocked, silent, counts, nudges: { week: nudges.week ?? 0, total: nudges.total }, silents: { week: silents.week ?? 0, total: silents.total } };
   }
 
   // ───────────────────────────── attachments ─────────────────────────────

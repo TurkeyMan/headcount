@@ -855,6 +855,133 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   ok('review affinity: review_request routes same ticket → lineage → area → fresh, keeps the assignee, grants no writes, gates done not review, idle sweep skips the waiting, graveyard, revival');
 }
 
+// ── T-56: rest notes, assistance requests, the idle nudge (design C-44) ──
+{
+  const { Host } = await import('../src/host.ts');
+  const { waitInputs, waitingOn, restOf } = await import('../src/waiting.ts');
+  const tidOf = (title: string) => h.db.get<{ id: number }>('SELECT id FROM tickets WHERE title=? ORDER BY id DESC', title)!.id;
+  const spawn = (title: string) => {
+    morgan('ticket_create', { title });
+    const t = tidOf(title), w = JSON.parse(morgan('worker_spawn', { position: 'coder', ticket: `T-${t}` })).worker.slice(1) as string;
+    const sid = h.activeSession(h.staff(w).id)!.id;
+    as(w, sid)('ticket_update', { ticket: `T-${t}`, status: 'in_progress' });
+    notices(w); notices('morgan'); notices('manu');
+    return { t, w, sid, call: as(w, sid) };
+  };
+  /** The session finished `turns` turns and has sat idle for `mins` minutes. */
+  const idle = (sid: number, mins: number, turns?: number) => h.db.run(`UPDATE sessions SET status='idle', updated_at=?, turns=COALESCE(?,turns) WHERE id=?`, new Date(Date.now() - mins * 60_000).toISOString(), turns ?? null, sid);
+  const nudge = () => new Host(h, { maxConcurrent: 0, log: () => {} }).nudge(true);
+  const events = (type: string, sid: number) => h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM events WHERE type=? AND entity_type='session' AND entity_id=?`, type, sid)!.n;
+
+  // Part 2: assistance requests reuse the decision records, with outcomes as buttons
+  const A = spawn('Flash the test board');
+  throws(() => A.call('ask_assistance', { working_on: 'Flashing firmware to the test board for T-x.', summary: 'Plug in the board', instructions: 'Plug it in.', outcomes: ['a', 'b', 'c', 'd', 'e'] }), /at most four/);
+  const help = JSON.parse(A.call('ask_assistance', { working_on: 'Flashing firmware onto the test board for the uploader project.', summary: 'Plug the test board into the build machine', instructions: '1. Take the board from the shelf.\n2. Plug it into USB port 3.\n3. The green LED should blink.' }));
+  assert.equal(help.asked, '@manu', 'the nearest human by default');
+  const helpCard = JSON.parse(manu('decision_list')).asked_of_you.find((r: any) => r.id === help.request);
+  assert.deepEqual([helpCard.kind, helpCard.options, helpCard.question], ['assistance', ['I did it'], 'Plug the test board into the build machine']);
+  assert.ok(notices('manu').some(b => /needs your help/.test(b)));
+  let w = waitInputs(h);
+  assert.deepEqual(waitingOn(h.staff(A.w), 'stopped', w).map(x => [x.who, x.why]), [['@manu', 'assistance']], 'the asker shows as waiting on the human');
+  manu('decision_answer', { request: help.request, choice: 'a' });
+  assert.ok(notices(A.w).some(b => /answered your assistance request .*a\) I did it/.test(b)), 'the answer wakes the asker');
+  const help2 = JSON.parse(A.call('ask_assistance', { working_on: 'Flashing firmware onto the test board for the uploader project.', summary: 'Approve the board purchase', instructions: 'Approve PO 12 in the portal.', outcomes: ['Approved', 'Rejected'] }));
+  manu('decision_answer', { request: help2.request, answer: 'The portal is down today, try tomorrow' });
+  assert.ok(notices(A.w).some(b => /portal is down/.test(b)), 'a text-only answer (why they could not) goes back too');
+  ok('assistance requests: instructions, outcome buttons (default "I did it"), text answers, waiting on the human, answer wakes the asker');
+
+  // Part 1: rest notes
+  const B = spawn('Wire the retry metrics');
+  throws(() => B.call('rest_note', { category: 'bored' }), /Invalid|Unknown category/);
+  throws(() => B.call('rest_note', { category: 'blocked', on: '@riley' }), /needs a reason/);
+  throws(() => B.call('rest_note', { category: 'blocked', reason: 'no staging DB' }), /needs `on`/);
+  throws(() => B.call('rest_note', { category: 'waiting-on-agent' }), /needs `on`/);
+  throws(() => B.call('rest_note', { category: 'blocked', reason: 'x', on: '@morgan', ticket: `T-${A.t}` }), /not assigned to you/);
+  assert.match(B.call('rest_note', { category: 'needs-human', reason: 'needs a device' }), /use ask_assistance/);
+  idle(B.sid, 1, 0);
+  B.call('rest_note', { category: 'blocked', reason: 'staging DB credentials expired', on: '@morgan' });
+  assert.equal(h.ticket(B.t).status, 'blocked', 'blocked sets the own ticket to blocked');
+  assert.match(h.ticket(B.t).now, /staging DB credentials expired \(can resolve: @morgan\)/);
+  assert.ok(notices('morgan').some(b => new RegExp(`T-${B.t} .*in_progress → blocked`).test(b)), 'the owner hears it through the normal loud status change');
+  w = waitInputs(h);
+  assert.deepEqual(restOf(h.staff(B.w), 'stopped', w), { category: 'blocked', reason: 'staging DB credentials expired', on: '@morgan', ticket: `T-${B.t}`, at: restOf(h.staff(B.w), 'stopped', w)!.at });
+  h.db.run('UPDATE sessions SET turns=turns+1 WHERE id=?', B.sid);   // the turn the note was written in ends: still fresh
+  assert.ok(restOf(h.staff(B.w), 'stopped', waitInputs(h)), 'fresh until another turn finishes');
+  h.db.run('UPDATE sessions SET turns=turns+1 WHERE id=?', B.sid);   // a later turn: stale
+  assert.equal(restOf(h.staff(B.w), 'stopped', waitInputs(h)), null, 'stale once the agent has worked again');
+  const stop = JSON.parse(morgan('stoppages'));
+  assert.deepEqual(stop.blocked.filter((b: any) => b.ticket === `T-${B.t}`).map((b: any) => [b.reason, b.resolve]), [['staging DB credentials expired', '@morgan']]);
+  assert.ok(stop.counts.some((c: any) => c.category === 'blocked' && c.total === 1) && stop.counts.some((c: any) => c.category === 'needs-human'));
+  assert.match(buildSystemPrompt(h, h.session(B.sid)), /Say why you stop/);
+  ok('rest notes: categories, blocked needs a reason and who can resolve it and blocks the own ticket, freshness by turns, stoppage counts');
+
+  // Part 3: the nudge sweep
+  const C = spawn('Tune the upload chunk size');
+  idle(C.sid, 3, 2); nudge();
+  assert.equal(events('staff.nudged', C.sid), 0, 'not before 5 minutes');
+  idle(C.sid, 6, 2); nudge();
+  assert.equal(events('staff.nudged', C.sid), 1);
+  const nb = notices(C.w);
+  assert.ok(nb.some(b => /idle over 5 minutes with T-\d+ in progress.*rest_note/.test(b)));
+  assert.equal(h.db.get<{ urgent: number }>(`SELECT n.urgent FROM notices n JOIN events e ON e.id=n.event_id WHERE e.type='staff.nudged' ORDER BY n.id DESC LIMIT 1`)!.urgent, 0, 'a normal notice, never urgent');
+  nudge();
+  assert.equal(events('staff.nudged', C.sid), 1, 'one nudge per idle spell');
+  idle(C.sid, 6, 3); nudge();   // the nudge turn ran, and still no rest note
+  assert.equal(events('staff.silent', C.sid), 1);
+  assert.ok(notices('morgan').some(b => new RegExp(`@${C.w} is idle on T-${C.t}.*no reason after a nudge`).test(b)), 'the owner is told');
+  idle(C.sid, 6, 4); nudge();
+  assert.equal(events('staff.silent', C.sid) + events('staff.nudged', C.sid), 2, 'told once; no more nudges until a rest note');
+  assert.ok(JSON.parse(morgan('stoppages')).silent.some((x: any) => x.who === '@' + C.w));
+  C.call('rest_note', { category: 'waiting-on-agent', on: '@morgan', reason: 'needs the target chunk size' });
+  assert.ok(!JSON.parse(morgan('stoppages')).silent.some((x: any) => x.who === '@' + C.w), 'a rest note clears the silent flag');
+  idle(C.sid, 6, 5); nudge();
+  assert.equal(events('staff.nudged', C.sid), 1, 'a fresh rest note holds the nudge off');
+  idle(C.sid, 6, 7); nudge();
+  assert.equal(events('staff.nudged', C.sid), 2, 'once stale, a new idle spell can be nudged again');
+  notices(C.w);
+
+  // never nudged: someone visibly waiting (an open request, or T-49's question signal), standing seats, paused staff
+  const D = spawn('Pick the retry backoff');
+  D.call('ask_decision', { working_on: 'Choosing the retry backoff for the uploader project.', why_yours: 'It changes the vendor contract.', context: 'Linear or exponential.', question: 'Which backoff?', options: ['Linear', 'Exponential'] });
+  idle(D.sid, 10, 1); nudge();
+  assert.equal(events('staff.nudged', D.sid), 0, 'an open decision is a reason');
+  const E = spawn('Measure upload latency');
+  E.call('conv_open', { members: ['sam'], message: '@sam which percentile do you want, p95 or p99?' });
+  idle(E.sid, 10, 1); nudge();
+  assert.equal(events('staff.nudged', E.sid), 0, 'waiting on an unanswered question (T-49) is a reason');
+  const F = spawn('Document the uploader');
+  manu('staff_pause', { handle: F.w });
+  idle(F.sid, 10, 1); nudge();
+  assert.equal(events('staff.nudged', F.sid), 0, 'paused staff are left alone');
+  morgan('ticket_create', { title: 'Standing work', assignee: 'sam' });
+  as('sam')('ticket_update', { ticket: `T-${tidOf('Standing work')}`, status: 'in_progress' });
+  const samS = h.queuePrompt(h.staff('sam').id, 'go');
+  const ss = h.activeSession(h.staff('sam').id)!.id;
+  idle(ss, 10, 1); nudge();
+  assert.equal(events('staff.nudged', ss), 0, 'standing seats are never nudged (C-44)');
+  void samS;
+  // C-47 review: anything written between reading the candidates and nudging holds the nudge off (re-checked inside the transaction)
+  const { waitInputs: wi, waitingOn: wo } = await import('../src/waiting.ts');
+  const recheck = { idleMs: 5 * 60_000, awarenessTypes: [] as string[], waiting: (s: any) => wo(s, 'stopped', wi(h)).length > 0 };
+  const race = (title: string, meddle: (x: ReturnType<typeof spawn>) => void) => {
+    const X = spawn(title);
+    idle(X.sid, 10, 1);
+    const c = h.nudgeCandidates(5 * 60_000, []).find(s => s.id === X.sid)!;
+    assert.ok(c, `${title}: a candidate before the race`);
+    meddle(X);
+    assert.equal(h.nudgeStep(c, recheck), null, `${title}: not nudged`);
+    assert.equal(events('staff.nudged', X.sid), 0);
+    return X;
+  };
+  race('Race: fresh note', X => X.call('rest_note', { category: 'done-for-now' }));
+  const RP = race('Race: paused', X => manu('staff_pause', { handle: X.w }));
+  race('Race: queued prompt', X => h.queuePrompt(h.staff(X.w).id, 'go on'));
+  race('Race: work notice', X => morgan('conv_open', { members: [X.w], message: 'one more thing' }));
+  race('Race: now waiting', X => X.call('conv_open', { members: ['sam'], message: '@sam p95 or p99?' }));
+  void RP;
+  ok('idle nudge: 5 minutes, one per spell, non-urgent, silent → owner once, reset by a rest note; skips the waiting, paused and standing; re-checked at write time');
+}
+
 assert.ok(TOOLS.length > 40);
 h.db.raw.close();
 rmSync(dir, { recursive: true, force: true });

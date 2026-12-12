@@ -6,7 +6,8 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { DATA_DIR, now } from './db.ts';
-import { Harness, HarnessError, SWEEP_SUMMARY } from './harness.ts';
+import { Harness, HarnessError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
+import { waitInputs, waitingOn } from './waiting.ts';
 import type { Account, Position, Session, Spend, Staff } from './harness.ts';
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolsFor } from './tools.ts';
@@ -55,6 +56,8 @@ The same applies in the other direction. When a colleague asks you something, an
 
 **Notices** from the harness arrive as the opening message of a turn, or in the middle of one while you are working. When you have nothing left to do and are waiting on someone, simply end your turn: you will be woken when something happens.
 
+**Say why you stop.** Before ending a turn idle while work you are assigned is still open, record why with \`rest_note\`: waiting on someone (name them), blocked (what blocks you, and who can resolve it), needs a human (use \`ask_assistance\` first, so they get a card with what to do), done for now, and so on. It shows on your waiting card, and without one the host nudges you after a few minutes and then tells your ticket's owner.
+
 **A person typing in your session.** A message headed \`[@handle, typing in this session]\` is that human typing directly into this session; they are reading its transcript. Reply to them in plain text here. Anything others need from it (a decision, a change of scope) still goes on the ticket or into a conversation.
 
 **Workspace.** Your current directory is your home for this session. Write only there and in the work directories your ticket grants. The home directory is deleted when the session ends: use \`vault_store\` for anything worth keeping.`;
@@ -93,7 +96,7 @@ export function buildSystemPrompt(h: Harness, session: Session): string {
   return out.join('\n\n');
 }
 
-export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number; idleSweepMs?: number; log?: (line: string) => void };
+export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number; idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void };
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
 type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
@@ -198,7 +201,7 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
 /** Event types that are for awareness only: delivered with the next wake-up, never a reason for one. */
 export const QUIET_TYPES = ['ticket.landed'];
 /** Event types that never wake anyone, not even as a batch: they only ride along with a wake-up that happens anyway (T-43 pause notices). */
-export const LAZY_TYPES = ['staff.paused', 'staff.resumed'];
+export const LAZY_TYPES = ['staff.paused', 'staff.resumed', 'rest.noted'];   // rest.noted (T-56): a record for counts and the waiting card, never news
 
 /** The prompt a session resumes on after a "Pause now" stopped it mid-turn (T-43, C-26). */
 export const PAUSE_RESUME = 'You were paused mid-turn and have now been resumed. Your last turn was stopped part-way, possibly in the middle of a tool call: check the state of anything you were changing, then carry on.';
@@ -225,7 +228,7 @@ export class Host {
 
   constructor(h: Harness, opts: HostOptions = {}) {
     this.h = h;
-    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, log: line => console.log(line), ...opts };
+    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, nudgeIdleMs: NUDGE_IDLE_MS, nudgeEveryMs: 60_000, log: line => console.log(line), ...opts };
     // logging is diagnostics: a failing logger must never leave a session half-handled (T-33 review)
     const log = this.opts.log;
     this.opts.log = line => { try { log(line); } catch { /* not fatal */ } };
@@ -310,6 +313,7 @@ export class Host {
     }
     for (const dir of [...this.leftovers.keys()]) this.removeHome(dir);
     this.sweep();
+    this.nudge();
     if (Date.now() >= this.usageDue) {
       this.usageDue = Date.now() + this.opts.usageEveryMs;
       void refreshAccounts(this.h).catch(e => this.opts.log(`[host] usage check failed: ${e}`));
@@ -751,6 +755,30 @@ export class Host {
   private finish(s: Session, summary?: string) {
     this.h.closeSession(s.id, summary);
     if (s.home_dir && !s.keep_home) this.removeHome(s.home_dir);
+  }
+
+  /**
+   * T-56: idle workers with work in progress and no stated reason. One normal (non-urgent) notice per idle spell asking for a rest note;
+   * if a turn passes and still none, the ticket owner (else the agent's managers) hears it once. Anyone T-49 shows as waiting on someone
+   * is left alone. Checked at most every `nudgeEveryMs`; the cycle itself lives in Harness.nudgeStep.
+   */
+  private nudgeDue = 0;
+  nudge(force = false) {
+    if (!force && Date.now() < this.nudgeDue) return;
+    this.nudgeDue = Date.now() + this.opts.nudgeEveryMs;
+    const candidates = this.h.nudgeCandidates(this.opts.nudgeIdleMs, [...QUIET_TYPES, ...LAZY_TYPES]);   // a cheap pre-filter; nudgeStep re-checks
+    if (!candidates.length) return;
+    const w = waitInputs(this.h), awarenessTypes = [...QUIET_TYPES, ...LAZY_TYPES];
+    // waiting is checked again inside nudgeStep's transaction, against fresh records: anything written meanwhile holds the nudge off
+    const waiting = (me: Staff) => waitingOn(me, 'stopped', waitInputs(this.h)).length > 0;
+    for (const x of candidates) {
+      const me = w.staff.get(x.staff_id);
+      if (!me || waitingOn(me, 'stopped', w).length) continue;
+      try {
+        const step = this.h.nudgeStep(x, { idleMs: this.opts.nudgeIdleMs, awarenessTypes, waiting });
+        if (step) this.opts.log(`[S-${x.id}] ${step === 'nudged' ? 'nudged for a rest note' : 'silent after a nudge: owner told'} (T-${x.work_ticket})`);
+      } catch (e) { this.opts.log(`[S-${x.id}] nudge failed: ${e}`); }
+    }
   }
 
   /** T-36 #139: end idle temporary workers and reviewers after IDLE_SWEEP_MS without work (D-4: 24h). Checked at most every 10 minutes. */

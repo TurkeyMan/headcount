@@ -10,6 +10,8 @@ import type { EntityRef, Session, Staff, Ticket } from './harness.ts';
 import { buildSystemPrompt } from './host.ts';
 import { callTool } from './tools.ts';
 import { refreshAccounts } from './accounts.ts';
+import { restOf, waitInputs, waitingOn } from './waiting.ts';
+import type { WaitInputs } from './waiting.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
 /** A route's reply that is a file rather than JSON. */
@@ -40,76 +42,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
     const t = h.db.get<{ title: string; label: string | null }>('SELECT title, label FROM tickets WHERE id=?', Number(n));
     return t ? `${head} ${shortLabel(t)}${k}` : whole;
   });
-  /** T-49: who an idle agent is waiting on, worked out from existing records (nothing is tracked for it). Strongest first:
-   *  decision: it has an open ask_decision, waiting on whoever must answer.
-   *  review / signoff: its ticket (assigned, or its session's) is in review, waiting on any reviewer-pool agent with a live session on it, then the owner.
-   *  worker: it owns an open ticket whose assignee is mid-turn, waiting on that worker.
-   *  question (weakest, C-14): its latest message @mentions someone who has not posted in that conversation since; any newer message of its own drops it.
-   *  Paused members (T-43) show as paused, not waiting. Only agents with a live session, not on a done or cancelled ticket, wait on anything but a decision. */
-  const IDLE = new Set(['stopped', 'sleeping', 'needs_input']);
-  type Wait = { who: string; who_paused: boolean; why: 'decision' | 'review' | 'signoff' | 'worker' | 'question'; ref: string; label: string | null; title: string | null; chat?: string | null };
-  type Msg = { id: number; author_id: number; conversation_id: number; body: string; title: string };
-  /** Everything waitingOn reads, fetched in a fixed handful of queries per response (not per agent; review C-34). */
-  const waitInputs = () => {
-    const staff = new Map(h.db.all<Staff>('SELECT * FROM staff').map(x => [x.id, x]));
-    const live = new Map<number, Session>(), onTicket = new Map<number, Session[]>();
-    for (const x of h.db.all<Session>(`SELECT * FROM sessions WHERE status IN ('queued','running','idle') ORDER BY id`)) {
-      live.set(x.staff_id, x);   // the latest wins, as in activeSession
-      if (x.ticket_id) onTicket.set(x.ticket_id, [...onTicket.get(x.ticket_id) ?? [], x]);
-    }
-    const reviewers = new Set(h.db.all<{ staff_id: number }>(`SELECT DISTINCT s.staff_id FROM seats s JOIN positions p ON p.id=s.position_id
-      WHERE p.kind='worker' AND p.slug LIKE '%review%' AND (s.until IS NULL OR s.until>?)`, new Date().toISOString()).map(r => r.staff_id));
-    const requests = new Map<number, { id: number; to_id: number; question: string; conversation_id: number | null }[]>();
-    for (const r of h.db.all<{ id: number; asker_id: number; to_id: number; question: string; conversation_id: number | null }>(`SELECT id, asker_id, to_id, question, conversation_id FROM requests WHERE status='open' ORDER BY id`))
-      requests.set(r.asker_id, [...requests.get(r.asker_id) ?? [], r]);
-    const tickets = h.db.all<Ticket>(`SELECT * FROM tickets WHERE status NOT IN ('done','cancelled') ORDER BY id`);
-    const openIds = new Set(tickets.map(t => t.id));
-    // each agent's latest message (index messages_author), kept only when it is in an open conversation and @mentions someone
-    const last = new Map<number, Msg>();
-    for (const m of h.db.all<Msg & { status: string }>(`SELECT m.id, m.author_id, m.conversation_id, m.body, c.title, c.status FROM messages m JOIN conversations c ON c.id=m.conversation_id
-        WHERE m.id IN (SELECT (SELECT MAX(id) FROM messages WHERE author_id=s.id) FROM staff s WHERE s.kind='agent' AND s.status<>'retired')`))
-      if (m.status === 'open' && m.body.includes('@') && staff.get(m.author_id)?.kind === 'agent') last.set(m.author_id, m);
-    // who has posted in those conversations, and their latest message there
-    const latestIn = new Map<string, number>();
-    const convs = [...new Set([...last.values()].map(m => m.conversation_id))];
-    if (convs.length) for (const r of h.db.all<{ c: number; a: number; mx: number }>(`SELECT conversation_id c, author_id a, MAX(id) mx FROM messages WHERE conversation_id IN (${convs.map(() => '?').join(',')}) GROUP BY conversation_id, author_id`, ...convs))
-      latestIn.set(`${r.c}:${r.a}`, r.mx);
-    const byHandle = new Map([...staff.values()].map(x => [x.handle, x]));
-    return { staff, live, onTicket, reviewers, requests, tickets, openIds, last, latestIn, byHandle };
+  const staffRow = (s: Staff, w: WaitInputs = waitInputs(h)) => { const a = activity(s); return { handle: s.handle, name: s.name, display: displayName(s), kind: s.kind, status: s.status, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w) };
   };
-  type WaitInputs = ReturnType<typeof waitInputs>;
-  const waitingOn = (s: Staff, state: string, w: WaitInputs): Wait[] => {
-    if (s.kind !== 'agent' || !IDLE.has(state)) return [];
-    const out: Wait[] = [];
-    const add = (id: number, x: Omit<Wait, 'who' | 'who_paused'>) => {
-      const p = w.staff.get(id);
-      if (!p || id === s.id || p.status === 'retired' || out.some(o => o.who === '@' + p.handle && (o.ref === x.ref || x.why === 'question'))) return;
-      out.push({ who: '@' + p.handle, who_paused: p.status === 'paused', ...x });
-    };
-    const tref = (t: Ticket) => ({ ref: `T-${t.id}`, label: shortLabel(t), title: t.title });
-    for (const r of w.requests.get(s.id) ?? [])
-      add(r.to_id, { why: 'decision', ref: `D-${r.id}`, label: null, title: r.question, chat: r.conversation_id ? `C-${r.conversation_id}` : null });
-    // A worker whose ticket is signed off or cancelled is only waiting to be told to end its session: nothing to show.
-    const live = w.live.get(s.id);
-    if (!live || (live.ticket_id && !w.openIds.has(live.ticket_id))) return out;
-    // Its ticket: the one it is assigned, or the one its session works. Until T-36, spawning a reviewer makes the reviewer the
-    // assignee (T-25), so the author is found by its live session on the ticket, and reviewers by their seat in a reviewer pool.
-    for (const t of w.tickets.filter(t => t.status === 'review' && (t.assignee_id === s.id || t.id === live.ticket_id))) {
-      if (!w.reviewers.has(s.id))
-        for (const x of w.onTicket.get(t.id) ?? []) if (w.reviewers.has(x.staff_id)) add(x.staff_id, { why: 'review', ...tref(t) });
-      if (t.owner_id) add(t.owner_id, { why: 'signoff', ...tref(t) });
-    }
-    // Its open tickets whose assignee is mid-turn on that ticket (not on some other session).
-    for (const t of w.tickets.filter(t => t.owner_id === s.id && t.assignee_id && t.assignee_id !== s.id && (t.status === 'open' || t.status === 'in_progress')))
-      if ((w.onTicket.get(t.id) ?? []).some(x => x.staff_id === t.assignee_id && (x.status === 'queued' || x.status === 'running'))) add(t.assignee_id!, { why: 'worker', ...tref(t) });
-    const m = w.last.get(s.id);
-    if (m) for (const handle of new Set([...m.body.matchAll(/(?<![\w.])@([a-z0-9][a-z0-9_-]*)/g)].map(x => x[1]))) {
-      const p = w.byHandle.get(handle);
-      if (p && (w.latestIn.get(`${m.conversation_id}:${p.id}`) ?? 0) < m.id) add(p.id, { why: 'question', ref: `C-${m.conversation_id}`, label: null, title: m.title });
-    }
-    return out;
-  };
-  const staffRow = (s: Staff, w: WaitInputs = waitInputs()) => { const a = activity(s); return { handle: s.handle, name: s.name, display: displayName(s), kind: s.kind, status: s.status, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, waiting: waitingOn(s, a.state, w) }; };
   const dmWith = (other: number) => h.db.get<{ id: number }>(
     `SELECT c.id FROM conversations c WHERE c.kind='chat'
        AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)
@@ -175,10 +109,12 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
       host: hostAlive(), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
-      staff: (w => h.staffList().map(s => staffRow(s, w)))(waitInputs()),
+      staff: (w => h.staffList().map(s => staffRow(s, w)))(waitInputs(h)),
       // The position tree org_chart walks; occupants come from each staff row's `positions`. Sidebar team list (T-19).
       org: (ps => ps.map(p => ({ slug: p.slug, title: p.title, kind: p.kind, reports_to: ps.find(x => x.id === p.reports_to)?.slug ?? null })))(h.positions()),
       retired: h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM staff WHERE status='retired'`)!.n,
+      // T-56: blocked tickets plus agents silent after a nudge, for the Stoppages badge
+      stopped: (x => x.blocked.length + x.silent.length)(h.stoppages()),
     })],
     ['GET', /^\/api\/staff\/([\w-]+)$/, m => {
       const s = h.staff(m[1]), seats = h.seatsOf(s.id);
@@ -213,6 +149,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
     }))],
     // T-36 (C-14): agents who have left, with what they worked and reviewed and when they ended
     ['GET', /^\/api\/graveyard$/, () => h.graveyard()],
+    // T-56: blocked tickets, agents silent after a nudge, stoppage reason counts (the manager view)
+    ['GET', /^\/api\/stoppages$/, () => h.stoppages()],
     ['GET', /^\/api\/ticket\/T?-?(\d+)$/, m => ticketDetail(Number(m[1]), 200)],
     ['GET', /^\/api\/tickets$/, (_m, _b, url) => h.findTickets({ open_only: url.searchParams.get('all') !== '1', limit: 200 }).map(ticketSummary)],
     ['GET', /^\/api\/accounts$/, () => ({ default: h.defaultAccount()?.name ?? null, accounts: h.accounts().map(a => ({ ...h.accountView(a), checked_at: a.usage_at })) })],

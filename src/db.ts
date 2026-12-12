@@ -177,6 +177,13 @@ CREATE TABLE IF NOT EXISTS requests (
   status TEXT NOT NULL DEFAULT 'open', answer TEXT, answered_by INTEGER REFERENCES staff(id), created_at TEXT NOT NULL, answered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS requests_open ON requests(status, to_id);
+-- T-56: why an agent stopped, recorded as it ends a turn idle (rest_note). Kept for stoppage counts over time.
+-- turns = the session's finished-turn count when written: the note is fresh while the session has finished no turn after the one it was written in.
+CREATE TABLE IF NOT EXISTS rest_notes (
+  id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER REFERENCES sessions(id), ticket_id INTEGER REFERENCES tickets(id),
+  category TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', on_ref TEXT, turns INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rest_notes_staff ON rest_notes(staff_id, id);
 -- ── spend (T-41): one row per finished turn, metadata only. NULL = the runtime did not report it (Codex reports no cost). ──
 CREATE TABLE IF NOT EXISTS ledger (
   id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id), staff_id INTEGER NOT NULL REFERENCES staff(id),
@@ -231,6 +238,7 @@ export class DB {
     this.ensureColumn('sessions', 'prompt_convs', "TEXT NOT NULL DEFAULT '[]'");   // T-41: conversations whose notices are in the pending prompt
     this.ensureColumn('sessions', 'pause_now', 'INTEGER NOT NULL DEFAULT 0');   // T-43: a "Pause now" the host has yet to carry out (stop the running turn)
     this.ensureColumn('items', 'reviewer_id', 'INTEGER REFERENCES staff(id)');   // T-36 / D-4: set on a ticket's review check: who reviews it (review_request routes rounds back to them)
+    this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
   }
 
   private ensureColumn(table: string, column: string, decl: string) {
