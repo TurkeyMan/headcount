@@ -38,7 +38,12 @@ const port = Number(process.argv.find(a => a.startsWith('--port='))?.split('=')[
 const server = startWeb(h, { me: process.argv.includes('--observer') ? 'observer' : 'human', port });
 if (process.argv.includes('--serve')) {
   console.log(`Fixture only, no host/provider calls: ${server.url}/#/team/swap/chat; HARNESS_HOME=${home}`);
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => { server.close(); h.db.raw.close(); rmSync(home, { recursive: true, force: true }); process.exit(); });
+  const close = () => { server.close(); h.db.raw.close(); rmSync(home, { recursive: true, force: true }); process.exit(); };
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, close);
+  if (process.argv.includes('--controlled')) {
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', data => { if (String(data).trim() === 'close') close(); });
+  }
 } else {
   const post = async (name: string, args: object) => (await fetch(`${server.url}/api/tool/${name}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args) })).json() as Promise<any>;
   try {
