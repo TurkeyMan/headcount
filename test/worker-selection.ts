@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, cpSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Worker } from 'node:worker_threads';
+import { Worker, parentPort } from 'node:worker_threads';
 
 const dir = mkdtempSync(join(tmpdir(), 'harness-selection-'));
 process.env.HARNESS_HOME = dir;
@@ -13,6 +13,8 @@ const { selectWorker } = await import('../src/worker-selection.ts');
 const { startWeb } = await import('../src/web.ts');
 if (process.argv[2] === '--spawn') {
   const h = new Harness(new DB(process.argv[3]));
+  parentPort!.postMessage('ready');
+  await new Promise(resolve => parentPort!.once('message', resolve));
   h.spawnWorker({ by: h.staff('boss').id, position: 'worker', brief: 'Concurrent allocation' });
   h.db.raw.close(); rmSync(dir, { recursive: true, force: true }); process.exit(0);
 }
@@ -95,6 +97,26 @@ const before = h.db.get<any>('SELECT COUNT(*) n FROM staff').n;
 assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'No quota' }), /No eligible/);
 assert.equal(h.db.get<any>('SELECT COUNT(*) n FROM staff').n, before, 'allocation failure rolls back worker creation');
 console.log('PASS role config, explicit overrides, session pinning, reviewer boundary, exhaustion rollback and actual host initialization');
+// T-7 composition: an explicit queued switch applies after T-1's creation choice,
+// and a later turn without an SDK thread uses its token rather than re-resolving defaults.
+h.setAccountUsage(a.id, usage(20)); h.setAccountUsage(b.id, usage(60));
+const switching = h.spawnWorker({ by: boss, position: 'worker', brief: 'Pinned, then explicitly switched' });
+const switchingId = Number(switching.session.slice(2));
+assert.equal(h.session(switchingId).account_id, a.id);
+h.requestSwitch(boss, switchingId, { account: 'c', model: opus });
+let dispatched: any;
+host['runClaude'] = async (turn: any) => { dispatched = turn; return {}; };
+await host.runTurn(switchingId);
+assert.equal(dispatched.account.id, c.id); assert.equal(dispatched.s.model, opus);
+assert.equal(h.session(switchingId).runtime, 'claude');
+assert.ok(h.db.get<any>('SELECT token FROM sessions WHERE id=?', switchingId).token);
+assert.equal(h.session(switchingId).sdk_session_id, null, 'scripted runtime deliberately has no SDK thread');
+h.setStaff(switching.worker.slice(1), { account: 'a', model });
+h.queuePrompt(h.staff(switching.worker.slice(1)).id, 'Resume without a native ID');
+await host.runTurn(switchingId);
+assert.equal(dispatched.account.id, c.id); assert.equal(dispatched.s.model, opus, 'token-first resume preserves explicit switch');
+console.log('PASS combined T-1/T-7 pinned first turn, explicit queued switch and no-SDK token resume');
+
 
 // Disposable old-schema copy, reopened twice: nullable migration preserves data and is idempotent.
 h.db.raw.close(); cpSync(path, join(dir, 'legacy.db'));
@@ -111,9 +133,17 @@ const concurrent = new Harness(new DB(path));
 concurrent.db.run(`UPDATE sessions SET status='done'`);
 concurrent.setAccountUsage(a.id, usage(20)); concurrent.setAccountUsage(b.id, usage(20));
 concurrent.db.raw.close();
-await Promise.all(Array.from({ length: 4 }, () => new Promise<void>((resolve, reject) => {
+// Open/migrate connections sequentially: DB constructor has a preexisting WAL/DDL lock race.
+// The barrier then starts allocation concurrently on the four independent, already-open connections.
+const allocators: Worker[] = [];
+for (let i = 0; i < 4; i++) {
   const worker = new Worker(import.meta.filename, { argv: ['--spawn', path] });
-  worker.on('error', reject); worker.on('exit', code => code === 0 ? resolve() : reject(new Error(`worker exit ${code}`)));
+  allocators.push(worker);
+  await new Promise<void>((resolve, reject) => { worker.once('message', () => resolve()); worker.once('error', reject); });
+}
+await Promise.all(allocators.map(worker => new Promise<void>((resolve, reject) => {
+  worker.once('error', reject); worker.once('exit', code => code === 0 ? resolve() : reject(new Error(`worker exit ${code}`)));
+  worker.postMessage('allocate');
 })));
 const verify = new Harness(new DB(path));
 const counts = verify.db.all<any>(`SELECT account_id, COUNT(*) n FROM sessions WHERE status='queued' GROUP BY account_id ORDER BY account_id`);
@@ -137,10 +167,42 @@ assert.deepEqual(positions.find(p => p.slug === 'worker').worker_models, [model]
 const detail: any = await (await fetch(base + '/staff/' + worker.handle)).json();
 assert.equal(detail.sessions.find((s: any) => s.id === first.session).selection.model, model);
 assert.equal(detail.sessions.find((s: any) => s.id === first.session).account, 'a');
+const liveRow: any = await (await fetch(base + '/session/' + first.session)).json();
+assert.equal(liveRow.selection.model, model, 'fresh session endpoint retains creation choice');
+assert.equal(liveRow.account, 'a');
+assert.ok('cache' in liveRow && 'resumable' in liveRow && 'switching' in liveRow, 'T-78/T-7 session metadata is preserved');
+
 server.close();
 // Compile the actual browser module to catch syntax errors in the edited form/session rendering.
 const html = readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
 const js = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/)![1];
 new Function(js.replace(/^import .*$/gm, ''));
+// Execute the actual picker function with small DOM stand-ins to verify preview text/state.
+const pickerSource = js.slice(js.indexOf('async function runtimePicker('), js.indexOf('// ── accounts ──', js.indexOf('async function runtimePicker(')));
+function node(tag: string, attrs: any = {}, ...children: any[]): any {
+  const n: any = { tag, ...attrs, children: children.flat(), listeners: {}, value: attrs.value ?? '',
+    addEventListener(k: string, fn: any) { this.listeners[k] = fn; },
+    replaceChildren(...items: any[]) { this.children = items.flat(); } };
+  if (tag === 'select') n.value = (n.children.find((x: any) => x.selected) ?? n.children[0])?.value ?? '';
+  return n;
+}
+const picker = new Function('api', 'el', pickerSource + '; return runtimePicker;')(
+  async () => ({ accounts: [verify.accountView(verify.account('a')), verify.accountView(verify.account('claude'))] }), node);
+const fallback = { account: 'claude', model: null, account_source: 'default', model_source: 'default' };
+const auto = await picker('', '', fallback, [model, opus]);
+assert.match(auto.account.children[0].children[0], /Automatic/);
+assert.match(auto.says.textContent, /Account and model selected at worker creation/);
+assert.doesNotMatch(auto.says.textContent, /Will run in/);
+auto.model.children[0].value = model; auto.model.children[0].listeners.input();
+assert.match(auto.says.textContent, /Account selected at worker creation for gpt-6.1-sol/);
+assert.doesNotMatch(auto.says.textContent, /Will run in/);
+auto.account.value = 'a'; auto.account.listeners.change();
+assert.match(auto.says.textContent, /Will run in Codex on a/);
+auto.account.value = ''; auto.account.listeners.change();
+assert.match(auto.says.textContent, /Account and model selected at worker creation/);
+const fixed = await picker('', '', fallback);
+assert.match(fixed.says.textContent, /Will run in Claude Code on claude/);
+console.log('PASS actual picker automatic, model-only, explicit-account and unchanged fixed preview states');
+
 console.log('PASS role API, selected-pair/reason API and browser module syntax');
 verify.db.raw.close(); rmSync(dir, { recursive: true, force: true });

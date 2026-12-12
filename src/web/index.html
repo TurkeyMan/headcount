@@ -1092,15 +1092,23 @@ async function viewKb(slug) {
 
 // ── account + model picker: the account decides the runtime, and offers the models to choose from ──
 /** `fallback` says what leaving both on default comes to: { account, model, account_source, model_source }. */
-async function runtimePicker(accountName, modelName, fallback) {
+async function runtimePicker(accountName, modelName, fallback, suitableModels = []) {
   const { accounts } = await api('accounts');
   const runs = a => a ? (a.provider === 'codex' ? 'Codex' : 'Claude Code') : '';
-  const account = el('select', {}, el('option', { value: '' }, `Default: ${fallback.account || 'none'} (${fallback.account_source})`),
+  const account = el('select', {}, el('option', { value: '' }, suitableModels.length ? 'Automatic: selected at worker creation' : `Default: ${fallback.account || 'none'} (${fallback.account_source})`),
     accounts.map(a => el('option', { value: a.name, selected: a.name === accountName }, `${a.name} · ${runs(a)}`)));
   const id = 'models-' + Math.random().toString(36).slice(2), options = el('datalist', { id }), model = el('input', { value: modelName || '', list: id });
   const says = el('div', { class: 'muted', style: 'font-size:12px;margin-top:3px' });
   const sync = () => {
     const chosen = accounts.find(x => x.name === account.value), a = chosen || accounts.find(x => x.name === fallback.account);
+    if (suitableModels.length && !chosen) {
+      options.replaceChildren(...suitableModels.map(m => el('option', { value: m }, m)));
+      model.placeholder = 'Automatic: from suitable models';
+      says.textContent = model.value.trim()
+        ? `Account selected at worker creation for ${model.value.trim()} from the suitable-model list. No matching choice will fail visibly.`
+        : 'Account and model selected at worker creation from the suitable-model list using observed quota. The selected pair and reason appear in the session.';
+      return;
+    }
     const models = a && a.usage ? a.usage.models : [];
     options.replaceChildren(...models.map(m => el('option', { value: m.id }, m.name || m.id)));
     // with another account picked, an inherited model no longer applies: the default is that account's own
@@ -1265,7 +1273,7 @@ async function viewRoles(slug, sub) {
     el('div', { class: 'card' }, p.occupants.length ? el('div', { class: 'chips' }, p.occupants.map(h => el('a', { class: 'chip', href: '#/team/' + h }, '@' + h))) : el('span', { class: 'muted' }, p.kind === 'worker' ? 'No workers running.' : 'Vacant.')));
   if (p.kind === 'worker') {
     const brief = el('textarea', { placeholder: 'What this worker should do. If you name a ticket, the ticket is its brief and this is extra instruction.' }), ticket = el('input', { placeholder: 'T-12 (optional)' });
-    const wr = await runtimePicker('', '', { ...p.resolved, account_source: p.account ? 'set on this pool' : 'the default account', model_source: p.model ? 'set on this pool' : p.resolved.model_source });
+    const wr = await runtimePicker('', '', { ...p.resolved, account_source: p.account ? 'set on this pool' : 'the default account', model_source: p.model ? 'set on this pool' : p.resolved.model_source }, p.worker_models || []);
     detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, p.worker_models?.length ? el('div', { class: 'muted' }, 'Automatic choice from suitable models: ' + p.worker_models.join(', ') + '. Account overrides use that account; model overrides constrain the list.') : null, field('Brief', brief),
       el('div', { class: 'grid2' }, field('Account', wr.account), field('Model', wr.model), field('Ticket to hand over', ticket)), wr.says,
       el('div', { class: 'actions' }, act('Spawn', async () => {

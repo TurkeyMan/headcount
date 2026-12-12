@@ -140,8 +140,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
   }
 
   /** One session as the Session tab shows it; also served alone so the tab can keep it current while open (T-78). */
-  const sessionRow = (x: Session) => ({
-          selection: (r => r ? JSON.parse(r.payload) : null)(h.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, x.id)), id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
+  const sessionRow = (x: Session) => ({ id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
+          selection: (r => r ? JSON.parse(r.payload) : null)(h.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, x.id)),
           cache: cacheView(h.db.get<LedgerTurn>('SELECT at, runtime, model, tokens_in, tokens_out, cache_read, cache_write FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', x.id)), resumable: resumability(x),
           ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null, summary: x.summary, error: x.error, home: x.status === 'done' && !x.keep_home ? null : x.home_dir,
           switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,
