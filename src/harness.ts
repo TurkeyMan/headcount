@@ -30,7 +30,7 @@ export type Request = { id: number; asker_id: number; to_id: number; session_id:
 /** Whether a model name belongs to a provider. Claude models are named claude-*; anything else is taken to be Codex's. */
 export const modelFits = (provider: string, model: string | null | undefined) => !model || (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
 export type Staff = {
-  id: number; handle: string; name: string; kind: 'agent' | 'human';
+  id: number; handle: string; name: string; name_custom: number; kind: 'agent' | 'human';
   manager_id: number | null; status: 'active' | 'paused' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
   broadcast_wake: number;
   admin_retired_at: string | null;
@@ -526,10 +526,13 @@ export class Harness {
   /** Per-person overrides of the position's model and account, plus name/persona. Empty string clears an override. */
   setStaff(handle: string, patch: { model?: string; account?: string; persona?: string; name?: string; expertise?: string[] }): Staff {
     const s = this.staff(handle);
+    const name = patch.name === undefined ? s.name : patch.name.trim();
+    if (patch.name !== undefined && (!name || name.length > 120 || /[\u0000-\u001f\u007f-\u009f]/u.test(patch.name)))
+      throw new HarnessError('Name must be 1–120 characters with no control characters.');
     if (patch.expertise) this.setTags('staff', s.id, patch.expertise);
-    this.db.run('UPDATE staff SET model=?, account_id=?, persona=?, name=? WHERE id=?',
+    this.db.run('UPDATE staff SET model=?, account_id=?, persona=?, name=?, name_custom=? WHERE id=?',
       patch.model === undefined ? s.model : patch.model || null, patch.account === undefined ? s.account_id : patch.account ? this.account(patch.account).id : null,
-      patch.persona === undefined ? s.persona : patch.persona || null, patch.name || s.name, s.id);
+      patch.persona === undefined ? s.persona : patch.persona || null, name, patch.name === undefined ? s.name_custom : 1, s.id);
     return this.staff(s.id);
   }
 

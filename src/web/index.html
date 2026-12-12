@@ -75,12 +75,15 @@ nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } n
 .person:hover .more, .person.on .more, .person .more:focus-visible, .person .more.open { opacity: 1; }
 .person .more:hover, .person .more.open { border-color: var(--line); background: var(--panel); color: var(--ink); }
 @media (hover: none) { .person .more { opacity: 1; } }
-.menu { position: fixed; z-index: 50; min-width: 220px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.18); padding: 4px; font-size: 13px; }
+.menu { position: fixed; z-index: 90; /* above the narrow drawer (80) it opens from */ min-width: 220px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.18); padding: 4px; font-size: 13px; }
 .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 6px 10px; border-radius: 4px; color: var(--ink); cursor: pointer; }
 .menu button:hover:not(:disabled), .menu button:focus-visible { background: var(--soft); }
 .menu button .muted { display: block; font-size: 12px; }
 .menu .head { padding: 4px 10px 6px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); margin-bottom: 4px; }
 .menu .err { padding: 4px 10px; margin: 0; font-size: 12px; }
+dialog.rename { width: min(420px, calc(100vw - 32px)); box-sizing: border-box; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
+dialog.rename::backdrop { background: #0006; }
+dialog.rename h2 { margin-top: 0; }
 .pausedtag { color: var(--warn); font-weight: 600; }
 /* T-49: waiting on someone. Icon in the row's left padding; its card sits on <body> like .menu */
 .person .wait { position: absolute; top: 6px; width: 14px; height: 16px; display: flex; align-items: center; justify-content: center; color: #6c8fb5; cursor: default; border-radius: 3px; }
@@ -1261,6 +1264,7 @@ function openMenu(p, btn) {
   const paused = p.status === 'paused', busy = p.state === 'working' || p.state === 'pausing';
   const menu = el('div', { class: 'menu', role: 'menu', onclick: e => e.stopPropagation() },
     el('div', { class: 'head' }, `@${p.handle} · ${STATE_LABEL[p.state] || p.state}`),
+    item('Rename', 'Change the display name; keep the same @handle', () => openRename(p)),
     paused ? [item('Resume', 'Carries on where they left off; what queued while paused is delivered', run({ paused: false })),
               p.state === 'pausing' ? item('Stop the turn now', 'Cut the turn in progress short instead of letting it finish', run({ paused: true, now: true })) : null]
       : [item('Pause', busy ? 'Lets the turn in progress finish, then nothing runs until resumed' : 'Nothing of theirs runs until resumed; notices wait', run({ paused: true })),
@@ -1271,6 +1275,40 @@ function openMenu(p, btn) {
   menu.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px';
   menu.style.top = (r.bottom + 4 + hgt > innerHeight - 8 ? Math.max(8, r.top - hgt - 4) : r.bottom + 4) + 'px';
   menu.querySelector('button')?.focus();
+}
+
+// Body-mounted native dialog retains draft/errors across sidebar polls and contains keyboard focus.
+function openRename(p) {
+  closeMenu();
+  document.querySelector('dialog.rename')?.close();
+  const name = el('input', { id: 'rename-name', value: p.name, maxlength: 120, required: true, autocomplete: 'off' });
+  const note = el('div', { class: 'err', role: 'alert' });
+  let saving = false;
+  const cancel = el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel');
+  const save = el('button', { type: 'submit', class: 'primary' }, 'Save name');
+  const form = el('form', { onsubmit: async e => {
+    e.preventDefault();
+    if (saving) return;
+    saving = true; save.disabled = cancel.disabled = true; name.readOnly = true; note.textContent = '';
+    try {
+      await tool('staff_set', { handle: p.handle, name: name.value });
+      await refresh(); dialog.close();
+      if (location.hash.startsWith('#/team/' + p.handle)) route();
+    } catch (err) { note.textContent = err.message; }
+    finally { saving = false; save.disabled = cancel.disabled = false; name.readOnly = false; }
+  } }, el('h2', { id: 'rename-title' }, 'Rename agent'),
+    el('p', {}, `@${p.handle} stays the same. Use this name to find the agent when starting a conversation.`),
+    el('label', { for: 'rename-name' }, 'Display name'), name, note,
+    el('div', { class: 'actions' }, cancel, save));
+  const dialog = el('dialog', { class: 'rename', 'aria-labelledby': 'rename-title',
+    oncancel: e => { if (saving) e.preventDefault(); } }, form);
+  const navigate = () => dialog.close();
+  dialog.addEventListener('close', () => {
+    removeEventListener('hashchange', navigate); dialog.remove();
+    [...document.querySelectorAll('.person[data-handle]')].find(row => row.dataset.handle === p.handle)?.querySelector('.more')?.focus();
+  }, { once: true });
+  addEventListener('hashchange', navigate);
+  document.body.append(dialog); dialog.showModal(); name.focus(); name.select();
 }
 document.addEventListener('click', () => { if (menuFor) closeMenu(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && menuFor) closeMenu(); });
@@ -1729,9 +1767,14 @@ async function viewConversations(id) {
   }
   if (id === 'new') {
     const title = el('input'), agenda = el('textarea'), tags = el('input', { placeholder: 'comma separated' }), message = el('textarea');
-    const boxes = S.staff.filter(s => s.handle !== S.me).map(s => [s.handle, el('input', { type: 'checkbox' })]);
+    const boxes = S.staff.filter(s => s.handle !== S.me).map(s => [s.handle, el('input', { type: 'checkbox' }), s]);
+    const choices = boxes.map(([h, box, s]) => el('label', { style: 'margin:0;color:inherit;font-size:14px;overflow-wrap:anywhere' }, box, ` ${s.display || s.name} (@${h}) `));
+    const search = el('input', { type: 'search', placeholder: 'Search names or @handles', 'aria-label': 'Find conversation members', oninput: () => {
+      const query = search.value.trim().toLocaleLowerCase();
+      boxes.forEach(([h, box, s], i) => { choices[i].style.display = `${s.name} ${s.display || ''} @${h}`.toLocaleLowerCase().includes(query) ? '' : 'none'; });
+    } });
     detail.append(el('div', { style: 'padding:18px 24px' }, el('div', { class: 'card' },
-      field('Who is in it: pick one person or several', el('div', { class: 'chips' }, boxes.map(([h, box]) => el('label', { style: 'margin:0;color:inherit;font-size:14px' }, box, ' @' + h + ' ')))),
+      field('Who is in it: pick one person or several', el('div', {}, search, el('div', { class: 'chips' }, choices))),
       field('Opening message', message), field('Title (optional: otherwise named after the people in it)', title),
       field('Agenda (optional): what this should settle', agenda), field('Tags (optional)', tags),
       el('div', { class: 'actions' }, act('Open', async () => {

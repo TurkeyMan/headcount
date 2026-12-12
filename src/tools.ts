@@ -209,7 +209,7 @@ tool('seat_assign', 'Seat an existing staff member in a position, or end their s
   return `@${s.handle} seated in ${a.position}${a.until ? ` until ${a.until}` : ''}`;
 });
 
-tool('staff_set', 'Change a staff member\'s own settings: model and account (overriding their position\'s defaults; "" clears the override), persona, or name. Takes effect from their next session. Requires management rights.', {
+tool('staff_set', 'Change a staff member\'s own settings: model and account (overriding their position\'s defaults; "" clears the override), persona, or name. Name changes display immediately; runtime settings apply from the next session. Explicit names are trimmed, must be 1–120 characters and contain no control characters; omit name to keep it. Handles never change. Requires management rights.', {
   handle: z.string(), model: z.string().optional(), account: z.string().optional(), persona: z.string().optional(), name: z.string().optional(),
   expertise: z.array(z.string()).optional().describe('Topics this person holds context on'),
 }, (c, a) => { requireManager(c); return c.h.describeStaff(c.h.setStaff(a.handle, a)); });
