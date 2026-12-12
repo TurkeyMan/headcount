@@ -378,7 +378,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   host.tick();
   assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', quinn)!.n, 0, 'a full batch is delivered on its own');
   h.db.run(`UPDATE sessions SET status='done' WHERE staff_id=? AND status='queued'`, quinn);
-  void host.stop();
+  await host.stop();
   ok('a signed-off ticket gives its subject experts one quiet "Landed" line that never wakes them alone; a full batch goes on its own');
 }
 
@@ -411,7 +411,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   h.setAccountUsage(acct.id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [] });
   assert.equal(h.accountPause(h.account(acct.id))?.reason, '5-hour limit', 'a fresh reading keeps the pause');
   host.tick();
-  void host.stop();
+  await host.stop();
   assert.equal(host.busy, 0, 'nothing starts on a paused account');
   assert.equal(h.session(waiting).status, 'queued');
   h.pauseAccount(acct.id, new Date(Date.now() - 1000).toISOString(), '5-hour limit');
@@ -572,7 +572,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
     if (accepted) assert.deepEqual([...host['turnConvs'].get(run)!], [conv], 'a steered notice charges the running turn to its conversation');
     else assert.ok(JSON.parse(h.session(run).prompt_convs).includes(conv) && /steer test false/.test(h.session(run).prompt ?? ''), 'a refused steer requeues with its conversation');
     h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, run);
-    void host.stop();
+    await host.stop();
   }
 
   // runTurn with a scripted Claude runtime: an accepted steer from C-y that no result answered goes back with the requeued text,
@@ -614,7 +614,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
     assert.ok(thrown && /late C-43/.test(rec.prompt ?? '') && JSON.parse(rec.prompt_convs).includes(43), 'recovery keeps the conversations with the requeued text');
     assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM ledger WHERE session_id=?', run)!.n, 3, 'one ledger row per turn, recovery or not');
     h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, run);
-    void host.stop();
+    await host.stop();
   }
   ok('spend ledger: per-turn rise from Claude totals, Codex tokens without cost, sums per session, ticket and conversation (split evenly)');
 }
@@ -691,7 +691,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', morganId)!.n, 12, 'they wait for a real wake-up');
   h.takeNotices(morganId);
   h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, sid);
-  void host.stop();
+  await host.stop();
   ok('pause/resume: paused agents start nothing and their notices wait; "Pause now" stops the turn and requeues it with a pause prompt; managers hear quietly');
 }
 

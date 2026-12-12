@@ -1,15 +1,10 @@
 // Human entry point. Humans are staff: every harness tool is available here as
 //   harness <tool> key=value ...        (run `harness tools` to list them)
 // plus a few shortcuts and the `daemon` command that hosts agent sessions.
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { join } from 'node:path';
-import { DATA_DIR } from './db.ts';
-import { Harness, HarnessError, parseId } from './harness.ts';
-import { TOOLS, callTool } from './tools.ts';
-import { captureSession, compressRecord, compressedPath, recordPath } from './records.ts';
-
-const CONFIG = join(DATA_DIR, 'config.json');
+import { spawn } from 'node:child_process';
+import { join, resolve } from 'node:path';
 const argv = process.argv.slice(2);
 const flag = (name: string): string | undefined => {
   const i = argv.indexOf(`--${name}`);
@@ -17,6 +12,16 @@ const flag = (name: string): string | undefined => {
 };
 const asFlag = flag('as');
 const [cmd = 'help', ...rest] = argv;
+const landingSource = cmd === 'serve' ? process.env.HARNESS_LAND_SOURCE : undefined;
+const landingBoot = Reflect.get(globalThis, Symbol.for('harness.landing.preflight.v1')) as { target: string; head: string } | undefined;
+if (landingSource && landingBoot?.target !== realpathSync(resolve(import.meta.dirname, '..')))
+  throw new Error('Configured landings require the operator-pinned pre-serve recovery preload.');
+
+const { DATA_DIR } = await import('./db.ts');
+const { Harness, HarnessError, parseId } = await import('./harness.ts');
+const { TOOLS, callTool } = await import('./tools.ts');
+const { captureSession, compressRecord, compressedPath, recordPath } = await import('./records.ts');
+const CONFIG = join(DATA_DIR, 'config.json');
 const h = new Harness();
 
 function me(): number {
@@ -84,6 +89,7 @@ const HELP = `harness — agent cooperation harness
 
   init [--me handle] [--name "Your Name"]   create the database with a starter org
   serve [--port 4780] [--max N]             host agent sessions AND the web UI in one process (the usual way to run)
+  restart [--dry-run]                       gracefully restart the running host (manager only)
   daemon [--max N]                          host agent sessions only
   web [--port 4780]                         web UI only (when a daemon is already running elsewhere)
 
@@ -109,30 +115,76 @@ async function main() {
   switch (cmd) {
     case 'help': case '--help': case '-h': console.log(HELP); break;
     case 'init': init(); break;
-    case 'daemon': {
-      const { Host } = await import('./host.ts');
-      const host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4) });
-      host.start();
-      console.log(`[host] running; data in ${DATA_DIR}. Ctrl+C to stop.`);
-      process.on('SIGINT', () => { void host.stop().then(() => process.exit(0)); });
-      await new Promise(() => {});
-      break;
-    }
-    case 'serve': case 'web': {
-      const { startWeb } = await import('./web.ts');
-      const port = Number(flag('port') ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
-      if (cmd === 'serve') {
-        const { Host } = await import('./host.ts');
-        const host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4) });
-        host.start();
-        // one failed session or request must not take every other session down with it
-        process.on('uncaughtException', e => console.error('[host] uncaught error, carrying on:', e));
-        process.on('unhandledRejection', e => console.error('[host] unhandled rejection, carrying on:', e));
-        process.on('SIGINT', () => { void host.stop().then(() => process.exit(0)); });
-        console.log('[host] running agent sessions');
+    case 'restart': call('host_restart', { dry_run: rest.includes('--dry-run') }); break;
+    case 'daemon': case 'serve': case 'web': {
+      let host: import('./host.ts').Host | undefined;
+      let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
+      let stopping = false;
+      let preparingLandingRestart = false;
+      const shutdown = async (restart = false) => {
+        if (stopping || preparingLandingRestart) return;
+        stopping = true;
+        try {
+          const closed = web?.close();
+          await host?.stop(500, 20_000, closed ? [closed] : []);
+          await closed;
+          if (!host) h.db.get('PRAGMA wal_checkpoint(TRUNCATE)');
+          h.db.raw.close();
+          if (restart) {
+            // Old scheduler and listener have stopped before the replacement starts.
+            const fd = openSync(join(DATA_DIR, 'host.log'), 'a');
+            try {
+              const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {
+                env: { ...process.env, HARNESS_HOME: DATA_DIR }, cwd: process.cwd(),
+                detached: true, windowsHide: true, stdio: ['ignore', fd, fd],
+              });
+              await new Promise<void>((ok, bad) => { child.once('spawn', ok); child.once('error', bad); });
+              child.unref();
+            } finally { closeSync(fd); }
+          }
+          process.exit(0);
+        } catch (e) { console.error('[host] shutdown failed:', e); process.exit(1); }
+      };
+      let landings: import('./landings.ts').Landings | undefined;
+      let replaceConfiguredServe: (() => Promise<void>) | undefined;
+      const source = landingSource;
+      if (source) {
+        const { Landings } = await import('./landings.ts');
+        const { prepareServeRestart, restartServe } = await import('./landing-restart.ts');
+        replaceConfiguredServe = async () => {
+          if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
+          preparingLandingRestart = true;
+          try {
+            await restartServe(() => prepareServeRestart(DATA_DIR), async () => {
+              preparingLandingRestart = false;
+              await shutdown();
+            });
+          } finally { preparingLandingRestart = false; }
+        };
+        landings = new Landings(h, {
+          source, target: landingBoot!.target, expectedBootHead: landingBoot!.head, log: console.error,
+          stopping: () => stopping || preparingLandingRestart, restart: replaceConfiguredServe,
+        });
       }
-      const web = startWeb(h, { me: who, port });
-      console.log(`[web] ${web.url}  (acting as @${who}, loopback only)`);
+      if (cmd !== 'web') {
+        const { Host } = await import('./host.ts');
+        host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4), onRestart: () => {
+          if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
+          else void shutdown(true);
+        },
+          restartAllowed: () => !preparingLandingRestart,
+          landingTick: () => { if (!stopping) void landings?.tick(); } });
+        host.start();
+        console.log(`[host] running; data in ${DATA_DIR}. Ctrl+C to stop.`);
+      }
+      if (cmd !== 'daemon') {
+        const { startWeb } = await import('./web.ts');
+        const port = Number(flag('port') ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
+        web = startWeb(h, { me: who, port, onListening: () => landings?.markServeReady() });
+        console.log(`[web] ${web.url} (acting as @${who}, loopback only)`);
+      }
+      process.on('SIGINT', () => { void shutdown(); });
+      process.on('SIGTERM', () => { void shutdown(); });
       await new Promise(() => {});
       break;
     }

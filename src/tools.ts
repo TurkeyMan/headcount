@@ -7,6 +7,8 @@ import { Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS,
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { fullHistory, renderHistory } from './records.ts';
+import { requestRestart } from './host-control.ts';
+import { approveLanding, requestLanding, landingStatus } from './landing-queue.ts';
 
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
 export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean };
@@ -18,7 +20,29 @@ const defs: ToolDef[] = [];
 const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (ctx: Ctx, a: z.infer<z.ZodObject<S>>) => unknown) =>
   defs.push({ name, description, shape, run: run as ToolDef['run'] });
 const requireManager = (c: Ctx) => { if (!c.h.canManage(c.h.staff(c.staffId))) throw new HarnessError('Your position does not carry management rights for this. Ask your manager.'); };
+const objectId = z.string().regex(/^[0-9a-f]{40}$/);
+const landingObjects = {
+  commit: objectId.describe('Full reviewed merge commit ID from the configured source'),
+  base: objectId.describe('Full expected master HEAD'),
+  tree: objectId.describe('Full reviewed resulting tree ID'),
+};
+tool('land_review', 'Record a PASS for an exact reviewed master merge. Only the active assigned reviewer can record it, using the round number in the review request. Marks the review check done.', {
+  review_item: id('Reviewer-owned check ID'),
+  round: z.number().int().positive().describe('Exact round number from the review request'),
+  ...landingObjects,
+}, (c, a) => approveLanding(c.h, c.staffId, { ...a, review_item: parseId(a.review_item) }));
+tool('land_request', 'Queue an exact reviewed merge for harness master. The assigned reviewer must first approve the current round with land_review. The source repository is configured on the host.', {
+  review_item: id('Reviewer-owned check ID, e.g. 601'),
+  ...landingObjects,
+}, (c, a) => requestLanding(c.h, c.staffId, { ...a, review_item: parseId(a.review_item) }));
+tool('land_status', 'Read the durable state and diagnostics of a landing you requested. Managers can inspect any landing.', {
+  landing: id('Landing ID returned by land_request'),
+}, (c, a) => landingStatus(c.h, c.staffId, parseId(a.landing)));
 const inside = (root: string, p: string) => { const r = relative(root, p); return !r.startsWith('..') && !isAbsolute(r); };
+
+tool('host_restart', 'Gracefully restart the host. Active sessions resume; idle sessions stay idle. Requires management rights. dry_run defaults to true and lists turns that would be interrupted and sessions already queued.', {
+  dry_run: z.boolean().optional(),
+}, (c, a) => { requireManager(c); return requestRestart(c.h, c.staffId, a.dry_run ?? true); });
 
 // ── images posted with a message (T-22) ──
 /** What a tool returns to show the caller an image: MCP image content for agents, a text line for the CLI and web. */

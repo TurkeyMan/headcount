@@ -25,7 +25,7 @@ export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
-  usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null; switch_json?: string | null;
+  usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
 };
 /** T-7: a session's pending model/account change or handover, and its lineage. Stored as sessions.switch_json. */
 export type SwitchState = {
@@ -691,11 +691,13 @@ export class Harness {
   }
 
   /** Host side: collect a staff member's undelivered notices and mark them delivered and read. */
-  takeNotices(staffId: number): { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number }[] {
+  takeNotices(staffId: number, claimSession?: number): { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number }[] {
     return this.db.tx(() => {
       const rows = this.db.all<any>(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id FROM notices n JOIN events e ON e.id=n.event_id
-        WHERE n.staff_id=? AND n.delivered_at IS NULL ORDER BY n.urgent DESC, n.id`, staffId);
-      this.db.run('UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=? AND delivered_at IS NULL', now(), now(), staffId);
+        WHERE n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL ORDER BY n.urgent DESC, n.id`, staffId);
+      if (claimSession != null)
+        this.db.run('UPDATE notices SET claimed_session=? WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', claimSession, staffId);
+      else this.db.run('UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', now(), now(), staffId);
       return rows;
     });
   }
@@ -1432,7 +1434,7 @@ export class Harness {
       if (it.sub_ticket_id && patch.state && patch.state !== it.state) fail(`Item #${itemId} follows T-${it.sub_ticket_id}; change that ticket's status instead.`);
       if (patch.state === 'done' && it.kind === 'check' && !patch.outcome) fail('Checking off a checklist item needs an outcome: one line of proof (what you ran, saw or verified).');
       const text = patch.text ? terse(patch.text, LINE, 'Item') : it.text, state = patch.state ?? it.state;
-      this.db.run('UPDATE items SET text=?, state=?, outcome=?, updated_by=?, updated_at=? WHERE id=?', text, state, outcome, by, now(), itemId);
+      this.db.run('UPDATE items SET text=?, state=?, outcome=?, updated_by=?, updated_at=?, landing_approval_id=NULL WHERE id=?', text, state, outcome, by, now(), itemId);
       const mark = state === 'done' ? '✓' : state === 'struck' ? '✗' : '○';
       const newlyStruck = state === 'struck' && it.state !== 'struck';
       let added = '';
@@ -1930,7 +1932,9 @@ export class Harness {
         const itemId = this.db.insert(`INSERT INTO items (owner_type,owner_id,kind,text,reviewer_id,created_by,created_at,updated_at) VALUES ('ticket',?,'check',?,?,?,?,?)`,
           t.id, `Reviewed by @${reviewer.handle}: one-line verdict`, reviewer.id, by, now(), now());
         item = this.db.get<Item>('SELECT * FROM items WHERE id=?', itemId)!;
-      } else if (item.state === 'done') this.db.run(`UPDATE items SET state='open', updated_by=?, updated_at=? WHERE id=?`, by, now(), item.id);
+      } else if (item.state === 'done') {
+        this.db.run(`UPDATE items SET state='open', updated_by=?, updated_at=?, landing_approval_id=NULL WHERE id=?`, by, now(), item.id);
+      }
       const round = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=?`, t.id)!.n + 1;
       if (t.status !== 'review') this.updateTicket(t.id, by, { status: 'review' });
       // one review chat per ticket, between whoever asks and the reviewer; later rounds reuse it
