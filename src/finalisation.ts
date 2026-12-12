@@ -36,6 +36,13 @@ function historySafe(repo: string) {
   if (existsSync(git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'info/grafts').trim())) throw new Error('grafts present');
   if (git(repo, 'rev-parse', '--is-inside-work-tree').trim() !== 'true') throw new Error('not a working repository');
 }
+function booleanConfig(repo: string, key: string): boolean {
+  try { return git(repo, 'config', '--bool', '--get', key).trim() === 'true'; }
+  catch (e) {
+    if ((e as { status?: number }).status === 1) return false; // unset
+    throw e;
+  }
+}
 export function auditFinalisation(manifest: FinalisationManifest) {
   if (!/^T-[1-9]\d*$/.test(manifest.ticket) || !manifest.owner || !Array.isArray(manifest.artifacts)
       || !Array.isArray(manifest.processes) || !Array.isArray(manifest.protectedPaths) || !manifest.protectedPaths.length) {
@@ -88,6 +95,19 @@ export function auditFinalisation(manifest: FinalisationManifest) {
         const tip = git(path, 'rev-parse', '--verify', 'HEAD^{commit}').trim();
         evidence.tip = tip;
         evidence.branch = git(path, 'symbolic-ref', '-q', 'HEAD').trim();
+        // Status trusts index flags and sparse rules; it cannot establish clean bytes
+        // when these are present. Inspect, never clear/refresh, the existing index.
+        const indexFlags = git(path, 'ls-files', '--sparse', '-v', '-z').split('\0').filter(Boolean);
+        evidence.indexExceptions = indexFlags.filter(entry => !entry.startsWith('H '));
+        const indexStages = git(path, 'ls-files', '--sparse', '--stage', '-z').split('\0').filter(Boolean);
+        evidence.indexSpecialEntries = indexStages.filter(entry => !/^100(?:644|755) [a-f0-9]+ 0\t/.test(entry)
+          && !/^120000 [a-f0-9]+ 0\t/.test(entry));
+        evidence.sparseCheckout = booleanConfig(path, 'core.sparseCheckout');
+        evidence.sparseIndex = booleanConfig(path, 'index.sparse');
+        evidence.sparseRulesPresent = existsSync(git(path, 'rev-parse', '--path-format=absolute', '--git-path', 'info/sparse-checkout').trim());
+        if ((evidence.indexExceptions as string[]).length) reasons.push('index flags may hide work (assume-unchanged/skip-worktree or other flags): preserve');
+        if ((evidence.indexSpecialEntries as string[]).length) reasons.push('special index entries (sparse/unmerged/submodule): preserve');
+        if (evidence.sparseCheckout || evidence.sparseIndex || evidence.sparseRulesPresent) reasons.push('sparse checkout/index state: preserve');
         evidence.status = git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching');
         evidence.stashes = git(path, 'stash', 'list');
         evidence.branches = lines(git(path, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/'));

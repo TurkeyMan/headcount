@@ -34,7 +34,11 @@ the report explicitly does not establish current content or detect all reverts.
 There is no patch-equivalence or message heuristic that authorises cleanup.
 
 Each repository root reports tip, branch, porcelain status (including untracked
-and ignored files), stash list, local branches and worktrees. Moved tip, wrong
+and ignored files), stash list, local branches and worktrees. Read-only index
+inspection stops on assume-unchanged, skip-worktree, sparse checkout/index
+configuration or rules, and special sparse/unmerged/submodule entries. Git status
+alone can conceal dirty bytes behind index flags. Flags are never cleared and
+the index is never refreshed by this audit. Moved tip, wrong
 branch, extra branches/worktrees, dirty/stashed/ignored work and protected-path
 overlap stop. Symlinks/junctions are resolved for path comparisons. A clean row
 is only a candidate for a reviewed plan. Git has bounded time/output and uses
@@ -70,7 +74,20 @@ candidate does not prove landing or preservation. Vault evidence is retained.
    the round and requires re-request. Legacy records need owner confirmation;
    never backfill R from today's tip automatically. Reviewers see the exact R.
 4. Host startup and a non-blocking scheduled scan every two minutes read master
-   in the registered repository (not a worker's stale clone). After ancestry,
+   in the registered authoritative repository (not a worker's stale clone).
+   **Unresolved detection contract:** local polling observes terminals/IDEs
+   updating the same Git common-dir, but cannot see unpublished merges in other
+   clones. Register a canonical landing source identity. For approved published
+   upstreams, a separately reviewed dedicated audit mirror plus bounded fetch
+   could observe that source without mutating shared/live refs. Unpublished
+   unregistered-clone merges remain unobservable/unconfirmed. No universal
+   cross-clone detection claim is made and no fetch exists in this foundation.
+   Fetch failure, stale source and unavailable commits must remain unconfirmed;
+   no remote is assumed authoritative. C-105 proposal v7 records this correction.
+   Bind inspected artifact root, git-dir and common-dir identities as well as
+   source/tip; paths alone cannot establish isolated clone/worktree ownership.
+   Protected paths and process provenance must come from trusted host records,
+   never from an untrusted manifest alone. After ancestry,
    emit actor_id NULL with payload actor_kind=host, R, master SHA and commit
    author. Check every event consumer tolerates NULL actor before adopting it;
    observer identity is distinct from commit author. Deduplicate on
@@ -110,6 +127,8 @@ sandbox, child pipe creation returns EPERM; use the explicitly test-only preload
 child output in regular temp files. Production Git invocation is unchanged.
 Scenarios cover normal ancestry, identical-content squash rejection, revert
 history, moved tips, dirty/untracked/ignored/stashed files, protected/missing
-paths, extra worktrees/branches, missing R and retained evidence/processes. The
+paths, extra worktrees/branches, missing R and retained evidence/processes. Hidden
+dirty bytes behind assume-unchanged/skip-worktree and sparse/index states have
+actual-Git regressions asserting unchanged index bytes, refs and local work. The
 normal audit asserts unchanged refs, index bytes and status. All fixtures stay
 on disk for inspection. Typecheck and existing smoke tests are also required.

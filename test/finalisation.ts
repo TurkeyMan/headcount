@@ -25,6 +25,16 @@ function fixture() {
     protectedPaths: [protectedPath], artifacts: [{ path: repo, kind: 'repository', owner: 'T-76' }], processes: [] };
   return { repo, manifest, reviewed };
 }
+function isolatedFixture() {
+  const f = fixture();
+  const artifact = join(root, `isolated-${count}`), bundle = join(root, `isolated-${count}.bundle`);
+  git(f.repo, 'bundle', 'create', bundle, 'ticket/T-76'); mkdirSync(artifact);
+  git(artifact, 'init', '-b', 'ticket/T-76');
+  git(artifact, 'fetch', '--update-head-ok', bundle, 'refs/heads/ticket/T-76:refs/heads/ticket/T-76');
+  git(artifact, 'reset', '--hard', 'ticket/T-76');
+  f.manifest.artifacts[0]!.path = artifact;
+  return { ...f, artifact };
+}
 const row = (m: FinalisationManifest) => auditFinalisation(m).artifacts[0]!;
 const stops = (m: FinalisationManifest, pattern: RegExp) => assert.match(row(m).reasons.join('\n'), pattern);
 
@@ -114,5 +124,34 @@ const stops = (m: FinalisationManifest, pattern: RegExp) => assert.match(row(m).
   const { manifest, repo } = fixture();
   git(repo, 'replace', 'HEAD', 'HEAD^');
   assert.match(auditFinalisation(manifest).blockers.join(), /replace refs/);
+}
+for (const flag of ['--assume-unchanged', '--skip-worktree']) {
+  const { manifest, artifact } = isolatedFixture();
+  assert.equal(row(manifest).disposition, 'candidate-for-reviewed-plan');
+  git(artifact, 'update-index', flag, 'file');
+  writeFileSync(join(artifact, 'file'), 'UNCOMMITTED LOCAL WORK');
+  assert.equal(git(artifact, '--no-optional-locks', 'status', '--porcelain'), '', 'status hides dirty bytes');
+  const index = readFileSync(join(artifact, '.git/index')), refs = git(artifact, 'show-ref');
+  const report = row(manifest);
+  assert.equal(report.evidence.status, '');
+  assert.equal(report.disposition, 'stop'); assert.match(report.reasons.join(), /index flags may hide work/);
+  assert.deepEqual(readFileSync(join(artifact, '.git/index')), index, 'audit must not clear/refresh flags');
+  assert.equal(git(artifact, 'show-ref'), refs);
+  assert.equal(readFileSync(join(artifact, 'file'), 'utf8'), 'UNCOMMITTED LOCAL WORK');
+  console.log(`PASS ${flag}: hidden dirty bytes stopped; refs/index/bytes unchanged (${artifact})`);
+}
+for (const state of ['sparse-checkout', 'index.sparse', 'special-index']) {
+  const { manifest, artifact } = isolatedFixture();
+  assert.equal(row(manifest).disposition, 'candidate-for-reviewed-plan');
+  if (state === 'sparse-checkout') git(artifact, 'sparse-checkout', 'set', '--no-cone', 'file');
+  else if (state === 'index.sparse') git(artifact, 'config', 'index.sparse', 'true');
+  else git(artifact, 'update-index', '--add', '--cacheinfo', `160000,${manifest.reviewedRevision},nested-repository`);
+  const index = readFileSync(join(artifact, '.git/index')), refs = git(artifact, 'show-ref');
+  const report = row(manifest);
+  assert.equal(report.disposition, 'stop');
+  assert.match(report.reasons.join(), /sparse|special index/);
+  assert.deepEqual(readFileSync(join(artifact, '.git/index')), index);
+  assert.equal(git(artifact, 'show-ref'), refs);
+  console.log(`PASS ${state}: stopped; refs/index unchanged (${artifact})`);
 }
 console.log(`Finalisation audit scenarios passed; retained fixtures: ${root}`);
