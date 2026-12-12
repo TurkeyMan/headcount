@@ -29,6 +29,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
 button:hover { border-color: var(--muted); } button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
 button.link { background: none; border: none; padding: 0; color: var(--accent); }
+.ticket-editor { width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
+.ticket-editor::backdrop { background: rgba(0,0,0,.4); }
+.ticket-editor label { margin-top: 12px; } .ticket-editor label input, .ticket-editor label select, .ticket-editor label textarea { display: block; margin-top: 4px; }
+.ticket-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.tk .item .item-edit { grid-column: 2; justify-self: start; font-size: 12px; }
 input, select, textarea { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; width: 100%; }
 textarea { resize: vertical; min-height: 70px; line-height: 1.45; } input[type=checkbox] { width: auto; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -1067,6 +1072,71 @@ function refChip(ref, kids, tip) {
 }
 const tChip = (t, cap) => refChip(t.ref, [cap ? el('b', {}, cap) : null, t.ref, ' ', t.short, statusChip(t.status)], `${t.ref} ${t.title}`);
 const metaChip = (cap, ref) => refChip(ref, [el('b', {}, cap), ref]);
+// Editors live outside the polled detail pane so a refresh cannot erase unfinished input.
+function ticketForm(title, specs, save, submit = 'Save') {
+  const controls = {}, error = el('div', { role: 'alert', style: 'color:var(--bad);white-space:pre-wrap' });
+  const dialog = el('dialog', { class: 'ticket-editor', 'aria-label': title });
+  const form = el('form', { onsubmit: async e => {
+    e.preventDefault(); button.disabled = true; error.textContent = '';
+    try { await save(Object.fromEntries(Object.entries(controls).map(([k, c]) => [k, c.value]))); dialog.close(); }
+    catch (e) { error.textContent = e.message; } finally { button.disabled = false; }
+  } }, el('h1', {}, title));
+  for (const [key, label, value, options] of specs) {
+    const opts = options || {}, c = opts.choices
+      ? el('select', {}, opts.choices.map(x => el('option', { value: x }, x.replaceAll('_', ' '))))
+      : el(opts.multi ? 'textarea' : 'input', { type: 'text', rows: opts.multi ? 3 : null, maxlength: opts.max, required: opts.required });
+    c.value = value ?? ''; c.name = key; controls[key] = c;
+    form.append(el('label', {}, label, c));
+  }
+  const button = el('button', { type: 'submit', class: 'primary' }, submit);
+  form.append(error, el('div', { class: 'ticket-actions' }, button, el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel')));
+  dialog.append(form); document.body.append(dialog);
+  const leave = () => dialog.close(); addEventListener('hashchange', leave);
+  dialog.addEventListener('close', () => { removeEventListener('hashchange', leave); dialog.remove(); }, { once: true });
+  dialog.showModal(); return dialog;
+}
+const ticketActions = (...kids) => el('div', { class: 'ticket-actions' }, kids);
+function editTicket(t) {
+  const fresh = !t, values = t || { kind: 'task', priority: 'normal' };
+  const fields = [['title', 'Title', values.title, { required: true, max: 160 }], ['label', 'Short label', values.label, { max: 24 }],
+    ['kind', 'Kind', values.kind, { choices: ['task', 'epic', 'issue'] }], ['priority', 'Priority', values.priority, { choices: ['low', 'normal', 'high', 'urgent'] }],
+    ['brief', 'Brief', values.brief, { multi: true }], ['assignee', 'Assignee handle (blank for unassigned)', values.assignee], ['owner', 'Owner handle (defaults to you)', values.owner],
+    ['project', 'Project (P:slug)', values.project], ['due_at', 'Due date (YYYY-MM-DD)', values.due_at], ['tags', 'Tags (comma separated)', values.tags?.join(', ')]];
+  if (fresh) for (const [k, cap] of ITEM_KINDS) fields.push([k, cap + ' (one item per line)', '', { multi: true }]);
+  else fields.push(['status', 'Status', t.status, { choices: ['backlog', 'open', 'in_progress', 'blocked', 'review', 'done', 'cancelled'] }],
+    ['now', 'Now', t.now, { max: 160 }], ['result', 'Result', t.result, { multi: true }]);
+  ticketForm(fresh ? 'New ticket' : 'Edit ' + t.ref, fields, async v => {
+    const args = fresh ? {} : { ticket: t.ref };
+    for (const [k] of fields) {
+      if (ITEM_KINDS.some(([kind]) => kind === k)) continue;
+      const old = k === 'tags' ? (values.tags || []).join(', ') : values[k] ?? '';
+      if (!fresh && v[k] === old) continue;
+      if (fresh && !v[k].trim()) continue;
+      if ((k === 'owner' || k === 'project') && !v[k].trim()) throw new Error(k + ' cannot be cleared.');
+      args[k] = k === 'tags' ? list(v[k]) : v[k];
+    }
+    if (fresh) args.items = ITEM_KINDS.flatMap(([kind]) => v[kind].split('\n').map(text => text.trim()).filter(Boolean).map(text => ({ kind, text })));
+    const result = await tool(fresh ? 'ticket_create' : 'ticket_update', args);
+    if (fresh) { const ref = /^T-\d+/.exec(result)?.[0]; if (ref) location.hash = '#/tickets/' + ref; else await route(); }
+    else await route();
+  }, fresh ? 'Create ticket' : 'Save changes');
+}
+function editTicketItem(t, i) {
+  const fields = i ? [['text', 'Item', i.text, { required: true, max: 160 }],
+    ['state', 'State', i.state, { choices: ['open', 'done', 'struck'] }], ['outcome', 'Outcome / proof / why struck', i.outcome, { max: 160 }]]
+    : [['kind', 'Kind', 'scope', { choices: ITEM_KINDS.map(([k]) => k) }], ['text', 'Item', '', { required: true, max: 160 }]];
+  fields.push(['reason', 'Reason for this change', '', { required: true, max: 160 }]);
+  ticketForm(i ? `Edit #${i.id}` : 'Add item to ' + t.ref, fields, async v => {
+    if (!v.text.trim() || !v.reason.trim()) throw new Error('Item and reason are required.');
+    if (i && (v.state === 'struck' || (v.state === 'done' && i.kind === 'check')) && !v.outcome.trim()) throw new Error('Give an outcome: proof for a check, or why it was struck.');
+    await tool(i ? 'item_set' : 'item_add', { ...v, ...(i ? { item: i.id } : { on: t.ref }) }); await route();
+  });
+}
+function signOffTicket(t) {
+  ticketForm('Sign off ' + t.ref, [['result', 'Result', t.result, { multi: true }]], async v => {
+    await tool('ticket_update', { ticket: t.ref, status: 'done', result: v.result }); await route();
+  }, 'Sign off');
+}
 const ticketUi = {};   // per ticket: whether the long brief and the log are expanded, kept across polls and revisits
 
 function renderTicket(t) {
@@ -1095,7 +1165,8 @@ function renderTicket(t) {
   const itemRow = i => el('div', { class: 'item ' + i.state },
     el('span', { class: 'box', title: i.state }), el('div', {}, el('span', { class: 'num' }, '#' + i.id), el('span', { class: 'txt' }, linkify(i.text)),
       i.sub ? [' → ', ticketRef(i.sub.ref, i.sub.short, i.sub.title), ' ', statusChip(i.sub.status), i.sub.assignee ? ` ${i.sub.assignee}` : ''] : null),
-    i.outcome ? el('div', { class: 'out' }, linkify(i.outcome)) : null);
+    i.outcome ? el('div', { class: 'out' }, linkify(i.outcome)) : null,
+    el('button', { class: 'link item-edit', onclick: () => editTicketItem(t, i), 'aria-label': 'Edit item #' + i.id }, 'Edit'));
   const refs = [
     t.depends_on.length ? ['Depends on', t.depends_on.map(d => tChip(d))] : null,
     t.links.length ? ['Linked', t.links.map(l => refChip(l.ref, [l.ref, l.title ? el('span', {}, l.title) : null, l.note ? el('span', { class: 'muted' }, '· ' + l.note) : null], [l.title, l.note].filter(Boolean).join(' — ') || l.ref))] : null,
@@ -1105,6 +1176,8 @@ function renderTicket(t) {
     el('summary', {}, `Log · ${t.log.total} entr${t.log.total === 1 ? 'y' : 'ies'}${t.log.total > t.log.entries.length ? `, latest ${t.log.entries.length} shown` : ''}, newest first`),
     [...t.log.entries].reverse().map(l => el('div', { class: 'logrow' }, el('span', { class: 'when' }, when(l.at)), el('a', { href: hrefFor(l.by) }, l.by), el('span', { class: 'lb' }, linkify(l.body)))));
   return el('div', { class: 'tk' }, head,
+    ticketActions(el('button', { onclick: () => editTicket(t) }, 'Edit ticket'), el('button', { onclick: () => editTicketItem(t) }, 'Add item'),
+      !['done', 'cancelled'].includes(t.status) ? el('button', { onclick: () => signOffTicket(t) }, 'Sign off') : null),
     t.brief.trim() ? [el('h2', {}, 'Brief'), el('div', { class: 'card' }, brief,
       longBrief ? el('div', { class: 'more' }, el('button', { class: 'link', onclick: e => { ui.brief = !ui.brief; brief.classList.toggle('clamped', !ui.brief); e.target.textContent = ui.brief ? 'Show less' : 'Show the full brief'; } }, ui.brief ? 'Show less' : 'Show the full brief')) : null)] : null,
     items.map(x => [sections[x.k] = el('h2', {}, x.name, el('span', { class: 'n' }, `${x.done}/${x.total}${x.g.length > x.total ? ` · ${x.g.length - x.total} struck` : ''}`)),
@@ -1115,7 +1188,7 @@ function renderTicket(t) {
 
 async function viewTickets(id) {
   const all = parts()[2] === 'all', rows = await api('tickets' + (all ? '?all=1' : ''));
-  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: `#/tickets/${id || ''}/${all ? '' : 'all'}` }, all ? 'Hide closed' : 'Show closed'), el('span', { class: 'muted', style: 'margin-left:auto;font-size:12px' }, `${rows.length} ${all ? 'tickets' : 'open'}`)),
+  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('button', { onclick: () => editTicket() }, 'New ticket'), el('a', { href: `#/tickets/${id || ''}/${all ? '' : 'all'}` }, all ? 'Hide closed' : 'Show closed'), el('span', { class: 'muted', style: 'margin-left:auto;font-size:12px' }, `${rows.length} ${all ? 'tickets' : 'open'}`)),
     rows.map(t => ticketRow(t, t.ref === id, `#/tickets/${t.ref}${all ? '/all' : ''}`)),
     rows.length ? null : el('div', { class: 'empty' }, 'No open tickets.'));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
