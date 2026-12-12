@@ -1,0 +1,115 @@
+# T-76 finalisation foundation and proposed next phase
+
+Phase one is read-only. `node src/finalisation-audit.ts manifest.json` prints JSON;
+it does not open the Harness DB, fetch, move refs, stop processes, delete files,
+tick checks, or change ticket status. No daemon wiring is installed. All output
+is a proposal for human review. `finalised` is always false and `actions` empty.
+
+Manifest fields (paths must be absolute and exist):
+
+```json
+{
+  "ticket": "T-76",
+  "owner": "@morgan",
+  "repository": "<authoritative local repository>",
+  "reviewedRevision": "<full reviewed commit SHA; omit for legacy audit>",
+  "protectedPaths": ["<shared tree>", "<other tickets' homes>", "<vault evidence>"],
+  "artifacts": [{"path": "<isolated repo root>", "kind": "repository", "owner": "T-76"}],
+  "processes": [{"pid": 1234, "createdAt": "<OS process creation time>", "owner": "T-76"}]
+}
+```
+
+Artifact kinds also include helper, temporary and evidence. These are inventoried
+but always retained pending a separate lifecycle decision. Workdirs grant write
+access; they do not establish ownership. The manifest is an explicitly supplied
+inventory, not proof of completeness. Owner and process fields are declarations,
+not authenticated ownership. Missing artifacts stop; this phase does not infer
+successful prior deletion from a missing path or tag.
+
+Only `merge-base --is-ancestor R refs/heads/master` in the authoritative repo
+establishes historical landing. R must resolve to that exact full commit ID.
+Missing R, shallow history, replacement refs, grafts, missing refs, failed Git
+commands and non-ancestor R stop. Reverted commits remain historical ancestors;
+the report explicitly does not establish current content or detect all reverts.
+There is no patch-equivalence or message heuristic that authorises cleanup.
+
+Each repository root reports tip, branch, porcelain status (including untracked
+and ignored files), stash list, local branches and worktrees. Moved tip, wrong
+branch, extra branches/worktrees, dirty/stashed/ignored work and protected-path
+overlap stop. Symlinks/junctions are resolved for path comparisons. A clean row
+is only a candidate for a reviewed plan. Git has bounded time/output and uses
+no optional locks; the audit can observe concurrent drift, so its output can
+never be used later as permission to delete. No race-free snapshot is claimed.
+
+## Boundaries agreed with Morgan and Riley
+
+C-157/C-158 authorise only the isolated audit and dry-run foundation. C-105 v6
+is a proposal. T-52 human/delegate merge policy and T-53 provisioning remain
+unimplemented, so this phase changes neither. T-73 owns reconciliation; exclude
+the shared `D:\Code\harness` (including ignored data), S-109-coder-t73, its
+ticket/T-7 candidate and all V-69/V-78/V-85/integrated preservation kits. A clean
+candidate does not prove landing or preservation. Vault evidence is retained.
+
+## Concrete schema/host proposal — NOT implemented or approved
+
+1. Add `ticket_finalisation` keyed by ticket_id: repository, branch,
+   reviewed_sha, reviewed_by, reviewed_at, manifest_json, manifest_version,
+   observed_master_sha, observed_at, state, reason, retry_at, attempts,
+   last_notice_key. State is pending-review / waiting-landing / needs-decision /
+   ready-for-plan / finalising / finalised / retry. Keep ticket status review
+   until existing merge authority and every finalisation item are satisfied.
+2. Add `ticket_finalisation_artifacts` keyed by ticket_id + canonical path:
+   kind, ownership source, reviewed_sha, state, evidence_ref, last_error. Add
+   `owned_processes` with session_id, ticket_id, pid, creation_time, parent
+   identity; never infer ownership by substring or PID alone. Record spawn and
+   descendant identities; absent ownership means report a lock, never kill it.
+3. Inspect the repository, bind its canonical identity/branch/tip to the review
+   request, then revalidate around the DB update. Git inspection and DB writes
+   cannot be atomic together. Persist full R and manifest with that round, and
+   require the reviewer to attest which R was actually reviewed. Drift invalidates
+   the round and requires re-request. Legacy records need owner confirmation;
+   never backfill R from today's tip automatically. Reviewers see the exact R.
+4. Host startup and a non-blocking scheduled scan every two minutes read master
+   in the registered repository (not a worker's stale clone). After ancestry,
+   emit actor_id NULL with payload actor_kind=host, R, master SHA and commit
+   author. Check every event consumer tolerates NULL actor before adopting it;
+   observer identity is distinct from commit author. Deduplicate on
+   ticket/R/master/reason. Notify owner only; do not
+   impersonate the merger. No automatic Merged tick until policy is approved.
+5. An approved per-artifact execution plan must bind ticket, R, manifest version,
+   canonical paths and expected tips. Acquire lifecycle lock/quiescence,
+   revalidate paths, history, tip, every tracked/untracked/ignored file, stash,
+   extra refs/worktrees and process identities immediately before mutation.
+   Protect any live/shared/data/evidence path regardless of manifest claims.
+   Check all preconditions before making any mutation. On uncertainty stop.
+6. If allowed by policy: create `landed/T-n` exactly at R, refusing conflicting
+   tags; verify it remains reachable in the authoritative repository; stop only
+   owned process identities; remove only approved isolated artifacts; delete
+   only the expected branch tip. Journal each successful step. Removal failure
+   is partial finalisation, never success; rerun verifies retained tag and journal
+   before treating a missing artifact as done. Rollback refs from the tag;
+   dirty artifacts are preserved intact and need a new decision, not a bundle
+   substituted for permission. Confirm/discard tools are separately authorised
+   owner/human operations with evidence and actor recorded.
+7. Existing item gate adds Finalised; only lifecycle completion may tick it.
+   Preserve human merge policy from T-52. The host may transition to done only
+   after approved authority and all other checks. UI lists Landed, not finalised
+   with reason, age, paths and recovery instructions; transient retry intervals
+   2m/10m/1h/daily, decision blockers wait. One owner notice per new blocker.
+
+Four policy decisions remain: host observation ticking Merged; deploy worktree
+separation; landed tag retention; vault retention. Schema, host insertion points,
+gate authority and execution plan need Riley/Morgan review before implementation.
+Tests must use throwaway repos/home/DB and retained fixtures; never the live tree.
+
+## Verification
+
+`node test/finalisation.ts` exercises real local Git repos. In the managed Windows
+sandbox, child pipe creation returns EPERM; use the explicitly test-only preload
+`node --require ./test/file-backed-child-output.cjs test/finalisation.ts` to retain
+child output in regular temp files. Production Git invocation is unchanged.
+Scenarios cover normal ancestry, identical-content squash rejection, revert
+history, moved tips, dirty/untracked/ignored/stashed files, protected/missing
+paths, extra worktrees/branches, missing R and retained evidence/processes. The
+normal audit asserts unchanged refs, index bytes and status. All fixtures stay
+on disk for inspection. Typecheck and existing smoke tests are also required.
