@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
+import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { fullHistory, renderHistory } from './records.ts';
 import { requestRestart } from './host-control.ts';
 import { approveLanding, requestLanding, landingStatus } from './landing-queue.ts';
@@ -45,6 +46,9 @@ tool('host_restart', 'Gracefully restart the host. Active sessions resume; idle 
 }, (c, a) => { requireManager(c); return requestRestart(c.h, c.staffId, a.dry_run ?? true); });
 
 // ── images posted with a message (T-22) ──
+tool('knowledge_query', 'Opt-in Knowledge Base search over actual articles, conversations and tickets in the caller context. No types means all three; types OR, tags AND text. Each bounded batch returns counts and tag overlaps for that batch only. Accumulate continuations for full discovery; counts remain incomplete until complete=true. Legacy search and tags_list are unchanged.', knowledgeShape,
+  (c, a) => queryKnowledge(c.h, c.staffId, a));
+
 /** What a tool returns to show the caller an image: MCP image content for agents, a text line for the CLI and web. */
 export class ToolImage { text: string; mime: string; data: Buffer; constructor(text: string, mime: string, data: Buffer) { this.text = text; this.mime = mime; this.data = data; } }
 const imagesArg = z.array(z.object({
