@@ -140,7 +140,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
   }
 
   /** One session as the Session tab shows it; also served alone so the tab can keep it current while open (T-78). */
-  const sessionRow = (x: Session) => ({ id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
+  const sessionRow = (x: Session) => ({
+          selection: (r => r ? JSON.parse(r.payload) : null)(h.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, x.id)), id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
           cache: cacheView(h.db.get<LedgerTurn>('SELECT at, runtime, model, tokens_in, tokens_out, cache_read, cache_write FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', x.id)), resumable: resumability(x),
           ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null, summary: x.summary, error: x.error, home: x.status === 'done' && !x.keep_home ? null : x.home_dir,
           switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,
@@ -192,7 +193,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     ['GET', /^\/api\/conversations$/, (_m, _b, url) => h.listConversations({ member: url.searchParams.get('mine') === '1' ? meId : undefined, limit: 100 })],
     ['GET', /^\/api\/conversation\/C?-?(\d+)$/, m => ({ ...h.readConversation(Number(m[1]), meId, { limit: 200 }), spend: h.spendOf('conversation', Number(m[1])) })],
     ['GET', /^\/api\/positions$/, () => h.positions().map(p => ({
-      slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, model: p.model ?? '', can_manage: !!p.can_manage,
+      slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage,
       reports_to: p.reports_to ? h.position(p.reports_to).slug : '', account: p.account_id ? h.account(p.account_id).name : '', occupants: h.occupants(p.id).map(s => s.handle),
       past: h.db.get<{ n: number }>(`SELECT COUNT(DISTINCT staff_id) n FROM seats WHERE position_id=?`, p.id)!.n,
       context: h.ctxList('position', p.id), expertise: h.tagsOf('position', p.id), resolved: h.explainRuntime(undefined, p),

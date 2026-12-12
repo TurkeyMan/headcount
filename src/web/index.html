@@ -855,7 +855,7 @@ async function viewStaff(handle, tab) {
       if (i < 0) return;
       const s = d.sessions[i] = fresh, sw = s.switching || {};
       info.replaceChildren(spendChip(s.spend, 'session'), ' A session is the agent\'s private working context; nobody else reads it. ',
-        `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
+        `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.selection ? `Selected at creation: ${s.selection.model} on ${s.selection.account}. ${s.selection.reason}. ` : '', ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
         s.record_bytes ? `Record ${mb(s.record_bytes)}. ` : '', sw.from ? `Took over from ${sw.from}. ` : '', sw.to ? `Handed over to ${sw.to}. ` : '',
         sw.pending ? el('b', {}, `Switches to ${sw.pending.model || (sw.pending.model === null ? 'the default model' : s.model || 'the same model')}${sw.pending.account ? ' on ' + sw.pending.account : ''} at its next turn. `) : '',
         sw.handover ? el('b', {}, 'Handover asked for: waiting for the agent\'s brief. ') : '',
@@ -1244,14 +1244,19 @@ async function viewRoles(slug, sub) {
     reports_to: el('select', {}, el('option', { value: '' }, 'nobody (top of the chart)'), positions.filter(x => x.slug !== p.slug).map(x => el('option', { value: x.slug, selected: x.slug === p.reports_to }, x.title))),
     description: el('textarea', { value: p.description }), role_prompt: el('textarea', { value: p.role_prompt, style: 'min-height:220px' }),
     can_manage: el('input', { type: 'checkbox', checked: p.can_manage }),
+    worker_models: el('textarea', { value: (p.worker_models || []).join('\n'), placeholder: 'One suitable model ID per line', style: 'min-height:80px' }),
     expertise: el('input', { value: (p.expertise || []).join(', '), placeholder: 'repos, subsystems, domains (comma separated)' }),
   };
+  const suitable = field('Suitable models (optional, worker roles)', f.worker_models);
+  const suitableNote = el('div', { class: 'muted' }, 'Automatic credit balancing chooses among these models. Clear the fixed Account and Model above to enable it. Leave empty to use the fixed defaults.');
+  const showSuitable = () => { suitable.hidden = suitableNote.hidden = f.kind.value !== 'worker'; };
+  f.kind.addEventListener('change', showSuitable); showSuitable();
   detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New role' : p.title),
-    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to), field('Account', rt.account), field('Model', rt.model)), rt.says,
+    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to), field('Account', rt.account), field('Model', rt.model)), rt.says, suitable, suitableNote,
     field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
     el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
     el('div', { class: 'actions' }, act(isNew ? 'Create role' : 'Save', async () => {
-      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind: f.kind.value, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, model: rt.modelValue, account: rt.account.value, can_manage: f.can_manage.checked, expertise: list(f.expertise.value) });
+      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind: f.kind.value, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, model: rt.modelValue, account: rt.account.value, can_manage: f.can_manage.checked, worker_models: f.kind.value === 'worker' ? f.worker_models.value.split(/[\n,]+/).map(x => x.trim()).filter(Boolean) : [], expertise: list(f.expertise.value) });
       if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'); else refresh(); return 'Saved. Applies to each agent from its next turn.';
     }))));
   if (isNew) return;
@@ -1261,7 +1266,7 @@ async function viewRoles(slug, sub) {
   if (p.kind === 'worker') {
     const brief = el('textarea', { placeholder: 'What this worker should do. If you name a ticket, the ticket is its brief and this is extra instruction.' }), ticket = el('input', { placeholder: 'T-12 (optional)' });
     const wr = await runtimePicker('', '', { ...p.resolved, account_source: p.account ? 'set on this pool' : 'the default account', model_source: p.model ? 'set on this pool' : p.resolved.model_source });
-    detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, field('Brief', brief),
+    detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, p.worker_models?.length ? el('div', { class: 'muted' }, 'Automatic choice from suitable models: ' + p.worker_models.join(', ') + '. Account overrides use that account; model overrides constrain the list.') : null, field('Brief', brief),
       el('div', { class: 'grid2' }, field('Account', wr.account), field('Model', wr.model), field('Ticket to hand over', ticket)), wr.says,
       el('div', { class: 'actions' }, act('Spawn', async () => {
         const r = await tool('worker_spawn', { position: p.slug, brief: brief.value || undefined, ticket: ticket.value.trim() || undefined, model: wr.modelValue || undefined, account: wr.account.value || undefined });

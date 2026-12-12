@@ -8,10 +8,11 @@ import { recordUsage, usageHistory, archivedUsage } from './usage.ts';
 import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
 import type { AccountUsage } from './accounts.ts';
+import { selectWorker } from './worker-selection.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
-  reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null;
+  reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null;
 };
 export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null };
 export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; kind: 'decision' | 'assistance'; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
@@ -201,21 +202,26 @@ export class Harness {
   /** Create or update a position. */
   definePosition(p: {
     slug: string; title?: string; description?: string; role_prompt?: string; reports_to?: string;
-    kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[];
+    kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[]; worker_models?: string[];
   }): Position {
     const existing = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', p.slug);
     const accountId = p.account === undefined ? existing?.account_id ?? null : p.account ? this.account(p.account).id : null;
     const parent = p.reports_to === undefined ? existing?.reports_to ?? null : p.reports_to ? this.position(p.reports_to).id : null;
+    const models = p.worker_models === undefined ? JSON.parse(existing?.worker_models ?? '[]') as string[] : p.worker_models;
+    if (!Array.isArray(models) || models.length > 50 || models.some(m => typeof m !== 'string' || !m.trim() || m.length > 200)) fail('worker_models must contain up to 50 nonempty model IDs');
+    const workerModels = [...new Set(models.map(m => m.trim()))];
+    if (workerModels.length && (p.kind ?? existing?.kind ?? 'standing') !== 'worker') fail('Suitable models are only for worker roles');
+    if (workerModels.length && (accountId || (p.model === undefined ? existing?.model : p.model))) fail('Clear the fixed role account and model to use suitable models');
     if (!existing) {
       if (!p.title) fail('A new position needs a title');
-      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, now());
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, workerModels.length ? JSON.stringify(workerModels) : null, now());
       if (p.expertise) this.setTags('position', this.position(slugify(p.slug)).id, p.expertise);
       return this.position(slugify(p.slug));
     }
-    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=? WHERE id=?',
+    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=? WHERE id=?',
       p.title ?? existing.title, p.description ?? existing.description, p.role_prompt ?? existing.role_prompt, parent, p.kind ?? existing.kind,
-      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, existing.id);
+      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, workerModels.length ? JSON.stringify(workerModels) : null, existing.id);
     if (p.expertise) this.setTags('position', existing.id, p.expertise);
     return this.position(existing.id);
   }
@@ -580,7 +586,7 @@ export class Harness {
     const walk = (parent: number | null, depth: number) => {
       for (const p of positions.filter(x => x.reports_to === parent)) {
         const who = this.occupants(p.id).map(s => `@${s.handle}${s.kind === 'human' ? ' (human)' : ''}`);
-        lines.push(`${'  '.repeat(depth)}- ${p.title} [${p.slug}${p.kind === 'worker' ? ', worker pool' : ''}]: ${who.join(', ') || 'vacant'}`);
+        lines.push(`${'  '.repeat(depth)}- ${p.title} [${p.slug}${p.worker_models ? ', suitable models: ' + JSON.parse(p.worker_models).join(', ') : ''}${p.kind === 'worker' ? ', worker pool' : ''}]: ${who.join(', ') || 'vacant'}`);
         walk(p.id, depth + 1);
       }
     };
@@ -1617,8 +1623,36 @@ export class Harness {
       return live.id;
     }
     const pos = opts.position ? this.position(opts.position) : this.seatsOf(staffId)[0];
-    return this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)`,
-      staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null, now(), now());
+    return this.db.tx(() => {
+      // Serialize the live-session check as well as the account choice across tool processes.
+      if (this.activeSession(staffId)) return this.queuePrompt(staffId, prompt, opts);
+      const configured = pos?.kind === 'worker' ? JSON.parse(pos.worker_models ?? '[]') as string[] : [];
+      const models = s.model ? configured.filter(m => m === s.model) : configured;
+      let selection: ReturnType<typeof selectWorker> | undefined;
+      if (configured.length && !s.account_id && !pos?.account_id) {
+        if (!models.length) fail(`Explicit model ${s.model} is not in the suitable-model list for ${pos!.slug}`);
+        const active = new Map<number, number>();
+        for (const live of this.db.all<Session>(`SELECT * FROM sessions WHERE status IN ('queued','running','idle')`)) {
+          const person = this.staff(live.staff_id);
+          const account = live.account_id ?? this.runtimeFor(person, live.position_id ? this.position(live.position_id) : undefined).account?.id ?? this.defaultAccount()?.id;
+          if (account) active.set(account, (active.get(account) ?? 0) + 1);
+        }
+        selection = selectWorker(models, this.accounts(), active);
+        if (!selection.choice) fail(`${selection.reason}: ${selection.excluded.map(x => `${x.account}/${x.model}: ${x.reason}`).join('; ') || 'no accounts for the configured models'}`);
+      }
+      const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)`,
+        staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null, now(), now());
+      if (selection?.choice) {
+        const c = selection.choice;
+        this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, c.account.provider, id);
+        this.emit({ type: 'session.selected', entity: ['session', id], actor: staffId,
+          summary: `S-${id}: selected ${c.model} on ${c.account.name}. ${selection.reason}`,
+          payload: { account: c.account.name, account_id: c.account.id, model: c.model, runtime: c.account.provider,
+            reason: selection.reason, quota: c.quota, used_pct: c.used_pct, resets_at: c.resets_at,
+            checked_at: c.checked_at, compatibility: c.compatibility, excluded: selection.excluded } });
+      }
+      return id;
+    });
   }
 
   // ───────────────────────────── switching and handover (T-7) ─────────────────────────────
@@ -1873,7 +1907,9 @@ export class Harness {
       }
       if (!prompt) fail('Give the worker a ticket_id, a brief, or both');
       const sessionId = this.queuePrompt(worker.id, prompt, { ticket_id: p.ticket_id });
-      return { worker: '@' + worker.handle, session: `S-${sessionId}`, ticket: p.ticket_id ? `T-${p.ticket_id}` : null };
+      const selected = this.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, sessionId);
+      return { worker: '@' + worker.handle, session: `S-${sessionId}`, ticket: p.ticket_id ? `T-${p.ticket_id}` : null,
+        ...(selected ? { selection: JSON.parse(selected.payload) } : {}) };
     });
   }
 
