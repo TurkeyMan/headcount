@@ -42,7 +42,13 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
     const t = h.db.get<{ title: string; label: string | null }>('SELECT title, label FROM tickets WHERE id=?', Number(n));
     return t ? `${head} ${shortLabel(t)}${k}` : whole;
   });
-  const staffRow = (s: Staff, w: WaitInputs = waitInputs(h)) => { const a = activity(s); return { handle: s.handle, name: s.name, display: displayName(s), kind: s.kind, status: s.status, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w) };
+  const staffRow = (s: Staff, w: WaitInputs = waitInputs(h)) => {
+    const a = activity(s), live = w.live.get(s.id);
+    // T-58: a live session keeps its model even after staff/role defaults change. NULL means it has not reported yet.
+    const model = s.kind === 'human' ? null : live
+      ? { name: live.model, runtime: live.runtime, source: 'session' }
+      : (r => ({ name: r.model, runtime: r.provider, source: 'default' }))(h.explainRuntime(s));
+    return { handle: s.handle, name: s.name, display: displayName(s), kind: s.kind, status: s.status, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, model, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w) };
   };
   const dmWith = (other: number) => h.db.get<{ id: number }>(
     `SELECT c.id FROM conversations c WHERE c.kind='chat'

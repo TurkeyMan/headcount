@@ -65,6 +65,8 @@ nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } n
 .pausedtag { color: var(--warn); font-weight: 600; }
 /* T-49: waiting on someone. Icon in the row's left padding; its card sits on <body> like .menu */
 .person .wait { position: absolute; top: 6px; width: 14px; height: 16px; display: flex; align-items: center; justify-content: center; color: #6c8fb5; cursor: default; border-radius: 3px; }
+.person .model { display: flex; align-items: center; justify-content: center; flex: 0 0 18px; height: 18px; color: var(--ink); }
+.person.agent { grid-template-columns: 18px 14px minmax(0, 1fr); }
 .person .wait:hover, .person .wait.open, .person .wait:focus-visible { color: var(--ink); background: var(--panel); }
 .waitpop { position: fixed; z-index: 50; max-width: 340px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.18); padding: 4px 0 6px; font-size: 13px; }
 .waitpop .head { padding: 4px 10px 6px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); margin-bottom: 4px; }
@@ -412,8 +414,9 @@ function renderSide() {
  *  people without a seat are grouped at the end. */
 function teamTree(selected) {
   const pad = depth => `padding-left:${16 + depth * 16}px`;
-  const person = (p, depth, label) => el('a', { class: 'person' + (selected === p.handle ? ' on' : ''), href: '#/team/' + p.handle, style: pad(depth), title: STATE_HELP[p.state] + (p.kind === 'agent' && p.since ? ' · last active ' + ago(p.since) : '') + (waits(p) ? ' · ' + waitSummary(p) : '') },
+  const person = (p, depth, label) => el('a', { class: 'person' + (p.kind === 'agent' ? ' agent' : '') + (selected === p.handle ? ' on' : ''), href: '#/team/' + p.handle, style: pad(depth), title: STATE_HELP[p.state] + (p.kind === 'agent' && p.since ? ' · last active ' + ago(p.since) : '') + (waits(p) ? ' · ' + waitSummary(p) : '') },
     waits(p) ? waitIcon(p, 16 + depth * 16 - 15) : null,
+    p.kind === 'agent' ? modelIcon(p.model) : null,
     el('span', { class: 'dot ' + p.state }),
     el('span', {}, tickRefsIn((p.display || p.name) + (p.handle === S.me ? ' (you)' : '')),
       el('div', { class: 'sub' }, p.state === 'needs_input' ? el('span', { class: 'ask' }, 'needs input · ') : null,
@@ -437,6 +440,27 @@ function teamTree(selected) {
   const unseated = S.staff.filter(s => !seen.has(s.handle));
   if (unseated.length) out.push(el('div', { class: 'orgpos vacant', style: pad(0) + ';margin-top:6px' }, 'No position'), ...unseated.map(s => person(s, 1, s.positions.map(x => x.title).join(', ') || 'no seat')));
   return out;
+}
+// T-58: shared stroke weight and currentColor keep the model marks consistent with either theme.
+function modelIcon(model) {
+  const name = model?.name, runtime = model?.runtime;
+  const family = runtime === 'codex' ? /(?:^|-)(astra|sol|terra|luna)(?:-|$)/i.exec(name || '')?.[1]?.toLowerCase()
+    : runtime === 'claude' ? /(?:^|-)(fable|opus|sonnet|haiku)(?:-|$)/i.exec(name || '')?.[1]?.toLowerCase() : null;
+  const paths = {
+    astra: 'M8 1.5l2 4 4.5.7-3.3 3.2.8 4.6L8 11.8 4 14l.8-4.6L1.5 6.2 6 5.5Z',
+    sol: 'M11 8a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM8 1v1M8 14v1M1 8h1M14 8h1M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1',
+    terra: 'M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0ZM2 8h12M8 2c-4 3-4 9 0 12M8 2c4 3 4 9 0 12',
+    luna: 'M10 3a5.5 5.5 0 1 0 3 8A5.5 5.5 0 0 1 10 3Z',
+    fable: 'M8 4C6 2 3 2 1.5 3v10C4 12 6 12 8 14c2-2 4-2 6.5-1V3C13 2 10 2 8 4ZM8 4v10',
+    opus: 'M6 11V3l7-1v8M6 5l7-1M6 11c-4-2-6 3-2 3 1 0 2-1 2-3ZM13 10c-4-2-6 3-2 3 1 0 2-1 2-3Z',
+    sonnet: 'M3 13l2-5 7-6 2 2-6 7-5 2ZM5 8l3 3M2 15l5-5',
+    haiku: 'M4 4h8M2 8h12M4 12h8',
+  };
+  const title = name ? `${name}${model.source === 'default' ? ' (default for next session)' : ''}`
+    : model?.source === 'session' ? 'Model not reported yet' : 'Model default not known';
+  const icon = el('span', { class: 'model', role: 'img', title, 'aria-label': title });
+  icon.innerHTML = `<svg viewBox="0 0 16 16" width="${family === 'luna' || family === 'haiku' ? 14 : 16}" height="16" aria-hidden="true"><path d="${paths[family] || 'M8 2l6 6-6 6-6-6ZM8 6v3M8 11v.1'}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  return icon;
 }
 /** T-49: who an idle agent is waiting on (`staff[].waiting`, derived server side). An icon in the row's left padding;
  *  hovering it (or clicking, on touch) opens a card on <body>, like the ⋯ menu, so the sidebar's re-render does not drop it. */
@@ -485,7 +509,7 @@ function refreshWait() {
   if (!waitFor) return;
   const p = S.staff.find(s => s.handle === waitFor), pop = document.querySelector('.waitpop');
   if (!p || !waits(p) || !pop) return closeWait();
-  pop.replaceChildren(...waitCard(p).flat());
+  pop.replaceChildren(...waitCard(p).flat().filter(k => k != null && k !== false));
 }
 document.addEventListener('mouseover', e => {
   const icon = e.target.closest?.('.wait');

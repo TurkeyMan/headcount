@@ -982,6 +982,39 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   ok('idle nudge: 5 minutes, one per spell, non-urgent, silent → owner once, reset by a rest note; skips the waiting, paused and standing; re-checked at write time');
 }
 
+// T-58: state reflects the current session, independent of defaults edited for the next one.
+{
+  const { startWeb } = await import('../src/web.ts');
+  h.hire({ handle: 'model-check', kind: 'agent' });
+  h.setStaff('model-check', { model: 'claude-sonnet-5-5' });
+  const staffId = h.staff('model-check').id;
+  const web = startWeb(h, { me: 'manu', port: 18058 });
+  type Model = { name: string | null; runtime: string | null; source: string };
+  const model = async (handle = 'model-check'): Promise<Model | null> => {
+    const state = await (await fetch(web.url + '/api/state')).json() as { staff: { handle: string; model: Model | null }[] };
+    return state.staff.find(s => s.handle === handle)!.model;
+  };
+  try {
+    assert.deepEqual(await model(), { name: 'claude-sonnet-5-5', runtime: 'claude', source: 'default' });
+    assert.equal(await model('manu'), null, 'humans have no model');
+    const sid = h.db.insert(`INSERT INTO sessions (staff_id,status,model,runtime,created_at,updated_at) VALUES (?,'running','gpt-6.1-astra','codex',?,?)`, staffId, new Date().toISOString(), new Date().toISOString());
+    for (const status of ['running', 'idle', 'queued']) {
+      h.db.run('UPDATE sessions SET status=? WHERE id=?', status, sid);
+      assert.deepEqual(await model(), { name: 'gpt-6.1-astra', runtime: 'codex', source: 'session' });
+    }
+    h.db.run("UPDATE staff SET status='paused' WHERE id=?", staffId);
+    assert.equal((await model())!.name, 'gpt-6.1-astra', 'pause retains session model');
+    h.db.run('UPDATE sessions SET model=NULL WHERE id=?', sid);
+    assert.equal((await model())!.name, null, 'unreported live model never substitutes next-session default');
+    h.db.run("UPDATE sessions SET status='failed' WHERE id=?", sid);
+    assert.equal((await model())!.name, 'claude-sonnet-5-5', 'ended session uses default');
+    h.db.run("UPDATE staff SET status='active' WHERE id=?", staffId);
+    h.db.run("INSERT INTO sessions (staff_id,status,model,runtime,created_at,updated_at) VALUES (?,'idle','claude-haiku-5-5','claude',?,?)", staffId, new Date().toISOString(), new Date().toISOString());
+    assert.equal((await model())!.name, 'claude-haiku-5-5', 'next session updates model');
+  } finally { web.close(); }
+  ok('web staff model: live session wins, unreported stays unknown, defaults only without live session, updates across sessions');
+}
+
 // T-57 / T-61: exact early usage-table shape upgrades before archive indexes and allows history detachment.
 {
   const { DatabaseSync } = await import('node:sqlite');
