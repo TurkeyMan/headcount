@@ -59,9 +59,20 @@ export async function prepareCandidate(source: string, scratch: string, row: Lan
   if (await git(candidateDir, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}']) !== row.commit_id)
     throw new Error('The trusted source did not return the reviewed commit.');
   const parents = (await git(candidateDir, ['show', '-s', '--format=%P', row.commit_id])).split(' ');
-  if (parents.length !== 2 || parents[0] !== row.base_id ||
-      await git(candidateDir, ['rev-parse', `${row.commit_id}^{tree}`]) !== row.tree_id)
-    throw new Error('The resulting merge does not match the reviewed base and tree.');
+  const transitionMerge = parents.length === 2 && parents[0] === row.base_id;
+  if (!transitionMerge) {
+    if (parents.length !== 1 || row.commit_id === row.base_id)
+      throw new Error('The reviewed linear head must be a strict descendant of the expected master.');
+    try {
+      await git(candidateDir, ['merge-base', '--is-ancestor', row.base_id, row.commit_id]);
+    } catch (error) {
+      throw new Error(`The reviewed linear head must descend from the expected master.\n${(error as Error).message}`);
+    }
+    if (await git(candidateDir, ['rev-list', '--count', '--merges', `${row.base_id}..${row.commit_id}`]) !== '0')
+      throw new Error('The reviewed linear range contains a merge commit.');
+  }
+  if (await git(candidateDir, ['rev-parse', `${row.commit_id}^{tree}`]) !== row.tree_id)
+    throw new Error('The resulting commit does not match the reviewed base and tree.');
   const candidate = row.commit_id;
   await git(candidateDir, ['checkout', '--detach', candidate]);
   // A source landing does not install or replace the live host's dependencies.

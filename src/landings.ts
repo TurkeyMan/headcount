@@ -82,12 +82,12 @@ export class Landings {
         return;
       }
       if (this.bootHead === row.candidate_id) {
-        recordLanding(this.h, row, 'succeeded', `Serve is listening on published merge ${row.candidate_id}.`);
+        recordLanding(this.h, row, 'succeeded', `Serve is listening on published commit ${row.candidate_id}.`);
       } else if (row.state === 'restart_pending') {
         try { await restart(); }
         catch (error) {
           this.options.log(`[landing] Restart handoff failed: ${errorText(error)}`);
-          recordLanding(this.h, row, 'restart_failed', `Merge ${row.candidate_id} published. Restart handoff failed.\n${errorText(error)}`);
+          recordLanding(this.h, row, 'restart_failed', `Commit ${row.candidate_id} published. Restart handoff failed.\n${errorText(error)}`);
         }
       }
       return;
@@ -105,7 +105,7 @@ export class Landings {
       recordLanding(this.h, row, 'failed', errorText(error));
       return;
     }
-    recordLanding(this.h, row, 'checking', 'Checking the exact reviewed merge in a disposable checkout.');
+    recordLanding(this.h, row, 'checking', 'Checking the exact reviewed commit in a disposable checkout.');
     row = { ...row, state: 'checking' };
     let scratch: string | undefined;
     try {
@@ -121,7 +121,7 @@ export class Landings {
         if (this.options.stopping?.()) throw new Error('Serve is already stopping. Request the landing again after restart.');
         verifyLanding(this.h, row);
         cleanTarget(target, row.base_id);
-        recordLanding(this.h, row, 'publishing', 'Checks passed. Publishing the reviewed merge.', candidate);
+        recordLanding(this.h, row, 'publishing', 'Checks passed. Publishing the reviewed commit.', candidate);
       });
       row = { ...row, state: 'publishing', candidate_id: candidate };
       this.h.db.tx(() => {
@@ -152,7 +152,7 @@ export class Landings {
       return;
     }
     if (outcome === 'published') {
-      recordLanding(this.h, row, 'restart_pending', `Published reviewed merge ${row.candidate_id}. Awaiting serve restart.`);
+      recordLanding(this.h, row, 'restart_pending', `Published reviewed commit ${row.candidate_id}. Awaiting serve restart.`);
     } else {
       recordLanding(this.h, row, 'failed', `${problem}\nMaster and tracked files are at ${row.base_id}.`);
     }
