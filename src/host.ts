@@ -11,6 +11,8 @@ import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import type { Account, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, appendClaude, captureSession, claudeStore, codexItems, compressRecord, dormantRecords, history, recordMark, toClaudeEntries, toCodexItems } from './records.ts';
+import { awarenessNoticeSql, LAZY_TYPES } from './notices.ts';
+export { LAZY_TYPES } from './notices.ts';
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
@@ -219,8 +221,6 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
 
 /** Event types that are for awareness only: delivered with the next wake-up, never a reason for one. */
 export const QUIET_TYPES = ['ticket.landed'];
-/** Event types that never wake anyone, not even as a batch: they only ride along with a wake-up that happens anyway (T-43 pause notices). */
-export const LAZY_TYPES = ['staff.paused', 'staff.resumed', 'rest.noted'];   // rest.noted (T-56): a record for counts and the waiting card, never news
 
 /** The prompt a session resumes on after a "Pause now" stopped it mid-turn (T-43, C-26). */
 export const PAUSE_RESUME = 'You were paused mid-turn and have now been resumed. Your last turn was stopped part-way, possibly in the middle of a tool call: check the state of anything you were changing, then carry on.';
@@ -350,16 +350,17 @@ export class Host {
     if (Date.now() - this.beatAt > 4000) { this.beatAt = Date.now(); try { this.marker(false); } catch { /* not fatal */ } }
     const cutoff = new Date(Date.now() - this.opts.debounceMs).toISOString();
     // Quiet notices (QUIET_TYPES) never wake anyone on their own: they ride along with the next wake-up, or go as one batch once QUIET_BATCH pile up.
-    // LAZY_TYPES never wake anyone and do not count towards a quiet batch.
+    // Lazy event types and recipient-specific lazyFor records never wake or count towards a quiet batch.
     const sqlList = (ts: string[]) => ts.map(t => `'${t}'`).join(',');
-    const quiet = sqlList(QUIET_TYPES), lazy = sqlList(LAZY_TYPES);
-    const pending = this.h.db.all<{ staff_id: number; newest: string; urgent: number; loud: number; batch: number }>(
-      `SELECT n.staff_id, MAX(n.created_at) AS newest, MAX(n.urgent) AS urgent, SUM(e.type NOT IN (${quiet},${lazy})) AS loud, SUM(e.type IN (${quiet})) AS batch
+    const quiet = sqlList(QUIET_TYPES), lazy = awarenessNoticeSql(), awareness = awarenessNoticeSql(QUIET_TYPES);
+    const pending = this.h.db.all<{ staff_id: number; newest: string | null; urgent: number; loud: number; batch: number }>(
+      `SELECT n.staff_id, MAX(CASE WHEN NOT ${lazy} THEN n.created_at END) AS newest, MAX(n.urgent) AS urgent,
+              SUM(NOT ${awareness}) AS loud, SUM(e.type IN (${quiet}) AND NOT ${lazy}) AS batch
          FROM notices n JOIN staff s ON s.id=n.staff_id JOIN events e ON e.id=n.event_id
         WHERE n.delivered_at IS NULL AND n.claimed_session IS NULL AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`);
     for (const p of pending) {
       if (!p.loud && p.batch < QUIET_BATCH) continue;
-      if (p.newest > cutoff && !p.urgent) continue;              // let a burst settle so it arrives as one batch
+      if (p.newest && p.newest > cutoff && !p.urgent) continue;   // let actionable bursts settle; lazy arrivals cannot delay them
       const live = this.h.activeSession(p.staff_id);
       if (live?.status === 'queued') continue;                   // about to start: delivered right after
       if (live?.status === 'running') {
@@ -649,7 +650,7 @@ export class Host {
         const account = rt.account ?? h.defaultAccount();
         h.db.run('UPDATE sessions SET model=?, account_id=?, runtime=?, token=? WHERE id=?', rt.model, account?.id ?? null, rt.provider, randomBytes(24).toString('hex'), sessionId);
       }
-      h.emit({ type: 'session.started', entity: ['session', sessionId], actor: me.id, summary: `S-${sessionId} started for @${me.handle}${s.ticket_id ? ` on T-${s.ticket_id}` : ''}` });
+      h.emit({ type: 'session.started', entity: ['session', sessionId], actor: me.id, lazyForManagers: true, summary: `S-${sessionId} started for @${me.handle}${s.ticket_id ? ` on T-${s.ticket_id}` : ''}` });
     }
     s = h.session(sessionId);
     // T-7: a model or account change waiting for this turn (or a handover's target, on a successor's first turn)

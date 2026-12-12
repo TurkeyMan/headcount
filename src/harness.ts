@@ -9,6 +9,7 @@ import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
 import type { AccountUsage } from './accounts.ts';
 import { selectWorker } from './worker-selection.ts';
+import { awarenessNoticeSql } from './notices.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
@@ -636,11 +637,9 @@ export class Harness {
   /** Record an event and fan it out as notices to explicit recipients and matching subscribers. */
   emit(e: {
     type: string; entity: EntityRef; actor?: number; summary: string; notify?: (number | null | undefined)[];
-    urgent?: boolean; tags?: string[]; project_id?: number | null; payload?: Record<string, unknown>;
+    urgent?: boolean; tags?: string[]; project_id?: number | null; payload?: Record<string, unknown>; lazyForManagers?: boolean;
   }): number {
     const [etype, eid] = e.entity;
-    const eventId = this.db.insert('INSERT INTO events (type,entity_type,entity_id,actor_id,summary,payload,created_at) VALUES (?,?,?,?,?,?,?)',
-      e.type, etype, eid, e.actor ?? null, e.summary, JSON.stringify({ ...e.payload, tags: e.tags ?? [] }), now());
     const targets: [string, string][] = [[etype, String(eid)], ['event_type', e.type], ['event_type', e.type.split('.')[0] + '.*'], ['event_type', '*']];
     if (e.actor) targets.push(['staff', String(e.actor)]);
     if (e.project_id) targets.push(['project', String(e.project_id)]);
@@ -650,6 +649,11 @@ export class Harness {
     for (const [tt, tv] of targets)
       for (const r of this.db.all<{ staff_id: number }>('SELECT staff_id FROM subscriptions WHERE target_type=? AND target=?', tt, tv)) recipients.add(r.staff_id);
     if (e.actor) recipients.delete(e.actor);
+    // Managers and epic leads need the record of routine delegation activity, without an extra turn.
+    const managers = e.lazyForManagers && e.actor ? this.managersOf(this.staff(e.actor)).map(s => s.id) : [];
+    const lazyFor = e.lazyForManagers ? [...recipients].filter(id => managers.includes(id) || this.canManage(this.staff(id))) : [];
+    const eventId = this.db.insert('INSERT INTO events (type,entity_type,entity_id,actor_id,summary,payload,created_at) VALUES (?,?,?,?,?,?,?)',
+      e.type, etype, eid, e.actor ?? null, e.summary, JSON.stringify({ ...e.payload, tags: e.tags ?? [], ...(lazyFor.length ? { lazyFor } : {}) }), now());
     for (const sid of recipients) {
       if (this.db.get<Staff>('SELECT status FROM staff WHERE id=?', sid)?.status === 'retired') continue;   // a paused agent's notices wait for them (T-43)
       this.db.run('INSERT INTO notices (staff_id,event_id,urgent,body,created_at) VALUES (?,?,?,?,?)', sid, eventId, e.urgent ? 1 : 0, e.summary, now());
@@ -1273,6 +1277,7 @@ export class Harness {
       const origin = p.origin_ticket ? this.ticket(p.origin_ticket) : undefined;
       const lead = projectId ? this.project(projectId).lead_id : null;
       this.emit({ type: `ticket.created`, entity: ['ticket', id], actor: p.by, tags, project_id: projectId,
+        lazyForManagers: kind === 'issue' && !t.assignee_id && !t.owner_id && this.staff(p.by).kind === 'agent', urgent: kind === 'issue' && p.priority === 'urgent',
         notify: [...this.watchers(t), ...(kind === 'issue' ? [origin?.owner_id, lead] : [])],
         summary: `${kind === 'issue' ? 'Issue' : kind === 'epic' ? 'Epic' : 'Ticket'} T-${id} "${t.title}" filed by @${this.staff(p.by).handle}`
           + (t.assignee_id ? `, assigned to ${this.handleOf(t.assignee_id)}` : '') + (origin ? ` (found while working T-${origin.id})` : '') + (parent ? ` (under T-${parent.id})` : '') });
@@ -1345,6 +1350,8 @@ export class Harness {
       if (changes.some(c => !c.startsWith('now:'))) this.logTicket(id, by, 'change', changes.filter(c => !c.startsWith('now:')).join('; '));
       const after = this.ticket(id), parent = after.parent_id ? this.ticket(after.parent_id) : undefined;
       this.emit({ type, entity: ['ticket', id], actor: by, urgent, tags: this.tagsOf('ticket', id), project_id: after.project_id,
+        lazyForManagers: by === before.assignee_id && Object.keys(patch).every(k => ['now', 'result', 'status'].includes(k))
+          && (!patch.status || ['open', 'backlog', 'in_progress'].includes(patch.status)),
         notify: loud ? [...this.watchers(before), ...this.watchers(after), ...(type === 'ticket.status' && parent ? [parent.owner_id, parent.assignee_id] : [])] : [],
         summary: `T-${id} "${after.title}" — @${this.staff(by).handle}: ${body}` });
       if (type === 'ticket.status' && after.status === 'done' && before.status !== 'done') this.announceLanded(after, by);
@@ -2100,8 +2107,8 @@ export class Harness {
           AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.assignee_id=s.id AND t.status IN ('review','blocked'))
           AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.asker_id=s.id AND r.status='open')
           AND NOT EXISTS (SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=s.id AND n.delivered_at IS NULL
-                          AND e.type NOT IN (SELECT value FROM json_each(?)))
-        ORDER BY x.id`, cutoff, at, at, JSON.stringify(awarenessTypes));
+                          AND NOT ${awarenessNoticeSql(awarenessTypes)})
+        ORDER BY x.id`, cutoff, at, at);
   }
 
   /** Close a session for good (session_end at turn end, or the idle sweep): mark it done, tell the managers, retire a temporary worker. The host removes the home. */
@@ -2110,6 +2117,7 @@ export class Harness {
     if (summary) this.db.run('UPDATE sessions SET summary=? WHERE id=?', summary, s.id);
     this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
     this.emit({ type: 'session.ended', entity: ['session', s.id], actor: me.id, notify: this.managersOf(me).map(m => m.id),
+      lazyForManagers: true,
       summary: `@${me.handle} finished S-${s.id}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}: ${summary ?? s.summary ?? '(no summary)'}` });
     const seats = this.seatsOf(me.id);
     // a temporary worker leaves with its session, unless the session handed over to another of its own (T-7)
@@ -2240,8 +2248,8 @@ export class Harness {
           AND NOT EXISTS (SELECT 1 FROM rest_notes r WHERE r.staff_id=s.id AND r.session_id=x.id AND x.turns<=r.turns+1)
           AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.asker_id=s.id AND r.status='open')
           AND NOT EXISTS (SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=s.id AND n.delivered_at IS NULL
-                          AND e.type NOT IN (SELECT value FROM json_each(?)))
-        ORDER BY x.id`, cutoff, onlySession ?? null, onlySession ?? null, at, at, JSON.stringify(awarenessTypes))
+                          AND NOT ${awarenessNoticeSql(awarenessTypes)})
+        ORDER BY x.id`, cutoff, onlySession ?? null, onlySession ?? null, at, at)
       .map(x => { const own = this.db.all<{ id: number }>(`SELECT id FROM tickets WHERE assignee_id=? AND status='in_progress' ORDER BY id`, x.staff_id);
         return { ...x, work_ticket: (own.find(t => t.id === x.ticket_id) ?? own[0]).id }; });
   }

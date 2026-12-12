@@ -1296,6 +1296,92 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
 
 }
 
+// ── T-4: delegation awareness waits for managers, while work still wakes its recipient ──
+{
+  const { DB } = await import('../src/db.ts');
+  const { Host, QUIET_TYPES, LAZY_TYPES, QUIET_BATCH } = await import('../src/host.ts');
+  const nh = new Harness(new DB(join(dir, 'notice-policy.db')));
+  nh.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
+  nh.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker' });
+  nh.hire({ handle: 'boss', kind: 'agent', position: 'manager' });
+  nh.hire({ handle: 'peer', kind: 'agent', position: 'coder', manager: 'boss' });
+  nh.hire({ handle: 'worker', kind: 'agent', position: 'coder', manager: 'boss' });
+  const boss = nh.staff('boss').id, peer = nh.staff('peer').id, worker = nh.staff('worker').id;
+  const tid = nh.createTicket({ by: boss, title: 'Delegation', assignee: 'worker' });
+  nh.subscribe(peer, 'ticket', String(tid));
+  nh.subscribe(boss, 'ticket', String(tid));
+  nh.subscribe(boss, 'event_type', 'session.started');
+  for (const s of nh.staffList()) nh.takeNotices(s.id);
+  const host = new Host(nh, { maxConcurrent: 0, debounceMs: 0, log: () => {} });
+  host['usageDue'] = Infinity;
+  const idle = (id: number) => { const sid = nh.queuePrompt(id, 'work'); nh.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", sid); return sid; };
+  const bs = idle(boss), ps = idle(peer), ws = idle(worker);
+  nh.emit({ type: 'session.started', entity: ['session', ws], actor: worker, lazyForManagers: true, summary: 'started' });
+  nh.updateTicket(tid, worker, { status: 'in_progress' });
+  nh.updateTicket(tid, worker, { result: 'implemented' });
+  const filed = callTool({ h: nh, staffId: worker }, 'issue_file', { title: 'Routine follow-up', found_in: tid });
+  const issue = Number(String(filed).match(/T-(\d+)/)![1]);
+  for (let i = 0; i < QUIET_BATCH + 1; i++) nh.updateTicket(tid, worker, { result: `progress ${i}` });
+  host.tick();
+  assert.equal(nh.session(bs).status, 'idle', 'routine notices never wake the manager, even in bulk');
+  assert.equal(nh.session(ps).status, 'queued', 'the same event still wakes a non-manager subscriber');
+  assert.match(nh.session(ps).prompt!, /implemented/);
+  assert.equal(nh.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', boss)!.n, QUIET_BATCH + 5);
+  nh.updateTicket(tid, worker, { status: 'review' });
+  host.tick();
+  assert.equal(nh.session(bs).status, 'queued', 'review wakes immediately');
+  assert.match(nh.session(bs).prompt!, /Routine follow-up/);
+  assert.match(nh.session(bs).prompt!, /implemented/);
+  assert.match(nh.session(bs).prompt!, /in_progress → review/);
+  assert.equal(nh.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', boss)!.n, 0, 'all retained awareness rides along');
+
+  const reset = () => { nh.takeNotices(boss); nh.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", bs); };
+  const wakes = (act: () => void, why: string) => { reset(); act(); host.tick(); assert.equal(nh.session(bs).status, 'queued', why); };
+  for (const field of ['assignee', 'owner']) {
+    wakes(() => { callTool({ h: nh, staffId: worker }, 'ticket_create', {
+      kind: 'issue', title: `Explicit ${field} needs action`, [field]: 'boss'
+    }); }, `an issue explicitly naming a manager as ${field} wakes them`);
+    assert.match(nh.session(bs).prompt!, new RegExp(`Explicit ${field} needs action`));
+  }
+  wakes(() => nh.updateTicket(tid, worker, { status: 'blocked' }), 'blocked wakes');
+  wakes(() => nh.updateTicket(tid, worker, { result: 'changed', brief: 'new scope' }), 'combined structural update stays loud');
+  wakes(() => nh.updateTicket(tid, peer, { result: 'external edit' }), 'another actor editing the result stays loud');
+  wakes(() => nh.updateTicket(tid, worker, { assignee: 'peer' }), 'assignment stays loud');
+  wakes(() => nh.createTicket({ by: worker, kind: 'issue', title: 'Urgent follow-up', priority: 'urgent', origin_ticket: tid }), 'urgent issue wakes');
+  for (const type of ['session.failed', 'decision.requested', 'escalation.raised', 'session.input']) {
+    wakes(() => nh.emit({ type, entity: ['session', bs], actor: worker, notify: [boss], urgent: true, lazyForManagers: true, summary: type }), `${type} urgency overrides lazy metadata`);
+  }
+  reset();
+  nh.closeSession(ws, 'done');
+  host.tick();
+  assert.equal(nh.session(bs).status, 'idle', 'normal session end never wakes the manager');
+  nh.emit({ type: 'message.posted', entity: ['conversation', 1], notify: [boss], summary: 'question' });
+  host.tick();
+  assert.equal(nh.session(bs).status, 'queued', 'conversation wakes and drains session end');
+  assert.match(nh.session(bs).prompt!, /finished/);
+  nh.takeNotices(boss);
+  nh.updateTicket(issue, boss, { result: 'self edit' });
+  assert.equal(nh.takeNotices(boss).length, 0, 'actor exclusion still prevents self notices');
+
+  // An epic lead can be a temporary worker: awareness must not suppress its nudge or retirement.
+  nh.hire({ handle: 'child', kind: 'agent', position: 'coder', manager: 'peer' });
+  const child = nh.staff('child').id;
+  nh.updateTicket(tid, boss, { status: 'cancelled' }); // clear the earlier blocked assignment to peer
+  const leadTicket = nh.createTicket({ by: boss, title: 'Lead work', assignee: 'peer' });
+  nh.updateTicket(leadTicket, peer, { status: 'in_progress' });
+  nh.takeNotices(peer);
+  nh.db.run("UPDATE sessions SET status='idle', prompt=NULL, updated_at='2020-01-01' WHERE id=?", ps);
+  nh.emit({ type: 'session.ended', entity: ['session', ws], actor: child, notify: [peer], lazyForManagers: true, summary: 'child done' });
+  const awareness = [...QUIET_TYPES, ...LAZY_TYPES];
+  assert.ok(nh.nudgeCandidates(1, awareness).some(s => s.id === ps), 'lazy manager notices do not suppress nudges');
+  assert.ok(nh.sweepable(1, awareness).some(s => s.id === ps), 'lazy manager notices do not prevent retirement');
+  nh.emit({ type: 'staff.paused', entity: ['staff', child], notify: [peer], urgent: true, summary: 'urgent work' });
+  assert.ok(!nh.nudgeCandidates(1, awareness).some(s => s.id === ps), 'urgent awareness holds off nudges');
+  assert.ok(!nh.sweepable(1, awareness).some(s => s.id === ps), 'urgent awareness holds off retirement');
+  nh.db.raw.close();
+  ok('delegation notices: recipient-specific lazy delivery, bulk retention, actionable/urgent wakes, and shared idle guards');
+}
+
 assert.ok(TOOLS.length > 40);
 const { checkClock } = await import('./clock.ts');
 checkClock();

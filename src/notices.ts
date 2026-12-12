@@ -1,0 +1,10 @@
+// Delivery policy shared by host scheduling and idle-session guards. Notices are retained;
+// lazy ones ride along with the next actionable wake, regardless of how many accumulate.
+export const LAZY_TYPES = ['staff.paused', 'staff.resumed', 'rest.noted'];
+
+/** SQL over a notice `n` joined to its event `e`. Urgency always wins. */
+export function awarenessNoticeSql(types: string[] = []) {
+  const values = JSON.stringify([...new Set([...LAZY_TYPES, ...types])]).replaceAll("'", "''");
+  return `(n.urgent=0 AND (e.type IN (SELECT value FROM json_each('${values}'))
+    OR EXISTS (SELECT 1 FROM json_each(e.payload, '$.lazyFor') WHERE value=n.staff_id)))`;
+}
