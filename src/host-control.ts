@@ -1,0 +1,28 @@
+// Cross-process restart control: CLI/web/MCP request it, the sole host consumes it.
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { DATA_DIR } from './db.ts';
+import { HarnessError } from './harness.ts';
+import type { Harness } from './harness.ts';
+
+export const restartFile = join(DATA_DIR, 'host.restart');
+export function hostState(): { pid: number; at: string; clean?: boolean; restartable?: boolean } | null {
+  try {
+    const s = JSON.parse(readFileSync(join(DATA_DIR, 'host.alive'), 'utf8'));
+    return !s.clean && Date.now() - Date.parse(s.at) < 15_000 ? s : null;
+  } catch { return null; }
+}
+
+export function requestRestart(h: Harness, by: number, dryRun = true) {
+  const state = hostState();
+  const sessions = h.db.all<{ id: number; handle: string; runtime: string | null; status: string }>(
+    `SELECT x.id,s.handle,x.runtime,x.status FROM sessions x JOIN staff s ON s.id=x.staff_id WHERE x.status IN ('running','queued') ORDER BY x.id`);
+  if (!dryRun) {
+    if (!state?.restartable) throw new HarnessError('No restart-capable host is running. Start harness serve or daemon first.');
+    const temporary = `${restartFile}.${randomUUID()}`;
+    writeFileSync(temporary, JSON.stringify({ pid: state.pid, by, at: new Date().toISOString() }));
+    renameSync(temporary, restartFile);
+  }
+  return { dry_run: dryRun, host: state, interrupted: sessions.filter(s => s.status === 'running'), queued: sessions.filter(s => s.status === 'queued'), requested: !dryRun };
+}

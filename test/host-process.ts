@@ -1,0 +1,91 @@
+// Run outside the Codex sandbox via local-helper: real kill/reopen plus CLI process replacement.
+import assert from 'node:assert/strict';
+import { fork, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DatabaseSync } from 'node:sqlite';
+
+const root = mkdtempSync(join(tmpdir(), 'harness-process-'));
+const active = new Set<ChildProcess>();
+function fixtureEnv(home: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, HARNESS_HOME: home };
+  delete env.HARNESS_COMPANY;
+  delete env.HARNESS_SESSION;
+  delete env.HARNESS_TOKEN;
+  return env;
+}
+function child(mode: string, home: string) {
+  const p = fork(join(import.meta.dirname, 'shutdown-child.ts'), [mode], { env: fixtureEnv(home), execArgv: ['--disable-warning=ExperimentalWarning'], silent: true });
+  active.add(p); p.once('exit', () => active.delete(p));
+  p.stderr?.on('data', data => process.stderr.write(data));
+  return p;
+}
+function message(p: ChildProcess): Promise<any> {
+  return new Promise((ok, bad) => {
+    const timeout = setTimeout(() => { cleanup(); bad(new Error('fixture message timeout')); }, 15_000);
+    const done = (v: unknown) => { cleanup(); ok(v); };
+    const exited = () => { cleanup(); bad(new Error('fixture exited before message')); };
+    const cleanup = () => { clearTimeout(timeout); p.off('message', done); p.off('exit', exited); };
+    p.once('message', done); p.once('exit', exited);
+  });
+}
+try {
+  for (const runtime of ['claude', 'codex']) for (const graceful of [false, true]) {
+    const home = join(root, `${runtime}-${graceful ? 'graceful' : 'kill'}`);
+    const p = child(runtime, home);
+    const ready = await message(p);
+    assert.equal(ready.ready, true);
+    const exited = once(p, 'exit');
+    if (graceful) p.send('stop'); else p.kill('SIGKILL'); // Windows uses TerminateProcess, the equivalent uncatchable kill.
+    await exited;
+    const recover = child('recover', home);
+    const recoveredExit = once(recover, 'exit');
+    const recovered = await message(recover);
+    await recoveredExit;
+    const s = recovered.sessions.find((s: any) => s.id === ready.sid);
+    assert.equal(s.status, 'queued');
+    assert.equal(s.sdk_session_id, `native-${runtime}`);
+    assert.match(s.prompt, /original child work/);
+    const copies = (s.prompt.match(/child queued steer/g) ?? []).length + recovered.notices.filter((n: any) => n.body.includes('child queued steer') && !n.delivered_at && !n.claimed_session).length;
+    assert.equal(copies, 1, 'steer exists in queued text or unclaimed notice, once');
+    assert.equal(recovered.sessions.find((s: any) => s.id === ready.idle).status, 'idle');
+    assert.equal(recovered.sessions.find((s: any) => s.id === ready.paused).status, 'queued');
+    assert.deepEqual(recovered.requests, ready.requests);
+    assert.equal(JSON.parse(readFileSync(join(home, 'host.alive'), 'utf8')).clean, true);
+    console.log(`PASS ${runtime} ${graceful ? 'graceful stop' : 'uncatchable kill'} + process recovery, queued steer, paused session, idle session, open requests`);
+  }
+  // The real CLI replacement uses an empty fixture database and max=0: no models are called.
+  const home = join(root, 'cli');
+  const env = fixtureEnv(home);
+  const cli = join(import.meta.dirname, '..', 'src', 'cli.ts');
+  async function command(args: string[]) {
+    const p = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', cli, ...args], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    active.add(p); p.once('exit', () => active.delete(p));
+    let output = ''; p.stdout.on('data', d => output += d); p.stderr.on('data', d => output += d);
+    const [code] = await once(p, 'exit');
+    assert.equal(code, 0, output); return output;
+  }
+  await command(['init', '--me', 'boss']);
+  const daemon = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'daemon', '--max', '0'], { env, windowsHide: true, stdio: 'ignore' });
+  active.add(daemon); daemon.once('exit', () => active.delete(daemon));
+  const marker = () => { try { return JSON.parse(readFileSync(join(home, 'host.alive'), 'utf8')); } catch { return null; } };
+  const until = async (predicate: () => boolean) => { const end = Date.now() + 20_000; while (!predicate()) { if (Date.now() > end) throw new Error('CLI restart timed out'); await delay(50); } };
+  await until(() => marker()?.pid === daemon.pid);
+  const dry = JSON.parse(await command(['restart', '--dry-run', '--as', 'boss']));
+  assert.equal(dry.dry_run, true);
+  await command(['restart', '--as', 'boss']);
+  await until(() => marker()?.pid && marker()?.pid !== daemon.pid && !marker()?.clean);
+  const replacement = marker().pid;
+  try {
+    assert.equal(daemon.exitCode, 0);
+    const db = new DatabaseSync(join(home, 'harness.db'), { readOnly: true });
+    assert.equal((db.prepare('PRAGMA integrity_check').get() as any).integrity_check, 'ok'); db.close();
+    console.log(`PASS CLI restart dry-run + process replacement; data=${root}`);
+  } finally { process.kill(replacement, 'SIGKILL'); }
+} finally {
+  for (const p of active) p.kill('SIGKILL');
+}
