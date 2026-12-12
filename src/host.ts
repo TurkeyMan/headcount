@@ -8,6 +8,7 @@ import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMe
 import { DATA_DIR, now } from './db.ts';
 import { Harness, HarnessError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
 import { waitInputs, waitingOn } from './waiting.ts';
+import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import type { Account, Position, Session, Spend, Staff } from './harness.ts';
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolsFor } from './tools.ts';
@@ -220,6 +221,7 @@ export class Host {
   private timer?: ReturnType<typeof setInterval>;
   private opts: Required<HostOptions>;
   private usageDue = 0;
+  private clockDue = 0;
   /** Per running session: the conversations whose notices the turn in progress handles (its prompt plus what was steered in). */
   private turnConvs = new Map<number, Set<number>>();
   private beatAt = 0;
@@ -314,6 +316,10 @@ export class Host {
     for (const dir of [...this.leftovers.keys()]) this.removeHome(dir);
     this.sweep();
     this.nudge();
+    if (Date.now() >= this.clockDue) {
+      this.h.db.tx(() => { for (const e of clockScan(this.h)) this.h.emit(e); });
+      this.clockDue = Date.now() + CLOCK_SCAN_MS;
+    }
     if (Date.now() >= this.usageDue) {
       this.usageDue = Date.now() + this.opts.usageEveryMs;
       void refreshAccounts(this.h).catch(e => this.opts.log(`[host] usage check failed: ${e}`));

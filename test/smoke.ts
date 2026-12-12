@@ -1106,6 +1106,9 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
 }
 
 assert.ok(TOOLS.length > 40);
+const { checkClock } = await import('./clock.ts');
+checkClock();
+ok('clock thresholds, durable daily dedup, activity, waiting, pause and recipient routing');
 h.db.raw.close();
 rmSync(dir, { recursive: true, force: true });
 console.log(`\nall ${step} checks passed (${TOOLS.length} tools)`);
