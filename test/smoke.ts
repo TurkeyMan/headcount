@@ -1344,6 +1344,9 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
 
 }
 
+await (await import('./outage.ts')).outageChecks(join(dir, 'outage'));
+ok('runtime outages: durable backoff, preserved input, transactional history and adapter error preservation');
+
 assert.ok(TOOLS.length > 40);
 const { checkClock } = await import('./clock.ts');
 checkClock();
