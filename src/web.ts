@@ -1,3 +1,4 @@
+import { commandFile, commandOutput, commandResults } from './command-results.ts';
 // Local web UI server. The browser acts as one human staff member; every change goes through the same
 // tools agents use (POST /api/tool/<name>) or a dedicated local settings endpoint.
 import { createServer } from 'node:http';
@@ -125,6 +126,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       parent: t.parent_id ? ticketSummary(h.ticket(t.parent_id)) : null, origin: t.origin_ticket_id ? ticketSummary(h.ticket(t.origin_ticket_id)) : null,
       items: h.itemsOf('ticket', id).map(i => ({ id: i.id, kind: i.kind, text: i.text, state: i.state, outcome: i.outcome, sub: i.sub_ticket_id ? ticketSummary(h.ticket(i.sub_ticket_id)) : null })),
       depends_on: h.db.all<Ticket>('SELECT t.* FROM ticket_deps d JOIN tickets t ON t.id=d.depends_on WHERE d.ticket_id=? ORDER BY t.id', id).map(ticketSummary),
+      command_results: commandResults(h, id).map(r => ({ ...r, by: '@' + h.staff(r.staff_id).handle, tail: commandOutput(h, r.id).slice(-4000) })),
       workdirs: JSON.parse(t.workdirs) as string[],
       links: h.db.all<{ t: string; i: number; note: string | null }>(
         `SELECT to_type AS t, to_id AS i, note FROM links WHERE from_type='ticket' AND from_id=?
@@ -255,6 +257,9 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     ['GET', /^\/api\/usage-history$/, () => h.archivedUsage()],
     ['GET', /^\/api\/accounts\/([^/]+)\/history$/, m => h.usageHistory(h.account(decodeURIComponent(m[1])).id)],
     ['POST', /^\/api\/accounts\/refresh$/, async (_m, body) => { await refreshAccounts(h, body?.name); return { ok: true }; }],
+    ['GET', /^\/api\/command-result\/R?-?(\d+)\/(log|screenshot)$/, m => {
+      const f = commandFile(h, Number(m[1]), m[2] === 'screenshot'); return new FileReply(f.mime, readFileSync(f.file));
+    }],
     // T-22: the image behind an attachment. Only files recorded in the attachments table are served; the id is the only input.
     ['GET', /^\/api\/attachment\/A?-?(\d+)$/, m => { const a = h.attachment(Number(m[1])); return new FileReply(a.mime, readFileSync(a.file)); }],
     ['GET', /^\/api\/inbox$/, () => h.inbox(meId, { include_read: true, limit: 60 })],

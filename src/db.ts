@@ -6,6 +6,16 @@ import { join, resolve } from 'node:path';
 export const DATA_DIR = resolve(process.env.HARNESS_HOME ?? join(import.meta.dirname, '..', 'data'));
 
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS command_results (
+  id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id), item_id INTEGER REFERENCES items(id),
+  command TEXT NOT NULL, cwd TEXT NOT NULL, exit_code INTEGER NOT NULL,
+  started_at TEXT NOT NULL, ended_at TEXT NOT NULL, staff_id INTEGER NOT NULL REFERENCES staff(id),
+  session_id INTEGER REFERENCES sessions(id), vault_id INTEGER NOT NULL REFERENCES vault(id),
+  original_bytes INTEGER NOT NULL, retained_bytes INTEGER NOT NULL, screenshot_mime TEXT,
+  note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS command_results_ticket ON command_results(ticket_id,id);
+
 -- ── org ──
 CREATE TABLE IF NOT EXISTS startup_guidance (
   singleton INTEGER PRIMARY KEY CHECK (singleton=1),

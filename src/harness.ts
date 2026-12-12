@@ -1,3 +1,4 @@
+import { commandResults } from './command-results.ts';
 // Domain core: org chart and seats, side-context, conversations, knowledge base, tickets/items,
 // projects, events and notices, vault. Plain synchronous DB work; tools and CLI are thin wrappers.
 import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -1761,6 +1762,9 @@ export class Harness {
       review.result_json ? reviewResultText(id, review.round, JSON.parse(review.result_json)) : 'Review verdict pending.');
     if (links.length) out.push('Linked: ' + links.join('; '));
     if (t.result) out.push(`Result: ${t.result}`);
+    const evidence = commandResults(this, id);
+    if (evidence.length) out.push('Command results (read with command_result_view):', ...evidence.map(r =>
+      `  R-${r.id}: ${r.command} · exit ${r.exit_code} · ${this.handleOf(r.staff_id)}${r.session_id ? ` S-${r.session_id}` : ''}${r.item_id ? ` · proves #${r.item_id}` : ''} · V-${r.vault_id}${r.original_bytes > r.retained_bytes ? ' (head/tail retained)' : ''}`));
     const n = opts.log ?? 8, total = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM ticket_log WHERE ticket_id=?', id)!.n;
     if (n && total) {
       out.push(`Log (${Math.min(n, total)} of ${total})`);

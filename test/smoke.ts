@@ -1100,7 +1100,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   h.hire({ handle: 'model-check', kind: 'agent' });
   h.setStaff('model-check', { model: 'claude-sonnet-5-5' });
   const staffId = h.staff('model-check').id;
-  const web = startWeb(h, { me: 'manu', port: 18058 });
+  const web = startWeb(h, { me: 'manu', port: Number(process.env.HARNESS_TEST_PORT ?? 18058) });
   type Model = { name: string | null; runtime: string | null; source: string };
   const model = async (handle = 'model-check'): Promise<Model | null> => {
     const state = await (await fetch(web.url + '/api/state')).json() as { staff: { handle: string; model: Model | null }[] };
