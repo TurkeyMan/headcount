@@ -1195,6 +1195,51 @@ export class Harness {
       .map(r => ({ ...r, id: `C-${r.id}`, tags: this.tagsOf('conversation', r.id), members: this.members(r.id).map(m => '@' + m.handle) }));
   }
 
+  /** Bounded UI index; current reads, not a snapshot across concurrent activity. */
+  conversationPage(opts: { member?: number; mode?: string; query?: string; status?: string; cursor?: string; limit?: number } = {}) {
+    const mode = opts.mode ?? 'mine', query = (opts.query ?? '').trim();
+    if (!['mine', 'discover'].includes(mode)) fail('Invalid conversation mode');
+    if (mode === 'mine' && !opts.member) fail('Mine requires a bound caller');
+    if (query.length > 200) fail('Conversation search is limited to 200 characters');
+    if (opts.status && !['open', 'concluded'].includes(opts.status)) fail('Invalid conversation status');
+    const limit = opts.limit ?? 40;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail('Page size must be 1–100');
+    const q = ftsQuery(query);
+    if (mode === 'discover' && !q) return { rows: [], nextCursor: null, hasMore: false, searchRequired: true };
+    const where = ['1=1'], params: (string | number)[] = [];
+    if (mode === 'mine') {
+      where.push('EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)');
+      params.push(opts.member!);
+    }
+    if (opts.status) { where.push('c.status=?'); params.push(opts.status); }
+    if (q) {
+      where.push(`(c.id IN (SELECT rowid FROM conv_fts WHERE conv_fts MATCH ?)
+        OR c.id IN (SELECT m.conversation_id FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid WHERE messages_fts MATCH ?)
+        OR c.id IN (SELECT cm.conversation_id FROM conversation_members cm JOIN staff s ON s.id=cm.staff_id WHERE instr(lower(s.handle),?)>0 OR instr(lower(s.name),?)>0)
+        OR 'c-'||c.id=?)`);
+      params.push(q, q, query.toLowerCase().replace(/^@/, ''), query.toLowerCase().replace(/^@/, ''), query.toLowerCase());
+    }
+    // Bind cursors to their query so accidental reuse never silently loses results.
+    const scope = JSON.stringify([mode, mode === 'mine' ? opts.member : null, query, opts.status ?? '']);
+    if (opts.cursor) {
+      if (opts.cursor.length > 2000) fail('Invalid conversation cursor');
+      let cursor: any;
+      try { cursor = JSON.parse(Buffer.from(opts.cursor, 'base64url').toString('utf8')); } catch { fail('Invalid conversation cursor'); }
+      if (!cursor || cursor.scope !== scope || typeof cursor.at !== 'string' || !/^\d{4}-\d\d-\d\dT/.test(cursor.at) || !Number.isSafeInteger(cursor.id) || cursor.id < 1) fail('Invalid conversation cursor');
+      where.push('(c.updated_at < ? OR (c.updated_at = ? AND c.id < ?))');
+      params.push(cursor.at, cursor.at, cursor.id);
+    }
+    const found = this.db.all<any>(`SELECT c.id,c.title,c.kind,c.status,c.updated_at,c.summary,
+      (SELECT COUNT(*) FROM messages WHERE conversation_id=c.id) AS messages
+      FROM conversations c WHERE ${where.join(' AND ')} ORDER BY c.updated_at DESC,c.id DESC LIMIT ?`, ...params, limit + 1);
+    const hasMore = found.length > limit, page = found.slice(0, limit), last = page.at(-1);
+    return {
+      rows: page.map(r => ({ ...r, id: `C-${r.id}`, tags: this.tagsOf('conversation', r.id), members: this.members(r.id).map(m => '@' + m.handle) })),
+      hasMore, searchRequired: false,
+      nextCursor: hasMore ? Buffer.from(JSON.stringify({ scope, at: last.updated_at, id: last.id })).toString('base64url') : null,
+    };
+  }
+
   concludeConversation(convId: number, by: number, summary: string) {
     const c = this.conversation(convId);
     this.db.run(`UPDATE conversations SET status='concluded', summary=?, updated_at=? WHERE id=?`, summary, now(), convId);
