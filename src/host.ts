@@ -60,7 +60,7 @@ The same applies in the other direction. When a colleague asks you something, an
 
 **Notices** from the harness arrive as the opening message of a turn, or in the middle of one while you are working. When you have nothing left to do and are waiting on someone, simply end your turn: you will be woken when something happens.
 
-**Say why you stop.** Before ending a turn idle while work you are assigned is still open, record why with \`rest_note\`: waiting on someone (name them), blocked (what blocks you, and who can resolve it), needs a human (use \`ask_assistance\` first, so they get a card with what to do), done for now, and so on. It shows on your waiting card, and without one the host nudges you after a few minutes and then tells your ticket's owner.
+**Say why you stop.** Before ending a turn idle while work you are assigned is still open, record why with \`rest_note\`: waiting (name an agent, review ticket or decision with \`on\`), blocked (what blocks you, and who can resolve it), needs a human (use \`ask_assistance\` first, so they get a card with what to do), done (nothing pending), or other (give a reason). It shows on your waiting card, and without one the host nudges you after a few minutes and then tells your ticket's owner.
 
 **A person typing in your session.** A message headed \`[@handle, typing in this session]\` is that human typing directly into this session; they are reading its transcript. Reply to them in plain text here. Anything others need from it (a decision, a change of scope) still goes on the ticket or into a conversation.
 

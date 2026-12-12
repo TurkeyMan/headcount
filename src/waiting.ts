@@ -1,6 +1,6 @@
 // T-49: who an idle agent is waiting on, worked out from existing records. Shared by the web UI (the hourglass card) and the
 // host (T-56: an agent that is visibly waiting on someone is never nudged). Moved here unchanged from web.ts (C-44).
-import { shortLabel } from './harness.ts';
+import { restCategory, shortLabel } from './harness.ts';
 import type { Harness, RestNote, Session, Staff, Ticket } from './harness.ts';
 
 /** Agent states (web.ts activity) in which an agent can be waiting. */
@@ -85,5 +85,5 @@ export function waitingOn(s: Staff, state: string, w: WaitInputs): Wait[] {
 /** T-56: the agent's own stated reason for stopping, while fresh (see waitInputs). Shown on the waiting card; derived signals stay the source of truth. */
 export function restOf(s: Staff, state: string, w: WaitInputs) {
   const r = s.kind === 'agent' && IDLE.has(state) ? w.rest.get(s.id) : undefined;
-  return r ? { category: r.category, reason: r.reason, on: r.on_ref, ticket: r.ticket_id ? `T-${r.ticket_id}` : null, at: r.created_at } : null;
+  return r ? { category: restCategory(r.category), reason: r.reason, on: r.on_ref, ticket: r.ticket_id ? `T-${r.ticket_id}` : null, at: r.created_at } : null;
 }

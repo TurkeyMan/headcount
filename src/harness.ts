@@ -95,19 +95,21 @@ const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').repla
 /** Review affinity (T-36): the worker pool fresh reviewers come from, how many open reviews a reviewer may hold before step (c)
  *  passes them over, and how a session ended by the host's idle sweep is summarised. */
 export const REVIEW_POOL = 'reviewer', REVIEW_CAPACITY = 3, SWEEP_SUMMARY = 'Ended by the host after';
-/** T-56: why an agent stopped. `reason`/`on` set: that category requires them (the text is the error hint). Draft list (C-14), adjustable. */
+/** Keep this set small; add categories only when weekly usage and repeated other reasons justify them. */
 export const REST_CATEGORIES = {
-  'done-for-now': { help: 'work complete for now, waiting on nothing' },
-  'waiting-on-agent': { help: 'waiting on another agent; name them with on=@x', on: 'name the agent you wait on, e.g. on="@coder-t12"' },
-  'waiting-on-review': { help: 'your ticket is with its reviewer or owner' },
-  'waiting-on-decision': { help: 'an ask_decision of yours is open (on=D-n)' },
-  'blocked': { help: 'cannot go on: say what blocks it and who can resolve it (on=@x); sets your ticket to blocked', reason: 'say what blocks you', on: 'name who can resolve it, e.g. on="@riley"' },
-  'needs-human': { help: 'a human must do something: ask_assistance first (on=D-n)', reason: 'say what a human must do' },
-  'needs-restart': { help: 'the host or your session must restart before you can go on', reason: 'say what needs restarting and why' },
-  'waiting-on-limit': { help: 'an account usage limit stops you' },
-  'other': { help: 'anything else, with a reason', reason: 'say why you stopped' },
+  waiting: { help: 'waiting on a named agent, review or decision; on is required', on: 'name an agent (@handle), review ticket (T-n) or decision (D-n)' },
+  blocked: { help: 'cannot go on; reason and who can resolve it (on=@x) required; sets your ticket to blocked', reason: 'say what blocks you', on: 'name who can resolve it, e.g. on="@riley"' },
+  'needs-human': { help: 'a human must do something; use ask_assistance first (on=D-n)', reason: 'say what a human must do' },
+  done: { help: 'nothing pending' },
+  other: { help: 'anything else; free-text reason required', reason: 'say why you stopped' },
 } satisfies Record<string, { help: string; reason?: string; on?: string }> as Record<string, { help: string; reason?: string; on?: string }>;
 export type RestCategory = keyof typeof REST_CATEGORIES;
+/** Historical rows stay untouched; unknown and retired categories display as other. */
+export function restCategory(category: string): string {
+  if (category === 'done-for-now') return 'done';
+  if (category.startsWith('waiting-on-') && category !== 'waiting-on-limit') return 'waiting';
+  return Object.hasOwn(REST_CATEGORIES, category) ? category : 'other';
+}
 export type RestNote = { id: number; staff_id: number; session_id: number | null; ticket_id: number | null; category: string; reason: string; on_ref: string | null; turns: number; created_at: string };
 /** T-56 (C-14): an idle worker with work in progress and no stated reason is nudged after this long. */
 export const NUDGE_IDLE_MS = 5 * 60_000;
@@ -2115,8 +2117,9 @@ export class Harness {
    */
   restNote(p: { by: number; session_id?: number; category: string; reason?: string; on?: string; ticket_id?: number }) {
     return this.db.tx(() => {
-      const me = this.staff(p.by), cat = REST_CATEGORIES[p.category as RestCategory];
-      if (!cat) fail(`Unknown category "${p.category}". One of: ${Object.keys(REST_CATEGORIES).join(', ')}.`);
+      const me = this.staff(p.by);
+      const cat = (Object.hasOwn(REST_CATEGORIES, p.category) ? REST_CATEGORIES[p.category as RestCategory] : undefined)
+        ?? fail(`Unknown category "${p.category}". One of: ${Object.keys(REST_CATEGORIES).join(', ')}.`);
       const reason = (p.reason ?? '').replace(/\s+/g, ' ').trim();
       if (reason.length > LINE) fail(`reason must be one terse line (max ${LINE} chars, got ${reason.length}).`);
       if (cat.reason && !reason) fail(`${p.category} needs a reason: ${cat.reason}`);
@@ -2127,7 +2130,7 @@ export class Harness {
         else if (/^D-?\d+$/i.test(raw)) on = `D-${this.request(parseId(raw)).id}`;
         else on = this.refString(this.resolveRef(raw));
       }
-      if (cat.on && !on?.startsWith('@')) fail(`${p.category} needs \`on\`: ${cat.on}`);
+      if (cat.on && (p.category === 'blocked' ? !on?.startsWith('@') : !on || !/^(@|T-|D-)/.test(on))) fail(`${p.category} needs \`on\`: ${cat.on}`);
       const session = p.session_id ? this.session(p.session_id) : this.activeSession(me.id);
       const own = this.db.all<Ticket>(`SELECT * FROM tickets WHERE assignee_id=? AND status NOT IN ('done','cancelled') ORDER BY id`, me.id);
       let ticket: Ticket | undefined;
@@ -2152,8 +2155,7 @@ export class Harness {
         summary: `@${me.handle} stopped${ticket ? ` (T-${ticket.id})` : ''}: ${line}` });
       const hint = p.category === 'needs-human' && !this.db.get(`SELECT 1 FROM requests WHERE asker_id=? AND status='open' AND kind='assistance'`, me.id)
         ? ' You have no open assistance request: use ask_assistance so a human gets a card with what to do and buttons to answer.'
-        : p.category === 'waiting-on-decision' && !this.db.get(`SELECT 1 FROM requests WHERE asker_id=? AND status='open'`, me.id)
-        ? ' You have no open decision request: use ask_decision so the decider gets a card.' : '';
+        : '';
       return `Rest note recorded: ${line}.${blocked}${hint} Now end your turn.`;
     });
   }
@@ -2162,7 +2164,8 @@ export class Harness {
   freshRest(staffId: number, session?: Pick<Session, 'id' | 'turns'>): RestNote | undefined {
     const s = session ?? this.activeSession(staffId);
     if (!s) return undefined;
-    return this.db.get<RestNote>(`SELECT * FROM rest_notes WHERE staff_id=? AND session_id=? AND ?<=turns+1 ORDER BY id DESC LIMIT 1`, staffId, s.id, s.turns);
+    const r = this.db.get<RestNote>(`SELECT * FROM rest_notes WHERE staff_id=? AND session_id=? AND ?<=turns+1 ORDER BY id DESC LIMIT 1`, staffId, s.id, s.turns);
+    return r ? { ...r, category: restCategory(r.category) } : undefined;
   }
 
   /**
@@ -2207,7 +2210,7 @@ export class Harness {
       if (!nudge || (note && note.created_at >= nudge.created_at)) {
         this.emit({ type: 'staff.nudged', entity: ['session', x.id], notify: [me.id], payload: { turns: x.turns, ticket: t.id },
           summary: `You have been idle over ${Math.round(NUDGE_IDLE_MS / 60_000)} minutes with T-${t.id} in progress and nothing saying why. If you can carry on, do. `
-            + `Otherwise record why with rest_note before ending your turn: waiting-on-agent/review/decision, blocked (reason, plus who can resolve it with \`on\`), needs-human (ask_assistance first), done-for-now, needs-restart, waiting-on-limit or other.` });
+            + `Otherwise record why with rest_note before ending your turn: waiting (on required: @agent, T-review or D-decision), blocked (reason, plus who can resolve it with \`on\`), needs-human (ask_assistance first), done (nothing pending) or other (reason required).` });
         return 'nudged';
       }
       const turnsAtNudge = (JSON.parse(nudge.payload) as { turns?: number }).turns ?? 0;
@@ -2239,11 +2242,29 @@ export class Harness {
         ORDER BY e.id`).map(r => { const t = this.db.get<Ticket>('SELECT * FROM tickets WHERE id=?', r.ticket_id);
         return { who: this.handleOf(r.staff_id), session: `S-${r.session_id}`, ticket: t ? `T-${t.id}` : null, title: t?.title ?? null, short: t ? shortLabel(t) : null, owner: this.handleOf(t?.owner_id ?? null), since: r.at }; });
     const week = new Date(Date.now() - 7 * 86_400_000).toISOString();
-    const counts = this.db.all<{ category: string; week: number; total: number }>(
+    const rawCounts = this.db.all<{ category: string; week: number; total: number }>(
       `SELECT category, SUM(created_at>=?) week, COUNT(*) total FROM rest_notes GROUP BY category ORDER BY total DESC`, week);
+    const counts = Object.keys(REST_CATEGORIES).map(category => ({ category,
+      week: rawCounts.filter(r => restCategory(r.category) === category).reduce((n, r) => n + r.week, 0),
+      total: rawCounts.filter(r => restCategory(r.category) === category).reduce((n, r) => n + r.total, 0) }));
+    const rawWeekly = this.db.all<{ week: string; category: string; count: number }>(
+      `SELECT date(created_at,'weekday 0','-6 days') week, category, COUNT(*) count FROM rest_notes GROUP BY week, category ORDER BY week DESC`);
+    const weekly = [...new Set(rawWeekly.map(r => r.week))].map(week => ({ week,
+      counts: Object.keys(REST_CATEGORIES).map(category => ({ category,
+        count: rawWeekly.filter(r => r.week === week && restCategory(r.category) === category).reduce((n, r) => n + r.count, 0) })) }));
+    const otherReasons = this.db.all<{ category: string; reason: string; week: number; total: number }>(
+      `SELECT category, reason, SUM(created_at>=?) week, COUNT(*) total FROM rest_notes GROUP BY category, reason`, week)
+      .filter(r => restCategory(r.category) === 'other')
+      .reduce((out, r) => {
+        const reason = r.reason || `[${r.category}: no reason recorded]`;
+        const prior = out.find(x => x.reason === reason);
+        if (prior) { prior.week += r.week; prior.total += r.total; }
+        else out.push({ reason, week: r.week, total: r.total });
+        return out;
+      }, [] as { reason: string; week: number; total: number }[]).sort((a, b) => b.total - a.total || a.reason.localeCompare(b.reason));
     const nudges = this.db.get<{ week: number; total: number }>(`SELECT SUM(created_at>=?) week, COUNT(*) total FROM events WHERE type='staff.nudged'`, week)!;
     const silents = this.db.get<{ week: number; total: number }>(`SELECT SUM(created_at>=?) week, COUNT(*) total FROM events WHERE type='staff.silent'`, week)!;
-    return { blocked, silent, counts, nudges: { week: nudges.week ?? 0, total: nudges.total }, silents: { week: silents.week ?? 0, total: silents.total } };
+    return { blocked, silent, categories: Object.entries(REST_CATEGORIES).map(([category, v]) => ({ category, help: v.help })), counts, weekly, otherReasons, nudges: { week: nudges.week ?? 0, total: nudges.total }, silents: { week: silents.week ?? 0, total: silents.total } };
   }
 
   // ───────────────────────────── attachments ─────────────────────────────
