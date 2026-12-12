@@ -1,16 +1,10 @@
 // Human entry point. Humans are staff: every harness tool is available here as
 //   harness <tool> key=value ...        (run `harness tools` to list them)
 // plus a few shortcuts and the `daemon` command that hosts agent sessions.
-import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { spawn } from 'node:child_process';
-import { join } from 'node:path';
-import { DATA_DIR } from './db.ts';
-import { Harness, HarnessError, parseId } from './harness.ts';
-import { TOOLS, callTool } from './tools.ts';
-import { captureSession, compressRecord, compressedPath, recordPath } from './records.ts';
-
-const CONFIG = join(DATA_DIR, 'config.json');
+import { join, resolve } from 'node:path';
 const argv = process.argv.slice(2);
 const flag = (name: string): string | undefined => {
   const i = argv.indexOf(`--${name}`);
@@ -18,6 +12,16 @@ const flag = (name: string): string | undefined => {
 };
 const asFlag = flag('as');
 const [cmd = 'help', ...rest] = argv;
+const landingSource = cmd === 'serve' ? process.env.HARNESS_LAND_SOURCE : undefined;
+const landingBoot = Reflect.get(globalThis, Symbol.for('harness.landing.preflight.v1')) as { target: string; head: string } | undefined;
+if (landingSource && landingBoot?.target !== realpathSync(resolve(import.meta.dirname, '..')))
+  throw new Error('Configured landings require the operator-pinned pre-serve recovery preload.');
+
+const { DATA_DIR } = await import('./db.ts');
+const { Harness, HarnessError, parseId } = await import('./harness.ts');
+const { TOOLS, callTool } = await import('./tools.ts');
+const { captureSession, compressRecord, compressedPath, recordPath } = await import('./records.ts');
+const CONFIG = join(DATA_DIR, 'config.json');
 const h = new Harness();
 
 function me(): number {
@@ -116,8 +120,9 @@ async function main() {
       let host: import('./host.ts').Host | undefined;
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
+      let preparingLandingRestart = false;
       const shutdown = async (restart = false) => {
-        if (stopping) return;
+        if (stopping || preparingLandingRestart) return;
         stopping = true;
         try {
           const closed = web?.close();
@@ -140,16 +145,42 @@ async function main() {
           process.exit(0);
         } catch (e) { console.error('[host] shutdown failed:', e); process.exit(1); }
       };
+      let landings: import('./landings.ts').Landings | undefined;
+      let replaceConfiguredServe: (() => Promise<void>) | undefined;
+      const source = landingSource;
+      if (source) {
+        const { Landings } = await import('./landings.ts');
+        const { prepareServeRestart, restartServe } = await import('./landing-restart.ts');
+        replaceConfiguredServe = async () => {
+          if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
+          preparingLandingRestart = true;
+          try {
+            await restartServe(() => prepareServeRestart(DATA_DIR), async () => {
+              preparingLandingRestart = false;
+              await shutdown();
+            });
+          } finally { preparingLandingRestart = false; }
+        };
+        landings = new Landings(h, {
+          source, target: landingBoot!.target, expectedBootHead: landingBoot!.head, log: console.error,
+          stopping: () => stopping || preparingLandingRestart, restart: replaceConfiguredServe,
+        });
+      }
       if (cmd !== 'web') {
         const { Host } = await import('./host.ts');
-        host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4), onRestart: () => { void shutdown(true); } });
+        host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4), onRestart: () => {
+          if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
+          else void shutdown(true);
+        },
+          restartAllowed: () => !preparingLandingRestart,
+          landingTick: () => { if (!stopping) void landings?.tick(); } });
         host.start();
         console.log(`[host] running; data in ${DATA_DIR}. Ctrl+C to stop.`);
       }
       if (cmd !== 'daemon') {
         const { startWeb } = await import('./web.ts');
         const port = Number(flag('port') ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
-        web = startWeb(h, { me: who, port });
+        web = startWeb(h, { me: who, port, onListening: () => landings?.markServeReady() });
         console.log(`[web] ${web.url} (acting as @${who}, loopback only)`);
       }
       process.on('SIGINT', () => { void shutdown(); });

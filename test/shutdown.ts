@@ -135,6 +135,11 @@ for (const runtime of ['claude', 'codex'] as const) {
   assert.equal(preview.queued[0].id, sid);
   assert.equal(existsSync(restartFile), false);
   callTool({ h, staffId: h.staff('boss').id }, 'host_restart', { dry_run: false });
+  host['opts'].restartAllowed = () => false;
+  host.tick();
+  assert.equal(restarted, 0);
+  assert.equal(existsSync(restartFile), true, 'ordinary restart waits for the landing handoff owner');
+  host['opts'].restartAllowed = () => true;
   host.tick(); host.tick();
   assert.equal(restarted, 1);
   assert.equal(existsSync(restartFile), false);

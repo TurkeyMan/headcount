@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { fork, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -69,7 +69,14 @@ try {
     const [code] = await once(p, 'exit');
     assert.equal(code, 0, output); return output;
   }
-  await command(['init', '--me', 'boss']);
+  await command(['init', '--me', 'boss', '--name', 'Fixture manager']);
+  delete env.HARNESS_FIXTURE_UNUSED_CREDENTIAL;
+  const fixtureDb = new DatabaseSync(join(home, 'harness.db'));
+  fixtureDb.exec("UPDATE accounts SET kind='api_key_env', value='HARNESS_FIXTURE_UNUSED_CREDENTIAL' WHERE provider='claude' AND kind='default'");
+  fixtureDb.prepare("UPDATE accounts SET kind='config_dir', value=? WHERE provider='codex' AND kind='default'").run(join(home, 'codex-fixture'));
+  fixtureDb.close();
+  env.HARNESS_CODEX_BIN = join(home, 'fixture-codex.cjs');
+  writeFileSync(env.HARNESS_CODEX_BIN, 'process.exit(0);\n');
   const daemon = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'daemon', '--max', '0'], { env, windowsHide: true, stdio: 'ignore' });
   active.add(daemon); daemon.once('exit', () => active.delete(daemon));
   const marker = () => { try { return JSON.parse(readFileSync(join(home, 'host.alive'), 'utf8')); } catch { return null; } };

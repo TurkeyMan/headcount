@@ -45,7 +45,7 @@ export const resumability = (s: Pick<Session, 'status' | 'sdk_session_id'>) =>
 /** A route's reply that is a file rather than JSON. */
 class FileReply { mime: string; data: Buffer; constructor(mime: string, data: Buffer) { this.mime = mime; this.data = data; } }
 
-export function startWeb(h: Harness, opts: { me: string; port?: number }) {
+export function startWeb(h: Harness, opts: { me: string; port?: number; onListening?: () => void }) {
   const port = opts.port ?? 4780, meId = h.staff(opts.me).id;
 
   const activity = (s: Staff) => {
@@ -256,7 +256,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
       send(res, e instanceof HarnessError ? 400 : 500, { ok: false, error: (e as Error).message });
     }
   });
-  server.listen(port, '127.0.0.1');   // loopback only: there is no sign-in
+  server.listen(port, '127.0.0.1', opts.onListening);   // loopback only: there is no sign-in
   return { port, url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((ok, bad) => { server.close(e => e ? bad(e) : ok()); server.closeIdleConnections(); }) };
 }
 

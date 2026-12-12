@@ -1434,7 +1434,7 @@ export class Harness {
       if (it.sub_ticket_id && patch.state && patch.state !== it.state) fail(`Item #${itemId} follows T-${it.sub_ticket_id}; change that ticket's status instead.`);
       if (patch.state === 'done' && it.kind === 'check' && !patch.outcome) fail('Checking off a checklist item needs an outcome: one line of proof (what you ran, saw or verified).');
       const text = patch.text ? terse(patch.text, LINE, 'Item') : it.text, state = patch.state ?? it.state;
-      this.db.run('UPDATE items SET text=?, state=?, outcome=?, updated_by=?, updated_at=? WHERE id=?', text, state, outcome, by, now(), itemId);
+      this.db.run('UPDATE items SET text=?, state=?, outcome=?, updated_by=?, updated_at=?, landing_approval_id=NULL WHERE id=?', text, state, outcome, by, now(), itemId);
       const mark = state === 'done' ? '✓' : state === 'struck' ? '✗' : '○';
       const newlyStruck = state === 'struck' && it.state !== 'struck';
       let added = '';
@@ -1932,7 +1932,9 @@ export class Harness {
         const itemId = this.db.insert(`INSERT INTO items (owner_type,owner_id,kind,text,reviewer_id,created_by,created_at,updated_at) VALUES ('ticket',?,'check',?,?,?,?,?)`,
           t.id, `Reviewed by @${reviewer.handle}: one-line verdict`, reviewer.id, by, now(), now());
         item = this.db.get<Item>('SELECT * FROM items WHERE id=?', itemId)!;
-      } else if (item.state === 'done') this.db.run(`UPDATE items SET state='open', updated_by=?, updated_at=? WHERE id=?`, by, now(), item.id);
+      } else if (item.state === 'done') {
+        this.db.run(`UPDATE items SET state='open', updated_by=?, updated_at=?, landing_approval_id=NULL WHERE id=?`, by, now(), item.id);
+      }
       const round = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=?`, t.id)!.n + 1;
       if (t.status !== 'review') this.updateTicket(t.id, by, { status: 'review' });
       // one review chat per ticket, between whoever asks and the reviewer; later rounds reuse it

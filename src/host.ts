@@ -103,7 +103,11 @@ export function buildSystemPrompt(h: Harness, session: Session): string {
   return out.join('\n\n');
 }
 
-export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number; idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void; onRestart?: () => void };
+export type HostOptions = {
+  maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number;
+  idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
+  onRestart?: () => void; restartAllowed?: () => boolean; landingTick?: () => void;
+};
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
 type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
@@ -258,7 +262,7 @@ export class Host {
 
   constructor(h: Harness, opts: HostOptions = {}) {
     this.h = h;
-    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, nudgeIdleMs: NUDGE_IDLE_MS, nudgeEveryMs: 60_000, log: line => console.log(line), ...opts };
+    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, nudgeIdleMs: NUDGE_IDLE_MS, nudgeEveryMs: 60_000, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, ...opts };
     // logging is diagnostics: a failing logger must never leave a session half-handled (T-33 review)
     const log = this.opts.log;
     this.opts.log = line => { try { log(line); } catch { /* not fatal */ } };
@@ -322,14 +326,14 @@ export class Host {
     if (this.stopping) return;
     let restart: { pid: number } | undefined;
     try { restart = JSON.parse(readFileSync(restartFile, 'utf8')); } catch { /* no request */ }
-    if (restart) {
+    if (restart && (restart.pid !== process.pid || this.opts.restartAllowed())) {
       rmSync(restartFile, { force: true });
       if (restart.pid === process.pid && this.opts.onRestart) {
-        this.stopping = true;
         this.opts.onRestart();
         return;
       }
     }
+    this.opts.landingTick();
     // a heartbeat, so the web UI can tell people whether anything is actually running the agents
     if (Date.now() - this.beatAt > 4000) { this.beatAt = Date.now(); try { this.marker(false); } catch { /* not fatal */ } }
     const cutoff = new Date(Date.now() - this.opts.debounceMs).toISOString();
