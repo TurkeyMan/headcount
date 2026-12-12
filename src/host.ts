@@ -15,8 +15,9 @@ import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './acco
 import { callToolContent, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { restartFile } from './host-control.ts';
+import { sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
 
-const inside = (root: string, p: string) => { const r = relative(resolve(root), resolve(p)); return !r.startsWith('..') && !isAbsolute(r); };
+const inside = containsPath;
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 /** Codex workers' shell commands may use the network unless HARNESS_CODEX_NETWORK=off. */
 const CODEX_NETWORK = process.env.HARNESS_CODEX_NETWORK !== 'off';
@@ -67,10 +68,10 @@ The same applies in the other direction. When a colleague asks you something, an
 
 **A person typing in your session.** A message headed \`[@handle, typing in this session]\` is that human typing directly into this session; they are reading its transcript. Reply to them in plain text here. Anything others need from it (a decision, a change of scope) still goes on the ticket or into a conversation.
 
-**Workspace.** Your current directory is your home for this session. Write only there and in the work directories your ticket grants. The home directory is deleted when the session ends: use \`vault_store\` for anything worth keeping.`;
+**Workspace.** Your current directory is your home for this session. Write only there and in the work directories explicitly granted by your tickets or the operator's shared worker configuration. The home directory is deleted when the session ends: use \`vault_store\` for anything worth keeping.`;
 
 /** The standing prompt for a session: who you are, your role, your side-context, and the house rules. */
-export function buildSystemPrompt(h: Harness, session: Session): string {
+export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs = workerWorkdirsFromEnv()): string {
   const me = h.staff(session.staff_id);
   const seats = h.seatsOf(me.id);
   const acting: Position | undefined = session.position_id ? h.position(session.position_id) : seats[0];
@@ -87,6 +88,7 @@ export function buildSystemPrompt(h: Harness, session: Session): string {
     + (seats.length > 1 ? ` You also hold: ${seats.filter(p => p.id !== acting?.id).map(p => p.title).join(', ')}.` : '')
     + ` Use \`org_chart\` and \`staff_list\` to see everyone else.`);
   out.push(HOUSE_RULES);
+  if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
   if (acting?.kind === 'worker') out.push(session.ticket_id && h.isReviewer(me.id)
     // T-36 #148: reviewers are routed rounds and related tickets by review_request, so they outlive any one ticket
     ? `**You are a reviewer.** Review requests arrive as messages in a ticket's review chat; later rounds of the same ticket, and reviews of related tickets, come back to you because you hold the context. For each: check the work yourself, post findings in the review chat, and set the ticket's review check with a one-line verdict (done if it passes, else leave it open with an outcome saying what must change). Never change a ticket's status or assignee and never edit files. After each verdict, and after a ticket you reviewed closes, simply end your turn and stay idle: do NOT call \`session_end\`. The host ends your session after a day without work. If you are told to stop, call \`session_end\` at once.`
@@ -103,7 +105,9 @@ export function buildSystemPrompt(h: Harness, session: Session): string {
   return out.join('\n\n');
 }
 
+export type WorkerBackends = { query?: typeof query; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer };
 export type HostOptions = {
+  sharedWorkdirs?: string[]; backends?: WorkerBackends;
   maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number;
   idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
   onRestart?: () => void; restartAllowed?: () => boolean; landingTick?: () => void;
@@ -231,7 +235,8 @@ export class Host {
   h: Harness;
   private running = new Map<number, Live>();
   private timer?: ReturnType<typeof setInterval>;
-  private opts: Required<Omit<HostOptions, 'onRestart'>> & Pick<HostOptions, 'onRestart'>;
+  private opts: Required<Omit<HostOptions, 'onRestart' | 'backends'>> & Pick<HostOptions, 'onRestart'>;
+  private backends: WorkerBackends;
   private usageDue = 0;
   private clockDue = 0;
   /** Per running session: the conversations whose notices the turn in progress handles (its prompt plus what was steered in). */
@@ -262,7 +267,9 @@ export class Host {
 
   constructor(h: Harness, opts: HostOptions = {}) {
     this.h = h;
-    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, nudgeIdleMs: NUDGE_IDLE_MS, nudgeEveryMs: 60_000, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, ...opts };
+    this.backends = opts.backends ?? {};
+    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, nudgeIdleMs: NUDGE_IDLE_MS, nudgeEveryMs: 60_000, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, ...opts,
+      sharedWorkdirs: opts.sharedWorkdirs === undefined ? workerWorkdirsFromEnv() : sharedWorkerWorkdirs(opts.sharedWorkdirs) };
     // logging is diagnostics: a failing logger must never leave a session half-handled (T-33 review)
     const log = this.opts.log;
     this.opts.log = line => { try { log(line); } catch { /* not fatal */ } };
@@ -562,9 +569,17 @@ export class Host {
 
   /** Directories this session may write to: its home, plus whatever the staff member's open assigned tickets currently grant.
    *  Re-read on every call, so a ticket assigned to a standing agent mid-session takes effect without a new session (T-18).
-   *  The session's own ticket grants nothing unless they are its assignee: a reviewer reads, it does not write (T-25, T-36). */
+   *  The session's own ticket grants nothing unless they are its assignee. Shared operator roots apply to every role (D60). */
   private writable(session: Session): string[] {
-    return [...new Set([session.home_dir!, ...this.h.grantedDirs(session.staff_id)])];
+    return workerWorkspace(session.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(session.staff_id)).writableDirectories;
+  }
+
+  /** Operator diagnostics only: configured paths, not effective-policy attestation. */
+  workspaceView(sessionId: number) {
+    const s = this.h.session(sessionId);
+    return { backend: s.runtime ?? 'claude', sharedWorkdirs: [...this.opts.sharedWorkdirs],
+      ...workerWorkspace(s.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(s.staff_id)),
+      status: 'configured' as const };
   }
 
   private policy(sessionId: number): CanUseTool {
@@ -573,7 +588,7 @@ export class Host {
       const allowed = this.writable(this.h.session(sessionId));
       const ok = (p: string) => allowed.some(d => inside(d, p));
       const deny = (p: string) => ({ behavior: 'deny' as const,
-        message: `${p} is outside your workspace. You may write in your home directory and the work directories your ticket grants (${allowed.join(', ')}). If the task needs another location, ask the ticket owner to grant it, or escalate.` });
+        message: `${p} is outside your workspace. You may write in your home directory and your assigned-ticket/operator-configured work directories (${allowed.join(', ')}). If the task needs another location, ask the ticket owner to grant it, or escalate.` });
       if (FILE_WRITE_TOOLS.has(toolName)) {
         const target = String(input.file_path ?? input.notebook_path ?? '');
         return target && ok(resolve(allowed[0], target)) ? { behavior: 'allow' } : deny(target || '(no path)');
@@ -651,6 +666,11 @@ export class Host {
     const account = s.account_id ? h.account(s.account_id) : null;
     this.opts.log(`${tag} turn ${s.turns + 1} (${s.runtime ?? 'claude'}${s.model ? ` ${s.model}` : ''}${account ? `, ${account.name}` : ''}) ← ${prompt.split('\n')[0].slice(0, 120)}`);
     this.transcript(sessionId, `PROMPT ${prompt}`);
+    try {
+      const workspace = this.workspaceView(sessionId);
+      this.opts.log(`${tag} ${workspace.backend} configured write roots: ${JSON.stringify(workspace.writableDirectories)}`);
+      this.transcript(sessionId, `CONFIGURED WORKDIRS ${JSON.stringify(workspace)}`);
+    } catch { this.opts.log(`${tag} configured workdir report unavailable`); } // diagnostics must not strand a running turn
 
     let out: Outcome;
     let initialCarried = false;
@@ -821,12 +841,12 @@ export class Host {
     try {
       if (error) throw new Error(error);
       this.captureRecord(s);   // T-7: import missing native entries before resuming from the record
-      const run = this.claudeQuery({
+      const run = (this.backends.query ?? this.claudeQuery)({
         prompt: input(),
         options: {
           cwd: home,
           additionalDirectories: this.writable(s).slice(1),
-          systemPrompt: { type: 'preset', preset: 'claude_code', append: buildSystemPrompt(h, s) },
+          systemPrompt: { type: 'preset', preset: 'claude_code', append: buildSystemPrompt(h, s, this.opts.sharedWorkdirs) },
           mcpServers: { harness: server },
           canUseTool: this.policy(sessionId),
           // A hook, not canUseTool: Claude Code auto-allows read-only commands (e.g. `sleep`) without asking canUseTool.
@@ -899,7 +919,7 @@ export class Host {
     Object.assign(env, { HARNESS_HOME: DATA_DIR, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
     // the sandbox cannot write the user's npm cache; give npm one inside the worker's home
     env.npm_config_cache ??= join(home, '.npm-cache');
-    const srv = new CodexServer({ env, config: [
+    const srv = (this.backends.codex ?? (options => new CodexServer(options)))({ env, config: [
       `mcp_servers.harness.command=${toml(process.execPath)}`,
       `mcp_servers.harness.args=${toml(['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'])}`,
       `mcp_servers.harness.env_vars=${toml(['HARNESS_HOME', 'HARNESS_SESSION', 'HARNESS_TOKEN'])}`,
@@ -957,7 +977,7 @@ export class Host {
     try {
       await srv.init();
       if (aborted) throw new Error('aborted by host');
-      const common = { cwd: home, approvalPolicy: 'never', sandbox: 'workspace-write', developerInstructions: buildSystemPrompt(h, s), model: s.model ?? process.env.HARNESS_CODEX_MODEL ?? undefined };
+      const common = { cwd: home, approvalPolicy: 'never', sandbox: 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs), model: s.model ?? process.env.HARNESS_CODEX_MODEL ?? undefined };
       const start = async () => {
         // without a model named, take the account's own default: the profile's configured model may not be one this sign-in can use
         if (!common.model) common.model = ((await srv.request('model/list', {}).catch(() => ({ data: [] }))).data as { id: string; isDefault?: boolean }[]).find(m => m.isDefault)?.id;
@@ -996,7 +1016,7 @@ export class Host {
       const extra = this.writable(s).slice(1);
       if (aborted) throw new Error('aborted by host');
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }],
-        ...(extra.length ? { sandboxPolicy: { type: 'workspaceWrite', writableRoots: extra, networkAccess: CODEX_NETWORK } } : {}) })).turn.id;
+        sandboxPolicy: codexWorkspacePolicy(extra, CODEX_NETWORK) })).turn.id;
       await done;
     } catch (e) {
       error ??= (e as Error).message;
