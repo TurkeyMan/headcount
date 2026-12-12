@@ -1,19 +1,43 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const home = mkdtempSync(join(process.cwd(), '.landings-test-'));
+const tempParent = realpathSync(tmpdir());
+const home = mkdtempSync(join(tempParent, 'harness-landings-test-'));
+const ownership = lstatSync(home);
+const opened = new Set<import('../src/db.ts').DB>();
+const previousHome = process.env.HARNESS_HOME;
 process.env.HARNESS_HOME = join(home, 'data');
-const { Harness } = await import('../src/harness.ts');
-const { callTool } = await import('../src/tools.ts');
-const { Landings } = await import('../src/landings.ts');
-const { DB } = await import('../src/db.ts');
-const opened = new Set<InstanceType<typeof DB>>();
-const { recordLanding } = await import('../src/landing-queue.ts');
-const { restartServe, prepareServeRestart } = await import('../src/landing-restart.ts');
+
+async function cleanupFixtures() {
+  try {
+    for (const storage of opened) if (storage.raw.isOpen) storage.raw.close();
+  } finally {
+    if (previousHome === undefined) delete process.env.HARNESS_HOME;
+    else process.env.HARNESS_HOME = previousHome;
+    const current = lstatSync(home, { throwIfNoEntry: false });
+    if (current) {
+      if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== ownership.dev ||
+          current.ino !== ownership.ino || dirname(home) !== tempParent || realpathSync(home) !== home)
+        throw new Error(`Refusing to remove replaced fixture directory ${home}`);
+      // Detached test children can briefly retain their inherited log handles on Windows.
+      await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }
+}
+
+const [{ Harness }, { callTool }, { Landings }, { DB }, { recordLanding }, { restartServe, prepareServeRestart }] = await Promise.all([
+  import('../src/harness.ts'), import('../src/tools.ts'), import('../src/landings.ts'),
+  import('../src/db.ts'), import('../src/landing-queue.ts'), import('../src/landing-restart.ts'),
+]).catch(async error => {
+  await cleanupFixtures();
+  throw error;
+});
 type Landing = import('../src/landing-queue.ts').Landing;
 
 function git(cwd: string, ...args: string[]) {
@@ -194,12 +218,16 @@ try {
     } });
     const other = runner(f, { check: async () => { checks++; } });
     const tick = host.tick();
-    await seen;
-    await other.tick();
-    assert.equal(checks, 1);
-    assert.equal(f.state(row).state, 'checking');
-    release();
-    await tick;
+    try {
+      await Promise.race([seen, tick]);
+      assert.equal(checks, 1, 'the first landing reached the check fixture');
+      await other.tick();
+      assert.equal(checks, 1);
+      assert.equal(f.state(row).state, 'checking');
+    } finally {
+      release();
+      await tick;
+    }
     assert.equal(f.state(row).state, 'restart_pending', f.state(row).detail!);
     assert.equal(git(f.target, 'rev-parse', 'HEAD'), f.commit);
     assert.equal(content(join(f.target, 'tracked')), 'reviewed');
@@ -236,14 +264,17 @@ try {
     // the current PID is alive, so the fake command must never execute.
     const log = join(home, 'logs', 'host-serve.out.log');
     const waiter = await prepareServeRestart(home, {
-      execPath: process.execPath, execArgv: [], argv: ['-e', "console.log('FAKE SERVE STARTED')"], cwd: home, env: process.env,
+      execPath: process.execPath, execArgv: [], argv: ['-e', "console.log('FAKE SERVE STARTED')"], cwd: tempParent, env: process.env,
     });
-    await waiter.arm();
-    waiter.cancel();
-    assert.match(content(log), /waiter ready/);
-    assert.doesNotMatch(content(log), /FAKE SERVE STARTED/);
+    try {
+      await waiter.arm();
+      assert.match(content(log), /waiter ready/);
+      assert.doesNotMatch(content(log), /FAKE SERVE STARTED/);
+    } finally { waiter.cancel(); }
   }
   {
+    const replacementHome = join(home, 'restart');
+    const log = join(replacementHome, 'logs', 'host-serve.out.log');
     const proof = join(home, 'replacement.json'), replacementScript = join(home, 'replacement.mjs');
     writeFileSync(replacementScript, `
       import { writeFileSync } from 'node:fs';
@@ -251,33 +282,40 @@ try {
     `);
     const old = spawn(process.execPath, ['--input-type=module', '-e', `
       import { prepareServeRestart } from ${JSON.stringify(new URL('../src/landing-restart.ts', import.meta.url).href)};
-      const waiter = await prepareServeRestart(process.cwd(), {
+      const waiter = await prepareServeRestart(${JSON.stringify(replacementHome)}, {
         execPath: process.execPath, execArgv: ['--no-warnings'], argv: [${JSON.stringify(replacementScript)}, 'serve', 'a spaced argument'],
         cwd: process.cwd(), env: process.env,
       });
       await waiter.arm();
-      process.on('message', () => process.exit(0));
+      process.once('message', command => {
+        if (command === 'cancel') waiter.cancel();
+        process.exit(0);
+      });
       process.send('ready');
-    `], { cwd: home, env: { ...process.env, T125_PROOF: proof }, windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
-    const exited = once(old, 'exit');
+    `], { cwd: tempParent, env: { ...process.env, T125_PROOF: proof }, windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    const exited = once(old, 'close');
     const ready = AbortSignal.timeout(8000);
     try {
-      assert.equal((await once(old, 'message', { signal: ready }))[0], 'ready');
+      const reply = await Promise.race([once(old, 'message', { signal: ready }), exited]);
+      assert.equal(reply[0], 'ready', 'the old fixture sent readiness before exiting');
       await delay(250);
       assert.equal(existsSync(proof), false, 'successor waits while the old PID is alive');
       old.send('exit');
       assert.equal((await exited)[0], 0);
-      for (let attempts = 0; !existsSync(proof) && attempts < 100; attempts++) await delay(50);
-      assert.deepEqual(JSON.parse(content(proof)), { args: ['serve', 'a spaced argument'], flags: ['--no-warnings'], cwd: home });
-      assert.match(content(join(home, 'logs', 'host-serve.out.log')), /Old PID exited/);
+      for (let attempts = 0; !content(log).includes('Replacement serve exited: 0') && attempts < 100; attempts++) await delay(50);
+      assert.match(content(log), /Replacement serve exited: 0/);
+      assert.deepEqual(JSON.parse(content(proof)), { args: ['serve', 'a spaced argument'], flags: ['--no-warnings'], cwd: tempParent });
+      assert.match(content(log), /Old PID exited/);
     } finally {
+      if (old.connected) {
+        old.send('cancel', () => {});
+        await Promise.race([exited, delay(1000, undefined, { ref: false })]);
+      }
       if (old.exitCode === null && old.signalCode === null) old.kill();
       await exited;
     }
   }
   console.log('PASS landings: review round and manager authorization, target drift, dirty and untracked refusal, check failure, publication rollback, serialization and durable restart result');
 } finally {
-  for (const storage of opened) if (storage.raw.isOpen) storage.raw.close();
-  try { rmSync(home, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 }); }
-  catch (error) { console.warn(`Could not delete disposable fixture ${home}: ${error}`); }
+  await cleanupFixtures();
 }
