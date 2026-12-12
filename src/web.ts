@@ -15,6 +15,31 @@ import { restOf, waitInputs, waitingOn } from './waiting.ts';
 import type { WaitInputs } from './waiting.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
+
+/** A session's last ledger row: what its most recent finished turn reported (T-41). */
+export type LedgerTurn = { at: string; runtime: string | null; model: string | null; tokens_in: number | null; tokens_out: number | null; cache_read: number | null; cache_write: number | null };
+/**
+ * T-78: observed cache reuse of a session's last completed turn, from the ledger only (kb:harness-session-cache-visibility-and-idle-warming-t74).
+ * It is history, not current state: the harness has no reading of whether the cache is warm now or when it expires.
+ * share = cache_read / (tokens_in + cache_read + cache_write), only when all three are reported and the sum is above zero.
+ * Scope is the whole turn: every model request in it, and for Claude helper models too (subagents, compaction).
+ */
+export function cacheView(row: LedgerTurn | undefined) {
+  if (!row) return null;
+  const codex = row.runtime === 'codex';
+  const unreported = (['tokens_in', 'cache_read', 'cache_write'] as const).filter(k => row[k] == null);
+  const total = unreported.length ? 0 : row.tokens_in! + row.cache_read! + row.cache_write!;
+  const notes = [
+    codex ? 'Codex: every model request in the turn. A zero cache write may only mean Codex did not report one.' : 'Claude: every model request in the turn, including helper models (subagents, compaction).',
+    'A zero cache read can mean a cold prefix, changed settings, a short prompt or missing telemetry; it does not mean caching is off.',
+  ];
+  return { at: row.at, runtime: codex ? 'codex' : 'claude', model: row.model, scope: 'turn aggregate',
+    share: total > 0 ? row.cache_read! / total : null, input_total: unreported.length ? null : total,
+    tokens_in: row.tokens_in, cache_read: row.cache_read, cache_write: row.cache_write, unreported, notes };
+}
+/** T-78: can the harness carry this session on, keeping its conversation? Says nothing about the provider's cache. */
+export const resumability = (s: Pick<Session, 'status' | 'sdk_session_id'>) =>
+  !s.sdk_session_id ? 'not_started' : ['queued', 'running', 'idle'].includes(s.status) ? 'resumable' : 'ended';
 /** A route's reply that is a file rather than JSON. */
 class FileReply { mime: string; data: Buffer; constructor(mime: string, data: Buffer) { this.mime = mime; this.data = data; } }
 
@@ -112,6 +137,15 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
     return entries.slice(-tail);
   }
 
+  /** One session as the Session tab shows it; also served alone so the tab can keep it current while open (T-78). */
+  const sessionRow = (x: Session) => ({ id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
+          cache: cacheView(h.db.get<LedgerTurn>('SELECT at, runtime, model, tokens_in, tokens_out, cache_read, cache_write FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', x.id)), resumable: resumability(x),
+          ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null, summary: x.summary, error: x.error, home: x.status === 'done' && !x.keep_home ? null : x.home_dir,
+          switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,
+            handover: st.handover ? { model: st.handover.model, account: st.handover.account_id ? h.account(st.handover.account_id).name : null } : null,
+            from: st.from_session ? `S-${st.from_session}` : null, to: st.to_session ? `S-${st.to_session}` : null }))(h.switchState(x)),
+          record_bytes: recordSize(x.id) });
+
   const routes: [method: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET', /^\/api\/state$/, () => ({
       host: hostAlive(), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`)!.n,
@@ -140,16 +174,11 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
         reports_to: h.managersOf(s).map(x => x.handle), reports: h.reportsOf(s).map(x => x.handle),
         context: { personal: h.ctxList('staff', s.id), positions: seats.map(p => ({ slug: p.slug, title: p.title, notes: h.ctxList('position', p.id) })) },
         system_prompt: s.kind === 'agent' ? buildSystemPrompt(h, current ?? ({ staff_id: s.id, position_id: null, ticket_id: null } as Session)) : null,
-        sessions: sessions.map(x => ({ id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
-          ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null, summary: x.summary, error: x.error, home: x.status === 'done' && !x.keep_home ? null : x.home_dir,
-          // T-7: what is waiting to change how it runs, where it came from or went, and how much of it is on record
-          switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,
-            handover: st.handover ? { model: st.handover.model, account: st.handover.account_id ? h.account(st.handover.account_id).name : null } : null,
-            from: st.from_session ? `S-${st.from_session}` : null, to: st.to_session ? `S-${st.to_session}` : null }))(h.switchState(x)),
-          record_bytes: recordSize(x.id) })),
+        sessions: sessions.map(sessionRow),
         tickets: h.findTickets({ assignee: s.handle, open_only: true }).map(ticketSummary), owned: h.findTickets({ owner: s.handle, open_only: true }).map(ticketSummary),
       };
     }],
+    ['GET', /^\/api\/session\/S?-?(\d+)$/, m => sessionRow(h.session(Number(m[1])))],
     ['GET', /^\/api\/session\/S?-?(\d+)\/log$/, (m, _b, url) => sessionLog(Number(m[1]), Number(url.searchParams.get('tail') ?? 300))],
     // T-7: the full record, as one history across runtimes: [{n, kind, role, name, text}], newest last
     ['GET', /^\/api\/session\/S?-?(\d+)\/record$/, (m, _b, url) => {

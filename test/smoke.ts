@@ -1246,6 +1246,31 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   ok('records: dormant ones compress to one zstd frame (as stored), wake back to plain appends, fold in again; duplicates dropped by seq');
 }
 
+// ── T-78: observed cache reuse of the last completed turn, history only ──
+{
+  const { cacheView, resumability } = await import('../src/web.ts');
+  const row = (o: object) => ({ at: '2026-12-12T06:00:00.000Z', runtime: 'claude', model: 'm', tokens_in: 100, tokens_out: 50, cache_read: 800, cache_write: 100, ...o });
+  assert.equal(cacheView(undefined), null, 'no completed turn: nothing to show');
+  const claude = cacheView(row({}))!;
+  assert.ok(Math.abs(claude.share! - 0.8) < 1e-9 && claude.input_total === 1000 && claude.scope === 'turn aggregate' && /helper models/.test(claude.notes[0]), 'Claude: share of all input, whole-turn scope');
+  const codex = cacheView(row({ runtime: 'codex', cache_write: 0 }))!;
+  assert.ok(Math.abs(codex.share! - 800 / 900) < 1e-9 && /may only mean Codex did not report/.test(codex.notes[0]), 'Codex: zero cache write carries its caveat');
+  const missing = cacheView(row({ cache_write: null }))!;
+  assert.ok(missing.share === null && missing.input_total === null && missing.unreported.join() === 'cache_write', 'a missing count is unreported, never taken as zero');
+  const none = cacheView(row({ tokens_in: null, cache_read: null, cache_write: null }))!;
+  assert.equal(none.unreported.length, 3);
+  const zero = cacheView(row({ tokens_in: 0, cache_read: 0, cache_write: 0 }))!;
+  assert.ok(zero.share === null && zero.unreported.length === 0, 'all-zero input: no share rather than 0%');
+  const cold = cacheView(row({ cache_read: 0 }))!;
+  assert.ok(cold.share === 0 && /does not mean caching is off/.test(cold.notes[1]), 'a zero read is shown with its caveat');
+  assert.equal(resumability({ status: 'idle', sdk_session_id: 'x' }), 'resumable');
+  assert.equal(resumability({ status: 'done', sdk_session_id: 'x' }), 'ended');
+  assert.equal(resumability({ status: 'failed', sdk_session_id: 'x' }), 'ended');
+  assert.equal(resumability({ status: 'queued', sdk_session_id: null }), 'not_started');
+  ok('cache view: last turn share only from reported counts, turn-aggregate scope, runtime caveats; resumability kept apart from cache');
+
+}
+
 assert.ok(TOOLS.length > 40);
 const { checkClock } = await import('./clock.ts');
 checkClock();
