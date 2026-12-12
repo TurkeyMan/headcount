@@ -13,6 +13,13 @@
   :root { --bg: #171716; --panel: #1f1f1d; --ink: #e9e6df; --muted: #9a968d; --line: #33322e; --accent: #7fbfa9; --accent-ink: #10201b; --soft: #2a2927; --warn: #e0a252; --bad: #ef8a80; --good: #7fcf9c; }
 }
 * { box-sizing: border-box; }
+.model-dialog { width:min(600px,calc(100vw - 24px)); max-height:calc(100dvh - 24px); overflow:auto; background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:12px; padding:20px; }
+.model-dialog::backdrop { background:#0007; }
+.model-dialog button, .model-dialog select { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
+.model-options { display:grid; gap:6px; margin:8px 0; }
+.model-options button { text-align:left; }
+.model-dialog .actions { display:flex; flex-wrap:wrap; gap:8px; }
+.model-action { cursor:pointer; }
 html, body { height: 100%; margin: 0; }
 body { font: 14px/1.5 system-ui, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); display: grid; grid-template-columns: 264px 1fr; }
 a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
@@ -572,6 +579,7 @@ document.getElementById('side')?.addEventListener('scroll', closeMenu);
 async function refresh() { S = await api('state'); renderSide(); }
 
 async function route() {
+  if (modelDialog && location.hash !== modelDialogHash) modelDialog.close();
   clearInterval(viewTimer);
   const [section, id, tab] = parts();
   renderSide();
@@ -618,6 +626,69 @@ function chatPane(convId, send, draftKey, onConv) {
 }
 
 // ── team member ──
+let modelDialog = null, modelDialogHash = '';
+async function openModelDialog(d) {
+  if (modelDialog) return;
+  const origin = document.activeElement, session = d.active;
+  if (!session) return;
+  const dialog = el('dialog', { class: 'model-dialog', 'aria-labelledby': 'model-dialog-title' });
+  modelDialog = dialog; modelDialogHash = location.hash;
+  const status = el('p', { role: 'status', 'aria-live': 'polite' }, 'Loading available models…');
+  const content = el('div');
+  const cancel = el('button', { onclick: () => dialog.close() }, 'Cancel');
+  dialog.append(el('h1', { id: 'model-dialog-title' }, 'Change model for @' + d.handle),
+    el('p', {}, `Current session ${session.session}: ${session.model || 'model unreported'} (${session.provider}${session.account ? ', ' + session.account : ''}). Session identity is retained. Settings control future session defaults.`), content, status, cancel);
+  dialog.addEventListener('close', () => { dialog.remove(); if (modelDialog === dialog) modelDialog = null; if (origin?.isConnected) origin.focus(); });
+  document.body.append(dialog); dialog.showModal();
+  const switching = d.sessions.find(s => s.id === session.session)?.switching;
+  if (switching?.pending || switching?.handover) {
+    status.textContent = switching.handover ? 'A handover is already waiting for this agent’s brief.' : 'A model swap is already queued for the next turn.';
+    cancel.textContent = 'Close'; return;
+  }
+  try {
+    const data = await api('model-options');
+    if (!dialog.open) return;
+    let selected = null, busy = false;
+    const account = el('select', { id: 'switch-account', 'aria-label': 'Target account' });
+    const chosen = el('p');
+    const actions = el('div', { class: 'actions' });
+    const submit = name => async () => {
+      if (!selected || busy) return;
+      busy = true; actions.querySelectorAll('button').forEach(b => b.disabled = true);
+      account.disabled = true;
+      try {
+        status.className = ''; status.textContent = 'Submitting…';
+        status.textContent = String(await tool(name, { session: session.session, model: selected.id, account: account.value }));
+        cancel.textContent = 'Close';
+        content.querySelectorAll('button').forEach(b => b.disabled = true);
+        // Keep the acknowledgement visible; never replay a mutation during polling.
+      } catch (e) {
+        status.className = 'err'; status.textContent = e.message;
+        busy = false; account.disabled = false; actions.querySelectorAll('button').forEach(b => b.disabled = false);
+      }
+    };
+    actions.append(el('button', { disabled: true, onclick: submit('session_switch') }, 'Direct swap'),
+      el('button', { disabled: true, onclick: submit('session_handover') }, 'Hand over'));
+    const choose = m => {
+      if (busy) return;
+      selected = m; chosen.textContent = `Selected: ${m.id} (${m.provider})`;
+      account.replaceChildren(...m.accounts.map(a => el('option', { value: a, selected: a === session.account }, a)));
+      actions.querySelectorAll('button').forEach(b => b.disabled = false);
+      status.className = ''; status.textContent = 'Choose how to change this session.';
+    };
+    const rows = models => models.map(m => el('button', { onclick: () => choose(m) }, `${m.name}${m.name !== m.id ? ' · ' + m.id : ''} · ${m.provider}${m.uses ? ' · ' + m.uses + ' completed turns' : ''}`));
+    const popular = data.models.filter(m => m.uses > 0);
+    content.append(el('h2', {}, 'Popular in the last 7 days'),
+      el('div', { class: 'model-options' }, popular.length ? rows(popular) : el('p', {}, 'No available models have recorded turns in the last 7 days.')),
+      el('details', {}, el('summary', {}, `All available models (${data.models.length})`), el('div', { class: 'model-options' }, rows(data.models))),
+      el('p', { class: 'muted' }, 'Availability uses the last reported account catalogues; it may have changed. Popularity counts completed turns across this company. Unlisted or unreported models cannot be selected here.'),
+      chosen, el('label', { for: 'switch-account' }, 'Target account'), account,
+      el('p', {}, 'Direct swap: keeps this session and applies at the next turn, after any turn in progress. Same runtime resumes its context; across runtimes, visible history is translated and reasoning stays behind. The new model may incur a full context read.'),
+      el('p', {}, 'Hand over: asks this agent to write a brief, then starts a fresh session of the same agent and home. The brief and waiting prompt carry over; the earlier record remains available for detail. Full context is not replayed.'), actions);
+    status.textContent = data.models.length ? 'Select a model, then choose an action.' : 'No model catalogues are available. Check Accounts for model availability.';
+  } catch (e) { if (dialog.open) { status.className = 'err'; status.textContent = e.message; } }
+}
+
 async function viewStaff(handle, tab) {
   const asked = location.hash, d = await api('staff/' + handle), agent = d.kind === 'agent';
   if (location.hash !== asked) return;   // navigated elsewhere while this loaded: the newer view owns the page (and the URL)
@@ -632,7 +703,7 @@ async function viewStaff(handle, tab) {
   if (sec === 'team' && who === handle && !shown) history.replaceState(history.state, '', `#/team/${encodeURIComponent(handle)}/${tab}`);
   const top = el('div', { class: 'top' }, el('h1', { title: d.name !== d.display ? d.name : null }, linkify(d.display || d.name)),
     el('div', { class: 'meta' }, '@' + d.handle + ' · ' + (d.positions.map(p => p.title).join(', ') || 'no seat') + ' · ',
-      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('span', { class: 'pill', title: d.active && d.active.started ? 'The model this session is running on' : 'What the next session will run on' }, d.active && d.active.started ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`) : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
+      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('button', { class: 'pill model-action', disabled: !d.active, onclick: () => openModelDialog(d), title: d.active ? 'Change the model for this live session' : 'No live session. Change next-session defaults in Settings.' }, d.active ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`, d.active ? ' ▾' : '') : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
     el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label))));
   const body = el('div', { class: 'body' });
   const asking = (d.asking || []).filter(r => r.status === 'open');
