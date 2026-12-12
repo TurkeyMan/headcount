@@ -629,23 +629,31 @@ function chatPane(convId, send, draftKey, onConv) {
 let modelDialog = null, modelDialogHash = '';
 async function openModelDialog(d) {
   if (modelDialog) return;
-  const origin = document.activeElement, session = d.active;
+  const origin = document.activeElement;
+  let session = d.active;
   if (!session) return;
   const dialog = el('dialog', { class: 'model-dialog', 'aria-labelledby': 'model-dialog-title' });
   modelDialog = dialog; modelDialogHash = location.hash;
   const status = el('p', { role: 'status', 'aria-live': 'polite' }, 'Loading available models…');
   const content = el('div');
   const cancel = el('button', { onclick: () => dialog.close() }, 'Cancel');
+  const description = el('p');
   dialog.append(el('h1', { id: 'model-dialog-title' }, 'Change model for @' + d.handle),
-    el('p', {}, `Current session ${session.session}: ${session.model || 'model unreported'} (${session.provider}${session.account ? ', ' + session.account : ''}). Session identity is retained. Settings control future session defaults.`), content, status, cancel);
+    description, content, status, cancel);
   dialog.addEventListener('close', () => { dialog.remove(); if (modelDialog === dialog) modelDialog = null; if (origin?.isConnected) origin.focus(); });
   document.body.append(dialog); dialog.showModal();
-  const switching = d.sessions.find(s => s.id === session.session)?.switching;
-  if (switching?.pending || switching?.handover) {
-    status.textContent = switching.handover ? 'A handover is already waiting for this agent’s brief.' : 'A model swap is already queued for the next turn.';
-    cancel.textContent = 'Close'; return;
-  }
   try {
+    // The header's closure predates prior actions. Re-read lifecycle state each time the picker opens.
+    const fresh = await api('staff/' + encodeURIComponent(d.handle));
+    if (!dialog.open) return;
+    session = fresh.active;
+    if (!session) { status.textContent = 'This agent no longer has a live session. Close and refresh its details.'; cancel.textContent = 'Close'; return; }
+    description.textContent = `Current session ${session.session}: ${session.model || 'model unreported'} (${session.provider}${session.account ? ', ' + session.account : ''}). Session identity is retained. Settings control future session defaults.`;
+    const switching = fresh.sessions.find(s => s.id === session.session)?.switching;
+    if (switching?.pending || switching?.handover) {
+      status.textContent = switching.handover ? 'A handover is already waiting for this agent’s brief.' : 'A model swap is already queued for the next turn.';
+      cancel.textContent = 'Close'; return;
+    }
     const data = await api('model-options');
     if (!dialog.open) return;
     let selected = null, busy = false;
