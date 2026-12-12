@@ -51,8 +51,12 @@ if (process.argv.includes('--serve')) {
     let r = await post('session_switch', { session: swap, model: 'gpt-6-sol', account: 'codex' });
     assert.equal(r.ok, true); assert.equal(h.switchState(h.session(swap)).pending?.model, 'gpt-6-sol');
     assert.equal(h.session(swap).model, 'claude-opus-5-5'); // queued, not applied
+    const reopened = await (await fetch(server.url + '/api/staff/swap')).json();
+    assert.equal(reopened.sessions.find((s: any) => s.id === reopened.active.session).switching.pending.model, 'gpt-6-sol');
     r = await post('session_handover', { session: handover, model: 'gpt-6-sol', account: 'codex' });
     assert.equal(r.ok, true); assert.equal(h.switchState(h.session(handover)).handover?.model, 'gpt-6-sol');
+    const reopenedHandover = await (await fetch(server.url + '/api/staff/handover')).json();
+    assert.equal(reopenedHandover.sessions.find((s: any) => s.id === reopenedHandover.active.session).switching.handover.model, 'gpt-6-sol');
     const before = h.session(swap).switch_json;
     r = await post('session_switch', { session: swap, model: 'gpt-6-sol', account: 'deleted-account' });
     assert.equal(r.ok, false); assert.equal(h.session(swap).switch_json, before);
