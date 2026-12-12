@@ -29,7 +29,7 @@ export type Session = {
 export type SwitchState = {
   pending?: { model?: string | null; account_id?: number; by: number; at: string };   // applied by the host at the start of the next turn
   seed?: { from_nid: string; mode: 'raw' | 'translated' };                           // Codex: seed the new thread from this recorded segment
-  handover?: { model?: string | null; account_id?: number; by: number; note?: string }; // asked for; the agent answers with handover_give
+  handover?: { model?: string | null; account_id?: number; by: number; note?: string; failure?: string }; // a rejected target needs a fresh request
   from_session?: number;                                                              // this session took over from that one
   to_session?: number;                                                                // this session handed over to that one
 };
@@ -1624,6 +1624,29 @@ export class Harness {
     return { runtime: rt.provider, model: rt.model, account_id: (rt.account ?? this.defaultAccount())?.id ?? null };
   }
 
+  /** Resolve and validate a stored target against the execution settings in force now, before lifecycle writes. */
+  resolveSessionTarget(s: Session, target: { model?: string | null; account_id?: number }) {
+    const source = this.sourceExecution(s), explicit = target.account_id ? this.account(target.account_id) : null;
+    const requested = this.target(target.model === null ? 'default' : target.model, explicit?.name);
+    if (target.model && !explicit && requested.provider && requested.provider !== source.runtime)
+      fail(`${target.model} is not a ${source.runtime} model. To move S-${s.id} to ${requested.provider}, name a ${requested.provider} account too.`);
+    const account = explicit ?? (source.account_id ? this.account(source.account_id) : this.defaultAccount()) ?? null;
+    const runtime = account?.provider ?? source.runtime;
+    const model = target.model !== undefined ? target.model : runtime === source.runtime ? source.model : null;
+    const resolved = this.target(model === null ? 'default' : model, account?.name);
+    if (resolved.provider && resolved.provider !== runtime) fail(`${model} is not a ${runtime} model.`);
+    return { runtime, model, account };
+  }
+
+  /** A final provider boundary check never substitutes a different execution tuple. Unknown models need an explicit account. */
+  validateSessionExecution(s: Session) {
+    const account = s.account_id ? this.account(s.account_id) : this.defaultAccount();
+    const runtime = s.runtime ?? this.sourceExecution(s).runtime;
+    if (account && account.provider !== runtime) fail(`S-${s.id} uses ${runtime}, but account ${account.name} belongs to ${account.provider}.`);
+    const target = this.target(s.model === null ? 'default' : s.model, account?.name);
+    if (target.provider && target.provider !== runtime) fail(`${s.model} is not a ${runtime} model.`);
+  }
+
   /**
    * Change the model (and optionally the account) a session runs on, keeping its whole history. Applied by the host when the
    * session's next turn starts, so a turn in progress is never cut. Within one runtime the session resumes as it was on the new
@@ -1636,8 +1659,7 @@ export class Harness {
     if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can switch.`);
     if (opts.model === undefined && !opts.account) fail('Name a model, an account, or both.');
     const t = this.target(opts.model, opts.account);
-    const runtime = this.sourceExecution(s).runtime;
-    if (opts.model && !opts.account && t.provider && t.provider !== runtime) fail(`${opts.model} is not a ${runtime} model. To move S-${s.id} to ${t.provider}, name a ${t.provider} account too.`);
+    this.resolveSessionTarget(s, t);
     const st = this.switchState(s);
     st.pending = { ...(t.model !== undefined ? { model: t.model } : {}), ...(t.account_id ? { account_id: t.account_id } : {}), by, at: now() };
     this.setSwitchState(s.id, st);
@@ -1657,8 +1679,7 @@ export class Harness {
     this.mayDirect(by, s);
     if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can hand over.`);
     const t = this.target(opts.model, opts.account), me = this.staff(by), who = this.staff(s.staff_id);
-    const runtime = this.sourceExecution(s).runtime;
-    if (opts.model && !opts.account && t.provider && t.provider !== runtime) fail(`${opts.model} is not a ${runtime} model. To move S-${s.id} to ${t.provider}, name a ${t.provider} account too.`);
+    this.resolveSessionTarget(s, t);
     const st = this.switchState(s);
     st.handover = { ...(t.model !== undefined ? { model: t.model } : {}), ...(t.account_id ? { account_id: t.account_id } : {}), by, ...(opts.note ? { note: opts.note } : {}) };
     this.setSwitchState(s.id, st);
@@ -1674,25 +1695,39 @@ export class Harness {
    * requested handover this is a fresh start on the same model: a way to shed a long context.
    */
   handOver(sessionId: number, brief: string): { from: number; to: number } {
-    const s = this.session(sessionId), me = this.staff(s.staff_id), st = this.switchState(s);
-    if (st.to_session) fail(`S-${s.id} already handed over to S-${st.to_session}.`);
-    if (brief.trim().length < 80) fail('The brief is too short to work from. Cover where things stand, decisions and why, next steps, and the files and chats involved.');
-    const ho = st.handover, execution = this.sourceExecution(s);
-    const next: SwitchState = { from_session: s.id, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), by: ho.by, at: now() } } : {}) };
-    const prompt = `${HANDOVER_INTRO.replaceAll('S-0', `S-${s.id}`)}\n\n${brief.trim()}${s.prompt ? `\n\n[Waiting for you when the handover happened]\n${s.prompt}` : ''}`;
-    let to = 0;
-    this.db.tx(() => {
+    const result = this.db.tx((): { from: number; to: number } | { error: string } => {
+      const s = this.session(sessionId), me = this.staff(s.staff_id), st = this.switchState(s);
+      if (st.to_session) fail(`S-${s.id} already handed over to S-${st.to_session}.`);
+      if (brief.trim().length < 80) fail('The brief is too short to work from. Cover where things stand, decisions and why, next steps, and the files and chats involved.');
+      const ho = st.handover, execution = this.sourceExecution(s);
+      const rejected = (reason: string) => `Handover target rejected: ${reason} Request a fresh compatible target with session_handover before trying again; S-${s.id} stays active.`;
+      if (ho?.failure) return { error: rejected(ho.failure) };
+      try { this.resolveSessionTarget(s, ho ?? {}); }
+      catch (e) {
+        const reason = (e as Error).message;
+        if (!ho) throw e;
+        // Commit the marker and notification together; retries cannot silently fall back or duplicate the failure.
+        this.setSwitchState(s.id, { ...st, handover: { ...ho, failure: reason } });
+        this.emit({ type: 'session.handover_failed', entity: ['session', s.id], urgent: true,
+          notify: [...new Set([ho.by, ...this.managersOf(me).map(m => m.id)])],
+          summary: `S-${s.id} (@${me.handle}) could not hand over: ${reason} Request a fresh compatible target; the source and waiting work remain.` });
+        return { error: rejected(reason) };
+      }
+      const next: SwitchState = { from_session: s.id, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), by: ho.by, at: now() } } : {}) };
+      const prompt = `${HANDOVER_INTRO.replaceAll('S-0', `S-${s.id}`)}\n\n${brief.trim()}${s.prompt ? `\n\n[Waiting for you when the handover happened]\n${s.prompt}` : ''}`;
       // A fresh native session inherits the source's fixed execution settings, not today's staff/role defaults.
-      to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, now(), now());
       this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
       // a session that is not mid-turn has no turn end to close it: close it now
       if (s.status !== 'running') this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
       this.setSwitchState(s.id, { ...st, handover: undefined, pending: undefined, to_session: to });
+      this.emit({ type: 'session.handover', entity: ['session', s.id], actor: me.id, notify: this.managersOf(me).map(m => m.id),
+        summary: `@${me.handle} handed S-${s.id} over to S-${to}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}` });
+      return { from: s.id, to };
     });
-    this.emit({ type: 'session.handover', entity: ['session', s.id], actor: me.id, notify: this.managersOf(me).map(m => m.id),
-      summary: `@${me.handle} handed S-${s.id} over to S-${to}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}` });
-    return { from: s.id, to };
+    if ('error' in result) return fail(result.error);
+    return result;
   }
 
   /** May this person read that session's record? Humans, the agent itself (any of its sessions) and its managers. */

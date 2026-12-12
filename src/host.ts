@@ -392,9 +392,7 @@ export class Host {
     const h = this.h, st = h.switchState(s), p = st.pending;
     if (!p) return;
     const fromRt = s.runtime ?? 'claude', fromAcct = s.account_id ? h.account(s.account_id) : null;
-    const acct = p.account_id ? h.account(p.account_id) : fromAcct ?? h.defaultAccount() ?? null;
-    const toRt = acct?.provider ?? fromRt;
-    const model = p.model !== undefined ? p.model : toRt === fromRt ? s.model : null;
+    const { account: acct, runtime: toRt, model } = h.resolveSessionTarget(s, p);
     const nid = s.sdk_session_id;
     const say = (rt: string, m: string | null, a: Account | null) => `${m ?? 'its default model'} (${rt}${a ? `, account ${a.name}` : ''})`;
     const set = (cols: Record<string, string | number | null>, extra: Partial<SwitchState> = {}) => {
@@ -544,9 +542,13 @@ export class Host {
     } catch (e) {
       this.opts.log(`${tag} could not switch: ${(e as Error).message}`);
       this.transcript(sessionId, `SWITCH FAILED ${(e as Error).message}`);
-      h.setSwitchState(sessionId, { ...h.switchState(h.session(sessionId)), pending: undefined });
-      h.emit({ type: 'session.switch_failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: h.managersOf(me).map(m => m.id),
-        summary: `S-${sessionId} (@${me.handle}) could not switch and carries on as it was: ${(e as Error).message}` });
+      h.db.tx(() => {
+        const state = h.switchState(h.session(sessionId)), requester = state.pending?.by;
+        h.setSwitchState(sessionId, { ...state, pending: undefined });
+        h.emit({ type: 'session.switch_failed', entity: ['session', sessionId], urgent: true,
+          notify: [...new Set([...h.managersOf(me).map(m => m.id), ...(requester ? [requester] : [])])],
+          summary: `S-${sessionId} (@${me.handle}) could not switch and carries on as it was: ${(e as Error).message}` });
+      });
     }
     s = h.session(sessionId);
     const account = s.account_id ? h.account(s.account_id) : null;
@@ -554,7 +556,12 @@ export class Host {
     this.transcript(sessionId, `PROMPT ${prompt}`);
 
     let out: Outcome;
-    try {
+    let invalidExecution: string | undefined;
+    try { h.validateSessionExecution(s); } catch (e) { invalidExecution = (e as Error).message; }
+    if (invalidExecution) {
+      // No provider saw this work. Retain it for recovery and do not automatically retry an incompatible execution tuple.
+      out = { error: invalidExecution, retryable: false, unanswered: [prompt], unansweredConvs: startConvs };
+    } else try {
       const turn: Turn = { s, me, prompt, home, account, tag };
       out = aborted ? { error: 'aborted by host' } : await (s.runtime === 'codex' ? this.runCodex(turn) : this.runClaude(turn));
     } catch (e) {
