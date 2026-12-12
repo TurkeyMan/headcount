@@ -158,7 +158,7 @@ const noticeText = (notices: { urgent: number; body: string }[], midTurn: boolea
   `[Harness notices${midTurn ? ' arriving while you work' : ''}: ${notices.length} new]\n${notices.map((n, i) => `${i + 1}. ${n.urgent ? '(URGENT) ' : ''}${n.body}`).join('\n')}\n\n`
   + `These are automated notices from the harness, not a person speaking in this session. `
   + (midTurn ? `Take them into account now: if they change what you are doing, adjust; if they need an action, do it through the harness tools; then carry on with your work.`
-    : `Act on what needs acting on through the harness tools, then end your turn.`);
+    : `Take these notices into account and act through the harness tools where needed. Then continue your authorized assigned work if it is runnable, staying within its scope. Respect human steering and explicit stop, pause, handover, session-end, approval, decision and waiting instructions. End your turn when your work is done or cancelled, or when you are genuinely waiting or blocked with no runnable assigned work; record rest_note as required. Awareness-only notices need no acknowledgement or reply; correct any maintained article they make wrong.`);
 
 type Pending = { urgent: number; body: string; type: string; entity_id: number };
 /** The conversations a batch of notices came from: the turn that handles them is charged to them (T-41). */
