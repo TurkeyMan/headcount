@@ -934,7 +934,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   throws(() => B.call('rest_note', { category: 'bored' }), /Invalid|Unknown category/);
   throws(() => B.call('rest_note', { category: 'blocked', on: '@riley' }), /needs a reason/);
   throws(() => B.call('rest_note', { category: 'blocked', reason: 'no staging DB' }), /needs `on`/);
-  throws(() => B.call('rest_note', { category: 'waiting-on-agent' }), /needs `on`/);
+  throws(() => B.call('rest_note', { category: 'waiting' }), /needs `on`/);
   throws(() => B.call('rest_note', { category: 'blocked', reason: 'x', on: '@morgan', ticket: `T-${A.t}` }), /not assigned to you/);
   assert.match(B.call('rest_note', { category: 'needs-human', reason: 'needs a device' }), /use ask_assistance/);
   idle(B.sid, 1, 0);
@@ -952,6 +952,31 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   assert.deepEqual(stop.blocked.filter((b: any) => b.ticket === `T-${B.t}`).map((b: any) => [b.reason, b.resolve]), [['staging DB credentials expired', '@morgan']]);
   assert.ok(stop.counts.some((c: any) => c.category === 'blocked' && c.total === 1) && stop.counts.some((c: any) => c.category === 'needs-human'));
   assert.match(buildSystemPrompt(h, h.session(B.sid)), /Say why you stop/);
+  // T-65: legacy rows remain intact while all read paths use the minimal category set.
+  assert.deepEqual(stop.categories.map((c: any) => c.category), ['waiting', 'blocked', 'needs-human', 'done', 'other']);
+  for (const category of ['waiting-on-agent', 'done-for-now', 'needs-restart', 'waiting-on-limit', 'toString'])
+    throws(() => h.restNote({ by: h.staff(B.w).id, category }), /Unknown category/);
+  B.call('rest_note', { category: 'waiting', on: help.request });
+  B.call('rest_note', { category: 'waiting', on: `T-${B.t}` });
+  throws(() => B.call('rest_note', { category: 'waiting', on: 'C-1' }), /needs `on`/);
+  throws(() => B.call('rest_note', { category: 'other' }), /needs a reason/);
+  const legacy = (category: string, at: string, reason = '') => h.db.insert(
+    'INSERT INTO rest_notes (staff_id,session_id,ticket_id,category,reason,on_ref,turns,created_at) VALUES (?,?,?,?,?,?,?,?)',
+    h.staff(B.w).id, B.sid, B.t, category, reason, '@morgan', h.session(B.sid).turns, at);
+  for (const [old, category] of [['done-for-now', 'done'], ['waiting-on-agent', 'waiting'], ['waiting-on-review', 'waiting'], ['waiting-on-decision', 'waiting'], ['needs-restart', 'other'], ['waiting-on-limit', 'other']]) {
+    const id = legacy(old, '2026-01-04T23:59:59.000Z', 'restart the host');
+    assert.equal(h.freshRest(h.staff(B.w).id)!.category, category);
+    assert.equal(restOf(h.staff(B.w), 'stopped', waitInputs(h))!.category, category);
+    assert.equal(h.db.get<{ category: string }>('SELECT category FROM rest_notes WHERE id=?', id)!.category, old);
+  }
+  legacy('other', '2026-01-05T00:00:00.000Z', 'restart the host');
+  legacy('other', '2026-01-12T00:00:00.000Z', 'restart the host');
+  const stats = h.stoppages();
+  assert.equal(stats.weekly.find(w => w.week === '2025-12-29')!.counts.find(c => c.category === 'waiting')!.count, 3);
+  assert.equal(stats.weekly.find(w => w.week === '2026-01-05')!.counts.find(c => c.category === 'other')!.count, 1);
+  assert.equal(stats.weekly.find(w => w.week === '2026-01-12')!.counts.find(c => c.category === 'other')!.count, 1);
+  assert.deepEqual(stats.otherReasons.find(r => r.reason === 'restart the host'), { reason: 'restart the host', week: 0, total: 4 });
+  assert.equal(stats.counts.find(c => c.category === 'waiting')!.total, 5);
   ok('rest notes: categories, blocked needs a reason and who can resolve it and blocks the own ticket, freshness by turns, stoppage counts');
 
   // Part 3: the nudge sweep
@@ -971,7 +996,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   idle(C.sid, 6, 4); nudge();
   assert.equal(events('staff.silent', C.sid) + events('staff.nudged', C.sid), 2, 'told once; no more nudges until a rest note');
   assert.ok(JSON.parse(morgan('stoppages')).silent.some((x: any) => x.who === '@' + C.w));
-  C.call('rest_note', { category: 'waiting-on-agent', on: '@morgan', reason: 'needs the target chunk size' });
+  C.call('rest_note', { category: 'waiting', on: '@morgan', reason: 'needs the target chunk size' });
   assert.ok(!JSON.parse(morgan('stoppages')).silent.some((x: any) => x.who === '@' + C.w), 'a rest note clears the silent flag');
   idle(C.sid, 6, 5); nudge();
   assert.equal(events('staff.nudged', C.sid), 1, 'a fresh rest note holds the nudge off');
@@ -1012,7 +1037,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
     assert.equal(events('staff.nudged', X.sid), 0);
     return X;
   };
-  race('Race: fresh note', X => X.call('rest_note', { category: 'done-for-now' }));
+  race('Race: fresh note', X => X.call('rest_note', { category: 'done' }));
   const RP = race('Race: paused', X => manu('staff_pause', { handle: X.w }));
   race('Race: queued prompt', X => h.queuePrompt(h.staff(X.w).id, 'go on'));
   race('Race: work notice', X => morgan('conv_open', { members: [X.w], message: 'one more thing' }));

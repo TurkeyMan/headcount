@@ -1012,6 +1012,7 @@ async function viewStoppages() {
   const table = (head, rows) => el('table', { class: 'stoptable' }, el('tr', {}, head.map(h => el('th', {}, h))), rows);
   const draw = async () => {
     const d = await api('stoppages');
+    main.querySelector('.top .meta').textContent = 'Categories: ' + d.categories.map(c => c.category + ' (' + c.help + ')').join('; ') + '. Keep the set small; add categories only when weekly counts and recurring other reasons justify them.';
     body.replaceChildren(
       el('h2', {}, 'Blocked tickets'), d.blocked.length ? table(['Ticket', 'Blocked by', 'Can resolve', 'Assignee', 'Owner', 'Since'], d.blocked.map(b => el('tr', {},
         el('td', {}, ticketRef(b.ticket, b.short, b.title, true)), el('td', {}, b.reason ? linkify(b.reason) : el('span', { class: 'muted' }, b.now || 'no reason recorded')),
@@ -1020,8 +1021,12 @@ async function viewStoppages() {
       el('h2', {}, 'Silent after a nudge'), d.silent.length ? table(['Agent', 'Ticket', 'Owner told', 'Since'], d.silent.map(x => el('tr', {},
         el('td', {}, el('a', { href: hrefFor(x.who) }, x.who)), el('td', {}, x.ticket ? ticketRef(x.ticket, x.short, x.title, true) : '—'),
         el('td', {}, x.owner ? el('a', { href: hrefFor(x.owner) }, x.owner) : 'their manager'), el('td', { class: 'muted' }, ago(x.since))))) : el('div', { class: 'empty' }, 'Every idle worker has said why.'),
-      el('h2', {}, 'Why agents stop'), el('div', { class: 'meta', style: 'margin-bottom:6px' }, `Nudges: ${d.nudges.week} this week, ${d.nudges.total} in all · silent after a nudge: ${d.silents.week} this week, ${d.silents.total} in all`),
-      d.counts.length ? table(['Reason', 'Last 7 days', 'All time'], d.counts.map(c => el('tr', {}, el('td', {}, c.category), el('td', {}, String(c.week ?? 0)), el('td', {}, String(c.total))))) : el('div', { class: 'empty' }, 'No rest notes yet.'));
+      el('h2', {}, 'Why agents stop'), el('div', { class: 'meta', style: 'margin-bottom:6px' }, `Nudges: ${d.nudges.week} in last 7 days, ${d.nudges.total} in all · silent after a nudge: ${d.silents.week} in last 7 days, ${d.silents.total} in all`),
+      d.counts.length ? table(['Reason', 'Last 7 days', 'All time'], d.counts.map(c => el('tr', {}, el('td', {}, c.category), el('td', {}, String(c.week ?? 0)), el('td', {}, String(c.total))))) : el('div', { class: 'empty' }, 'No rest notes yet.'),
+      el('h2', {}, 'Usage per week (Monday UTC)'),
+      d.weekly.length ? table(['Week starting', ...d.categories.map(c => c.category)], d.weekly.map(w => el('tr', {}, el('td', {}, w.week), ...w.counts.map(c => el('td', {}, String(c.count)))))) : el('div', { class: 'empty' }, 'No weekly usage yet.'),
+      el('h2', {}, 'Other reasons'), el('div', { class: 'meta' }, 'Repeated reasons are candidates for a new category. Historical retired categories count as other.'),
+      d.otherReasons.length ? table(['Reason', 'Last 7 days', 'All time'], d.otherReasons.map(r => el('tr', {}, el('td', {}, r.reason), el('td', {}, String(r.week)), el('td', {}, String(r.total))))) : el('div', { class: 'empty' }, 'No other reasons recorded.'));
   };
   await draw(); every(draw, 5000);
 }

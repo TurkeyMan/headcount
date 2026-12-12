@@ -291,11 +291,11 @@ tool('ask_assistance', 'Ask a human to do something only they can: arrange a phy
 }, (c, a) => c.h.askAssistance({ by: c.staffId, to: a.to, working_on: a.working_on, summary: a.summary, instructions: a.instructions, outcomes: a.outcomes, refs: a.refs, ticket_id: a.ticket ? parseId(a.ticket) : undefined, session_id: c.sessionId }));
 tool('rest_note', `Before ending a turn with work still open, record why you are stopping. It shows on your waiting card until you next work, and it stops the host nudging you. Categories: ${Object.entries(REST_CATEGORIES).map(([k, v]) => `${k} (${v.help})`).join('; ')}.`, {
   category: z.enum(Object.keys(REST_CATEGORIES) as [string, ...string[]]),
-  reason: z.string().optional().describe('One line: why. Required for blocked, needs-human, needs-restart and other'),
-  on: z.string().optional().describe('Who or what you wait on: @handle, D-n, T-n or C-n. For blocked, who can resolve it (@handle)'),
+  reason: z.string().optional().describe('One line: why. Required for blocked, needs-human and other'),
+  on: z.string().optional().describe('Who or what you wait on: @handle, D-n, T-n or C-n. Required for waiting (@handle, review T-n or decision D-n); for blocked, who can resolve it (@handle)'),
   ticket: id('Which of your tickets this is about, if you are assigned several; default your session\'s ticket').optional(),
 }, (c, a) => c.h.restNote({ by: c.staffId, session_id: c.sessionId, category: a.category, reason: a.reason, on: a.on, ticket_id: a.ticket ? parseId(a.ticket) : undefined }));
-tool('stoppages', 'Where work is stopped: blocked tickets with the reason and who can resolve it, agents idle with no reason after a nudge, and counts of stoppage reasons (rest notes) over the last week and all time.', {}, c => c.h.stoppages());
+tool('stoppages', 'Where work is stopped: blocked tickets with the reason and who can resolve it, agents idle with no reason after a nudge, and counts of stoppage reasons (rest notes) over the last 7 days, each Monday UTC week and all time, plus other reasons to assess future categories.', {}, c => c.h.stoppages());
 tool('decision_answer', 'Answer a decision or assistance request someone asked of you (D-n): pick one of its options or outcomes by letter, write your own answer (e.g. why you could not), or both. The asker is notified at once.', {
   request: z.string().describe('D-n'), choice: z.string().optional().describe('Option letter: a, b, c or d'), answer: z.string().optional().describe('Your own answer, or a qualification of the option picked'),
 }, (c, a) => c.h.answerDecision({ by: c.staffId, id: parseId(a.request), choice: a.choice, answer: a.answer }));
