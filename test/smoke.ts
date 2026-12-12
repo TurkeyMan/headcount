@@ -387,10 +387,15 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   assert.ok(isLimitError("Claude Code returned an error result: You've hit your 5-hour limit · resets 9:50am (Australia/Brisbane)"));
   assert.ok(isLimitError('You have reached your usage limit for this period') && !isLimitError('Stream closed') && !isLimitError('aborted by host'));
   const base = { prompt: 'queued meanwhile', error: null, sdk_session_id: 'x', end_requested: 0, turns: 3 };
-  const d = afterTurn({ error: "You've hit your 5-hour limit", limited: { reason: '5-hour limit' } }, base, 80);
+  const d = afterTurn({ error: "You've hit your 5-hour limit", limited: { reason: '5-hour limit' } }, base);
   assert.equal(d.kind, 'limited'); assert.equal(d.status, 'queued'); assert.equal(d.error, null, 'not counted as a session error');
   assert.ok(d.prompt!.startsWith(LIMIT_RESUME) && d.prompt!.endsWith('queued meanwhile'), 'what was waiting is kept');
-  assert.equal(afterTurn({ error: "You've hit your 5-hour limit", limited: { reason: 'x' } }, { ...base, error: 'earlier' }, 80).kind, 'limited', 'even after an earlier error');
+  assert.equal(afterTurn({ error: "You've hit your 5-hour limit", limited: { reason: 'x' } }, { ...base, error: 'earlier' }).kind, 'limited', 'even after an earlier error');
+  // no turn cap (C-14, T-54): a long session goes idle or carries on, and a runtime error still gets its one retry
+  const long = { ...base, turns: 500 };   // turns is no longer read: kept to show the count does not matter
+  assert.equal(afterTurn({}, long).kind, 'idle'); assert.equal(afterTurn({}, long).status, 'queued', 'what was waiting still runs');
+  assert.equal(afterTurn({}, { ...long, prompt: null }).status, 'idle');
+  assert.equal(afterTurn({ error: 'Stream closed' }, long).kind, 'retry', 'a long session is resumed after an error, not failed');
   // a paused account holds its queued sessions; the pause survives a usage reading and lifts itself at the reset time
   // only one queued session and no pending notices, so the tick below can start nothing real
   h.db.run(`UPDATE sessions SET status='done' WHERE status IN ('queued','running')`);
@@ -665,7 +670,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   host['runClaude'] = async () => ({ error: 'aborted by host' });
   await host.runTurn(sid);
   assert.equal(h.session(sid).prompt, PAUSE_RESUME, 'a resumable session resumes on the pause prompt alone');
-  assert.equal(afterTurn({ error: 'aborted by host' }, { prompt: null, error: null, sdk_session_id: 'x', end_requested: 0, turns: 1 }, 80).prompt!.startsWith('Your last turn was interrupted when the host stopped'), true, 'a plain host stop keeps its own prompt');
+  assert.equal(afterTurn({ error: 'aborted by host' }, { prompt: null, error: null, sdk_session_id: 'x', end_requested: 0 }).prompt!.startsWith('Your last turn was interrupted when the host stopped'), true, 'a plain host stop keeps its own prompt');
   // resume: the session starts again and the manager hears of it, quietly
   host['runTurn'] = (async (id: number) => { started.push(id); }) as typeof host.runTurn;
   host.tick();

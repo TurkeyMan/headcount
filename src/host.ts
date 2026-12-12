@@ -93,7 +93,7 @@ export function buildSystemPrompt(h: Harness, session: Session): string {
   return out.join('\n\n');
 }
 
-export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; maxTurnsPerSession?: number; usageEveryMs?: number; idleSweepMs?: number; log?: (line: string) => void };
+export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number; idleSweepMs?: number; log?: (line: string) => void };
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
 type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
@@ -167,15 +167,16 @@ export const deliveryText = (notices: Pending[], midTurn: boolean, sessionId: nu
 };
 
 /** What a finished turn does to its session. */
-export type Decision = { kind: 'requeue' | 'limited' | 'retry' | 'fail' | 'finish' | 'cap' | 'idle'; status: 'queued' | 'failed' | 'done' | 'idle'; prompt: string | null; error: string | null };
+export type Decision = { kind: 'requeue' | 'limited' | 'retry' | 'fail' | 'finish' | 'idle'; status: 'queued' | 'failed' | 'done' | 'idle'; prompt: string | null; error: string | null };
 
 /**
  * Decide, without side effects, what a finished turn does to its session (`s` as read after the turn: prompt holds what was queued meanwhile).
  * Order: host abort → requeue; runtime error on a resumable session not yet retried → one retry; other error → fail;
- * session_end asked → finish; turn cap → fail; else idle, or queued if something is waiting.
+ * session_end asked → finish; else idle, or queued if something is waiting. There is no turn cap (C-14, T-54): a session runs
+ * as long as its work does, and the runtime compacts its context when it grows.
  * Steered messages the turn never answered go ahead of anything queued since (they arrived earlier), unless already there (T-33).
  */
-export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 'sdk_session_id' | 'end_requested' | 'turns'>, maxTurns: number): Decision {
+export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 'sdk_session_id' | 'end_requested'>): Decision {
   const { error } = out;
   // No de-duplication: nothing writes unanswered steers before this decision (one UPDATE applies it), and the catch re-applies
   // the same Decision, so equal text in s.prompt is a distinct input (e.g. a refused steer with the same notices), not this one.
@@ -186,12 +187,11 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
   // A usage limit is the account's state, not the session's: the session waits in the queue until the account's reset, then carries on.
   if (out.limited)
     return { kind: 'limited', status: 'queued', error: s.error, prompt: [LIMIT_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
-  if (error && out.retryable !== false && s.sdk_session_id && !s.error && !s.end_requested && s.turns + 1 < maxTurns)
+  if (error && out.retryable !== false && s.sdk_session_id && !s.error && !s.end_requested)
     // s.error stays set until a turn succeeds, so a second error in a row fails the session
     return { kind: 'retry', status: 'queued', error, prompt: `Your last turn ended with an error in the runtime (${error}). Your session was resumed. Check where your ticket and conversations stand, then carry on.` + (prompt ? `\n\n${prompt}` : '') };
   if (error) return { kind: 'fail', status: 'failed', error, prompt };
   if (s.end_requested) return { kind: 'finish', status: 'done', error: s.error, prompt };
-  if (s.turns + 1 >= maxTurns) return { kind: 'cap', status: 'failed', error: 'turn limit reached', prompt };
   return { kind: 'idle', status: prompt ? 'queued' : 'idle', error: null, prompt };
 }
 
@@ -225,7 +225,7 @@ export class Host {
 
   constructor(h: Harness, opts: HostOptions = {}) {
     this.h = h;
-    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, maxTurnsPerSession: 80, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, log: line => console.log(line), ...opts };
+    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, log: line => console.log(line), ...opts };
     // logging is diagnostics: a failing logger must never leave a session half-handled (T-33 review)
     const log = this.opts.log;
     this.opts.log = line => { try { log(line); } catch { /* not fatal */ } };
@@ -497,7 +497,7 @@ export class Host {
     try {
       const { unanswered = [] } = out;
       s = h.session(sessionId);
-      decision = afterTurn(out, s, this.opts.maxTurnsPerSession);
+      decision = afterTurn(out, s);
       const { kind, status, prompt: next, error } = decision;
       const nextConvs = convsFor(decision, s);
       h.db.run(`UPDATE sessions SET status=?, prompt=?, prompt_convs=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
@@ -525,9 +525,6 @@ export class Host {
       } else if (kind === 'finish') {
         this.finish(h.session(sessionId));
         this.opts.log(`${tag} ended: ${s.summary ?? ''}`);
-      } else if (kind === 'cap') {
-        h.emit({ type: 'session.failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: managers,
-          summary: `S-${sessionId} (@${me.handle}) was stopped after ${s.turns + 1} turns; it may be stuck in a loop.` });
       } else if (kind === 'idle') this.opts.log(`${tag} ${status}${cost ? ` ($${cost.toFixed(3)})` : ''}`);
     } catch (e) {
       this.opts.log(`${tag} bookkeeping after the turn failed: ${(e as Error).stack}`);
@@ -536,7 +533,7 @@ export class Host {
       try {
         const cur = h.session(sessionId);
         if (cur.status === 'running') {
-          const d = decision ?? afterTurn({ ...out, error: out.error ?? 'bookkeeping after the turn failed', retryable: false }, cur, this.opts.maxTurnsPerSession);
+          const d = decision ?? afterTurn({ ...out, error: out.error ?? 'bookkeeping after the turn failed', retryable: false }, cur);
           h.db.run(`UPDATE sessions SET status=?, prompt=?, prompt_convs=?, error=?, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
             d.status, d.prompt, JSON.stringify(convsFor(d, cur)), d.error, d.status, now(), sessionId);
         }
