@@ -648,7 +648,7 @@ async function openModelDialog(d) {
     if (!dialog.open) return;
     session = fresh.active;
     if (!session) { status.textContent = 'This agent no longer has a live session. Close and refresh its details.'; cancel.textContent = 'Close'; return; }
-    description.textContent = `Current session ${session.session}: ${session.model || 'model unreported'} (${session.provider}${session.account ? ', ' + session.account : ''}). Session identity is retained. Settings control future session defaults.`;
+    description.textContent = `Current session ${session.session}: ${session.model || 'model unreported'} (${session.provider}${session.account ? ', ' + session.account : ''}). Agent identity is retained. Settings control future session defaults.`;
     const switching = fresh.sessions.find(s => s.id === session.session)?.switching;
     if (switching?.pending || switching?.handover) {
       status.textContent = switching.handover ? 'A handover is already waiting for this agent’s brief.' : 'A model swap is already queued for the next turn.';
