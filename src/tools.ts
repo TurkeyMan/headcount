@@ -335,7 +335,12 @@ tool('vault_fetch', 'Copy a vault item into your home directory to use it.', { i
   cpSync(src, dest, { recursive: true });
   return `Copied to ${relative(c.home, dest)}`;
 });
-tool('sessions_list', 'Agent sessions and their state (queued, running, idle, done, failed).', { active_only: z.boolean().optional() }, (c, a) => c.h.listSessions(a));
+tool('sessions_list', 'Agent sessions and their state (queued, running, idle, done, failed), newest ID first. Default returns at most 30 rows, not the whole population. Page with before_id set to the last returned S-n, until an empty page. Concurrent state changes can alter active_only membership; this is not a snapshot. Use sessions_summary for full durable-state counts.', {
+  active_only: z.boolean().optional(),
+  limit: z.number().int().min(1).max(200).optional().describe('Page size, default 30; maximum 200.'),
+  before_id: z.union([z.number().int().positive().max(Number.MAX_SAFE_INTEGER), z.string().regex(/^S-[1-9]\d*$/)]).optional().describe('Exclusive session ID cursor from the last row of the previous page.'),
+}, (c, a) => c.h.listSessions({ ...a, before_id: a.before_id === undefined ? undefined : parseId(a.before_id) }));
+tool('sessions_summary', 'Full-population durable database session counts, independent of the sessions_list page limit. Does not observe host capacity, runnable queues, account holds, process liveness or why work is idle. Same organisation-wide visibility as sessions_list; no prompts, tokens or credentials.', {}, c => c.h.sessionsSummary());
 tool('session_end', 'End your session for good: you have finished (or been told to stop) and have nothing to wait for. Before calling it: any ticket you work is done or cancelled (not merely in "review": a worker in review stays idle to answer the reviewer; with no ticket, or when told to stop, end once the work is delivered), anything worth keeping is in the vault or a granted workdir, and lasting knowledge is in the KB. If you are only waiting on someone, do not call this; just finish your turn and you will be woken when a notice arrives.', {
   summary: z.string().describe('What you did and where the outcome is, for your manager'), keep_home: z.boolean().optional().describe('Leave the home directory on disk for inspection'),
 }, (c, a) => {

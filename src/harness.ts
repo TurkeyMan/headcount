@@ -1823,11 +1823,29 @@ export class Harness {
     });
   }
 
-  listSessions(opts: { active_only?: boolean; limit?: number } = {}) {
+  listSessions(opts: { active_only?: boolean; limit?: number; before_id?: number } = {}) {
+    const limit = opts.limit ?? 30;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) fail('Session limit must be an integer from 1 to 200.');
+    if (opts.before_id !== undefined && (!Number.isSafeInteger(opts.before_id) || opts.before_id < 1)) fail('Session cursor must be a positive safe integer.');
+    const where: string[] = [], params: number[] = [];
+    if (opts.active_only) where.push(`x.status IN ('queued','running','idle')`);
+    if (opts.before_id !== undefined) { where.push('x.id < ?'); params.push(opts.before_id); }
     return this.db.all<any>(
       `SELECT x.id, '@'||s.handle AS staff, x.status, x.ticket_id, x.turns, round(x.cost_usd,3) AS cost_usd, x.updated_at, x.summary, x.error
-       FROM sessions x JOIN staff s ON s.id=x.staff_id ${opts.active_only ? `WHERE x.status IN ('queued','running','idle')` : ''}
-       ORDER BY x.id DESC LIMIT ?`, opts.limit ?? 30).map(r => ({ ...r, id: `S-${r.id}`, ticket_id: r.ticket_id ? `T-${r.ticket_id}` : null }));
+       FROM sessions x JOIN staff s ON s.id=x.staff_id ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+       ORDER BY x.id DESC LIMIT ?`, ...params, limit).map(r => ({ ...r, id: `S-${r.id}`, ticket_id: r.ticket_id ? `T-${r.ticket_id}` : null }));
+  }
+
+  /** One statement over all durable records, independent of list pagination. */
+  sessionsSummary() {
+    const counts = { queued: 0, running: 0, idle: 0, done: 0, failed: 0 } as Record<string, number>;
+    let total = 0;
+    for (const row of this.db.all<{ status: string; n: number }>('SELECT status, COUNT(*) n FROM sessions GROUP BY status')) {
+      counts[row.status] = row.n;
+      total += row.n;
+    }
+    return { source: 'durable_database', sampled_at: now(), total, active: counts.queued + counts.running + counts.idle, counts,
+      limits: 'Session records only: not observed host capacity, in-memory running turns, runnable queue, account holds, process liveness or reasons for idle work. Counts include paused and retired staff; state can change between calls.' };
   }
 
   // ───────────────────────────── review affinity (T-36, D-4, design C-9 / C-35) ─────────────────────────────
