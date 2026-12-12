@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
+import { requestRestart } from './host-control.ts';
 
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
 export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean };
@@ -18,6 +19,10 @@ const tool = <S extends z.ZodRawShape>(name: string, description: string, shape:
   defs.push({ name, description, shape, run: run as ToolDef['run'] });
 const requireManager = (c: Ctx) => { if (!c.h.canManage(c.h.staff(c.staffId))) throw new HarnessError('Your position does not carry management rights for this. Ask your manager.'); };
 const inside = (root: string, p: string) => { const r = relative(root, p); return !r.startsWith('..') && !isAbsolute(r); };
+
+tool('host_restart', 'Gracefully restart the host. Active sessions resume; idle sessions stay idle. Requires management rights. dry_run defaults to true and lists turns that would be interrupted and sessions already queued.', {
+  dry_run: z.boolean().optional(),
+}, (c, a) => { requireManager(c); return requestRestart(c.h, c.staffId, a.dry_run ?? true); });
 
 // ── images posted with a message (T-22) ──
 /** What a tool returns to show the caller an image: MCP image content for agents, a text line for the CLI and web. */

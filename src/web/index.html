@@ -395,6 +395,14 @@ function renderSide() {
   document.getElementById('whoami').textContent = 'signed in as @' + S.me;
   document.getElementById('hoststate').replaceChildren(S.host === false ? el('div', { class: 'offline', title: 'This page only shows and records. Agents run when the host process is running: start the harness with `harness serve`.' },
     el('strong', {}, 'Agents are not running. '), `Messages are recorded${S.waiting_on_host ? `; ${S.waiting_on_host} waiting to be delivered` : ''}. Start the harness with `, el('code', {}, 'harness serve'), '.') : '');
+  if (S.host && S.can_restart) document.getElementById('hoststate').append(el('button', { onclick: async () => {
+    try {
+      const plan = await tool('host_restart', { dry_run: true });
+      const list = plan.interrupted.map(s => 'S-' + s.id + ' @' + s.handle).join(', ') || 'none';
+      if (!confirm('Restart the host? Active turns: ' + list + '. Queued sessions: ' + plan.queued.length + '. Active work will resume.')) return;
+      await tool('host_restart', { dry_run: false });
+    } catch (e) { alert(e.message); }
+  } }, 'Restart host'));
   const link = (hash, label, extra) => el('a', { href: '#/' + hash, class: section === hash ? 'on' : '' }, label, extra);
   document.getElementById('nav').replaceChildren(...[
     link('inbox', 'Inbox', S.unread ? el('span', { class: 'badge' }, S.unread) : null), link('conversations', 'Conversations'),

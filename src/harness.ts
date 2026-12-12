@@ -23,7 +23,7 @@ export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
-  usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null;
+  usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null; active_prompt: string | null;
 };
 /** What one turn spent (T-41). null = the runtime did not report it. tokens_in excludes cache reads and writes. */
 export type Spend = { cost_usd: number | null; tokens_in: number | null; tokens_out: number | null; cache_read: number | null; cache_write: number | null };
@@ -676,11 +676,13 @@ export class Harness {
   }
 
   /** Host side: collect a staff member's undelivered notices and mark them delivered and read. */
-  takeNotices(staffId: number): { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number }[] {
+  takeNotices(staffId: number, claimSession?: number): { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number }[] {
     return this.db.tx(() => {
       const rows = this.db.all<any>(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id FROM notices n JOIN events e ON e.id=n.event_id
-        WHERE n.staff_id=? AND n.delivered_at IS NULL ORDER BY n.urgent DESC, n.id`, staffId);
-      this.db.run('UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=? AND delivered_at IS NULL', now(), now(), staffId);
+        WHERE n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL ORDER BY n.urgent DESC, n.id`, staffId);
+      if (claimSession != null)
+        this.db.run('UPDATE notices SET claimed_session=? WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', claimSession, staffId);
+      else this.db.run('UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', now(), now(), staffId);
       return rows;
     });
   }

@@ -1,8 +1,9 @@
 // Human entry point. Humans are staff: every harness tool is available here as
 //   harness <tool> key=value ...        (run `harness tools` to list them)
 // plus a few shortcuts and the `daemon` command that hosts agent sessions.
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
+import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { DATA_DIR } from './db.ts';
 import { Harness, HarnessError, parseId } from './harness.ts';
@@ -83,6 +84,7 @@ const HELP = `harness — agent cooperation harness
 
   init [--me handle] [--name "Your Name"]   create the database with a starter org
   serve [--port 4780] [--max N]             host agent sessions AND the web UI in one process (the usual way to run)
+  restart [--dry-run]                       gracefully restart the running host (manager only)
   daemon [--max N]                          host agent sessions only
   web [--port 4780]                         web UI only (when a daemon is already running elsewhere)
 
@@ -106,30 +108,49 @@ async function main() {
   switch (cmd) {
     case 'help': case '--help': case '-h': console.log(HELP); break;
     case 'init': init(); break;
-    case 'daemon': {
-      const { Host } = await import('./host.ts');
-      const host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4) });
-      host.start();
-      console.log(`[host] running; data in ${DATA_DIR}. Ctrl+C to stop.`);
-      process.on('SIGINT', () => { void host.stop().then(() => process.exit(0)); });
-      await new Promise(() => {});
-      break;
-    }
-    case 'serve': case 'web': {
-      const { startWeb } = await import('./web.ts');
-      const port = Number(flag('port') ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
-      if (cmd === 'serve') {
+    case 'restart': call('host_restart', { dry_run: rest.includes('--dry-run') }); break;
+    case 'daemon': case 'serve': case 'web': {
+      let host: import('./host.ts').Host | undefined;
+      let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
+      let stopping = false;
+      const shutdown = async (restart = false) => {
+        if (stopping) return;
+        stopping = true;
+        try {
+          const closed = web?.close();
+          await host?.stop(500, 20_000, closed ? [closed] : []);
+          await closed;
+          if (!host) h.db.get('PRAGMA wal_checkpoint(TRUNCATE)');
+          h.db.raw.close();
+          if (restart) {
+            // Old scheduler and listener have stopped before the replacement starts.
+            const fd = openSync(join(DATA_DIR, 'host.log'), 'a');
+            try {
+              const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {
+                env: { ...process.env, HARNESS_HOME: DATA_DIR }, cwd: process.cwd(),
+                detached: true, windowsHide: true, stdio: ['ignore', fd, fd],
+              });
+              await new Promise<void>((ok, bad) => { child.once('spawn', ok); child.once('error', bad); });
+              child.unref();
+            } finally { closeSync(fd); }
+          }
+          process.exit(0);
+        } catch (e) { console.error('[host] shutdown failed:', e); process.exit(1); }
+      };
+      if (cmd !== 'web') {
         const { Host } = await import('./host.ts');
-        const host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4) });
+        host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4), onRestart: () => { void shutdown(true); } });
         host.start();
-        // one failed session or request must not take every other session down with it
-        process.on('uncaughtException', e => console.error('[host] uncaught error, carrying on:', e));
-        process.on('unhandledRejection', e => console.error('[host] unhandled rejection, carrying on:', e));
-        process.on('SIGINT', () => { void host.stop().then(() => process.exit(0)); });
-        console.log('[host] running agent sessions');
+        console.log(`[host] running; data in ${DATA_DIR}. Ctrl+C to stop.`);
       }
-      const web = startWeb(h, { me: who, port });
-      console.log(`[web] ${web.url}  (acting as @${who}, loopback only)`);
+      if (cmd !== 'daemon') {
+        const { startWeb } = await import('./web.ts');
+        const port = Number(flag('port') ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
+        web = startWeb(h, { me: who, port });
+        console.log(`[web] ${web.url} (acting as @${who}, loopback only)`);
+      }
+      process.on('SIGINT', () => { void shutdown(); });
+      process.on('SIGTERM', () => { void shutdown(); });
       await new Promise(() => {});
       break;
     }

@@ -1,7 +1,7 @@
 // Session host: runs agent sessions in Claude Code or Codex, gives each one the harness tools bound to
 // its identity, confines it to a home directory, and wakes it when notices arrive.
 import { randomBytes, randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -13,6 +13,7 @@ import type { Account, Position, Session, Spend, Staff } from './harness.ts';
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
+import { restartFile } from './host-control.ts';
 
 const inside = (root: string, p: string) => { const r = relative(resolve(root), resolve(p)); return !r.startsWith('..') && !isAbsolute(r); };
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -97,14 +98,14 @@ export function buildSystemPrompt(h: Harness, session: Session): string {
   return out.join('\n\n');
 }
 
-export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number; idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void };
+export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number; idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void; onRestart?: () => void };
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
 type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
 type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
-type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; limited?: { until?: string; reason: string }; paused?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
+type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
 
 /** A runtime's running totals for a whole session (T-41). Token fields are absent when the runtime gave none. */
 export type Totals = { cost: number; in?: number; out?: number; cache_read?: number; cache_write?: number };
@@ -187,7 +188,7 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
   const prompt = [...(out.unanswered ?? []), ...(s.prompt ? [s.prompt] : [])].join('\n\n') || null;
   if (error === 'aborted by host')
     return { kind: 'requeue', status: 'queued', error: s.error,
-      prompt: out.paused ? [PAUSE_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') : prompt ?? 'Your last turn was interrupted when the host stopped. Check where things stand, then carry on.' };
+      prompt: out.paused || out.restarting ? [out.paused ? PAUSE_RESUME : RESTART_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') : prompt ?? 'Your last turn was interrupted when the host stopped. Check where things stand, then carry on.' };
   // A usage limit is the account's state, not the session's: the session waits in the queue until the account's reset, then carries on.
   if (out.limited)
     return { kind: 'limited', status: 'queued', error: s.error, prompt: [LIMIT_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
@@ -215,11 +216,13 @@ export const LIMIT_RESUME = 'Your last turn was cut off when the account reached
 /** Does this runtime error mean the account is out of usage, rather than something wrong with the session? */
 export const isLimitError = (error: string | undefined) => !!error && /hit your .{0,40}limit|usage limit|rate[ _-]?limit|limit reached|out of (extra )?usage|usageLimitExceeded|too many requests|\b429\b/i.test(error);
 
+export const RESTART_RESUME = 'The host restarted while you were mid-turn. Check where your ticket and conversations stand, then carry on.';
+
 export class Host {
   h: Harness;
   private running = new Map<number, Live>();
   private timer?: ReturnType<typeof setInterval>;
-  private opts: Required<HostOptions>;
+  private opts: Required<Omit<HostOptions, 'onRestart'>> & Pick<HostOptions, 'onRestart'>;
   private usageDue = 0;
   private clockDue = 0;
   /** Per running session: the conversations whose notices the turn in progress handles (its prompt plus what was steered in). */
@@ -227,6 +230,26 @@ export class Host {
   private beatAt = 0;
   /** Sessions whose turn this host is stopping for a "Pause now" (T-43). */
   private pausing = new Set<number>();
+  private stopping = false;
+  private stopTask?: Promise<void>;
+  private tasks = new Set<Promise<void>>();
+  private deliveries = new Map<number, Set<Promise<void>>>();
+  private background = new Set<Promise<unknown>>();
+  private claudeQuery = query;   // SDK boundary, replaceable by model-free event-stream fixtures
+
+  private track(p: Promise<unknown>) {
+    this.background.add(p);
+    void p.finally(() => this.background.delete(p)).catch(() => {});
+  }
+
+  private acknowledge(ids: number[]) {
+    for (const id of ids) this.h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE id=?', now(), now(), id);
+  }
+
+  private marker(clean: boolean) {
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(join(DATA_DIR, 'host.alive'), JSON.stringify({ pid: process.pid, at: now(), running: this.running.size, clean, restartable: !!this.opts.onRestart }));
+  }
 
   constructor(h: Harness, opts: HostOptions = {}) {
     this.h = h;
@@ -239,24 +262,71 @@ export class Host {
   get busy() { return this.running.size; }
 
   start() {
-    // sessions that were mid-turn when a previous host died are resumed
-    for (const s of this.h.db.all<Session>(`SELECT * FROM sessions WHERE status='running'`))
-      this.h.db.run(`UPDATE sessions SET status='queued', prompt=?, updated_at=? WHERE id=?`,
-        'The host restarted while you were mid-turn. Check where your ticket and conversations stand, then carry on.' + (s.prompt ? `\n\n${s.prompt}` : ''), now(), s.id);
+    if (this.timer || this.tasks.size) throw new Error('Host already started or still draining');
+    this.stopping = false;
+    this.stopTask = undefined;
+    let clean = false;
+    try { clean = JSON.parse(readFileSync(join(DATA_DIR, 'host.alive'), 'utf8')).clean === true; } catch { /* first or unclean start */ }
+    this.opts.log(`[host] previous exit: ${clean ? 'clean' : 'unclean or first start'}`);
+    this.h.db.tx(() => {
+      for (const s of this.h.db.all<Session>(`SELECT * FROM sessions WHERE status='running'`)) {
+        const active: { text: string; convs: number[] } | null = s.active_prompt ? JSON.parse(s.active_prompt) : null;
+        const prompt = [s.pause_now ? PAUSE_RESUME : RESTART_RESUME, active?.text, s.prompt].filter(Boolean).join('\n\n');
+        const convs = [...new Set([...(active?.convs ?? []), ...JSON.parse(s.prompt_convs || '[]')])];
+        this.h.db.run(`UPDATE sessions SET status='queued', prompt=?, prompt_convs=?, active_prompt=NULL, pause_now=0, updated_at=? WHERE id=?`, prompt, JSON.stringify(convs), now(), s.id);
+      }
+      // All previous runtimes are gone: replay only notices whose outcome was not committed.
+      this.h.db.run('UPDATE notices SET claimed_session=NULL WHERE claimed_session IS NOT NULL');
+    });
+    this.marker(false);
     this.timer = setInterval(() => { try { this.tick(); } catch (e) { this.opts.log(`[host] tick failed: ${e}`); } }, this.opts.pollMs);
     this.tick();
   }
 
-  async stop() {
+  stop(graceMs = 500, timeoutMs = 20_000, pending: Promise<unknown>[] = []): Promise<void> {
+    if (this.stopTask) return this.stopTask;
+    this.stopping = true;
+    for (const task of pending) this.track(task);
     if (this.timer) clearInterval(this.timer);
-    for (const live of this.running.values()) live.abort();
-    rmSync(join(DATA_DIR, 'host.alive'), { force: true });
+    this.timer = undefined;
+    this.stopTask = (async () => {
+      const wait = async (ms: number) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const settled = async () => {
+          do { await Promise.all([...this.tasks, ...this.background]); } while (this.tasks.size || this.background.size);
+          return true;
+        };
+        try { return await Promise.race([settled(), new Promise<boolean>(r => { timer = setTimeout(() => r(false), ms); })]); }
+        finally { if (timer) clearTimeout(timer); }
+      };
+      if (!await wait(graceMs)) {
+        for (const live of this.running.values()) live.abort();
+        if (!await wait(timeoutMs)) throw new Error('Host drain timed out; startup will recover unfinished work');
+      }
+      if (this.h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n)
+        throw new Error('Host drain left running sessions; refusing clean marker');
+      const checkpoint = this.h.db.get<{ busy: number }>('PRAGMA wal_checkpoint(TRUNCATE)');
+      if (checkpoint?.busy) throw new Error('WAL checkpoint busy; refusing clean marker');
+      this.marker(true);
+    })();
+    return this.stopTask;
   }
 
   /** One scheduling pass: launch queued sessions, turn pending notices into wake-ups or mid-turn messages, keep usage readings fresh. */
   tick() {
+    if (this.stopping) return;
+    let restart: { pid: number } | undefined;
+    try { restart = JSON.parse(readFileSync(restartFile, 'utf8')); } catch { /* no request */ }
+    if (restart) {
+      rmSync(restartFile, { force: true });
+      if (restart.pid === process.pid && this.opts.onRestart) {
+        this.stopping = true;
+        this.opts.onRestart();
+        return;
+      }
+    }
     // a heartbeat, so the web UI can tell people whether anything is actually running the agents
-    if (Date.now() - this.beatAt > 4000) { this.beatAt = Date.now(); try { writeFileSync(join(DATA_DIR, 'host.alive'), JSON.stringify({ pid: process.pid, at: now(), running: this.running.size })); } catch { /* not fatal */ } }
+    if (Date.now() - this.beatAt > 4000) { this.beatAt = Date.now(); try { this.marker(false); } catch { /* not fatal */ } }
     const cutoff = new Date(Date.now() - this.opts.debounceMs).toISOString();
     // Quiet notices (QUIET_TYPES) never wake anyone on their own: they ride along with the next wake-up, or go as one batch once QUIET_BATCH pile up.
     // LAZY_TYPES never wake anyone and do not count towards a quiet batch.
@@ -265,7 +335,7 @@ export class Host {
     const pending = this.h.db.all<{ staff_id: number; newest: string; urgent: number; loud: number; batch: number }>(
       `SELECT n.staff_id, MAX(n.created_at) AS newest, MAX(n.urgent) AS urgent, SUM(e.type NOT IN (${quiet},${lazy})) AS loud, SUM(e.type IN (${quiet})) AS batch
          FROM notices n JOIN staff s ON s.id=n.staff_id JOIN events e ON e.id=n.event_id
-        WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`);
+        WHERE n.delivered_at IS NULL AND n.claimed_session IS NULL AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`);
     for (const p of pending) {
       if (!p.loud && p.batch < QUIET_BATCH) continue;
       if (p.newest > cutoff && !p.urgent) continue;              // let a burst settle so it arrives as one batch
@@ -274,22 +344,30 @@ export class Host {
       if (live?.status === 'running') {
         const steer = this.running.get(live.id)?.steer;
         if (!steer) continue;                                    // still starting up
-        const notices = this.h.takeNotices(p.staff_id);
+        const notices = this.h.takeNotices(p.staff_id, live.id);
+        const ids = notices.map(n => n.id);
         const text = deliveryText(notices, true, live.id);
-        if (!text) continue;
+        if (!text) { this.acknowledge(ids); continue; }
         this.transcript(live.id, `STEER ${text}`);
         const asPrompt = deliveryText(notices, false, live.id), convs = convsOf(notices);
-        void steer(text, !!p.urgent, asPrompt, convs).catch(() => false).then(ok => {
+        const delivery = steer(text, !!p.urgent, asPrompt, convs).catch(() => false).then(ok => {
           if (ok) for (const c of convs) this.turnConvs.get(live.id)?.add(c);   // the turn in progress handles them: it is charged to them too
-          else this.h.queuePrompt(p.staff_id, asPrompt, { conversations: convs });     // the turn ended first: it becomes the next turn
+          else this.h.db.tx(() => { this.h.queuePrompt(p.staff_id, asPrompt, { conversations: convs }); this.acknowledge(ids); });     // the turn ended first: it becomes the next turn
         });
+        const pending = this.deliveries.get(live.id) ?? new Set<Promise<void>>();
+        pending.add(delivery); this.deliveries.set(live.id, pending);
+        // Keep failures until runTurn awaits the batch: acknowledging a failed queue handoff would lose input.
+        void delivery.catch(e => this.opts.log(`[host] delivery failed: ${e}`));
         continue;
       }
       const standing = this.h.seatsOf(p.staff_id).some(x => x.kind === 'standing');
-      const notices = this.h.takeNotices(p.staff_id);
-      if (!live && !standing) continue;                          // a worker with no session has nobody to wake
-      const text = deliveryText(notices, false, live?.id);       // with no live session, typed text is dropped: it never starts one
-      if (text) this.h.queuePrompt(p.staff_id, text + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
+      // Atomic idle wake-up: notice acknowledgement cannot outlive its queued prompt.
+      this.h.db.tx(() => {
+        const notices = this.h.takeNotices(p.staff_id);
+        if (!live && !standing) return;
+        const text = deliveryText(notices, false, live?.id);
+        if (text) this.h.queuePrompt(p.staff_id, text + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
+      });
     }
     // T-43 "Pause now": stop the running turn; afterTurn requeues it (a host abort, not an error) to carry on when resumed
     for (const { id } of this.h.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status='running' AND pause_now=1`)) {
@@ -322,7 +400,7 @@ export class Host {
     }
     if (Date.now() >= this.usageDue) {
       this.usageDue = Date.now() + this.opts.usageEveryMs;
-      void refreshAccounts(this.h).catch(e => this.opts.log(`[host] usage check failed: ${e}`));
+      this.track(refreshAccounts(this.h).catch(e => this.opts.log(`[host] usage check failed: ${e}`)));
     }
   }
 
@@ -381,10 +459,10 @@ export class Host {
         notify: h.staffList().filter(x => x.kind === 'human' && x.status === 'active').map(x => x.id),
         summary: `The ${a.name} account reached its usage limit (${limited.reason}). Its agents are paused until ${new Date(until).toLocaleString()} and resume by themselves.` });
     }
-    if (!limited.until) void refreshAccount(h, a).then(() => {
+    if (!limited.until) this.track(refreshAccount(h, a).then(() => {
       const u = h.accountView(h.account(a.id)).usage, out = (u?.windows ?? []).filter(w => (w.used_pct ?? 0) >= 99 && w.resets_at && Date.parse(w.resets_at) > Date.now());
       if (out.length) h.pauseAccount(a.id, out.map(w => w.resets_at!).sort().pop()!, limited.reason);
-    }).catch(() => { /* keep the provisional pause */ });
+    }).catch(() => { /* keep the provisional pause */ }));
   }
 
   private usageSoon() { this.usageDue = Math.min(this.usageDue, Date.now() + 60_000); }
@@ -421,7 +499,15 @@ export class Host {
   }
 
   /** Run one turn of a session: deliver its pending prompt and let the agent work until it stops. */
-  async runTurn(sessionId: number): Promise<void> {
+  runTurn(sessionId: number): Promise<void> {
+    if (this.stopping || this.running.has(sessionId)) return Promise.resolve();
+    const task = this.doRunTurn(sessionId);
+    this.tasks.add(task);
+    void task.finally(() => this.tasks.delete(task)).catch(e => this.opts.log(`[host] turn failed: ${e}`));
+    return task;
+  }
+
+  private async doRunTurn(sessionId: number): Promise<void> {
     const h = this.h;
     let aborted = false;
     this.running.set(sessionId, { abort: () => { aborted = true; } });
@@ -443,7 +529,7 @@ export class Host {
     mkdirSync(home, { recursive: true });
     const startConvs: number[] = JSON.parse(s.prompt_convs || '[]');   // read before the UPDATE below clears it (s is re-read after)
     this.turnConvs.set(sessionId, new Set(startConvs));
-    h.db.run(`UPDATE sessions SET status='running', prompt=NULL, prompt_convs='[]', pause_now=0, home_dir=?, updated_at=? WHERE id=?`, home, now(), sessionId);
+    h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', pause_now=0, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: given, convs: startConvs }), home, now(), sessionId);
     // Account, runtime and model are fixed when a session first runs: its transcript lives with that sign-in, so a resume must use the same one.
     if (!s.sdk_session_id) {
       const rt = h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined), account = rt.account ?? h.defaultAccount();
@@ -462,11 +548,16 @@ export class Host {
     } catch (e) {
       out = { error: (e as Error).message };
     }
+    // Complete claim-to-queue transfers before committing this turn's acknowledgements.
+    await Promise.all(this.deliveries.get(sessionId) ?? []);
+    this.deliveries.delete(sessionId);
     this.running.delete(sessionId);
+    const interruptedDuringStop = this.stopping && !!out.error;
+    if (this.stopping && !h.session(sessionId).end_requested) out = { ...out, error: 'aborted by host', restarting: true };
     if (this.pausing.delete(sessionId) && out.error === 'aborted by host') out.paused = true;
     // T-43 review: a host abort (Pause now, host stop) before the runtime established a resumable session would lose what the
     // turn was given, since the prompt was cleared when it started: carry it into the requeue, as the limit branch below does.
-    if (out.error === 'aborted by host' && given && !h.session(sessionId).sdk_session_id) {
+    if (out.error === 'aborted by host' && given && (interruptedDuringStop || !h.session(sessionId).sdk_session_id)) {
       out.unanswered = [given, ...(out.unanswered ?? [])]; out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])];
     }
     const allConvs = [...this.turnConvs.get(sessionId) ?? []];
@@ -510,8 +601,11 @@ export class Host {
       decision = afterTurn(out, s);
       const { kind, status, prompt: next, error } = decision;
       const nextConvs = convsFor(decision, s);
-      h.db.run(`UPDATE sessions SET status=?, prompt=?, prompt_convs=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
-        kind === 'finish' ? 'running' : status, next, JSON.stringify(nextConvs), error, now(), status, now(), sessionId);   // finish() itself closes the session
+      h.db.tx(() => {
+        h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
+          kind === 'finish' ? 'running' : status, next, JSON.stringify(nextConvs), error, now(), status, now(), sessionId);   // finish() itself closes the session
+        this.h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
+      });
       if (unanswered.length) this.transcript(sessionId, `REQUEUED ${unanswered.length} steered message(s) the turn never answered`);
       const managers = h.managersOf(me).map(m => m.id);
       if (kind === 'requeue' && out.paused) {
@@ -544,8 +638,11 @@ export class Host {
         const cur = h.session(sessionId);
         if (cur.status === 'running') {
           const d = decision ?? afterTurn({ ...out, error: out.error ?? 'bookkeeping after the turn failed', retryable: false }, cur);
-          h.db.run(`UPDATE sessions SET status=?, prompt=?, prompt_convs=?, error=?, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
-            d.status, d.prompt, JSON.stringify(convsFor(d, cur)), d.error, d.status, now(), sessionId);
+          h.db.tx(() => {
+            h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, error=?, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
+              d.status, d.prompt, JSON.stringify(convsFor(d, cur)), d.error, d.status, now(), sessionId);
+            h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
+          });
         }
       } catch { /* nothing more to do */ }
     }
@@ -603,7 +700,7 @@ export class Host {
     let error = envError, totals: Totals | undefined;
     try {
       if (error) throw new Error(error);
-      const run = query({
+      const run = this.claudeQuery({
         prompt: input(),
         options: {
           cwd: home,
@@ -729,6 +826,7 @@ export class Host {
     });
     try {
       await srv.init();
+      if (aborted) throw new Error('aborted by host');
       const common = { cwd: home, approvalPolicy: 'never', sandbox: 'workspace-write', developerInstructions: buildSystemPrompt(h, s), model: s.model ?? process.env.HARNESS_CODEX_MODEL ?? undefined };
       if (threadId) await srv.request('thread/resume', { threadId, excludeTurns: true, ...common });
       else {
@@ -738,6 +836,7 @@ export class Host {
         h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', threadId, common.model ?? null, sessionId);
       }
       const extra = this.writable(s).slice(1);
+      if (aborted) throw new Error('aborted by host');
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }],
         ...(extra.length ? { sandboxPolicy: { type: 'workspaceWrite', writableRoots: extra, networkAccess: false } } : {}) })).turn.id;
       await done;

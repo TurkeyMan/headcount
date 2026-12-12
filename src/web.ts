@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DATA_DIR } from './db.ts';
 import { Harness, HarnessError, shortLabel } from './harness.ts';
 import type { EntityRef, Session, Staff, Ticket } from './harness.ts';
+import { hostState } from './host-control.ts';
 import { buildSystemPrompt } from './host.ts';
 import { callTool } from './tools.ts';
 import { refreshAccounts } from './accounts.ts';
@@ -96,7 +97,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
   };
 
   /** Whether a host process is running the agents right now: it leaves a heartbeat every few seconds. */
-  const hostAlive = () => { try { return Date.now() - Date.parse(JSON.parse(readFileSync(join(DATA_DIR, 'host.alive'), 'utf8')).at) < 15_000; } catch { return false; } };
+  const hostAlive = () => { return !!hostState(); };
 
   /** Parse a session's audit log into entries. */
   function sessionLog(id: number, tail: number) {
@@ -113,7 +114,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
 
   const routes: [method: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET', /^\/api\/state$/, () => ({
-      host: hostAlive(), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`)!.n,
+      host: hostAlive(), can_restart: h.canManage(h.staff(meId)), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
       staff: (w => h.staffList(true).map(s => staffRow(s, w)))(waitInputs(h)),
@@ -213,7 +214,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
     }
   });
   server.listen(port, '127.0.0.1');   // loopback only: there is no sign-in
-  return { port, url: `http://127.0.0.1:${port}`, close: () => server.close() };
+  return { port, url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((ok, bad) => { server.close(e => e ? bad(e) : ok()); server.closeIdleConnections(); }) };
 }
 
 
