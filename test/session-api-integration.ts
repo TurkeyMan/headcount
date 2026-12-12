@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+const home = mkdtempSync(join(tmpdir(),'t7-cache-cost-api-'));
+process.env.HARNESS_HOME=home;
+const {Harness}=await import('../src/harness.ts');
+const {startWeb}=await import('../src/web.ts');
+const records=await import('../src/records.ts');
+const h=new Harness();
+h.definePosition({slug:'manager',title:'Manager',can_manage:true});
+h.hire({handle:'tester',kind:'human',position:'manager'});
+h.hire({handle:'agent',kind:'agent',position:'manager'});
+const sid=h.queuePrompt(h.staff('agent').id,'fixture');
+h.db.run("UPDATE sessions SET status='idle',runtime='codex',model='gpt-6.1-sol',sdk_session_id='fixture',prompt=NULL,switch_json=? WHERE id=?",
+  JSON.stringify({pending:{model:'gpt-6-sol'},handover:{model:'gpt-6-astra'},from_session:42,to_session:43}),sid);
+records.appendClaude(sid,'prior-segment',[{type:'user',uuid:'fixture-user',message:{role:'user',content:'Synthetic prior-runtime record'}}]);
+h.recordTurn(h.session(sid),{cost_usd:null,tokens_in:1000000,cache_read:2000000,tokens_out:100000,cache_write:0},[]);
+const port=await new Promise<number>((resolve,reject)=>{
+  const probe=createServer();probe.once('error',reject);probe.listen(0,'127.0.0.1',()=>{
+    const address=probe.address();assert.ok(address&&typeof address!=='string');const value=address.port;probe.close(()=>resolve(value));
+  });
+});
+const web=startWeb(h,{me:'tester',port});
+try {
+  const get=async(path:string)=>{const r=await fetch(web.url+'/api/'+path);assert.equal(r.status,200);return r.json();};
+  const staff=await get('staff/agent'),session=await get(`session/S-${sid}`);
+  assert.deepEqual(session,staff.sessions[0]);
+  assert.deepEqual(session.switching,{pending:{model:'gpt-6-sol',account:null},handover:{model:'gpt-6-astra',account:null},from:'S-42',to:'S-43'});
+  assert.ok(session.record_bytes>0);
+  assert.equal(session.cache.cache_read,2000000);assert.equal(session.cache.scope,'turn aggregate');
+  assert.equal(session.resumable,'resumable');assert.equal(session.spend.api_estimate.usd,3.2);assert.equal(session.spend.cost_usd,null);
+  assert.ok(Array.isArray(await get(`session/S-${sid}/log`)));
+  const record=await get(`session/S-${sid}/record`);assert.ok(record.total>0&&record.entries.length>0);
+  console.log('PASS combined real HTTP: shared sessionRow identity, switching lineage/pending/handover, record bytes/record/log endpoints, cache/resumability and separate cost estimate');
+} finally {web.close();await new Promise(resolve=>setTimeout(resolve,100));h.db.raw.close();rmSync(home,{recursive:true,force:true});}
