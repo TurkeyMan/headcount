@@ -233,6 +233,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
     try {
+      if (req.method === 'GET' && url.pathname === '/knowledge-base.mjs')
+        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'knowledge-base.mjs'), 'utf8'), 'text/javascript');
       if (req.method === 'GET' && !url.pathname.startsWith('/api/'))
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8'), 'text/html');
       // This server acts with a human's authority: only accept same-origin JSON requests.

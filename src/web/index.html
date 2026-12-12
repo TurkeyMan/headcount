@@ -666,6 +666,9 @@ document.getElementById('side')?.addEventListener('scroll', closeMenu);
 async function refresh() { S = await api('state'); renderSide(); }
 
 async function route() {
+  kbEpoch++;
+  kbActive?.dispose(); kbActive = null;
+  const kbRenderEpoch = kbEpoch;
   if (modelDialog && location.hash !== modelDialogHash) modelDialog.close();
   clearInterval(viewTimer);
   const [section, id, tab] = parts();
@@ -683,7 +686,7 @@ async function route() {
     else if (section === 'stoppages') await viewStoppages();
     // the landing view replaces the bare entry rather than adding one, so Back from it leaves the app instead of bouncing here again
     else location.replace('#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me));
-  } catch (e) { main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
+  } catch (e) { if (section === 'kb' && kbRenderEpoch !== kbEpoch) return; main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
 }
 
 // ── transcript pane shared by DMs and conversations ──
@@ -1050,22 +1053,17 @@ async function viewTickets(id) {
 }
 
 // ── knowledge base ──
-let kbQuery = '', kbTags = [];
+const kbState = { query: '', tags: [], types: [] };
+let kbActive = null, kbEpoch = 0;
 async function viewKb(slug) {
-  const allTags = await tool('tags_list', { scope: 'kb' });
-  const KB_LIMIT = 200;   // the chip count is the full tag count; lists past this are cut and say so below
-  const found = await tool('search', { query: kbQuery || undefined, tags: kbTags.length ? kbTags : undefined, limit: KB_LIMIT });
-  const q = el('input', { value: kbQuery, placeholder: 'Search articles and past conversations', onkeydown: e => { if (e.key === 'Enter') { kbQuery = q.value.trim(); route(); } } });
-  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, q, el('a', { href: '#/kb/new' }, el('button', { class: 'primary' }, 'New'))),
-    allTags.length ? el('div', { class: 'bar' }, el('div', { class: 'chips' }, allTags.map(t => el('span', { class: 'chip' + (kbTags.includes(t.tag) ? ' on' : ''), onclick: () => { kbTags = kbTags.includes(t.tag) ? kbTags.filter(x => x !== t.tag) : [...kbTags, t.tag]; route(); } }, `${t.tag} ${t.uses}`)))) : null,
-    (found.articles || []).map(a => el('a', { class: 'row' + (a.ref === 'kb:' + slug ? ' on' : ''), href: '#/kb/' + a.ref.slice(3) }, a.title, el('div', { class: 'sub' }, `${a.tags.map(t => '#' + t).join(' ')} · ${a.updated_at}`), el('div', { class: 'sub' }, a.snippet))),
-    (found.conversations || []).length ? el('h2', { style: 'margin:14px 16px 6px' }, 'Conversations') : null,
-    (found.conversations || []).map(c => el('a', { class: 'row', href: '#/conversations/' + c.ref }, c.title, el('div', { class: 'sub' }, `${c.ref} · ${c.kind} · ${c.members.join(' ')}`), c.summary ? el('div', { class: 'sub' }, c.summary) : null)),
-    (found.messages || []).map(m => el('a', { class: 'row', href: '#/conversations/' + m.ref }, el('span', { class: 'sub' }, `${m.ref} · ${m.author} · ${m.at}`), el('div', {}, m.snippet))),
-    (found.articles || []).length + (found.conversations || []).length ? null : el('div', { class: 'empty' }, kbQuery || kbTags.length ? 'Nothing matches.' : 'The knowledge base is empty.'),
-    (found.articles || []).length >= KB_LIMIT || (found.conversations || []).length >= KB_LIMIT ? el('div', { class: 'empty' }, `Only the first ${KB_LIMIT} articles and ${KB_LIMIT} conversations are listed.`) : null);
+  const epoch = kbEpoch;
+  const { createKnowledgeList } = await import('/knowledge-base.mjs');
+  if (epoch !== kbEpoch) return;
+  kbActive = createKnowledgeList({ el, tool, state: kbState, onChange: route, articleSlug: slug });
+  const listEl = kbActive.node;
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Knowledge base'), el('div', { class: 'meta' }, 'Short tagged articles holding company and project state, in place of private agent memory.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  kbActive.start();
   const editor = (a) => {
     const title = el('input', { value: a ? a.title : '' }), tags = el('input', { value: a ? a.tags.join(', ') : '', placeholder: 'comma separated' });
     const bodyBox = el('textarea', { value: a ? a.body : '', style: 'min-height:320px;font-family:var(--mono);font-size:13px' }), note = el('input', { placeholder: 'What changed and why (one line)' });
@@ -1078,8 +1076,10 @@ async function viewKb(slug) {
   if (slug === 'new') detail.append(editor(null));
   else if (slug) {
     const editing = parts()[2] === 'edit', a = await tool('kb_read', { slug });
+    if (epoch !== kbEpoch) return;
     if (editing) return detail.append(editor(a));
     const history = await tool('kb_history', { slug });
+    if (epoch !== kbEpoch) return;
     detail.append(el('div', { class: 'card' }, el('h1', {}, a.title),
       el('div', { class: 'muted', style: 'margin:4px 0 12px' }, linkify(`${a.slug} · v${a.version} · ${a.updated_by} · ${when(a.updated_at)} · ${a.tags.map(t => '#' + t).join(' ')}${a.archived ? ' · archived' : ''}`)),
       el('pre', { style: 'font:14px/1.6 system-ui,sans-serif' }, linkify(a.body)),
