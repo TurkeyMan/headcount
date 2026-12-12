@@ -804,6 +804,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   const D = tid('Affinity D');
   assert.match(morgan('review_request', { ticket: `T-${D}` }), new RegExp(`→ @reviewer-t${D} \\(new reviewer\\)`));
   // the idle sweep: temporary workers idle over the limit, unless paused or waiting on someone; never standing seats
+  notices(rev.handle);   // pending work would hold it back (C-41); nothing is waiting for it now
   const old = new Date(Date.now() - 25 * 3_600_000).toISOString();
   h.db.run(`UPDATE sessions SET status='idle', updated_at=? WHERE status IN ('idle','queued')`, old);
   const swept = h.sweepable(24 * 3_600_000).map(s => h.staff(s.staff_id).handle);
@@ -829,6 +830,23 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   assert.equal(h.staff(rev.handle).status, 'active'); assert.equal(back.status, 'queued'); assert.notEqual(back.id, revSession.id);
   assert.match(back.prompt!, new RegExp(`earlier findings are in C-${chat}`)); assert.ok(h.isMember(chat, rev.id));
   assert.equal(h.itemsOf('ticket', A).find(i => i.reviewer_id === rev.id)!.state, 'open', 'the check is reopened for the new round');
+  // C-41 regression: a work notice still settling in the debounce window keeps a stale idle session alive through Host.tick;
+  // awareness-only (quiet) notices do not
+  const { Host, QUIET_TYPES } = await import('../src/host.ts');
+  morgan('ticket_create', { title: 'Affinity sweep race' });
+  const racer = JSON.parse(morgan('worker_spawn', { position: 'coder', ticket: `T-${tid('Affinity sweep race')}` })).worker.slice(1);
+  const rs = h.activeSession(h.staff(racer).id)!.id;
+  notices(racer);
+  const stale = () => h.db.run(`UPDATE sessions SET status='idle', updated_at=? WHERE id=?`, new Date(Date.now() - 25 * 3_600_000).toISOString(), rs);
+  const tickOnce = () => { const host = new Host(h, { maxConcurrent: 0, log: () => {} }); (host as any).usageDue = Infinity; host.tick(); };
+  stale();
+  morgan('conv_open', { members: [racer], message: 'One more thing on your ticket' });   // non-urgent, inside the debounce window
+  tickOnce();
+  assert.equal(h.session(rs).status, 'idle', 'not swept with work pending'); assert.equal(h.staff(racer).status, 'active');
+  notices(racer);
+  h.emit({ type: QUIET_TYPES[0], entity: ['ticket', A], summary: 'Landed: something', notify: [h.staff(racer).id] });
+  stale(); tickOnce();
+  assert.equal(h.session(rs).status, 'done', 'an awareness-only notice does not hold it back'); assert.equal(h.staff(racer).status, 'retired');
   ok('review affinity: review_request routes same ticket → lineage → area → fresh, keeps the assignee, grants no writes, gates done not review, idle sweep skips the waiting, graveyard, revival');
 }
 

@@ -744,7 +744,7 @@ export class Host {
   private sweep() {
     if (Date.now() < this.sweepDue) return;
     this.sweepDue = Date.now() + 10 * 60_000;
-    for (const s of this.h.sweepable(this.opts.idleSweepMs)) {
+    for (const s of this.h.sweepable(this.opts.idleSweepMs, [...QUIET_TYPES, ...LAZY_TYPES])) {
       if (this.running.has(s.id)) continue;
       const hours = Math.round(this.opts.idleSweepMs / 3_600_000);
       this.finish(s, `${SWEEP_SUMMARY} ${hours}h without work${s.summary ? `. Last summary: ${s.summary}` : ''}`);

@@ -1720,9 +1720,11 @@ export class Harness {
   /**
    * Idle sessions of temporary workers the host should end (T-36 #139, #145): idle longer than `idleMs` (by sessions.updated_at),
    * staff with an explicit manager whose seats are all worker pools (never a standing seat). Skipped (C-35): paused staff, and anyone
-   * waiting on someone (T-49's strong signals: assignee of an open ticket in review or blocked, or asker of an open decision).
+   * waiting on someone (T-49's strong signals: assignee of an open ticket in review or blocked, or asker of an open decision), and anyone
+   * with an undelivered notice that is work (C-41 review: one still settling in the debounce window would otherwise be lost).
+   * `awarenessTypes` (the host's quiet and lazy event types) never hold a session back: they would keep it alive forever.
    */
-  sweepable(idleMs: number): Session[] {
+  sweepable(idleMs: number, awarenessTypes: string[] = []): Session[] {
     const cutoff = new Date(Date.now() - idleMs).toISOString(), at = now();
     return this.db.all<Session>(
       `SELECT x.* FROM sessions x JOIN staff s ON s.id=x.staff_id
@@ -1731,7 +1733,9 @@ export class Harness {
           AND NOT EXISTS (SELECT 1 FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=s.id AND (st.until IS NULL OR st.until>?) AND p.kind<>'worker')
           AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.assignee_id=s.id AND t.status IN ('review','blocked'))
           AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.asker_id=s.id AND r.status='open')
-        ORDER BY x.id`, cutoff, at, at);
+          AND NOT EXISTS (SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=s.id AND n.delivered_at IS NULL
+                          AND e.type NOT IN (SELECT value FROM json_each(?)))
+        ORDER BY x.id`, cutoff, at, at, JSON.stringify(awarenessTypes));
   }
 
   /** Close a session for good (session_end at turn end, or the idle sweep): mark it done, tell the managers, retire a temporary worker. The host removes the home. */
