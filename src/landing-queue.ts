@@ -52,7 +52,7 @@ export function approveLanding(h: Harness, by: number, a: Request & { round: num
     const verdict = `PASS land master ${a.commit} ${a.base} ${a.tree}`;
     h.setItem(review.id, by, { state: 'done', outcome: verdict });
     const approval = h.emit({ type: 'landing.approved', entity: ['item', review.id], actor: by,
-      summary: `Review round ${review.round} approved merge ${a.commit} on master`,
+      summary: `Review round ${review.round} approved commit ${a.commit} on master`,
       payload: { review_event_id: review.review_event_id, round: review.round, ref: 'refs/heads/master',
         commit: a.commit, base: a.base, tree: a.tree } });
     h.db.run('UPDATE items SET landing_approval_id=? WHERE id=?', approval, review.id);
@@ -70,7 +70,7 @@ function approvedReview(h: Harness, a: Request) {
   if (!event || event.actor_id !== review.reviewer_id || review.state !== 'done' || review.outcome !== verdict ||
       evidence.review_event_id !== review.review_event_id || evidence.round !== review.round ||
       evidence.ref !== 'refs/heads/master' || evidence.commit !== a.commit || evidence.base !== a.base || evidence.tree !== a.tree)
-    throw new HarnessError('The assigned reviewer must approve the exact merge and current round with land_review.');
+    throw new HarnessError('The assigned reviewer must approve the exact commit and current round with land_review.');
   return { review, event, verdict };
 }
 

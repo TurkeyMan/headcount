@@ -45,7 +45,7 @@ function git(cwd: string, ...args: string[]) {
 }
 const content = (path: string) => readFileSync(path, 'utf8').trim();
 
-function fixture(label: string) {
+function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' | 'divergent' = 'merge') {
   const dir = join(home, label), target = join(dir, 'target'), source = join(dir, 'source');
   mkdirSync(target, { recursive: true });
   git(target, 'init', '-b', 'master');
@@ -68,6 +68,16 @@ function fixture(label: string) {
   git(source, 'commit', '-m', 'topic change');
   git(source, 'switch', 'master');
   git(source, 'merge', '--no-ff', '-m', 'reviewed merge', 'topic');
+  if (history === 'linear') git(source, 'switch', 'topic');
+  if (history === 'divergent') {
+    git(source, 'switch', '--orphan', 'unrelated');
+    git(source, 'commit', '--allow-empty', '-m', 'unrelated root');
+  }
+  if (history !== 'merge') {
+    writeFileSync(join(source, 'tracked'), 'second reviewed commit\n');
+    git(source, 'add', 'tracked');
+    git(source, 'commit', '-m', 'second reviewed commit');
+  }
   const commit = git(source, 'rev-parse', 'HEAD'), tree = git(source, 'rev-parse', 'HEAD^{tree}');
   mkdirSync(join(target, 'data'));
   writeFileSync(join(target, 'data', 'retained'), 'user data');
@@ -110,6 +120,25 @@ function runner(f: Fixture, options: { check?: () => Promise<void>; restart?: ()
 }
 
 try {
+  {
+    const f = fixture('linear', 'linear'), row = f.queue();
+    assert.equal(git(f.source, 'rev-list', '--count', `${f.base}..${f.commit}`), '2');
+    const host = runner(f);
+    await host.tick();
+    assert.equal(f.state(row).state, 'restart_pending', f.state(row).detail!);
+    assert.equal(git(f.target, 'rev-parse', 'HEAD'), f.commit);
+    assert.equal(git(f.target, 'rev-parse', 'HEAD^{tree}'), f.tree);
+    assert.equal(content(join(f.target, 'tracked')), 'second reviewed commit');
+    assert.equal(content(join(f.target, 'seed.log')), 'untracked');
+    assert.equal(content(join(f.target, 'data', 'retained')), 'user data');
+  }
+  for (const history of ['divergent', 'merge-in-range'] as const) {
+    const f = fixture(history, history), row = f.queue();
+    await runner(f).tick();
+    assert.equal(f.state(row).state, 'failed');
+    assert.match(f.state(row).detail!, history === 'divergent' ? /must descend from the expected master/ : /range contains a merge commit/);
+    f.assertPreserved();
+  }
   {
     const f = fixture('approval');
     assert.throws(() => callTool({ h: f.h, staffId: f.worker }, 'land_request', f.args), /manager/);
@@ -315,7 +344,7 @@ try {
       await exited;
     }
   }
-  console.log('PASS landings: review round and manager authorization, target drift, dirty and untracked refusal, check failure, publication rollback, serialization and durable restart result');
+  console.log('PASS landings: exact linear head and transition merge, history and authority refusal, checkout protection, rollback and durable restart');
 } finally {
   await cleanupFixtures();
 }

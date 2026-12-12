@@ -22,16 +22,16 @@ const tool = <S extends z.ZodRawShape>(name: string, description: string, shape:
 const requireManager = (c: Ctx) => { if (!c.h.canManage(c.h.staff(c.staffId))) throw new HarnessError('Your position does not carry management rights for this. Ask your manager.'); };
 const objectId = z.string().regex(/^[0-9a-f]{40}$/);
 const landingObjects = {
-  commit: objectId.describe('Full reviewed merge commit ID from the configured source'),
+  commit: objectId.describe('Full reviewed commit ID from the configured source'),
   base: objectId.describe('Full expected master HEAD'),
   tree: objectId.describe('Full reviewed resulting tree ID'),
 };
-tool('land_review', 'Record a PASS for an exact reviewed master merge. Only the active assigned reviewer can record it, using the round number in the review request. Marks the review check done.', {
+tool('land_review', 'Record a PASS for an exact reviewed master landing, bound to its head, base and tree. Only the active assigned reviewer can record it using the round number in the review request. Marks the review check done.', {
   review_item: id('Reviewer-owned check ID'),
   round: z.number().int().positive().describe('Exact round number from the review request'),
   ...landingObjects,
 }, (c, a) => approveLanding(c.h, c.staffId, { ...a, review_item: parseId(a.review_item) }));
-tool('land_request', 'Queue an exact reviewed merge for harness master. The assigned reviewer must first approve the current round with land_review. The source repository is configured on the host.', {
+tool('land_request', 'Queue an exact reviewed head for harness master. Use a linear descendant of the expected master for new landings. The assigned reviewer must first approve the current round with land_review. The source repository is configured on the host.', {
   review_item: id('Reviewer-owned check ID, e.g. 601'),
   ...landingObjects,
 }, (c, a) => requestLanding(c.h, c.staffId, { ...a, review_item: parseId(a.review_item) }));
