@@ -9,7 +9,8 @@
     "test:worker-pacing": "node --disable-warning=ExperimentalWarning test/worker-pacing.ts",
     "test:db-startup": "node --disable-warning=ExperimentalWarning test/db-startup.ts",
     "typecheck": "tsc --noEmit",
-    "test:commands": "node --disable-warning=ExperimentalWarning test/command-results.ts"
+    "test:commands": "node --disable-warning=ExperimentalWarning test/command-results.ts",
+    "test:code-refs": "node --disable-warning=ExperimentalWarning test/code-refs.ts"
   },
   "keywords": [],
   "author": "",

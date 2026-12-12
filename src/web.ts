@@ -18,6 +18,7 @@ import { modelOptions } from './model-options.ts';
 import type { WaitInputs } from './waiting.ts';
 import { codexSandbox } from './codex-sandbox.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
+import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
 
@@ -128,6 +129,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       depends_on: h.db.all<Ticket>('SELECT t.* FROM ticket_deps d JOIN tickets t ON t.id=d.depends_on WHERE d.ticket_id=? ORDER BY t.id', id).map(ticketSummary),
       command_results: commandResults(h, id).map(r => ({ ...r, by: '@' + h.staff(r.staff_id).handle, tail: commandOutput(h, r.id).slice(-4000) })),
       workdirs: JSON.parse(t.workdirs) as string[],
+      code_refs: h.codeRefs(id).map(r => ({ ...r, label: codeRefLabel(r), pr_label: codeRefLabel({ ...r, branch: null }).slice(1, -1), branch_url: codeRefBranchUrl(r) })),
+      can_edit_code_refs: h.canEditCodeRefs(id, meId),
       links: h.db.all<{ t: string; i: number; note: string | null }>(
         `SELECT to_type AS t, to_id AS i, note FROM links WHERE from_type='ticket' AND from_id=?
          UNION SELECT from_type, from_id, note FROM links WHERE to_type='ticket' AND to_id=?`, id, id)
