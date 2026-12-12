@@ -277,23 +277,52 @@ function richText(text) {
   }
   frag.append(linkify(text.slice(last))); return frag;
 }
+/** Pending files live only for this page, under the same destination key as text drafts. */
+const chatDrafts = new Map(), draftViews = new Set();
+function chatDraft(key) {
+  if (!chatDrafts.has(key)) chatDrafts.set(key, { text: local.get('draft:' + key) || '', revision: 0, items: [], error: '', sending: false });
+  return chatDrafts.get(key);
+}
+function drawDrafts() {
+  for (const view of draftViews) { if (view.box.isConnected) view.draw(); else draftViews.delete(view); }
+}
+function watchDraft(box, draw) {
+  draftViews.add({ box, draw }); draw();
+  queueMicrotask(drawDrafts);
+}
+/** Snapshot before reading files; a pending send owns only that snapshot, even after navigation. */
+async function postDraft(key, tray, post) {
+  const draft = chatDraft(key), text = draft.text.trim(), revision = draft.revision, items = draft.items.slice();
+  if (draft.sending || (!text && !items.length)) return;
+  draft.sending = true; draft.error = ''; drawDrafts();
+  try {
+    const result = await post(text, await tray.take(items));
+    if (draft.revision === revision) { draft.text = ''; local.set('draft:' + key, ''); }
+    for (const it of items) {
+      const i = draft.items.indexOf(it);
+      if (i >= 0) { draft.items.splice(i, 1); URL.revokeObjectURL(it.url); }
+    }
+    return { result };
+  } catch (e) { draft.error = e.message; }
+  finally { draft.sending = false; drawDrafts(); }
+}
 /** Images pasted into, or dropped on, a message box, shown in a strip until sent. Same limits as the server: png/jpeg/gif/webp, 5 MB, 4 per message. */
 const IMG_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
-function imageTray(box, dropOn) {
-  const items = [], strip = el('div', { class: 'attbar', hidden: true }), note = el('span', { class: 'err' });
-  const show = () => { strip.replaceChildren(...items.map((it, i) => el('div', { class: 'thumb', title: `${it.name} · ${Math.round(it.size / 1024)} KB` },
-    el('img', { src: it.url, alt: it.name }), el('button', { type: 'button', title: 'Remove', onclick: () => { URL.revokeObjectURL(it.url); items.splice(i, 1); note.textContent = ''; show(); } }, '×'))), note);
+function imageTray(box, key, dropOn) {
+  const draft = chatDraft(key), items = draft.items, strip = el('div', { class: 'attbar', hidden: true }), note = el('span', { class: 'err' });
+  const show = () => { note.textContent = draft.error; strip.replaceChildren(...items.map((it, i) => el('div', { class: 'thumb', title: `${it.name} · ${Math.round(it.size / 1024)} KB` },
+    el('img', { src: it.url, alt: it.name }), el('button', { type: 'button', title: 'Remove', onclick: () => { URL.revokeObjectURL(it.url); items.splice(i, 1); draft.error = ''; drawDrafts(); } }, '×'))), note);
     strip.hidden = !items.length && !note.textContent; };
   const add = files => {
-    note.textContent = '';
+    draft.error = '';
     for (const f of files) {
-      if (!IMG_TYPES.includes(f.type)) { note.textContent = `${f.name || 'That file'} is not a PNG, JPEG, GIF or WebP image.`; continue; }
-      if (f.size > 5 * 1024 * 1024) { note.textContent = `${f.name || 'That image'} is over 5 MB.`; continue; }
-      if (items.length >= 4) { note.textContent = 'At most 4 images per message.'; break; }
+      if (!IMG_TYPES.includes(f.type)) { draft.error = `${f.name || 'That file'} is not a PNG, JPEG, GIF or WebP image.`; continue; }
+      if (f.size > 5 * 1024 * 1024) { draft.error = `${f.name || 'That image'} is over 5 MB.`; continue; }
+      if (items.length >= 4) { draft.error = 'At most 4 images per message.'; break; }
       const ext = f.type.split('/')[1].replace('jpeg', 'jpg');
       items.push({ file: f, name: f.name && f.name !== 'image.png' ? f.name : `pasted-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}-${items.length + 1}.${ext}`, size: f.size, url: URL.createObjectURL(f) });
     }
-    show();
+    drawDrafts();
   };
   // text wins: apps like Excel or Word put a picture of the copied text on the clipboard beside the text itself
   box.addEventListener('paste', e => { const cd = e.clipboardData, fs = [...(cd?.files || [])]; if (fs.length && !cd.types.includes('text/plain')) { e.preventDefault(); add(fs); } });
@@ -303,11 +332,11 @@ function imageTray(box, dropOn) {
     dropOn.addEventListener('drop', e => { dropOn.classList.remove('dropping'); const fs = [...(e.dataTransfer?.files || [])]; if (fs.length) { e.preventDefault(); add(fs); } });
   }
   const b64 = f => new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result).replace(/^data:[^,]*,/, '')); r.onerror = () => bad(r.error); r.readAsDataURL(f); });
+  watchDraft(box, show);
   return {
     strip, count: () => items.length,
     /** The images as the conv_post / conv_open `images` argument, or undefined when there are none. */
-    take: async () => items.length ? Promise.all(items.map(async it => ({ name: it.name, data: await b64(it.file) }))) : undefined,
-    clear: () => { items.splice(0).forEach(it => URL.revokeObjectURL(it.url)); note.textContent = ''; show(); },
+    take: async (snapshot) => snapshot.length ? Promise.all(snapshot.map(async it => ({ name: it.name, data: await b64(it.file) }))) : undefined,
   };
 }
 /** Run an action from a form, showing the outcome beside its button. */
@@ -345,9 +374,14 @@ function sideChat(r) {
     msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, richText(m.body)))));
     if (!rest.length) msgs.append(el('div', { class: 'muted' }, 'No questions yet.'));
   };
-  const clearDraft = keepDraft(box, 'conv:' + r.side_chat);
-  const tray = imageTray(box);
-  const send = async () => { const text = box.value.trim(); if (!text && !tray.count()) return; box.disabled = true; try { await tool('conv_post', { conversation: r.side_chat, message: text, images: await tray.take() }); box.value = ''; clearDraft(); tray.clear(); await load(); } catch (e) { alert(e.message); } finally { box.disabled = false; box.focus(); } };
+  const draftKey = 'conv:' + r.side_chat;
+  keepDraft(box, draftKey);
+  const tray = imageTray(box, draftKey);
+  const send = async () => {
+    const sent = await postDraft(draftKey, tray, (text, images) => tool('conv_post', { conversation: r.side_chat, message: text, images }));
+    if (sent) await load().catch(() => {});
+    if (box.isConnected) box.focus();
+  };
   box.addEventListener('keydown', e => { if (sendsOnEnter(e)) { e.preventDefault(); send(); } });
   const timer = setInterval(() => load().catch(() => {}), 2500); load().catch(() => {});
   tray.strip.style.cssText = 'padding:8px 0 0;border:0;background:none';
@@ -383,11 +417,13 @@ const local = {
   get: k => { try { return localStorage.getItem('harness:' + k); } catch { return null; } },
   set: (k, v) => { try { if (v) localStorage.setItem('harness:' + k, v); else localStorage.removeItem('harness:' + k); } catch {} },
 };
-/** Keep unsent text of a message box under `key`; returns a function that clears it once posted. */
+/** Text retains its existing localStorage convention; files and in-flight state stay page-local. */
 function keepDraft(box, key) {
-  box.value = local.get('draft:' + key) || '';
-  box.addEventListener('input', () => local.set('draft:' + key, box.value));
-  return () => local.set('draft:' + key, '');
+  const draft = chatDraft(key);
+  watchDraft(box, () => { box.value = draft.text; box.disabled = draft.sending; });
+  box.addEventListener('input', () => {
+    draft.text = box.value; draft.revision++; local.set('draft:' + key, draft.text);
+  });
 }
 /** Message boxes: Enter sends, Shift+Enter is a new line, Enter that confirms an IME composition is left alone. */
 const sendsOnEnter = e => e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229;
@@ -594,9 +630,12 @@ async function route() {
 // ── transcript pane shared by DMs and conversations ──
 function chatPane(convId, send, draftKey, onConv) {
   const msgs = el('div', { class: 'msgs' }), box = el('textarea', { placeholder: 'Write a message. Enter to send, Shift+Enter for a new line. Paste or drop images to attach them.' });
-  const clearDraft = keepDraft(box, draftKey), node = el('div', { class: 'chat' }), tray = imageTray(box, node);
+  keepDraft(box, draftKey);
+  const draft = chatDraft(draftKey), node = el('div', { class: 'chat' }), tray = imageTray(box, draftKey, node);
+  convId = draft.convId || convId;
   let count = -1;
   async function load() {
+    convId = draft.convId || convId;
     if (!convId) { if (count < 0) { msgs.replaceChildren(el('div', { class: 'muted' }, 'No conversation yet. Your first message opens one; it is recorded and searchable like any other.')); count = 0; } return; }
     const c = await api('conversation/' + convId);
     if (onConv) onConv(c); // membership of the conversation actually shown and sent to
@@ -608,9 +647,12 @@ function chatPane(convId, send, draftKey, onConv) {
     if (atBottom) msgs.scrollTop = msgs.scrollHeight;
   }
   async function submit() {
-    const text = box.value.trim(); if (!text && !tray.count()) return;
-    box.disabled = true;
-    try { convId = (await send(text, convId, await tray.take())) || convId; box.value = ''; clearDraft(); tray.clear(); await load(); refresh(); } catch (e) { alert(e.message); } finally { box.disabled = false; box.focus(); }
+    const sent = await postDraft(draftKey, tray, async (text, images) => {
+      convId = (await send(text, draft.convId || convId, images)) || convId;
+      draft.convId = convId;
+    });
+    if (sent) { await load().catch(() => {}); refresh().catch(() => {}); }
+    if (box.isConnected) box.focus();
   }
   box.addEventListener('keydown', e => { if (sendsOnEnter(e)) { e.preventDefault(); submit(); } });
   node.append(msgs, tray.strip, el('div', { class: 'composer' }, box, el('button', { class: 'primary', onclick: submit }, 'Send')));
