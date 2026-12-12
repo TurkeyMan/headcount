@@ -5,6 +5,20 @@ it does not open the Harness DB, fetch, move refs, stop processes, delete files,
 tick checks, or change ticket status. No daemon wiring is installed. All output
 is a proposal for human review. `finalised` is always false and `actions` empty.
 
+All Git inspection now passes through `src/git-inspection.ts`, using both
+`--no-lazy-fetch` and `GIT_NO_LAZY_FETCH=1` before any metadata/object command.
+This overrides an inherited permissive setting. Promisor remote configuration,
+partial-clone extension and `.promisor` pack markers stop inspection, including
+stale/false configuration markers. An unsupported Git flag also fails closed.
+Ordinary read commands can otherwise lazily fetch missing objects, so omitting
+an explicit fetch command is insufficient. See [Git's no-lazy-fetch option](https://git-scm.com/docs/git#Documentation/git.txt---no-lazy-fetch).
+`test/no-lazy-fetch.ts` retains real local-file missing-R promisor fixtures and
+GIT_TRACE2_EVENT logs. It requires no fetch/transport child, verifies every
+inspection start includes the no-lazy-fetch guard, and compares every repository
+file hash before/after. It also directly probes the guarded missing-object lookup
+behind the conservative partial-clone gate. Run with the same test-only Windows
+file-backed-output preload. No network endpoint/credential is used.
+
 ## Approved read-only observation expansion
 
 Morgan C-158 approved the isolated plan in

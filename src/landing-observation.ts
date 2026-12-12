@@ -1,7 +1,7 @@
 // Read-only observation only. No Harness, DB, credential, provider client or executor.
-import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { readGit, rejectPartialClone } from './git-inspection.ts';
 
 export interface CodeReferenceSnapshot {
   id: number; version: number; ticketId: string;
@@ -49,10 +49,7 @@ function requestProblem(r: ObservationRequest): string | undefined {
   if (snapshotKey(r.reviewedReference) !== snapshotKey(r.currentReference)) return 'review_drift';
 }
 function git(repo: string, ...args: string[]): string {
-  return execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-C', repo, ...args], {
-    encoding: 'utf8', timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim();
+  return readGit(repo, ...args).trim();
 }
 function canonical(p: string): string {
   if (!isAbsolute(p)) throw new Error('absolute path required');
@@ -60,6 +57,7 @@ function canonical(p: string): string {
 }
 function inspectIdentity(expected: RepositoryIdentity): RepositoryIdentity {
   const root = canonical(expected.root);
+  rejectPartialClone(root);
   const actual = { root: canonical(git(root, 'rev-parse', '--show-toplevel')),
     gitDir: canonical(git(root, 'rev-parse', '--absolute-git-dir')),
     commonDir: canonical(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')) };
@@ -95,7 +93,7 @@ export function observeLocalLanding(request: ObservationRequest, registrations: 
     if (tip !== request.reviewedRevision) return out('review_drift', 'Get the moved branch revision independently reviewed.', evidence);
     let resolved: string;
     try { resolved = git(landing.root, 'rev-parse', '--verify', `${request.reviewedRevision}^{commit}`); }
-    catch { return out('commit_unavailable', 'Expose the reviewed commit to the registered landing source; no fetch or shared ref update was performed.', evidence); }
+    catch { return out('commit_unavailable', 'Expose the reviewed commit through an approved publication process, then retry; this inspector disables lazy fetching and cannot update shared refs.', evidence); }
     if (resolved !== request.reviewedRevision) return out('review_binding_missing', 'Bind the review to a full commit object ID.', evidence);
     let ancestor = false;
     try { git(landing.root, 'merge-base', '--is-ancestor', resolved, base); ancestor = true; }

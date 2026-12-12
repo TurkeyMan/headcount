@@ -1,7 +1,7 @@
 // T-76 phase one: read-only evidence, deliberately no executor or Harness/DB import.
-import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
+import { readGit as git, rejectPartialClone } from './git-inspection.ts';
 
 export interface FinalisationManifest {
   ticket: string;
@@ -13,12 +13,6 @@ export interface FinalisationManifest {
   processes: Array<{ pid: number; createdAt: string; owner: string }>;
 }
 
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-C', cwd, ...args], {
-    encoding: 'utf8', timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-}
 const lines = (s: string) => s.trim().split('\n').filter(Boolean);
 const sha = (s: unknown): s is string => typeof s === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(s);
 function canonical(path: string): string {
@@ -30,6 +24,7 @@ function contains(parent: string, child: string): boolean {
   return !r || (r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r));
 }
 function historySafe(repo: string) {
+  rejectPartialClone(repo);
   if (git(repo, 'rev-parse', '--is-shallow-repository').trim() !== 'false') throw new Error('shallow history');
   if (git(repo, 'for-each-ref', '--format=%(refname)', 'refs/replace').trim()) throw new Error('replace refs present');
   // Grafts alter ancestry even with replacement objects disabled.
