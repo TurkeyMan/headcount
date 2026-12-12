@@ -1,13 +1,14 @@
 // The harness tool set. Each tool is bound to a caller identity (ctx), so an agent can only ever act as itself.
 // The same definitions serve agent sessions (as MCP tools) and humans (through the CLI).
-import { cpSync, mkdirSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { Harness, HarnessError, ITEM_KINDS, PRIORITIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
+import { Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
+import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
-export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown };
+export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean };
 
 const id = (what: string) => z.union([z.string(), z.number()]).describe(what);
 const tags = z.array(z.string()).optional().describe('Relevance tags, lowercase (shared vocabulary across KB, conversations, tickets; see tags_list)');
@@ -17,6 +18,43 @@ const tool = <S extends z.ZodRawShape>(name: string, description: string, shape:
   defs.push({ name, description, shape, run: run as ToolDef['run'] });
 const requireManager = (c: Ctx) => { if (!c.h.canManage(c.h.staff(c.staffId))) throw new HarnessError('Your position does not carry management rights for this. Ask your manager.'); };
 const inside = (root: string, p: string) => { const r = relative(root, p); return !r.startsWith('..') && !isAbsolute(r); };
+
+// ── images posted with a message (T-22) ──
+/** What a tool returns to show the caller an image: MCP image content for agents, a text line for the CLI and web. */
+export class ToolImage { text: string; mime: string; data: Buffer; constructor(text: string, mime: string, data: Buffer) { this.text = text; this.mime = mime; this.data = data; } }
+const imagesArg = z.array(z.object({
+  name: z.string().optional().describe('File name shown in the marker, e.g. "error.png"'),
+  data: z.string().optional().describe('The image as base64 (a data: URL prefix is allowed). For callers that hold the bytes, such as the web UI'),
+  path: z.string().optional().describe('Agents: path to an image file in your home or a work directory your tickets grant'),
+})).optional().describe(`Images to post with the message: png, jpeg, gif or webp, at most 5 MB each and ${IMAGES_PER_MESSAGE} per message. Each needs either data or path. The message gets a marker "[image A-n: name]" per image; readers open one with attachment_view.`);
+/** Turn image arguments into bytes. A path must lie inside the caller's writable dirs, so a chat cannot lift arbitrary files off the machine. */
+function readImages(c: Ctx, list: z.infer<typeof imagesArg>): ImageFile[] | undefined {
+  if (!list?.length) return undefined;
+  if (list.length > IMAGES_PER_MESSAGE) throw new HarnessError(`At most ${IMAGES_PER_MESSAGE} images per message (got ${list.length}).`);
+  return list.map((x, i) => {
+    const label = x.name || x.path || `image ${i + 1}`;
+    if (!x.data === !x.path) throw new HarnessError(`${label}: give either data (base64) or path, not both or neither.`);
+    if (x.data) {
+      const b64 = x.data.replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+      if (b64.length > Math.ceil(IMAGE_MAX_BYTES / 3) * 4) throw new HarnessError(`${label} is over 5 MB; the limit is 5 MB per image.`);
+      if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) throw new HarnessError(`${label}: data is not base64.`);
+      return { name: x.name ?? '', bytes: Buffer.from(b64, 'base64') };
+    }
+    if (!c.sessionId) throw new HarnessError(`${label}: attaching by path is for agent sessions; send the image as data.`);
+    const granted = c.h.writableDirs(c.sessionId).map(d => resolve(d));
+    const dirs = granted.map(d => { try { return realpathSync(d); } catch { return d; } });
+    const refuse = () => new HarnessError(`${label}: you can only attach files from your home or a work directory your tickets grant.`);
+    const asked = resolve(c.home ?? granted[0] ?? '.', x.path!);
+    if (![...granted, ...dirs].some(d => inside(d, asked))) throw refuse();   // before touching the file: no probing outside
+    let file: string;
+    try { file = realpathSync(asked); } catch { throw new HarnessError(`${label}: no such file.`); }
+    if (!dirs.some(d => inside(d, file))) throw refuse();   // again after links are resolved
+    const st = statSync(file);
+    if (!st.isFile()) throw new HarnessError(`${label}: not a file.`);
+    if (st.size > IMAGE_MAX_BYTES) throw new HarnessError(`${label} is ${(st.size / 1048576).toFixed(1)} MB; the limit is 5 MB per image.`);
+    return { name: x.name ?? basename(file), bytes: readFileSync(file) };
+  });
+}
 
 // ── identity & org ──
 tool('whoami', 'Your identity, seats, managers, reports, side-context, assigned tickets and unread notice count. Start here when you wake up unsure of your state.', {}, c => {
@@ -59,6 +97,9 @@ tool('staff_set', 'Change a staff member\'s own settings: model and account (ove
   handle: z.string(), model: z.string().optional(), account: z.string().optional(), persona: z.string().optional(), name: z.string().optional(),
   expertise: z.array(z.string()).optional().describe('Topics this person holds context on'),
 }, (c, a) => { requireManager(c); return c.h.describeStaff(c.h.setStaff(a.handle, a)); });
+tool('staff_pause', 'Pause or resume an agent. Paused, nothing of theirs runs: no session starts, notices to them wait unread, and their session is kept to carry on when resumed. By default a turn in progress finishes first; now=true stops it at once (it may be cut off mid-tool, so prefer the default). Their manager gets a quiet notice. For humans and the agent\'s own managers.', {
+  handle: z.string(), paused: z.boolean().default(true).describe('false resumes'), now: z.boolean().optional().describe('Stop a turn in progress at once instead of letting it finish'),
+}, (c, a) => c.h.setPaused(c.staffId, a.handle, a.paused, { now: a.now }));
 tool('account_list', 'The accounts agent sessions can run under, each with its provider (claude or codex), the models it offers and its current usage limits. An account is a named sign-in; secrets are never stored or shown.', {},
   c => c.h.accounts().map(a => { const v = c.h.accountView(a); return { name: v.name, provider: v.provider, kind: v.kind, note: v.note, signed_in: v.usage?.ok ?? null,
     limits: v.usage?.windows.map(w => `${w.label} ${w.used_pct ?? '?'}% used`) ?? [], models: v.usage?.models.map(m => m.id) ?? [] }; }));
@@ -78,13 +119,24 @@ tool('context_delete', 'Remove a side-context note that is no longer true or nee
 // ── conversations ──
 tool('conv_open', 'Open a recorded conversation with one or more staff (agents or humans). Use for anything that needs a reply or a decision. For a topic you have discussed before, prefer conv_post on the earlier conversation (find it with search or conv_list) so the context stays together; open a new one when the subject is new. Give group discussions a clear title, an agenda and tags so they are discoverable later.', {
   members: handles('Handles of the other participants'), title: z.string().optional().describe('Optional; an untitled chat is named after the people in it'),
-  agenda: z.string().optional().describe('What this conversation is meant to settle'), message: z.string().optional().describe('Opening message'),
+  agenda: z.string().optional().describe('What this conversation is meant to settle'), message: z.string().optional().describe('Opening message'), images: imagesArg,
   tags, about: z.array(z.string()).optional().describe('References this concerns, e.g. ["T-12","kb:deploy-process"]'),
   urgent: z.boolean().optional(),
-}, (c, a) => `Opened C-${c.h.openConversation({ ...a, by: c.staffId })}`);
-tool('conv_post', 'Post a message to a conversation. Members are notified. @handle mentions notify that person even if they are not a member. Posting to a concluded conversation reopens it.', {
-  conversation: id('e.g. C-5'), message: z.string(), urgent: z.boolean().optional(),
-}, (c, a) => { c.h.post(parseId(a.conversation), c.staffId, a.message, a.urgent); return 'Posted'; });
+}, (c, a) => `Opened C-${c.h.openConversation({ ...a, images: readImages(c, a.images), by: c.staffId })}`);
+tool('conv_post', 'Post a message to a conversation you are a member of, or answer once where you were @mentioned without being a member (you do not join). In a chat of two the other person is notified; in a group chat only the people you @mention and the author you are answering are woken (humans see everything). @handle mentions notify that person even if they are not a member. Posting to a concluded conversation reopens it.', {
+  conversation: id('e.g. C-5'), message: z.string().describe('May be empty when images are given'), urgent: z.boolean().optional(), images: imagesArg,
+}, (c, a) => {
+  const images = readImages(c, a.images);
+  const mid = c.h.post(parseId(a.conversation), c.staffId, a.message, a.urgent, images);
+  const ids = c.h.db.all<{ id: number }>('SELECT id FROM attachments WHERE message_id=? ORDER BY id', mid).map(x => `A-${x.id}`);
+  return ids.length ? `Posted with ${ids.join(', ')}` : 'Posted';
+});
+tool('attachment_view', 'Look at an image someone posted in a conversation. Messages show images as markers like "[image A-12: name.png]"; pass the A-n here to see the image itself. Only do so when you need to: an image costs far more than text.', {
+  attachment: id('e.g. A-12'),
+}, (c, a) => {
+  const x = c.h.attachment(parseId(a.attachment));
+  return new ToolImage(`A-${x.id}: ${x.mime}, ${x.bytes < 1024 ? `${x.bytes} bytes` : `${Math.round(x.bytes / 1024)} KB`}, posted by ${x.author} in C-${x.conversation_id} at ${x.created_at}`, x.mime, readFileSync(x.file));
+});
 tool('conv_read', 'Read a conversation transcript (any conversation, including ones you were not part of). Returns the latest messages by default; page back with before_id.', {
   conversation: id('e.g. C-5'), limit: z.number().optional(), before_id: z.number().optional(), after_id: z.number().optional(),
 }, (c, a) => c.h.readConversation(parseId(a.conversation), c.staffId, a));
@@ -118,7 +170,9 @@ tool('kb_write', 'Create or update a knowledge base article. The KB replaces pri
 }, (c, a) => c.h.kbWrite({ ...a, by: c.staffId }));
 tool('kb_history', 'Revision history of an article.', { slug: z.string() }, (c, a) => c.h.kbHistory(a.slug));
 tool('kb_archive', 'Archive an article that is obsolete (it stops appearing in search).', { slug: z.string() }, (c, a) => { c.h.kbArchive(a.slug, c.staffId); return 'Archived'; });
-tool('tags_list', 'The tag vocabulary in use, with counts. Reuse existing tags before inventing new ones.', {}, c => c.h.tagCloud());
+tool('tags_list', 'The tag vocabulary in use, with counts. Reuse existing tags before inventing new ones. scope "kb" counts only live articles and conversations, as the knowledge base view lists them.', {
+  scope: z.enum(['kb']).optional().describe('"kb": count only what the knowledge base lists (live articles and conversations)'),
+}, (c, a) => c.h.tagCloud(a.scope));
 tool('link_add', 'Cross-reference two records, e.g. a ticket and the conversation or article that explains it. References: T-12, C-5, kb:slug, P:slug, V-3.', {
   from: z.string(), to: z.string(), note: z.string().optional(),
 }, (c, a) => c.h.addLink(a.from, a.to, c.staffId, a.note));
@@ -126,8 +180,9 @@ tool('link_add', 'Cross-reference two records, e.g. a ticket and the conversatio
 // ── tickets ──
 const itemSpec = z.array(z.object({ kind: z.enum(ITEM_KINDS), text: z.string() })).optional()
   .describe('Initial items: scope (what is in), risk, consideration, check (completion checklist). One terse line each.');
-tool('ticket_create', 'Create a ticket: a task, an epic (whose scope items are sub-tickets), or an issue. State scope, key risks and considerations as items rather than prose. Use parent to create a sub-ticket of an epic; it appears on the parent as a scope item that follows its status.', {
-  title: z.string().describe('One terse line'), kind: z.enum(TICKET_KINDS).optional(), brief: z.string().optional().describe('What is wanted and what done looks like'),
+const labelArg = z.string().optional().describe('Short label of 1–2 words (max 24 chars), e.g. "back-nav": shown as "T-n label" wherever the ticket appears beside a person. Without one the UI trims the title.');
+tool('ticket_create', 'Create a ticket: a task, an epic (whose scope items are sub-tickets), or an issue. Give it a 1–2 word label. State scope, key risks and considerations as items rather than prose. Use parent to create a sub-ticket of an epic; it appears on the parent as a scope item that follows its status.', {
+  title: z.string().describe('One terse line'), label: labelArg, kind: z.enum(TICKET_KINDS).optional(), brief: z.string().optional().describe('What is wanted and what done looks like'),
   template: z.string().optional().describe('Template slug (see template_list): supplies brief skeleton, tags and checklist'), items: itemSpec,
   owner: z.string().optional().describe('Responsible manager; defaults to you'), assignee: z.string().optional(), project: z.string().optional(), milestone: z.number().optional(),
   parent: id('Parent ticket, e.g. T-3').optional(), priority: z.enum(PRIORITIES).optional(), due_at: z.string().optional().describe('ISO date'), tags,
@@ -138,11 +193,11 @@ tool('ticket_create', 'Create a ticket: a task, an epic (whose scope items are s
   return c.h.renderTicket(tid, { log: 0 });
 });
 tool('issue_file', 'File something outside your current charter so it is not lost: a bug you noticed, a todo, future work. It lands in the backlog for triage; you carry on with your own task. Cheap: use it freely instead of expanding your scope or leaving a note nobody will find.', {
-  title: z.string().describe('One terse line'), detail: z.string().optional().describe('Enough for someone else to act on it'), priority: z.enum(PRIORITIES).optional(),
+  title: z.string().describe('One terse line'), label: labelArg, detail: z.string().optional().describe('Enough for someone else to act on it'), priority: z.enum(PRIORITIES).optional(),
   project: z.string().optional(), tags, found_in: id('Ticket you were working when you found it').optional(),
 }, (c, a) => {
   const origin = a.found_in ? parseId(a.found_in) : c.sessionId ? c.h.session(c.sessionId).ticket_id ?? undefined : undefined;
-  const tid = c.h.createTicket({ by: c.staffId, kind: 'issue', title: a.title, brief: a.detail, priority: a.priority, project: a.project, tags: a.tags, origin_ticket: origin, origin_session: c.sessionId });
+  const tid = c.h.createTicket({ by: c.staffId, kind: 'issue', title: a.title, label: a.label, brief: a.detail, priority: a.priority, project: a.project, tags: a.tags, origin_ticket: origin, origin_session: c.sessionId });
   return `Filed T-${tid} in the backlog`;
 });
 tool('ticket_get', 'The at-a-glance state of a ticket: header, where it is right now, scope/risk/consideration/checklist items (struck ones shown crossed out with why), links, and recent log.', {
@@ -158,7 +213,8 @@ tool('ticket_list', 'List tickets, soonest due and highest priority first. With 
 });
 tool('ticket_update', 'Change a ticket. Keep `now` current: one line saying where the work is at this moment (it is overwritten, not appended). Moving to "review" or "done" requires every item to be done or struck. The assignee hands off with status "review" plus a result; the owner (or a manager/human) signs off with "done".', {
   ticket: id('e.g. T-12'), now: z.string().optional().describe('One line: where it is at right now'), status: z.enum(TICKET_STATUSES).optional(),
-  result: z.string().optional().describe('Outcome and where the deliverable is (branch, PR, vault item, files)'), title: z.string().optional(), brief: z.string().optional(),
+  result: z.string().optional().describe('Outcome and where the deliverable is (branch, PR, vault item, files)'), title: z.string().optional(),
+  label: z.string().optional().describe('Short label of 1–2 words (max 24 chars) shown beside people in the UI; "" clears it'), brief: z.string().optional(),
   kind: z.enum(TICKET_KINDS).optional().describe('e.g. promote an issue to a task'), priority: z.enum(PRIORITIES).optional(), due_at: z.string().optional(),
   owner: z.string().optional(), assignee: z.string().optional().describe('Handle, or "" to unassign'), project: z.string().optional(), milestone: z.number().optional(), tags,
   workdirs: z.array(z.string()).optional(), add_depends_on: z.array(id('ticket')).optional(),
@@ -196,7 +252,7 @@ tool('milestone_set', 'Add a milestone to a project (omit id), or update one (ti
 }, (c, a) => c.h.setMilestone({ ...a, by: c.staffId }));
 
 // ── delegation ──
-tool('worker_spawn', 'Spawn a temporary worker agent from a worker-pool position to take a ticket and work it to completion in its own session. Put the full brief on the ticket (brief plus scope/risk/check items) first: the ticket is the worker\'s whole context. You stay the ticket owner and are notified when it is blocked, revised, or ready for review. Requires management rights.', {
+tool('worker_spawn', 'Spawn a temporary worker agent from a worker-pool position to take a ticket and work it to completion in its own session. Put the full brief on the ticket (brief plus scope/risk/check items) first: the ticket is the worker\'s whole context. You stay the ticket owner and are notified when it is blocked, revised, or ready for review. Requires management rights, except that the owner or assignee of an epic may spawn workers for that epic\'s sub-tickets; the worker then reports to you.', {
   position: z.string().describe('Worker-pool position slug (see org_chart)'), ticket: id('Ticket to hand over, e.g. T-12').optional(),
   brief: z.string().optional().describe('Extra instructions beyond the ticket, or the whole task if there is no ticket'),
   model: z.string().optional().describe('Model for this worker, overriding the pool default (e.g. a stronger model for a hard ticket)'),
@@ -256,22 +312,44 @@ tool('vault_fetch', 'Copy a vault item into your home directory to use it.', { i
   return `Copied to ${relative(c.home, dest)}`;
 });
 tool('sessions_list', 'Agent sessions and their state (queued, running, idle, done, failed).', { active_only: z.boolean().optional() }, (c, a) => c.h.listSessions(a));
-tool('session_end', 'End your session for good: you have finished (or been told to stop) and have nothing to wait for. Before calling it: the ticket carries the result and is in "review", anything worth keeping is in the vault or a granted workdir, and lasting knowledge is in the KB. If you are only waiting on someone, do not call this; just finish your turn and you will be woken when a notice arrives.', {
+tool('session_end', 'End your session for good: you have finished (or been told to stop) and have nothing to wait for. Before calling it: any ticket you work is done or cancelled (not merely in "review": a worker in review stays idle to answer the reviewer; with no ticket, or when told to stop, end once the work is delivered), anything worth keeping is in the vault or a granted workdir, and lasting knowledge is in the KB. If you are only waiting on someone, do not call this; just finish your turn and you will be woken when a notice arrives.', {
   summary: z.string().describe('What you did and where the outcome is, for your manager'), keep_home: z.boolean().optional().describe('Leave the home directory on disk for inspection'),
 }, (c, a) => {
   if (!c.sessionId) throw new HarnessError('Not in an agent session.');
   c.h.db.run('UPDATE sessions SET end_requested=1, summary=?, keep_home=?, updated_at=? WHERE id=?', a.summary, a.keep_home ? 1 : 0, now(), c.sessionId);
   return 'Session will close when this turn ends. Stop here.';
 });
+tool('session_input', 'Humans only: type text straight into an agent\'s live session, as if at its terminal. It arrives at once as you speaking (mid-turn if the agent is working, else as its next turn). Only a running or idle session accepts it; it never starts one. Anything others need to see belongs in a conversation.', {
+  session: id('e.g. S-4'), text: z.string().min(1),
+}, (c, a) => c.h.sessionInput(c.staffId, parseId(a.session), a.text));
+defs[defs.length - 1].humanOnly = true;
 
 export const TOOLS: readonly ToolDef[] = defs;
 
+/** The tools a caller is offered: agents do not see the human-only ones. */
+export const toolsFor = (h: Harness, staffId: number): ToolDef[] =>
+  h.staff(staffId).kind === 'human' ? [...defs] : defs.filter(t => !t.humanOnly);
+
 /** Run a tool by name as a given caller; returns text suitable for a model or a terminal. */
 export function callTool(ctx: Ctx, name: string, args: unknown): string {
+  const out = runTool(ctx, name, args);
+  if (out instanceof ToolImage) return `${out.text}\n(An image: agents see it through attachment_view; the web UI shows it inline.)`;
+  return typeof out === 'string' ? out : JSON.stringify(out, null, 1);
+}
+
+export type ToolContent = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+/** Run a tool for a model: as callTool, but an image comes back as MCP image content (T-22). */
+export function callToolContent(ctx: Ctx, name: string, args: unknown): ToolContent[] {
+  const out = runTool(ctx, name, args);
+  if (out instanceof ToolImage) return [{ type: 'text', text: out.text }, { type: 'image', data: out.data.toString('base64'), mimeType: out.mime }];
+  return [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 1) }];
+}
+
+function runTool(ctx: Ctx, name: string, args: unknown): unknown {
   const def = TOOLS.find(t => t.name === name);
   if (!def) throw new HarnessError(`No such tool: ${name}`);
+  if (def.humanOnly && ctx.h.staff(ctx.staffId).kind !== 'human') throw new HarnessError(`${name} is for humans only. Talk to the agent in a conversation instead.`);
   const parsed = z.object(def.shape).safeParse(args ?? {});
   if (!parsed.success) throw new HarnessError(`Bad arguments for ${name}: ${parsed.error.issues.map(i => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
-  const out = def.run(ctx, parsed.data);
-  return typeof out === 'string' ? out : JSON.stringify(out, null, 1);
+  return def.run(ctx, parsed.data);
 }

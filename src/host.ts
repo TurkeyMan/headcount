@@ -1,19 +1,27 @@
 // Session host: runs agent sessions in Claude Code or Codex, gives each one the harness tools bound to
 // its identity, confines it to a home directory, and wakes it when notices arrive.
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
-import type { CanUseTool, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { DATA_DIR, now } from './db.ts';
-import { Harness, HarnessError } from './harness.ts';
-import type { Account, Position, Session, Staff } from './harness.ts';
-import { CodexServer, accountEnv, refreshAccounts } from './accounts.ts';
-import { TOOLS, callTool } from './tools.ts';
+import { Harness, HarnessError, SWEEP_SUMMARY } from './harness.ts';
+import type { Account, Position, Session, Spend, Staff } from './harness.ts';
+import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
+import { callToolContent, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 
 const inside = (root: string, p: string) => { const r = relative(resolve(root), resolve(p)); return !r.startsWith('..') && !isAbsolute(r); };
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
+/** PreToolUse: refuse run_in_background (Bash, Agent, ...). A background task can outlive the turn; the host then closes
+ *  the input stream and every later tool call fails "Stream closed" (T-23). */
+const noBackground = (i: HookInput): HookJSONOutput =>
+  i.hook_event_name === 'PreToolUse' && (i.tool_input as { run_in_background?: unknown } | null)?.run_in_background === true
+    ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+        permissionDecisionReason: 'run_in_background is not available in this harness: a background task can outlive your turn, after which your harness tools stop working. Run it in the foreground instead, with a timeout long enough for it to finish.' } }
+    : {};
 
 const HOUSE_RULES = `
 ## How this organisation works
@@ -35,7 +43,9 @@ The same applies in the other direction. When a colleague asks you something, an
 
 **Finishing.** Every item must be done or struck before a ticket can leave your hands. Put the outcome in \`result\`, set status "review", and the owner signs it off.
 
-**Talk through recorded conversations.** Use \`conv_open\` / \`conv_post\`. Pick up an earlier conversation when you are extending it; open a new one for a new subject. Reply when you have something to add; a bare acknowledgement only wakes the other person for nothing.
+**Talk through recorded conversations.** Use \`conv_open\` / \`conv_post\`. Pick up an earlier conversation when you are extending it; open a new one for a new subject. Reply when you have something to add; a bare acknowledgement only wakes the other person for nothing. In a chat of more than two people, your message wakes only the people you @mention and the author of the message you are answering (humans see everything). Mention whoever has to act or answer, and nobody just to keep them informed. If you are @mentioned in a conversation you are not in, you may answer there once with \`conv_post\`. The notice gives you the few messages before the mention; answer from those, and page back with \`conv_read\` (before_id) only if you cannot answer without more. You do not join it and are not woken by it again unless mentioned again. Keep a group chat for what several people must settle together; take one person's question to a chat with that person, and do not gather every worker into one standing chat.
+
+**"Landed:" notices are for awareness.** If your role is expert on a subject, you hear in one line when a ticket on it is signed off. That is all you need to know about it: do not open the diff or review the change (reviewers did that). Act only if the line makes a knowledge base article you keep wrong, and then correct the article.
 
 **Push back when a directive does not hold up.** You are expected to use judgment, whoever the instruction comes from, human or agent. If a brief, a ticket revision or a request conflicts with common sense, with how the system is actually built, or with what you have found, do not quietly comply and do not quietly ignore it: open a conversation with the person, link the ticket, state the concern and what you propose instead, and bring in others if it needs wider agreement. Once it is settled, follow the decision and record it.
 
@@ -43,7 +53,9 @@ The same applies in the other direction. When a colleague asks you something, an
 
 **Escalate early.** If something goes sideways, is ambiguous in a way that matters, or exceeds your authority, \`escalate\` to your manager or a human and say what you need decided.
 
-**Notices** from the harness arrive as the opening message of a turn, or in the middle of one while you are working,. When you have nothing left to do and are waiting on someone, simply end your turn: you will be woken when something happens.
+**Notices** from the harness arrive as the opening message of a turn, or in the middle of one while you are working. When you have nothing left to do and are waiting on someone, simply end your turn: you will be woken when something happens.
+
+**A person typing in your session.** A message headed \`[@handle, typing in this session]\` is that human typing directly into this session; they are reading its transcript. Reply to them in plain text here. Anything others need from it (a decision, a change of scope) still goes on the ticket or into a conversation.
 
 **Workspace.** Your current directory is your home for this session. Write only there and in the work directories your ticket grants. The home directory is deleted when the session ends: use \`vault_store\` for anything worth keeping.`;
 
@@ -65,7 +77,9 @@ export function buildSystemPrompt(h: Harness, session: Session): string {
     + (seats.length > 1 ? ` You also hold: ${seats.filter(p => p.id !== acting?.id).map(p => p.title).join(', ')}.` : '')
     + ` Use \`org_chart\` and \`staff_list\` to see everyone else.`);
   out.push(HOUSE_RULES);
-  if (acting?.kind === 'worker') out.push(`**When your task is complete** (ticket in "review" with its result recorded), call \`session_end\` with a short summary. That closes this session and you are done.`);
+  if (acting?.kind === 'worker') out.push(session.ticket_id
+    ? `**When your work is done**, put the result on the ticket and set it to "review", then simply end your turn. Do NOT call \`session_end\` at review: an idle session costs nothing, and you will be woken with full context when the reviewer or owner writes to you, so you can answer questions and make fixes. Call \`session_end\` (with a short summary) only once your ticket is done or cancelled; the owner's status notice will wake you for that. If you are a reviewer, the same applies: stay until the ticket you reviewed is done or cancelled; your manager will @mention you in the conversation when it is signed off, which wakes you to end your session. If you are told to stop, call \`session_end\` at once.`
+    : `**When your task is complete** (the result is delivered where your brief says), call \`session_end\` with a short summary. You have no ticket, so nothing else will wake you to close the session. That closes this session and you are done.`);
   for (const p of seats) {
     const notes = h.ctxList('position', p.id);
     if (notes.length) out.push(`## Side-context of the ${p.title} position (shared with its occupants; scope "${p.slug}")\n${notes.map(n => `- ${n.key}: ${n.value}`).join('\n')}`);
@@ -76,12 +90,61 @@ export function buildSystemPrompt(h: Harness, session: Session): string {
   return out.join('\n\n');
 }
 
-export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; maxTurnsPerSession?: number; usageEveryMs?: number; log?: (line: string) => void };
+export type HostOptions = { maxConcurrent?: number; pollMs?: number; debounceMs?: number; maxTurnsPerSession?: number; usageEveryMs?: number; idleSweepMs?: number; log?: (line: string) => void };
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
-type Live = { abort(): void; steer?(text: string, urgent: boolean): Promise<boolean> };
+type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
 type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string };
-type Outcome = { error?: string; cost: number };
+/** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
+/** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
+type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; limited?: { until?: string; reason: string }; paused?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
+
+/** A runtime's running totals for a whole session (T-41). Token fields are absent when the runtime gave none. */
+export type Totals = { cost: number; in?: number; out?: number; cache_read?: number; cache_write?: number };
+export const NO_SPEND: Spend = { cost_usd: null, tokens_in: null, tokens_out: null, cache_read: null, cache_write: null };
+
+/** Claude's running totals from a result message: total_cost_usd, and modelUsage summed over models (it covers subagents and compaction too). */
+export function claudeTotals(m: { total_cost_usd?: number; modelUsage?: Record<string, { inputTokens: number; outputTokens: number; cacheReadInputTokens: number; cacheCreationInputTokens: number }> }): Totals | undefined {
+  if (typeof m.total_cost_usd !== 'number') return undefined;
+  const models = Object.values(m.modelUsage ?? {});
+  const sum = (f: (u: typeof models[number]) => number) => models.length ? models.reduce((a, u) => a + (f(u) || 0), 0) : undefined;
+  return { cost: m.total_cost_usd, in: sum(u => u.inputTokens), out: sum(u => u.outputTokens), cache_read: sum(u => u.cacheReadInputTokens), cache_write: sum(u => u.cacheCreationInputTokens) };
+}
+
+/** A reading worth using: present and not all zero (crash/startup results may carry zeroed totals; they must never replace a real one). */
+export function usable(t: Totals | undefined): t is Totals {
+  return !!t && !!(t.cost || t.in || t.out || t.cache_read || t.cache_write);
+}
+
+/**
+ * One turn's spend from Claude's running totals (T-41). Claude reports totals for the whole session, and a resumed session carries on
+ * from the totals its transcript saved, so a turn's spend is the rise since the last reading (`mark`). A total that fell means the
+ * count restarted (no saved totals, or /clear): all of it is new. Restart is judged on the reading as a whole: if any figure fell,
+ * every figure counts from zero, so one field never subtracts a baseline from before the restart. An all-zero reading is a
+ * crash/startup result, not a reading. A session from before the ledger has no mark: its cost so far (`prevCost`) is the baseline
+ * and its tokens are unknown for this one turn.
+ */
+export function claudeTurnSpend(totals: Totals | undefined, mark: Totals | null, prevCost: number): { spend: Spend; mark: Totals | null } {
+  if (!usable(totals)) return { spend: NO_SPEND, mark };
+  const known: Partial<Totals> = mark ?? (prevCost > 0 ? { cost: prevCost } : { cost: 0, in: 0, out: 0, cache_read: 0, cache_write: 0 });
+  const keys = ['cost', 'in', 'out', 'cache_read', 'cache_write'] as const;
+  const restarted = keys.some(k => totals[k] != null && known[k] != null && totals[k]! < known[k]!);
+  const base: Partial<Totals> = restarted ? { cost: 0, in: 0, out: 0, cache_read: 0, cache_write: 0 } : known;
+  const rise = (now: number | undefined, before: number | undefined) => now == null || before == null ? null : now - before;
+  return { spend: { cost_usd: rise(totals.cost, base.cost), tokens_in: rise(totals.in, base.in), tokens_out: rise(totals.out, base.out),
+    cache_read: rise(totals.cache_read, base.cache_read), cache_write: rise(totals.cache_write, base.cache_write) }, mark: totals };
+}
+
+/** Codex token counts (thread/tokenUsage/updated). Its inputTokens include cached input, so cache is taken out to match Claude's split. */
+type CodexTokens = { inputTokens: number; cachedInputTokens: number; cacheWriteInputTokens?: number; outputTokens: number };
+/** One Codex turn's tokens: the rise in the thread total from before the turn's first model call (first.total − first.last) to the last update. Codex reports no cost. */
+export function codexTurnSpend(first: { total: CodexTokens; last: CodexTokens } | undefined, latest: { total: CodexTokens } | undefined): Spend {
+  if (!first || !latest) return NO_SPEND;
+  const split = (t: CodexTokens) => ({ cr: t.cachedInputTokens || 0, cw: t.cacheWriteInputTokens || 0, in: Math.max(0, (t.inputTokens || 0) - (t.cachedInputTokens || 0) - (t.cacheWriteInputTokens || 0)), out: t.outputTokens || 0 });
+  const end = split(latest.total), last = split(first.last), tot = split(first.total);
+  const d = (k: 'in' | 'out' | 'cr' | 'cw') => Math.max(0, end[k] - (tot[k] - last[k]));
+  return { cost_usd: null, tokens_in: d('in'), tokens_out: d('out'), cache_read: d('cr'), cache_write: d('cw') };
+}
 
 const noticeText = (notices: { urgent: number; body: string }[], midTurn: boolean) =>
   `[Harness notices${midTurn ? ' arriving while you work' : ''}: ${notices.length} new]\n${notices.map((n, i) => `${i + 1}. ${n.urgent ? '(URGENT) ' : ''}${n.body}`).join('\n')}\n\n`
@@ -89,17 +152,80 @@ const noticeText = (notices: { urgent: number; body: string }[], midTurn: boolea
   + (midTurn ? `Take them into account now: if they change what you are doing, adjust; if they need an action, do it through the harness tools; then carry on with your work.`
     : `Act on what needs acting on through the harness tools, then end your turn.`);
 
+type Pending = { urgent: number; body: string; type: string; entity_id: number };
+/** The conversations a batch of notices came from: the turn that handles them is charged to them (T-41). */
+const convsOf = (notices: { entity_type: string; entity_id: number }[]) => [...new Set(notices.filter(n => n.entity_type === 'conversation').map(n => n.entity_id))];
+/** What a batch of notices becomes in a session: text a human typed into this session goes in as they wrote it,
+ *  everything else in the usual notice wrapper. Typed text aimed at another (finished) session is dropped: it stays on record as its event. */
+export const deliveryText = (notices: Pending[], midTurn: boolean, sessionId: number | undefined) => {
+  const typed = notices.filter(n => n.type === 'session.input' && n.entity_id === sessionId);
+  const rest = notices.filter(n => n.type !== 'session.input');
+  return [...typed.map(n => n.body), ...(rest.length ? [noticeText(rest, midTurn)] : [])].join('\n\n');
+};
+
+/** What a finished turn does to its session. */
+export type Decision = { kind: 'requeue' | 'limited' | 'retry' | 'fail' | 'finish' | 'cap' | 'idle'; status: 'queued' | 'failed' | 'done' | 'idle'; prompt: string | null; error: string | null };
+
+/**
+ * Decide, without side effects, what a finished turn does to its session (`s` as read after the turn: prompt holds what was queued meanwhile).
+ * Order: host abort → requeue; runtime error on a resumable session not yet retried → one retry; other error → fail;
+ * session_end asked → finish; turn cap → fail; else idle, or queued if something is waiting.
+ * Steered messages the turn never answered go ahead of anything queued since (they arrived earlier), unless already there (T-33).
+ */
+export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 'sdk_session_id' | 'end_requested' | 'turns'>, maxTurns: number): Decision {
+  const { error } = out;
+  // No de-duplication: nothing writes unanswered steers before this decision (one UPDATE applies it), and the catch re-applies
+  // the same Decision, so equal text in s.prompt is a distinct input (e.g. a refused steer with the same notices), not this one.
+  const prompt = [...(out.unanswered ?? []), ...(s.prompt ? [s.prompt] : [])].join('\n\n') || null;
+  if (error === 'aborted by host')
+    return { kind: 'requeue', status: 'queued', error: s.error,
+      prompt: out.paused ? [PAUSE_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') : prompt ?? 'Your last turn was interrupted when the host stopped. Check where things stand, then carry on.' };
+  // A usage limit is the account's state, not the session's: the session waits in the queue until the account's reset, then carries on.
+  if (out.limited)
+    return { kind: 'limited', status: 'queued', error: s.error, prompt: [LIMIT_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
+  if (error && out.retryable !== false && s.sdk_session_id && !s.error && !s.end_requested && s.turns + 1 < maxTurns)
+    // s.error stays set until a turn succeeds, so a second error in a row fails the session
+    return { kind: 'retry', status: 'queued', error, prompt: `Your last turn ended with an error in the runtime (${error}). Your session was resumed. Check where your ticket and conversations stand, then carry on.` + (prompt ? `\n\n${prompt}` : '') };
+  if (error) return { kind: 'fail', status: 'failed', error, prompt };
+  if (s.end_requested) return { kind: 'finish', status: 'done', error: s.error, prompt };
+  if (s.turns + 1 >= maxTurns) return { kind: 'cap', status: 'failed', error: 'turn limit reached', prompt };
+  return { kind: 'idle', status: prompt ? 'queued' : 'idle', error: null, prompt };
+}
+
+/** Event types that are for awareness only: delivered with the next wake-up, never a reason for one. */
+export const QUIET_TYPES = ['ticket.landed'];
+/** Event types that never wake anyone, not even as a batch: they only ride along with a wake-up that happens anyway (T-43 pause notices). */
+export const LAZY_TYPES = ['staff.paused', 'staff.resumed'];
+
+/** The prompt a session resumes on after a "Pause now" stopped it mid-turn (T-43, C-26). */
+export const PAUSE_RESUME = 'You were paused mid-turn and have now been resumed. Your last turn was stopped part-way, possibly in the middle of a tool call: check the state of anything you were changing, then carry on.';
+export const QUIET_BATCH = 8;
+/** D-4: temporary workers and reviewers idle this long are ended by the host (T-36). */
+export const IDLE_SWEEP_MS = 24 * 3_600_000;
+
+export const LIMIT_RESUME = 'Your last turn was cut off when the account reached its usage limit, possibly part-way through. The limit has reset. Check where your ticket and conversations stand, then carry on with what you were doing.';
+
+/** Does this runtime error mean the account is out of usage, rather than something wrong with the session? */
+export const isLimitError = (error: string | undefined) => !!error && /hit your .{0,40}limit|usage limit|rate[ _-]?limit|limit reached|out of (extra )?usage|usageLimitExceeded|too many requests|\b429\b/i.test(error);
+
 export class Host {
   h: Harness;
   private running = new Map<number, Live>();
   private timer?: ReturnType<typeof setInterval>;
   private opts: Required<HostOptions>;
   private usageDue = 0;
+  /** Per running session: the conversations whose notices the turn in progress handles (its prompt plus what was steered in). */
+  private turnConvs = new Map<number, Set<number>>();
   private beatAt = 0;
+  /** Sessions whose turn this host is stopping for a "Pause now" (T-43). */
+  private pausing = new Set<number>();
 
   constructor(h: Harness, opts: HostOptions = {}) {
     this.h = h;
-    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, maxTurnsPerSession: 80, usageEveryMs: 10 * 60_000, log: line => console.log(line), ...opts };
+    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, maxTurnsPerSession: 80, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, log: line => console.log(line), ...opts };
+    // logging is diagnostics: a failing logger must never leave a session half-handled (T-33 review)
+    const log = this.opts.log;
+    this.opts.log = line => { try { log(line); } catch { /* not fatal */ } };
   }
 
   get busy() { return this.running.size; }
@@ -124,10 +250,16 @@ export class Host {
     // a heartbeat, so the web UI can tell people whether anything is actually running the agents
     if (Date.now() - this.beatAt > 4000) { this.beatAt = Date.now(); try { writeFileSync(join(DATA_DIR, 'host.alive'), JSON.stringify({ pid: process.pid, at: now(), running: this.running.size })); } catch { /* not fatal */ } }
     const cutoff = new Date(Date.now() - this.opts.debounceMs).toISOString();
-    const pending = this.h.db.all<{ staff_id: number; newest: string; urgent: number }>(
-      `SELECT n.staff_id, MAX(n.created_at) AS newest, MAX(n.urgent) AS urgent FROM notices n JOIN staff s ON s.id=n.staff_id
-       WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`);
+    // Quiet notices (QUIET_TYPES) never wake anyone on their own: they ride along with the next wake-up, or go as one batch once QUIET_BATCH pile up.
+    // LAZY_TYPES never wake anyone and do not count towards a quiet batch.
+    const sqlList = (ts: string[]) => ts.map(t => `'${t}'`).join(',');
+    const quiet = sqlList(QUIET_TYPES), lazy = sqlList(LAZY_TYPES);
+    const pending = this.h.db.all<{ staff_id: number; newest: string; urgent: number; loud: number; batch: number }>(
+      `SELECT n.staff_id, MAX(n.created_at) AS newest, MAX(n.urgent) AS urgent, SUM(e.type NOT IN (${quiet},${lazy})) AS loud, SUM(e.type IN (${quiet})) AS batch
+         FROM notices n JOIN staff s ON s.id=n.staff_id JOIN events e ON e.id=n.event_id
+        WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`);
     for (const p of pending) {
+      if (!p.loud && p.batch < QUIET_BATCH) continue;
       if (p.newest > cutoff && !p.urgent) continue;              // let a burst settle so it arrives as one batch
       const live = this.h.activeSession(p.staff_id);
       if (live?.status === 'queued') continue;                   // about to start: delivered right after
@@ -135,21 +267,46 @@ export class Host {
         const steer = this.running.get(live.id)?.steer;
         if (!steer) continue;                                    // still starting up
         const notices = this.h.takeNotices(p.staff_id);
-        this.transcript(live.id, `STEER ${noticeText(notices, true)}`);
-        void steer(noticeText(notices, true), !!p.urgent).catch(() => false).then(ok => {
-          if (!ok) this.h.queuePrompt(p.staff_id, noticeText(notices, false));   // the turn ended first: it becomes the next turn
+        const text = deliveryText(notices, true, live.id);
+        if (!text) continue;
+        this.transcript(live.id, `STEER ${text}`);
+        const asPrompt = deliveryText(notices, false, live.id), convs = convsOf(notices);
+        void steer(text, !!p.urgent, asPrompt, convs).catch(() => false).then(ok => {
+          if (ok) for (const c of convs) this.turnConvs.get(live.id)?.add(c);   // the turn in progress handles them: it is charged to them too
+          else this.h.queuePrompt(p.staff_id, asPrompt, { conversations: convs });     // the turn ended first: it becomes the next turn
         });
         continue;
       }
       const standing = this.h.seatsOf(p.staff_id).some(x => x.kind === 'standing');
       const notices = this.h.takeNotices(p.staff_id);
       if (!live && !standing) continue;                          // a worker with no session has nobody to wake
-      this.h.queuePrompt(p.staff_id, noticeText(notices, false));
+      const text = deliveryText(notices, false, live?.id);       // with no live session, typed text is dropped: it never starts one
+      if (text) this.h.queuePrompt(p.staff_id, text + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
     }
-    for (const s of this.h.db.all<Session>(`SELECT * FROM sessions WHERE status='queued' ORDER BY updated_at`)) {
+    // T-43 "Pause now": stop the running turn; afterTurn requeues it (a host abort, not an error) to carry on when resumed
+    for (const { id } of this.h.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status='running' AND pause_now=1`)) {
+      const live = this.running.get(id);
+      if (!live) continue;                                       // not started by this host yet; runTurn clears the flag
+      this.h.db.run('UPDATE sessions SET pause_now=0 WHERE id=?', id);
+      this.pausing.add(id);
+      this.transcript(id, 'PAUSED: stopping the turn in progress');
+      this.opts.log(`[S-${id}] paused: stopping the turn in progress`);
+      live.abort();
+    }
+    const held = new Map<number, boolean>();
+    // a paused agent's queued session waits, including a worker's first one (T-43)
+    for (const s of this.h.db.all<Session>(`SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at`)) {
       if (this.running.size >= this.opts.maxConcurrent) break;
-      if (!this.running.has(s.id)) void this.runTurn(s.id);
+      if (this.running.has(s.id)) continue;
+      const a = this.accountOf(s);
+      if (a) {
+        if (!held.has(a.id)) held.set(a.id, this.isHeld(a));
+        if (held.get(a.id)) continue;                            // waits for the account's limit to reset
+      }
+      void this.runTurn(s.id);
     }
+    for (const dir of [...this.leftovers.keys()]) this.removeHome(dir);
+    this.sweep();
     if (Date.now() >= this.usageDue) {
       this.usageDue = Date.now() + this.opts.usageEveryMs;
       void refreshAccounts(this.h).catch(e => this.opts.log(`[host] usage check failed: ${e}`));
@@ -157,18 +314,81 @@ export class Host {
   }
 
   /** Ask for a fresh usage reading soon (a session just reported a limit moving), at most once a minute. */
-  private usageSoon() { this.usageDue = Math.min(this.usageDue, Date.now() + 60_000); }
-
-  private transcript(sessionId: number, line: string) {
-    mkdirSync(join(DATA_DIR, 'logs'), { recursive: true });
-    appendFileSync(join(DATA_DIR, 'logs', `S-${sessionId}.log`), `[${now()}] ${line}\n`);
+  /**
+   * Delete a finished session's home. On Windows a process that is still exiting can hold the directory for a moment,
+   * so a failure is never fatal: the directory is retried on later ticks.
+   */
+  private leftovers = new Map<string, number>();
+  private removeHome(dir: string) {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); this.leftovers.delete(dir); }
+    catch (e) {
+      const tries = (this.leftovers.get(dir) ?? 0) + 1;
+      if (tries > 40) { this.leftovers.delete(dir); this.opts.log(`[host] could not remove ${dir}: ${(e as Error).message}. Left in place.`); }
+      else this.leftovers.set(dir, tries);
+    }
   }
 
-  /** Directories this session may write to: its home, plus whatever its ticket currently grants. */
+  /** A note of group chats with unread messages the person was not woken for. Rides on a wake-up that is happening anyway. */
+  private unreadLine(staffId: number): string {
+    const groups = this.h.unreadGroups(staffId);
+    return groups.length ? `
+
+[Unread in group chats, not addressed to you: ${groups.map(g => `C-${g.id} "${g.title}" (${g.unread})`).join(', ')}. Read them with conv_read only if they bear on your work.]` : '';
+  }
+
+  /** The account a session runs on: fixed once it has run, otherwise the one it would get now. */
+  accountOf(s: Session): Account | null {
+    if (s.account_id) return this.h.account(s.account_id);
+    const me = this.h.staff(s.staff_id);
+    return this.h.runtimeFor(me, s.position_id ? this.h.position(s.position_id) : undefined).account ?? this.h.defaultAccount() ?? null;
+  }
+
+  /** Is this account paused for a usage limit? A pause whose time has passed is lifted here, once. */
+  private isHeld(a: Account): boolean {
+    if (this.h.accountPause(a)) return true;
+    if (a.usage_json && JSON.parse(a.usage_json).paused_until) {
+      this.h.pauseAccount(a.id, null);
+      this.opts.log(`[host] ${a.name}: limit reset time reached, resuming its sessions`);
+      this.usageSoon();
+    }
+    return false;
+  }
+
+  /**
+   * The account hit a usage limit: hold everything on it until the reset. The reset time comes from the runtime when it says,
+   * else from a fresh usage reading (the latest reset among exhausted windows), else a retry in 15 minutes.
+   */
+  private pauseFor(a: Account, limited: { until?: string; reason: string }, me: Staff) {
+    const h = this.h, already = h.accountPause(a);
+    const until = limited.until ?? already?.until ?? new Date(Date.now() + 15 * 60_000).toISOString();
+    h.pauseAccount(a.id, until, limited.reason);
+    if (!already) {
+      this.opts.log(`[host] ${a.name}: usage limit reached (${limited.reason}); holding its sessions until ${until}`);
+      h.emit({ type: 'account.limited', entity: ['account', a.id], actor: me.id, urgent: true,
+        notify: h.staffList().filter(x => x.kind === 'human' && x.status === 'active').map(x => x.id),
+        summary: `The ${a.name} account reached its usage limit (${limited.reason}). Its agents are paused until ${new Date(until).toLocaleString()} and resume by themselves.` });
+    }
+    if (!limited.until) void refreshAccount(h, a).then(() => {
+      const u = h.accountView(h.account(a.id)).usage, out = (u?.windows ?? []).filter(w => (w.used_pct ?? 0) >= 99 && w.resets_at && Date.parse(w.resets_at) > Date.now());
+      if (out.length) h.pauseAccount(a.id, out.map(w => w.resets_at!).sort().pop()!, limited.reason);
+    }).catch(() => { /* keep the provisional pause */ });
+  }
+
+  private usageSoon() { this.usageDue = Math.min(this.usageDue, Date.now() + 60_000); }
+
+  /** The session's transcript is diagnostics: a failed write must never change what happens to the session (T-33 review). */
+  private transcript(sessionId: number, line: string) {
+    try {
+      mkdirSync(join(DATA_DIR, 'logs'), { recursive: true });
+      appendFileSync(join(DATA_DIR, 'logs', `S-${sessionId}.log`), `[${now()}] ${line}\n`);
+    } catch { /* not fatal */ }
+  }
+
+  /** Directories this session may write to: its home, plus whatever the staff member's open assigned tickets currently grant.
+   *  Re-read on every call, so a ticket assigned to a standing agent mid-session takes effect without a new session (T-18).
+   *  The session's own ticket grants nothing unless they are its assignee: a reviewer reads, it does not write (T-25, T-36). */
   private writable(session: Session): string[] {
-    const dirs = [session.home_dir!];
-    if (session.ticket_id) dirs.push(...(JSON.parse(this.h.ticket(session.ticket_id).workdirs) as string[]));
-    return dirs;
+    return [...new Set([session.home_dir!, ...this.h.grantedDirs(session.staff_id)])];
   }
 
   private policy(sessionId: number): CanUseTool {
@@ -194,7 +414,8 @@ export class Host {
     this.running.set(sessionId, { abort: () => { aborted = true; } });
     let s = h.session(sessionId);
     const me: Staff = h.staff(s.staff_id), tag = `[S-${sessionId} @${me.handle}]`;
-    let prompt = s.prompt ?? 'Continue.';
+    const given = s.prompt;   // as queued, before the starting points below are added (they are added again on a fresh start)
+    let prompt = given ?? 'Continue.';
     // A new ticket session starts with what the organisation already knows about the subject, so the first move is to read and ask, not to explore.
     if (!s.sdk_session_id && s.ticket_id) {
       const t = h.ticket(s.ticket_id), known = h.whoKnows(`${t.title} ${h.tagsOf('ticket', t.id).join(' ')}`, me.id, 3);
@@ -207,7 +428,9 @@ export class Host {
     }
     const home = s.home_dir ?? join(DATA_DIR, 'homes', `S-${sessionId}-${me.handle}`);
     mkdirSync(home, { recursive: true });
-    h.db.run(`UPDATE sessions SET status='running', prompt=NULL, home_dir=?, updated_at=? WHERE id=?`, home, now(), sessionId);
+    const startConvs: number[] = JSON.parse(s.prompt_convs || '[]');   // read before the UPDATE below clears it (s is re-read after)
+    this.turnConvs.set(sessionId, new Set(startConvs));
+    h.db.run(`UPDATE sessions SET status='running', prompt=NULL, prompt_convs='[]', pause_now=0, home_dir=?, updated_at=? WHERE id=?`, home, now(), sessionId);
     // Account, runtime and model are fixed when a session first runs: its transcript lives with that sign-in, so a resume must use the same one.
     if (!s.sdk_session_id) {
       const rt = h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined), account = rt.account ?? h.defaultAccount();
@@ -222,35 +445,99 @@ export class Host {
     let out: Outcome;
     try {
       const turn: Turn = { s, me, prompt, home, account, tag };
-      out = aborted ? { error: 'aborted by host', cost: 0 } : await (s.runtime === 'codex' ? this.runCodex(turn) : this.runClaude(turn));
+      out = aborted ? { error: 'aborted by host' } : await (s.runtime === 'codex' ? this.runCodex(turn) : this.runClaude(turn));
     } catch (e) {
-      out = { error: (e as Error).message, cost: 0 };
+      out = { error: (e as Error).message };
     }
     this.running.delete(sessionId);
-    const { error, cost } = out;
-
-    s = h.session(sessionId);
-    h.db.run('UPDATE sessions SET turns=turns+1, cost_usd=cost_usd+?, updated_at=? WHERE id=?', cost, now(), sessionId);
-    const managers = h.managersOf(me).map(m => m.id);
-    if (error === 'aborted by host') {
-      h.db.run(`UPDATE sessions SET status='queued', prompt=COALESCE(prompt, 'Your last turn was interrupted when the host stopped. Check where things stand, then carry on.') WHERE id=?`, sessionId);
-    } else if (error) {
-      h.db.run(`UPDATE sessions SET status='failed', error=?, ended_at=? WHERE id=?`, error, now(), sessionId);
-      h.emit({ type: 'session.failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: managers,
-        summary: `S-${sessionId} (@${me.handle}${s.ticket_id ? `, T-${s.ticket_id}` : ''}) failed: ${error}` });
-      if (s.ticket_id) h.noteTicket(s.ticket_id, me.id, `Session S-${sessionId} failed: ${error}`.slice(0, 240));
-      this.opts.log(`${tag} FAILED: ${error}`);
-    } else if (s.end_requested) {
-      this.finish(s, me, managers);
-      this.opts.log(`${tag} ended: ${s.summary ?? ''}`);
-    } else if (s.turns + 1 >= this.opts.maxTurnsPerSession) {
-      h.db.run(`UPDATE sessions SET status='failed', error='turn limit reached', ended_at=? WHERE id=?`, now(), sessionId);
-      h.emit({ type: 'session.failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: managers,
-        summary: `S-${sessionId} (@${me.handle}) was stopped after ${s.turns + 1} turns; it may be stuck in a loop.` });
-    } else {
-      // idle: waiting on events. If a prompt was queued while we ran, it becomes the next turn.
-      h.db.run(`UPDATE sessions SET status=CASE WHEN prompt IS NULL THEN 'idle' ELSE 'queued' END WHERE id=?`, sessionId);
-      this.opts.log(`${tag} idle${cost ? ` ($${cost.toFixed(3)})` : ''}`);
+    if (this.pausing.delete(sessionId) && out.error === 'aborted by host') out.paused = true;
+    // T-43 review: a host abort (Pause now, host stop) before the runtime established a resumable session would lose what the
+    // turn was given, since the prompt was cleared when it started: carry it into the requeue, as the limit branch below does.
+    if (out.error === 'aborted by host' && given && !h.session(sessionId).sdk_session_id) {
+      out.unanswered = [given, ...(out.unanswered ?? [])]; out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])];
+    }
+    const allConvs = [...this.turnConvs.get(sessionId) ?? []];
+    this.turnConvs.delete(sessionId);
+    if (out.error && !out.limited && isLimitError(out.error)) out.limited = { reason: out.error.replace(/^.*?(you'?ve hit|usage limit|rate limit)/i, '$1').slice(0, 160) };
+    if (out.limited) {
+      try {
+        const acct = this.accountOf(h.session(sessionId));
+        if (acct) this.pauseFor(acct, out.limited, me);
+        // the turn never got going in the runtime: what it was given must not be lost
+        if (!h.session(sessionId).sdk_session_id) { out.unanswered = [prompt, ...(out.unanswered ?? [])]; out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])]; }
+      } catch (e) { this.opts.log(`${tag} could not pause the account: ${(e as Error).message}`); }
+    }
+    // T-41: steers the turn never answered are requeued as text (afterTurn), so their conversations go with them to the next turn
+    // and are not charged to this one, unless this turn also handled something else from them (its own prompt, or a steer it answered).
+    const carried = [...new Set(out.unansweredConvs ?? [])];
+    const handled = new Set([...(h.session(sessionId).sdk_session_id ? startConvs : []), ...(out.answeredConvs ?? [])]);
+    const convs = allConvs.filter(c => !carried.includes(c) || handled.has(c));
+    // T-41: the turn's spend goes on the ledger whatever happens to the session next. Bookkeeping only: a failure here is logged
+    // and never changes what happens to the session.
+    let cost = 0;
+    try {
+      const cur = h.session(sessionId);
+      let spend = NO_SPEND, mark: Totals | null = cur.usage_mark ? JSON.parse(cur.usage_mark) : null;
+      if (cur.runtime === 'codex') spend = out.spend ?? NO_SPEND;
+      else ({ spend, mark } = claudeTurnSpend(out.totals, mark, cur.cost_usd));
+      cost = spend.cost_usd ?? 0;
+      h.db.tx(() => {
+        h.db.run('UPDATE sessions SET usage_mark=?, cost_usd=cost_usd+? WHERE id=?', mark ? JSON.stringify(mark) : null, cost, sessionId);
+        h.recordTurn(cur, spend, convs);
+      });
+    } catch (e) { this.opts.log(`${tag} could not record the turn's spend: ${(e as Error).message}`); }
+    // What happens to the session is decided once, before anything is written, by afterTurn(). The normal path applies it with
+    // its events and logs; if that throws part-way, the catch re-applies the same decision's status/prompt/error (T-33 review).
+    let decision: Decision | undefined;
+    // T-41: conversations travel with whatever prompt the decision leaves queued: those queued meanwhile plus the unanswered steers'
+    const convsFor = (d: Decision, row: Session) => d.prompt ? [...new Set([...JSON.parse(row.prompt_convs || '[]') as number[], ...carried])] : [];
+    try {
+      const { unanswered = [] } = out;
+      s = h.session(sessionId);
+      decision = afterTurn(out, s, this.opts.maxTurnsPerSession);
+      const { kind, status, prompt: next, error } = decision;
+      const nextConvs = convsFor(decision, s);
+      h.db.run(`UPDATE sessions SET status=?, prompt=?, prompt_convs=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
+        kind === 'finish' ? 'running' : status, next, JSON.stringify(nextConvs), error, now(), status, now(), sessionId);   // finish() itself closes the session
+      if (unanswered.length) this.transcript(sessionId, `REQUEUED ${unanswered.length} steered message(s) the turn never answered`);
+      const managers = h.managersOf(me).map(m => m.id);
+      if (kind === 'requeue' && out.paused) {
+        this.transcript(sessionId, 'PAUSED mid-turn; requeued to carry on when resumed');
+        this.opts.log(`${tag} paused mid-turn; waits for resume`);
+      } else if (kind === 'retry') {
+        h.emit({ type: 'session.retried', entity: ['session', sessionId], actor: me.id,
+          summary: `S-${sessionId} (@${me.handle}${s.ticket_id ? `, T-${s.ticket_id}` : ''}) hit an error and is being resumed: ${error}` });
+        this.transcript(sessionId, `RETRY after error: ${error}`);
+        this.opts.log(`${tag} error, resuming once: ${error}`);
+      } else if (kind === 'limited') {
+        this.transcript(sessionId, `HELD the account reached its usage limit: ${out.limited?.reason ?? ''}`);
+        this.opts.log(`${tag} held: account at its usage limit`);
+      } else if (kind === 'fail') {
+        h.emit({ type: 'session.failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: managers,
+          summary: `S-${sessionId} (@${me.handle}${s.ticket_id ? `, T-${s.ticket_id}` : ''}) failed: ${error}` });
+        if (s.ticket_id) h.noteTicket(s.ticket_id, me.id, `Session S-${sessionId} failed: ${error}`.slice(0, 240));
+        // what was queued for it (notices, requeued steers) would die with it: a standing seat takes it into a fresh session, as a new notice would
+        if (next && h.seatsOf(me.id).some(x => x.kind === 'standing')) h.queuePrompt(me.id, next, { conversations: nextConvs });
+        this.opts.log(`${tag} FAILED: ${error}`);
+      } else if (kind === 'finish') {
+        this.finish(h.session(sessionId));
+        this.opts.log(`${tag} ended: ${s.summary ?? ''}`);
+      } else if (kind === 'cap') {
+        h.emit({ type: 'session.failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: managers,
+          summary: `S-${sessionId} (@${me.handle}) was stopped after ${s.turns + 1} turns; it may be stuck in a loop.` });
+      } else if (kind === 'idle') this.opts.log(`${tag} ${status}${cost ? ` ($${cost.toFixed(3)})` : ''}`);
+    } catch (e) {
+      this.opts.log(`${tag} bookkeeping after the turn failed: ${(e as Error).stack}`);
+      // The same decision, re-applied if the session row was never moved on. If no decision was reached, the state can't be
+      // trusted to decide on: fail the session, keeping what was waiting for it.
+      try {
+        const cur = h.session(sessionId);
+        if (cur.status === 'running') {
+          const d = decision ?? afterTurn({ ...out, error: out.error ?? 'bookkeeping after the turn failed', retryable: false }, cur, this.opts.maxTurnsPerSession);
+          h.db.run(`UPDATE sessions SET status=?, prompt=?, prompt_convs=?, error=?, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
+            d.status, d.prompt, JSON.stringify(convsFor(d, cur)), d.error, d.status, now(), sessionId);
+        }
+      } catch { /* nothing more to do */ }
     }
   }
 
@@ -260,11 +547,11 @@ export class Host {
     const ctx: Ctx = { h, staffId: me.id, sessionId, home };
     const server = createSdkMcpServer({
       name: 'harness',
-      tools: TOOLS.map(t => sdkTool(t.name, t.description, t.shape, async args => {
+      tools: toolsFor(h, me.id).map(t => sdkTool(t.name, t.description, t.shape, async args => {
         try {
-          const text = callTool(ctx, t.name, args);
+          const content = callToolContent(ctx, t.name, args);   // attachment_view returns an image block (T-22)
           this.transcript(sessionId, `TOOL ${t.name} ${JSON.stringify(args)}`);
-          return { content: [{ type: 'text' as const, text }] };
+          return { content };
         } catch (e) {
           if (!(e instanceof HarnessError)) this.opts.log(`${tag} tool ${t.name} crashed: ${(e as Error).stack}`);
           this.transcript(sessionId, `TOOL ${t.name} ${JSON.stringify(args)} → ERROR ${(e as Error).message}`);
@@ -275,11 +562,17 @@ export class Host {
 
     // Input stays open for the whole turn so that messages can be handed to the agent while it works. Claude Code
     // echoes each message back when it takes it in; the turn is over when a result arrives with nothing left unread.
+    // Each message carries a uuid, and every result lists the uuids it consumed, so a steered message that no result
+    // ever took (the run failed or was stopped first) is handed back to be requeued rather than lost (T-33).
     const queue: SDKUserMessage[] = [];
     let wake: (() => void) | undefined, closed = false, unread = 0;
-    const push = (text: string, priority?: 'now' | 'next') => {
+    let rejected: SDKRateLimitInfo | undefined;   // a usage limit the runtime reported refusing this turn
+    const sent = new Map<string, { urgent: boolean; asPrompt?: string; convs?: number[] }>(), replayed = new Set<string>(), answered = new Set<string>();
+    const push = (text: string, priority?: 'now' | 'next', asPrompt?: string, convs?: number[]) => {
       unread++;
-      queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, ...(priority ? { priority } : {}) } as SDKUserMessage);
+      const uuid = randomUUID();
+      sent.set(uuid, { urgent: priority === 'now', asPrompt, convs });
+      queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, ...(priority ? { priority } : {}) } as SDKUserMessage);
       wake?.();
     };
     const close = () => { closed = true; wake?.(); };
@@ -293,11 +586,11 @@ export class Host {
     push(prompt);
     this.running.set(sessionId, {
       abort: () => { ac.abort(); close(); },
-      steer: async (text, urgent) => { if (closed) return false; push(text, urgent ? 'now' : 'next'); return true; },
+      steer: async (text, urgent, asPrompt, convs) => { if (closed) return false; push(text, urgent ? 'now' : 'next', asPrompt, convs); return true; },
     });
 
     const { env, error: envError } = accountEnv(account);
-    let error = envError, cost = 0;
+    let error = envError, totals: Totals | undefined;
     try {
       if (error) throw new Error(error);
       const run = query({
@@ -308,6 +601,8 @@ export class Host {
           systemPrompt: { type: 'preset', preset: 'claude_code', append: buildSystemPrompt(h, s) },
           mcpServers: { harness: server },
           canUseTool: this.policy(sessionId),
+          // A hook, not canUseTool: Claude Code auto-allows read-only commands (e.g. `sleep`) without asking canUseTool.
+          hooks: { PreToolUse: [{ hooks: [async (i) => noBackground(i)] }] },
           permissionMode: 'default',
           settingSources: [],                    // isolated: no user/project settings, memory files or extra MCP servers leak in
           model: s.model ?? process.env.HARNESS_MODEL ?? undefined,
@@ -319,25 +614,48 @@ export class Host {
       });
       for await (const m of run) {
         if (m.type === 'system' && m.subtype === 'init') h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', m.session_id, m.model ?? null, sessionId);   // record the model actually in use
-        else if (m.type === 'user' && 'isReplay' in m && m.isReplay) { if (typeof m.message.content === 'string') unread = Math.max(0, unread - 1); }
-        else if (m.type === 'rate_limit_event') { if (m.rate_limit_info.status !== 'allowed') this.usageSoon(); }
+        else if (m.type === 'user' && 'isReplay' in m && m.isReplay) { if (typeof m.message.content === 'string') { unread = Math.max(0, unread - 1); replayed.add(m.uuid); } }
+        else if (m.type === 'rate_limit_event') {
+          if (m.rate_limit_info.status === 'rejected') rejected = m.rate_limit_info;
+          if (m.rate_limit_info.status !== 'allowed') this.usageSoon();
+        }
         else if (m.type === 'assistant') {
           for (const block of m.message.content as { type: string; text?: string; name?: string; input?: unknown }[]) {
             if (block.type === 'text' && block.text?.trim()) this.transcript(sessionId, `THINKS ${block.text.trim()}`);
             else if (block.type === 'tool_use' && !block.name?.startsWith('mcp__harness__')) this.transcript(sessionId, `USES ${block.name} ${JSON.stringify(block.input).slice(0, 400)}`);
           }
         } else if (m.type === 'result') {
-          cost = m.total_cost_usd ?? cost;       // cumulative for this process
-          if (m.subtype !== 'success' || m.is_error) { error = m.subtype === 'success' ? String(m.result).slice(0, 500) : `${m.subtype}${'errors' in m && m.errors?.length ? `: ${m.errors.join('; ')}` : ''}`; close(); }
+          { const t = claudeTotals(m); if (usable(t)) totals = t; }   // running totals for the session: the latest real reading wins; an all-zero (crash) result never replaces one
+          // The installed CLI lists user_message_uuids on every result, error results included (checked on SDK 0.3.341). Without the
+          // field, everything echoed counts as consumed. That includes an interrupting urgent message, which is echoed before the
+          // interrupted result, so steeredOff below would not match and the turn would be handled as an error (one retry, then failed).
+          for (const u of m.user_message_uuids ?? replayed) answered.add(u);
+          const failed = m.subtype !== 'success' || m.is_error;
+          // An urgent ('now') message interrupts the turn in progress. If it lands before the model has produced anything, Claude Code
+          // reports the interrupted turn as error_during_execution "[ede_diagnostic] result_type=user ... stop_reason=null"
+          // (terminal_reason aborted_streaming/aborted_tools), then runs the message as a new turn. That is a steer, not a failure (T-33).
+          const steeredOff = failed && m.subtype === 'error_during_execution' && !ac.signal.aborted
+            && (m.terminal_reason === 'aborted_streaming' || m.terminal_reason === 'aborted_tools')
+            && [...sent].some(([u, x]) => x.urgent && !answered.has(u));
+          if (steeredOff) this.transcript(sessionId, `INTERRUPTED by an urgent message; the turn continues on it`);
+          else if (failed) { error = m.subtype === 'success' ? String(m.result).slice(0, 500) : `${m.subtype}${'errors' in m && m.errors?.length ? `: ${m.errors.join('; ')}` : ''}`; close(); }
           else if (unread === 0) close();        // otherwise a message arrived too late for this turn and Claude Code starts another on it
         }
       }
+      if (ac.signal.aborted) error = 'aborted by host';   // whatever the stopped run reported last
     } catch (e) {
       error = ac.signal.aborted ? 'aborted by host' : (e as Error).message;
     } finally {
       close();
     }
-    return { error, cost };
+    const lost = [...sent].filter(([u, x]) => x.asPrompt && !answered.has(u)).map(([, x]) => x);
+    const unanswered = lost.map(x => x.asPrompt!), unansweredConvs = lost.flatMap(x => x.convs ?? []);
+    const answeredConvs = [...sent].filter(([u]) => answered.has(u)).flatMap(([, x]) => x.convs ?? []);
+    const limited = error && error !== 'aborted by host' && (rejected || isLimitError(error)) ? {
+      until: rejected?.resetsAt ? new Date(rejected.resetsAt < 1e12 ? rejected.resetsAt * 1000 : rejected.resetsAt).toISOString() : undefined,
+      reason: rejected?.rateLimitType ? `${LIMIT_NAMES[rejected.rateLimitType] ?? rejected.rateLimitType} limit` : error.replace(/^.*?(you'?ve hit|usage limit|rate limit)/i, '$1').slice(0, 160),
+    } : undefined;
+    return { error, totals, unanswered, unansweredConvs, answeredConvs, ...(envError ? { retryable: false as const } : {}), ...(limited ? { limited } : {}) };
   }
 
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
@@ -355,7 +673,8 @@ export class Host {
       // the sandbox that confines shell commands to the session's directories; on Windows the variant that needs no administrator setup
       ...(process.platform === 'win32' ? [`windows.sandbox=${toml(process.env.HARNESS_CODEX_WINDOWS_SANDBOX ?? 'unelevated')}`] : []),
     ] });
-    let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false;
+    let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false, limited: Outcome['limited'];
+    let usageFirst: Parameters<typeof codexTurnSpend>[0], usageLatest: Parameters<typeof codexTurnSpend>[1];   // token counts this turn reported (T-41)
     let ended!: () => void;
     const done = new Promise<void>(r => { ended = r; });
     srv.onNotify = (method, p) => {
@@ -368,10 +687,15 @@ export class Host {
         else if (it.type === 'webSearch') this.transcript(sessionId, `USES web search ${String(it.query ?? '').slice(0, 200)}`);
       } else if (method === 'turn/started') turnId = p.turn.id;
       else if (method === 'turn/completed') {
-        if (p.turn.status === 'failed') error = codexError(p.turn.error?.message);
+        if (p.turn.status === 'failed') {
+          error = codexError(p.turn.error?.message);
+          const info = JSON.stringify(p.turn.error?.codexErrorInfo ?? '');
+          if (/usageLimit|rateLimit/i.test(info) || isLimitError(error)) limited = { reason: error.slice(0, 160) };
+        }
         else if (p.turn.status === 'interrupted' && !stopped) error = 'turn interrupted';
         ended();
       } else if (method === 'account/rateLimits/updated') this.usageSoon();
+      else if (method === 'thread/tokenUsage/updated' && p.tokenUsage?.total && turnId && p.turnId === turnId) { usageFirst ??= p.tokenUsage; usageLatest = p.tokenUsage; }   // T-41
     };
     void srv.exited.then(() => { if (!error && !stopped) error = `Codex exited unexpectedly: ${srv.stderr.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').pop()?.slice(0, 300) ?? ''}`; ended(); });
     this.running.set(sessionId, {
@@ -400,22 +724,34 @@ export class Host {
     } finally {
       stopped = true;
       srv.kill();
+      await Promise.race([srv.exited, new Promise(r => setTimeout(r, 5000))]);   // let it release the home directory before anything cleans up
     }
     void tag;
-    return { error, cost: 0 };
+    return { error, spend: codexTurnSpend(usageFirst, usageLatest), ...(limited ? { limited } : {}) };
   }
 
   /** Close a session for good: clean the home directory and retire temporary workers. */
-  private finish(s: Session, me: Staff, managers: number[]) {
-    const h = this.h;
-    h.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
-    if (s.home_dir && !s.keep_home) rmSync(s.home_dir, { recursive: true, force: true, maxRetries: 3 });
-    h.emit({ type: 'session.ended', entity: ['session', s.id], actor: me.id, notify: managers,
-      summary: `@${me.handle} finished S-${s.id}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}: ${s.summary ?? '(no summary)'}` });
-    const seats = h.seatsOf(me.id);
-    if (me.manager_id && seats.length && seats.every(p => p.kind === 'worker')) h.retire(me.id);
+  private finish(s: Session, summary?: string) {
+    this.h.closeSession(s.id, summary);
+    if (s.home_dir && !s.keep_home) this.removeHome(s.home_dir);
+  }
+
+  /** T-36 #139: end idle temporary workers and reviewers after IDLE_SWEEP_MS without work (D-4: 24h). Checked at most every 10 minutes. */
+  private sweepDue = 0;
+  private sweep() {
+    if (Date.now() < this.sweepDue) return;
+    this.sweepDue = Date.now() + 10 * 60_000;
+    for (const s of this.h.sweepable(this.opts.idleSweepMs)) {
+      if (this.running.has(s.id)) continue;
+      const hours = Math.round(this.opts.idleSweepMs / 3_600_000);
+      this.finish(s, `${SWEEP_SUMMARY} ${hours}h without work${s.summary ? `. Last summary: ${s.summary}` : ''}`);
+      this.transcript(s.id, `SWEPT idle for over ${hours}h`);
+      this.opts.log(`[S-${s.id}] ended by the idle sweep (${hours}h without work)`);
+    }
   }
 }
+
+const LIMIT_NAMES: Record<string, string> = { five_hour: '5-hour', seven_day: 'weekly', seven_day_opus: 'weekly Opus', seven_day_sonnet: 'weekly Sonnet', seven_day_overage_included: 'weekly', overage: 'extra usage' };
 
 /** Codex reports API failures as a JSON string; pull the readable message out. */
 function codexError(raw: string | undefined): string {

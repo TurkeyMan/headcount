@@ -122,6 +122,9 @@ async function main() {
         const { Host } = await import('./host.ts');
         const host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4) });
         host.start();
+        // one failed session or request must not take every other session down with it
+        process.on('uncaughtException', e => console.error('[host] uncaught error, carrying on:', e));
+        process.on('unhandledRejection', e => console.error('[host] unhandled rejection, carrying on:', e));
         process.on('SIGINT', () => { void host.stop().then(() => process.exit(0)); });
         console.log('[host] running agent sessions');
       }

@@ -1,1 +1,1 @@
-@node --disable-warning=ExperimentalWarning "%~dp0srccli.ts" %*
+@node --disable-warning=ExperimentalWarning "%~dp0src\cli.ts" %*

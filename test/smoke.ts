@@ -1,12 +1,12 @@
 // Model-free walk through the harness: no agent sessions are run, only the records and rules.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const dir = mkdtempSync(join(tmpdir(), 'harness-test-'));
 process.env.HARNESS_HOME = dir;
-const { Harness } = await import('../src/harness.ts');
+const { Harness, shortLabel } = await import('../src/harness.ts');
 const { callTool, TOOLS } = await import('../src/tools.ts');
 const { buildSystemPrompt } = await import('../src/host.ts');
 
@@ -45,32 +45,34 @@ morgan('ticket_create', { title: 'Fix flaky uploader', template: 'bug', brief: '
   { kind: 'scope', text: 'Reproduce the failure' }, { kind: 'risk', text: 'Stale cache may mask the bug' },
   { kind: 'consideration', text: 'Rewrite retry layer with exponential backoff and jitter' } ] });
 const spawned = JSON.parse(morgan('worker_spawn', { position: 'coder', ticket: 'T-1' }));
-assert.equal(spawned.worker, '@coder-1');
-const session = h.activeSession(h.staff('coder-1').id)!;
+assert.equal(spawned.worker, '@coder-t1');
+const session = h.activeSession(h.staff('coder-t1').id)!;
 assert.equal(session.status, 'queued');
-const coder = as('coder-1', session.id);
-throws(() => as('coder-1')('worker_spawn', { position: 'coder', brief: 'x' }), /not allowed to spawn/);
-assert.deepEqual(h.managersOf(h.staff('coder-1')).map(s => s.handle), ['morgan']);
+const coder = as('coder-t1', session.id);
+throws(() => as('coder-t1')('worker_spawn', { position: 'coder', brief: 'x' }), /not allowed to spawn/);
+assert.deepEqual(h.managersOf(h.staff('coder-t1')).map(s => s.handle), ['morgan']);
 const prompt = buildSystemPrompt(h, session);
 assert.match(prompt, /temporary worker/); assert.match(prompt, /T-1/);
 assert.match(buildSystemPrompt(h, { ...session, staff_id: h.staff('morgan').id, position_id: h.position('eng-manager').id }), /release-freeze: none until Jan/);
-notices('coder-1');
+notices('coder-t1');
 ok('template, items, worker spawn, session prompt carries role and side-context');
 
 // ── quiet progress vs. loud changes ──
+as('sam')('subscribe', { target_type: 'ticket', target: 'T-1' });
 coder('ticket_update', { ticket: 'T-1', status: 'in_progress', now: 'reproducing under load' });
 coder('item_set', { item: 2, state: 'done', outcome: 'repro: 3/50 fail in test/upload_stress' });
 const heard = notices('morgan');
-assert.equal(heard.filter(n => /open → in_progress/.test(n)).length, 1);
+assert.equal(heard.filter(n => /open → in_progress/.test(n)).length, 0, 'the assignee starting work does not wake the owner');
+assert.equal(notices('sam').filter(n => /open → in_progress/.test(n)).length, 1, 'subscribers still hear it');
 assert.equal(heard.filter(n => /#2/.test(n)).length, 0, 'ticking off items does not wake the owner');
-ok('status changes notify the owner; item ticks stay quiet');
+ok('starting work and item ticks stay quiet for the owner; subscribers still hear');
 
 // ── a human reviews the ticket and trims it ──
 throws(() => manu('item_set', { item: 4, state: 'struck' }), /needs an outcome/);
 throws(() => manu('item_add', { on: 'T-1', kind: 'scope', text: 'Log the failing request id' }), /Give a short reason/);
 manu('item_set', { item: 4, state: 'struck', outcome: 'excessive: a fixed 3x retry is enough for now' });
 manu('item_add', { on: 'T-1', kind: 'scope', text: 'Log the failing request id', reason: 'support needs it to trace reports' });
-const told = notices('coder-1');
+const told = notices('coder-t1');
 assert.equal(told.length, 2);
 assert.match(told[0], /revised the ticket.*excessive.*added check #5.*re-read it.*say so in a conversation/s);
 assert.match(told[1], /why: support needs it/);
@@ -82,7 +84,7 @@ ok('human revision needs a reason, notifies the assignee, and a strike adds a re
 
 // ── the worker pushes back in a recorded conversation ──
 coder('conv_open', { members: ['manu'], about: ['T-1'], message: 'A fixed 3x retry hammers the API during an outage. Propose capped backoff, ~10 lines.' });
-assert.match(notices('manu').join('\n'), /@coder-1 in C-1.*capped backoff/);
+assert.match(notices('manu').join('\n'), /@coder-t1 in C-1.*capped backoff/);
 assert.match(h.renderTicket(1), /Linked: C-1/);
 ok('push-back happens in a conversation linked to the ticket');
 
@@ -99,7 +101,17 @@ coder('ticket_update', { ticket: 'T-1', status: 'review', result: 'Branch fix/up
 throws(() => coder('ticket_update', { ticket: 'T-1', status: 'done' }), /Sign-off is not yours/);
 assert.match(notices('morgan').join('\n'), /in_progress → review/);
 morgan('ticket_update', { ticket: 'T-1', status: 'done' });
-ok('review gate, proof on checks, sign-off by the owner');
+// a late assignee update on a signed-off ticket applies the result but cannot reopen it
+const late = coder('ticket_update', { ticket: 'T-1', status: 'review', result: 'Branch fix/uploader-retry, 3 commits' });
+assert.match(late, /status unchanged: T-1 is already signed off/);
+assert.equal(h.ticket(1).status, 'done'); assert.equal(h.ticket(1).result, 'Branch fix/uploader-retry, 3 commits');
+const lateHeard = notices('morgan');
+assert.equal(lateHeard.filter(n => /done → review/.test(n)).length, 0, 'no status event for the dropped status');
+assert.match(lateHeard.join('\n'), /result: Branch fix\/uploader-retry, 3 commits/);
+assert.match(coder('ticket_update', { ticket: 'T-1', status: 'done' }), /No changes/);   // same status: no-op
+morgan('ticket_update', { ticket: 'T-1', status: 'in_progress' }); assert.equal(h.ticket(1).status, 'in_progress');   // owner reopens
+morgan('ticket_update', { ticket: 'T-1', status: 'done' });
+ok('review gate, proof on checks, sign-off by the owner, late update cannot reopen');
 
 // ── issues: out-of-charter findings go to the backlog ──
 assert.match(coder('issue_file', { title: 'Download path has the same retry bug', detail: 'src/download.c:88' }), /T-2 in the backlog/);
@@ -141,15 +153,27 @@ assert.equal(found.articles[0].ref, 'kb:uploader-retry-policy');
 assert.equal(found.conversations[0].ref, 'C-1');
 assert.ok(found.messages.length >= 1);
 assert.equal(JSON.parse(morgan('search', { tags: ['uploader'] })).conversations.length, 1);
+// T-48: the knowledge base tag count equals what its tag filter lists; archived articles are not counted
+morgan('kb_write', { title: 'Uploader old note', body: 'Superseded by the retry policy.', tags: ['uploader', 'legacy'] });
+morgan('kb_archive', { slug: 'uploader-old-note' });
+const kbTags = JSON.parse(morgan('tags_list', { scope: 'kb' }));
+const listed = JSON.parse(morgan('search', { tags: ['uploader'] }));
+assert.equal(kbTags.find((t: { tag: string }) => t.tag === 'uploader').uses, listed.articles.length + listed.conversations.length);
+assert.ok(!kbTags.some((t: { tag: string }) => t.tag === 'legacy'));
+// T-48 boundary: past the default search limit (8) and the UI's old 30, the count still equals the rows a filter lists at the UI's limit of 200
+for (let i = 1; i <= 31; i++) morgan('kb_write', { title: `Boundary ${i}`, body: 'boundary fixture', tags: ['boundary'] });
+const boundary = JSON.parse(morgan('tags_list', { scope: 'kb' })).find((t: { tag: string }) => t.tag === 'boundary');
+assert.equal(boundary.uses, 31);
+assert.equal(JSON.parse(morgan('search', { tags: ['boundary'], limit: 200 })).articles.length, 31);
 coder('conv_post', { conversation: 'C-1', message: 'One more thing: the cap should be configurable.' });
 assert.equal(h.conversation(1).status, 'open');
 ok('KB revisions, tag subscription, search across articles and conversations, resuming a concluded conversation');
 
 // ── conferences and mentions ──
 morgan('conv_open', { title: 'Q1 transfer roadmap', agenda: 'Decide order of hardening work', members: ['manu', 'sam'], tags: ['roadmap'] });
-morgan('conv_post', { conversation: 'C-2', message: 'Proposal: resume, then download. @coder-1 does that match what you saw?' });
-assert.match(notices('coder-1').join('\n'), /Q1 transfer roadmap/);
-manu('conv_invite', { conversation: 'C-2', members: ['coder-1'] });
+morgan('conv_post', { conversation: 'C-2', message: 'Proposal: resume, then download. @coder-t1 does that match what you saw?' });
+assert.match(notices('coder-t1').join('\n'), /Q1 transfer roadmap/);
+manu('conv_invite', { conversation: 'C-2', members: ['coder-t1'] });
 assert.equal(h.members(2).length, 4);
 ok('group chat with agenda, mention reaches a non-member, invite');
 
@@ -163,7 +187,7 @@ ok('escalation opens an urgent linked discussion');
 // ── workspace and vault ──
 const home = join(dir, 'homes', 'S-1'); mkdirSync(home, { recursive: true });
 writeFileSync(join(home, 'report.md'), '# findings');
-const inHome = as('coder-1', session.id, home);
+const inHome = as('coder-t1', session.id, home);
 assert.match(inHome('vault_store', { path: 'report.md', title: 'Uploader stress report', tags: ['uploader'], ticket: 'T-1' }), /V-1/);
 throws(() => inHome('vault_store', { path: '../../outside.txt', title: 'x' }), /own home directory/);
 assert.ok(existsSync(h.vaultPath(1)));
@@ -180,7 +204,7 @@ assert.equal(known.already_written[0], 'kb:uploader-retry-policy "Uploader retry
 assert.equal(known.people[0].who, '@morgan');
 assert.ok(known.people[0].because.some((b: string) => /wrote kb:uploader-retry-policy/.test(b)) && known.people[0].because.some((b: string) => /covers "uploader"/.test(b)));
 assert.ok(known.past_work.some((t: string) => /T-1/.test(t)));
-assert.ok(!known.people.some((p: { who: string }) => p.who === '@coder-1'), 'the asker is not suggested to themselves');
+assert.ok(!known.people.some((p: { who: string }) => p.who === '@coder-t1'), 'the asker is not suggested to themselves');
 ok('who_knows ranks people by expertise, authorship and past work, and points at what is written');
 
 // ── accounts and models ──
@@ -206,6 +230,16 @@ assert.deepEqual([rt3.provider, rt3.account?.name, rt3.model], ['codex', 'oai-b'
 assert.equal(h.runtimeFor(h.staff('morgan')).provider, 'claude');
 ok('accounts belong to a provider, which decides the runtime; models of the other provider are not inherited');
 
+// ── worker names reflect their ticket ──
+assert.equal(h.staff('coder-t1').name, 'Coder · T-1 Fix flaky uploader');
+assert.match(w2, /^@coder-\d+$/, 'a spawn with no ticket keeps the counter naming');
+const again = JSON.parse(morgan('worker_spawn', { position: 'coder', ticket: 'T-1' }));
+assert.equal(again.worker, '@coder-t1-2', 'a respawn on the same ticket gets a suffix');
+assert.equal(h.staff('coder-t1-2').name, 'Coder · T-1 Fix flaky uploader (#2)');
+assert.equal(h.staff('coder-t1').name, 'Coder · T-1 Fix flaky uploader', 'existing staff are not renamed');
+assert.match('@' + again.worker.slice(1), /^@[\w-]+$/, 'handle matches the mention charset');
+ok('workers spawned on a ticket are named for it; collisions get a suffix; no-ticket spawns unchanged');
+
 // ── decisions ──
 throws(() => morgan('ask_decision', { working_on: 'Reviewing the uploader hardening work for the transfers project.', why_yours: 'It changes what we committed to the vendor.', context: 'c', question: 'q?', options: ['only one'] }), /two to four/);
 throws(() => morgan('ask_decision', { working_on: 'stuff', why_yours: 'It changes what we committed to the vendor.', context: 'c', question: 'q?', options: ['a', 'b'] }), /too thin/);
@@ -223,6 +257,491 @@ assert.ok(h.db.all<{ body: string }>('SELECT body FROM notices WHERE staff_id=?'
 throws(() => manu('decision_answer', { request: 'D-1', choice: 'a' }), /already answered/);
 assert.equal(h.db.get<{ status: string }>('SELECT status FROM conversations WHERE id=?', Number(ask.side_chat.slice(2)))!.status, 'concluded');
 ok('a decision request carries what the asker is working on, the context, the question and options; the answer goes straight back to the asker');
+
+// ── a human typing into an agent's live session ──
+const { deliveryText } = await import('../src/host.ts');
+const { toolsFor } = await import('../src/tools.ts');
+const morganId = h.staff('morgan').id;
+h.takeNotices(morganId);
+const live = h.queuePrompt(morganId, 'start');
+h.db.run(`UPDATE sessions SET status='idle', prompt=NULL WHERE id=?`, live);
+manu('conv_post', { conversation: ask.side_chat, message: 'ordinary chatter in the side-chat' });   // an ordinary notice in the same batch
+assert.match(manu('session_input', { session: `S-${live}`, text: 'Stop and check T-1 first.' }), /Sent to S-\d+ \(@morgan\)/);
+const batch = h.takeNotices(morganId);
+assert.ok(batch.some(n => n.type === 'session.input' && n.entity_id === live && n.urgent === 1));
+const delivered = deliveryText(batch, true, live);
+assert.ok(delivered.startsWith('[@manu, typing in this session]\nStop and check T-1 first.'), 'typed text goes first, as written');
+assert.equal(delivered.match(/Harness notices/g)?.length, 1, 'the ordinary notice is still wrapped');
+assert.ok(!/\d\. .*Stop and check T-1/.test(delivered), 'typed text is never inside the notice wrapper');
+assert.ok(/ordinary chatter/.test(delivered));
+assert.equal(deliveryText(batch.filter(n => n.type === 'session.input'), false, live + 1), '', 'typed text aimed at another session is dropped, not delivered elsewhere');
+assert.equal(JSON.parse(h.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.input'`)!.payload).text, 'Stop and check T-1 first.');
+throws(() => morgan('session_input', { session: `S-${live}`, text: 'hi' }), /humans only/);
+assert.ok(!toolsFor(h, morganId).some(t => t.name === 'session_input') && toolsFor(h, h.staff('manu').id).some(t => t.name === 'session_input'));
+h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, live);
+throws(() => manu('session_input', { session: `S-${live}`, text: 'still there?' }), /not live/);
+assert.match(buildSystemPrompt(h, h.session(live)), /typing in this session\]` is that human typing/);
+ok('a human types into a live session: delivered as written ahead of wrapped notices, recorded as an event, humans only, refused on a finished session');
+
+// ── group chats: an agent's message wakes only who it names and whom it answers ──
+{
+  if (!h.staffList().some(x => x.handle === 'quinn')) h.hire({ handle: 'quinn', kind: 'agent', position: 'eng-manager' });
+  const c = Number(String(manu('conv_open', { title: 'Group cost check', members: ['morgan', 'sam', 'quinn'], message: 'Kicking off.' })).match(/C-(\d+)/)![1]);
+  for (const x of ['manu', 'morgan', 'sam', 'quinn']) assert.equal(notices(x).filter(n => /Group cost check/.test(n)).length, x === 'manu' ? 0 : 1, `a human's opening message reaches ${x}`);
+  morgan('conv_post', { conversation: `C-${c}`, message: 'Status: all green.' });
+  assert.equal(notices('sam').length + notices('quinn').length, 0, 'an unaddressed agent message wakes no other agent');
+  assert.ok(notices('manu').some(n => /all green/.test(n)), 'humans still see everything');
+  as('sam')('conv_post', { conversation: `C-${c}`, message: 'One question on that.' });
+  assert.ok(notices('morgan').some(n => /One question/.test(n)), 'the author being answered is woken');
+  assert.equal(notices('quinn').length, 0);
+  morgan('conv_post', { conversation: `C-${c}`, message: '@quinn can you take the review?' });
+  assert.ok(notices('quinn').some(n => /take the review/.test(n)), 'a mention wakes');
+  assert.ok(h.unreadGroups(h.staff('quinn').id).some(g => g.id === c && g.unread >= 3), 'what quinn was not woken for shows as unread');
+  morgan('conv_open', { members: ['sam'], message: 'just us' });
+  assert.ok(notices('sam').some(n => /just us/.test(n)), 'a chat of two still wakes the other person');
+  // an agent cannot join by posting; a human can; a retired worker leaves its conversations
+  if (!h.staffList().some(x => x.handle === 'rex')) h.hire({ handle: 'rex', kind: 'agent', position: 'eng-manager' });
+  throws(() => as('rex')('conv_post', { conversation: `C-${c}`, message: 'me too' }), /You are not in C-\d+.*conv_open/);
+  assert.equal(h.members(c).length, 4, 'the refused post added nobody');
+  manu('conv_invite', { conversation: `C-${c}`, members: ['rex'] });
+  as('rex')('conv_post', { conversation: `C-${c}`, message: 'invited, so I can post' });
+  h.retire(h.staff('rex').id);
+  assert.ok(!h.members(c).some(m => m.handle === 'rex'), 'retired workers leave their conversations');
+  assert.ok(h.db.get('SELECT 1 FROM messages WHERE conversation_id=? AND author_id=?', c, h.staff('rex').id), 'their messages stay');
+  // hard limits: an agent cannot open or grow a chat past MAX_AGENT_CHAT; agent-only bursts trip a breaker until a human posts
+  const { MAX_AGENT_CHAT, AGENT_BURST } = await import('../src/harness.ts');
+  for (let i = 0; i < MAX_AGENT_CHAT; i++) if (!h.staffList().some(x => x.handle === `extra${i}`)) h.hire({ handle: `extra${i}`, kind: 'agent', position: 'eng-manager' });
+  const crowd = Array.from({ length: MAX_AGENT_CHAT }, (_, i) => `extra${i}`);
+  throws(() => morgan('conv_open', { members: crowd, message: 'everyone in' }), /at most 5 people/);
+  assert.match(String(manu('conv_open', { members: crowd, message: 'a human may' })), /Opened C-\d+/);
+  throws(() => morgan('conv_invite', { conversation: `C-${c}`, members: crowd.slice(0, 2) }), /more than 5 members/);
+  const before = h.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages WHERE conversation_id=?', c)!.n;
+  manu('conv_post', { conversation: `C-${c}`, message: 'over to you two' });
+  for (let i = 0; i < AGENT_BURST; i++) (i % 2 ? as('sam') : morgan)('conv_post', { conversation: `C-${c}`, message: `round ${i}` });
+  throws(() => morgan('conv_post', { conversation: `C-${c}`, message: 'one more' }), /agents are paused there/);
+  manu('conv_post', { conversation: `C-${c}`, message: 'carry on' });
+  morgan('conv_post', { conversation: `C-${c}`, message: 'thanks, carrying on' });
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages WHERE conversation_id=?', c)!.n, before + AGENT_BURST + 3);
+  // a mentioned outsider may answer once per mention, as a guest: no membership, not woken by replies
+  for (const x of ['manu', 'morgan', 'sam', 'quinn', ...crowd]) notices(x);
+  const guest = as('extra0');
+  throws(() => guest('conv_post', { conversation: `C-${c}`, message: 'uninvited' }), /You are not in C-\d+\./);
+  morgan('conv_post', { conversation: `C-${c}`, message: '@extra0 what is the retry count?' });
+  const brief = notices('extra0');
+  assert.equal(brief.length, 1, 'one notice for the outsider');
+  assert.match(brief[0], /mentioned you in C-\d+ .*a conversation you are not in/);
+  assert.match(brief[0], /The 5 messages before it:\n  @/, 'a short window of what led up to it');
+  assert.match(brief[0], /→ @morgan: @extra0 what is the retry count\?/);
+  assert.match(brief[0], /earlier messages are not shown: .*conv_read C-\d+ before_id \d+/, 'and how to page back for more');
+  assert.ok(brief[0].length < 2600, 'kept small');
+  guest('conv_post', { conversation: `C-${c}`, message: 'Three, fixed.' });
+  assert.ok(!h.isMember(c, h.staff('extra0').id), 'answering does not make them a member');
+  assert.ok(notices('morgan').some(n => /Three, fixed/.test(n)), 'the person who asked hears the answer');
+  throws(() => guest('conv_post', { conversation: `C-${c}`, message: 'and another thing' }), /already answered the mention/);
+  const signals = (t: string) => h.db.get<{ n: number }>('SELECT COUNT(*) n FROM events WHERE type=? AND entity_id=?', t, c)!.n;
+  assert.equal(signals('mention.refused'), 1, 'a refused second post is counted');
+  guest('conv_read', { conversation: `C-${c}`, before_id: 5 });
+  assert.equal(signals('mention.paged'), 1, 'an outsider paging back is counted');
+  morgan('conv_read', { conversation: `C-${c}` });
+  assert.equal(signals('mention.paged'), 1, 'members reading are not');
+  as('sam')('conv_post', { conversation: `C-${c}`, message: 'Thanks, noted.' });
+  assert.equal(notices('extra0').length, 0, 'a reply to the guest does not draw them back in');
+  morgan('conv_post', { conversation: `C-${c}`, message: '@extra0 one more: is it per request?' });
+  guest('conv_post', { conversation: `C-${c}`, message: 'Per request.' });
+  for (const x of ['manu', 'morgan', 'sam', 'quinn', ...crowd]) notices(x);
+  ok('group chats: an agent message wakes humans, mentions and the author it answers; agents cannot join by posting; retired workers leave; size cap and burst breaker; a mentioned outsider answers once per mention without joining');
+}
+
+// ── awareness, not review: experts hear in one quiet line what landed ──
+{
+  const { Host, QUIET_BATCH } = await import('../src/host.ts');
+  const quinn = h.staff('quinn').id;
+  h.setTags('staff', quinn, ['uploader-internals']);
+  for (const st of h.staffList()) h.takeNotices(st.id);
+  const tid = Number(String(morgan('ticket_create', { title: 'Tidy upload retry', brief: 'small', tags: ['uploader-internals'] })).match(/T-(\d+)/)![1]);
+  morgan('ticket_update', { ticket: `T-${tid}`, status: 'done', result: 'Retry is a fixed 3x; logs carry the request id.' });
+  const got = h.db.all<{ body: string; type: string }>(`SELECT n.body, e.type FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.delivered_at IS NULL`, quinn);
+  assert.deepEqual(got.map(g => g.type), ['ticket.landed'], 'the expert gets exactly one landed line');
+  assert.match(got[0].body, /^Landed: T-\d+ "Tidy upload retry" — Retry is a fixed 3x/);
+  assert.equal(h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM notices n JOIN events e ON e.id=n.event_id WHERE e.type='ticket.landed' AND n.staff_id=?`, h.staff('morgan').id)!.n, 0, 'not the person who signed it off');
+  const host = new Host(h, { log: () => {}, maxConcurrent: 0, debounceMs: 0 });   // maxConcurrent 0: nothing can launch
+  host['usageDue'] = Infinity;
+  const sessionsBefore = h.db.get<{ n: number }>('SELECT COUNT(*) n FROM sessions WHERE staff_id=?', quinn)!.n;
+  host.tick();
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM sessions WHERE staff_id=?', quinn)!.n, sessionsBefore, 'a quiet line wakes nobody');
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', quinn)!.n, 1, 'it waits for the next wake-up');
+  morgan('conv_open', { members: ['quinn'], message: 'quick question for you' });   // something that does wake quinn
+  const woke = h.takeNotices(quinn);
+  assert.ok(woke.some(n => n.type === 'ticket.landed') && woke.some(n => /quick question/.test(n.body)), 'the line rides along with a real wake-up');
+  for (let i = 0; i < QUIET_BATCH; i++) h.emit({ type: 'ticket.landed', entity: ['ticket', tid], summary: `Landed: filler ${i}`, notify: [quinn] });
+  host.tick();
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', quinn)!.n, 0, 'a full batch is delivered on its own');
+  h.db.run(`UPDATE sessions SET status='done' WHERE staff_id=? AND status='queued'`, quinn);
+  void host.stop();
+  ok('a signed-off ticket gives its subject experts one quiet "Landed" line that never wakes them alone; a full batch goes on its own');
+}
+
+// ── a usage limit pauses the account instead of failing the session ──
+{
+  const { Host, afterTurn, isLimitError, LIMIT_RESUME } = await import('../src/host.ts');
+  assert.ok(isLimitError("Claude Code returned an error result: You've hit your 5-hour limit · resets 9:50am (Australia/Brisbane)"));
+  assert.ok(isLimitError('You have reached your usage limit for this period') && !isLimitError('Stream closed') && !isLimitError('aborted by host'));
+  const base = { prompt: 'queued meanwhile', error: null, sdk_session_id: 'x', end_requested: 0, turns: 3 };
+  const d = afterTurn({ error: "You've hit your 5-hour limit", limited: { reason: '5-hour limit' } }, base, 80);
+  assert.equal(d.kind, 'limited'); assert.equal(d.status, 'queued'); assert.equal(d.error, null, 'not counted as a session error');
+  assert.ok(d.prompt!.startsWith(LIMIT_RESUME) && d.prompt!.endsWith('queued meanwhile'), 'what was waiting is kept');
+  assert.equal(afterTurn({ error: "You've hit your 5-hour limit", limited: { reason: 'x' } }, { ...base, error: 'earlier' }, 80).kind, 'limited', 'even after an earlier error');
+  // a paused account holds its queued sessions; the pause survives a usage reading and lifts itself at the reset time
+  // only one queued session and no pending notices, so the tick below can start nothing real
+  h.db.run(`UPDATE sessions SET status='done' WHERE status IN ('queued','running')`);
+  for (const st of h.staffList()) h.takeNotices(st.id);
+  const samId = h.staff('sam').id;
+  const waiting = h.queuePrompt(samId, 'work');
+  const host = new Host(h, { log: () => {} });
+  host['usageDue'] = Infinity;   // no real usage probes from a test
+  const acct = host.accountOf(h.session(waiting))!;
+  h.setAccountUsage(acct.id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [] });
+  h.pauseAccount(acct.id, new Date(Date.now() + 60_000).toISOString(), '5-hour limit');
+  h.setAccountUsage(acct.id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [] });
+  assert.equal(h.accountPause(h.account(acct.id))?.reason, '5-hour limit', 'a fresh reading keeps the pause');
+  host.tick();
+  void host.stop();
+  assert.equal(host.busy, 0, 'nothing starts on a paused account');
+  assert.equal(h.session(waiting).status, 'queued');
+  h.pauseAccount(acct.id, new Date(Date.now() - 1000).toISOString(), '5-hour limit');
+  assert.equal(h.accountPause(h.account(acct.id)), null, 'a pause past its time is over');
+  h.pauseAccount(acct.id, null);
+  h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, waiting);
+  ok('a usage limit requeues the session and pauses its account until the reset; nothing on that account starts meanwhile');
+}
+
+// ── image attachments (T-22) ──
+{
+  const { callToolContent } = await import('../src/tools.ts');
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40, 1)]);
+  const gif = Buffer.from('GIF89a' + 'x'.repeat(20), 'latin1');
+  const conv = String(manu('conv_open', { members: ['morgan'], title: 'screens', message: 'see these' })).replace('Opened ', '');
+  h.takeNotices(h.staff('morgan').id);
+  const r = manu('conv_post', { conversation: conv, message: 'the error dialog', images: [{ name: 'err.png', data: png.toString('base64') }, { name: 'a]b\nc.gif', data: 'data:image/gif;base64,' + gif.toString('base64') }] });
+  const [a1, a2] = [...r.matchAll(/A-(\d+)/g)].map(m => Number(m[1]));
+  assert.ok(a1 && a2, r);
+  const last = h.readConversation(Number(conv.slice(2)), h.staff('manu').id).messages.at(-1)!;
+  assert.equal(last.body, `the error dialog\n[image A-${a1}: err.png]\n[image A-${a2}: a b c.gif]`, 'markers appended, names cannot break the marker');
+  assert.ok(notices('morgan').some(n => n.includes(`[image A-${a1}: err.png]`) && !n.includes('iVBOR')), 'notices carry the marker, never the image');
+  assert.ok((h.search({ query: 'err.png', in: ['conversations'] }).messages as { snippet: string }[]).some(m => /«err».«png»/.test(m.snippet)), 'search finds the marker');
+  const row = h.attachment(a1);
+  assert.equal(row.mime, 'image/png'); assert.equal(row.bytes, png.length); assert.equal(row.path, `attachments/A-${a1}.png`);
+  assert.ok(existsSync(join(dir, 'attachments', `A-${a2}.gif`)));
+  // the agent's view: text for CLI/web, MCP image content for a model
+  assert.match(morgan('attachment_view', { attachment: `A-${a1}` }), /image\/png.*posted by @manu/);
+  const content = callToolContent({ h, staffId: h.staff('morgan').id }, 'attachment_view', { attachment: `A-${a1}` });
+  assert.deepEqual(content[1], { type: 'image', mimeType: 'image/png', data: png.toString('base64') });
+  assert.equal(callToolContent({ h, staffId: h.staff('morgan').id }, 'whoami', {})[0].type, 'text');
+  throws(() => morgan('attachment_view', { attachment: 'A-999' }), /No such attachment/);
+  // limits: type by content, 5 MB, 4 per message; nothing is posted when refused
+  const before = h.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages')!.n;
+  throws(() => manu('conv_post', { conversation: conv, message: 'x', images: [{ name: 'fake.png', data: Buffer.from('<svg/>').toString('base64') }] }), /not a PNG, JPEG, GIF or WebP/);
+  throws(() => manu('conv_post', { conversation: conv, message: 'x', images: Array(5).fill({ data: png.toString('base64') }) }), /At most 4 images/);
+  const big = Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024)]);
+  throws(() => manu('conv_post', { conversation: conv, message: 'x', images: [{ data: big.toString('base64') }] }), /over 5 MB/);
+  throws(() => h.post(Number(conv.slice(2)), h.staff('manu').id, 'x', false, [{ name: 'big.png', bytes: big }]), /limit is 5 MB/);
+  throws(() => manu('conv_post', { conversation: conv, message: 'x', images: [{ data: 'not base64!' }] }), /not base64/);
+  throws(() => manu('conv_post', { conversation: conv, message: 'x', images: [{ path: 'C:/Windows/win.ini' }] }), /for agent sessions/);
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages')!.n, before, 'refused posts leave no message');
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM attachments')!.n, 2);
+  // a failed transaction leaves neither rows nor files (temp files are cleaned up)
+  throws(() => h.post(99999, h.staff('manu').id, 'x', false, [{ name: 'p.png', bytes: png }]), /C-99999|No such/);
+  assert.deepEqual(readdirSync(join(dir, 'attachments')).sort(), [`A-${a1}.png`, `A-${a2}.gif`]);
+  // a rename that fails part-way (the second image's destination is blocked) rolls back every row and removes every file of the post
+  {
+    const next = h.db.get<{ n: number }>('SELECT MAX(id) n FROM attachments')!.n + 1;
+    const blocker = join(dir, 'attachments', `A-${next + 1}.png`);
+    mkdirSync(blocker); writeFileSync(join(blocker, 'x'), 'x');   // a non-empty directory where the 2nd file must go
+    const counts = () => ['messages', 'attachments', 'messages_fts', 'notices'].map(t => h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM ${t}`)!.n).join(',');
+    const was = counts();
+    assert.throws(() => h.post(Number(conv.slice(2)), h.staff('manu').id, 'two', false, [{ name: 'one.png', bytes: png }, { name: 'two.png', bytes: png }]),
+      (e: any) => e.syscall === 'rename' && e.dest?.endsWith(`A-${next + 1}.png`), 'it is the second rename that fails');
+    assert.equal(counts(), was, 'no message, attachment, search row or notice survives');
+    assert.deepEqual(readdirSync(join(dir, 'attachments')).sort(), [`A-${a1}.png`, `A-${a2}.gif`, `A-${next + 1}.png`], 'the first image, already renamed, is removed; no .tmp left');
+    rmSync(blocker, { recursive: true });
+  }
+  // agents attach by path, only from their home or granted workdirs
+  const home = join(dir, 'homes', 'img'), outside = join(dir, 'elsewhere');
+  mkdirSync(home, { recursive: true }); mkdirSync(outside, { recursive: true });
+  writeFileSync(join(home, 'shot.png'), png); writeFileSync(join(outside, 'secret.png'), png);
+  const sid = h.queuePrompt(h.staff('morgan').id, 'start');
+  h.db.run('UPDATE sessions SET home_dir=? WHERE id=?', home, sid);
+  const asAgent = as('morgan', sid, home);
+  assert.match(asAgent('conv_post', { conversation: conv, message: '', images: [{ path: 'shot.png' }] }), /Posted with A-\d+/);
+  assert.match(h.readConversation(Number(conv.slice(2)), h.staff('manu').id).messages.at(-1)!.body, /^\[image A-\d+: shot\.png\]$/, 'an image-only message is just its marker');
+  throws(() => asAgent('conv_post', { conversation: conv, message: 'x', images: [{ path: join(outside, 'secret.png') }] }), /only attach files from your home/);
+  throws(() => asAgent('conv_post', { conversation: conv, message: 'x', images: [{ path: '../../elsewhere/secret.png' }] }), /only attach files from your home/);
+  throws(() => asAgent('conv_post', { conversation: conv, message: 'x', images: [{ path: 'nope.png' }] }), /no such file/);
+  throws(() => asAgent('conv_post', { conversation: conv, message: 'x', images: [{ path: '../../elsewhere/nope.png' }] }), /only attach files from your home/, );
+  // opening a conversation with only an image
+  assert.match(manu('conv_open', { members: ['sam'], images: [{ name: 'only.png', data: png.toString('base64') }] }), /Opened C-\d+/);
+  // a tampered path on record is refused, not served
+  h.db.run(`UPDATE attachments SET path='../harness.db' WHERE id=?`, a1);
+  throws(() => h.attachment(a1), /bad path/);
+  h.db.run(`UPDATE attachments SET path=? WHERE id=?`, `attachments/A-${a1}.png`, a1);
+  ok('image attachments: markers in text, limits by content/size/count, attachment_view as MCP image, agent paths confined');
+}
+
+// ── T-37 / D-5: tickets carry an optional short label ──
+{
+  const r = morgan('ticket_create', { title: 'Web UI: short ticket label, ticket links, in-app back navigation', label: 'back-nav' });
+  const tid = Number(/^T-(\d+)/.exec(r)![1]);
+  assert.equal(h.ticket(tid).label, 'back-nav');
+  assert.match(h.renderTicket(tid), /label "back-nav"/);
+  assert.match(morgan('ticket_list', {}), new RegExp(`T-${tid} \\[task\\] Web UI.*\\(back-nav\\)`));
+  assert.equal(shortLabel(h.ticket(tid)), 'back-nav');
+  const w = JSON.parse(morgan('worker_spawn', { position: 'coder', ticket: `T-${tid}` }));
+  assert.equal(h.staff(w.worker.slice(1)).name, `Coder · T-${tid} back-nav`);
+  throws(() => morgan('ticket_update', { ticket: `T-${tid}`, label: 'far too many words for a label' }), /1–2 words/);
+  assert.match(morgan('ticket_update', { ticket: `T-${tid}`, label: '' }), /label cleared/);
+  assert.equal(h.ticket(tid).label, null);
+  assert.equal(shortLabel(h.ticket(tid)), 'Web UI: short ticket…');   // falls back to a trimmed title
+  assert.equal(shortLabel({ title: 'Fix it', label: null }), 'Fix it');
+  ok('ticket label: set, listed, rendered, used in worker names, validated, cleared, title fallback');
+}
+
+// ── T-41: spend ledger ──
+{
+  const { claudeTurnSpend, claudeTotals, codexTurnSpend, NO_SPEND } = await import('../src/host.ts');
+  const mu = (i: number, o: number, cr: number, cw: number) => ({ inputTokens: i, outputTokens: o, cacheReadInputTokens: cr, cacheCreationInputTokens: cw });
+  const t1 = claudeTotals({ total_cost_usd: 0.5, modelUsage: { a: mu(100, 50, 1000, 200), b: mu(10, 5, 0, 0) } })!;
+  assert.deepEqual(t1, { cost: 0.5, in: 110, out: 55, cache_read: 1000, cache_write: 200 }, 'modelUsage is summed over models');
+  let r = claudeTurnSpend(t1, null, 0);
+  assert.deepEqual(r.spend, { cost_usd: 0.5, tokens_in: 110, tokens_out: 55, cache_read: 1000, cache_write: 200 }, 'first turn of a new session: all of it');
+  r = claudeTurnSpend({ cost: 0.8, in: 150, out: 60, cache_read: 3000, cache_write: 200 }, r.mark, 0.5);
+  assert.ok(Math.abs(r.spend.cost_usd! - 0.3) < 1e-9 && r.spend.tokens_in === 40 && r.spend.cache_read === 2000 && r.spend.cache_write === 0, 'a resumed turn: the rise since the last reading');
+  const fell = claudeTurnSpend({ cost: 0.1, in: 5, out: 5, cache_read: 0, cache_write: 0 }, r.mark, 0.8);
+  assert.equal(fell.spend.cost_usd, 0.1, 'totals that fell restarted from zero: all of it is new');
+  const crash = claudeTurnSpend({ cost: 0, in: 0, out: 0, cache_read: 0, cache_write: 0 }, r.mark, 0.8);
+  assert.deepEqual(crash, { spend: NO_SPEND, mark: r.mark }, 'a zeroed crash result is no reading and keeps the mark');
+  assert.deepEqual(claudeTurnSpend(undefined, r.mark, 0.8), { spend: NO_SPEND, mark: r.mark }, 'no result: unknown, not zero');
+  const mixed = claudeTurnSpend({ cost: 0.05, in: 10, out: 4, cache_read: 3500, cache_write: 0 }, { cost: 0.8, in: 150, out: 60, cache_read: 3000, cache_write: 200 }, 0.8);
+  assert.deepEqual(mixed.spend, { cost_usd: 0.05, tokens_in: 10, tokens_out: 4, cache_read: 3500, cache_write: 0 }, 'a restart is judged on the whole reading: no field subtracts a pre-restart baseline');
+  const legacy = claudeTurnSpend({ cost: 1.2, in: 500, out: 80, cache_read: 0, cache_write: 0 }, null, 1.0);
+  assert.ok(Math.abs(legacy.spend.cost_usd! - 0.2) < 1e-9 && legacy.spend.tokens_in === null, 'a session from before the ledger: its cost is the baseline, tokens unknown once');
+  const ct = (i: number, c: number, o: number) => ({ inputTokens: i, cachedInputTokens: c, cacheWriteInputTokens: 0, outputTokens: o });
+  // thread had 1000 in (800 cached) / 100 out before the turn; the turn's first call was 300 in (200 cached) / 20 out; it ended at 1600/1200/150
+  assert.deepEqual(codexTurnSpend({ total: ct(1300, 1000, 120), last: ct(300, 200, 20) }, { total: ct(1600, 1200, 150) }),
+    { cost_usd: null, tokens_in: 200, tokens_out: 50, cache_read: 400, cache_write: 0 }, 'Codex: rise in the thread total, cache split out, no cost');
+  assert.deepEqual(codexTurnSpend(undefined, undefined), NO_SPEND, 'Codex without usage: null, not a guess');
+
+  // conversations ride with the prompt; turns are charged to session, ticket and (split evenly) conversations
+  const samId = h.staff('sam').id;
+  h.db.run(`UPDATE sessions SET status='done' WHERE staff_id=? AND status IN ('queued','running','idle')`, samId);
+  const tk = Number(String(morgan('ticket_create', { title: 'Ledger target', brief: 'x' })).match(/T-(\d+)/)![1]);
+  const sid = h.queuePrompt(samId, 'first', { ticket_id: tk, conversations: [7, 8] });
+  h.queuePrompt(samId, 'second', { conversations: [8, 9] });
+  assert.deepEqual(JSON.parse(h.session(sid).prompt_convs), [7, 8, 9], 'conversations accumulate with the pending prompt');
+  h.recordTurn(h.session(sid), { cost_usd: 0.3, tokens_in: 30, tokens_out: 6, cache_read: 300, cache_write: 0 }, [7, 8, 9]);
+  h.recordTurn(h.session(sid), { cost_usd: 0.1, tokens_in: 10, tokens_out: 2, cache_read: 0, cache_write: 0 }, [8]);
+  h.recordTurn(h.session(sid), NO_SPEND, []);
+  const ss = h.spendOf('session', sid);
+  assert.ok(ss.turns === 3 && Math.abs(ss.cost_usd! - 0.4) < 1e-9 && ss.tokens_in === 40 && ss.unpriced === 1 && ss.uncounted === 1, 'session: sum of its turns, unknowns counted apart');
+  assert.equal(h.spendOf('ticket', tk).turns, 3, 'ticket: the session\'s ticket at each turn');
+  const c8 = h.spendOf('conversation', 8), c7 = h.spendOf('conversation', 7);
+  assert.ok(Math.abs(c8.cost_usd! - 0.2) < 1e-9 && c8.turns === 2 && c8.estimate, 'conversation: an even share of each turn that handled it');
+  assert.ok(Math.abs(c7.cost_usd! - 0.1) < 1e-9 && c7.tokens_in === 10);
+  assert.equal(h.spendOf('conversation', 999).turns, 0);
+  h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, sid);
+
+  // host side: notices from a conversation reach a running turn by steering (charged to that turn) or, if the turn ended first,
+  // become the next prompt with the conversation carried along
+  const { Host } = await import('../src/host.ts');
+  for (const accepted of [true, false]) {
+    for (const st of h.staffList()) h.takeNotices(st.id);
+    const run = h.queuePrompt(samId, 'busy');
+    h.db.run(`UPDATE sessions SET status='running', prompt=NULL, prompt_convs='[]' WHERE id=?`, run);
+    const host = new Host(h, { log: () => {}, maxConcurrent: 0, debounceMs: 0 });   // nothing can launch
+    host['usageDue'] = Infinity;
+    host['running'].set(run, { abort() {}, steer: async () => accepted });
+    host['turnConvs'].set(run, new Set());
+    const conv = Number(String(manu('conv_open', { members: ['sam'], message: `steer test ${accepted}` })).match(/C-(\d+)/)![1]);
+    host.tick();
+    await new Promise(r => setTimeout(r, 10));
+    if (accepted) assert.deepEqual([...host['turnConvs'].get(run)!], [conv], 'a steered notice charges the running turn to its conversation');
+    else assert.ok(JSON.parse(h.session(run).prompt_convs).includes(conv) && /steer test false/.test(h.session(run).prompt ?? ''), 'a refused steer requeues with its conversation');
+    h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, run);
+    void host.stop();
+  }
+
+  // runTurn with a scripted Claude runtime: an accepted steer from C-y that no result answered goes back with the requeued text,
+  // is not charged to this turn, and a later all-zero result never replaces the real totals
+  {
+    const { usable } = await import('../src/host.ts');
+    assert.ok(!usable({ cost: 0, in: 0, out: 0, cache_read: 0, cache_write: 0 }) && !usable(undefined) && usable({ cost: 0.1 }));
+    for (const st of h.staffList()) h.takeNotices(st.id);
+    const run = h.queuePrompt(samId, 'work on it', { ticket_id: tk, conversations: [41] });
+    h.db.run(`UPDATE sessions SET sdk_session_id='scripted', runtime='claude', usage_mark=?, cost_usd=0.5 WHERE id=?`, JSON.stringify({ cost: 0.5, in: 100, out: 10, cache_read: 0, cache_write: 0 }), run);
+    const host = new Host(h, { log: () => {}, maxConcurrent: 0 });
+    host['usageDue'] = Infinity;
+    host['runClaude'] = async () => {
+      host['turnConvs'].get(run)!.add(42);   // a steer from C-42 was accepted mid-turn ...
+      return { totals: { cost: 0.7, in: 130, out: 20, cache_read: 0, cache_write: 0 }, unanswered: ['[notice from C-42 and C-41]'], unansweredConvs: [42, 41] };   // ... but never answered (C-41 is also in this turn's own prompt)
+    };
+    await host.runTurn(run);
+    const row = h.db.get<{ conversation_ids: string; cost_usd: number; tokens_in: number }>('SELECT * FROM ledger WHERE session_id=? ORDER BY id DESC', run)!;
+    assert.deepEqual(JSON.parse(row.conversation_ids), [41], 'the unanswered steer is not charged to this turn; C-41 still is, since its prompt was answered');
+    assert.ok(Math.abs(row.cost_usd - 0.2) < 1e-9 && row.tokens_in === 30, 'the turn is charged the rise since the mark');
+    const after = h.session(run);
+    assert.ok(/C-42/.test(after.prompt ?? '') && [41, 42].every(c => JSON.parse(after.prompt_convs).includes(c)), 'its conversations go with the requeued text');
+    assert.ok(Math.abs(after.cost_usd - 0.7) < 1e-9);
+    // one steer from C-44 answered, a later one from C-44 not: C-44 is charged this turn and travels with the requeued text
+    h.db.run(`UPDATE sessions SET status='queued', prompt='go', prompt_convs='[]' WHERE id=?`, run);
+    host['runClaude'] = async () => { host['turnConvs'].get(run)!.add(44);
+      return { totals: { cost: 0.75, in: 135, out: 22, cache_read: 0, cache_write: 0 }, unanswered: ['[second C-44]'], unansweredConvs: [44], answeredConvs: [44] }; };
+    await host.runTurn(run);
+    assert.deepEqual(JSON.parse(h.db.get<{ c: string }>('SELECT conversation_ids c FROM ledger WHERE session_id=? ORDER BY id DESC', run)!.c), [44], 'an answered steer charges its conversation even when a later one from it is carried');
+    assert.ok(JSON.parse(h.session(run).prompt_convs).includes(44));
+    // the T-33 recovery path (the decision's UPDATE throws) re-applies the same attribution with the requeued text
+    h.db.run(`UPDATE sessions SET status='queued', prompt='again', prompt_convs='[]' WHERE id=?`, run);
+    host['runClaude'] = async () => ({ totals: { cost: 0.8, in: 140, out: 25, cache_read: 0, cache_write: 0 }, unanswered: ['[late C-43]'], unansweredConvs: [43] });
+    const realRun = h.db.run.bind(h.db);
+    let thrown = false;
+    h.db.run = ((sql: string, ...p: any[]) => { if (!thrown && sql.includes('turns=turns+1')) { thrown = true; throw new Error('injected'); } return realRun(sql, ...p); }) as typeof h.db.run;
+    try { await host.runTurn(run); } finally { h.db.run = realRun; }
+    const rec = h.session(run);
+    assert.ok(thrown && /late C-43/.test(rec.prompt ?? '') && JSON.parse(rec.prompt_convs).includes(43), 'recovery keeps the conversations with the requeued text');
+    assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM ledger WHERE session_id=?', run)!.n, 3, 'one ledger row per turn, recovery or not');
+    h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, run);
+    void host.stop();
+  }
+  ok('spend ledger: per-turn rise from Claude totals, Codex tokens without cost, sums per session, ticket and conversation (split evenly)');
+}
+
+// ── pause and resume a team member (T-43, design C-26) ──
+{
+  const { Host, PAUSE_RESUME, afterTurn } = await import('../src/host.ts');
+  h.db.run(`UPDATE sessions SET status='done' WHERE status IN ('queued','running','idle')`);
+  for (const st of h.staffList()) h.takeNotices(st.id);
+  h.hire({ handle: 'pat', kind: 'agent', manager: 'morgan' });
+  const pat = h.staff('pat').id, morganId = h.staff('morgan').id;
+  throws(() => as('sam')('staff_pause', { handle: 'pat' }), /Only a human or @pat's manager/);
+  throws(() => manu('staff_pause', { handle: 'manu' }), /only agents can be paused/);
+  throws(() => as('pat')('staff_pause', { handle: 'pat' }), /manager/);
+  const sid = h.queuePrompt(pat, 'start work');
+  assert.match(String(manu('staff_pause', { handle: 'pat' })), /Paused @pat\. No session/);
+  assert.equal(h.staff('pat').status, 'paused');
+  assert.ok(h.staffList().some(s => s.handle === 'pat'), 'a paused member is still on the team list');
+  assert.match(String(manu('staff_pause', { handle: 'pat' })), /already paused/);
+  const mgr = h.db.all<{ type: string }>(`SELECT e.type FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.delivered_at IS NULL`, morganId);
+  assert.deepEqual(mgr.map(x => x.type), ['staff.paused'], 'the manager is told');
+  morgan('conv_open', { members: ['pat'], message: 'while you are paused' });
+  const started: number[] = [];
+  const host = new Host(h, { log: () => {}, debounceMs: 0 });
+  host['usageDue'] = Infinity;
+  host['runTurn'] = (async (id: number) => { started.push(id); }) as typeof host.runTurn;
+  host.tick();
+  assert.equal(started.length, 0, 'no session of a paused member starts, and the quiet notice does not wake the manager');
+  assert.equal(h.session(sid).status, 'queued');
+  assert.ok(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', pat)!.n >= 1, 'notices to them wait unread');
+  assert.match(String(manu('session_input', { session: `S-${sid}`, text: 'hello' })), /paused, so it is delivered when they are resumed/);
+  // "Pause now" on a running turn: the host stops it, and the session is requeued (not failed) with the pause prompt
+  assert.match(String(morgan('staff_pause', { handle: 'pat', paused: false })), /Resumed @pat/, 'their manager may resume them');
+  h.db.run(`UPDATE sessions SET status='running' WHERE id=?`, sid);
+  let aborted = 0;
+  host['running'].set(sid, { abort: () => { aborted++; } });
+  assert.match(String(manu('staff_pause', { handle: 'pat', now: true })), /being stopped now/);
+  assert.equal(h.session(sid).pause_now, 1);
+  host.tick();
+  assert.equal(aborted, 1, 'the host stops the running turn');
+  assert.equal(h.session(sid).pause_now, 0);
+  host['running'].delete(sid);
+  h.db.run(`UPDATE sessions SET status='queued', prompt='[original assignment]', prompt_convs='[77]' WHERE id=?`, sid);
+  delete (host as any).runTurn;   // the real one, with the runtime stubbed: it returns as a stopped turn does
+  host['runClaude'] = async () => ({ error: 'aborted by host', unanswered: ['[steer that never got answered]'] });
+  await host.runTurn(sid);
+  const after = h.session(sid);
+  assert.equal(after.status, 'queued'); assert.equal(after.error, null, 'a pause is not an error, so no retry and no failure');
+  assert.ok(after.prompt!.startsWith(PAUSE_RESUME) && after.prompt!.includes('[steer that never got answered]'), 'resumes on the pause prompt with what was unanswered');
+  assert.ok(after.prompt!.includes('[original assignment]') && JSON.parse(after.prompt_convs).includes(77), 'stopped before the runtime had a session: the prompt it was given is carried, not lost (T-43 review)');
+  // once the runtime has a resumable session, the prompt is in its transcript: not repeated
+  h.db.run(`UPDATE sessions SET status='queued', prompt='second go', sdk_session_id='sdk-x' WHERE id=?`, sid);
+  host['pausing'].add(sid);
+  host['runClaude'] = async () => ({ error: 'aborted by host' });
+  await host.runTurn(sid);
+  assert.equal(h.session(sid).prompt, PAUSE_RESUME, 'a resumable session resumes on the pause prompt alone');
+  assert.equal(afterTurn({ error: 'aborted by host' }, { prompt: null, error: null, sdk_session_id: 'x', end_requested: 0, turns: 1 }, 80).prompt!.startsWith('Your last turn was interrupted when the host stopped'), true, 'a plain host stop keeps its own prompt');
+  // resume: the session starts again and the manager hears of it, quietly
+  host['runTurn'] = (async (id: number) => { started.push(id); }) as typeof host.runTurn;
+  host.tick();
+  assert.equal(started.length, 0, 'still paused');
+  h.takeNotices(morganId);
+  manu('staff_pause', { handle: 'pat', paused: false });
+  assert.equal(h.staff('pat').status, 'active');
+  assert.deepEqual(h.db.all<{ type: string }>(`SELECT e.type FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.delivered_at IS NULL`, morganId).map(x => x.type), ['staff.resumed']);
+  host.tick();
+  assert.deepEqual(started, [sid], 'resume picks up the same session');
+  // pause notices never wake the manager, not even as a batch (T-43 review): many cycles, no session for them
+  h.takeNotices(morganId);
+  h.db.run(`UPDATE sessions SET status='done' WHERE staff_id=? AND status IN ('queued','running','idle')`, morganId);
+  for (let i = 0; i < 6; i++) { manu('staff_pause', { handle: 'pat' }); manu('staff_pause', { handle: 'pat', paused: false }); }
+  host.tick();
+  assert.equal(h.activeSession(morganId), undefined, 'a pile of pause/resume notices wakes nobody');
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', morganId)!.n, 12, 'they wait for a real wake-up');
+  h.takeNotices(morganId);
+  h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, sid);
+  void host.stop();
+  ok('pause/resume: paused agents start nothing and their notices wait; "Pause now" stops the turn and requeues it with a pause prompt; managers hear quietly');
+}
+
+// ── an epic lead spawns workers for its own epic's sub-tickets only (T-47) ──
+{
+  h.definePosition({ slug: 'epic-lead', title: 'Epic Lead', reports_to: 'eng-manager' });   // standing, no management rights
+  h.hire({ handle: 'lee', kind: 'agent', position: 'epic-lead' });
+  const lee = as('lee');
+  const mk = (title: string, extra: Record<string, unknown> = {}) => {
+    morgan('ticket_create', { title, ...extra });
+    return h.db.get<{ id: number }>('SELECT id FROM tickets WHERE title=?', title)!.id;
+  };
+  const eid = mk('Lead epic', { kind: 'epic', assignee: 'lee' });
+  const sub = mk('Lead sub by parent', { parent: `T-${eid}` });
+  const farmed = mk('Lead sub by item');
+  morgan('item_add', { on: `T-${eid}`, kind: 'scope', text: 'farmed out', sub_ticket: farmed, reason: 'more scope' });
+  const other = mk('Not under the epic');
+  throws(() => lee('worker_spawn', { position: 'coder', ticket: `T-${other}` }), /only for sub-tickets of an epic you own or are assigned/);
+  throws(() => lee('worker_spawn', { position: 'coder', brief: 'x' }), /not allowed to spawn/);
+  throws(() => lee('worker_spawn', { position: 'epic-lead', ticket: `T-${sub}` }), /standing position/);
+  const w = JSON.parse(lee('worker_spawn', { position: 'coder', ticket: `T-${sub}` })).worker.slice(1);
+  assert.deepEqual(h.managersOf(h.staff(w)).map(s => s.handle), ['lee'], 'the worker reports to the lead (failure notices)');
+  assert.equal(h.ticket(sub).assignee_id, h.staff(w).id);
+  const w2 = JSON.parse(lee('worker_spawn', { position: 'coder', ticket: `T-${farmed}` })).worker.slice(1);
+  assert.equal(h.ticket(farmed).parent_id, eid, 'a farmed-out sub-ticket is put under the epic so its notices reach the lead');
+  notices('lee');
+  as(w2)('ticket_update', { ticket: `T-${farmed}`, status: 'review', result: 'done' });
+  assert.ok(notices('lee').some(n => /→ review/.test(n)), 'the lead hears the review');
+  // review (C-38): authority cannot be manufactured through fields or links the lead can write
+  const refused = /only for sub-tickets of an epic you own or are assigned/;
+  h.definePosition({ slug: 'helper', title: 'Helper' }); h.hire({ handle: 'kit', kind: 'agent', position: 'helper' });
+  const kit = as('kit');
+  const theirs = mk('Somebody else\'s epic', { kind: 'epic', assignee: 'sam' });
+  const theirChild = mk('Their child', { parent: `T-${theirs}` });
+  throws(() => kit('ticket_update', { ticket: `T-${theirs}`, assignee: 'kit', reason: 'mine now' }), /Only a manager can change an epic's owner, assignee or kind/);
+  throws(() => kit('ticket_update', { ticket: `T-${theirs}`, owner: 'kit', reason: 'mine now' }), /Only a manager/);
+  throws(() => kit('ticket_update', { ticket: `T-${other}`, kind: 'epic', reason: 'promote' }), /Only a manager/);
+  throws(() => kit('worker_spawn', { position: 'coder', ticket: `T-${theirChild}` }), refused);
+  // an epic a non-manager created for itself confers nothing
+  kit('ticket_create', { title: 'Kit own epic', kind: 'epic', assignee: 'kit' });
+  const kitEpic = h.db.get<{ id: number }>(`SELECT id FROM tickets WHERE title='Kit own epic'`)!.id;
+  kit('ticket_create', { title: 'Kit own child', parent: `T-${kitEpic}` });
+  throws(() => kit('worker_spawn', { position: 'coder', ticket: `T-${h.db.get<{ id: number }>(`SELECT id FROM tickets WHERE title='Kit own child'`)!.id}` }), refused);
+  // the lead farming a foreign ticket into its own epic gains nothing and the ticket is left alone
+  const foreign = mk('Foreign assigned ticket', { assignee: 'sam' });
+  lee('item_add', { on: `T-${eid}`, kind: 'scope', text: 'grab', sub_ticket: foreign, reason: 'grab' });
+  throws(() => lee('worker_spawn', { position: 'coder', ticket: `T-${foreign}` }), refused);
+  assert.equal(h.ticket(foreign).parent_id, null); assert.equal(h.ticket(foreign).assignee_id, h.staff('sam').id);
+  // closed epics confer nothing
+  const later = mk('Later child', { parent: `T-${eid}` });
+  morgan('ticket_update', { ticket: `T-${eid}`, status: 'cancelled', reason: 'test' });
+  throws(() => lee('worker_spawn', { position: 'coder', ticket: `T-${later}` }), refused);
+  morgan('ticket_update', { ticket: `T-${eid}`, status: 'open', reason: 'test' });
+  lee('worker_spawn', { position: 'coder', ticket: `T-${later}` });   // reopened: allowed again
+  ok('epic lead: spawns coders for its epic\'s sub-tickets, refused elsewhere and for closed, self-made or self-assigned epics and self-farmed tickets; worker reports to the lead');
+}
 
 assert.ok(TOOLS.length > 40);
 h.db.raw.close();

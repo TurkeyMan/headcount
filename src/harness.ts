@@ -1,7 +1,8 @@
 // Domain core: org chart and seats, side-context, conversations, knowledge base, tickets/items,
 // projects, events and notices, vault. Plain synchronous DB work; tools and CLI are thin wrappers.
-import { cpSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { basename, dirname, join } from 'node:path';
 import { DB, DATA_DIR, ftsQuery, now } from './db.ts';
 
 export type Position = {
@@ -14,22 +15,26 @@ export type Request = { id: number; asker_id: number; to_id: number; session_id:
 export const modelFits = (provider: string, model: string | null | undefined) => !model || (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
 export type Staff = {
   id: number; handle: string; name: string; kind: 'agent' | 'human';
-  manager_id: number | null; status: 'active' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
+  manager_id: number | null; status: 'active' | 'paused' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
 };
 export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
+  usage_mark: string | null; prompt_convs: string; pause_now: number;
 };
+/** What one turn spent (T-41). null = the runtime did not report it. tokens_in excludes cache reads and writes. */
+export type Spend = { cost_usd: number | null; tokens_in: number | null; tokens_out: number | null; cache_read: number | null; cache_write: number | null };
 export type Ticket = {
   id: number; kind: string; project_id: number | null; milestone_id: number | null; parent_id: number | null;
-  title: string; brief: string; now: string; status: string; priority: string; created_by: number;
+  title: string; label: string | null; brief: string; now: string; status: string; priority: string; created_by: number;
   owner_id: number | null; assignee_id: number | null; origin_ticket_id: number | null; origin_session_id: number | null;
   due_at: string | null; workdirs: string; result: string | null; created_at: string; updated_at: string;
 };
+export type TicketQuery = { status?: string; kind?: string; assignee?: string; owner?: string; project?: string; tags?: string[]; open_only?: boolean; unassigned?: boolean; query?: string; limit?: number };
 export type Item = {
   id: number; owner_type: string; owner_id: number; kind: string; text: string; state: string;
-  outcome: string | null; sub_ticket_id: number | null;
+  outcome: string | null; sub_ticket_id: number | null; reviewer_id: number | null;
 };
 type Conversation = { id: number; title: string; agenda: string; kind: string; status: string; created_by: number; summary: string | null; created_at: string; updated_at: string };
 type Project = { id: number; slug: string; name: string; description: string; lead_id: number | null; status: string; now: string; health: string };
@@ -38,15 +43,53 @@ export type EntityRef = [type: string, id: number];
 export class HarnessError extends Error {}
 const fail = (msg: string): never => { throw new HarnessError(msg); };
 
+// ── image attachments (T-22, decided in D-2) ──
+export const IMAGE_MAX_BYTES = 5 * 1024 * 1024, IMAGES_PER_MESSAGE = 4;
+/** An image to post with a message, already read into memory. */
+export type ImageFile = { name: string; bytes: Buffer };
+export type Attachment = { id: number; message_id: number; path: string; mime: string; bytes: number; created_by: number; created_at: string };
+/** The type of an image by its content, never by its name or a claimed type: png, jpeg, gif, webp only. */
+export function sniffImage(b: Buffer): { mime: string; ext: string } | undefined {
+  if (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return { mime: 'image/png', ext: 'png' };
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return { mime: 'image/jpeg', ext: 'jpg' };
+  if (b.length >= 6 && /^GIF8[79]a$/.test(b.subarray(0, 6).toString('latin1'))) return { mime: 'image/gif', ext: 'gif' };
+  if (b.length >= 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP') return { mime: 'image/webp', ext: 'webp' };
+  return undefined;
+}
+/** A marker that reads well in text and cannot break out of its brackets or onto another line. */
+const markerName = (name: string, ext: string) => name.replace(/[\[\]\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || `image.${ext}`;
+export const MARKER_RE = /\[image A-(\d+): [^\]\n]*\]/g;
+
 export const TICKET_KINDS = ['task', 'epic', 'issue'] as const;
 export const TICKET_STATUSES = ['backlog', 'open', 'in_progress', 'blocked', 'review', 'done', 'cancelled'] as const;
 export const PRIORITIES = ['low', 'normal', 'high', 'urgent'] as const;
 export const ITEM_KINDS = ['scope', 'risk', 'consideration', 'check'] as const;
 const ITEM_HEADINGS: Record<string, string> = { scope: 'Scope', risk: 'Risks', consideration: 'Considerations', check: 'Checklist' };
-const LINE = 160, LOG_LINE = 240, KB_MAX = 8000, CTX_MAX = 2000;
+const LINE = 160, LOG_LINE = 240, KB_MAX = 8000, CTX_MAX = 2000, LABEL_MAX = 24;
+/** A ticket's short label (D-5): 1–2 words shown beside people in the UI. "" clears it. */
+const ticketLabel = (s: string): string | null => {
+  const t = s.replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+  if (t.length > LABEL_MAX || t.split(' ').length > 3) fail(`Ticket label must be 1–2 words (max ${LABEL_MAX} chars), e.g. "back-nav"; got "${t}"`);
+  return t;
+};
+/** What to show for a ticket next to a person: its label, else its title trimmed to a few words. */
+export function shortLabel(t: { title: string; label: string | null }): string {
+  if (t.label) return t.label;
+  const title = t.title.trim();
+  return title.length <= LABEL_MAX ? title : title.slice(0, LABEL_MAX).replace(/[\s:,;.-]+\S*$/, '') + '…';
+}
 
 const normTag = (t: string) => t.trim().toLowerCase().replace(/^#/, '').replace(/\s+/g, '-');
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'untitled';
+/** Review affinity (T-36): the worker pool fresh reviewers come from, how many open reviews a reviewer may hold before step (c)
+ *  passes them over, and how a session ended by the host's idle sweep is summarised. */
+export const REVIEW_POOL = 'reviewer', REVIEW_CAPACITY = 3, SWEEP_SUMMARY = 'Ended by the host after';
+/** Hard limits on agent chatter (C-8 burned most of a 5-hour window in under an hour). Humans are not bound by them. */
+export const MAX_AGENT_CHAT = 5, AGENT_BURST = 12, AGENT_BURST_MINUTES = 10;
+/** An agent mentioned from outside a conversation sees this many messages before the mention, within this many characters. */
+export const MENTION_CONTEXT = 5, MENTION_CONTEXT_CHARS = 1500;
+
 const excerpt = (s: string, n = 280) => { const t = s.replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 const day = (iso: string | null) => (iso ? iso.slice(0, 10) : '');
 /** Enforce terseness: one line, bounded length. */
@@ -190,7 +233,26 @@ export class Harness {
         this.db.run('INSERT INTO accounts (name,provider,kind,value,note,created_at) VALUES (?,?,?,?,?,?)', provider, provider, 'default', '', `This machine's own ${provider === 'claude' ? 'Claude' : 'Codex'} sign-in`, now());
   }
 
-  setAccountUsage(id: number, usage: unknown) { this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify(usage), now(), id); }
+  /** Store a usage reading. A pause set by the host (the account hit a limit) survives the new reading until it runs out. */
+  setAccountUsage(id: number, usage: object) {
+    const held = this.accountPause(this.account(id));
+    this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...usage, ...(held ? { paused_until: held.until, paused_reason: held.reason } : {}) }), now(), id);
+  }
+
+  /** The pause on an account, if it hit a usage limit and the reset time has not come yet. */
+  accountPause(a: Account | null | undefined): { until: string; reason: string } | null {
+    if (!a?.usage_json) return null;
+    const u = JSON.parse(a.usage_json) as { paused_until?: string; paused_reason?: string };
+    return u.paused_until && Date.parse(u.paused_until) > Date.now() ? { until: u.paused_until, reason: u.paused_reason ?? 'usage limit reached' } : null;
+  }
+
+  /** Hold every session on this account until `until` (null lifts the hold). Kept with the usage reading, so the UI can show it. */
+  pauseAccount(id: number, until: string | null, reason = '') {
+    const a = this.account(id), u = a.usage_json ? JSON.parse(a.usage_json) : {};
+    delete u.paused_until; delete u.paused_reason;
+    if (until) Object.assign(u, { paused_until: until, paused_reason: reason });
+    this.db.run('UPDATE accounts SET usage_json=? WHERE id=?', JSON.stringify(u), id);
+  }
 
   /** An account as shown to people and agents: where it points, how to sign it in, and its last usage reading. */
   accountView(a: Account) {
@@ -322,7 +384,7 @@ export class Harness {
     return { id: `D-${r.id}`, from: '@' + asker.handle, from_name: asker.name, from_role: this.seatsOf(asker.id).map(p => p.title).join(', '), from_kind: asker.kind,
       from_does: this.seatsOf(asker.id).map(p => p.description).filter(Boolean).join(' '), from_reports_to: this.managersOf(asker).map(m => '@' + m.handle),
       why_yours: r.why_yours, side_chat: r.conversation_id ? `C-${r.conversation_id}` : null, to: '@' + this.staff(r.to_id).handle,
-      ticket: t ? `T-${t.id}` : null, ticket_title: t?.title ?? null, ticket_now: t?.now ?? null,
+      ticket: t ? `T-${t.id}` : null, ticket_title: t?.title ?? null, ticket_label: t ? shortLabel(t) : null, ticket_now: t?.now ?? null,
       working_on: r.working_on, context: r.situation,
       refs: (JSON.parse(r.refs || '[]') as string[]).map(ref => { const [type, id] = this.resolveRef(ref); return { ref, title: this.titleOf(type, id) }; }), question: r.question, options: JSON.parse(r.options) as string[], status: r.status, answer: r.answer, asked_at: r.created_at };
   }
@@ -340,7 +402,7 @@ export class Harness {
   }
 
   staffList(includeRetired = false): Staff[] {
-    return this.db.all<Staff>(`SELECT * FROM staff ${includeRetired ? '' : "WHERE status='active'"} ORDER BY id`);
+    return this.db.all<Staff>(`SELECT * FROM staff ${includeRetired ? '' : "WHERE status<>'retired'"} ORDER BY id`);   // paused staff are still staff (T-43)
   }
 
   hire(p: { handle: string; name?: string; kind: 'agent' | 'human'; position?: string; persona?: string; manager?: string; by?: number }): Staff {
@@ -358,6 +420,8 @@ export class Harness {
 
   retire(staffId: number) {
     this.db.run(`UPDATE staff SET status='retired' WHERE id=?`, staffId);
+    // a retired worker leaves its conversations: its messages stay, it no longer counts as a member
+    this.db.run('DELETE FROM conversation_members WHERE staff_id=?', staffId);
     this.db.run(`UPDATE seats SET until=? WHERE staff_id=? AND (until IS NULL OR until>?)`, now(), staffId, now());
   }
 
@@ -380,7 +444,7 @@ export class Harness {
   }
 
   occupants(positionId: number): Staff[] {
-    return this.db.all<Staff>(`SELECT st.* FROM staff st JOIN seats s ON s.staff_id=st.id WHERE s.position_id=? AND (s.until IS NULL OR s.until>?) AND st.status='active' ORDER BY s.id`, positionId, now());
+    return this.db.all<Staff>(`SELECT st.* FROM staff st JOIN seats s ON s.staff_id=st.id WHERE s.position_id=? AND (s.until IS NULL OR s.until>?) AND st.status<>'retired' ORDER BY s.id`, positionId, now());
   }
 
   canManage(s: Staff): boolean { return s.kind === 'human' || this.seatsOf(s.id).some(p => p.can_manage === 1); }
@@ -470,7 +534,12 @@ export class Harness {
              AND name IN (${names.map(t => `'${t.replace(/'/g, "''")}'`).join(',')}) GROUP BY entity_id HAVING COUNT(*)=${names.length})`;
   }
 
-  tagCloud() {
+  /** Tag vocabulary with use counts. scope 'kb' counts only what the knowledge base view lists: live articles and conversations. */
+  tagCloud(scope?: 'kb') {
+    if (scope === 'kb') return this.db.all(`SELECT name AS tag, COUNT(*) AS uses, group_concat(DISTINCT taggings.entity_type) AS on_types
+                        FROM tags JOIN taggings ON tag_id=tags.id LEFT JOIN kb_articles a ON taggings.entity_type='kb_article' AND a.id=taggings.entity_id
+                        WHERE taggings.entity_type='conversation' OR (taggings.entity_type='kb_article' AND a.archived=0)
+                        GROUP BY name ORDER BY uses DESC, name`);
     return this.db.all(`SELECT name AS tag, COUNT(*) AS uses, group_concat(DISTINCT entity_type) AS on_types
                         FROM tags JOIN taggings ON tag_id=tags.id GROUP BY name ORDER BY uses DESC, name`);
   }
@@ -480,11 +549,11 @@ export class Harness {
   /** Record an event and fan it out as notices to explicit recipients and matching subscribers. */
   emit(e: {
     type: string; entity: EntityRef; actor?: number; summary: string; notify?: (number | null | undefined)[];
-    urgent?: boolean; tags?: string[]; project_id?: number | null;
+    urgent?: boolean; tags?: string[]; project_id?: number | null; payload?: Record<string, unknown>;
   }): number {
     const [etype, eid] = e.entity;
     const eventId = this.db.insert('INSERT INTO events (type,entity_type,entity_id,actor_id,summary,payload,created_at) VALUES (?,?,?,?,?,?,?)',
-      e.type, etype, eid, e.actor ?? null, e.summary, JSON.stringify({ tags: e.tags ?? [] }), now());
+      e.type, etype, eid, e.actor ?? null, e.summary, JSON.stringify({ ...e.payload, tags: e.tags ?? [] }), now());
     const targets: [string, string][] = [[etype, String(eid)], ['event_type', e.type], ['event_type', e.type.split('.')[0] + '.*'], ['event_type', '*']];
     if (e.actor) targets.push(['staff', String(e.actor)]);
     if (e.project_id) targets.push(['project', String(e.project_id)]);
@@ -495,7 +564,7 @@ export class Harness {
       for (const r of this.db.all<{ staff_id: number }>('SELECT staff_id FROM subscriptions WHERE target_type=? AND target=?', tt, tv)) recipients.add(r.staff_id);
     if (e.actor) recipients.delete(e.actor);
     for (const sid of recipients) {
-      if (this.db.get<Staff>('SELECT status FROM staff WHERE id=?', sid)?.status !== 'active') continue;
+      if (this.db.get<Staff>('SELECT status FROM staff WHERE id=?', sid)?.status === 'retired') continue;   // a paused agent's notices wait for them (T-43)
       this.db.run('INSERT INTO notices (staff_id,event_id,urgent,body,created_at) VALUES (?,?,?,?,?)', sid, eventId, e.urgent ? 1 : 0, e.summary, now());
     }
     return eventId;
@@ -543,9 +612,10 @@ export class Harness {
   }
 
   /** Host side: collect a staff member's undelivered notices and mark them delivered and read. */
-  takeNotices(staffId: number): { id: number; urgent: number; body: string; created_at: string }[] {
+  takeNotices(staffId: number): { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number }[] {
     return this.db.tx(() => {
-      const rows = this.db.all<any>('SELECT id, urgent, body, created_at FROM notices WHERE staff_id=? AND delivered_at IS NULL ORDER BY urgent DESC, id', staffId);
+      const rows = this.db.all<any>(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id FROM notices n JOIN events e ON e.id=n.event_id
+        WHERE n.staff_id=? AND n.delivered_at IS NULL ORDER BY n.urgent DESC, n.id`, staffId);
       this.db.run('UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=? AND delivered_at IS NULL', now(), now(), staffId);
       return rows;
     });
@@ -591,6 +661,72 @@ export class Harness {
     return this.db.get<Conversation>('SELECT * FROM conversations WHERE id=?', id) ?? fail(`No such conversation: C-${id}`);
   }
 
+  /**
+   * Who a new message notifies, besides anyone it @mentions. In a chat of two everyone; in a group chat (more than two members) an
+   * agent's message reaches the humans (reading costs nothing) and the author of the message it follows, not every agent in the room:
+   * each wake of a long agent session re-reads its whole context, so one busy 20-member chat waking everyone was most of the spend.
+   * A human's message still reaches the whole room. The others see it as unread the next time they are woken (unreadGroups).
+   */
+  messageAudience(convId: number, authorId: number, messageId: number): number[] {
+    const members = this.members(convId);
+    if (members.length <= 2 || this.staff(authorId).kind === 'human') return members.map(m => m.id);
+    const prev = this.db.get<{ author_id: number }>('SELECT author_id FROM messages WHERE conversation_id=? AND id<? ORDER BY id DESC LIMIT 1', convId, messageId);
+    // the author being answered is woken only if a member: a guest who answered a mention is not drawn back in
+    const answered = prev && prev.author_id !== authorId && members.some(m => m.id === prev.author_id) ? [prev.author_id] : [];
+    return [...members.filter(m => m.kind === 'human').map(m => m.id), ...answered];
+  }
+
+  /** Group chats with messages this person has not read and was not woken for: a line in their next wake-up, so nothing goes unseen. */
+  unreadGroups(staffId: number): { id: number; title: string; unread: number }[] {
+    return this.db.all<{ id: number; title: string; unread: number }>(
+      `SELECT c.id, c.title, (SELECT COUNT(*) FROM messages x WHERE x.conversation_id=c.id AND x.id>m.last_read_id AND x.author_id<>?) AS unread
+         FROM conversations c JOIN conversation_members m ON m.conversation_id=c.id AND m.staff_id=?
+        WHERE (SELECT COUNT(*) FROM conversation_members y WHERE y.conversation_id=c.id) > 2 AND c.status<>'concluded'`, staffId, staffId).filter(r => r.unread > 0);
+  }
+
+  /**
+   * What an agent mentioned from outside a conversation receives: the mention and the few messages before it, trimmed, not the whole
+   * history. It can page back from where this window starts if it decides it needs more.
+   */
+  private mentionBrief(convId: number, title: string, authorId: number, messageId: number, body: string): string {
+    const before = this.db.all<{ id: number; handle: string; body: string }>(
+      `SELECT x.id, s.handle, x.body FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND x.id<? ORDER BY x.id DESC LIMIT ?`,
+      convId, messageId, MENTION_CONTEXT).reverse();
+    let budget = MENTION_CONTEXT_CHARS;
+    const lines: string[] = [];
+    for (const m of [...before].reverse()) {                 // keep the messages nearest the mention when the budget runs out
+      const line = `  @${m.handle}: ${excerpt(m.body, 300)}`;
+      if (line.length > budget) break;
+      budget -= line.length; lines.unshift(line);
+    }
+    const from = before[before.length - lines.length]?.id ?? messageId;
+    const older = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages WHERE conversation_id=? AND id<?', convId, from)!.n;
+    return [
+      `@${this.staff(authorId).handle} mentioned you in C-${convId} "${title}", a conversation you are not in.`,
+      ...(lines.length ? [`The ${lines.length} message${lines.length > 1 ? 's' : ''} before it:`, ...lines] : []),
+      `→ @${this.staff(authorId).handle}: ${excerpt(body, 700)}`,
+      `You may answer once with conv_post in C-${convId}; you do not join it.` + (older ? ` ${older} earlier message${older > 1 ? 's are' : ' is'} not shown: only if you cannot answer without them, page back with conv_read C-${convId} before_id ${from}.` : ''),
+    ].join('\n');
+  }
+
+  isMember(convId: number, staffId: number): boolean {
+    return !!this.db.get('SELECT 1 FROM conversation_members WHERE conversation_id=? AND staff_id=?', convId, staffId);
+  }
+
+  /** Mentions of this person in a conversation, newest first (message ids). */
+  private mentionIds(convId: number, s: Staff): number[] {
+    const re = new RegExp(`@${s.handle}(?![a-z0-9_-])`);   // handles are [a-z0-9_-]: nothing to escape
+    return this.db.all<{ id: number; body: string }>(`SELECT id, body FROM messages WHERE conversation_id=? AND author_id<>? AND body LIKE ? ORDER BY id DESC`, convId, s.id, `%@${s.handle}%`)
+      .filter(m => re.test(m.body)).map(m => m.id);
+  }
+  /** Has this person been mentioned here since they last posted? Each mention allows a non-member one answer. */
+  private mentionedSince(convId: number, s: Staff): boolean {
+    const own = this.db.get<{ id: number }>('SELECT MAX(id) AS id FROM messages WHERE conversation_id=? AND author_id=?', convId, s.id)?.id ?? 0;
+    const latest = this.mentionIds(convId, s)[0];
+    return latest !== undefined && latest > own;
+  }
+  private everMentioned(convId: number, s: Staff): boolean { return this.mentionIds(convId, s).length > 0; }
+
   members(convId: number): Staff[] {
     return this.db.all<Staff>('SELECT s.* FROM staff s JOIN conversation_members m ON m.staff_id=s.id WHERE m.conversation_id=? ORDER BY m.joined_at', convId);
   }
@@ -608,11 +744,14 @@ export class Harness {
 
   openConversation(p: {
     by: number; title?: string; agenda?: string; kind?: 'chat' | 'escalation' | 'decision'; members: string[];
-    message?: string; tags?: string[]; about?: string[]; urgent?: boolean;
+    message?: string; tags?: string[]; about?: string[]; urgent?: boolean; images?: ImageFile[];
   }): number {
+    if (p.images?.length) this.checkImages(p.images);   // refuse before anything is created
     return this.db.tx(() => {
       const others = [...new Set(p.members.map(h => this.staff(h).id))].filter(id => id !== p.by);
       if (!others.length) fail('A conversation needs at least one other member');
+      if (this.staff(p.by).kind === 'agent' && others.length + 1 > MAX_AGENT_CHAT)
+        fail(`An agent can open a chat of at most ${MAX_AGENT_CHAT} people. Talk to the one or two people who must act; tell the rest on the ticket, or ask a human to set up a larger group.`);
       const kind = p.kind ?? 'chat';
       // untitled chats are named after the people in them
       const title = p.title?.trim() || (others.length === 1 ? `@${this.staff(p.by).handle} ↔ @${this.staff(others[0]).handle}` : [p.by, ...others].map(id => '@' + this.staff(id).handle).join(', '));
@@ -622,27 +761,102 @@ export class Harness {
       this.setTags('conversation', id, p.tags ?? []);
       this.syncConvIndex(id);
       for (const ref of p.about ?? []) this.addLink(`C-${id}`, ref, p.by);
-      if (p.message) this.post(id, p.by, p.message, p.urgent);
+      if (p.message || p.images?.length) this.post(id, p.by, p.message ?? '', p.urgent, p.images);
       else this.emit({ type: 'conversation.opened', entity: ['conversation', id], actor: p.by, notify: others, tags: p.tags, urgent: p.urgent,
         summary: `@${this.staff(p.by).handle} opened ${kind} C-${id} "${title}" with you${p.agenda ? ` — agenda: ${excerpt(p.agenda, 300)}` : ''}` });
       return id;
     });
   }
 
-  post(convId: number, authorId: number, body: string, urgent = false): number {
+  /** Validate images for one message: count, size, and type by content. Returns each one's type. */
+  checkImages(images: ImageFile[]) {
+    if (images.length > IMAGES_PER_MESSAGE) fail(`At most ${IMAGES_PER_MESSAGE} images per message (got ${images.length}).`);
+    return images.map(img => {
+      if (img.bytes.length > IMAGE_MAX_BYTES) fail(`${img.name || 'An image'} is ${(img.bytes.length / 1048576).toFixed(1)} MB; the limit is 5 MB per image.`);
+      if (!img.bytes.length) fail(`${img.name || 'An image'} is empty.`);
+      return sniffImage(img.bytes) ?? fail(`${img.name || 'An image'} is not a PNG, JPEG, GIF or WebP image.`);
+    });
+  }
+
+  post(convId: number, authorId: number, body: string, urgent = false, images: ImageFile[] = []): number {
+    // Files are not part of the transaction, so their moves are ordered around it: each image is written to a temporary name first,
+    // then renamed to its final name inside the transaction, right after its row is inserted and before COMMIT (T-22 review).
+    // If any rename or anything else fails, the transaction rolls back and every file of this post (temp or already renamed) is
+    // deleted. A crash before COMMIT leaves orphan files with no row (harmless: a reused id's rename overwrites them). It never
+    // leaves a committed row without its file. Inside openConversation's outer transaction, a failure after post() returns would
+    // leave orphan final files the same way.
+    // An agent cannot drop into a conversation it is not in: posting used to make the poster a member silently, and one review chat
+    // grew to 20 members that way, every one of them notified of every message. Humans may still join anything by posting.
+    // An agent mentioned in a conversation it is not in may answer: one post per mention, as a guest who does not join (mentionedSince).
+    const author = this.staff(authorId);
+    if (author.kind === 'agent' && !this.isMember(convId, authorId) && !this.mentionedSince(convId, author)) {
+      const answered = this.everMentioned(convId, author);
+      // signal for branching (T-40 design): an outsider that wanted to say more than its one answer
+      if (answered) this.emit({ type: 'mention.refused', entity: ['conversation', convId], actor: authorId,
+        summary: `@${author.handle} tried to post again in C-${convId} after answering its mention: ${excerpt(body, 200)}` });
+      throw new HarnessError(`You are not in C-${convId}${answered ? ', and you have already answered the mention there' : ''}. To reach someone, open a chat with just the people you need (conv_open), or ask a member to invite you if you genuinely belong in this one.`);
+    }
+    // Circuit breaker: agents answering each other wake each other every time. Past AGENT_BURST agent messages in a conversation within
+    // AGENT_BURST_MINUTES with no human message among them, agents are refused there until a human posts or the window passes.
+    if (author.kind === 'agent') {
+      const since = new Date(Date.now() - AGENT_BURST_MINUTES * 60_000).toISOString();
+      const lastHuman = this.db.get<{ at: string }>(`SELECT MAX(x.created_at) AS at FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND s.kind='human'`, convId)?.at ?? '';
+      const burst = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND s.kind='agent' AND x.created_at>? AND x.created_at>?`, convId, since, lastHuman)!.n;
+      if (burst >= AGENT_BURST)
+        throw new HarnessError(`C-${convId} has had ${burst} agent messages in ${AGENT_BURST_MINUTES} minutes with no human in between, so agents are paused there. Put the outcome or the open question on the ticket, or ask a human (ask_decision) if you are stuck. Do not move the discussion to another chat.`);
+    }
+    const types = this.checkImages(images);
+    const dir = join(DATA_DIR, 'attachments');
+    const staged: { tmp: string; final: string; placed: boolean }[] = [];
+    try {
+      if (images.length) mkdirSync(dir, { recursive: true });
+      return this.postRows(convId, authorId, body, urgent, images.map((img, i) => {
+        const tmp = join(dir, `.${randomBytes(8).toString('hex')}.tmp`);
+        const s = { tmp, final: '', placed: false }; staged.push(s);
+        writeFileSync(tmp, img.bytes);
+        return { ...types[i], name: img.name, bytes: img.bytes.length,
+          place: (rel: string) => { s.final = join(DATA_DIR, rel); renameSync(s.tmp, s.final); s.placed = true; } };
+      }));
+    } catch (e) {
+      for (const s of staged) if (s.placed) rmSync(s.final, { force: true });   // the rows were rolled back: their files go too
+      throw e;
+    } finally {
+      for (const s of staged) if (!s.placed) rmSync(s.tmp, { force: true });
+    }
+  }
+
+  private postRows(convId: number, authorId: number, body: string, urgent: boolean,
+    images: { mime: string; ext: string; name: string; bytes: number; place: (rel: string) => void }[]): number {
     return this.db.tx(() => {
       const c = this.conversation(convId);
-      this.joinConv(convId, authorId);
+      if (this.staff(authorId).kind === 'human') this.joinConv(convId, authorId);   // a human joins by posting; an agent guest answering a mention does not
       const id = this.db.insert('INSERT INTO messages (conversation_id,author_id,body,created_at) VALUES (?,?,?,?)', convId, authorId, body, now());
+      if (images.length) {
+        // the body carries one marker per image, so every text path (notices, search, conv_read, transcripts) shows it
+        const markers = images.map(img => {
+          const aid = this.db.insert('INSERT INTO attachments (message_id,path,mime,bytes,created_by,created_at) VALUES (?,?,?,?,?,?)', id, '', img.mime, img.bytes, authorId, now());
+          const rel = `attachments/A-${aid}.${img.ext}`;
+          this.db.run('UPDATE attachments SET path=? WHERE id=?', rel, aid);
+          img.place(rel);   // the file moves to its final name inside the transaction, before COMMIT
+          return `[image A-${aid}: ${markerName(img.name, img.ext)}]`;
+        });
+        body = [body.trimEnd(), ...markers].filter(Boolean).join('\n');
+        this.db.run('UPDATE messages SET body=? WHERE id=?', body, id);
+      }
       this.db.run('INSERT INTO messages_fts (rowid, body) VALUES (?,?)', id, body);
       this.db.run(`UPDATE conversations SET updated_at=?, status='open' WHERE id=?`, now(), convId);   // posting reopens a concluded conversation
       this.db.run('UPDATE conversation_members SET last_read_id=? WHERE conversation_id=? AND staff_id=?', id, convId, authorId);
-      const mentioned = [...body.matchAll(/@([a-z0-9][a-z0-9_-]*)/g)].map(m => this.db.get<{ id: number }>('SELECT id FROM staff WHERE handle=?', m[1])?.id);
+      const mentioned = [...new Set([...body.matchAll(/@([a-z0-9][a-z0-9_-]*)/g)].map(m => this.db.get<{ id: number }>('SELECT id FROM staff WHERE handle=?', m[1])?.id))]
+        .filter((x): x is number => !!x && x !== authorId);
+      // members (and humans, who join by posting) hear the message as usual; an agent mentioned from outside gets it with its own context window
+      const guests = mentioned.filter(x => !this.isMember(convId, x) && this.staff(x).kind === 'agent');
       this.emit({
         type: 'message.posted', entity: ['conversation', convId], actor: authorId, urgent, tags: this.tagsOf('conversation', convId),
-        notify: [...this.members(convId).map(m => m.id), ...mentioned],
+        notify: [...this.messageAudience(convId, authorId, id), ...mentioned.filter(x => !guests.includes(x))],
         summary: `@${this.staff(authorId).handle} in C-${convId} "${c.title}": ${excerpt(body, 700)}`,
       });
+      if (guests.length) this.emit({ type: 'message.mentioned', entity: ['conversation', convId], actor: authorId, urgent, notify: guests,
+        summary: this.mentionBrief(convId, c.title, authorId, id, body) });
       return id;
     });
   }
@@ -650,6 +864,8 @@ export class Harness {
   invite(convId: number, by: number, handles: string[]) {
     const c = this.conversation(convId);
     const added = handles.map(h => this.staff(h)).filter(s => !this.db.get('SELECT 1 FROM conversation_members WHERE conversation_id=? AND staff_id=?', convId, s.id));
+    if (this.staff(by).kind === 'agent' && this.members(convId).length + added.length > MAX_AGENT_CHAT)
+      fail(`C-${convId} would have more than ${MAX_AGENT_CHAT} members. An agent cannot grow a chat past that; open a chat with just the people who must act, or ask a human.`);
     for (const s of added) this.joinConv(convId, s.id);
     if (added.length) this.emit({ type: 'conversation.invited', entity: ['conversation', convId], actor: by, notify: added.map(s => s.id),
       summary: `@${this.staff(by).handle} invited you to C-${convId} "${c.title}". Catch up with conv_read.` });
@@ -666,6 +882,11 @@ export class Harness {
 
   readConversation(convId: number, readerId: number, opts: { after_id?: number; before_id?: number; limit?: number } = {}) {
     const c = this.conversation(convId);
+    // signal for branching (T-40 design): an outsider mentioned here found its context window too short
+    const reader = this.staff(readerId);
+    if (reader.kind === 'agent' && !this.isMember(convId, readerId) && this.everMentioned(convId, reader))
+      this.emit({ type: 'mention.paged', entity: ['conversation', convId], actor: readerId,
+        summary: `@${reader.handle}, mentioned in C-${convId} from outside, read further back${opts.before_id ? ` (before ${opts.before_id})` : ''}` });
     let msgs = this.db.all<{ id: number; author: string; at: string; body: string }>(
       `SELECT m.id, '@'||s.handle AS author, m.created_at AS at, m.body FROM messages m JOIN staff s ON s.id=m.author_id
        WHERE m.conversation_id=? AND m.id>? AND m.id<? ORDER BY m.id ${opts.after_id ? 'ASC' : 'DESC'} LIMIT ?`,
@@ -818,9 +1039,9 @@ export class Harness {
     for (const t of tickets) { add(t.assignee_id, 2, `worked T-${t.id} "${excerpt(t.title, 50)}"`); add(t.owner_id, 1, `owns T-${t.id}`); }
     if (q) for (const c of this.db.all<{ id: number }>(`SELECT rowid AS id FROM conv_fts WHERE conv_fts MATCH ? ORDER BY rank LIMIT 6`, q))
       for (const m of this.members(c.id)) add(m.id, 1, `took part in C-${c.id}`);
-    const people = [...score.entries()].map(([id, e]) => ({ s: this.staff(id), ...e })).filter(x => x.s.status === 'active')
+    const people = [...score.entries()].map(([id, e]) => ({ s: this.staff(id), ...e })).filter(x => x.s.status !== 'retired')
       .sort((a, b) => b.n - a.n).slice(0, limit)
-      .map(x => ({ who: '@' + x.s.handle, kind: x.s.kind, positions: this.seatsOf(x.s.id).map(p => p.title), because: x.why.slice(0, 4) }));
+      .map(x => ({ who: '@' + x.s.handle, kind: x.s.kind, positions: this.seatsOf(x.s.id).map(p => p.title), because: x.why.slice(0, 4), ...(x.s.status === 'paused' ? { paused: true } : {}) }));
     return {
       already_written: articles.slice(0, 4).map(a => `kb:${a.slug} "${a.title}"`),
       past_work: tickets.filter(t => closed(t.status)).slice(0, 4).map(t => `T-${t.id} "${excerpt(t.title, 60)}" (${t.status})`),
@@ -915,7 +1136,12 @@ export class Harness {
 
   ticket(id: number): Ticket { return this.db.get<Ticket>('SELECT * FROM tickets WHERE id=?', id) ?? fail(`No such ticket: T-${id}`); }
 
-  private watchers(t: Ticket) { return [t.owner_id, t.assignee_id, t.created_by]; }
+  /** Who hears a ticket's loud changes: owner, assignee, creator, and its reviewers (T-36 #147: so a reviewer learns of rework and of close). */
+  private watchers(t: Ticket) { return [t.owner_id, t.assignee_id, t.created_by, ...this.reviewersOf(t.id)]; }
+  /** The reviewers on a ticket's review checks (items with reviewer_id, not struck). */
+  reviewersOf(ticketId: number): number[] {
+    return this.db.all<{ r: number }>(`SELECT DISTINCT reviewer_id r FROM items WHERE owner_type='ticket' AND owner_id=? AND reviewer_id IS NOT NULL AND state<>'struck'`, ticketId).map(x => x.r);
+  }
   private handleOf(id: number | null) { return id ? '@' + this.staff(id).handle : null; }
   private logTicket(id: number, by: number, kind: 'note' | 'change', body: string) {
     this.db.run('INSERT INTO ticket_log (ticket_id,author_id,kind,body,created_at) VALUES (?,?,?,?,?)', id, by, kind, excerpt(body, LOG_LINE), now());
@@ -923,7 +1149,7 @@ export class Harness {
   }
 
   createTicket(p: {
-    by: number; title: string; kind?: string; brief?: string; template?: string; owner?: string; assignee?: string; project?: string;
+    by: number; title: string; label?: string; kind?: string; brief?: string; template?: string; owner?: string; assignee?: string; project?: string;
     milestone?: number; parent?: number; priority?: string; due_at?: string; tags?: string[]; workdirs?: string[]; depends_on?: number[];
     items?: { kind: string; text: string }[]; origin_ticket?: number; origin_session?: number;
   }): number {
@@ -935,9 +1161,9 @@ export class Harness {
       // issues land in the backlog unowned, waiting for triage; everything else is owned by its creator unless told otherwise
       const owner = p.owner ? this.staff(p.owner).id : kind === 'issue' ? null : p.by;
       const id = this.db.insert(
-        `INSERT INTO tickets (kind,project_id,milestone_id,parent_id,template_id,title,brief,status,priority,created_by,owner_id,assignee_id,
-                              origin_ticket_id,origin_session_id,due_at,workdirs,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        kind, projectId, p.milestone ?? parent?.milestone_id ?? null, p.parent ?? null, tpl?.id ?? null, terse(p.title, LINE, 'Ticket title'), p.brief ?? tpl?.brief ?? '',
+        `INSERT INTO tickets (kind,project_id,milestone_id,parent_id,template_id,title,label,brief,status,priority,created_by,owner_id,assignee_id,
+                              origin_ticket_id,origin_session_id,due_at,workdirs,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        kind, projectId, p.milestone ?? parent?.milestone_id ?? null, p.parent ?? null, tpl?.id ?? null, terse(p.title, LINE, 'Ticket title'), ticketLabel(p.label ?? ''), p.brief ?? tpl?.brief ?? '',
         kind === 'issue' && !p.assignee ? 'backlog' : 'open', p.priority ?? 'normal', p.by, owner, p.assignee ? this.staff(p.assignee).id : null,
         p.origin_ticket ?? null, p.origin_session ?? null, p.due_at ?? null, JSON.stringify(p.workdirs ?? (parent ? JSON.parse(parent.workdirs) : [])), now(), now());
       for (const d of p.depends_on ?? []) this.db.run('INSERT OR IGNORE INTO ticket_deps VALUES (?,?)', id, this.ticket(d).id);
@@ -960,15 +1186,21 @@ export class Harness {
   }
 
   updateTicket(id: number, by: number, patch: Partial<{
-    status: string; title: string; brief: string; kind: string; priority: string; due_at: string; owner: string; assignee: string;
+    status: string; title: string; label: string; brief: string; kind: string; priority: string; due_at: string; owner: string; assignee: string;
     now: string; result: string; workdirs: string[]; tags: string[]; add_depends_on: number[]; project: string; milestone: number;
   }>): string {
     return this.db.tx(() => {
       const before = this.ticket(id), changes: string[] = [];
+      // Who leads an epic carries the right to spawn workers for its sub-tickets (T-47), so only a manager may change it.
+      const leadChange = (patch.kind !== undefined && patch.kind !== before.kind && (patch.kind === 'epic' || before.kind === 'epic'))
+        || (before.kind === 'epic' && ((patch.owner && this.staff(patch.owner).id !== before.owner_id)
+          || (patch.assignee !== undefined && ((patch.assignee ? this.staff(patch.assignee).id : null) !== before.assignee_id))));
+      if (leadChange && !this.canManage(this.staff(by))) fail(`Only a manager can change an epic's owner, assignee or kind: its lead may spawn workers for its sub-tickets. Ask ${this.handleOf(before.owner_id) ?? 'your manager'}.`);
       const set = (col: string, v: string | number | null) => this.db.run(`UPDATE tickets SET ${col}=?, updated_at=? WHERE id=?`, v, now(), id);
       let type = 'ticket.progress', loud = false, urgent = false;   // quiet progress reaches explicit subscribers only; loud changes also notify owner/assignee/creator
       if (patch.now !== undefined && patch.now !== before.now) { set('now', patch.now ? terse(patch.now, LINE, 'now') : ''); changes.push(`now: ${patch.now}`); }
       if (patch.title && patch.title !== before.title) { set('title', terse(patch.title, LINE, 'Ticket title')); changes.push('retitled'); }
+      if (patch.label !== undefined) { const l = ticketLabel(patch.label); if (l !== before.label) { set('label', l); changes.push(l ? `label: ${l}` : 'label cleared'); } }
       if (patch.brief !== undefined && patch.brief !== before.brief) { set('brief', patch.brief); changes.push('brief revised'); loud = true; type = 'ticket.updated'; }
       if (patch.kind && patch.kind !== before.kind) { set('kind', patch.kind); changes.push(`${before.kind} → ${patch.kind}`); loud = true; type = 'ticket.updated'; }
       if (patch.priority && patch.priority !== before.priority) { set('priority', patch.priority); changes.push(`priority → ${patch.priority}`); loud = true; type = 'ticket.updated'; }
@@ -984,10 +1216,17 @@ export class Harness {
         const a = patch.assignee ? this.staff(patch.assignee) : null;
         if ((a?.id ?? null) !== before.assignee_id) { set('assignee_id', a?.id ?? null); changes.push(a ? `assigned to @${a.handle}` : 'unassigned'); loud = true; type = 'ticket.assigned'; }
       }
+      // A signed-off ticket stays signed off: a late status from the assignee (who cannot know it was closed) is dropped, the rest of the update applies.
+      let dropped = '';
+      if (patch.status && patch.status !== before.status && closed(before.status) && by !== before.owner_id && !this.canManage(this.staff(by))) {
+        dropped = `status unchanged: T-${id} is already signed off; ask the owner to reopen it`;
+        patch = { ...patch, status: undefined };
+      }
       if (patch.status && patch.status !== before.status) {
         if (patch.status === 'review' || patch.status === 'done') {
-          // completion is proven against the checklist: nothing may still be open
-          const open = this.itemsOf('ticket', id).filter(i => i.state === 'open');
+          // completion is proven against the checklist: nothing may still be open. A review check (reviewer_id set, T-36) is the one
+          // item a ticket may carry into "review", since the reviewer ticks it there; it still blocks "done".
+          const open = this.itemsOf('ticket', id).filter(i => i.state === 'open' && !(patch.status === 'review' && i.reviewer_id));
           if (open.length) fail(`T-${id} cannot move to ${patch.status} with open items: ${open.map(i => `#${i.id} ${i.text}`).join('; ')}. Mark each done (with its outcome) or strike it (with the reason).`);
         }
         if (patch.status === 'done') {
@@ -997,22 +1236,45 @@ export class Harness {
         }
         set('status', patch.status);
         this.db.run('UPDATE tickets SET closed_at=? WHERE id=?', closed(patch.status) ? now() : null, id);
-        changes.push(`${before.status} → ${patch.status}`); loud = true; type = 'ticket.status'; urgent = patch.status === 'blocked';
+        // the assignee starting work needs no action from anyone: quiet (subscribers only)
+        const quietStart = patch.status === 'in_progress' && (before.status === 'open' || before.status === 'backlog') && by === before.assignee_id;
+        changes.push(`${before.status} → ${patch.status}`); if (!quietStart) loud = true; type = 'ticket.status'; urgent = patch.status === 'blocked';
         // items elsewhere that were farmed out to this ticket follow its state
         const outcome = this.ticket(id).result;
         if (patch.status === 'done') this.db.run(`UPDATE items SET state='done', outcome=COALESCE(?,outcome), updated_by=?, updated_at=? WHERE sub_ticket_id=? AND state='open'`, outcome ? excerpt(outcome, LINE) : null, by, now(), id);
         else if (patch.status === 'cancelled') this.db.run(`UPDATE items SET state='struck', outcome=COALESCE(?, 'sub-ticket cancelled'), updated_by=?, updated_at=? WHERE sub_ticket_id=? AND state='open'`, outcome ? excerpt(outcome, LINE) : null, by, now(), id);
         else this.db.run(`UPDATE items SET state='open', updated_by=?, updated_at=? WHERE sub_ticket_id=? AND state<>'open'`, by, now(), id);
       }
-      if (!changes.length) return 'No changes';
+      if (!changes.length) return dropped || 'No changes';
       const body = changes.join('; ');
       if (changes.some(c => !c.startsWith('now:'))) this.logTicket(id, by, 'change', changes.filter(c => !c.startsWith('now:')).join('; '));
       const after = this.ticket(id), parent = after.parent_id ? this.ticket(after.parent_id) : undefined;
       this.emit({ type, entity: ['ticket', id], actor: by, urgent, tags: this.tagsOf('ticket', id), project_id: after.project_id,
         notify: loud ? [...this.watchers(before), ...this.watchers(after), ...(type === 'ticket.status' && parent ? [parent.owner_id, parent.assignee_id] : [])] : [],
         summary: `T-${id} "${after.title}" — @${this.staff(by).handle}: ${body}` });
-      return body;
+      if (type === 'ticket.status' && after.status === 'done' && before.status !== 'done') this.announceLanded(after, by);
+      return dropped ? `${body}; ${dropped}` : body;
     });
+  }
+
+  /**
+   * Awareness, not review. When a ticket is signed off, the standing experts on its subject (expertise tags on their seat or on
+   * themselves matching the ticket's tags) get one line: what landed and its result. It is a quiet notice: it never wakes anyone, it
+   * rides along with their next wake-up (or arrives as one batch once several pile up). Reviewing the change is the reviewers' job.
+   */
+  private announceLanded(t: Ticket, by: number) {
+    const tags = this.tagsOf('ticket', t.id);
+    if (!tags.length) return;
+    const marks = tags.map(() => '?').join(','), at = now();
+    const experts = this.db.all<{ id: number }>(
+      `SELECT DISTINCT s.id FROM staff s JOIN seats st ON st.staff_id=s.id AND (st.until IS NULL OR st.until>?) JOIN positions p ON p.id=st.position_id AND p.kind='standing'
+        WHERE s.status<>'retired' AND s.kind='agent' AND (
+          EXISTS (SELECT 1 FROM taggings x JOIN tags g ON g.id=x.tag_id WHERE x.entity_type='position' AND x.entity_id=p.id AND g.name IN (${marks}))
+          OR EXISTS (SELECT 1 FROM taggings x JOIN tags g ON g.id=x.tag_id WHERE x.entity_type='staff' AND x.entity_id=s.id AND g.name IN (${marks})))`,
+      at, ...tags, ...tags).map(r => r.id).filter(x => x !== by && x !== t.owner_id && x !== t.assignee_id);
+    if (!experts.length) return;
+    this.emit({ type: 'ticket.landed', entity: ['ticket', t.id], actor: by, project_id: t.project_id, notify: experts,
+      summary: `Landed: T-${t.id} "${t.title}" — ${excerpt(t.result ?? '(no result recorded)', 240)}` });
   }
 
   /** Append one terse line to a ticket's log. */
@@ -1060,7 +1322,9 @@ export class Harness {
           it.owner_id, excerpt(`Nothing of struck #${itemId} remains in the deliverable: ${text}`, LINE - 1), by, now(), now());
         added = ` (added check #${checkId} to prove its removal)`;
       }
-      this.itemEvent([it.owner_type, it.owner_id], by, `${mark} ${it.kind} #${itemId}: ${text}${outcome ? ` — ${outcome}` : ''}${added}`, newlyStruck, patch.reason ?? (newlyStruck ? outcome ?? undefined : undefined));
+      // A reviewer setting its own review check gives its verdict: the outcome is the reason (T-36).
+      const verdict = by === it.reviewer_id ? outcome ?? 'review verdict' : undefined;
+      this.itemEvent([it.owner_type, it.owner_id], by, `${mark} ${it.kind} #${itemId}: ${text}${outcome ? ` — ${outcome}` : ''}${added}`, newlyStruck, patch.reason ?? verdict ?? (newlyStruck ? outcome ?? undefined : undefined));
       return `${mark} #${itemId} ${state}${added}`;
     });
   }
@@ -1109,7 +1373,7 @@ export class Harness {
   /** One-line ticket summary. */
   ticketLine(t: Ticket): string {
     const bits = [t.status, t.priority !== 'normal' ? t.priority : '', this.handleOf(t.assignee_id) ?? 'unassigned', t.due_at ? `due ${day(t.due_at)}` : ''].filter(Boolean);
-    return `T-${t.id} [${t.kind}] ${t.title} — ${bits.join(' · ')}${t.now ? ` — now: ${t.now}` : ''}`;
+    return `T-${t.id} [${t.kind}] ${t.title}${t.label ? ` (${t.label})` : ''} — ${bits.join(' · ')}${t.now ? ` — now: ${t.now}` : ''}`;
   }
 
   /** The at-a-glance view of a ticket: header, where it's at, structured items, links, recent log. */
@@ -1117,7 +1381,7 @@ export class Harness {
     const t = this.ticket(id), out: string[] = [];
     const tags = this.tagsOf('ticket', id);
     out.push(`T-${t.id} [${t.kind}] ${t.title}`);
-    out.push([`${t.status} · ${t.priority}`, `assignee ${this.handleOf(t.assignee_id) ?? 'none'}`, `owner ${this.handleOf(t.owner_id) ?? 'none'}`,
+    out.push([`${t.status} · ${t.priority}`, t.label ? `label "${t.label}"` : 'no label', `assignee ${this.handleOf(t.assignee_id) ?? 'none'}`, `owner ${this.handleOf(t.owner_id) ?? 'none'}`,
       t.project_id ? `P:${this.project(t.project_id).slug}${t.milestone_id ? ` M-${t.milestone_id}` : ''}` : '', t.parent_id ? `under T-${t.parent_id}` : '',
       t.due_at ? `due ${day(t.due_at)}` : '', tags.length ? `#${tags.join(' #')}` : ''].filter(Boolean).join(' · '));
     out.push(`Now: ${t.now || '(not set)'}`);
@@ -1140,7 +1404,10 @@ export class Harness {
     return out.join('\n');
   }
 
-  listTickets(opts: { status?: string; kind?: string; assignee?: string; owner?: string; project?: string; tags?: string[]; open_only?: boolean; unassigned?: boolean; query?: string; limit?: number }): string[] {
+  listTickets(opts: TicketQuery): string[] { return this.findTickets(opts).map(t => this.ticketLine(t)); }
+
+  /** The tickets ticket_list shows, as records (the web UI draws them as rows, T-38). */
+  findTickets(opts: TicketQuery): Ticket[] {
     const where = ['1=1'], params: (string | number)[] = [];
     if (opts.status) { where.push('status=?'); params.push(opts.status); }
     if (opts.kind) { where.push('kind=?'); params.push(opts.kind); }
@@ -1154,7 +1421,7 @@ export class Harness {
     return this.db.all<Ticket>(
       `SELECT * FROM tickets WHERE ${where.join(' AND ')}
        ORDER BY due_at IS NULL, due_at, CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, id LIMIT ?`,
-      ...params, opts.limit ?? 50).map(t => this.ticketLine(t));
+      ...params, opts.limit ?? 50);
   }
 
   // ───────────────────────────── sessions & workers ─────────────────────────────
@@ -1165,30 +1432,143 @@ export class Harness {
     return this.db.get<Session>(`SELECT * FROM sessions WHERE staff_id=? AND status IN ('queued','running','idle') ORDER BY id DESC LIMIT 1`, staffId);
   }
 
+  /** A human types into an agent's live session. Recorded as an event; delivered by the host as the person speaking, not as a notice. */
+  sessionInput(by: number, sessionId: number, text: string): string {
+    const me = this.staff(by);
+    if (me.kind !== 'human') fail('Only humans can type into a session. Talk to the agent in a conversation instead.');
+    const s = this.session(sessionId), agent = this.staff(s.staff_id);
+    // live = the agent's current running, idle or queued session; a finished one is refused rather than revived
+    if (this.activeSession(agent.id)?.id !== s.id)
+      fail(`S-${s.id} is ${s.status}, not live, so nothing would read this. Message @${agent.handle} in a conversation instead.`);
+    const body = `[@${me.handle}, typing in this session]\n${text.trim()}`;
+    this.emit({ type: 'session.input', entity: ['session', s.id], actor: by, urgent: true, notify: [agent.id], summary: body, payload: { text } });
+    return agent.status === 'paused' ? `Queued for S-${s.id}: @${agent.handle} is paused, so it is delivered when they are resumed.` : `Sent to S-${s.id} (@${agent.handle}).`;
+  }
+
+  /**
+   * Pause or resume an agent (T-43, design in C-26). Paused = frozen: the host starts no session for them and delivers no notices,
+   * which keep piling up unread; their session and its runtime session id are kept. A soft pause lets a turn in progress finish;
+   * `now` also asks the host to stop it at once, and the session is requeued (not failed) to carry on when resumed.
+   * Allowed for humans and for the agent's own managers. Their managers get a quiet (non-waking) notice.
+   */
+  setPaused(by: number, handle: string, paused: boolean, opts: { now?: boolean } = {}): string {
+    const me = this.staff(by), who = this.staff(handle);
+    if (who.kind !== 'agent') fail(`@${who.handle} is a human; only agents can be paused.`);
+    if (who.status === 'retired') fail(`@${who.handle} has left; there is nothing to pause.`);
+    const managers = this.managersOf(who);
+    if (me.kind !== 'human' && !managers.some(m => m.id === me.id)) fail(`Only a human or @${who.handle}'s manager can pause or resume them.`);
+    if (who.id === me.id) fail('You cannot pause yourself. Use session_end, or ask your manager.');
+    const live = this.activeSession(who.id);
+    if (paused) {
+      const already = who.status === 'paused';
+      if (!already) this.db.run(`UPDATE staff SET status='paused' WHERE id=?`, who.id);
+      const stopNow = !!opts.now && live?.status === 'running';
+      if (stopNow) this.db.run('UPDATE sessions SET pause_now=1 WHERE id=?', live.id);
+      if (already && !stopNow) return `@${who.handle} is already paused.`;
+      if (!already) this.emit({ type: 'staff.paused', entity: ['staff', who.id], actor: by, notify: managers.map(m => m.id),
+        summary: `@${me.handle} paused @${who.handle}${live ? ` (S-${live.id})` : ''}. Nothing of theirs runs until they are resumed; notices to them wait.` });
+      return `Paused @${who.handle}. ` + (stopNow ? `S-${live!.id} is being stopped now and will carry on from there when resumed.`
+        : live?.status === 'running' ? `S-${live.id} finishes the turn in progress, then waits.` : 'No session of theirs will start until they are resumed.');
+    }
+    if (who.status !== 'paused') return `@${who.handle} is not paused.`;
+    this.db.run(`UPDATE staff SET status='active' WHERE id=?`, who.id);
+    if (live) this.db.run('UPDATE sessions SET pause_now=0 WHERE id=?', live.id);   // a stop asked for but not yet carried out is dropped
+    this.emit({ type: 'staff.resumed', entity: ['staff', who.id], actor: by, notify: managers.map(m => m.id),
+      summary: `@${me.handle} resumed @${who.handle}${live ? ` (S-${live.id})` : ''}.` });
+    return `Resumed @${who.handle}.` + (live ? ` S-${live.id} carries on${live.status === 'queued' ? ' with what was waiting for it' : ''}.` : '');
+  }
+
   /** Queue a prompt for an agent: continues their live session if there is one, else starts a new one. */
-  queuePrompt(staffId: number, prompt: string, opts: { ticket_id?: number; position?: string } = {}): number {
+  /** conversations: those whose notices are in this prompt, so the turn that answers it is charged to them (T-41). */
+  queuePrompt(staffId: number, prompt: string, opts: { ticket_id?: number; position?: string; conversations?: number[] } = {}): number {
     const s = this.staff(staffId);
     if (s.kind !== 'agent') fail(`@${s.handle} is a human; message them in a conversation instead.`);
     const live = this.activeSession(staffId);
     if (live) {
       // a running session keeps running: the prompt waits on it and is delivered as its next turn
-      this.db.run(`UPDATE sessions SET status=CASE WHEN status='running' THEN 'running' ELSE 'queued' END, prompt=?, updated_at=? WHERE id=?`, live.prompt ? `${live.prompt}\n\n${prompt}` : prompt, now(), live.id);
+      const convs = [...new Set([...JSON.parse(live.prompt_convs || '[]') as number[], ...(opts.conversations ?? [])])];
+      this.db.run(`UPDATE sessions SET status=CASE WHEN status='running' THEN 'running' ELSE 'queued' END, prompt=?, prompt_convs=?, updated_at=? WHERE id=?`,
+        live.prompt ? `${live.prompt}\n\n${prompt}` : prompt, JSON.stringify(convs), now(), live.id);
       return live.id;
     }
     const pos = opts.position ? this.position(opts.position) : this.seatsOf(staffId)[0];
-    return this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,ticket_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?)`,
-      staffId, pos?.id ?? null, 'queued', prompt, opts.ticket_id ?? null, now(), now());
+    return this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)`,
+      staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null, now(), now());
+  }
+
+  // ───────────────────────────── spend (T-41) ─────────────────────────────
+
+  /** Host side: one ledger row for a finished turn. The session's ticket at this moment is the one charged. */
+  recordTurn(s: Session, spend: Spend, conversations: number[]) {
+    this.db.insert(`INSERT INTO ledger (session_id,staff_id,ticket_id,conversation_ids,runtime,model,account_id,cost_usd,tokens_in,tokens_out,cache_read,cache_write,at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, s.id, s.staff_id, s.ticket_id, JSON.stringify([...new Set(conversations)]), s.runtime ?? 'claude', s.model, s.account_id,
+      spend.cost_usd, spend.tokens_in, spend.tokens_out, spend.cache_read, spend.cache_write, now());
+  }
+
+  /**
+   * Spend charged to a session, ticket or conversation: the sum of its turns. A conversation gets an even share of each turn that
+   * handled its notices (a turn woken by three chats charges each a third), so its figure is an estimate. Sums cover only the turns
+   * that reported a figure; `unpriced` and `uncounted` say how many turns reported no cost or no tokens (Codex reports no cost).
+   */
+  spendOf(kind: 'session' | 'ticket' | 'conversation', id: number) {
+    const cols = (w: string) => `COUNT(*) AS turns, SUM(cost_usd*${w}) AS cost_usd, SUM(tokens_in*${w}) AS tokens_in, SUM(tokens_out*${w}) AS tokens_out,
+      SUM(cache_read*${w}) AS cache_read, SUM(cache_write*${w}) AS cache_write, SUM(cost_usd IS NULL) AS unpriced, SUM(tokens_out IS NULL) AS uncounted`;
+    const r = kind === 'conversation'
+      ? this.db.get<any>(`SELECT ${cols('1.0/json_array_length(l.conversation_ids)')} FROM ledger l, json_each(l.conversation_ids) j WHERE j.value=?`, id)
+      : this.db.get<any>(`SELECT ${cols('1')} FROM ledger WHERE ${kind === 'session' ? 'session_id' : 'ticket_id'}=?`, id);
+    const n = (v: number | null) => v == null ? null : Math.round(v);
+    return { turns: r.turns as number, cost_usd: r.cost_usd == null ? null : Math.round(r.cost_usd * 10000) / 10000,
+      tokens_in: n(r.tokens_in), tokens_out: n(r.tokens_out), cache_read: n(r.cache_read), cache_write: n(r.cache_write),
+      unpriced: (r.unpriced ?? 0) as number, uncounted: (r.uncounted ?? 0) as number, estimate: kind === 'conversation' };
+  }
+
+  /** The open epic that `ticketId` sits under and that `staffId` owns or is assigned, if any (T-47). Only links a manager made count:
+   *  the epic was created by a manager (its owner/assignee/kind are manager-only after that, see updateTicket), and the ticket
+   *  is under it by parent_id (set only when the ticket is created) or by an item a manager created. */
+  epicLedBy(ticketId: number, staffId: number): Ticket | undefined {
+    const byManager = (id: number | null) => !!id && this.canManage(this.staff(id));
+    const epics = this.db.all<Ticket>(
+      `SELECT e.* FROM tickets e WHERE e.kind='epic' AND e.status NOT IN ('done','cancelled') AND (e.owner_id=? OR e.assignee_id=?)`, staffId, staffId);
+    const parentId = this.ticket(ticketId).parent_id;
+    return epics.find(e => byManager(e.created_by) && (e.id === parentId
+      || this.db.all<{ created_by: number }>(`SELECT created_by FROM items WHERE owner_type='ticket' AND owner_id=? AND sub_ticket_id=?`, e.id, ticketId)
+        .some(i => byManager(i.created_by))));
+  }
+
+  /** A free handle and display name for a new worker in a pool: named for its ticket (@coder-t20, then @coder-t20-2), else numbered. Existing staff are never renamed. */
+  private workerName(pos: Position, ticketId?: number): { handle: string; name: string } {
+    const taken = (h: string) => !!this.db.get('SELECT 1 FROM staff WHERE handle=?', h);
+    if (ticketId) {
+      const title = shortLabel(this.ticket(ticketId)), base = `${pos.slug}-t${ticketId}`;
+      let k = 1;
+      while (taken(k === 1 ? base : `${base}-${k}`)) k++;
+      return { handle: k === 1 ? base : `${base}-${k}`, name: `${pos.title} · T-${ticketId} ${title}${k > 1 ? ` (#${k})` : ''}` };
+    }
+    let n = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM seats WHERE position_id=?', pos.id)!.n + 1;
+    while (taken(`${pos.slug}-${n}`)) n++;
+    return { handle: `${pos.slug}-${n}`, name: `${pos.title} #${n}` };
   }
 
   /** Create a temporary worker in a worker-pool position, hand it a ticket and/or brief, and queue its session. */
   spawnWorker(p: { by: number; position: string; ticket_id?: number; brief?: string; model?: string; account?: string }) {
     return this.db.tx(() => {
       const boss = this.staff(p.by), pos = this.position(p.position);
-      if (!this.canManage(boss)) fail('Your position is not allowed to spawn workers. Ask your manager.');
+      // Managers may spawn for anything; an epic lead (owner or assignee of an epic) only for that epic's sub-tickets (T-47).
+      // The worker reports to its spawner either way, so failure notices go to the lead.
+      if (!this.canManage(boss)) {
+        const epic = p.ticket_id ? this.epicLedBy(p.ticket_id, boss.id) : undefined;
+        if (!epic) fail(p.ticket_id
+          ? `You may spawn workers only for sub-tickets of an epic you own or are assigned; T-${p.ticket_id} is not one. Ask your manager.`
+          : 'Your position is not allowed to spawn workers. Ask your manager.');
+        // A ticket farmed out by item_add has no parent_id; set it so the sub-ticket's status notices (review) reach the epic's owner and assignee.
+        if (!this.ticket(p.ticket_id!).parent_id) {
+          this.db.run('UPDATE tickets SET parent_id=? WHERE id=?', epic!.id, p.ticket_id!);
+          this.logTicket(p.ticket_id!, p.by, 'change', `under T-${epic!.id} (farmed out from it)`);
+        }
+      }
       if (pos.kind !== 'worker') fail(`${pos.slug} is a standing position, not a worker pool. Worker pools: ${this.positions().filter(x => x.kind === 'worker').map(x => x.slug).join(', ') || '(none defined)'}`);
-      let n = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM seats WHERE position_id=?', pos.id)!.n + 1;
-      while (this.db.get('SELECT 1 FROM staff WHERE handle=?', `${pos.slug}-${n}`)) n++;
-      const worker = this.hire({ handle: `${pos.slug}-${n}`, name: `${pos.title} #${n}`, kind: 'agent', position: pos.slug, manager: boss.handle, by: p.by });
+      const { handle, name } = this.workerName(pos, p.ticket_id);
+      const worker = this.hire({ handle, name, kind: 'agent', position: pos.slug, manager: boss.handle, by: p.by });
       if (p.model || p.account) this.setStaff(worker.handle, { model: p.model, account: p.account });
       let prompt = p.brief ?? '';
       if (p.ticket_id) {
@@ -1206,6 +1586,183 @@ export class Harness {
       `SELECT x.id, '@'||s.handle AS staff, x.status, x.ticket_id, x.turns, round(x.cost_usd,3) AS cost_usd, x.updated_at, x.summary, x.error
        FROM sessions x JOIN staff s ON s.id=x.staff_id ${opts.active_only ? `WHERE x.status IN ('queued','running','idle')` : ''}
        ORDER BY x.id DESC LIMIT ?`, opts.limit ?? 30).map(r => ({ ...r, id: `S-${r.id}`, ticket_id: r.ticket_id ? `T-${r.ticket_id}` : null }));
+  }
+
+  // ───────────────────────────── review affinity (T-36, D-4, design C-9 / C-35) ─────────────────────────────
+
+  /**
+   * Ask for a review of a ticket. The reviewer is picked by affinity, not by hand:
+   *  a) the reviewer already on this ticket's review check (every round goes back to them; revived if the sweep retired them);
+   *  b) a live reviewer of a related ticket: parent, siblings, children, depends-on either way, found-in either way;
+   *  c) a live reviewer whose reviewed tickets share the most tags with this one, with fewer than REVIEW_CAPACITY open reviews;
+   *  d) a fresh worker from the reviewer pool, reporting to the ticket owner, on the pool's model and account.
+   * The assignee is not changed and the reviewer gets no write access (T-25). The ticket goes to "review" with the review check
+   * (an item with reviewer_id) open; the reviewer ticks it with a one-line verdict. Findings go in one review chat per ticket.
+   */
+  reviewRequest(by: number, ticketId: number, note?: string) {
+    return this.db.tx(() => {
+      const t = this.ticket(ticketId), me = this.staff(by);
+      if (closed(t.status)) fail(`T-${t.id} is ${t.status}; there is nothing to review. Ask the owner to reopen it.`);
+      if (by !== t.assignee_id && by !== t.owner_id && !this.canManage(me)) fail(`Only the assignee or owner of T-${t.id} (or a manager) can ask for its review.`);
+      const blocking = this.itemsOf('ticket', t.id).filter(i => i.state === 'open' && !i.reviewer_id);
+      if (blocking.length) fail(`T-${t.id} has open items: ${blocking.map(i => `#${i.id} ${i.text}`).join('; ')}. Mark each done (with its outcome) or strike it (with the reason) before asking for review.`);
+      let item = this.db.get<Item>(`SELECT * FROM items WHERE owner_type='ticket' AND owner_id=? AND reviewer_id IS NOT NULL AND state<>'struck' ORDER BY id DESC LIMIT 1`, t.id);
+      let reviewer: Staff | undefined, how: string;
+      if (item) { reviewer = this.staff(item.reviewer_id!); how = 'reviewer of this ticket'; }
+      else if ((reviewer = this.lineageReviewer(t))) how = 'reviewer of a related ticket';
+      else if ((reviewer = this.tagReviewer(t))) how = 'reviewer on the same area';
+      else how = 'new reviewer';
+      const revived = reviewer?.status === 'retired';
+      if (!reviewer) reviewer = this.hireReviewer(t, me);
+      else if (revived) this.reviveReviewer(reviewer);
+      // the review check: created on the first round, reopened on a later one
+      if (!item) {
+        const itemId = this.db.insert(`INSERT INTO items (owner_type,owner_id,kind,text,reviewer_id,created_by,created_at,updated_at) VALUES ('ticket',?,'check',?,?,?,?,?)`,
+          t.id, `Reviewed by @${reviewer.handle}: one-line verdict`, reviewer.id, by, now(), now());
+        item = this.db.get<Item>('SELECT * FROM items WHERE id=?', itemId)!;
+      } else if (item.state === 'done') this.db.run(`UPDATE items SET state='open', updated_by=?, updated_at=? WHERE id=?`, by, now(), item.id);
+      const round = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=?`, t.id)!.n + 1;
+      if (t.status !== 'review') this.updateTicket(t.id, by, { status: 'review' });
+      // one review chat per ticket, between whoever asks and the reviewer; later rounds reuse it
+      let convId = this.reviewChat(t.id, reviewer.id);
+      const ask = `Review round ${round} of T-${t.id} "${t.title}", requested by @${me.handle}.${note?.trim() ? `\n\n${note.trim()}` : ''}\n\n`
+        + `@${reviewer.handle}: read the ticket with ticket_get${round > 1 ? ' and what changed since your last round' : ''}, then check the work yourself. Post findings here, addressed to @${me.handle}. `
+        + `Then set check #${item.id} with a one-line verdict: done if it passes, or leave it open with an outcome saying what must change. Do not change the ticket's status or assignee, and do not edit files.`;
+      const live = this.activeSession(reviewer.id);
+      if (convId) { this.joinConv(convId, me.id); this.joinConv(convId, reviewer.id); this.post(convId, by, ask, true); }
+      else convId = this.openConversation({ by, members: [reviewer.handle], title: `Review: T-${t.id} ${shortLabel(t)}`, about: [`T-${t.id}`], tags: ['review', ...this.tagsOf('ticket', t.id)].slice(0, 5), message: ask, urgent: true });
+      if (!live) {
+        // nobody to wake: a new session takes the request as its prompt, so the chat notice is not delivered a second time
+        this.db.run(`UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=? AND delivered_at IS NULL AND event_id IN
+          (SELECT id FROM events WHERE (entity_type='conversation' AND entity_id=?) OR (entity_type='ticket' AND entity_id=?))`, now(), now(), reviewer.id, convId, t.id);
+        const earlier = revived ? `You reviewed T-${t.id} before, in an earlier session that has since ended. Your earlier findings are in C-${convId}: read them first.\n\n` : '';
+        this.queuePrompt(reviewer.id, `${earlier}You have been asked to review T-${t.id} (C-${convId}).\n\n${ask}`, { ticket_id: t.id, position: REVIEW_POOL, conversations: [convId] });
+      }
+      this.emit({ type: 'review.requested', entity: ['ticket', t.id], actor: by, project_id: t.project_id, payload: { reviewer: reviewer.id, round, conversation: convId },
+        summary: `T-${t.id} review round ${round} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}), C-${convId}` });
+      this.logTicket(t.id, by, 'note', `Review round ${round} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}); check #${item.id}; findings in C-${convId}`);
+      return `Review round ${round} of T-${t.id} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}). T-${t.id} is in review with check #${item.id} open for their verdict; findings come in C-${convId}. Answer them there; end your turn while you wait.`;
+    });
+  }
+
+  /** The latest open-or-concluded review chat of a ticket that the reviewer has posted in or been asked in (by its title and link). */
+  private reviewChat(ticketId: number, reviewerId: number): number | undefined {
+    return this.db.get<{ id: number }>(
+      `SELECT c.id FROM conversations c JOIN links l ON l.from_type='conversation' AND l.from_id=c.id AND l.to_type='ticket' AND l.to_id=?
+        WHERE c.kind='chat' AND c.title LIKE ? AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND (m.author_id=? OR m.body LIKE ?))
+        ORDER BY c.id DESC LIMIT 1`, ticketId, `Review: T-${ticketId} %`, reviewerId, `%@${this.staff(reviewerId).handle}%`)?.id;
+  }
+
+  /** Reviewers who can take more work: active (not paused or retired), with their review checks on tickets in the given set. */
+  private liveReviewers(onTickets: number[]): { id: number; last: string }[] {
+    if (!onTickets.length) return [];
+    return this.db.all<{ id: number; last: string }>(
+      `SELECT i.reviewer_id id, MAX(i.updated_at) last FROM items i JOIN staff s ON s.id=i.reviewer_id
+        WHERE i.owner_type='ticket' AND i.owner_id IN (${onTickets.map(() => '?').join(',')}) AND s.status='active' GROUP BY i.reviewer_id ORDER BY last DESC`, ...onTickets);
+  }
+
+  /** Tickets related to this one by lineage: parent, siblings, children (by parent or farmed-out item), depends-on and found-in, each way. */
+  relatedTickets(t: Ticket): number[] {
+    const ids = this.db.all<{ id: number | null }>(
+      `SELECT ? id UNION SELECT id FROM tickets WHERE parent_id=? OR (? IS NOT NULL AND parent_id=?) OR origin_ticket_id=? UNION SELECT ?
+       UNION SELECT depends_on FROM ticket_deps WHERE ticket_id=? UNION SELECT ticket_id FROM ticket_deps WHERE depends_on=?
+       UNION SELECT sub_ticket_id FROM items WHERE owner_type='ticket' AND owner_id=? AND sub_ticket_id IS NOT NULL
+       UNION SELECT owner_id FROM items WHERE owner_type='ticket' AND sub_ticket_id=?`,
+      t.parent_id, t.id, t.parent_id, t.parent_id, t.id, t.origin_ticket_id, t.id, t.id, t.id, t.id);
+    return [...new Set(ids.map(r => r.id).filter((x): x is number => x != null && x !== t.id))];
+  }
+
+  private lineageReviewer(t: Ticket): Staff | undefined {
+    const r = this.liveReviewers(this.relatedTickets(t))[0];
+    return r ? this.staff(r.id) : undefined;
+  }
+
+  /** A live reviewer whose reviewed tickets share the most tags with this one (at least one), and who has room for another review. */
+  private tagReviewer(t: Ticket): Staff | undefined {
+    const tags = this.tagsOf('ticket', t.id);
+    if (!tags.length) return undefined;
+    const reviewed = this.db.all<{ id: number }>(`SELECT DISTINCT owner_id id FROM items WHERE owner_type='ticket' AND reviewer_id IS NOT NULL AND owner_id<>?`, t.id).map(r => r.id);
+    let best: { id: number; score: number; last: string } | undefined;
+    for (const r of this.liveReviewers(reviewed)) {
+      const open = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM items i JOIN tickets x ON x.id=i.owner_id WHERE i.owner_type='ticket' AND i.reviewer_id=? AND i.state='open' AND x.status NOT IN ('done','cancelled')`, r.id)!.n;
+      if (open >= REVIEW_CAPACITY) continue;
+      const theirs = new Set(this.db.all<{ name: string }>(`SELECT DISTINCT g.name FROM items i JOIN taggings x ON x.entity_type='ticket' AND x.entity_id=i.owner_id JOIN tags g ON g.id=x.tag_id
+        WHERE i.owner_type='ticket' AND i.reviewer_id=?`, r.id).map(x => x.name));
+      const score = tags.filter(g => theirs.has(g)).length;
+      if (score && (!best || score > best.score || (score === best.score && r.last > best.last))) best = { id: r.id, score, last: r.last };
+    }
+    return best ? this.staff(best.id) : undefined;
+  }
+
+  /** Step (d): a fresh reviewer from the pool. Not through spawnWorker: the one asking is usually a coder, and the ticket's assignee must not change. */
+  private hireReviewer(t: Ticket, asker: Staff): Staff {
+    const pos = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', REVIEW_POOL);
+    if (!pos || pos.kind !== 'worker') fail(`There is no "${REVIEW_POOL}" worker pool to take a review from. Ask a manager to define one (position_define kind "worker").`);
+    const manager = t.owner_id ? this.staff(t.owner_id) : this.managersOf(asker)[0] ?? asker;
+    const { handle, name } = this.workerName(pos!, t.id);
+    return this.hire({ handle, name, kind: 'agent', position: pos!.slug, manager: manager.handle, by: asker.id });
+  }
+
+  /** Step (a) only: the ticket's own reviewer was retired by the idle sweep. Same person again, so rounds stay with one name and one chat (#146). */
+  private reviveReviewer(s: Staff) {
+    this.db.run(`UPDATE staff SET status='active' WHERE id=?`, s.id);
+    this.seat(s.id, REVIEW_POOL);
+    this.emit({ type: 'staff.revived', entity: ['staff', s.id], summary: `@${s.handle} is back to review another round` });
+  }
+
+  /** Is this agent a reviewer (seated in the reviewer pool, or on some review check)? Their worker instructions differ (#148). */
+  isReviewer(staffId: number): boolean {
+    return this.seatsOf(staffId).some(p => p.slug === REVIEW_POOL) || !!this.db.get('SELECT 1 FROM items WHERE reviewer_id=? LIMIT 1', staffId);
+  }
+
+  /**
+   * Idle sessions of temporary workers the host should end (T-36 #139, #145): idle longer than `idleMs` (by sessions.updated_at),
+   * staff with an explicit manager whose seats are all worker pools (never a standing seat). Skipped (C-35): paused staff, and anyone
+   * waiting on someone (T-49's strong signals: assignee of an open ticket in review or blocked, or asker of an open decision).
+   */
+  sweepable(idleMs: number): Session[] {
+    const cutoff = new Date(Date.now() - idleMs).toISOString(), at = now();
+    return this.db.all<Session>(
+      `SELECT x.* FROM sessions x JOIN staff s ON s.id=x.staff_id
+        WHERE x.status='idle' AND x.updated_at<? AND s.kind='agent' AND s.status='active' AND s.manager_id IS NOT NULL
+          AND EXISTS (SELECT 1 FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=s.id AND (st.until IS NULL OR st.until>?))
+          AND NOT EXISTS (SELECT 1 FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=s.id AND (st.until IS NULL OR st.until>?) AND p.kind<>'worker')
+          AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.assignee_id=s.id AND t.status IN ('review','blocked'))
+          AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.asker_id=s.id AND r.status='open')
+        ORDER BY x.id`, cutoff, at, at);
+  }
+
+  /** Close a session for good (session_end at turn end, or the idle sweep): mark it done, tell the managers, retire a temporary worker. The host removes the home. */
+  closeSession(sessionId: number, summary?: string) {
+    const s = this.session(sessionId), me = this.staff(s.staff_id);
+    if (summary) this.db.run('UPDATE sessions SET summary=? WHERE id=?', summary, s.id);
+    this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
+    this.emit({ type: 'session.ended', entity: ['session', s.id], actor: me.id, notify: this.managersOf(me).map(m => m.id),
+      summary: `@${me.handle} finished S-${s.id}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}: ${summary ?? s.summary ?? '(no summary)'}` });
+    const seats = this.seatsOf(me.id);
+    if (me.manager_id && seats.length && seats.every(p => p.kind === 'worker')) this.retire(me.id);
+  }
+
+  /**
+   * The graveyard (C-14): agents who have left, newest first, with the tickets they worked or reviewed and when they ended.
+   * Built from existing records: staff, seats (their former role), sessions, ticket assignment and review checks.
+   */
+  graveyard(limit = 200) {
+    const gone = this.db.all<Staff & { ended: string | null }>(
+      `SELECT s.*, (SELECT MAX(COALESCE(x.ended_at, x.updated_at)) FROM sessions x WHERE x.staff_id=s.id) ended FROM staff s
+        WHERE s.status='retired' AND s.kind='agent' ORDER BY ended IS NULL, ended DESC, s.id DESC LIMIT ?`, limit);
+    const brief = (id: number) => { const t = this.db.get<Ticket>('SELECT * FROM tickets WHERE id=?', id); return t ? { ref: `T-${t.id}`, title: t.title, short: shortLabel(t), status: t.status } : null; };
+    return gone.map(s => {
+      const role = this.db.get<{ title: string; slug: string }>(`SELECT p.title, p.slug FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=? ORDER BY st.id DESC LIMIT 1`, s.id);
+      const last = this.db.get<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 1', s.id);
+      const worked = this.db.all<{ id: number }>(`SELECT ticket_id id FROM sessions WHERE staff_id=? AND ticket_id IS NOT NULL UNION SELECT id FROM tickets WHERE assignee_id=?`, s.id, s.id).map(r => r.id);
+      const reviewed = this.db.all<{ id: number }>(`SELECT DISTINCT owner_id id FROM items WHERE owner_type='ticket' AND reviewer_id=?`, s.id).map(r => r.id);
+      return {
+        handle: s.handle, name: s.name, role: role?.title ?? null, role_slug: role?.slug ?? null, ended_at: s.ended, sessions: this.db.get<{ n: number }>('SELECT COUNT(*) n FROM sessions WHERE staff_id=?', s.id)!.n,
+        summary: last?.summary ?? last?.error ?? null, swept: !!last?.summary?.startsWith(SWEEP_SUMMARY),
+        worked: worked.filter(id => !reviewed.includes(id)).map(brief).filter(Boolean), reviewed: reviewed.map(brief).filter(Boolean),
+      };
+    });
   }
 
   // ───────────────────────────── escalation ─────────────────────────────
@@ -1232,6 +1789,32 @@ export class Harness {
       }
       return { conversation: `C-${convId}`, escalated_to: names };
     });
+  }
+
+  // ───────────────────────────── attachments ─────────────────────────────
+
+  /** An attachment and the file behind it. Only paths recorded in the table are ever resolved; nothing comes from the caller. */
+  attachment(id: number): Attachment & { file: string; conversation_id: number; author: string } {
+    const a = this.db.get<Attachment & { conversation_id: number; author: string }>(
+      `SELECT a.*, m.conversation_id, '@'||s.handle AS author FROM attachments a JOIN messages m ON m.id=a.message_id JOIN staff s ON s.id=a.created_by WHERE a.id=?`, id)
+      ?? fail(`No such attachment: A-${id}`);
+    const root = join(DATA_DIR, 'attachments'), file = join(DATA_DIR, a.path);
+    if (dirname(file) !== root) fail(`A-${id} has a bad path on record.`);
+    if (!existsSync(file)) fail(`The file for A-${id} is missing.`);
+    return { ...a, file };
+  }
+
+  /** Directories a session may write to, and so attach from: its home, plus what the staff member's open assigned tickets grant (as Host.writable).
+   *  Only the assignee gets a ticket's workdirs: a reviewer whose session is on the ticket reads, it does not write (T-25, T-36). */
+  writableDirs(sessionId: number): string[] {
+    const s = this.session(sessionId);
+    return [...new Set([...(s.home_dir ? [s.home_dir] : []), ...this.grantedDirs(s.staff_id)])];
+  }
+
+  /** Workdirs granted by the open tickets assigned to a staff member. */
+  grantedDirs(staffId: number): string[] {
+    return this.db.all<{ workdirs: string }>(`SELECT workdirs FROM tickets WHERE assignee_id=? AND status NOT IN ('done','cancelled')`, staffId)
+      .flatMap(t => JSON.parse(t.workdirs) as string[]);
   }
 
   // ───────────────────────────── vault ─────────────────────────────

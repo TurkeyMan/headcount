@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS staff (
   id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
   kind TEXT NOT NULL,                          -- agent | human
   manager_id INTEGER REFERENCES staff(id),     -- explicit override (spawned workers report to their spawner)
-  status TEXT NOT NULL DEFAULT 'active',       -- active | retired
+  status TEXT NOT NULL DEFAULT 'active',       -- active | paused (T-43: frozen, nothing runs) | retired
   persona TEXT, created_at TEXT NOT NULL
 );
 -- a account is a named reference to credentials an agent session runs under. The secret itself is never stored here:
@@ -66,8 +66,16 @@ CREATE TABLE IF NOT EXISTS messages (
   author_id INTEGER NOT NULL REFERENCES staff(id), body TEXT NOT NULL, created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_conv ON messages(conversation_id, id);
+CREATE INDEX IF NOT EXISTS messages_author ON messages(author_id, id);   -- T-49: each agent's latest message, for the web UI's waiting-on
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body);
 CREATE VIRTUAL TABLE IF NOT EXISTS conv_fts USING fts5(title, agenda, summary, tags);   -- rowid = conversation id
+-- images posted with a message (T-22). The message body carries a marker "[image A-<id>: name]"; the file lives at
+-- DATA_DIR/<path> (path is relative, e.g. attachments/A-3.png). Only files recorded here are ever served.
+CREATE TABLE IF NOT EXISTS attachments (
+  id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL REFERENCES messages(id), path TEXT NOT NULL,
+  mime TEXT NOT NULL, bytes INTEGER NOT NULL, created_by INTEGER NOT NULL REFERENCES staff(id), created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id);
 -- ── knowledge base ──
 CREATE TABLE IF NOT EXISTS kb_articles (
   id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
@@ -169,6 +177,17 @@ CREATE TABLE IF NOT EXISTS requests (
   status TEXT NOT NULL DEFAULT 'open', answer TEXT, answered_by INTEGER REFERENCES staff(id), created_at TEXT NOT NULL, answered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS requests_open ON requests(status, to_id);
+-- ── spend (T-41): one row per finished turn, metadata only. NULL = the runtime did not report it (Codex reports no cost). ──
+CREATE TABLE IF NOT EXISTS ledger (
+  id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id), staff_id INTEGER NOT NULL REFERENCES staff(id),
+  ticket_id INTEGER,                           -- the session's ticket when the turn ended
+  conversation_ids TEXT NOT NULL DEFAULT '[]', -- conversations whose notices this turn handled; each gets an even share
+  runtime TEXT, model TEXT, account_id INTEGER,
+  cost_usd REAL, tokens_in INTEGER, tokens_out INTEGER,   -- tokens_in excludes cache reads and writes
+  cache_read INTEGER, cache_write INTEGER, at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ledger_session ON ledger(session_id);
+CREATE INDEX IF NOT EXISTS ledger_ticket ON ledger(ticket_id);
 -- ── retained session output ──
 CREATE TABLE IF NOT EXISTS vault (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', rel_path TEXT NOT NULL,
@@ -207,6 +226,11 @@ export class DB {
     this.ensureColumn('sessions', 'runtime', 'TEXT');
     this.run(`UPDATE conversations SET kind='chat' WHERE kind IN ('dm','group','conference')`);   // claude | codex, fixed at first run
     this.ensureColumn('sessions', 'token', 'TEXT');     // lets this session's out-of-process tool server prove who it is
+    this.ensureColumn('tickets', 'label', 'TEXT');      // D-5: optional 1–2 word label shown beside people in the UI; null falls back to a trimmed title
+    this.ensureColumn('sessions', 'usage_mark', 'TEXT');   // T-41: the runtime's last running totals (JSON), to take each turn's rise from
+    this.ensureColumn('sessions', 'prompt_convs', "TEXT NOT NULL DEFAULT '[]'");   // T-41: conversations whose notices are in the pending prompt
+    this.ensureColumn('sessions', 'pause_now', 'INTEGER NOT NULL DEFAULT 0');   // T-43: a "Pause now" the host has yet to carry out (stop the running turn)
+    this.ensureColumn('items', 'reviewer_id', 'INTEGER REFERENCES staff(id)');   // T-36 / D-4: set on a ticket's review check: who reviews it (review_request routes rounds back to them)
   }
 
   private ensureColumn(table: string, column: string, decl: string) {

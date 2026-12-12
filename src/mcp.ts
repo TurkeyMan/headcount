@@ -6,7 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { DATA_DIR, now } from './db.ts';
 import { Harness, HarnessError } from './harness.ts';
-import { TOOLS, callTool } from './tools.ts';
+import { callToolContent, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 
 /**
@@ -31,12 +31,12 @@ export async function serveStdio(ctx: Ctx) {
     mkdirSync(join(DATA_DIR, 'logs'), { recursive: true });
     appendFileSync(join(DATA_DIR, 'logs', `S-${ctx.sessionId}.log`), `[${now()}] ${line}\n`);
   };
-  for (const t of TOOLS) {
+  for (const t of toolsFor(ctx.h, ctx.staffId)) {
     server.registerTool(t.name, { description: t.description, inputSchema: t.shape }, async (args: unknown) => {
       try {
-        const text = callTool(ctx, t.name, args);
+        const content = callToolContent(ctx, t.name, args);   // attachment_view returns an image block (T-22)
         record(`TOOL ${t.name} ${JSON.stringify(args)}`);
-        return { content: [{ type: 'text' as const, text }] };
+        return { content };
       } catch (e) {
         record(`TOOL ${t.name} ${JSON.stringify(args)} → ERROR ${(e as Error).message}`);
         return { content: [{ type: 'text' as const, text: (e as Error).message }], isError: true };

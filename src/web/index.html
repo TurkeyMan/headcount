@@ -16,6 +16,7 @@
 html, body { height: 100%; margin: 0; }
 body { font: 14px/1.5 system-ui, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); display: grid; grid-template-columns: 264px 1fr; }
 a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
+.tref { color: var(--accent); cursor: pointer; white-space: nowrap; } .tref:hover { text-decoration: underline; }
 h1 { font-size: 20px; margin: 0; font-weight: 650; } h2 { font-size: 13px; margin: 20px 0 8px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
@@ -36,6 +37,8 @@ nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } n
 #team { overflow: auto; flex: 1; padding-bottom: 12px; }
 #side h2 { margin: 16px 16px 6px; }
 .person { display: grid; grid-template-columns: 14px 1fr; gap: 8px; align-items: start; padding: 6px 16px; color: var(--ink); }
+.orgpos { display: block; padding: 5px 16px 3px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+.orgpos:hover { text-decoration: none; color: var(--ink); } .orgpos.vacant { font-weight: 400; opacity: .7; text-transform: none; letter-spacing: 0; }
 .person .sub { font-size: 12px; color: var(--muted); font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dot { width: 9px; height: 9px; border-radius: 50%; margin-top: 6px; background: var(--line); }
 .dot.working { background: var(--good); animation: pulse 1.2s ease-in-out infinite; }
@@ -43,7 +46,32 @@ nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } n
 .dot.stopped { background: #6c8fb5; }
 .dot.sleeping { background: none; border: 2px dotted var(--muted); opacity: .6; }
 .dot.failed { background: var(--bad); border-radius: 2px; }
+.dot.held { background: none; border: 2px solid var(--warn); }
 .dot.human { background: none; border: 2px solid var(--muted); }
+/* T-43: paused by a person. Two bars, like a pause symbol; pausing = still finishing its turn */
+.dot.paused, .dot.pausing { width: 10px; height: 10px; border-radius: 0; background: linear-gradient(90deg, var(--warn) 0 35%, transparent 35% 65%, var(--warn) 65%); }
+.dot.pausing { animation: pulse 1.2s ease-in-out infinite; }
+.person { position: relative; padding-right: 30px; }
+.person .more { position: absolute; right: 6px; top: 4px; padding: 0 6px; min-width: 0; line-height: 18px; font-size: 14px; border: 1px solid transparent; background: none; color: var(--muted); border-radius: 4px; opacity: 0; cursor: pointer; }
+.person:hover .more, .person.on .more, .person .more:focus-visible, .person .more.open { opacity: 1; }
+.person .more:hover, .person .more.open { border-color: var(--line); background: var(--panel); color: var(--ink); }
+@media (hover: none) { .person .more { opacity: 1; } }
+.menu { position: fixed; z-index: 50; min-width: 220px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.18); padding: 4px; font-size: 13px; }
+.menu button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 6px 10px; border-radius: 4px; color: var(--ink); cursor: pointer; }
+.menu button:hover:not(:disabled), .menu button:focus-visible { background: var(--soft); }
+.menu button .muted { display: block; font-size: 12px; }
+.menu .head { padding: 4px 10px 6px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+.menu .err { padding: 4px 10px; margin: 0; font-size: 12px; }
+.pausedtag { color: var(--warn); font-weight: 600; }
+/* T-49: waiting on someone. Icon in the row's left padding; its card sits on <body> like .menu */
+.person .wait { position: absolute; top: 6px; width: 14px; height: 16px; display: flex; align-items: center; justify-content: center; color: #6c8fb5; cursor: default; border-radius: 3px; }
+.person .wait:hover, .person .wait.open, .person .wait:focus-visible { color: var(--ink); background: var(--panel); }
+.waitpop { position: fixed; z-index: 50; max-width: 340px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.18); padding: 4px 0 6px; font-size: 13px; }
+.waitpop .head { padding: 4px 10px 6px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+.waitpop .wline { padding: 3px 10px; line-height: 1.6; }
+.waitpop .chip { display: inline-block; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; color: var(--ink); }
+.waitpop .chip:hover { border-color: var(--accent); text-decoration: none; }
+.waitpop .wline .muted { font-size: 12px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .dot.needs_input { width: 15px; height: 15px; margin: 3px 0 0 -3px; background: var(--warn); color: #fff; font: 700 11px/15px system-ui; text-align: center; animation: nudge 2s ease-in-out infinite; }
 .dot.needs_input::before { content: "?"; }
 @keyframes pulse { 50% { opacity: .3; transform: scale(.8); } }
@@ -69,16 +97,12 @@ nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } n
 #limits a { color: var(--ink); display: block; } #limits a:hover { text-decoration: none; }
 #limits .acct { font-size: 12px; font-weight: 600; margin-top: 8px; display: flex; justify-content: space-between; }
 code.cmd { display: block; font: 12.5px/1.5 var(--mono); background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; overflow-wrap: anywhere; user-select: all; }
-@media (max-width: 760px) {
-  body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } #side { border-right: none; border-bottom: 1px solid var(--line); max-height: 40vh; }
-  main { height: auto; min-height: 60vh; } .split { grid-template-columns: 1fr; } .split > .list { border-right: none; border-bottom: 1px solid var(--line); max-height: 34vh; } .grid2 { grid-template-columns: 1fr; }
-}
-
 main { min-width: 0; min-height: 0; display: flex; flex-direction: column; height: 100vh; }
 .top { padding: 16px 24px 0; border-bottom: 1px solid var(--line); background: var(--panel); }
 .top .meta { color: var(--muted); margin: 2px 0 10px; }
 .pill { display: inline-block; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font-size: 12px; margin-right: 4px; background: var(--soft); }
 .pill.working, .pill.queued { color: var(--good); border-color: var(--good); } .pill.failed { color: var(--bad); border-color: var(--bad); } .pill.needs_input { color: #fff; background: var(--warn); border-color: var(--warn); font-weight: 600; }
+.pill.paused, .pill.pausing { color: var(--warn); border-color: var(--warn); font-weight: 600; }
 .tabs { display: flex; gap: 2px; } .tabs a { padding: 6px 12px; color: var(--muted); border-bottom: 2px solid transparent; }
 .tabs a.on { color: var(--ink); border-color: var(--accent); font-weight: 600; text-decoration: none; }
 .body { flex: 1; min-height: 0; overflow: auto; padding: 18px 24px 24px; }
@@ -100,6 +124,16 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
 .msg { max-width: 760px; margin-bottom: 14px; } .msg .who { font-weight: 600; } .msg .when { color: var(--muted); font-size: 12px; margin-left: 6px; font-weight: 400; }
 .msg .text { white-space: pre-wrap; overflow-wrap: anywhere; } .msg.mine .who { color: var(--accent); }
 .composer { border-top: 1px solid var(--line); padding: 12px 24px; display: flex; gap: 8px; background: var(--panel); } .composer textarea { min-height: 44px; height: 44px; }
+/* T-22: images in messages and the strip of images waiting to be sent */
+.msg img.att { display: block; max-width: min(100%, 420px); max-height: 320px; margin: 6px 0; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.attbar { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 24px 0; background: var(--panel); border-top: 1px solid var(--line); } .attbar[hidden] { display: none; }
+.attbar + .composer { border-top: 0; } .attbar .err { margin: 0; align-self: center; }
+.attbar .thumb { position: relative; } .attbar .thumb img { display: block; height: 64px; max-width: 120px; object-fit: cover; border: 1px solid var(--line); border-radius: 6px; }
+.attbar .thumb button { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; padding: 0; border-radius: 50%; line-height: 1; font-size: 12px; }
+.chat.dropping .msgs { outline: 2px dashed var(--accent); outline-offset: -6px; }
+/* Session tab: picker (cost, status) and info stay pinned while the transcript scrolls in .body. Negative margins cancel .body's padding; top matches the 18px padding-top because sticky offsets are measured inside the padding. */
+.composer.typein .stack { display: flex; flex-direction: column; gap: 4px; max-width: 220px; font-size: 12px; } .composer[hidden] { display: none; }
+.sesshead { position: sticky; top: -18px; z-index: 1; margin: -18px -24px 16px; padding: 12px 24px 10px; background: var(--bg); border-bottom: 1px solid var(--line); }
 .log .entry { border-left: 3px solid var(--line); padding: 2px 0 2px 12px; margin-bottom: 10px; max-width: 900px; }
 .log .entry .k { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .entry.PROMPT, .entry.STEER { border-color: #6c8fb5; } .entry.STEER { border-left-style: dashed; } .entry.TOOL { border-color: var(--accent); } .entry.USES { border-color: var(--warn); } .entry.THINKS .text { font-style: italic; }
@@ -108,6 +142,54 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
 .chips { display: flex; flex-wrap: wrap; gap: 5px; } .chip { border: 1px solid var(--line); border-radius: 12px; padding: 0 9px; font-size: 12px; cursor: pointer; background: var(--panel); }
 .chip.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .empty { color: var(--muted); padding: 40px 24px; }
+/* T-38: tickets drawn from records. .st is a status chip (also used in list rows), .tk the detail view. */
+.st { display: inline-block; border-radius: 10px; padding: 0 8px; font-size: 11.5px; font-weight: 600; line-height: 18px; white-space: nowrap; border: 1px solid var(--line); background: var(--soft); color: var(--muted); }
+.st.in_progress { color: var(--accent); border-color: var(--accent); } .st.review { color: var(--warn); border-color: var(--warn); } .st.blocked { color: #fff; background: var(--bad); border-color: var(--bad); }
+.st.done { color: var(--good); border-color: var(--good); background: none; } .st.cancelled { text-decoration: line-through; background: none; } .st.backlog { border-style: dashed; background: none; }
+.st.high { color: var(--warn); border-color: var(--warn); background: none; } .st.urgent { color: #fff; background: var(--bad); border-color: var(--bad); }
+.tk { max-width: 900px; }
+.tk .id { font: 600 13px var(--mono); color: var(--muted); margin-right: 8px; } .tk .lbl { font-weight: 600; color: var(--accent); }
+.tk h1 { font-size: 19px; line-height: 1.3; margin: 2px 0 8px; overflow-wrap: anywhere; }
+.tk .meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); }
+.tk .meta .chip, .tk .refs .chip { cursor: auto; display: inline-flex; gap: 4px; align-items: baseline; max-width: 100%; overflow-wrap: anywhere; }
+.tk .meta .chip b, .tk .refs .chip b { font-weight: 600; color: var(--muted); }
+.chip.spend { cursor: help; display: inline-flex; gap: 4px; align-items: baseline; font-weight: 400; } .chip.spend b { font-weight: 600; color: var(--muted); } .tk a.chip { color: var(--ink); cursor: pointer; } .tk a.chip:hover { border-color: var(--accent); text-decoration: none; }
+.tk .now { margin: 12px 0 4px; padding: 8px 12px; border-left: 4px solid var(--accent); background: var(--panel); border-radius: 0 6px 6px 0; font-size: 15px; font-weight: 550; overflow-wrap: anywhere; }
+.tk .now.unset { color: var(--muted); font-weight: 400; font-style: italic; border-color: var(--line); }
+.tk .result { margin: 8px 0 4px; padding: 8px 12px; border-left: 4px solid var(--good); background: var(--panel); border-radius: 0 6px 6px 0; overflow-wrap: anywhere; }
+.tk .cap { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; margin-right: 6px; }
+.tk .prog { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 12px 0 2px; font-size: 12.5px; }
+.tk .prog a { color: var(--ink); display: inline-flex; gap: 6px; align-items: center; } .tk .prog a:hover { text-decoration: none; color: var(--accent); }
+.pbar { display: inline-block; width: 46px; height: 5px; border-radius: 3px; background: var(--soft); border: 1px solid var(--line); overflow: hidden; }
+.pbar i { display: block; height: 100%; background: var(--good); }
+.tk h2 { display: flex; gap: 8px; align-items: baseline; } .tk h2 .n { font-weight: 500; letter-spacing: 0; text-transform: none; }
+.tk .brief { white-space: pre-wrap; overflow-wrap: anywhere; position: relative; }
+.tk .brief.clamped { max-height: 9.5em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 60%, transparent); mask-image: linear-gradient(#000 60%, transparent); }
+.tk .more { margin-top: 6px; font-size: 12.5px; }
+.tk .items { padding: 4px 0; } .tk .item { display: grid; grid-template-columns: 18px 1fr; gap: 0 8px; padding: 5px 14px; }
+.tk .item + .item { border-top: 1px solid var(--line); }
+.tk .box { width: 14px; height: 14px; margin-top: 3px; border: 1.5px solid var(--muted); border-radius: 3px; font: 700 11px/11px system-ui; text-align: center; color: var(--accent-ink); }
+.tk .item.done .box { background: var(--good); border-color: var(--good); } .tk .item.done .box::before { content: "✓"; }
+.tk .item.struck { opacity: .55; } .tk .item.struck .box { border-style: dashed; } .tk .item.struck .txt { text-decoration: line-through; }
+.tk .item .num { color: var(--muted); font: 11.5px var(--mono); margin-right: 6px; } .tk .item .txt { overflow-wrap: anywhere; }
+.tk .item .out { grid-column: 2; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; } .tk .item.struck .out::before { content: "Struck: "; font-weight: 600; }
+.tk .refs { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: baseline; }
+.tk .refs .chips { min-width: 0; } .tk .refs code { font: 12px var(--mono); }
+.tk details.log > summary { cursor: pointer; color: var(--accent); font-size: 12.5px; margin: 18px 0 6px; }
+.tk .logrow { display: grid; grid-template-columns: max-content max-content 1fr; gap: 0 10px; font-size: 12.5px; padding: 3px 0; border-top: 1px solid var(--line); }
+.tk .logrow .when { color: var(--muted); font: 11.5px/1.7 var(--mono); white-space: nowrap; } .tk .logrow .lb { overflow-wrap: anywhere; min-width: 0; }
+/* ticket list rows (Tickets view, member Open work) */
+.trow { display: block; padding: 8px 16px; border-bottom: 1px solid var(--line); color: var(--ink); } .trow:hover { background: var(--soft); text-decoration: none; } .trow.on { background: var(--soft); box-shadow: inset 3px 0 var(--accent); }
+.trow .l1 { display: flex; gap: 6px; align-items: center; min-width: 0; } .trow .ref { font: 12px var(--mono); color: var(--muted); }
+.trow .lab { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; } .trow .cnt { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.trow .l2, .trow .l3 { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .trow .l3 { font-style: italic; }
+.card.flushrows { padding: 0; overflow: hidden; } .card.flushrows .trow:last-child { border-bottom: none; } .card.flushrows .cap2 { padding: 8px 16px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+
+/* Narrow layout: sidebar stacked above main. Keep this block last so it overrides the base rules above. */
+@media (max-width: 760px) {
+  body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); } #side { border-right: none; border-bottom: 1px solid var(--line); max-height: 40vh; overflow: auto; }
+  main { height: auto; min-height: 60vh; } .split { grid-template-columns: 1fr; } .split > .list { border-right: none; border-bottom: 1px solid var(--line); max-height: 34vh; } .grid2 { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
@@ -143,6 +225,19 @@ async function tool(name, args) {
 const when = iso => { const d = new Date(iso), today = new Date().toDateString() === d.toDateString();
   return (today ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ') + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); };
 const list = s => s.split(',').map(x => x.trim()).filter(Boolean);
+/** T-41: spend (sum of ledger turns) as a compact chip: cost, then tokens. The tooltip says what is counted and what is missing. */
+const tok = n => n == null ? '?' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n);
+function spendChip(sp, what) {
+  if (!sp || !sp.turns) return el('span', { class: 'chip spend', title: `No turns recorded for this ${what} yet. Spend is counted from the ledger, per finished turn.` }, el('b', {}, 'spend'), '—');
+  const priced = sp.turns - sp.unpriced, counted = sp.turns - sp.uncounted;
+  const cost = priced ? '$' + (sp.cost_usd < 10 ? sp.cost_usd.toFixed(sp.cost_usd < 1 ? 3 : 2) : Math.round(sp.cost_usd)) : 'no cost';
+  const tokens = counted ? `${tok(sp.tokens_in)} in · ${tok(sp.tokens_out)} out · ${tok((sp.cache_read || 0) + (sp.cache_write || 0))} cache` : '';
+  const tip = [`${sp.estimate ? '≈ ' : ''}${sp.turns} turn${sp.turns === 1 ? '' : 's'} charged to this ${what}.`,
+    sp.estimate ? 'Estimate: each turn woken by this conversation is split evenly among the conversations it handled.' : '',
+    counted ? `Tokens: ${sp.tokens_in} input, ${sp.tokens_out} output, ${sp.cache_read} cache read, ${sp.cache_write} cache write.` : '',
+    sp.unpriced ? `${sp.unpriced} turn(s) reported no cost (Codex reports tokens only).` : '', sp.uncounted ? `${sp.uncounted} turn(s) reported no tokens.` : ''].filter(Boolean).join('\n');
+  return el('span', { class: 'chip spend', title: tip }, el('b', {}, sp.estimate ? 'spend ≈' : 'spend'), [cost, tokens].filter(Boolean).join(' · '));
+}
 const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref : '#/kb/' + ref.slice(3);
 /** Text with T-12, C-5, kb:slug and @handle turned into links. */
 function linkify(text) {
@@ -151,6 +246,62 @@ function linkify(text) {
     frag.append(text.slice(last, m.index), el('a', { href: hrefFor(m[0]) }, m[0])); last = m.index + m[0].length;
   }
   frag.append(text.slice(last)); return frag;
+}
+/** A ticket shown beside a person (T-37, D-5): "T-n label", the full title on hover, opens the ticket.
+ *  Inside another link (a team-list row) a nested <a> is invalid HTML, so it is a span that navigates itself. */
+function ticketRef(ref, label, title, nested) {
+  const text = label ? `${ref} ${label}` : ref, href = hrefFor(ref), tip = title ? `${ref} ${title}` : ref;
+  if (!nested) return el('a', { class: 'tref', href, title: tip }, text);
+  const go = e => { e.preventDefault(); e.stopPropagation(); location.hash = href; };
+  return el('span', { class: 'tref', role: 'link', tabindex: 0, title: tip, onclick: go, onkeydown: e => { if (e.key === 'Enter') go(e); } }, text);
+}
+/** Text inside a link (a team-list row) with each T-n as a nested-safe ticket ref, e.g. a worker named "Coder · T-37 back-nav" whose session has ended. */
+function tickRefsIn(text) {
+  const frag = document.createDocumentFragment(); let last = 0;
+  for (const m of String(text).matchAll(/\bT-\d+\b/g)) { frag.append(text.slice(last, m.index), ticketRef(m[0], null, null, true)); last = m.index + m[0].length; }
+  frag.append(text.slice(last)); return frag;
+}
+/** Message text: markers "[image A-n: name]" become the image (T-22), the rest is linkified. */
+function richText(text) {
+  const frag = document.createDocumentFragment(); let last = 0; text = String(text);
+  for (const m of text.matchAll(/\[image A-(\d+): ([^\]\n]*)\]\n?/g)) {
+    frag.append(linkify(text.slice(last, m.index)), el('a', { href: '/api/attachment/' + m[1], target: '_blank', title: `A-${m[1]}: ${m[2]}` }, el('img', { class: 'att', src: '/api/attachment/' + m[1], alt: m[2], loading: 'lazy' })));
+    last = m.index + m[0].length;
+  }
+  frag.append(linkify(text.slice(last))); return frag;
+}
+/** Images pasted into, or dropped on, a message box, shown in a strip until sent. Same limits as the server: png/jpeg/gif/webp, 5 MB, 4 per message. */
+const IMG_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+function imageTray(box, dropOn) {
+  const items = [], strip = el('div', { class: 'attbar', hidden: true }), note = el('span', { class: 'err' });
+  const show = () => { strip.replaceChildren(...items.map((it, i) => el('div', { class: 'thumb', title: `${it.name} · ${Math.round(it.size / 1024)} KB` },
+    el('img', { src: it.url, alt: it.name }), el('button', { type: 'button', title: 'Remove', onclick: () => { URL.revokeObjectURL(it.url); items.splice(i, 1); note.textContent = ''; show(); } }, '×'))), note);
+    strip.hidden = !items.length && !note.textContent; };
+  const add = files => {
+    note.textContent = '';
+    for (const f of files) {
+      if (!IMG_TYPES.includes(f.type)) { note.textContent = `${f.name || 'That file'} is not a PNG, JPEG, GIF or WebP image.`; continue; }
+      if (f.size > 5 * 1024 * 1024) { note.textContent = `${f.name || 'That image'} is over 5 MB.`; continue; }
+      if (items.length >= 4) { note.textContent = 'At most 4 images per message.'; break; }
+      const ext = f.type.split('/')[1].replace('jpeg', 'jpg');
+      items.push({ file: f, name: f.name && f.name !== 'image.png' ? f.name : `pasted-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}-${items.length + 1}.${ext}`, size: f.size, url: URL.createObjectURL(f) });
+    }
+    show();
+  };
+  // text wins: apps like Excel or Word put a picture of the copied text on the clipboard beside the text itself
+  box.addEventListener('paste', e => { const cd = e.clipboardData, fs = [...(cd?.files || [])]; if (fs.length && !cd.types.includes('text/plain')) { e.preventDefault(); add(fs); } });
+  if (dropOn) {
+    dropOn.addEventListener('dragover', e => { if ([...e.dataTransfer.types].includes('Files')) { e.preventDefault(); dropOn.classList.add('dropping'); } });
+    dropOn.addEventListener('dragleave', e => { if (!dropOn.contains(e.relatedTarget)) dropOn.classList.remove('dropping'); });
+    dropOn.addEventListener('drop', e => { dropOn.classList.remove('dropping'); const fs = [...(e.dataTransfer?.files || [])]; if (fs.length) { e.preventDefault(); add(fs); } });
+  }
+  const b64 = f => new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result).replace(/^data:[^,]*,/, '')); r.onerror = () => bad(r.error); r.readAsDataURL(f); });
+  return {
+    strip, count: () => items.length,
+    /** The images as the conv_post / conv_open `images` argument, or undefined when there are none. */
+    take: async () => items.length ? Promise.all(items.map(async it => ({ name: it.name, data: await b64(it.file) }))) : undefined,
+    clear: () => { items.splice(0).forEach(it => URL.revokeObjectURL(it.url)); note.textContent = ''; show(); },
+  };
 }
 /** Run an action from a form, showing the outcome beside its button. */
 function act(label, fn, cls = 'primary') {
@@ -166,8 +317,8 @@ const field = (label, control) => el('div', {}, el('label', {}, label), control)
 // ── state, sidebar, routing ──
 let S = { me: '', staff: [], unread: 0, retired: 0, decisions: [], accounts: [] }, viewTimer = null;
 const main = document.getElementById('main');
-const STATE_LABEL = { working: 'working', queued: 'starting', needs_input: 'needs input', stopped: 'stopped', sleeping: 'asleep', failed: 'failed', human: 'human' };
-const STATE_HELP = { working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
+const STATE_LABEL = { held: 'waiting for limit', working: 'working', queued: 'starting', needs_input: 'needs input', stopped: 'stopped', sleeping: 'asleep', failed: 'failed', human: 'human', paused: 'paused', pausing: 'pausing' };
+const STATE_HELP = { paused: 'Paused by a person: nothing of theirs runs and notices wait until they are resumed', pausing: 'Paused: finishing the turn in progress, then waits until resumed', held: 'Paused: its account reached a usage limit. Resumes by itself when the limit resets', working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
 function ago(at) { if (!at) return ''; const m = Math.round((Date.now() - Date.parse(at)) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; }
 function until(at) { if (!at) return ''; const m = Math.round((Date.parse(at) - Date.now()) / 60000); return m <= 0 ? 'resetting' : m < 60 ? `resets in ${m} min` : m < 1440 ? `resets in ${Math.round(m / 60)} h` : `resets in ${Math.round(m / 1440)} d`; }
 function meter(w) {
@@ -184,13 +335,16 @@ function sideChat(r) {
     if (!msgs.isConnected && count >= 0) return clearInterval(timer);
     const c = await api('conversation/' + r.side_chat), rest = c.messages.slice(1);          // the first message is the request itself
     if (rest.length === count) return; count = rest.length;
-    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, linkify(m.body)))));
+    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, richText(m.body)))));
     if (!rest.length) msgs.append(el('div', { class: 'muted' }, 'No questions yet.'));
   };
-  const send = async () => { const text = box.value.trim(); if (!text) return; box.disabled = true; try { await tool('conv_post', { conversation: r.side_chat, message: text }); box.value = ''; await load(); } catch (e) { alert(e.message); } finally { box.disabled = false; box.focus(); } };
-  box.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); send(); } });
+  const clearDraft = keepDraft(box, 'conv:' + r.side_chat);
+  const tray = imageTray(box);
+  const send = async () => { const text = box.value.trim(); if (!text && !tray.count()) return; box.disabled = true; try { await tool('conv_post', { conversation: r.side_chat, message: text, images: await tray.take() }); box.value = ''; clearDraft(); tray.clear(); await load(); } catch (e) { alert(e.message); } finally { box.disabled = false; box.focus(); } };
+  box.addEventListener('keydown', e => { if (sendsOnEnter(e)) { e.preventDefault(); send(); } });
   const timer = setInterval(() => load().catch(() => {}), 2500); load().catch(() => {});
-  return el('div', { class: 'part side' }, el('div', { class: 'lab' }, 'Questions before deciding · ', el('a', { href: hrefFor(r.side_chat) }, r.side_chat)), msgs, el('div', { class: 'composer', style: 'padding:0;border:0;margin-top:6px' }, box, el('button', { onclick: send }, 'Ask')));
+  tray.strip.style.cssText = 'padding:8px 0 0;border:0;background:none';
+  return el('div', { class: 'part side' }, el('div', { class: 'lab' }, 'Questions before deciding · ', el('a', { href: hrefFor(r.side_chat) }, r.side_chat)), msgs, tray.strip, el('div', { class: 'composer', style: 'padding:0;border:0;margin-top:6px' }, box, el('button', { onclick: send }, 'Ask')));
 }
 /** A decision someone is waiting on: situation, the question, lettered options, or a free answer. */
 function decisionCard(r, canAnswer) {
@@ -206,13 +360,26 @@ function decisionCard(r, canAnswer) {
     part('Context', el('div', { style: 'white-space:pre-wrap' }, linkify(r.context)),
       (r.refs || []).length ? el('div', { class: 'refs' }, 'Related: ', r.refs.map(x => el('a', { class: 'chip', href: hrefFor(x.ref) }, x.ref + (x.title ? ' ' + x.title : '')))) : null),
     r.why_yours ? part('Why this is yours to decide', linkify(r.why_yours)) : null,
-    part('Decision needed', el('div', { class: 'q' }, r.question)),
+    part('Decision needed', el('div', { class: 'q' }, linkify(r.question))),
     el('div', { class: 'opts' }, r.options.map((o, i) => canAnswer ? act(optLabel(o, i), answer('abcd'[i]), '')[0] : el('div', {}, optLabel(o, i)))),
     canAnswer ? [other, el('div', { class: 'actions' }, act('Send my own answer', answer(undefined), ''))] : null,
     r.side_chat && r.status === 'open' ? sideChat(r) : null);
 }
 function every(fn, ms = 2500) { clearInterval(viewTimer); viewTimer = setInterval(() => { fn().catch(() => {}); }, ms); }
 function parts() { return location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent); }
+/** Browser-local UI memory (drafts, last member tab). Never sent to the server; failures (private mode, quota) are ignored. */
+const local = {
+  get: k => { try { return localStorage.getItem('harness:' + k); } catch { return null; } },
+  set: (k, v) => { try { if (v) localStorage.setItem('harness:' + k, v); else localStorage.removeItem('harness:' + k); } catch {} },
+};
+/** Keep unsent text of a message box under `key`; returns a function that clears it once posted. */
+function keepDraft(box, key) {
+  box.value = local.get('draft:' + key) || '';
+  box.addEventListener('input', () => local.set('draft:' + key, box.value));
+  return () => local.set('draft:' + key, '');
+}
+/** Message boxes: Enter sends, Shift+Enter is a new line, Enter that confirms an IME composition is left alone. */
+const sendsOnEnter = e => e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229;
 
 function renderSide() {
   const [section, id] = parts();
@@ -226,12 +393,133 @@ function renderSide() {
     link('tickets', 'Tickets'), link('kb', 'Knowledge base'), link('roles', 'Roles'), link('accounts', 'Accounts')].filter(Boolean));
   document.getElementById('limits').replaceChildren(el('a', { href: '#/accounts' }, el('h2', { style: 'margin:4px 0 0' }, 'Usage limits'),
     S.accounts.map(a => [el('div', { class: 'acct' }, el('span', {}, a.name), el('span', { class: 'muted', style: 'font-weight:400' }, a.provider)),
+      a.paused_until ? el('div', { class: 'err', style: 'font-size:12px;margin:2px 0', title: a.paused_reason || '' }, `Paused until ${new Date(a.paused_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}: ${a.paused_reason || 'usage limit reached'}`) : null,
       a.ok === null ? el('div', { class: 'muted', style: 'font-size:12px' }, 'not checked yet') : a.ok ? (a.windows.length ? a.windows.map(meter) : el('div', { class: 'muted', style: 'font-size:12px' }, 'no plan limits')) : el('div', { class: 'err', style: 'font-size:12px;margin:0' }, a.error || 'unavailable')])));
-  document.getElementById('team').replaceChildren(...S.staff.map(p => el('a', { class: 'person' + (section === 'team' && id === p.handle ? ' on' : ''), href: '#/team/' + p.handle, title: STATE_HELP[p.state] + (p.kind === 'agent' && p.since ? ' · last active ' + ago(p.since) : '') },
-    el('span', { class: 'dot ' + p.state }),
-    el('span', {}, p.name + (p.handle === S.me ? ' (you)' : ''),
-      el('div', { class: 'sub' }, p.state === 'needs_input' ? el('span', { class: 'ask' }, 'needs input · ') : null, [p.positions.map(x => x.title).join(', ') || 'no seat', p.ticket].filter(Boolean).join(' · '))))));
+  document.getElementById('team').replaceChildren(...teamTree(section === 'team' ? id : null));
+  refreshWait();
 }
+/** The team list as the position tree (same walk as org_chart): each person under the position above theirs.
+ *  Worker pools get a heading with their live workers beneath; someone in several positions appears in each;
+ *  people without a seat are grouped at the end. */
+function teamTree(selected) {
+  const pad = depth => `padding-left:${16 + depth * 16}px`;
+  const person = (p, depth, label) => el('a', { class: 'person' + (selected === p.handle ? ' on' : ''), href: '#/team/' + p.handle, style: pad(depth), title: STATE_HELP[p.state] + (p.kind === 'agent' && p.since ? ' · last active ' + ago(p.since) : '') + ((p.waiting || []).length ? ' · ' + waitSummary(p) : '') },
+    (p.waiting || []).length ? waitIcon(p, 16 + depth * 16 - 15) : null,
+    el('span', { class: 'dot ' + p.state }),
+    el('span', {}, tickRefsIn((p.display || p.name) + (p.handle === S.me ? ' (you)' : '')),
+      el('div', { class: 'sub' }, p.state === 'needs_input' ? el('span', { class: 'ask' }, 'needs input · ') : null,
+        p.status === 'paused' ? el('span', { class: 'pausedtag' }, STATE_LABEL[p.state] + ' · ') : null,
+        label || (p.ticket ? null : 'worker'), label && p.ticket ? ' · ' : null, p.ticket ? ticketRef(p.ticket, p.ticket_label, p.ticket_title, true) : null)),
+    p.kind === 'agent' && p.handle !== S.me ? moreButton(p) : null);
+  const heading = (pos, depth, vacant) => el('a', { class: 'orgpos' + (vacant ? ' vacant' : ''), href: '#/roles/' + pos.slug, style: pad(depth), title: pos.kind === 'worker' ? 'Worker pool: temporary workers are spawned into it per ticket' : 'Vacant position' },
+    pos.title + (pos.kind === 'worker' ? ' pool' : '') + (vacant ? ' · vacant' : ''));
+  const org = S.org || [], out = [], seen = new Set();
+  const walk = (parent, depth) => {
+    for (const pos of org.filter(x => x.reports_to === parent)) {
+      const who = S.staff.filter(s => s.positions.some(x => x.slug === pos.slug));
+      who.forEach(s => seen.add(s.handle));
+      if (pos.kind === 'worker') { out.push(heading(pos, depth, !who.length)); who.forEach(s => out.push(person(s, depth + 1, ''))); }
+      else if (who.length) who.forEach(s => out.push(person(s, depth, pos.title)));
+      else out.push(heading(pos, depth, true));
+      walk(pos.slug, depth + 1);
+    }
+  };
+  walk(null, 0);
+  const unseated = S.staff.filter(s => !seen.has(s.handle));
+  if (unseated.length) out.push(el('div', { class: 'orgpos vacant', style: pad(0) + ';margin-top:6px' }, 'No position'), ...unseated.map(s => person(s, 1, s.positions.map(x => x.title).join(', ') || 'no seat')));
+  return out;
+}
+/** T-49: who an idle agent is waiting on (`staff[].waiting`, derived server side). An icon in the row's left padding;
+ *  hovering it (or clicking, on touch) opens a card on <body>, like the ⋯ menu, so the sidebar's re-render does not drop it. */
+const WAIT_WHY = { decision: 'to decide', review: 'reviewing', signoff: 'to sign off', worker: 'working on', question: 'to reply in' };
+const waitSummary = p => 'Waiting on ' + p.waiting.map(w => `${w.who} ${WAIT_WHY[w.why]} ${w.ref}`).join('; ');
+const WAIT_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4 1.5h8M4 14.5h8M5 1.5c0 3.5 6 3.5 6 6.5s-6 3-6 6.5M11 1.5c0 3.5-6 3.5-6 6.5s6 3 6 6.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+let waitFor = null, waitHide = 0;
+function waitIcon(p, left) {
+  const open = e => { e.preventDefault(); e.stopPropagation(); openWait(p.handle, e.currentTarget); };
+  const icon = el('span', { class: 'wait' + (waitFor === p.handle ? ' open' : ''), 'data-h': p.handle, style: `left:${Math.max(1, left)}px`, role: 'button', tabindex: 0,
+    'aria-label': waitSummary(p), onclick: open, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') open(e); } });
+  icon.innerHTML = WAIT_SVG;
+  return icon;
+}
+function waitCard(p) {
+  const href = w => w.why === 'decision' ? (w.chat ? hrefFor(w.chat) : '#/decisions') : hrefFor(w.ref);
+  return [el('div', { class: 'head' }, `@${p.handle} is waiting on`),
+    p.waiting.map(w => el('div', { class: 'wline' },
+      el('a', { href: hrefFor(w.who), style: 'font-weight:600' }, w.who), w.who_paused ? el('span', { class: 'pausedtag' }, ' (paused)') : null, ` ${WAIT_WHY[w.why]} `,
+      el('a', { class: 'chip', href: href(w), title: w.title || w.ref }, w.ref + (w.label ? ' ' + w.label : '')),
+      w.why === 'decision' || w.why === 'question' ? el('div', { class: 'muted' }, w.title) : null))];
+}
+function closeWait() { clearTimeout(waitHide); document.querySelector('.waitpop')?.remove(); document.querySelectorAll('.wait.open').forEach(b => b.classList.remove('open')); waitFor = null; }
+function openWait(handle, icon) {
+  clearTimeout(waitHide);
+  const p = S.staff.find(s => s.handle === handle);
+  if (!p || !(p.waiting || []).length) return closeWait();
+  if (waitFor === handle && document.querySelector('.waitpop')) return;
+  closeWait(); closeMenu();
+  waitFor = handle; icon.classList.add('open');
+  const pop = el('div', { class: 'waitpop', role: 'tooltip', onclick: e => e.stopPropagation() }, waitCard(p));
+  document.body.append(pop);
+  const r = icon.getBoundingClientRect(), w = pop.offsetWidth, hgt = pop.offsetHeight;
+  pop.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px';
+  pop.style.top = (r.bottom + 4 + hgt > innerHeight - 8 ? Math.max(8, r.top - hgt - 4) : r.bottom + 4) + 'px';
+}
+/** On each sidebar re-render: keep an open card current, or close it once that person no longer waits. */
+function refreshWait() {
+  if (!waitFor) return;
+  const p = S.staff.find(s => s.handle === waitFor), pop = document.querySelector('.waitpop');
+  if (!p || !(p.waiting || []).length || !pop) return closeWait();
+  pop.replaceChildren(...waitCard(p).flat());
+}
+document.addEventListener('mouseover', e => {
+  const icon = e.target.closest?.('.wait');
+  if (icon) return openWait(icon.dataset.h, icon);
+  if (e.target.closest?.('.waitpop')) return clearTimeout(waitHide);
+  if (waitFor) { clearTimeout(waitHide); waitHide = setTimeout(closeWait, 300); }
+});
+document.addEventListener('click', e => { if (waitFor && !e.target.closest?.('.waitpop')) closeWait(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && waitFor) closeWait(); });
+addEventListener('hashchange', closeWait);
+addEventListener('resize', closeWait);
+document.getElementById('side')?.addEventListener('scroll', closeWait);
+/** T-43: the "..." actions for a team member. The menu lives on <body>, so the sidebar's 3s re-render does not close it. */
+let menuFor = null;
+function closeMenu() { document.querySelector('.menu')?.remove(); document.querySelectorAll('.more.open').forEach(b => b.classList.remove('open')); menuFor = null; }
+function moreButton(p) {
+  const btn = el('button', { class: 'more' + (menuFor === p.handle ? ' open' : ''), type: 'button', title: 'Actions', 'aria-label': `Actions for ${p.display || p.name}`, 'aria-haspopup': 'menu',
+    onclick: e => { e.preventDefault(); e.stopPropagation(); if (menuFor === p.handle) closeMenu(); else openMenu(p, btn); } }, '⋯');
+  return btn;
+}
+function openMenu(p, btn) {
+  closeMenu();
+  menuFor = p.handle; btn.classList.add('open');
+  const note = el('div', { class: 'err', hidden: true });
+  const run = (args, after) => async e => {
+    e.stopPropagation();
+    menu.querySelectorAll('button').forEach(b => b.disabled = true);
+    try { await tool('staff_pause', { handle: p.handle, ...args }); closeMenu(); await refresh(); if (location.hash.startsWith('#/team/' + p.handle) || location.hash.startsWith('#/tickets')) route(); }
+    catch (err) { note.hidden = false; note.textContent = err.message; menu.querySelectorAll('button').forEach(b => b.disabled = false); }
+  };
+  const item = (label, help, fn) => el('button', { type: 'button', role: 'menuitem', onclick: fn }, label, el('span', { class: 'muted' }, help));
+  const paused = p.status === 'paused', busy = p.state === 'working' || p.state === 'pausing';
+  const menu = el('div', { class: 'menu', role: 'menu', onclick: e => e.stopPropagation() },
+    el('div', { class: 'head' }, `@${p.handle} · ${STATE_LABEL[p.state] || p.state}`),
+    paused ? [item('Resume', 'Carries on where they left off; what queued while paused is delivered', run({ paused: false })),
+              p.state === 'pausing' ? item('Stop the turn now', 'Cut the turn in progress short instead of letting it finish', run({ paused: true, now: true })) : null]
+      : [item('Pause', busy ? 'Lets the turn in progress finish, then nothing runs until resumed' : 'Nothing of theirs runs until resumed; notices wait', run({ paused: true })),
+         busy ? item('Pause now', 'Stops the turn in progress at once; it may be cut off mid-step', run({ paused: true, now: true })) : null],
+    note);
+  document.body.append(menu);
+  const r = btn.getBoundingClientRect(), w = menu.offsetWidth, hgt = menu.offsetHeight;
+  menu.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px';
+  menu.style.top = (r.bottom + 4 + hgt > innerHeight - 8 ? Math.max(8, r.top - hgt - 4) : r.bottom + 4) + 'px';
+  menu.querySelector('button')?.focus();
+}
+document.addEventListener('click', () => { if (menuFor) closeMenu(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && menuFor) closeMenu(); });
+addEventListener('hashchange', closeMenu);
+addEventListener('resize', closeMenu);
+document.getElementById('side')?.addEventListener('scroll', closeMenu);
 async function refresh() { S = await api('state'); renderSide(); }
 
 async function route() {
@@ -239,7 +527,7 @@ async function route() {
   const [section, id, tab] = parts();
   renderSide();
   try {
-    if (section === 'team' && id) await viewStaff(id, tab || 'chat');
+    if (section === 'team' && id) await viewStaff(id, tab);
     else if (section === 'conversations') await viewConversations(id);
     else if (section === 'tickets') await viewTickets(id);
     else if (section === 'kb') await viewKb(id);
@@ -247,86 +535,126 @@ async function route() {
     else if (section === 'inbox') await viewInbox();
     else if (section === 'accounts') await viewAccounts(id);
     else if (section === 'decisions') await viewDecisions();
-    else location.hash = '#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me);
+    // the landing view replaces the bare entry rather than adding one, so Back from it leaves the app instead of bouncing here again
+    else location.replace('#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me));
   } catch (e) { main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
 }
 
 // ── transcript pane shared by DMs and conversations ──
-function chatPane(convId, send) {
-  const msgs = el('div', { class: 'msgs' }), box = el('textarea', { placeholder: 'Write a message. Ctrl+Enter to send.' });
+function chatPane(convId, send, draftKey, onConv) {
+  const msgs = el('div', { class: 'msgs' }), box = el('textarea', { placeholder: 'Write a message. Enter to send, Shift+Enter for a new line. Paste or drop images to attach them.' });
+  const clearDraft = keepDraft(box, draftKey), node = el('div', { class: 'chat' }), tray = imageTray(box, node);
   let count = -1;
   async function load() {
     if (!convId) { if (count < 0) { msgs.replaceChildren(el('div', { class: 'muted' }, 'No conversation yet. Your first message opens one; it is recorded and searchable like any other.')); count = 0; } return; }
     const c = await api('conversation/' + convId);
+    if (onConv) onConv(c); // membership of the conversation actually shown and sent to
     if (c.messages.length === count) return;
     const atBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 60 || count < 0;
     count = c.messages.length;
     msgs.replaceChildren(...c.messages.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') },
-      el('div', { class: 'who' }, el('a', { href: hrefFor(m.author) }, m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, linkify(m.body)))));
+      el('div', { class: 'who' }, el('a', { href: hrefFor(m.author) }, m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, richText(m.body)))));
     if (atBottom) msgs.scrollTop = msgs.scrollHeight;
   }
   async function submit() {
-    const text = box.value.trim(); if (!text) return;
+    const text = box.value.trim(); if (!text && !tray.count()) return;
     box.disabled = true;
-    try { convId = (await send(text, convId)) || convId; box.value = ''; await load(); refresh(); } catch (e) { alert(e.message); } finally { box.disabled = false; box.focus(); }
+    try { convId = (await send(text, convId, await tray.take())) || convId; box.value = ''; clearDraft(); tray.clear(); await load(); refresh(); } catch (e) { alert(e.message); } finally { box.disabled = false; box.focus(); }
   }
-  box.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); } });
-  return { node: el('div', { class: 'chat' }, msgs, el('div', { class: 'composer' }, box, el('button', { class: 'primary', onclick: submit }, 'Send'))), load };
+  box.addEventListener('keydown', e => { if (sendsOnEnter(e)) { e.preventDefault(); submit(); } });
+  node.append(msgs, tray.strip, el('div', { class: 'composer' }, box, el('button', { class: 'primary', onclick: submit }, 'Send')));
+  return { node, load };
 }
 
 // ── team member ──
 async function viewStaff(handle, tab) {
-  const d = await api('staff/' + handle), agent = d.kind === 'agent';
+  const asked = location.hash, d = await api('staff/' + handle), agent = d.kind === 'agent';
+  if (location.hash !== asked) return;   // navigated elsewhere while this loaded: the newer view owns the page (and the URL)
   const tabs = [['chat', 'Chat'], ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
-  const top = el('div', { class: 'top' }, el('h1', {}, d.name),
+  // A tab picked explicitly is remembered; opening a member without one shows the remembered tab if this member has it.
+  const has = k => tabs.some(([t]) => t === k);
+  if (tab && has(tab)) local.set('member-tab', tab); else if (!tab) tab = local.get('member-tab');
+  if (!has(tab)) tab = 'chat';
+  // T-37: the URL names the tab shown, so reload and Back/Forward come back to it (replaces the entry: no extra Back step)
+  // Only while the URL still names this member without a tab: after the await above the user may have moved on (Back, a link), and that newer entry must not be overwritten.
+  const [sec, who, shown] = parts();
+  if (sec === 'team' && who === handle && !shown) history.replaceState(history.state, '', `#/team/${encodeURIComponent(handle)}/${tab}`);
+  const top = el('div', { class: 'top' }, el('h1', { title: d.name !== d.display ? d.name : null }, linkify(d.display || d.name)),
     el('div', { class: 'meta' }, '@' + d.handle + ' · ' + (d.positions.map(p => p.title).join(', ') || 'no seat') + ' · ',
-      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('span', { class: 'pill', title: d.active && d.active.started ? 'The model this session is running on' : 'What the next session will run on' }, d.active && d.active.started ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`) : null, d.ticket ? el('a', { href: hrefFor(d.ticket) }, d.ticket) : null, d.now ? ' ' + d.now : ''),
+      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('span', { class: 'pill', title: d.active && d.active.started ? 'The model this session is running on' : 'What the next session will run on' }, d.active && d.active.started ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`) : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
     el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label))));
   const body = el('div', { class: 'body' });
   const asking = (d.asking || []).filter(r => r.status === 'open');
-  main.replaceChildren(...[top, asking.length ? el('div', { class: 'askbar' }, asking.map(r => el('a', { href: '#/decisions' }, el('strong', {}, `${d.name} is waiting on ${r.to === '@' + S.me ? 'your' : r.to + "'s"} decision: `), r.question, ' ', el('u', {}, 'Open ' + r.id)))) : null, body].filter(Boolean));
+  main.replaceChildren(...[top, asking.length ? el('div', { class: 'askbar' }, asking.map(r => el('a', { href: '#/decisions' }, el('strong', {}, `${d.display || d.name} is waiting on ${r.to === '@' + S.me ? 'your' : r.to + "'s"} decision: `), r.question, ' ', el('u', {}, 'Open ' + r.id)))) : null, body].filter(Boolean));
 
   if (tab === 'chat') {
     body.className = 'body flush';
-    const pane = chatPane(d.dm, async (text, conv) => {
-      if (conv) { await tool('conv_post', { conversation: conv, message: text }); return conv; }
-      return String(await tool('conv_open', { members: [handle], message: text })).replace('Opened ', '');
-    });
+    // T-28: say so when others are in this chat, so it isn't mistaken for private.
+    // The notice is fed by the pane's own load of the conversation it displays and sends to (never a fresh dmWith pick),
+    // so it follows joins while the tab is open and stays on the same chat as the transcript and Send.
+    const notice = el('div', { class: 'muted', style: 'padding:6px 12px' });
+    const showNotice = c => {
+      const extra = (c.members || []).filter(m => m !== '@' + S.me && m !== '@' + handle);
+      notice.hidden = !extra.length; notice.textContent = extra.length ? `Also in ${c.id}: ${extra.join(', ')}. Not private.` : '';
+    };
+    notice.hidden = true;
+    const pane = chatPane(d.dm, async (text, conv, images) => {
+      if (conv) { await tool('conv_post', { conversation: conv, message: text, images }); return conv; }
+      return String(await tool('conv_open', { members: [handle], message: text, images })).replace('Opened ', '');
+    }, 'dm:' + handle, showNotice);
+    body.append(notice);
     body.append(handle === S.me ? el('div', { class: 'empty' }, 'This is you.') : pane.node);
-    if (handle !== S.me) { await pane.load(); every(pane.load); }
+    if (handle !== S.me) { await pane.load(); every(() => pane.load()); }
   } else if (tab === 'session') {
     if (!d.sessions.length) return body.append(el('div', { class: 'empty' }, 'No session yet. This agent starts one when it receives a message or a ticket.'));
     let current = d.sessions[0].id, count = -1;
     const log = el('div', { class: 'log' });
     const picker = el('select', { style: 'width:auto', onchange: () => { current = picker.value; count = -1; load(); } },
-      d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · $${s.cost_usd}${s.ticket ? ' · ' + s.ticket : ''}`)));
-    const info = el('div', { class: 'muted', style: 'margin:8px 0 16px' });
+      d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · $${s.cost_usd}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
+    const info = el('div', { class: 'muted', style: 'margin-top:8px' });
     const KIND = { PROMPT: 'received', STEER: 'received while working', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
     async function load() {
       const s = d.sessions.find(x => x.id === current), entries = await api(`session/${current}/log?tail=400`);
-      info.replaceChildren('A session is the agent\'s private working context; nobody else reads it. ',
-        `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.home ? `Home ${s.home}. ` : '', s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '');
+      info.replaceChildren(spendChip(s.spend, 'session'), ' A session is the agent\'s private working context; nobody else reads it. ',
+        `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '', s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '');
       if (entries.length === count) return; count = entries.length;
       const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
       log.replaceChildren(...entries.map(e => el('div', { class: 'entry ' + e.kind }, el('div', { class: 'k' }, KIND[e.kind] + ' · ' + when(e.at)), el('div', { class: 'text' }, linkify(e.text)))));
       if (!entries.length) log.append(el('div', { class: 'muted' }, 'Nothing recorded yet.'));
       if (atBottom) body.scrollTop = body.scrollHeight;
     }
-    body.append(picker, info, log); await load(); body.scrollTop = body.scrollHeight; every(load);
+    // Typing into the session: only offered while the picked session is live (the server refuses otherwise anyway).
+    const LIVE = ['running', 'idle', 'queued'];
+    const box = el('textarea', { placeholder: 'Type into this session: the agent gets it at once, as you speaking (Enter sends, Shift+Enter for a new line)' });
+    const note = el('span', { class: 'muted' }, 'Only this agent sees it. Instructions others need belong in chat.');
+    const composer = el('div', { class: 'composer typein' }, box, el('div', { class: 'stack' }, el('button', { class: 'primary', onclick: () => send() }, 'Send'), note));
+    async function send() {
+      const text = box.value.trim(); if (!text) return;
+      try { note.className = 'muted'; note.textContent = String(await tool('session_input', { session: current, text })); box.value = ''; count = -1; load(); }
+      catch (e) { note.className = 'err'; note.textContent = e.message; }
+    }
+    box.addEventListener('keydown', e => { if (sendsOnEnter(e)) { e.preventDefault(); send(); } });
+    const showComposer = () => { composer.hidden = !LIVE.includes(d.sessions.find(x => x.id === current).status); };
+    picker.addEventListener('change', showComposer); showComposer();
+    // a standing agent can go through several sessions (turn cap, failures, limits): say so, so the newest short one is not taken for all of it
+    const earlier = d.sessions.length > 1 ? el('div', { class: 'muted', style: 'margin:4px 0' }, `${d.sessions.length - 1} earlier session${d.sessions.length > 2 ? 's' : ''} for this agent: ${d.sessions.slice(1).map(x => `${x.id} (${x.turns} turns${x.error ? ', ' + x.error.slice(0, 40) : ''})`).join(', ')}. Pick one above to read it.`) : null;
+    body.append(el('div', { class: 'sesshead' }, el('label', { style: 'font-weight:600;margin-right:6px' }, 'Session'), picker, earlier, info), log); main.append(composer); await load(); body.scrollTop = body.scrollHeight; every(load);
   } else if (tab === 'context') {
     const notes = rows => rows.length ? el('dl', {}, rows.map(n => [el('dt', {}, n.key), el('dd', {}, linkify(n.value), el('span', { class: 'muted' }, `  (${n.updated_by}, ${when(n.updated_at)})`))])) : el('div', { class: 'muted' }, 'Nothing pinned.');
-    body.append(
+    body.append(...[
       el('div', { class: 'card' }, el('dl', {}, el('dt', {}, 'Reports to'), el('dd', {}, linkify(d.reports_to.map(x => '@' + x).join(', ') || 'nobody')),
         el('dt', {}, 'Reports'), el('dd', {}, linkify(d.reports.map(x => '@' + x).join(', ') || 'none')),
         agent ? [el('dt', {}, 'Runs on'), el('dd', {}, `${d.runtime.provider === 'codex' ? 'Codex' : 'Claude Code'}, ${d.runtime.account || 'default'} account, ${d.runtime.model || 'that account\'s default model'}`)] : null)),
       el('h2', {}, 'Personal side-context'), el('div', { class: 'card' }, notes(d.context.personal)),
       d.context.positions.map(p => [el('h2', {}, 'Side-context of ', el('a', { href: '#/roles/' + p.slug }, p.title)), el('div', { class: 'card' }, notes(p.notes))]),
-      el('h2', {}, 'Open work'), el('div', { class: 'card' }, el('pre', {}, linkify([...d.tickets.map(t => 'assigned  ' + t), ...d.owned.map(t => 'owns      ' + t)].join('\n') || 'Nothing open.'))),
+      el('h2', {}, 'Open work'), d.tickets.length || d.owned.length ? el('div', { class: 'card flushrows' },
+        d.tickets.length ? [el('div', { class: 'cap2' }, 'Assigned'), d.tickets.map(t => ticketRow(t))] : null,
+        d.owned.length ? [el('div', { class: 'cap2' }, 'Owns'), d.owned.map(t => ticketRow(t))] : null) : el('div', { class: 'card muted' }, 'Nothing open.'),
       d.persona ? [el('h2', {}, 'Persona'), el('div', { class: 'card' }, el('pre', {}, d.persona))] : null,
-      agent ? [el('h2', {}, 'Standing prompt for the next turn'), el('div', { class: 'card' }, el('pre', {}, d.system_prompt))] : null);
+      agent ? [el('h2', {}, 'Standing prompt for the next turn'), el('div', { class: 'card' }, el('pre', {}, d.system_prompt))] : null].flat(Infinity).filter(Boolean));
   } else if (tab === 'settings') {
     const name = el('input', { value: d.name });
-    const { account, model, says } = await runtimePicker(d.account, d.model, d.fallback);
+    const { account, model, says } = await runtimePicker(d.account, d.model, { ...d.fallback, by_account: d.by_account });
     const live = d.active && d.active.started ? d.active : null;
     const persona = el('textarea', { value: d.persona || '', style: 'min-height:120px' }), expertise = el('input', { value: d.expertise.join(', '), placeholder: 'repos, subsystems, domains (comma separated)' });
     body.append(live ? el('div', { class: 'card', style: 'border-left:4px solid var(--good)' }, el('strong', {}, `Running now: ${live.model || 'model not reported yet'}`),
@@ -361,10 +689,10 @@ async function viewConversations(id) {
       })))));
   } else if (id) {
     const c = await api('conversation/' + id);
-    const pane = chatPane(id, async text => { await tool('conv_post', { conversation: id, message: text }); });
-    detail.append(el('div', { class: 'bar', style: 'flex-wrap:wrap' }, el('div', { style: 'flex:1;min-width:240px' }, el('strong', {}, c.title), ' ', c.kind === 'chat' ? null : el('span', { class: 'pill' }, c.kind), el('span', { class: 'pill' }, c.status),
+    const pane = chatPane(id, async (text, _conv, images) => { await tool('conv_post', { conversation: id, message: text, images }); }, 'conv:' + id);
+    detail.append(el('div', { class: 'bar', style: 'flex-wrap:wrap' }, el('div', { style: 'flex:1;min-width:240px' }, el('strong', {}, linkify(c.title)), ' ', c.kind === 'chat' ? null : el('span', { class: 'pill' }, c.kind), el('span', { class: 'pill' }, c.status), ' ', spendChip(c.spend, 'conversation'),
         el('div', { class: 'muted' }, linkify(c.members.join(' ')), c.tags.length ? ' · #' + c.tags.join(' #') : '', c.about.length ? [' · about ', linkify(c.about.join('; '))] : ''),
-        c.agenda ? el('div', {}, el('span', { class: 'muted' }, 'Agenda: '), c.agenda) : null, c.summary ? el('div', {}, el('span', { class: 'muted' }, 'Outcome: '), linkify(c.summary)) : null),
+        c.agenda ? el('div', {}, el('span', { class: 'muted' }, 'Agenda: '), linkify(c.agenda)) : null, c.summary ? el('div', {}, el('span', { class: 'muted' }, 'Outcome: '), linkify(c.summary)) : null),
       el('button', { onclick: async () => { const who = prompt('Handles to invite (comma separated)'); if (who) { await tool('conv_invite', { conversation: id, members: list(who) }).catch(e => alert(e.message)); route(); } } }, 'Invite'),
       el('button', { onclick: async () => { const t = prompt('Tags (comma separated)', c.tags.join(', ')); if (t != null) { await tool('conv_edit', { conversation: id, tags: list(t) }).catch(e => alert(e.message)); route(); } } }, 'Tags'),
       el('button', { onclick: async () => { const s = prompt('Outcome: what was decided and what follows?'); if (s) { await tool('conv_conclude', { conversation: id, summary: s }).catch(e => alert(e.message)); route(); } } }, 'Conclude')),
@@ -373,25 +701,87 @@ async function viewConversations(id) {
   } else detail.append(el('div', { class: 'empty' }, 'Pick a conversation, or start a new one.'));
 }
 
-// ── tickets ──
+// ── tickets (T-38: drawn from records so the state reads at a glance) ──
+const ITEM_KINDS = [['scope', 'Scope'], ['risk', 'Risks'], ['consideration', 'Considerations'], ['check', 'Checklist']];
+const statusChip = s => el('span', { class: 'st ' + s }, s.replace('_', ' '));
+const prioChip = p => p === 'high' || p === 'urgent' ? el('span', { class: 'st ' + p }, p) : null;
+/** One ticket as a list row: status, T-n label, progress, then assignee and title, then `now`. The same row in the Tickets list and a member's Open work. */
+function ticketRow(t, on, href) {
+  return el('a', { class: 'trow' + (on ? ' on' : ''), href: href || hrefFor(t.ref), title: `${t.ref} ${t.title}` },
+    el('div', { class: 'l1' }, statusChip(t.status), el('span', { class: 'ref' }, t.ref), el('span', { class: 'lab' }, t.short), prioChip(t.priority),
+      t.total ? el('span', { class: 'cnt', title: `${t.done} of ${t.total} items done` }, `${t.done}/${t.total}`) : null),
+    el('div', { class: 'l2' }, t.assignee_paused ? el('span', { class: 'pausedtag', title: 'The assignee is paused: nothing of theirs runs until resumed' }, 'paused · ') : null, [t.assignee || 'unassigned', t.kind !== 'task' ? t.kind : '', t.label ? t.title : '', t.due_at ? 'due ' + t.due_at.slice(0, 10) : ''].filter(Boolean).join(' · ')),
+    t.now ? el('div', { class: 'l3' }, t.now) : null);
+}
+/** A reference as a compact chip: linked when the UI has a view for it (T-, C-, kb:, @). */
+function refChip(ref, kids, tip) {
+  const href = /^(T-\d+|C-\d+|kb:|@)/.test(ref) ? hrefFor(ref) : null;
+  return el(href ? 'a' : 'span', { class: 'chip', href, title: tip || null }, kids ?? ref);
+}
+const tChip = (t, cap) => refChip(t.ref, [cap ? el('b', {}, cap) : null, t.ref, ' ', t.short, statusChip(t.status)], `${t.ref} ${t.title}`);
+const metaChip = (cap, ref) => refChip(ref, [el('b', {}, cap), ref]);
+const ticketUi = {};   // per ticket: whether the long brief and the log are expanded, kept across polls and revisits
+
+function renderTicket(t) {
+  const ui = ticketUi[t.ref] ||= { brief: false, log: false };
+  const items = ITEM_KINDS.map(([k, name]) => { const g = t.items.filter(i => i.kind === k), live = g.filter(i => i.state !== 'struck');
+    return { k, name, g, done: live.filter(i => i.state === 'done').length, total: live.length }; }).filter(x => x.g.length);
+  const sections = {};
+  const longBrief = t.brief.length > 600 || t.brief.split('\n').length > 9;
+  const brief = el('div', { class: 'brief' + (longBrief && !ui.brief ? ' clamped' : '') }, linkify(t.brief.trim()));
+  const head = el('div', {},
+    el('div', {}, el('span', { class: 'id' }, t.ref), t.label ? el('span', { class: 'lbl' }, t.label) : null, t.kind !== 'task' ? el('span', { class: 'muted' }, ` · ${t.kind}`) : null),
+    el('h1', {}, t.title),
+    el('div', { class: 'meta' }, statusChip(t.status), el('span', { class: 'st ' + t.priority, title: 'Priority' }, t.priority),
+      t.assignee ? metaChip('assignee', t.assignee) : el('span', { class: 'chip' }, el('b', {}, 'unassigned')),
+      t.assignee_paused ? el('span', { class: 'pill paused', title: 'The assignee is paused: nothing of theirs runs until they are resumed' }, 'assignee paused') : null, t.owner ? metaChip('owner', t.owner) : null, spendChip(t.spend, 'ticket'),
+      t.project ? refChip(t.project, t.project + (t.milestone ? ' ' + t.milestone : '')) : null, t.due_at ? el('span', { class: 'chip' }, el('b', {}, 'due'), t.due_at.slice(0, 10)) : null,
+      t.parent ? tChip(t.parent, 'under') : null, t.origin ? tChip(t.origin, 'found in') : null,
+      t.tags.map(x => el('span', { class: 'muted' }, '#' + x))),
+    el('div', { class: 'now' + (t.now ? '' : ' unset'), title: 'Where it is at right now' }, t.now ? linkify(t.now) : 'No “now” line set'),
+    t.result ? el('div', { class: 'result' }, el('span', { class: 'cap' }, 'Result'), linkify(t.result)) : null,
+    items.length ? el('div', { class: 'prog' }, items.map(x => el('a', { href: '#', onclick: e => { e.preventDefault(); sections[x.k].scrollIntoView({ behavior: 'smooth', block: 'start' }); } },
+      el('b', {}, x.name), `${x.done}/${x.total}`, el('span', { class: 'pbar' }, el('i', { style: `width:${x.total ? Math.round(100 * x.done / x.total) : 100}%` }))))) : null);
+  const itemRow = i => el('div', { class: 'item ' + i.state },
+    el('span', { class: 'box', title: i.state }), el('div', {}, el('span', { class: 'num' }, '#' + i.id), el('span', { class: 'txt' }, linkify(i.text)),
+      i.sub ? [' → ', ticketRef(i.sub.ref, i.sub.short, i.sub.title), ' ', statusChip(i.sub.status), i.sub.assignee ? ` ${i.sub.assignee}` : ''] : null),
+    i.outcome ? el('div', { class: 'out' }, linkify(i.outcome)) : null);
+  const refs = [
+    t.depends_on.length ? ['Depends on', t.depends_on.map(d => tChip(d))] : null,
+    t.links.length ? ['Linked', t.links.map(l => refChip(l.ref, [l.ref, l.title ? el('span', {}, l.title) : null, l.note ? el('span', { class: 'muted' }, '· ' + l.note) : null], [l.title, l.note].filter(Boolean).join(' — ') || l.ref))] : null,
+    t.workdirs.length ? ['Workdirs', t.workdirs.map(w => el('span', { class: 'chip', title: 'The assignee may modify this directory' }, el('code', {}, w)))] : null,
+  ].filter(Boolean);
+  const log = el('details', { class: 'log', open: ui.log, ontoggle: () => { ui.log = log.open; } },
+    el('summary', {}, `Log · ${t.log.total} entr${t.log.total === 1 ? 'y' : 'ies'}${t.log.total > t.log.entries.length ? `, latest ${t.log.entries.length} shown` : ''}, newest first`),
+    [...t.log.entries].reverse().map(l => el('div', { class: 'logrow' }, el('span', { class: 'when' }, when(l.at)), el('a', { href: hrefFor(l.by) }, l.by), el('span', { class: 'lb' }, linkify(l.body)))));
+  return el('div', { class: 'tk' }, head,
+    t.brief.trim() ? [el('h2', {}, 'Brief'), el('div', { class: 'card' }, brief,
+      longBrief ? el('div', { class: 'more' }, el('button', { class: 'link', onclick: e => { ui.brief = !ui.brief; brief.classList.toggle('clamped', !ui.brief); e.target.textContent = ui.brief ? 'Show less' : 'Show the full brief'; } }, ui.brief ? 'Show less' : 'Show the full brief')) : null)] : null,
+    items.map(x => [sections[x.k] = el('h2', {}, x.name, el('span', { class: 'n' }, `${x.done}/${x.total}${x.g.length > x.total ? ` · ${x.g.length - x.total} struck` : ''}`)),
+      el('div', { class: 'card items', style: 'padding:0' }, x.g.map(itemRow))]),
+    refs.length ? [el('h2', {}, 'References'), el('div', { class: 'card refs' }, refs.map(([cap, chips]) => [el('span', { class: 'cap' }, cap), el('div', { class: 'chips' }, chips)]))] : null,
+    t.log.total ? log : null);
+}
+
 async function viewTickets(id) {
-  const lines = await tool('ticket_list', { include_closed: parts()[2] === 'all', limit: 200 });
-  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: `#/tickets/${id || ''}/${parts()[2] === 'all' ? '' : 'all'}` }, parts()[2] === 'all' ? 'Hide closed' : 'Show closed')),
-    lines.map(t => { const ref = t.split(' ')[0]; return el('a', { class: 'row' + (ref === id ? ' on' : ''), href: `#/tickets/${ref}${parts()[2] === 'all' ? '/all' : ''}` }, t.split(' — ')[0], el('div', { class: 'sub' }, t.split(' — ').slice(1).join(' — '))); }),
-    lines.length ? null : el('div', { class: 'empty' }, 'No open tickets.'));
+  const all = parts()[2] === 'all', rows = await api('tickets' + (all ? '?all=1' : ''));
+  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: `#/tickets/${id || ''}/${all ? '' : 'all'}` }, all ? 'Hide closed' : 'Show closed'), el('span', { class: 'muted', style: 'margin-left:auto;font-size:12px' }, `${rows.length} ${all ? 'tickets' : 'open'}`)),
+    rows.map(t => ticketRow(t, t.ref === id, `#/tickets/${t.ref}${all ? '/all' : ''}`)),
+    rows.length ? null : el('div', { class: 'empty' }, 'No open tickets.'));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Tickets'), el('div', { class: 'meta' }, 'Tasks, epics and issues. Where each one is at, at a glance.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
   if (!id) return detail.append(el('div', { class: 'muted' }, 'Pick a ticket.'));
-  const view = el('pre', {});
-  const load = async () => { const t = await api('ticket/' + id); if (view.dataset.t !== t.text) { view.dataset.t = t.text; view.replaceChildren(linkify(t.text)); } };
-  detail.append(el('div', { class: 'card' }, view)); await load(); every(load, 4000);
+  let seen = '';
+  const load = async () => { const t = await api('ticket/' + id), j = JSON.stringify(t); if (j !== seen) { seen = j; detail.replaceChildren(renderTicket(t)); } };
+  await load(); every(load, 4000);
 }
 
 // ── knowledge base ──
 let kbQuery = '', kbTags = [];
 async function viewKb(slug) {
-  const allTags = (await tool('tags_list')).filter(t => /kb_article|conversation/.test(t.on_types));
-  const found = await tool('search', { query: kbQuery || undefined, tags: kbTags.length ? kbTags : undefined, limit: 30 });
+  const allTags = await tool('tags_list', { scope: 'kb' });
+  const KB_LIMIT = 200;   // the chip count is the full tag count; lists past this are cut and say so below
+  const found = await tool('search', { query: kbQuery || undefined, tags: kbTags.length ? kbTags : undefined, limit: KB_LIMIT });
   const q = el('input', { value: kbQuery, placeholder: 'Search articles and past conversations', onkeydown: e => { if (e.key === 'Enter') { kbQuery = q.value.trim(); route(); } } });
   const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, q, el('a', { href: '#/kb/new' }, el('button', { class: 'primary' }, 'New'))),
     allTags.length ? el('div', { class: 'bar' }, el('div', { class: 'chips' }, allTags.map(t => el('span', { class: 'chip' + (kbTags.includes(t.tag) ? ' on' : ''), onclick: () => { kbTags = kbTags.includes(t.tag) ? kbTags.filter(x => x !== t.tag) : [...kbTags, t.tag]; route(); } }, `${t.tag} ${t.uses}`)))) : null,
@@ -399,7 +789,8 @@ async function viewKb(slug) {
     (found.conversations || []).length ? el('h2', { style: 'margin:14px 16px 6px' }, 'Conversations') : null,
     (found.conversations || []).map(c => el('a', { class: 'row', href: '#/conversations/' + c.ref }, c.title, el('div', { class: 'sub' }, `${c.ref} · ${c.kind} · ${c.members.join(' ')}`), c.summary ? el('div', { class: 'sub' }, c.summary) : null)),
     (found.messages || []).map(m => el('a', { class: 'row', href: '#/conversations/' + m.ref }, el('span', { class: 'sub' }, `${m.ref} · ${m.author} · ${m.at}`), el('div', {}, m.snippet))),
-    (found.articles || []).length + (found.conversations || []).length ? null : el('div', { class: 'empty' }, kbQuery || kbTags.length ? 'Nothing matches.' : 'The knowledge base is empty.'));
+    (found.articles || []).length + (found.conversations || []).length ? null : el('div', { class: 'empty' }, kbQuery || kbTags.length ? 'Nothing matches.' : 'The knowledge base is empty.'),
+    (found.articles || []).length >= KB_LIMIT || (found.conversations || []).length >= KB_LIMIT ? el('div', { class: 'empty' }, `Only the first ${KB_LIMIT} articles and ${KB_LIMIT} conversations are listed.`) : null);
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Knowledge base'), el('div', { class: 'meta' }, 'Short tagged articles holding company and project state, in place of private agent memory.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
   const editor = (a) => {
@@ -422,7 +813,7 @@ async function viewKb(slug) {
       a.related.length ? el('div', { class: 'muted', style: 'margin-top:12px' }, 'Related: ', linkify(a.related.join('; '))) : null,
       el('div', { class: 'actions' }, el('a', { href: `#/kb/${slug}/edit` }, el('button', {}, 'Edit')),
         act('Archive', async () => { if (!confirm('Archive this article? It stops appearing in search.')) return ''; await tool('kb_archive', { slug }); location.hash = '#/kb'; return 'Archived'; }, ''))),
-      el('h2', {}, 'History'), el('div', { class: 'card' }, history.map(v => el('div', {}, `v${v.version} · ${v.author} · ${when(v.created_at)}${v.note ? ' · ' + v.note : ''}`))));
+      el('h2', {}, 'History'), el('div', { class: 'card' }, history.map(v => el('div', {}, linkify(`v${v.version} · ${v.author} · ${when(v.created_at)}${v.note ? ' · ' + v.note : ''}`)))));
   } else detail.append(el('div', { class: 'muted' }, 'Pick an article, search, or write a new one.'));
 }
 
@@ -440,7 +831,9 @@ async function runtimePicker(accountName, modelName, fallback) {
     const models = a && a.usage ? a.usage.models : [];
     options.replaceChildren(...models.map(m => el('option', { value: m.id }, m.name || m.id)));
     // with another account picked, an inherited model no longer applies: the default is that account's own
-    const dflt = chosen ? { model: (chosen.usage && chosen.usage.default_model) || null, source: `${chosen.name}'s own default` } : { model: fallback.model, source: fallback.model_source };
+    // (the server works that out, by the same rules a session starts by: person, then role, then host, then the account's default)
+    const via = chosen && fallback.by_account && fallback.by_account[chosen.name];
+    const dflt = chosen ? (via ? { model: via.model, source: via.model_source } : { model: (chosen.usage && chosen.usage.default_model) || null, source: `${chosen.name}'s own default` }) : { model: fallback.model, source: fallback.model_source };
     model.placeholder = `Default: ${dflt.model || 'chosen by the account'} (${dflt.source})`;
     says.textContent = `Will run in ${runs(a) || 'Claude Code'} on ${a ? a.name : 'the default account'}, model ${model.value.trim() || dflt.model || 'chosen by the account when it starts'}.`;
   };
@@ -520,7 +913,7 @@ async function viewRoles(slug, sub) {
 
   const isNew = slug === 'new', p = positions.find(x => x.slug === slug) || { slug: '', title: '', description: '', role_prompt: '', kind: 'standing', model: '', account: '', reports_to: '', can_manage: false, occupants: [], context: [], past: 0 };
   if (!isNew && !p.slug) return detail.append(el('div', { class: 'err' }, 'No such role.'));
-  const rt = await runtimePicker(p.account, p.model, isNew ? { account: (await api('accounts')).default, account_source: 'the default account', model: null, model_source: "the account's own default" } : { ...p.resolved, ...(p.account ? { account: (await api('accounts')).default, account_source: 'the default account' } : {}), ...(p.model ? { model: null, model_source: "the account's own default" } : {}) });
+  const rt = await runtimePicker(p.account, p.model, isNew ? { account: (await api('accounts')).default, account_source: 'the default account', model: null, model_source: "the account's own default" } : { ...p.resolved, by_account: p.by_account, ...(p.account ? { account: (await api('accounts')).default, account_source: 'the default account' } : {}), ...(p.model ? { model: null, model_source: "the account's own default" } : {}) });
   const f = {
     slug: el('input', { value: p.slug, disabled: !isNew, placeholder: 'short-id' }), title: el('input', { value: p.title }),
     kind: el('select', {}, [['standing', 'Standing role (persistent)'], ['worker', 'Worker pool (temporary agents per task)']].map(([k, label]) => el('option', { value: k, selected: p.kind === k }, label))),
