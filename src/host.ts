@@ -17,6 +17,8 @@ import type { Ctx } from './tools.ts';
 
 const inside = (root: string, p: string) => { const r = relative(resolve(root), resolve(p)); return !r.startsWith('..') && !isAbsolute(r); };
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+/** Codex workers' shell commands may use the network unless HARNESS_CODEX_NETWORK=off. */
+const CODEX_NETWORK = process.env.HARNESS_CODEX_NETWORK !== 'off';
 
 /** PreToolUse: refuse run_in_background (Bash, Agent, ...). A background task can outlive the turn; the host then closes
  *  the input stream and every later tool call fails "Stream closed" (T-23). */
@@ -787,6 +789,8 @@ export class Host {
     const { env } = accountEnv(account);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     Object.assign(env, { HARNESS_HOME: DATA_DIR, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
+    // the sandbox cannot write the user's npm cache; give npm one inside the worker's home
+    env.npm_config_cache ??= join(home, '.npm-cache');
     const srv = new CodexServer({ env, config: [
       `mcp_servers.harness.command=${toml(process.execPath)}`,
       `mcp_servers.harness.args=${toml(['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'])}`,
@@ -795,6 +799,8 @@ export class Host {
       'mcp_servers.harness.startup_timeout_sec=60',
       // the sandbox that confines shell commands to the session's directories; on Windows the variant that needs no administrator setup
       ...(process.platform === 'win32' ? [`windows.sandbox=${toml(process.env.HARNESS_CODEX_WINDOWS_SANDBOX ?? 'unelevated')}`] : []),
+      // network for shell commands (package installs, docs, browsers); HARNESS_CODEX_NETWORK=off turns it off
+      `sandbox_workspace_write.network_access=${CODEX_NETWORK}`,
     ] });
     let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false, limited: Outcome['limited'];
     let aborted = false, completed = false, succeeded = false;
@@ -880,7 +886,7 @@ export class Host {
       if (thread?.path) this.codexPaths.set(threadId, thread.path);
       const extra = this.writable(s).slice(1);
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }],
-        ...(extra.length ? { sandboxPolicy: { type: 'workspaceWrite', writableRoots: extra, networkAccess: false } } : {}) })).turn.id;
+        ...(extra.length ? { sandboxPolicy: { type: 'workspaceWrite', writableRoots: extra, networkAccess: CODEX_NETWORK } } : {}) })).turn.id;
       await done;
     } catch (e) {
       error ??= (e as Error).message;
