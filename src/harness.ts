@@ -1603,10 +1603,16 @@ export class Harness {
   }
 
   /** The target of a switch or handover: an account (by name) and a model ("default" = the account's own default). */
-  private target(model?: string, account?: string): { model?: string | null; account_id?: number; provider: 'claude' | 'codex'; described: string } {
+  private target(model?: string, account?: string): { model?: string | null; account_id?: number; provider?: 'claude' | 'codex'; described: string } {
     const acct = account ? this.account(account) : undefined;
     const m = model === undefined ? undefined : model === '' || model === 'default' ? null : model;
-    const provider = acct?.provider ?? (m && /^(gpt|o\d|codex)/i.test(m) ? 'codex' : 'claude');
+    // Catalogued IDs need not follow a naming convention. Unknown IDs are not evidence of a provider.
+    const reported = m ? [...new Set(this.accounts().filter(a => this.accountView(a).usage?.models.some(x => x.id === m)).map(a => a.provider))] : [];
+    const known = reported.length > 1 ? undefined : reported.length === 1 ? reported[0] : m && /^(claude|opus|sonnet|haiku|fable)/i.test(m) ? 'claude'
+      : m && /^(gpt|o\d|codex)/i.test(m) ? 'codex' : undefined;
+    if (acct && known && acct.provider !== known) fail(`${m} is not a ${acct.provider} model.`);
+    if (m && !acct && !known) fail(`The provider for ${m} is unknown; name an account explicitly.`);
+    const provider = acct?.provider ?? known;
     return { ...(m !== undefined ? { model: m } : {}), ...(acct ? { account_id: acct.id } : {}), provider,
       described: [m === null ? 'the account default model' : m, acct ? `on ${acct.name}` : ''].filter(Boolean).join(' ') || 'the same model' };
   }
@@ -1623,7 +1629,7 @@ export class Harness {
     if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can switch.`);
     if (opts.model === undefined && !opts.account) fail('Name a model, an account, or both.');
     const t = this.target(opts.model, opts.account);
-    if (opts.model && !opts.account && s.runtime && t.provider !== s.runtime) fail(`${opts.model} is not a ${s.runtime} model. To move S-${s.id} to ${t.provider}, name a ${t.provider} account too.`);
+    if (opts.model && !opts.account && s.runtime && t.provider && t.provider !== s.runtime) fail(`${opts.model} is not a ${s.runtime} model. To move S-${s.id} to ${t.provider}, name a ${t.provider} account too.`);
     const st = this.switchState(s);
     st.pending = { ...(t.model !== undefined ? { model: t.model } : {}), ...(t.account_id ? { account_id: t.account_id } : {}), by, at: now() };
     this.setSwitchState(s.id, st);
@@ -1643,6 +1649,7 @@ export class Harness {
     this.mayDirect(by, s);
     if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can hand over.`);
     const t = this.target(opts.model, opts.account), me = this.staff(by), who = this.staff(s.staff_id);
+    if (opts.model && !opts.account && s.runtime && t.provider && t.provider !== s.runtime) fail(`${opts.model} is not a ${s.runtime} model. To move S-${s.id} to ${t.provider}, name a ${t.provider} account too.`);
     const st = this.switchState(s);
     st.handover = { ...(t.model !== undefined ? { model: t.model } : {}), ...(t.account_id ? { account_id: t.account_id } : {}), by, ...(opts.note ? { note: opts.note } : {}) };
     this.setSwitchState(s.id, st);
