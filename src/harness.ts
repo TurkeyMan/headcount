@@ -1617,6 +1617,13 @@ export class Harness {
       described: [m === null ? 'the account default model' : m, acct ? `on ${acct.name}` : ''].filter(Boolean).join(' ') || 'the same model' };
   }
 
+  /** Fixed settings of a source that ran, or the effective defaults of one still awaiting its first turn. */
+  private sourceExecution(s: Session) {
+    if (s.runtime) return { runtime: s.runtime, model: s.model, account_id: s.account_id };
+    const rt = this.runtimeFor(this.staff(s.staff_id), s.position_id ? this.position(s.position_id) : undefined);
+    return { runtime: rt.provider, model: rt.model, account_id: (rt.account ?? this.defaultAccount())?.id ?? null };
+  }
+
   /**
    * Change the model (and optionally the account) a session runs on, keeping its whole history. Applied by the host when the
    * session's next turn starts, so a turn in progress is never cut. Within one runtime the session resumes as it was on the new
@@ -1629,7 +1636,8 @@ export class Harness {
     if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can switch.`);
     if (opts.model === undefined && !opts.account) fail('Name a model, an account, or both.');
     const t = this.target(opts.model, opts.account);
-    if (opts.model && !opts.account && s.runtime && t.provider && t.provider !== s.runtime) fail(`${opts.model} is not a ${s.runtime} model. To move S-${s.id} to ${t.provider}, name a ${t.provider} account too.`);
+    const runtime = this.sourceExecution(s).runtime;
+    if (opts.model && !opts.account && t.provider && t.provider !== runtime) fail(`${opts.model} is not a ${runtime} model. To move S-${s.id} to ${t.provider}, name a ${t.provider} account too.`);
     const st = this.switchState(s);
     st.pending = { ...(t.model !== undefined ? { model: t.model } : {}), ...(t.account_id ? { account_id: t.account_id } : {}), by, at: now() };
     this.setSwitchState(s.id, st);
@@ -1649,7 +1657,8 @@ export class Harness {
     this.mayDirect(by, s);
     if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can hand over.`);
     const t = this.target(opts.model, opts.account), me = this.staff(by), who = this.staff(s.staff_id);
-    if (opts.model && !opts.account && s.runtime && t.provider && t.provider !== s.runtime) fail(`${opts.model} is not a ${s.runtime} model. To move S-${s.id} to ${t.provider}, name a ${t.provider} account too.`);
+    const runtime = this.sourceExecution(s).runtime;
+    if (opts.model && !opts.account && t.provider && t.provider !== runtime) fail(`${opts.model} is not a ${runtime} model. To move S-${s.id} to ${t.provider}, name a ${t.provider} account too.`);
     const st = this.switchState(s);
     st.handover = { ...(t.model !== undefined ? { model: t.model } : {}), ...(t.account_id ? { account_id: t.account_id } : {}), by, ...(opts.note ? { note: opts.note } : {}) };
     this.setSwitchState(s.id, st);
@@ -1668,13 +1677,14 @@ export class Harness {
     const s = this.session(sessionId), me = this.staff(s.staff_id), st = this.switchState(s);
     if (st.to_session) fail(`S-${s.id} already handed over to S-${st.to_session}.`);
     if (brief.trim().length < 80) fail('The brief is too short to work from. Cover where things stand, decisions and why, next steps, and the files and chats involved.');
-    const ho = st.handover;
+    const ho = st.handover, execution = this.sourceExecution(s);
     const next: SwitchState = { from_session: s.id, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), by: ho.by, at: now() } } : {}) };
     const prompt = `${HANDOVER_INTRO.replaceAll('S-0', `S-${s.id}`)}\n\n${brief.trim()}${s.prompt ? `\n\n[Waiting for you when the handover happened]\n${s.prompt}` : ''}`;
     let to = 0;
     this.db.tx(() => {
-      to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), now(), now());
+      // A fresh native session inherits the source's fixed execution settings, not today's staff/role defaults.
+      to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, now(), now());
       this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
       // a session that is not mid-turn has no turn end to close it: close it now
       if (s.status !== 'running') this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);

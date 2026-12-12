@@ -527,8 +527,13 @@ export class Host {
     h.db.run(`UPDATE sessions SET status='running', prompt=NULL, prompt_convs='[]', pause_now=0, home_dir=?, updated_at=? WHERE id=?`, home, now(), sessionId);
     // Account, runtime and model are fixed when a session first runs: its transcript lives with that sign-in, so a resume must use the same one.
     if (firstRun) {
-      const rt = h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined), account = rt.account ?? h.defaultAccount();
-      h.db.run('UPDATE sessions SET model=?, account_id=?, runtime=?, token=? WHERE id=?', rt.model, account?.id ?? null, rt.provider, randomBytes(24).toString('hex'), sessionId);
+      if (h.switchState(s).from_session !== undefined && s.runtime) {
+        // Handover starts fresh natively, but inherits the source's execution settings before explicit target options apply.
+        h.db.run('UPDATE sessions SET token=? WHERE id=?', randomBytes(24).toString('hex'), sessionId);
+      } else {
+        const rt = h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined), account = rt.account ?? h.defaultAccount();
+        h.db.run('UPDATE sessions SET model=?, account_id=?, runtime=?, token=? WHERE id=?', rt.model, account?.id ?? null, rt.provider, randomBytes(24).toString('hex'), sessionId);
+      }
       h.emit({ type: 'session.started', entity: ['session', sessionId], actor: me.id, summary: `S-${sessionId} started for @${me.handle}${s.ticket_id ? ` on T-${s.ticket_id}` : ''}` });
     }
     s = h.session(sessionId);
