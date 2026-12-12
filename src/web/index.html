@@ -139,6 +139,8 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
 /* Session tab: picker (cost, status) and info stay pinned while the transcript scrolls in .body. Negative margins cancel .body's padding; top matches the 18px padding-top because sticky offsets are measured inside the padding. */
 .composer.typein .stack { display: flex; flex-direction: column; gap: 4px; max-width: 220px; font-size: 12px; } .composer[hidden] { display: none; }
 .sesshead { position: sticky; top: -18px; z-index: 1; margin: -18px -24px 16px; padding: 12px 24px 10px; background: var(--bg); border-bottom: 1px solid var(--line); }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; vertical-align: middle; }
+.seg button { border: 0; border-radius: 0; padding: 3px 10px; background: transparent; } .seg button.on { background: var(--soft); font-weight: 600; }
 .log .entry { border-left: 3px solid var(--line); padding: 2px 0 2px 12px; margin-bottom: 10px; max-width: 900px; }
 .log .entry .k { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .entry.PROMPT, .entry.STEER { border-color: #6c8fb5; } .entry.STEER { border-left-style: dashed; } .entry.TOOL { border-color: var(--accent); } .entry.USES { border-color: var(--warn); } .entry.THINKS .text { font-style: italic; }
@@ -662,16 +664,56 @@ async function viewStaff(handle, tab) {
       d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · $${s.cost_usd}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
     const info = el('div', { class: 'muted', style: 'margin-top:8px' });
     const KIND = { PROMPT: 'received', STEER: 'received while working', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
+    // T-7: the activity log (the harness's short notes) or the full record (every message, call and result, across runtimes)
+    let view = 'log';
+    const views = el('span', { class: 'seg', style: 'margin-left:10px' }, [['log', 'Activity'], ['record', 'Full record']].map(([v, label]) =>
+      el('button', { 'data-v': v, class: v === view ? 'on' : '', onclick: () => { view = v; count = -1; views.querySelectorAll('button').forEach(b => b.className = b.dataset.v === view ? 'on' : ''); load(); } }, label)));
+    const RKIND = { text: r => r === 'user' ? 'received' : 'said', call: () => 'called', result: () => 'result' };
+    const mb = n => n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' kB';
     async function load() {
-      const s = d.sessions.find(x => x.id === current), entries = await api(`session/${current}/log?tail=400`);
+      const s = d.sessions.find(x => x.id === current), sw = s.switching || {};
       info.replaceChildren(spendChip(s.spend, 'session'), ' A session is the agent\'s private working context; nobody else reads it. ',
-        `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '', s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '');
-      if (entries.length === count) return; count = entries.length;
+        `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
+        s.record_bytes ? `Record ${mb(s.record_bytes)}. ` : '', sw.from ? `Took over from ${sw.from}. ` : '', sw.to ? `Handed over to ${sw.to}. ` : '',
+        sw.pending ? el('b', {}, `Switches to ${sw.pending.model || (sw.pending.model === null ? 'the default model' : s.model || 'the same model')}${sw.pending.account ? ' on ' + sw.pending.account : ''} at its next turn. `) : '',
+        sw.handover ? el('b', {}, 'Handover asked for: waiting for the agent\'s brief. ') : '',
+        s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '');
       const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
-      log.replaceChildren(...entries.map(e => el('div', { class: 'entry ' + e.kind }, el('div', { class: 'k' }, KIND[e.kind] + ' · ' + when(e.at)), el('div', { class: 'text' }, linkify(e.text)))));
-      if (!entries.length) log.append(el('div', { class: 'muted' }, 'Nothing recorded yet.'));
+      if (view === 'record') {
+        const r = await api(`session/${current}/record?tail=400`);
+        if (r.total === count) return; count = r.total;
+        log.replaceChildren(...(r.total > r.entries.length ? [el('div', { class: 'muted' }, `Showing the last ${r.entries.length} of ${r.total} entries.`)] : []),
+          ...r.entries.map(e => el('div', { class: 'entry ' + (e.kind === 'text' ? (e.role === 'user' ? 'PROMPT' : 'THINKS') : e.kind === 'call' ? 'USES' : 'TOOL') },
+            el('div', { class: 'k' }, `#${e.n} ${RKIND[e.kind](e.role)}${e.name ? ' · ' + e.name : ''}`), el('div', { class: 'text' }, e.text.length > 4000 ? e.text.slice(0, 4000) + ` … (${e.text.length - 4000} more characters)` : e.text))));
+        if (!r.total) log.append(el('div', { class: 'muted' }, 'No record for this session yet.'));
+      } else {
+        const entries = await api(`session/${current}/log?tail=400`);
+        if (entries.length === count) return; count = entries.length;
+        log.replaceChildren(...entries.map(e => el('div', { class: 'entry ' + e.kind }, el('div', { class: 'k' }, KIND[e.kind] + ' · ' + when(e.at)), el('div', { class: 'text' }, linkify(e.text)))));
+        if (!entries.length) log.append(el('div', { class: 'muted' }, 'Nothing recorded yet.'));
+      }
       if (atBottom) body.scrollTop = body.scrollHeight;
     }
+    // T-7: move a live session to another model or account, keeping everything (switch) or starting fresh from a brief (hand over)
+    const moveBox = el('details', { style: 'margin-top:8px' });
+    async function buildMove() {
+      const s = d.sessions.find(x => x.id === current);
+      moveBox.hidden = !['running', 'idle', 'queued'].includes(s.status);
+      if (moveBox.hidden) return;
+      const rt = await runtimePicker('', '', { account: s.account, account_source: 'as now', model: s.model, model_source: 'as now' });
+      const msg = el('div', { class: 'muted', style: 'margin-top:6px' });
+      const go = (toolName, extra = {}) => async () => {
+        try { msg.className = 'muted'; msg.textContent = String(await tool(toolName, { session: s.id, ...(rt.account.value ? { account: rt.account.value } : {}), ...(rt.modelValue ? { model: rt.modelValue } : {}), ...extra })); setTimeout(route, 3000); }
+        catch (e) { msg.className = 'err'; msg.textContent = e.message; }
+      };
+      moveBox.replaceChildren(el('summary', {}, 'Change model or account…'),
+        el('div', { style: 'display:flex;gap:8px;margin-top:6px;flex-wrap:wrap' }, rt.account, rt.model), rt.says,
+        el('div', { style: 'margin-top:6px;display:flex;gap:8px;flex-wrap:wrap' },
+          el('button', { onclick: go('session_switch'), title: 'Keeps the whole history. Same runtime: resumes exactly. Claude ↔ Codex: history translated, reasoning left behind. The first turn on the new model reads all of it uncached.' }, 'Switch, keeping full history'),
+          el('button', { onclick: go('session_handover'), title: 'The agent writes a brief; a fresh session starts from it on the new model and can page this one\'s record.' }, 'Hand over to a fresh session')),
+        el('div', { class: 'muted', style: 'font-size:12px;margin-top:4px' }, 'Switch: full fidelity, costs a full uncached read of the context on the new model. Hand over: cheap, starts from the agent\'s brief.'), msg);
+    }
+    picker.addEventListener('change', buildMove); buildMove();
     // Typing into the session: only offered while the picked session is live (the server refuses otherwise anyway).
     const LIVE = ['running', 'idle', 'queued'];
     const box = el('textarea', { placeholder: 'Type into this session: the agent gets it at once, as you speaking (Enter sends, Shift+Enter for a new line)' });
@@ -687,7 +729,7 @@ async function viewStaff(handle, tab) {
     picker.addEventListener('change', showComposer); showComposer();
     // a standing agent can go through several sessions (turn cap, failures, limits): say so, so the newest short one is not taken for all of it
     const earlier = d.sessions.length > 1 ? el('div', { class: 'muted', style: 'margin:4px 0' }, `${d.sessions.length - 1} earlier session${d.sessions.length > 2 ? 's' : ''} for this agent: ${d.sessions.slice(1).map(x => `${x.id} (${x.turns} turns${x.error ? ', ' + x.error.slice(0, 40) : ''})`).join(', ')}. Pick one above to read it.`) : null;
-    body.append(el('div', { class: 'sesshead' }, el('label', { style: 'font-weight:600;margin-right:6px' }, 'Session'), picker, earlier, info), log); main.append(composer); await load(); body.scrollTop = body.scrollHeight; every(load);
+    body.append(el('div', { class: 'sesshead' }, el('label', { style: 'font-weight:600;margin-right:6px' }, 'Session'), picker, views, earlier, info, moveBox), log); main.append(composer); await load(); body.scrollTop = body.scrollHeight; every(load);
   } else if (tab === 'context') {
     const notes = rows => rows.length ? el('dl', {}, rows.map(n => [el('dt', {}, n.key), el('dd', {}, linkify(n.value), el('span', { class: 'muted' }, `  (${n.updated_by}, ${when(n.updated_at)})`))])) : el('div', { class: 'muted' }, 'Nothing pinned.');
     body.append(...[

@@ -10,6 +10,7 @@ import type { EntityRef, Session, Staff, Ticket } from './harness.ts';
 import { buildSystemPrompt } from './host.ts';
 import { callTool } from './tools.ts';
 import { refreshAccounts } from './accounts.ts';
+import { fullHistory, recordSize } from './records.ts';
 import { restOf, waitInputs, waitingOn } from './waiting.ts';
 import type { WaitInputs } from './waiting.ts';
 
@@ -140,11 +141,22 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
         context: { personal: h.ctxList('staff', s.id), positions: seats.map(p => ({ slug: p.slug, title: p.title, notes: h.ctxList('position', p.id) })) },
         system_prompt: s.kind === 'agent' ? buildSystemPrompt(h, current ?? ({ staff_id: s.id, position_id: null, ticket_id: null } as Session)) : null,
         sessions: sessions.map(x => ({ id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
-          ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null, summary: x.summary, error: x.error, home: x.status === 'done' && !x.keep_home ? null : x.home_dir })),
+          ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null, summary: x.summary, error: x.error, home: x.status === 'done' && !x.keep_home ? null : x.home_dir,
+          // T-7: what is waiting to change how it runs, where it came from or went, and how much of it is on record
+          switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,
+            handover: st.handover ? { model: st.handover.model, account: st.handover.account_id ? h.account(st.handover.account_id).name : null } : null,
+            from: st.from_session ? `S-${st.from_session}` : null, to: st.to_session ? `S-${st.to_session}` : null }))(h.switchState(x)),
+          record_bytes: recordSize(x.id) })),
         tickets: h.findTickets({ assignee: s.handle, open_only: true }).map(ticketSummary), owned: h.findTickets({ owner: s.handle, open_only: true }).map(ticketSummary),
       };
     }],
     ['GET', /^\/api\/session\/S?-?(\d+)\/log$/, (m, _b, url) => sessionLog(Number(m[1]), Number(url.searchParams.get('tail') ?? 300))],
+    // T-7: the full record, as one history across runtimes: [{n, kind, role, name, text}], newest last
+    ['GET', /^\/api\/session\/S?-?(\d+)\/record$/, (m, _b, url) => {
+      const all = fullHistory(Number(m[1])), tail = Number(url.searchParams.get('tail') ?? 400);
+      return { total: all.length, entries: all.slice(-tail).map((t, i) => ({ n: all.length - Math.min(tail, all.length) + i + 1, kind: t.kind, role: t.role,
+        name: t.kind === 'text' ? null : t.name, text: t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output })) };
+    }],
     ['GET', /^\/api\/conversations$/, (_m, _b, url) => h.listConversations({ member: url.searchParams.get('mine') === '1' ? meId : undefined, limit: 100 })],
     ['GET', /^\/api\/conversation\/C?-?(\d+)$/, m => ({ ...h.readConversation(Number(m[1]), meId, { limit: 200 }), spend: h.spendOf('conversation', Number(m[1])) })],
     ['GET', /^\/api\/positions$/, () => h.positions().map(p => ({

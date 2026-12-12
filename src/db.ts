@@ -255,6 +255,7 @@ export class DB {
     this.ensureColumn('sessions', 'pause_now', 'INTEGER NOT NULL DEFAULT 0');   // T-43: a "Pause now" the host has yet to carry out (stop the running turn)
     this.ensureColumn('items', 'reviewer_id', 'INTEGER REFERENCES staff(id)');   // T-36 / D-4: set on a ticket's review check: who reviews it (review_request routes rounds back to them)
     this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
+    this.ensureColumn('sessions', 'switch_json', 'TEXT');   // T-7: a model/account change or handover waiting to be applied, and how the session came to be (JSON)
     // T-57: a database made by an earlier cut of the usage tables lacks these; the archive indexes need them, so they come after
     for (const t of ['usage_samples', 'usage_resets']) {
       this.ensureColumn(t, 'account_name', "TEXT NOT NULL DEFAULT ''");

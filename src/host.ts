@@ -9,7 +9,8 @@ import { DATA_DIR, now } from './db.ts';
 import { Harness, HarnessError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
 import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
-import type { Account, Position, Session, Spend, Staff } from './harness.ts';
+import type { Account, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
+import { RECORD_DORMANT_MS, appendClaude, captureSession, claudeStore, codexItems, compressRecord, dormantRecords, history, recordMark, toClaudeEntries, toCodexItems } from './records.ts';
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
@@ -315,6 +316,7 @@ export class Host {
     }
     for (const dir of [...this.leftovers.keys()]) this.removeHome(dir);
     this.sweep();
+    this.compressRecords();
     this.nudge();
     if (Date.now() >= this.clockDue) {
       this.h.db.tx(() => { for (const e of clockScan(this.h)) this.h.emit(e); });
@@ -354,6 +356,83 @@ export class Host {
     if (s.account_id) return this.h.account(s.account_id);
     const me = this.h.staff(s.staff_id);
     return this.h.runtimeFor(me, s.position_id ? this.h.position(s.position_id) : undefined).account ?? this.h.defaultAccount() ?? null;
+  }
+
+  // ───────────────────────── session records and switching (T-7) ─────────────────────────
+
+  /** Rollout files of Codex threads, as the app-server reported them. */
+  private codexPaths = new Map<string, string>();
+
+  /** The profile directory a session's account signs in from (undefined: the machine's own). */
+  private profileDir(s: Session): string | undefined {
+    const a = s.account_id ? this.h.account(s.account_id) : null;
+    return a?.kind === 'config_dir' ? a.value : undefined;
+  }
+
+  /**
+   * Make sure the record holds the session's current native segment: sessions that ran before records existed are imported from
+   * the runtime's own copy, Codex rollouts are brought up to date. Bookkeeping: a failure is logged, never fatal.
+   */
+  captureRecord(s: Session) {
+    const nid = s.sdk_session_id;
+    if (!nid) return;
+    try {
+      const { file } = captureSession(s, this.profileDir(s), this.codexPaths.get(nid));
+      if (file) this.codexPaths.set(nid, file);
+    } catch (e) { this.opts.log(`[S-${s.id}] could not update its record: ${(e as Error).message}`); }
+  }
+
+  /**
+   * Apply a pending model/account change before a turn. Same runtime: the session resumes on the new model with its history as
+   * it is (Claude resumes from the record, so another account works too; Codex on another account gets a new thread seeded with
+   * the recorded items, minus reasoning that only the old account can read). Other runtime: the visible history is translated
+   * into a new native session. Returns a note for the agent, or nothing if there was nothing to apply.
+   */
+  private async applySwitch(s: Session, home: string, me: Staff): Promise<string | undefined> {
+    const h = this.h, st = h.switchState(s), p = st.pending;
+    if (!p) return;
+    const fromRt = s.runtime ?? 'claude', fromAcct = s.account_id ? h.account(s.account_id) : null;
+    const acct = p.account_id ? h.account(p.account_id) : fromAcct ?? h.defaultAccount() ?? null;
+    const toRt = acct?.provider ?? fromRt;
+    const model = p.model !== undefined ? p.model : toRt === fromRt ? s.model : null;
+    const nid = s.sdk_session_id;
+    const say = (rt: string, m: string | null, a: Account | null) => `${m ?? 'its default model'} (${rt}${a ? `, account ${a.name}` : ''})`;
+    const set = (cols: Record<string, string | number | null>, extra: Partial<SwitchState> = {}) => {
+      const keys = Object.keys(cols);
+      h.db.run(`UPDATE sessions SET ${keys.map(k => `${k}=?`).join(', ')} WHERE id=?`, ...keys.map(k => cols[k]), s.id);
+      h.setSwitchState(s.id, { ...st, pending: undefined, ...extra });
+    };
+    if (!nid && !st.seed) {   // nothing has run natively yet: just run on the target from the start
+      set({ model, account_id: acct?.id ?? null, runtime: toRt });
+      return;
+    }
+    if (nid) this.captureRecord(s);
+    const from = say(fromRt, s.model, fromAcct), to = say(toRt, model, acct);
+    let note: string, mode: string;
+    if (!nid) {   // a seeded Codex thread not started yet: re-aim it
+      if (toRt !== 'codex') throw new Error('this session is waiting to start on Codex from a seed; switch it after its first turn there');
+      set({ model, account_id: acct?.id ?? null });
+      note = `[Your session now runs on ${to}.]`; mode = 'retarget';
+    } else if (toRt === fromRt) {
+      if (toRt === 'codex' && acct?.id !== s.account_id) set({ model, account_id: acct?.id ?? null, sdk_session_id: null }, { seed: { from_nid: nid, mode: 'raw' } });
+      else set({ model, account_id: acct?.id ?? null });
+      note = `[Your session was moved from ${from} to ${to}. Your full history came with it.]`; mode = 'resume';
+    } else {
+      const hist = history(s.id, nid);
+      if (!hist.length) throw new Error(`the record holds no history for ${fromRt} session ${nid}`);
+      if (toRt === 'claude') {
+        const { nid: fresh, entries } = toClaudeEntries(hist, { cwd: home, model });
+        appendClaude(s.id, fresh, entries);
+        set({ runtime: 'claude', model, account_id: acct?.id ?? null, sdk_session_id: fresh, usage_mark: null });
+      } else set({ runtime: 'codex', model, account_id: acct?.id ?? null, sdk_session_id: null, usage_mark: null }, { seed: { from_nid: nid, mode: 'translated' } });
+      note = `[Your session was moved from ${from} to ${to}. Your earlier history was carried over as text: past tool calls and results are written out, your earlier reasoning did not carry over, and your tools may be named differently now. Check the state of anything you were in the middle of before carrying on.]`;
+      mode = 'translated';
+    }
+    recordMark(s.id, { type: 'switch', mode, from: { runtime: fromRt, model: s.model, account: fromAcct?.name ?? null, nid }, to: { runtime: toRt, model, account: acct?.name ?? null }, by: p.by });
+    h.emit({ type: 'session.switched', entity: ['session', s.id], actor: p.by, notify: h.managersOf(me).map(m => m.id).filter(id => id !== p.by),
+      summary: `S-${s.id} (@${me.handle}) moved from ${from} to ${to}${mode === 'translated' ? ' (history translated)' : ''}` });
+    this.transcript(s.id, `SWITCHED ${from} → ${to} (${mode})`);
+    return note;
   }
 
   /** Is this account paused for a usage limit? A pause whose time has passed is lifted here, once. */
@@ -430,7 +509,9 @@ export class Host {
     const given = s.prompt;   // as queued, before the starting points below are added (they are added again on a fresh start)
     let prompt = given ?? 'Continue.';
     // A new ticket session starts with what the organisation already knows about the subject, so the first move is to read and ask, not to explore.
-    if (!s.sdk_session_id && s.ticket_id) {
+    // never run before (a session gets its token on its first turn); a session switched to Codex has no thread yet but has run
+    const firstRun = !h.db.get<{ token: string | null }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
+    if (firstRun && s.ticket_id) {
       const t = h.ticket(s.ticket_id), known = h.whoKnows(`${t.title} ${h.tagsOf('ticket', t.id).join(' ')}`, me.id, 3);
       const lines = [
         known.already_written.length ? `Articles: ${known.already_written.join('; ')}` : '',
@@ -445,10 +526,22 @@ export class Host {
     this.turnConvs.set(sessionId, new Set(startConvs));
     h.db.run(`UPDATE sessions SET status='running', prompt=NULL, prompt_convs='[]', pause_now=0, home_dir=?, updated_at=? WHERE id=?`, home, now(), sessionId);
     // Account, runtime and model are fixed when a session first runs: its transcript lives with that sign-in, so a resume must use the same one.
-    if (!s.sdk_session_id) {
+    if (firstRun) {
       const rt = h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined), account = rt.account ?? h.defaultAccount();
       h.db.run('UPDATE sessions SET model=?, account_id=?, runtime=?, token=? WHERE id=?', rt.model, account?.id ?? null, rt.provider, randomBytes(24).toString('hex'), sessionId);
       h.emit({ type: 'session.started', entity: ['session', sessionId], actor: me.id, summary: `S-${sessionId} started for @${me.handle}${s.ticket_id ? ` on T-${s.ticket_id}` : ''}` });
+    }
+    s = h.session(sessionId);
+    // T-7: a model or account change waiting for this turn (or a handover's target, on a successor's first turn)
+    try {
+      const note = await this.applySwitch(s, home, me);
+      if (note) prompt = `${note}\n\n${prompt}`;
+    } catch (e) {
+      this.opts.log(`${tag} could not switch: ${(e as Error).message}`);
+      this.transcript(sessionId, `SWITCH FAILED ${(e as Error).message}`);
+      h.setSwitchState(sessionId, { ...h.switchState(h.session(sessionId)), pending: undefined });
+      h.emit({ type: 'session.switch_failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: h.managersOf(me).map(m => m.id),
+        summary: `S-${sessionId} (@${me.handle}) could not switch and carries on as it was: ${(e as Error).message}` });
     }
     s = h.session(sessionId);
     const account = s.account_id ? h.account(s.account_id) : null;
@@ -603,6 +696,7 @@ export class Host {
     let error = envError, totals: Totals | undefined;
     try {
       if (error) throw new Error(error);
+      this.captureRecord(s);   // T-7: a session from before records existed is imported first, so it resumes from the record whole
       const run = query({
         prompt: input(),
         options: {
@@ -618,12 +712,17 @@ export class Host {
           model: s.model ?? process.env.HARNESS_MODEL ?? undefined,
           env,
           resume: s.sdk_session_id ?? undefined,
+          // T-7: the harness's record is the transcript's durable copy: every entry is mirrored into it, and a resume is served from it
+          sessionStore: claudeStore(sessionId) as never,
           abortController: ac,
           extraArgs: { 'replay-user-messages': null },
         },
       });
       for await (const m of run) {
-        if (m.type === 'system' && m.subtype === 'init') h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', m.session_id, m.model ?? null, sessionId);   // record the model actually in use
+        if (m.type === 'system' && m.subtype === 'init') {
+          h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', m.session_id, m.model ?? null, sessionId);   // record the model actually in use
+          if (m.session_id !== s.sdk_session_id) try { recordMark(sessionId, { type: 'segment', runtime: 'claude', nid: m.session_id, model: m.model ?? s.model }); } catch { /* bookkeeping */ }
+        }
         else if (m.type === 'user' && 'isReplay' in m && m.isReplay) { if (typeof m.message.content === 'string') { unread = Math.max(0, unread - 1); replayed.add(m.uuid); } }
         else if (m.type === 'rate_limit_event') {
           if (m.rate_limit_info.status === 'rejected') rejected = m.rate_limit_info;
@@ -730,13 +829,41 @@ export class Host {
     try {
       await srv.init();
       const common = { cwd: home, approvalPolicy: 'never', sandbox: 'workspace-write', developerInstructions: buildSystemPrompt(h, s), model: s.model ?? process.env.HARNESS_CODEX_MODEL ?? undefined };
-      if (threadId) await srv.request('thread/resume', { threadId, excludeTurns: true, ...common });
-      else {
+      const start = async () => {
         // without a model named, take the account's own default: the profile's configured model may not be one this sign-in can use
         if (!common.model) common.model = ((await srv.request('model/list', {}).catch(() => ({ data: [] }))).data as { id: string; isDefault?: boolean }[]).find(m => m.isDefault)?.id;
-        threadId = (await srv.request('thread/start', common)).thread.id;
+        const t = (await srv.request('thread/start', common)).thread;
+        threadId = t.id;
         h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', threadId, common.model ?? null, sessionId);
+        try { recordMark(sessionId, { type: 'segment', runtime: 'codex', nid: threadId, model: common.model ?? null }); } catch { /* bookkeeping */ }
+        return t;
+      };
+      // T-7: history for a new thread, from the record. Responses API items, in batches.
+      const inject = async (items: unknown[]) => { for (let i = 0; i < items.length; i += 100) await srv.request('thread/inject_items', { threadId, items: items.slice(i, i + 100) }, 60_000); };
+      let thread: { path?: string | null };
+      if (threadId) {
+        this.captureRecord(s);
+        try { thread = (await srv.request('thread/resume', { threadId, excludeTurns: true, ...common })).thread; }
+        catch (e) {
+          // Codex no longer has the thread: carry on in a new one holding the recorded history
+          const lost = threadId, items = codexItems(sessionId, lost, { strip: true });
+          if (!/not found|no rollout|unknown thread|does not exist|no such/i.test((e as Error).message) || !items.length) throw e;
+          this.opts.log(`${tag} Codex no longer has thread ${lost}; restoring it from the record (${items.length} items)`);
+          thread = await start();
+          await inject(items);
+          recordMark(sessionId, { type: 'restore', from_nid: lost, items: items.length });
+        }
+      } else {
+        thread = await start();
+        const seed = h.switchState(s).seed;
+        if (seed) {
+          const items = seed.mode === 'raw' ? codexItems(sessionId, seed.from_nid, { strip: true, reasoning: false }) : toCodexItems(history(sessionId, seed.from_nid));
+          await inject(items);
+          h.setSwitchState(sessionId, { ...h.switchState(h.session(sessionId)), seed: undefined });
+          this.transcript(sessionId, `SEEDED the new thread with ${items.length} item(s) of history (${seed.mode})`);
+        }
       }
+      if (thread?.path) this.codexPaths.set(threadId, thread.path);
       const extra = this.writable(s).slice(1);
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }],
         ...(extra.length ? { sandboxPolicy: { type: 'workspaceWrite', writableRoots: extra, networkAccess: false } } : {}) })).turn.id;
@@ -748,6 +875,7 @@ export class Host {
       srv.kill();
       await Promise.race([srv.exited, new Promise(r => setTimeout(r, 5000))]);   // let it release the home directory before anything cleans up
       await Promise.all(pending);   // an acceptance racing completion/abort must be accounted for before returning
+      if (threadId) this.captureRecord(h.session(sessionId));   // T-7: the turn's rollout lines into the record
     }
     if (aborted) { error = 'aborted by host'; limited = undefined; }   // a late failed completion must not replace the host stop
     const accepted = steers.filter(x => x.accepted), answered = succeeded && !error;
@@ -785,6 +913,24 @@ export class Host {
         if (step) this.opts.log(`[S-${x.id}] ${step === 'nudged' ? 'nudged for a rest note' : 'silent after a nudge: owner told'} (T-${x.work_ticket})`);
       } catch (e) { this.opts.log(`[S-${x.id}] nudge failed: ${e}`); }
     }
+  }
+
+  /**
+   * T-7: compress session records that have gone dormant (nothing written for RECORD_DORMANT_MS), at most once an hour. Never a
+   * session mid-turn. The host is the only writer of a live record and this runs in one synchronous step, so nothing appends
+   * while a record is being compressed; a session that wakes later writes a new plain part, folded in by a later sweep.
+   */
+  private compressDue = Date.now() + 5 * 60_000;   // not in the first minutes after a start, while sessions resume
+  private compressRecords() {
+    if (Date.now() < this.compressDue) return;
+    this.compressDue = Date.now() + 60 * 60_000;
+    let n = 0, before = 0, after = 0;
+    for (const id of dormantRecords(RECORD_DORMANT_MS)) {
+      if (this.running.has(id)) continue;
+      try { const r = compressRecord(id); if (r) { n++; before += r.before; after += r.after; } }
+      catch (e) { this.opts.log(`[S-${id}] could not compress its record: ${(e as Error).message}`); }
+    }
+    if (n) this.opts.log(`[host] compressed ${n} dormant session record(s): ${(before / 1e6).toFixed(1)} MB → ${(after / 1e6).toFixed(1)} MB`);
   }
 
   /** T-36 #139: end idle temporary workers and reviewers after IDLE_SWEEP_MS without work (D-4: 24h). Checked at most every 10 minutes. */

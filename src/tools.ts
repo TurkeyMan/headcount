@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
+import { fullHistory, renderHistory } from './records.ts';
 
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
 export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean };
@@ -346,6 +347,31 @@ tool('session_input', 'Humans only: type text straight into an agent\'s live ses
   session: id('e.g. S-4'), text: z.string().min(1),
 }, (c, a) => c.h.sessionInput(c.staffId, parseId(a.session), a.text));
 defs[defs.length - 1].humanOnly = true;
+// T-7: changing how a live session runs, two ways, chosen by how much context must survive
+tool('session_switch', 'Move a live session to another model and/or account, keeping its entire history (expensive, full fidelity). Applied when its next turn starts. Same runtime (Claude to Claude, Codex to Codex): it resumes exactly as it was on the new model. Claude to Codex or back: the visible history (messages, tool calls and results) is translated and reasoning stays behind. Either way the first turn on the new model reads the whole context uncached. For a cheap fresh start from a brief, use session_handover. For humans, the agent\'s managers, or the agent itself.', {
+  session: id('S-n, or an agent handle for its live session'), model: z.string().optional().describe('Model id, or "default" for the account\'s default'), account: z.string().optional().describe('Account name; needed to move to the other runtime'),
+}, (c, a) => c.h.requestSwitch(c.staffId, a.session, a));
+tool('session_handover', 'Ask a live session to hand over to a fresh session of the same agent (cheap, lower fidelity): the agent writes a brief, a new session starts from it on the target model/account (default: the same), and the old one closes. The new session can page the old one\'s record with record_read. Use it to change runtime cheaply, or to shed a long context. For humans, the agent\'s managers, or the agent itself.', {
+  session: id('S-n, or an agent handle for its live session'), model: z.string().optional().describe('Model for the new session, or "default"'), account: z.string().optional().describe('Account for the new session'),
+  note: z.string().optional().describe('Anything the agent should know or cover in its brief'),
+}, (c, a) => c.h.requestHandover(c.staffId, a.session, a));
+tool('handover_give', 'Hand your work over to a fresh session of yourself, with a brief, when asked to (or to start fresh when your context has grown long). A new session starts from the brief on the requested model; this session closes when the turn ends, so stop after calling it. The brief must stand alone: where things stand, decisions and why, what failed, next steps, files/tickets/chats involved, promises and waits.', {
+  brief: z.string().describe('The brief your successor starts from'),
+}, (c, a) => {
+  if (!c.sessionId) throw new HarnessError('Not in an agent session.');
+  const r = c.h.handOver(c.sessionId, a.brief);
+  return `Handed over to S-${r.to}. This session closes when the turn ends: stop here.`;
+});
+tool('record_read', 'Read a page of a session\'s full record (every message, tool call and result, across runtimes), newest last. Use it after a handover to look up detail your brief left out, or to see what a session did. For humans, the agent itself and its managers.', {
+  session: id('e.g. S-12'), offset: z.number().int().min(0).optional().describe('Entry to start from (0-based); default: the last page'),
+  limit: z.number().int().min(1).max(200).optional().describe('Entries per page (default 40)'), find: z.string().optional().describe('Only entries containing this text'),
+}, (c, a) => {
+  const s = c.h.session(parseId(a.session));
+  if (!c.h.mayReadRecord(c.staffId, s)) throw new HarnessError(`Only a human, @${c.h.staff(s.staff_id).handle} or their manager can read S-${s.id}'s record.`);
+  const page = renderHistory(fullHistory(s.id), a);
+  if (!page.total) return `S-${s.id} has no record yet${a.find ? ' matching that' : ''}.`;
+  return [`S-${s.id}: ${page.total} entries${a.find ? ` matching "${a.find}"` : ''}. Page with offset; entries are numbered.`, ...page.lines].join('\n\n');
+});
 
 export const TOOLS: readonly ToolDef[] = defs;
 

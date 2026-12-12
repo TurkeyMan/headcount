@@ -23,7 +23,15 @@ export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
-  usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null;
+  usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null; switch_json?: string | null;
+};
+/** T-7: a session's pending model/account change or handover, and its lineage. Stored as sessions.switch_json. */
+export type SwitchState = {
+  pending?: { model?: string | null; account_id?: number; by: number; at: string };   // applied by the host at the start of the next turn
+  seed?: { from_nid: string; mode: 'raw' | 'translated' };                           // Codex: seed the new thread from this recorded segment
+  handover?: { model?: string | null; account_id?: number; by: number; note?: string }; // asked for; the agent answers with handover_give
+  from_session?: number;                                                              // this session took over from that one
+  to_session?: number;                                                                // this session handed over to that one
 };
 /** What one turn spent (T-41). null = the runtime did not report it. tokens_in excludes cache reads and writes. */
 export type Spend = { cost_usd: number | null; tokens_in: number | null; tokens_out: number | null; cache_read: number | null; cache_write: number | null };
@@ -105,6 +113,9 @@ export type RestNote = { id: number; staff_id: number; session_id: number | null
 export const NUDGE_IDLE_MS = 5 * 60_000;
 /** Hard limits on agent chatter (C-8 burned most of a 5-hour window in under an hour). Humans are not bound by them. */
 export const MAX_AGENT_CHAT = 5, AGENT_BURST = 12, AGENT_BURST_MINUTES = 10;
+/** T-7: what an agent is asked for when handing over, and how its successor's first prompt opens. */
+export const HANDOVER_ASK = 'Write a brief for your successor and give it with handover_give, then stop. Your successor is you, starting fresh: it knows the harness, the org and your role, but nothing of this session. Cover: where the work stands; decisions made and why; what you tried that failed; the next steps, in order; the files, tickets, chats and articles involved; promises you made to people and anything you are waiting on. Be specific (paths, ids, names); leave out what the ticket and its chats already say plainly. Do not end your session yourself: handover_give does that.';
+export const HANDOVER_INTRO = '[Handover] You are taking over from your own previous session (S-0), which handed over to you with the brief below. Its full record can be read with record_read (session S-0) when you need detail the brief leaves out; page it rather than reading it all. Carry on from where it stands.';
 /** An agent mentioned from outside a conversation sees this many messages before the mention, within this many characters. */
 export const MENTION_CONTEXT = 5, MENTION_CONTEXT_CHARS = 1500;
 
@@ -1566,6 +1577,113 @@ export class Harness {
       staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null, now(), now());
   }
 
+  // ───────────────────────────── switching and handover (T-7) ─────────────────────────────
+
+  switchState(s: Session): SwitchState { try { return s.switch_json ? JSON.parse(s.switch_json) : {}; } catch { return {}; } }
+  setSwitchState(sessionId: number, st: SwitchState) {
+    const keep = Object.fromEntries(Object.entries(st).filter(([, v]) => v !== undefined));
+    this.db.run('UPDATE sessions SET switch_json=? WHERE id=?', Object.keys(keep).length ? JSON.stringify(keep) : null, sessionId);
+  }
+
+  /** A session named by S-n, or an agent's live session by handle. */
+  sessionRef(ref: string | number): Session {
+    const r = String(ref).trim();
+    if (/^@?[a-z][\w-]*$/i.test(r) && !/^S-\d+$/i.test(r)) {
+      const live = this.activeSession(this.staff(r.replace(/^@/, '')).id);
+      return live ?? fail(`@${r.replace(/^@/, '')} has no live session.`);
+    }
+    return this.session(parseId(r));
+  }
+
+  /** Who may change how a session runs: a human, the agent's own managers, or the agent itself. */
+  private mayDirect(by: number, s: Session) {
+    const me = this.staff(by), who = this.staff(s.staff_id);
+    if (me.kind === 'human' || me.id === who.id || this.managersOf(who).some(m => m.id === me.id)) return;
+    fail(`Only a human, @${who.handle} or their manager can change how S-${s.id} runs.`);
+  }
+
+  /** The target of a switch or handover: an account (by name) and a model ("default" = the account's own default). */
+  private target(model?: string, account?: string): { model?: string | null; account_id?: number; provider: 'claude' | 'codex'; described: string } {
+    const acct = account ? this.account(account) : undefined;
+    const m = model === undefined ? undefined : model === '' || model === 'default' ? null : model;
+    const provider = acct?.provider ?? (m && /^(gpt|o\d|codex)/i.test(m) ? 'codex' : 'claude');
+    return { ...(m !== undefined ? { model: m } : {}), ...(acct ? { account_id: acct.id } : {}), provider,
+      described: [m === null ? 'the account default model' : m, acct ? `on ${acct.name}` : ''].filter(Boolean).join(' ') || 'the same model' };
+  }
+
+  /**
+   * Change the model (and optionally the account) a session runs on, keeping its whole history. Applied by the host when the
+   * session's next turn starts, so a turn in progress is never cut. Within one runtime the session resumes as it was on the new
+   * model; across runtimes its visible history is translated (reasoning stays behind). The new model reads the whole context
+   * uncached on its first turn: that is the price of fidelity. For a cheap fresh start use session_handover.
+   */
+  requestSwitch(by: number, ref: string | number, opts: { model?: string; account?: string }): string {
+    const s = this.sessionRef(ref);
+    this.mayDirect(by, s);
+    if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can switch.`);
+    if (opts.model === undefined && !opts.account) fail('Name a model, an account, or both.');
+    const t = this.target(opts.model, opts.account);
+    if (opts.model && !opts.account && s.runtime && t.provider !== s.runtime) fail(`${opts.model} is not a ${s.runtime} model. To move S-${s.id} to ${t.provider}, name a ${t.provider} account too.`);
+    const st = this.switchState(s);
+    st.pending = { ...(t.model !== undefined ? { model: t.model } : {}), ...(t.account_id ? { account_id: t.account_id } : {}), by, at: now() };
+    this.setSwitchState(s.id, st);
+    const who = this.staff(s.staff_id), me = this.staff(by);
+    this.emit({ type: 'session.switch_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
+      summary: `@${me.handle} asked S-${s.id} (@${who.handle}) to switch to ${t.described}` });
+    return `S-${s.id} switches to ${t.described} when its next turn starts${s.status === 'running' ? ' (the turn in progress finishes first)' : ''}. Its full history goes with it; the first turn on the new model reads that history uncached.`;
+  }
+
+  /**
+   * Ask a session to hand over to a fresh one (cheap: the new session starts from a brief, not the whole history). The agent is
+   * asked to write the brief and give it with handover_give; the new session starts on the target model with that brief and can
+   * read the old session's record for detail.
+   */
+  requestHandover(by: number, ref: string | number, opts: { model?: string; account?: string; note?: string }): string {
+    const s = this.sessionRef(ref);
+    this.mayDirect(by, s);
+    if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can hand over.`);
+    const t = this.target(opts.model, opts.account), me = this.staff(by), who = this.staff(s.staff_id);
+    const st = this.switchState(s);
+    st.handover = { ...(t.model !== undefined ? { model: t.model } : {}), ...(t.account_id ? { account_id: t.account_id } : {}), by, ...(opts.note ? { note: opts.note } : {}) };
+    this.setSwitchState(s.id, st);
+    if (who.id !== by) this.queuePrompt(who.id, `[Handover requested by @${me.handle}] Hand your work over to a fresh session of yourself on ${t.described}. ${opts.note ? `Note: ${opts.note}\n` : ''}${HANDOVER_ASK}`);
+    this.emit({ type: 'session.handover_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
+      summary: `@${me.handle} asked @${who.handle} (S-${s.id}) to hand over to ${t.described}` });
+    return who.id === by ? `Write your brief and call handover_give. ${HANDOVER_ASK}` : `Asked @${who.handle} to hand over S-${s.id} to ${t.described}. A new session starts when they give their brief.`;
+  }
+
+  /**
+   * The agent gives its handover brief: a new session of the same agent starts on the target with that brief (and anything
+   * still waiting for the old one); the old session closes when its turn ends. The home directory carries over. Without a
+   * requested handover this is a fresh start on the same model: a way to shed a long context.
+   */
+  handOver(sessionId: number, brief: string): { from: number; to: number } {
+    const s = this.session(sessionId), me = this.staff(s.staff_id), st = this.switchState(s);
+    if (st.to_session) fail(`S-${s.id} already handed over to S-${st.to_session}.`);
+    if (brief.trim().length < 80) fail('The brief is too short to work from. Cover where things stand, decisions and why, next steps, and the files and chats involved.');
+    const ho = st.handover;
+    const next: SwitchState = { from_session: s.id, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), by: ho.by, at: now() } } : {}) };
+    const prompt = `${HANDOVER_INTRO.replaceAll('S-0', `S-${s.id}`)}\n\n${brief.trim()}${s.prompt ? `\n\n[Waiting for you when the handover happened]\n${s.prompt}` : ''}`;
+    let to = 0;
+    this.db.tx(() => {
+      to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), now(), now());
+      this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
+      // a session that is not mid-turn has no turn end to close it: close it now
+      if (s.status !== 'running') this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
+      this.setSwitchState(s.id, { ...st, handover: undefined, pending: undefined, to_session: to });
+    });
+    this.emit({ type: 'session.handover', entity: ['session', s.id], actor: me.id, notify: this.managersOf(me).map(m => m.id),
+      summary: `@${me.handle} handed S-${s.id} over to S-${to}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}` });
+    return { from: s.id, to };
+  }
+
+  /** May this person read that session's record? Humans, the agent itself (any of its sessions) and its managers. */
+  mayReadRecord(by: number, s: Session): boolean {
+    const me = this.staff(by), who = this.staff(s.staff_id);
+    return me.kind === 'human' || me.id === who.id || this.managersOf(who).some(m => m.id === me.id);
+  }
+
   // ───────────────────────────── spend (T-41) ─────────────────────────────
 
   /** Host side: one ledger row for a finished turn. The session's ticket at this moment is the one charged. */
@@ -1831,7 +1949,8 @@ export class Harness {
     this.emit({ type: 'session.ended', entity: ['session', s.id], actor: me.id, notify: this.managersOf(me).map(m => m.id),
       summary: `@${me.handle} finished S-${s.id}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}: ${summary ?? s.summary ?? '(no summary)'}` });
     const seats = this.seatsOf(me.id);
-    if (me.manager_id && seats.length && seats.every(p => p.kind === 'worker')) this.retire(me.id);
+    // a temporary worker leaves with its session, unless the session handed over to another of its own (T-7)
+    if (me.manager_id && seats.length && seats.every(p => p.kind === 'worker') && !this.activeSession(me.id)) this.retire(me.id);
   }
 
   /**

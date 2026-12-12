@@ -1,0 +1,392 @@
+/**
+ * T-7: the harness's own durable record of every agent session, and the ways to bring a session back from it.
+ *
+ * A record is `data/records/S-<n>.jsonl`, one line per entry:
+ *   { seq, at, src: 'claude' | 'codex' | 'harness', nid?, sub?, e }
+ * - `src: 'claude'`: `e` is a Claude Code transcript entry exactly as the SDK handed it over (SessionStore.append), thinking
+ *   signatures included. `nid` is the Claude session id it belongs to; `sub` the subagent subpath, if any.
+ * - `src: 'codex'`: `e` is a line of the Codex rollout file, exactly as written (encrypted reasoning included). `nid` is the thread id.
+ * - `src: 'harness'`: the harness's own markers (`e.type`: 'segment', 'switch', 'handover', ...).
+ * A session can span several native sessions (after a model switch to the other runtime, or a move to another account): each run
+ * of lines with one `nid` is a segment.
+ *
+ * Bringing a session back:
+ * - Claude resumes from the record itself: the record is the SDK's SessionStore, so `load()` serves the entries back and Claude Code
+ *   resumes exactly where it was, whatever has happened to its own copy (its 30-day sweep, another account's profile).
+ * - Codex resumes from its own rollout while it still has it; otherwise a new thread is seeded with the recorded items
+ *   (`thread/inject_items`), which are Responses API items, so the model-visible history comes back as it was.
+ * - Across runtimes nothing native carries over: the visible history (text, tool calls and results) is translated, and reasoning
+ *   is left behind, because each provider's is readable only by itself.
+ */
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { constants as zlib, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { DATA_DIR } from './db.ts';
+
+export const RECORDS_DIR = join(DATA_DIR, 'records');
+/** A record untouched this long is compressed by the host's sweep (zstd, about 5–6× smaller). */
+export const RECORD_DORMANT_MS = 6 * 3_600_000;
+
+export type RecordLine = { seq: number; at: string; src: 'claude' | 'codex' | 'harness'; nid?: string; sub?: string; e: any };
+type Entry = { type: string; uuid?: string; timestamp?: string; [k: string]: unknown };
+
+export const recordPath = (sessionId: number) => join(RECORDS_DIR, `S-${sessionId}.jsonl`);
+
+/** What we know of each record without reading it again: next seq, claude uuids seen, codex lines per thread. */
+const cache = new Map<number, { seq: number; uuids: Set<string>; codex: Map<string, number> }>();
+
+function state(sessionId: number) {
+  let st = cache.get(sessionId);
+  if (!st) {
+    st = { seq: 0, uuids: new Set(), codex: new Map() };
+    for (const l of readRecord(sessionId)) {
+      st.seq = Math.max(st.seq, l.seq);
+      if (l.src === 'claude' && l.nid) st.uuids.add(entryKey(l.nid, l.sub, l.e));
+      if (l.src === 'codex' && l.nid) st.codex.set(l.nid, (st.codex.get(l.nid) ?? 0) + 1);
+    }
+    cache.set(sessionId, st);
+  }
+  return st;
+}
+
+/** Forget what is cached about a record (tests, or a record rewritten outside this process). */
+export function forgetRecord(sessionId?: number) { if (sessionId == null) cache.clear(); else cache.delete(sessionId); }
+
+/** A dormant record, compressed by the sweep: one zstd frame of the whole record (`zstd -d` opens it). */
+export const compressedPath = (sessionId: number) => join(RECORDS_DIR, `S-${sessionId}.jsonl.zst`);
+
+/** The record's text: the compressed part (if swept), then the plain part written since. Only whole lines. */
+function recordText(sessionId: number): string {
+  const parts: string[] = [];
+  const z = compressedPath(sessionId), p = recordPath(sessionId);
+  if (existsSync(z)) parts.push(zstdDecompressSync(readFileSync(z)).toString('utf8'));
+  if (existsSync(p)) parts.push(readFileSync(p, 'utf8'));
+  return parts.map(t => t.endsWith('\n') || !t ? t : t + '\n').join('');
+}
+
+/** The record's lines, parsed, with the text each was stored as. */
+function recordLines(sessionId: number): { raw: string; l: RecordLine }[] {
+  const out: { raw: string; l: RecordLine }[] = [];
+  let last = 0;
+  for (const raw of recordText(sessionId).split('\n')) {
+    if (!raw.trim()) continue;
+    let l: RecordLine;
+    try { l = JSON.parse(raw); } catch { continue; }   // a torn line from a crash: skip it
+    if (l.seq <= last) continue;   // already read: a sweep interrupted between writing the archive and removing the plain part
+    last = l.seq;
+    out.push({ raw, l });
+  }
+  return out;
+}
+
+export function readRecord(sessionId: number): RecordLine[] { return recordLines(sessionId).map(x => x.l); }
+
+/**
+ * Compress a record: everything so far (compressed part and plain part) becomes one zstd frame, written beside and renamed into
+ * place, then the plain part is removed. Lines appended later start a new plain part, folded in by the next sweep. Readers
+ * between the rename and the removal see some lines twice, and drop them by seq. Only the host may compress a record its
+ * sessions can still write to, and never during a turn: it is the only writer, and this runs in one synchronous step.
+ */
+export function compressRecord(sessionId: number): { before: number; after: number } | null {
+  const p = recordPath(sessionId), z = compressedPath(sessionId);
+  if (!existsSync(p)) return null;
+  const before = statSync(p).size + (existsSync(z) ? statSync(z).size : 0);
+  const text = recordLines(sessionId).map(x => x.raw).join('\n') + '\n';   // the lines as stored, not re-serialised
+  const packed = zstdCompressSync(Buffer.from(text, 'utf8'), { params: {
+    [zlib.ZSTD_c_compressionLevel]: 6, [zlib.ZSTD_c_enableLongDistanceMatching]: 1, [zlib.ZSTD_c_windowLog]: 27 } });
+  writeFileSync(`${z}.tmp`, packed);
+  renameSync(`${z}.tmp`, z);
+  rmSync(p);
+  return { before, after: packed.length };
+}
+
+/** Records with a plain part untouched for `dormantMs`: the sweep's candidates. */
+export function dormantRecords(dormantMs: number): number[] {
+  if (!existsSync(RECORDS_DIR)) return [];
+  const cutoff = Date.now() - dormantMs;
+  return readdirSync(RECORDS_DIR).map(f => /^S-(\d+)\.jsonl$/.exec(f)).filter(m => m && statSync(join(RECORDS_DIR, m[0])).mtimeMs < cutoff).map(m => Number(m![1]));
+}
+
+function append(sessionId: number, lines: Omit<RecordLine, 'seq' | 'at'>[]) {
+  if (!lines.length) return;
+  mkdirSync(RECORDS_DIR, { recursive: true });
+  const st = state(sessionId), at = new Date().toISOString();
+  appendFileSync(recordPath(sessionId), lines.map(l => JSON.stringify({ seq: ++st.seq, at, ...l })).join('\n') + '\n');
+}
+
+/** A harness marker in the record: segment starts, switches, handovers. */
+export function recordMark(sessionId: number, e: { type: string; [k: string]: unknown }) { append(sessionId, [{ src: 'harness', e }]); }
+
+// ─────────────────────────────── Claude ───────────────────────────────
+
+/** The key an entry is deduplicated on: its uuid, or for the few without one (titles, modes, markers) its content. */
+const entryKey = (nid: string, sub: string | undefined, e: Entry) => `${nid}/${sub ?? ''}/${e.uuid ?? 'h' + createHash('sha1').update(JSON.stringify(e)).digest('base64')}`;
+
+/**
+ * Claude entries appended to the record, deduplicated (the SDK retries batches, and Claude Code's own copy is imported again
+ * whenever it may hold entries the mirror never saw), so importing is always safe to repeat.
+ */
+export function appendClaude(sessionId: number, nid: string, entries: Entry[], sub?: string) {
+  const st = state(sessionId), fresh: Omit<RecordLine, 'seq' | 'at'>[] = [];
+  for (const e of entries) {
+    const k = entryKey(nid, sub, e);
+    if (st.uuids.has(k)) continue;
+    st.uuids.add(k);
+    fresh.push({ src: 'claude', nid, ...(sub ? { sub } : {}), e });
+  }
+  append(sessionId, fresh);
+  return fresh.length;
+}
+
+export function claudeEntries(sessionId: number, nid: string, sub?: string): Entry[] {
+  return readRecord(sessionId).filter(l => l.src === 'claude' && l.nid === nid && (l.sub ?? undefined) === sub).map(l => l.e);
+}
+
+/**
+ * The SessionStore the Claude SDK writes a session's transcript to and resumes it from. Bound to one harness session: the record
+ * file is per harness session, and the native session id (key.sessionId) tells segments apart.
+ */
+export function claudeStore(sessionId: number) {
+  return {
+    async append(key: { sessionId: string; subpath?: string }, entries: Entry[]) { appendClaude(sessionId, key.sessionId, entries, key.subpath); },
+    async load(key: { sessionId: string; subpath?: string }) {
+      const es = claudeEntries(sessionId, key.sessionId, key.subpath);
+      return es.length ? es : null;
+    },
+    async listSubkeys(key: { sessionId: string }) {
+      return [...new Set(readRecord(sessionId).filter(l => l.src === 'claude' && l.nid === key.sessionId && l.sub).map(l => l.sub!))];
+    },
+  };
+}
+
+/** Claude Code's folder name for a working directory: every character that is not a letter or digit becomes '-'. */
+export const claudeProjectDir = (cwd: string) => cwd.replace(/[^a-zA-Z0-9]/g, '-');
+
+/** Where Claude Code keeps a session's own transcript, if it still has it. */
+export function claudeNativeFile(configDir: string | undefined, nid: string, cwd?: string | null): string | undefined {
+  const root = join(configDir || join(homedir(), '.claude'), 'projects');
+  if (cwd) { const p = join(root, claudeProjectDir(cwd), `${nid}.jsonl`); if (existsSync(p)) return p; }
+  if (!existsSync(root)) return;
+  for (const d of readdirSync(root)) { const p = join(root, d, `${nid}.jsonl`); if (existsSync(p)) return p; }
+}
+
+/**
+ * Copy a Claude session Claude Code still holds into the record (sessions that ran before records existed, or anything the mirror
+ * missed). Subagent transcripts beside it come too. Returns the number of entries added.
+ */
+export function importClaude(sessionId: number, nid: string, configDir?: string, cwd?: string | null): number {
+  const file = claudeNativeFile(configDir, nid, cwd);
+  if (!file) return 0;
+  let n = appendClaude(sessionId, nid, parseJsonl(file));
+  const subdir = join(file.slice(0, -'.jsonl'.length), 'subagents');
+  if (existsSync(subdir)) for (const f of readdirSync(subdir).filter(f => f.endsWith('.jsonl')))
+    n += appendClaude(sessionId, nid, parseJsonl(join(subdir, f)), `subagents/${f.slice(0, -'.jsonl'.length)}`);
+  return n;
+}
+
+// ─────────────────────────────── Codex ───────────────────────────────
+
+/** Where Codex keeps a thread's rollout file. */
+export function codexRolloutFile(codexHome: string | undefined, nid: string): string | undefined {
+  const root = codexHome || join(homedir(), '.codex');
+  for (const sub of ['sessions', 'archived_sessions']) {
+    const dir = join(root, sub);
+    if (!existsSync(dir)) continue;
+    const hit = (readdirSync(dir, { recursive: true }) as string[]).find(f => f.endsWith(`${nid}.jsonl`));
+    if (hit) return join(dir, hit);
+  }
+}
+
+/** Copy the rollout lines the record does not have yet (rollouts are append-only). Returns the number added. */
+export function captureCodex(sessionId: number, nid: string, file: string | undefined): number {
+  if (!file || !existsSync(file)) return 0;
+  const st = state(sessionId), have = st.codex.get(nid) ?? 0;
+  const lines = readFileSync(file, 'utf8').split('\n').filter(l => l.trim());
+  const fresh: Omit<RecordLine, 'seq' | 'at'>[] = [];
+  for (const line of lines.slice(have)) { try { fresh.push({ src: 'codex', nid, e: JSON.parse(line) }); } catch { break; } }   // a line still being written: next time
+  append(sessionId, fresh);
+  st.codex.set(nid, have + fresh.length);
+  return fresh.length;
+}
+
+/**
+ * The Responses API items a Codex thread's model saw, from the record, ready for `thread/inject_items`. A compaction replaces the
+ * history before it. `reasoning: false` leaves out encrypted reasoning, which only the account that produced it can read back.
+ */
+export function codexItems(sessionId: number, nid: string, opts: { reasoning?: boolean; strip?: boolean } = {}): unknown[] {
+  let items: any[] = [];
+  for (const l of readRecord(sessionId)) {
+    if (l.src !== 'codex' || l.nid !== nid) continue;
+    if (l.e.type === 'compacted' && Array.isArray(l.e.payload?.replacement_history)) items = [...l.e.payload.replacement_history];
+    else if (l.e.type === 'response_item') items.push(l.e.payload);
+  }
+  if (opts.reasoning === false) items = items.filter(i => i?.type !== 'reasoning');
+  // a new thread writes its own instructions and environment: leave out the old thread's copies
+  if (opts.strip) items = items.filter(i => !(i?.type === 'message' && (i.role === 'developer' || i.role === 'system'
+    || (i.role === 'user' && /^\s*(<environment_context>|<user_instructions>|# AGENTS\.md|<permissions instructions>)/.test(asText(i.content))))));
+  return items;
+}
+
+/** Does the record hold anything of this native session yet? */
+export function hasSegment(sessionId: number, nid: string): boolean {
+  const st = state(sessionId);
+  if ((st.codex.get(nid) ?? 0) > 0) return true;
+  for (const k of st.uuids) if (k.startsWith(`${nid}/`)) return true;
+  return false;
+}
+
+/**
+ * Bring a session's record up to date with its current native session: a Claude session the record lacks is imported from Claude
+ * Code's own copy; a Codex rollout is copied up to its end. Returns entries added. `codexFile` skips the search for the rollout.
+ */
+export function captureSession(s: { id: number; runtime: string | null; sdk_session_id: string | null; home_dir: string | null }, profileDir?: string, codexFile?: string): { added: number; file?: string } {
+  const nid = s.sdk_session_id;
+  if (!nid) return { added: 0 };
+  if ((s.runtime ?? 'claude') === 'claude') return { added: importClaude(s.id, nid, profileDir, s.home_dir) };   // idempotent: only what the record lacks
+  const file = codexFile ?? codexRolloutFile(profileDir, nid);
+  return { added: captureCodex(s.id, nid, file), file };
+}
+
+// ─────────────────────────── one history, either runtime ───────────────────────────
+
+/** A runtime-neutral view of a segment's visible history: what was said, what tools were called and what they returned. */
+export type Turnlet =
+  | { role: 'user' | 'assistant'; kind: 'text'; text: string }
+  | { role: 'assistant'; kind: 'call'; id: string; name: string; input: string }
+  | { role: 'tool'; kind: 'result'; id: string; name: string; output: string };
+
+const asText = (c: unknown): string => typeof c === 'string' ? c
+  : Array.isArray(c) ? c.map(b => typeof b === 'string' ? b : b?.type === 'text' || b?.type === 'input_text' || b?.type === 'output_text' ? b.text
+    : b?.type === 'image' || b?.type === 'input_image' ? '[image]' : '').filter(Boolean).join('\n')
+  : c == null ? '' : JSON.stringify(c);
+
+/** The segments of a record, in order: each native session it ran as. */
+export function segments(sessionId: number): { src: 'claude' | 'codex'; nid: string; lines: number }[] {
+  const out: { src: 'claude' | 'codex'; nid: string; lines: number }[] = [];
+  for (const l of readRecord(sessionId)) {
+    if (l.src === 'harness' || !l.nid || l.sub) continue;
+    const last = out[out.length - 1];
+    if (last && last.nid === l.nid) last.lines++;
+    else if (!out.some(s => s.nid === l.nid)) out.push({ src: l.src, nid: l.nid, lines: 1 });
+    else out.find(s => s.nid === l.nid)!.lines++;
+  }
+  return out;
+}
+
+/** The visible history of one segment. Claude: from its last compaction on. Codex: the model's own items. */
+export function history(sessionId: number, nid: string): Turnlet[] {
+  const lines = readRecord(sessionId).filter(l => l.nid === nid && !l.sub && l.src !== 'harness');
+  if (!lines.length) return [];
+  const out: Turnlet[] = [], names = new Map<string, string>();
+  if (lines[0].src === 'claude') {
+    let es = lines.map(l => l.e as any).filter(e => (e.type === 'user' || e.type === 'assistant' || (e.type === 'system' && e.subtype === 'compact_boundary')) && !e.isSidechain);
+    const cut = es.map(e => e.type === 'system').lastIndexOf(true);
+    if (cut >= 0) es = es.slice(cut + 1);
+    for (const e of es) {
+      if (e.isMeta) continue;
+      const content = e.message?.content;
+      if (e.type === 'user') {
+        if (typeof content === 'string') { if (content.trim()) out.push({ role: 'user', kind: 'text', text: content }); continue; }
+        for (const b of content ?? []) {
+          if (b.type === 'tool_result') out.push({ role: 'tool', kind: 'result', id: b.tool_use_id, name: names.get(b.tool_use_id) ?? 'tool', output: asText(b.content) + (b.is_error ? '\n[error]' : '') });
+          else { const t = asText([b]); if (t.trim()) out.push({ role: 'user', kind: 'text', text: t }); }
+        }
+      } else {
+        for (const b of content ?? []) {
+          if (b.type === 'text' && b.text?.trim()) out.push({ role: 'assistant', kind: 'text', text: b.text });
+          else if (b.type === 'tool_use') { names.set(b.id, b.name); out.push({ role: 'assistant', kind: 'call', id: b.id, name: b.name, input: JSON.stringify(b.input) }); }
+        }
+      }
+    }
+  } else {
+    for (const i of codexItems(sessionId, nid) as any[]) {
+      if (i?.type === 'message') {
+        if (i.role !== 'user' && i.role !== 'assistant') continue;   // developer/system: the runtime's own instructions
+        const text = asText(i.content);
+        if (!text.trim() || (i.role === 'user' && /^\s*(<environment_context>|<user_instructions>|# AGENTS\.md|<permissions instructions>)/.test(text))) continue;
+        out.push({ role: i.role, kind: 'text', text });
+      } else if (i?.type === 'function_call' || i?.type === 'custom_tool_call' || i?.type === 'local_shell_call') {
+        const name = i.namespace ? `${i.namespace}.${i.name}` : i.name ?? 'shell';
+        names.set(i.call_id, name);
+        out.push({ role: 'assistant', kind: 'call', id: i.call_id, name, input: i.arguments ?? i.input ?? JSON.stringify(i.action ?? {}) });
+      } else if (i?.type === 'function_call_output' || i?.type === 'custom_tool_call_output' || i?.type === 'local_shell_call_output') {
+        out.push({ role: 'tool', kind: 'result', id: i.call_id, name: names.get(i.call_id) ?? 'tool', output: asText(i.output?.content ?? i.output) });
+      } else if (i?.type === 'web_search_call') out.push({ role: 'assistant', kind: 'call', id: i.id ?? '', name: 'web_search', input: JSON.stringify(i.action ?? {}) });
+    }
+  }
+  return out;
+}
+
+/** The whole record's visible history, every segment in order. */
+export function fullHistory(sessionId: number): Turnlet[] { return segments(sessionId).flatMap(s => history(sessionId, s.nid)); }
+
+const RESULT_CAP = 12_000;
+const cap = (s: string, n = RESULT_CAP) => s.length > n ? `${s.slice(0, n)}\n[… ${s.length - n} more characters not carried over]` : s;
+
+/**
+ * History as plain dialogue for the other runtime: text as it was, tool calls and results written out (the new runtime's tools
+ * differ, so a real call to one it does not have would only confuse it). Consecutive lines of one side are merged, so the
+ * dialogue alternates user / assistant and starts with the user.
+ */
+export function asDialogue(h: Turnlet[]): { role: 'user' | 'assistant'; text: string }[] {
+  const out: { role: 'user' | 'assistant'; text: string }[] = [];
+  const say = (role: 'user' | 'assistant', text: string) => {
+    const last = out[out.length - 1];
+    if (last && last.role === role) last.text += `\n\n${text}`; else out.push({ role, text });
+  };
+  for (const t of h) {
+    if (t.kind === 'text') say(t.role, t.text);
+    else if (t.kind === 'call') say('assistant', `[called ${t.name} ${cap(t.input, 4000)}]`);
+    else say('user', `[result of ${t.name}]\n${cap(t.output)}`);
+  }
+  if (out[0]?.role === 'assistant') out.unshift({ role: 'user', text: '(Earlier history begins here.)' });
+  return out;
+}
+
+/** History for a Codex thread: Responses API message items for `thread/inject_items`. */
+export function toCodexItems(h: Turnlet[]): unknown[] {
+  return asDialogue(h).map(d => ({ type: 'message', role: d.role, content: [{ type: d.role === 'user' ? 'input_text' : 'output_text', text: d.text }] }));
+}
+
+/**
+ * History as a new Claude Code session: transcript entries chained by parentUuid under a fresh session id, to be put in the record
+ * and resumed from it. Ends on an assistant line, so the next prompt follows naturally.
+ */
+export function toClaudeEntries(h: Turnlet[], opts: { cwd: string; model?: string | null; nid?: string }): { nid: string; entries: Entry[] } {
+  const nid = opts.nid ?? randomUUID(), d = asDialogue(h);
+  if (d.length && d[d.length - 1].role === 'user') d.push({ role: 'assistant', text: '(Understood.)' });
+  let parent: string | null = null, n = 0;
+  const t0 = Date.now() - d.length * 1000;
+  const entries = d.map(x => {
+    const uuid = randomUUID(), base = { parentUuid: parent, isSidechain: false, userType: 'external', cwd: opts.cwd, sessionId: nid, version: 'harness', type: x.role, uuid, timestamp: new Date(t0 + n++ * 1000).toISOString() };
+    parent = uuid;
+    return x.role === 'user'
+      ? { ...base, message: { role: 'user', content: [{ type: 'text', text: x.text }] } }
+      : { ...base, message: { id: `msg_harness_${uuid.replace(/-/g, '').slice(0, 20)}`, type: 'message', role: 'assistant', model: opts.model ?? 'unknown',
+          content: [{ type: 'text', text: x.text }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } };
+  });
+  return { nid, entries };
+}
+
+/** A readable page of a record, for people and for agents picking up from it (`record_read`). */
+export function renderHistory(h: Turnlet[], opts: { offset?: number; limit?: number; find?: string; width?: number } = {}): { total: number; lines: string[] } {
+  const w = opts.width ?? 1500, find = opts.find?.toLowerCase();
+  let rows = h.map((t, i) => ({ i: i + 1, t }));
+  if (find) rows = rows.filter(r => JSON.stringify(r.t).toLowerCase().includes(find));
+  const total = rows.length, offset = Math.max(0, opts.offset ?? Math.max(0, total - (opts.limit ?? 40)));
+  return { total, lines: rows.slice(offset, offset + (opts.limit ?? 40)).map(({ i, t }) =>
+    `#${i} ${t.kind === 'text' ? `${t.role}: ${cap(t.text, w)}` : t.kind === 'call' ? `call ${t.name} ${cap(t.input, w)}` : `result ${t.name}: ${cap(t.output, w)}`}`) };
+}
+
+function parseJsonl(file: string): Entry[] {
+  const out: Entry[] = [];
+  for (const line of readFileSync(file, 'utf8').split('\n')) { if (line.trim()) try { out.push(JSON.parse(line)); } catch { /* torn line */ } }
+  return out;
+}
+
+/** Size of a record on disk, for the UI. */
+export function recordSize(sessionId: number): number {
+  return [recordPath(sessionId), compressedPath(sessionId)].reduce((n, p) => n + (existsSync(p) ? statSync(p).size : 0), 0);
+}

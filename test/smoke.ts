@@ -1105,6 +1105,147 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   ok('legacy usage migration: snapshot backfill before indexes, nullable archive detach, data preserved and restart idempotent');
 }
 
+// ── T-7: session records, model switch, handover ──
+{
+  const R = await import('../src/records.ts');
+  const { Host } = await import('../src/host.ts');
+  h.hire({ handle: 'rec', kind: 'agent', position: 'coder', manager: 'morgan' });
+  const rec = h.staff('rec');
+  const mkSession = (runtime: 'claude' | 'codex', nid: string | null, account: string) => h.db.insert(
+    `INSERT INTO sessions (staff_id,status,sdk_session_id,runtime,account_id,model,token,home_dir,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    rec.id, 'idle', nid, runtime, h.account(account).id, runtime === 'claude' ? 'claude-opus-5-5' : 'gpt-6-sol', 'tok', join(dir, 'homes', 'rec'), new Date().toISOString(), new Date().toISOString());
+
+  // Claude: the record is the SessionStore. Entries dedupe on uuid (or content, for the few without one); load serves them back.
+  const S1 = mkSession('claude', 'c-1', 'team-b');
+  const ce = (type: string, uuid: string, content: unknown) => ({ type, uuid, sessionId: 'c-1', message: { role: type, content } });
+  const store = R.claudeStore(S1);
+  await store.append({ sessionId: 'c-1' }, [ce('user', 'u1', 'Fix the uploader.'), { type: 'mode', mode: 'x' }]);
+  await store.append({ sessionId: 'c-1' }, [ce('user', 'u1', 'Fix the uploader.'), { type: 'mode', mode: 'x' },   // a retried batch
+    ce('assistant', 'a1', [{ type: 'thinking', thinking: '', signature: 'sig' }, { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'npm test' } }]),
+    ce('user', 'u2', [{ type: 'tool_result', tool_use_id: 't1', content: '3 passing' }]),
+    ce('assistant', 'a2', [{ type: 'text', text: 'Tests pass; the uploader retries now.' }])]);
+  await store.append({ sessionId: 'c-1', subpath: 'subagents/agent-x' }, [ce('user', 's1', 'sub')]);
+  const loaded = (await store.load({ sessionId: 'c-1' }))!;
+  assert.equal(loaded.length, 5);
+  assert.equal((loaded[2] as any).message.content[0].signature, 'sig');   // thinking signatures kept as they were
+  assert.deepEqual(await store.listSubkeys({ sessionId: 'c-1' }), ['subagents/agent-x']);
+  assert.equal(await store.load({ sessionId: 'other' }), null);
+  const hc = R.history(S1, 'c-1');
+  assert.deepEqual(hc.map(t => t.kind), ['text', 'call', 'result', 'text']);
+  assert.equal((hc[2] as any).name, 'Bash');
+  ok('records: Claude entries mirrored losslessly, deduplicated, served back for resume; history reads them');
+
+  // Codex: rollout lines copied as written, incrementally; items come back for inject_items, compaction respected.
+  const S2 = mkSession('codex', 'x-1', 'oai-b');
+  const roll = join(dir, 'rollout-x-1.jsonl');
+  const line = (payload: unknown, type = 'response_item') => JSON.stringify({ type, payload }) + '\n';
+  writeFileSync(roll, line({ type: 'session_meta' }, 'session_meta') + line({ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'rules' }] })
+    + line({ type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>x</environment_context>' }] })
+    + line({ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Review T-9.' }] }));
+  assert.equal(R.captureCodex(S2, 'x-1', roll), 4);
+  writeFileSync(roll, line({ type: 'reasoning', encrypted_content: 'enc' }) + line({ type: 'function_call', name: 'exec_command', arguments: '{"cmd":"git diff"}', call_id: 'k1' })
+    + line({ type: 'function_call_output', call_id: 'k1', output: 'diff --git' }) + line({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Looks right.' }] }), { flag: 'a' });
+  assert.equal(R.captureCodex(S2, 'x-1', roll), 4);
+  assert.equal(R.captureCodex(S2, 'x-1', roll), 0);   // nothing new
+  assert.equal(R.codexItems(S2, 'x-1').length, 7);
+  assert.equal(R.codexItems(S2, 'x-1', { strip: true, reasoning: false }).length, 4);   // a new thread writes its own rules and environment
+  assert.deepEqual(R.history(S2, 'x-1').map(t => t.kind), ['text', 'call', 'result', 'text']);
+  ok('records: Codex rollouts captured incrementally; reseed items without the old prefix or unreadable reasoning');
+
+  // Translation: alternating dialogue, tool calls written out; a Claude session built from it is a chained transcript.
+  const dlg = R.asDialogue(hc);
+  assert.deepEqual(dlg.map(d => d.role), ['user', 'assistant', 'user', 'assistant']);
+  assert.match(dlg[1].text, /\[called Bash/);
+  const { nid, entries } = R.toClaudeEntries(R.history(S2, 'x-1'), { cwd: dir, model: 'claude-sonnet-5-5' });
+  assert.equal((entries[0] as any).parentUuid, null);
+  assert.equal((entries[1] as any).parentUuid, entries[0].uuid);
+  assert.ok(entries.every(e => (e as any).sessionId === nid));
+  assert.equal(entries[entries.length - 1].type, 'assistant');
+  assert.equal((R.toCodexItems(hc)[0] as any).content[0].type, 'input_text');
+  assert.match(R.renderHistory(hc, { find: 'npm' }).lines[0], /^#2 call Bash/);
+  ok('records: history translates both ways (dialogue for Codex, a chained transcript for Claude)');
+
+  // session_switch: who may ask; applied by the host at the next turn
+  throws(() => as('sam')('session_switch', { session: `S-${S1}`, model: 'claude-sonnet-5-5' }), /Only a human, @rec or their manager/);
+  throws(() => morgan('session_switch', { session: `S-${S1}`, model: 'gpt-6-sol' }), /not a claude model/);
+  assert.match(String(morgan('session_switch', { session: `S-${S1}`, model: 'claude-sonnet-5-5' })), /next turn starts/);
+  const host = new Host(h, { log: () => {}, maxConcurrent: 0 });
+  const apply = (id: number) => (host as any).applySwitch(h.session(id), dir, rec) as Promise<string | undefined>;
+  assert.match((await apply(S1))!, /full history came with it/);
+  assert.equal(h.session(S1).model, 'claude-sonnet-5-5');
+  assert.equal(h.session(S1).sdk_session_id, 'c-1');           // same session, resumed on the new model
+  assert.equal(h.switchState(h.session(S1)).pending, undefined);
+  assert.equal(await apply(S1), undefined);                     // nothing pending: nothing happens
+  // Claude → Codex: translated; the new thread is seeded on its first turn
+  manu('session_switch', { session: `S-${S1}`, account: 'oai-b', model: 'gpt-6-sol' });
+  assert.match((await apply(S1))!, /carried over as text/);
+  let s1 = h.session(S1);
+  assert.equal(s1.runtime, 'codex'); assert.equal(s1.sdk_session_id, null);
+  assert.deepEqual(h.switchState(s1).seed, { from_nid: 'c-1', mode: 'translated' });
+  // Codex → Claude: a new Claude session written into the record, resumable from it
+  manu('session_switch', { session: `S-${S2}`, account: 'team-b', model: 'claude-sonnet-5-5' });
+  await apply(S2);
+  const s2 = h.session(S2);
+  assert.equal(s2.runtime, 'claude'); assert.notEqual(s2.sdk_session_id, 'x-1');
+  assert.equal(((await R.claudeStore(S2).load({ sessionId: s2.sdk_session_id! })) ?? []).length, 4);
+  assert.deepEqual(R.segments(S2).map(x => x.src), ['codex', 'claude']);
+  assert.ok(R.readRecord(S2).some(l => l.src === 'harness' && l.e.type === 'switch' && l.e.mode === 'translated'));
+  ok('session_switch: permission, same-runtime resume on a new model, Claude→Codex seed, Codex→Claude transcript in the record');
+
+  // handover: asked for, brief given, a fresh session takes over (home kept, waiting prompt carried); the old one closes
+  h.db.run(`UPDATE sessions SET status='done' WHERE id IN (?,?)`, S1, S2);
+  const S3 = mkSession('claude', 'c-3', 'team-b');
+  h.db.run(`UPDATE sessions SET prompt='a notice' WHERE id=?`, S3);
+  assert.match(String(morgan('session_handover', { session: '@rec', account: 'oai-b', model: 'gpt-6-sol', note: 'cheaper' })), /Asked @rec to hand over/);
+  assert.match(h.session(S3).prompt!, /Handover requested by @morgan[\s\S]*handover_give/);
+  throws(() => as('rec', S3)('handover_give', { brief: 'too short' }), /too short/);
+  const brief = 'Uploader retry is done and tested; T-9 is in review with reviewer-t9. Next: answer the review, then end. Files: src/upload.ts.';
+  assert.match(String(as('rec', S3)('handover_give', { brief })), /Handed over to S-\d+/);
+  const old = h.session(S3), fresh = h.activeSession(rec.id)!;
+  assert.equal(old.status, 'done'); assert.equal(old.keep_home, 1); assert.equal(old.prompt, null);
+  assert.notEqual(fresh.id, S3);
+  assert.equal(fresh.home_dir, old.home_dir);
+  assert.match(fresh.prompt!, new RegExp(`taking over from your own previous session \\(S-${S3}\\)[\\s\\S]*Uploader retry[\\s\\S]*a notice`));
+  assert.deepEqual(h.switchState(fresh).pending?.model, 'gpt-6-sol');
+  assert.equal(h.staff('rec').status, 'active');           // a worker whose session handed over has not left
+  throws(() => as('rec', S3)('handover_give', { brief }), /already handed over/);
+  // the successor's first turn starts on the target
+  await apply(fresh.id);
+  assert.equal(h.session(fresh.id).runtime, 'codex'); assert.equal(h.session(fresh.id).model, 'gpt-6-sol');
+  ok('handover: requested, brief given, successor queued with brief and waiting work on the target; old session closed; worker stays');
+
+  // record_read: humans, the agent itself and its managers
+  assert.match(String(as('rec')('record_read', { session: `S-${S1}` })), /S-\d+: 4 entries/);
+  assert.match(String(manu('record_read', { session: `S-${S2}`, find: 'diff' })), /matching "diff"/);
+  throws(() => as('sam')('record_read', { session: `S-${S1}` }), /Only a human, @rec or their manager/);
+  ok('record_read: pages a record across runtimes, for the agent, its managers and humans');
+
+  // compression sweep: dormant records become one zstd frame; a woken session appends plain again; a later sweep folds it in
+  const { readFileSync: rf, utimesSync, copyFileSync } = await import('node:fs');
+  const lines0 = R.readRecord(S2), plain0 = rf(R.recordPath(S2), 'utf8');
+  assert.deepEqual(R.dormantRecords(R.RECORD_DORMANT_MS).includes(S2), false);
+  const old6h = new Date(Date.now() - R.RECORD_DORMANT_MS - 60_000);
+  utimesSync(R.recordPath(S2), old6h, old6h);
+  assert.ok(R.dormantRecords(R.RECORD_DORMANT_MS).includes(S2));
+  const r1 = R.compressRecord(S2)!;
+  assert.ok(r1.after < r1.before);
+  assert.ok(!existsSync(R.recordPath(S2)) && existsSync(R.compressedPath(S2)));
+  assert.equal((await import('node:zlib')).zstdDecompressSync(rf(R.compressedPath(S2))).toString(), plain0);   // byte for byte as stored
+  assert.deepEqual(R.readRecord(S2), lines0);
+  R.forgetRecord(S2);
+  const nid2 = h.session(S2).sdk_session_id!;
+  await R.claudeStore(S2).append({ sessionId: nid2 }, [{ type: 'user', uuid: 'late-1', message: { role: 'user', content: 'woke up' } }]);
+  await R.claudeStore(S2).append({ sessionId: nid2 }, [{ type: 'user', uuid: 'late-1', message: { role: 'user', content: 'woke up' } }]);   // still deduplicated across the archive
+  assert.equal(R.readRecord(S2).length, lines0.length + 1);
+  assert.equal(R.readRecord(S2).at(-1)!.seq, lines0.at(-1)!.seq + 1);
+  copyFileSync(R.recordPath(S2), join(dir, 'tail-copy'));
+  R.compressRecord(S2);
+  copyFileSync(join(dir, 'tail-copy'), R.recordPath(S2));   // a sweep cut off between the rename and removing the plain part
+  assert.equal(R.readRecord(S2).length, lines0.length + 1);
+  assert.equal(((await R.claudeStore(S2).load({ sessionId: nid2 })) ?? []).length, 5);
+  ok('records: dormant ones compress to one zstd frame (as stored), wake back to plain appends, fold in again; duplicates dropped by seq');
+}
+
 assert.ok(TOOLS.length > 40);
 const { checkClock } = await import('./clock.ts');
 checkClock();

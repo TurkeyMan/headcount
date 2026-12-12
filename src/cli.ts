@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DATA_DIR } from './db.ts';
 import { Harness, HarnessError, parseId } from './harness.ts';
 import { TOOLS, callTool } from './tools.ts';
+import { captureSession, compressRecord, compressedPath, recordPath } from './records.ts';
 
 const CONFIG = join(DATA_DIR, 'config.json');
 const argv = process.argv.slice(2);
@@ -94,6 +95,8 @@ const HELP = `harness — agent cooperation harness
   search <words...>                         knowledge base + conversation history
   org | staff | sessions | events           who's who, what's running, activity feed
   log <S-3> [lines]                         an agent session's private transcript (audit)
+  records backfill                          copy every agent session the runtimes still hold into data/records (T-7)
+  records compress                          compress finished sessions' records (the host compresses dormant ones itself)
   run <@handle> <prompt>                    inject a prompt straight into an agent's session (bypasses the record; prefer say)
 
   mcp                                       serve the harness tools over stdio (MCP), acting as you: attach your own agent to it
@@ -174,6 +177,29 @@ async function main() {
     case 'staff': console.table(h.staffList().map(s => { const d = h.describeStaff(s); return { ...d, positions: d.positions.join(', '), reports_to: d.reports_to.join(' ') }; })); break;
     case 'sessions': console.table(h.listSessions({ limit: 40 })); break;
     case 'events': for (const e of (h.recentEvents(Number(rest[0] ?? 30)) as any[]).reverse()) console.log(`${e.created_at.slice(5, 16).replace('T', ' ')} ${e.type.padEnd(22)} ${e.summary}`); break;
+    case 'records': {
+      // T-7: copy every session the runtimes still hold into the harness's own records (safe to repeat; nothing is duplicated)
+      if (rest[0] === 'compress') {
+        // Only finished sessions: a live one may be written by the host at any moment, and the host compresses those itself once dormant.
+        let n = 0, before = 0, after = 0;
+        for (const { id } of h.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status IN ('done','failed') ORDER BY id`)) {
+          const r = compressRecord(id);
+          if (r) { n++; before += r.before; after += r.after; }
+        }
+        console.log(`Compressed ${n} finished session record(s): ${(before / 1e6).toFixed(1)} MB → ${(after / 1e6).toFixed(1)} MB.`);
+        break;
+      }
+      if (rest[0] !== 'backfill') { console.log('harness records backfill   copy every agent session the runtimes still hold into data/records\nharness records compress   compress the records of finished sessions (the host does dormant ones itself)'); break; }
+      let n = 0, missing = 0;
+      for (const s of h.db.all<any>('SELECT id, runtime, sdk_session_id, home_dir, account_id FROM sessions WHERE sdk_session_id IS NOT NULL ORDER BY id')) {
+        const a = s.account_id ? h.account(s.account_id) : null;
+        const { added } = captureSession(s, a?.kind === 'config_dir' ? a.value : undefined);
+        if (added) { n++; console.log(`S-${s.id} (${s.runtime ?? 'claude'}): ${added} entries`); }
+        else if (!existsSync(recordPath(s.id)) && !existsSync(compressedPath(s.id))) { missing++; console.log(`S-${s.id} (${s.runtime ?? 'claude'}): the runtime no longer has it`); }
+      }
+      console.log(`${n} session(s) recorded${missing ? `, ${missing} gone from the runtime already` : ''}.`);
+      break;
+    }
     case 'log': {
       const file = join(DATA_DIR, 'logs', `S-${parseId(rest[0])}.log`);
       if (!existsSync(file)) throw new HarnessError('No transcript for that session yet.');
