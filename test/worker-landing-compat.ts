@@ -14,7 +14,7 @@ try {
   h.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker' });
   const manager = h.hire({ handle: 'manager', kind: 'human' }).id;
   const worker = h.hire({ handle: 'worker', kind: 'agent' }).id;
-  const reviewer = h.hire({ handle: 'reviewer', kind: 'agent' }).id;
+  const reviewer = h.hire({ handle: 'reviewer', kind: 'agent', position: 'reviewer' }).id;
   const ticket = h.createTicket({ by: manager, title: 'Disposable approval fixture' });
   h.updateTicket(ticket, manager, { status: 'review' });
   const item = h.addItem({ on: `T-${ticket}`, by: manager, kind: 'check', text: 'Independent review' });

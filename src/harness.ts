@@ -1959,9 +1959,24 @@ export class Harness {
       if (blocking.length) fail(`T-${t.id} has open items: ${blocking.map(i => `#${i.id} ${i.text}`).join('; ')}. Mark each done (with its outcome) or strike it (with the reason) before asking for review.`);
       let item = this.db.get<Item>(`SELECT * FROM items WHERE owner_type='ticket' AND owner_id=? AND reviewer_id IS NOT NULL AND state<>'struck' ORDER BY id DESC LIMIT 1`, t.id);
       let reviewer: Staff | undefined, how: string;
-      if (item) { reviewer = this.staff(item.reviewer_id!); how = 'reviewer of this ticket'; }
-      else if ((reviewer = this.lineageReviewer(t))) how = 'reviewer of a related ticket';
-      else if ((reviewer = this.tagReviewer(t))) how = 'reviewer on the same area';
+      const skipped: string[] = [];
+      if (item) {
+        reviewer = this.staff(item.reviewer_id!);
+        const reason = this.reviewIneligible(reviewer, t, by, true);
+        if (reason) fail(`T-${t.id}'s reviewer @${reviewer.handle} is unavailable: ${reason}. Ask the owner to resolve the review assignment; no new round was created.`);
+        // A retry while the reviewer has not returned findings must not invalidate an active round.
+        // Rework (leaving review) or a verdict outcome makes the next request a new round.
+        if (t.status === 'review' && item.state === 'open' && !item.outcome && reviewer.status === 'active' && this.activeSession(reviewer.id)) {
+          const pending = this.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1`, t.id);
+          if (pending) {
+            const prior = JSON.parse(pending.payload);
+            if (prior.reviewer === reviewer.id) return `Review round ${prior.round} of T-${t.id} is already pending with @${reviewer.handle}; check #${item.id}, findings in C-${prior.conversation}. No new round created. Post additional context there; after findings or rework, call review_request again.`;
+          }
+        }
+        how = 'reviewer of this ticket';
+      }
+      else if ((reviewer = this.lineageReviewer(t, by, skipped))) how = 'reviewer of a related ticket';
+      else if ((reviewer = this.tagReviewer(t, by, skipped))) how = 'reviewer on the same area';
       else how = 'new reviewer';
       const revived = reviewer?.status === 'retired';
       if (!reviewer) reviewer = this.hireReviewer(t, me);
@@ -1971,9 +1986,7 @@ export class Harness {
         const itemId = this.db.insert(`INSERT INTO items (owner_type,owner_id,kind,text,reviewer_id,created_by,created_at,updated_at) VALUES ('ticket',?,'check',?,?,?,?,?)`,
           t.id, `Reviewed by @${reviewer.handle}: one-line verdict`, reviewer.id, by, now(), now());
         item = this.db.get<Item>('SELECT * FROM items WHERE id=?', itemId)!;
-      } else if (item.state === 'done') {
-        this.db.run(`UPDATE items SET state='open', updated_by=?, updated_at=?, landing_approval_id=NULL WHERE id=?`, by, now(), item.id);
-      }
+      } else this.db.run(`UPDATE items SET state='open', outcome=NULL, updated_by=?, updated_at=?, landing_approval_id=NULL WHERE id=?`, by, now(), item.id);
       const round = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=?`, t.id)!.n + 1;
       if (t.status !== 'review') this.updateTicket(t.id, by, { status: 'review' });
       // one review chat per ticket, between whoever asks and the reviewer; later rounds reuse it
@@ -1991,11 +2004,26 @@ export class Harness {
         const earlier = revived ? `You reviewed T-${t.id} before, in an earlier session that has since ended. Your earlier findings are in C-${convId}: read them first.\n\n` : '';
         this.queuePrompt(reviewer.id, `${earlier}You have been asked to review T-${t.id} (C-${convId}).\n\n${ask}`, { ticket_id: t.id, position: REVIEW_POOL, conversations: [convId] });
       }
-      this.emit({ type: 'review.requested', entity: ['ticket', t.id], actor: by, project_id: t.project_id, payload: { reviewer: reviewer.id, round, conversation: convId },
+      this.emit({ type: 'review.requested', entity: ['ticket', t.id], actor: by, project_id: t.project_id, payload: { reviewer: reviewer.id, round, conversation: convId, reason: how, revived: !!revived, skipped: [...new Set(skipped)] },
         summary: `T-${t.id} review round ${round} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}), C-${convId}` });
       this.logTicket(t.id, by, 'note', `Review round ${round} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}); check #${item.id}; findings in C-${convId}`);
       return `Review round ${round} of T-${t.id} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}). T-${t.id} is in review with check #${item.id} open for their verdict; findings come in C-${convId}. Answer them there; end your turn while you wait.`;
     });
+  }
+
+  /** New work must be independent and within capacity. Same-ticket rounds retain their reviewer,
+   * including retirement revival, but never override a pause, conflict or removed reviewer role. */
+  private reviewIneligible(s: Staff, t: Ticket, by: number, sameTicket = false): string | undefined {
+    if (s.id === t.assignee_id || s.id === t.owner_id || s.id === by) return 'reviewer is the assignee, owner or requester';
+    if (s.kind !== 'agent') return 'reviewer is not a reviewer agent';
+    if (s.status !== 'active' && !(sameTicket && s.status === 'retired')) return `reviewer is ${s.status}`;
+    const role = s.status === 'retired'
+      ? this.db.get<{ slug: string }>(`SELECT p.slug FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=? AND p.kind='worker' ORDER BY st.id DESC LIMIT 1`, s.id)?.slug === REVIEW_POOL
+      : this.seatsOf(s.id).some(p => p.slug === REVIEW_POOL && p.kind === 'worker');
+    if (!role) return 'reviewer pool seat is unavailable';
+    const open = this.db.get<{ n: number }>(`SELECT COUNT(DISTINCT i.owner_id) n FROM items i JOIN tickets x ON x.id=i.owner_id WHERE i.owner_type='ticket' AND i.reviewer_id=? AND i.state='open' AND x.status NOT IN ('done','cancelled')`, s.id)!.n;
+    if (!sameTicket && open >= REVIEW_CAPACITY) return `reviewer already holds ${open} open reviews (capacity ${REVIEW_CAPACITY})`;
+    return undefined;
   }
 
   /** The latest open-or-concluded review chat of a ticket that the reviewer has posted in or been asked in (by its title and link). */
@@ -2011,7 +2039,7 @@ export class Harness {
     if (!onTickets.length) return [];
     return this.db.all<{ id: number; last: string }>(
       `SELECT i.reviewer_id id, MAX(i.updated_at) last FROM items i JOIN staff s ON s.id=i.reviewer_id
-        WHERE i.owner_type='ticket' AND i.owner_id IN (${onTickets.map(() => '?').join(',')}) AND s.status='active' GROUP BY i.reviewer_id ORDER BY last DESC`, ...onTickets);
+        WHERE i.owner_type='ticket' AND i.state<>'struck' AND i.owner_id IN (${onTickets.map(() => '?').join(',')}) AND s.status='active' GROUP BY i.reviewer_id ORDER BY last DESC, i.reviewer_id`, ...onTickets);
   }
 
   /** Tickets related to this one by lineage: parent, siblings, children (by parent or farmed-out item), depends-on and found-in, each way. */
@@ -2025,22 +2053,26 @@ export class Harness {
     return [...new Set(ids.map(r => r.id).filter((x): x is number => x != null && x !== t.id))];
   }
 
-  private lineageReviewer(t: Ticket): Staff | undefined {
-    const r = this.liveReviewers(this.relatedTickets(t))[0];
+  private lineageReviewer(t: Ticket, by: number, skipped: string[]): Staff | undefined {
+    const r = this.liveReviewers(this.relatedTickets(t)).find(r => {
+      const s = this.staff(r.id), reason = this.reviewIneligible(s, t, by);
+      if (reason) skipped.push(`@${s.handle}: ${reason}`);
+      return !reason;
+    });
     return r ? this.staff(r.id) : undefined;
   }
 
   /** A live reviewer whose reviewed tickets share the most tags with this one (at least one), and who has room for another review. */
-  private tagReviewer(t: Ticket): Staff | undefined {
+  private tagReviewer(t: Ticket, by: number, skipped: string[]): Staff | undefined {
     const tags = this.tagsOf('ticket', t.id);
     if (!tags.length) return undefined;
     const reviewed = this.db.all<{ id: number }>(`SELECT DISTINCT owner_id id FROM items WHERE owner_type='ticket' AND reviewer_id IS NOT NULL AND owner_id<>?`, t.id).map(r => r.id);
     let best: { id: number; score: number; last: string } | undefined;
     for (const r of this.liveReviewers(reviewed)) {
-      const open = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM items i JOIN tickets x ON x.id=i.owner_id WHERE i.owner_type='ticket' AND i.reviewer_id=? AND i.state='open' AND x.status NOT IN ('done','cancelled')`, r.id)!.n;
-      if (open >= REVIEW_CAPACITY) continue;
+      const s = this.staff(r.id), reason = this.reviewIneligible(s, t, by);
+      if (reason) { skipped.push(`@${s.handle}: ${reason}`); continue; }
       const theirs = new Set(this.db.all<{ name: string }>(`SELECT DISTINCT g.name FROM items i JOIN taggings x ON x.entity_type='ticket' AND x.entity_id=i.owner_id JOIN tags g ON g.id=x.tag_id
-        WHERE i.owner_type='ticket' AND i.reviewer_id=?`, r.id).map(x => x.name));
+        WHERE i.owner_type='ticket' AND i.state<>'struck' AND i.reviewer_id=?`, r.id).map(x => x.name));
       const score = tags.filter(g => theirs.has(g)).length;
       if (score && (!best || score > best.score || (score === best.score && r.last > best.last))) best = { id: r.id, score, last: r.last };
     }
