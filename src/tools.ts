@@ -211,7 +211,7 @@ tool('ticket_list', 'List tickets, soonest due and highest priority first. With 
   const me = c.h.staff(c.staffId).handle;
   return c.h.listTickets({ ...a, assignee: a.mine ? me : a.assignee, owner: a.owned ? me : undefined, open_only: !a.include_closed && !a.status });
 });
-tool('ticket_update', 'Change a ticket. Keep `now` current: one line saying where the work is at this moment (it is overwritten, not appended). Moving to "review" or "done" requires every item to be done or struck. The assignee hands off with status "review" plus a result; the owner (or a manager/human) signs off with "done".', {
+tool('ticket_update', 'Change a ticket. Keep `now` current: one line saying where the work is at this moment (it is overwritten, not appended). Moving to "review" or "done" requires every item to be done or struck (only a review check may stay open at "review"; prefer review_request for that). The assignee hands off with status "review" plus a result; the owner (or a manager/human) signs off with "done".', {
   ticket: id('e.g. T-12'), now: z.string().optional().describe('One line: where it is at right now'), status: z.enum(TICKET_STATUSES).optional(),
   result: z.string().optional().describe('Outcome and where the deliverable is (branch, PR, vault item, files)'), title: z.string().optional(),
   label: z.string().optional().describe('Short label of 1–2 words (max 24 chars) shown beside people in the UI; "" clears it'), brief: z.string().optional(),
@@ -234,6 +234,9 @@ tool('item_set', 'Update an item. state "done": it has been addressed (checklist
   text: z.string().optional().describe('Reword the item'),
   reason: z.string().optional().describe('One line on why. Required when you change a ticket someone else is working (for a strike, the outcome serves).'),
 }, (c, a) => c.h.setItem(parseId(a.item), c.staffId, a));
+tool('review_request', 'Ask for a review of a ticket once its work is done. Routes it to the right reviewer by itself: the one who reviewed earlier rounds of this ticket, else a reviewer of a related ticket (parent, sibling, dependency, found-in), else one on the same area, else a fresh one. Every item except the review check must be done or struck. The ticket goes to "review" with the review check open; the assignee does not change. Findings come in the ticket\'s review chat. For a re-review after fixes, call it again: it goes back to the same reviewer. For the assignee or owner of the ticket, or a manager.', {
+  ticket: id('e.g. T-12'), note: z.string().optional().describe('What to look at this round, e.g. what changed since the last one'),
+}, (c, a) => c.h.reviewRequest(c.staffId, parseId(a.ticket), a.note));
 tool('template_list', 'Ticket templates: reusable brief skeletons with default tags and checklist items.', {}, c => c.h.templates());
 tool('template_define', 'Create or update a ticket template. Requires management rights.', {
   slug: z.string(), name: z.string().optional(), kind: z.enum(TICKET_KINDS).optional(), brief: z.string().optional(), tags, items: itemSpec,

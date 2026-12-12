@@ -734,6 +734,10 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   lee('item_add', { on: `T-${eid}`, kind: 'scope', text: 'grab', sub_ticket: foreign, reason: 'grab' });
   throws(() => lee('worker_spawn', { position: 'coder', ticket: `T-${foreign}` }), refused);
   assert.equal(h.ticket(foreign).parent_id, null); assert.equal(h.ticket(foreign).assignee_id, h.staff('sam').id);
+  // a sub-epic is refused cleanly (a worker on it would become a lead), nothing changes
+  const subEpic = mk('Sub epic', { kind: 'epic', parent: `T-${eid}` });
+  throws(() => lee('worker_spawn', { position: 'coder', ticket: `T-${subEpic}` }), /is itself an epic\. A manager appoints its lead/);
+  assert.equal(h.ticket(subEpic).assignee_id, null);
   // closed epics confer nothing
   const later = mk('Later child', { parent: `T-${eid}` });
   morgan('ticket_update', { ticket: `T-${eid}`, status: 'cancelled', reason: 'test' });
@@ -741,6 +745,91 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   morgan('ticket_update', { ticket: `T-${eid}`, status: 'open', reason: 'test' });
   lee('worker_spawn', { position: 'coder', ticket: `T-${later}` });   // reopened: allowed again
   ok('epic lead: spawns coders for its epic\'s sub-tickets, refused elsewhere and for closed, self-made or self-assigned epics and self-farmed tickets; worker reports to the lead');
+}
+
+// ── review affinity (T-36, D-4, design C-9 / C-35) ──
+{
+  h.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker', reports_to: 'eng-manager', model: 'gpt-6.1-sol', account: 'codex' });
+  const tid = (title: string) => h.db.get<{ id: number }>('SELECT id FROM tickets WHERE title=? ORDER BY id DESC', title)!.id;
+  morgan('ticket_create', { title: 'Affinity A', tags: ['harness', 'host'], workdirs: ['D:/repo-a'], items: [{ kind: 'check', text: 'tests pass' }] });
+  const A = tid('Affinity A');
+  const cA = JSON.parse(morgan('worker_spawn', { position: 'coder', ticket: `T-${A}` })).worker.slice(1);
+  const coderA = as(cA, h.activeSession(h.staff(cA).id)!.id);
+  throws(() => coderA('review_request', { ticket: `T-${A}` }), /open items: #\d+ tests pass/);
+  const testsItem = h.itemsOf('ticket', A).find(i => i.text === 'tests pass')!.id;
+  coderA('item_set', { item: testsItem, state: 'done', outcome: 'npm test green' });
+  throws(() => as('kit')('review_request', { ticket: `T-${A}` }), /Only the assignee or owner/);
+  notices(cA); notices('morgan');
+  const r1 = coderA('review_request', { ticket: `T-${A}`, note: 'Look at the gate first' });
+  assert.match(r1, new RegExp(`Review round 1 of T-${A} → @reviewer-t${A} \\(new reviewer\\)`));
+  const rev = h.staff(`reviewer-t${A}`), revSession = h.activeSession(rev.id)!;
+  assert.equal(h.ticket(A).assignee_id, h.staff(cA).id, 'the assignee is not displaced (T-25)');
+  assert.equal(h.ticket(A).status, 'review', 'review with the review check open');
+  const check = h.itemsOf('ticket', A).find(i => i.reviewer_id === rev.id)!;
+  assert.equal(check.state, 'open'); assert.equal(check.kind, 'check');
+  assert.deepEqual(h.managersOf(rev).map(s => s.handle), ['morgan'], 'reports to the ticket owner');
+  assert.equal(h.runtimeFor(rev).provider, 'codex'); assert.equal(h.runtimeFor(rev).model, 'gpt-6.1-sol');
+  assert.equal(revSession.ticket_id, A); assert.match(revSession.prompt!, /Look at the gate first/);
+  assert.equal(h.inbox(rev.id).length, 0, 'a new session takes the request as its prompt; the chat notice is not delivered twice');
+  assert.ok(!h.writableDirs(revSession.id).includes('D:/repo-a'), 'reviewer gets no write access (T-25)');
+  assert.ok(h.writableDirs(h.activeSession(h.staff(cA).id)!.id).includes('D:/repo-a'), 'the assignee keeps it');
+  assert.match(buildSystemPrompt(h, revSession), /You are a reviewer/);
+  assert.match(buildSystemPrompt(h, h.activeSession(h.staff(cA).id)!), /review_request/);
+  const chat = Number(/C-(\d+)/.exec(r1.split('findings come in ')[1])![1]);
+  assert.match(h.conversation(chat).title, new RegExp(`^Review: T-${A} `));
+  throws(() => morgan('ticket_update', { ticket: `T-${A}`, status: 'done' }), /open items: #\d+ Reviewed by/);
+  // the reviewer's verdict: no reason needed for its own check; the coder hears it
+  h.db.run(`UPDATE sessions SET status='idle' WHERE id=?`, revSession.id);
+  const reviewer = as(rev.handle, revSession.id);
+  reviewer('item_set', { item: check.id, outcome: 'gate lets done through: fix updateTicket' });
+  assert.match(notices(cA).join('\n'), /gate lets done through/);
+  // round 2 goes back to the same reviewer, woken in the same chat
+  notices(rev.handle);
+  const r2 = coderA('review_request', { ticket: `T-${A}` });
+  assert.match(r2, new RegExp(`round 2 of T-${A} → @${rev.handle} \\(reviewer of this ticket\\)`));
+  assert.equal(h.activeSession(rev.id)!.id, revSession.id, 'same session, not a new one');
+  const woke = h.takeNotices(rev.id);
+  assert.ok(woke.some(n => n.urgent && n.entity_type === 'conversation' && n.entity_id === chat && /Review round 2/.test(n.body)));
+  reviewer('item_set', { item: check.id, state: 'done', outcome: 'fixed, verified' });
+  assert.match(notices('morgan').join('\n'), /fixed, verified/);
+  morgan('ticket_update', { ticket: `T-${A}`, status: 'done' });
+  assert.ok(notices(rev.handle).some(n => /review → done/.test(n)), 'the reviewer hears the close (#147)');
+  // related work lands on the same reviewer; then the same area; else a fresh one
+  morgan('ticket_create', { title: 'Affinity B', depends_on: [`T-${A}`] });
+  assert.match(morgan('review_request', { ticket: `T-${tid('Affinity B')}` }), /→ @reviewer-t\d+ \(reviewer of a related ticket\)/);
+  assert.equal(h.itemsOf('ticket', tid('Affinity B')).find(i => i.reviewer_id)!.reviewer_id, rev.id);
+  morgan('ticket_create', { title: 'Affinity C', tags: ['host'] });
+  assert.match(morgan('review_request', { ticket: `T-${tid('Affinity C')}` }), new RegExp(`→ @${rev.handle} \\(reviewer on the same area\\)`));
+  morgan('ticket_create', { title: 'Affinity D', tags: ['web'] });
+  const D = tid('Affinity D');
+  assert.match(morgan('review_request', { ticket: `T-${D}` }), new RegExp(`→ @reviewer-t${D} \\(new reviewer\\)`));
+  // the idle sweep: temporary workers idle over the limit, unless paused or waiting on someone; never standing seats
+  const old = new Date(Date.now() - 25 * 3_600_000).toISOString();
+  h.db.run(`UPDATE sessions SET status='idle', updated_at=? WHERE status IN ('idle','queued')`, old);
+  const swept = h.sweepable(24 * 3_600_000).map(s => h.staff(s.staff_id).handle);
+  assert.ok(swept.includes(rev.handle));
+  assert.ok(!swept.includes('morgan'), 'standing seats are never swept');
+  morgan('ticket_create', { title: 'Affinity waiting', assignee: cA, items: [] });
+  as(cA)('ticket_update', { ticket: `T-${tid('Affinity waiting')}`, status: 'review', result: 'x' });
+  assert.ok(!h.sweepable(24 * 3_600_000).some(s => s.staff_id === h.staff(cA).id), 'a worker waiting on review is not swept');
+  h.setPaused(h.staff('manu').id, `reviewer-t${D}`, true);
+  assert.ok(!h.sweepable(24 * 3_600_000).some(s => s.staff_id === h.staff(`reviewer-t${D}`).id), 'paused staff are not swept');
+  h.closeSession(h.activeSession(rev.id)!.id, 'Ended by the host after 24h without work');
+  assert.equal(h.staff(rev.handle).status, 'retired');
+  const grave = h.graveyard().find(g => g.handle === rev.handle)!;
+  assert.ok(grave.swept && grave.ended_at);
+  assert.deepEqual(grave.reviewed.map(t => t!.ref).sort(), [`T-${A}`, `T-${tid('Affinity B')}`, `T-${tid('Affinity C')}`].sort());
+  // a retired reviewer is skipped for related work, but revived for another round of its own ticket (#146)
+  morgan('ticket_create', { title: 'Affinity E', depends_on: [`T-${A}`] });
+  assert.match(morgan('review_request', { ticket: `T-${tid('Affinity E')}` }), /\(new reviewer\)/);
+  morgan('ticket_update', { ticket: `T-${A}`, status: 'in_progress' });
+  const r3 = coderA('review_request', { ticket: `T-${A}` });
+  assert.match(r3, new RegExp(`round 3 of T-${A} → @${rev.handle} \\(revived reviewer of this ticket\\)`));
+  const back = h.activeSession(rev.id)!;
+  assert.equal(h.staff(rev.handle).status, 'active'); assert.equal(back.status, 'queued'); assert.notEqual(back.id, revSession.id);
+  assert.match(back.prompt!, new RegExp(`earlier findings are in C-${chat}`)); assert.ok(h.isMember(chat, rev.id));
+  assert.equal(h.itemsOf('ticket', A).find(i => i.reviewer_id === rev.id)!.state, 'open', 'the check is reopened for the new round');
+  ok('review affinity: review_request routes same ticket → lineage → area → fresh, keeps the assignee, grants no writes, gates done not review, idle sweep skips the waiting, graveyard, revival');
 }
 
 assert.ok(TOOLS.length > 40);

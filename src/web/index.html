@@ -390,7 +390,8 @@ function renderSide() {
   document.getElementById('nav').replaceChildren(...[
     link('inbox', 'Inbox', S.unread ? el('span', { class: 'badge' }, S.unread) : null), link('conversations', 'Conversations'),
     S.decisions.length ? link('decisions', el('span', { class: 'ask' }, 'Decisions needed'), el('span', { class: 'badge', style: 'background:var(--warn);color:#fff' }, S.decisions.length)) : null,
-    link('tickets', 'Tickets'), link('kb', 'Knowledge base'), link('roles', 'Roles'), link('accounts', 'Accounts')].filter(Boolean));
+    link('tickets', 'Tickets'), link('kb', 'Knowledge base'), link('roles', 'Roles'), link('accounts', 'Accounts'),
+    S.retired ? link('graveyard', 'Graveyard', el('span', { class: 'muted', style: 'font-weight:400' }, S.retired)) : null].filter(Boolean));
   document.getElementById('limits').replaceChildren(el('a', { href: '#/accounts' }, el('h2', { style: 'margin:4px 0 0' }, 'Usage limits'),
     S.accounts.map(a => [el('div', { class: 'acct' }, el('span', {}, a.name), el('span', { class: 'muted', style: 'font-weight:400' }, a.provider)),
       a.paused_until ? el('div', { class: 'err', style: 'font-size:12px;margin:2px 0', title: a.paused_reason || '' }, `Paused until ${new Date(a.paused_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}: ${a.paused_reason || 'usage limit reached'}`) : null,
@@ -535,6 +536,7 @@ async function route() {
     else if (section === 'inbox') await viewInbox();
     else if (section === 'accounts') await viewAccounts(id);
     else if (section === 'decisions') await viewDecisions();
+    else if (section === 'graveyard') await viewGraveyard(id);
     // the landing view replaces the bare entry rather than adding one, so Back from it leaves the app instead of bouncing here again
     else location.replace('#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me));
   } catch (e) { main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
@@ -774,6 +776,33 @@ async function viewTickets(id) {
   let seen = '';
   const load = async () => { const t = await api('ticket/' + id), j = JSON.stringify(t); if (j !== seen) { seen = j; detail.replaceChildren(renderTicket(t)); } };
   await load(); every(load, 4000);
+}
+
+// ── graveyard (T-36, C-14): agents who have left, with what they worked and reviewed and when they ended ──
+async function viewGraveyard(handle) {
+  const rows = await api('graveyard');
+  const tlist = ts => ts.map(t => ticketRef(t.ref, t.short, t.title, true));
+  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('span', { class: 'muted', style: 'font-size:12px' }, `${rows.length} former agent${rows.length === 1 ? '' : 's'}, most recently ended first`)),
+    rows.map(r => el('a', { class: 'trow' + (r.handle === handle ? ' on' : ''), href: '#/graveyard/' + r.handle, title: r.name },
+      el('div', { class: 'l1' }, el('span', { class: 'ref' }, '@' + r.handle), r.role ? el('span', { class: 'muted' }, r.role) : null,
+        el('span', { class: 'cnt', title: r.ended_at ? 'Ended ' + new Date(r.ended_at).toLocaleString() : 'Never ran a session' }, r.ended_at ? ago(r.ended_at) : '—')),
+      r.worked.length || r.reviewed.length ? el('div', { class: 'l2' }, r.worked.length ? ['worked ', tlist(r.worked)] : null, r.worked.length && r.reviewed.length ? ' · ' : null, r.reviewed.length ? ['reviewed ', tlist(r.reviewed)] : null) : null)),
+    rows.length ? null : el('div', { class: 'empty' }, 'Nobody has left yet.'));
+  const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Graveyard'), el('div', { class: 'meta' }, 'Workers and reviewers whose sessions have ended: what they worked on and when they left. Their chats and tickets stay on record.')),
+    el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  const r = rows.find(x => x.handle === handle);
+  if (!r) return detail.append(el('div', { class: 'muted' }, 'Pick someone to see what they did.'));
+  const chips = ts => ts.length ? el('div', { class: 'chips' }, ts.map(t => tChip(t))) : el('span', { class: 'muted' }, 'none');
+  detail.append(el('div', { class: 'tk' },
+    el('div', {}, el('span', { class: 'id' }, '@' + r.handle), r.role ? el('span', { class: 'muted' }, ' · ' + r.role) : null),
+    el('h1', {}, r.name),
+    el('div', { class: 'meta' }, el('span', { class: 'chip' }, el('b', {}, 'ended'), r.ended_at ? new Date(r.ended_at).toLocaleString() : 'never ran'),
+      el('span', { class: 'chip' }, el('b', {}, 'sessions'), String(r.sessions)), r.swept ? el('span', { class: 'chip', title: 'Ended by the host after a day without work (D-4)' }, 'idle sweep') : null),
+    r.summary ? el('div', { class: 'result' }, el('span', { class: 'cap' }, 'Last summary'), linkify(r.summary)) : null,
+    el('h2', {}, 'Worked'), el('div', { class: 'card' }, chips(r.worked)),
+    el('h2', {}, 'Reviewed'), el('div', { class: 'card' }, chips(r.reviewed)),
+    el('p', {}, el('a', { href: '#/team/' + r.handle + '/session' }, 'Open their sessions and transcripts'))));
 }
 
 // ── knowledge base ──

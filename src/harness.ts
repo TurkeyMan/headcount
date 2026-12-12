@@ -1560,6 +1560,8 @@ export class Harness {
         if (!epic) fail(p.ticket_id
           ? `You may spawn workers only for sub-tickets of an epic you own or are assigned; T-${p.ticket_id} is not one. Ask your manager.`
           : 'Your position is not allowed to spawn workers. Ask your manager.');
+        // A worker on an epic would become its lead and could spawn in turn: who leads an epic is a manager's call (see updateTicket).
+        if (this.ticket(p.ticket_id!).kind === 'epic') fail(`T-${p.ticket_id} is itself an epic. A manager appoints its lead; you may spawn workers for its tasks once it has one, or ask your manager.`);
         // A ticket farmed out by item_add has no parent_id; set it so the sub-ticket's status notices (review) reach the epic's owner and assignee.
         if (!this.ticket(p.ticket_id!).parent_id) {
           this.db.run('UPDATE tickets SET parent_id=? WHERE id=?', epic!.id, p.ticket_id!);

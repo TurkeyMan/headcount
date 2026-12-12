@@ -211,6 +211,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
       context: h.ctxList('position', p.id), expertise: h.tagsOf('position', p.id), resolved: h.explainRuntime(undefined, p),
       by_account: Object.fromEntries(h.accounts().map(a => [a.name, h.explainRuntime(undefined, { ...p, account_id: a.id, model: null })])),
     }))],
+    // T-36 (C-14): agents who have left, with what they worked and reviewed and when they ended
+    ['GET', /^\/api\/graveyard$/, () => h.graveyard()],
     ['GET', /^\/api\/ticket\/T?-?(\d+)$/, m => ticketDetail(Number(m[1]), 200)],
     ['GET', /^\/api\/tickets$/, (_m, _b, url) => h.findTickets({ open_only: url.searchParams.get('all') !== '1', limit: 200 }).map(ticketSummary)],
     ['GET', /^\/api\/accounts$/, () => ({ default: h.defaultAccount()?.name ?? null, accounts: h.accounts().map(a => ({ ...h.accountView(a), checked_at: a.usage_at })) })],
