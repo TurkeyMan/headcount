@@ -99,6 +99,7 @@ tool('org_chart', 'The position hierarchy with current occupants.', {}, c => c.h
 tool('position_define', 'Create or update a position (role). Requires management rights. kind "worker" makes it a pool that worker_spawn draws temporary staff from.', {
   slug: z.string(), title: z.string().optional(), description: z.string().optional().describe('What the role is responsible for'),
   role_prompt: z.string().optional().describe('Standing instructions given to any agent occupying this position'),
+  worker_models: z.array(z.string()).max(50).optional().describe('Optional suitable model IDs for automatic worker credit balancing. Clear fixed role account/model to enable; [] disables it. Explicit account overrides bypass selection; explicit model constrains the list.'),
   reports_to: z.string().optional().describe('Slug of the position this one reports to'), kind: z.enum(['standing', 'worker']).optional(),
   model: z.string().optional().describe('Default model for agents in this position, e.g. claude-opus-5-5. "" clears it.'),
   account: z.string().optional().describe('Default account for agents in this position (see account_list). "" clears it.'), can_manage: z.boolean().optional(),

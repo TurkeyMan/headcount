@@ -118,7 +118,7 @@ try {
     live.setAccountUsage(b.id, { ok: true, checked_at: iso(56), windows: [{ key: 'weekly', label: 'weekly', used_pct: 1, resets_at: iso(60) }] });
     live.deleteAccount('other');
     const replacement = live.defineAccount({ name: 'replacement', provider: 'codex' });
-    assert.equal(replacement.id, b.id, 'exercise SQLite rowid reuse');
+    assert.ok(replacement.id > b.id, 'deleted account ids are never reused (T-59)');
     assert.equal(live.usageHistory(replacement.id).windows.length, 0, 'new account cannot inherit history');
     const originalGet = live.db.get.bind(live.db);
     let archiveLedgerQueries = 0;

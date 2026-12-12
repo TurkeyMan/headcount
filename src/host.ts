@@ -623,7 +623,10 @@ export class Host {
         // Handover starts fresh natively, but inherits the source's execution settings before explicit target options apply.
         h.db.run('UPDATE sessions SET token=? WHERE id=?', randomBytes(24).toString('hex'), sessionId);
       } else {
-        const rt = h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined), account = rt.account ?? h.defaultAccount();
+        const rt = s.account_id && s.runtime
+          ? { account: h.account(s.account_id), model: s.model, provider: s.runtime }
+          : h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined);
+        const account = rt.account ?? h.defaultAccount();
         h.db.run('UPDATE sessions SET model=?, account_id=?, runtime=?, token=? WHERE id=?', rt.model, account?.id ?? null, rt.provider, randomBytes(24).toString('hex'), sessionId);
       }
       h.emit({ type: 'session.started', entity: ['session', sessionId], actor: me.id, summary: `S-${sessionId} started for @${me.handle}${s.ticket_id ? ` on T-${s.ticket_id}` : ''}` });
