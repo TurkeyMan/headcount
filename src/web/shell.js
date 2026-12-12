@@ -36,7 +36,7 @@ export function createShell({ root, onNavigate = () => {} }) {
   const entries = [
     ['team', 'People', 'Messages'], ['conversations', 'Chats', 'Conversations'],
     ['decisions', 'Attention', 'Attention'], ['tickets', 'Tickets', 'Tickets'], ['kb', 'Find', 'Find'],
-    ['inbox', 'Inbox', 'Inbox'], ['roles', 'Roles', 'Roles'], ['accounts', 'Accounts', 'Accounts'],
+    ['inbox', 'Inbox', 'Inbox'], ['roles', 'Roles', 'Roles'], ['accounts', 'Accounts', 'Accounts'], ['settings', 'Settings', 'Settings'],
     ['stoppages', 'Stopped', 'Stoppages'], ['projects','Projects','Projects'],
   ];
   const links = new Map(), sidebars = new Map(), routes = new Map();
