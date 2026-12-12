@@ -698,7 +698,7 @@ async function viewStaff(handle, tab) {
     if (!d.sessions.length) return body.append(el('div', { class: 'empty' }, 'No session yet. This agent starts one when it receives a message or a ticket.'));
     let current = d.sessions[0].id, count = -1;
     const log = el('div', { class: 'log' });
-    const picker = el('select', { style: 'width:auto', onchange: () => { current = picker.value; count = -1; load(); } },
+    const picker = el('select', { style: 'width:auto;max-width:100%', onchange: () => { current = picker.value; count = -1; load(); } },
       d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · ${sessionCostLabel(s)}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
     const info = el('div', { class: 'muted', style: 'margin-top:8px' });
     const KIND = { PROMPT: 'received', STEER: 'received while working', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
