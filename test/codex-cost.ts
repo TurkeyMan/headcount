@@ -40,7 +40,9 @@ try {
   assert.equal(sp.api_estimate.unsupported_turns, 2);
   assert.equal(sp.api_estimate.missing_token_turns, 2);
   assert.equal(sp.api_estimate.omitted_write_tokens, 10000);
-  assert.deepEqual(h.spendOf('ticket', ticket), sp);
+  const ticketSpend = h.spendOf('ticket', ticket);
+  assert.equal(ticketSpend.api_estimate.scope, `ticket-${ticket}`);
+  assert.deepEqual({ ...ticketSpend, api_estimate: { ...ticketSpend.api_estimate, scope: sp.api_estimate.scope } }, sp);
   const conv = h.spendOf('conversation', 7);
   assert.equal(conv.cost_usd, 0.615);
   assert.ok(Math.abs(conv.api_estimate.usd! - (20.2 / 2 + .1 / 3)) < 1e-10);

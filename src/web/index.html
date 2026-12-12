@@ -236,10 +236,12 @@ const list = s => s.split(',').map(x => x.trim()).filter(Boolean);
 /** T-41: spend (sum of ledger turns) as a compact chip: cost, then tokens. The tooltip says what is counted and what is missing. */
 const tok = n => n == null ? '?' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n);
 const usd = n => '$' + n.toFixed(n < 1 ? 4 : 2);
+const expandedEstimates = new Set();
 function estimateLine(e) {
   if (!e || !e.turns) return null;
   const label = `API-equivalent estimate — partial: ${e.usd == null ? 'unavailable' : usd(e.usd)} · ${e.covered_turns}/${e.turns} Codex turns with priced components · writes excluded`;
-  return el('details', { class: 'apiestimate', style: 'font-size:12px;white-space:normal;overflow-wrap:anywhere', title: e.assumptions },
+  return el('details', { class: 'apiestimate', style: 'font-size:12px;white-space:normal;overflow-wrap:anywhere', title: e.assumptions,
+    open: expandedEstimates.has(e.scope), ontoggle: event => { if (event.target.open) expandedEstimates.add(e.scope); else expandedEstimates.delete(e.scope); } },
     el('summary', { style: 'cursor:pointer' }, label),
     el('div', {}, `${e.assumptions} Rate version: ${e.rate_version}. ${e.unsupported_turns} unsupported-model turns; ${e.missing_token_turns} supported-model turns with missing token fields. ${e.omitted_write_tokens} reported write tokens omitted (zero may mean unreported).`),
     e.models.map(m => el('div', {}, `${m.model || 'Unknown model'}: ${m.turns} turns; ${m.usd == null ? 'unavailable' : usd(m.usd)}. `,

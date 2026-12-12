@@ -1769,7 +1769,7 @@ export class Harness {
       FROM ${from} WHERE ${where} AND l.runtime='codex' AND l.cost_usd IS NULL
       GROUP BY model, ${weight}, tokens_in IS NULL, tokens_out IS NULL, cache_read IS NULL`, id);
     return { turns: r.turns as number, cost_usd: r.cost_usd == null ? null : Math.round(r.cost_usd * 10000) / 10000,
-      api_estimate: codexCostEstimate(groups),
+      api_estimate: { ...codexCostEstimate(groups), scope: `${kind}-${id}` },
       tokens_in: n(r.tokens_in), tokens_out: n(r.tokens_out), cache_read: n(r.cache_read), cache_write: n(r.cache_write),
       unpriced: (r.unpriced ?? 0) as number, uncounted: (r.uncounted ?? 0) as number, estimate: kind === 'conversation' };
   }
