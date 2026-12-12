@@ -5,6 +5,52 @@ it does not open the Harness DB, fetch, move refs, stop processes, delete files,
 tick checks, or change ticket status. No daemon wiring is installed. All output
 is a proposal for human review. `finalised` is always false and `actions` empty.
 
+## Approved read-only observation expansion
+
+Morgan C-158 approved the isolated plan in
+`kb:t-76-minimal-read-only-observation-plan-and-source-discovery`; Riley C-157
+confirmed its boundaries. `src/landing-observation.ts` adds library adapters
+without DB, host scheduling, credentials, ref writes or cleanup. Inputs bind unit,
+review round/attestation IDs, full R and complete immutable T-84 reference
+snapshot/version. The caller supplies separately approved source registrations;
+the library checks identity but does not authenticate registration or attestations.
+There is no live T-84 storage integration in this artifact.
+
+The local adapter requires one explicit mapping of review and landing root,
+git-dir and common-dir identities. Full branch/base refs are mandatory. It
+verifies R exists at the landing source, checks ancestry, then repeats identity
+and ref observations to report concurrent drift. Missing R in an unpublished
+clone remains `commit_unavailable`. A successful `confirmed-historical` result
+does not establish cleanliness, current behavior or gate authority. The existing
+artifact audit and later separately approved finalisation must still run.
+
+`observePullRequest` always returns actionable `provider_unavailable` (or review
+binding failure): no provider client or production injection exists. The separate
+`validateSyntheticPullRequestEvidence` entry point labels every result
+`synthetic-test-only`, carries `productionProviderProof: false` and can only yield
+`synthetic-would-confirm-historical`, never `confirmed-historical`. Fixture
+assumptions do not prove a real provider can bind reviewed head to merged event.
+Both workflows remain in full T-76 scope. All outputs have `gateAuthority: false`
+and empty actions; no Merged tick, schedule or automatic done is implemented.
+
+Actual discovery V-126: shared common-dir is readable at D:/Code/harness/.git,
+master 5192f7b, no remotes; T-76 branch and 5e873d3 object are absent. Morgan
+confirmed there is no project PR/repository pointer or approved daemon credential
+boundary. Do not configure credentials or infer access from installed gh/app tools.
+
+Run `node --require ./test/file-backed-child-output.cjs test/landing-observation.ts`
+in the Windows sandbox. It retains real local-repo fixtures and every file's
+before/after SHA-256, including refs/index/object files. Cases include two-clone
+invisibility, explicit registration/identity/base failures, ordinary ancestry,
+reverted behavior and moved review tips. A test-only concurrent writer moves a
+throwaway ref after ancestry: output must stop with `source_drift`, with only
+the injected writer's expected ref/reflog bytes changed. Synthetic PR fixtures
+cover access/offline/rate limit, identity/base/head drift, stale/future evidence,
+closed/test/queued states, missing/unreachable result and unproven squash/rebase
+binding. No fixture deletion. Typecheck is required. Existing audit regression
+and 35-smoke evidence remain in V-100/V-93 respectively; this expansion changes
+no existing source files or host integration.
+
 Manifest fields (paths must be absolute and exist):
 
 ```json
