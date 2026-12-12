@@ -1,5 +1,6 @@
 import { now } from './db.ts';
 import { HarnessError, type Harness, type Item } from './harness.ts';
+import type { ReviewRound, ReviewVerdict } from './reviews.ts';
 
 export type LandingState = 'queued' | 'checking' | 'publishing' | 'restart_pending' | 'restart_failed' | 'succeeded' | 'failed' | 'blocked';
 export type Landing = {
@@ -41,6 +42,25 @@ function validateObjects(a: Request) {
     throw new HarnessError('Supply three full SHA-1 object IDs and a commit different from the expected master HEAD.');
 }
 
+/** Structured PASS is evidence, never a publication approval. Recheck it at explicit approval and publication. */
+function structuredReview(h: Harness, review: Review, commit: string): boolean {
+  const round = h.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE request_event_id=?', review.review_event_id);
+  if (!round) return false; // Legacy round keeps its existing check/verdict contract.
+  const reviewer = h.staff(review.reviewer_id!);
+  const completed = round.result_event_id && h.db.get<Approval>(`SELECT id,actor_id,payload FROM events WHERE id=? AND type='review.completed'`, round.result_event_id);
+  const evidence = completed && JSON.parse(completed.payload);
+  const result: ReviewVerdict | null = round.result_json ? JSON.parse(round.result_json) : null;
+  const packet = JSON.parse(round.packet_json);
+  if (round.superseded_at || round.item_id !== review.id || round.reviewer_id !== review.reviewer_id || round.round !== review.round
+    || round.requester_id === reviewer.id || reviewer.kind !== 'agent' || reviewer.status !== 'active'
+    || !h.seatsOf(reviewer.id).some(p => p.slug === 'reviewer' && p.kind === 'worker')
+    || result?.verdict !== 'pass' || !completed || completed.actor_id !== reviewer.id
+    || evidence.request_event_id !== review.review_event_id || evidence.source_id !== round.source_id
+    || (packet.commit && packet.commit !== commit))
+    throw new HarnessError('The current structured PASS, reviewer and exact source must match this explicit landing approval.');
+  return true;
+}
+
 export function approveLanding(h: Harness, by: number, a: Request & { round: number }) {
   validateObjects(a);
   return h.db.tx(() => {
@@ -50,7 +70,10 @@ export function approveLanding(h: Harness, by: number, a: Request & { round: num
     if (review.round !== a.round || review.ticket_status !== 'review' || review.state === 'struck')
       throw new HarnessError('This approval must name the current requested review round.');
     const verdict = `PASS land master ${a.commit} ${a.base} ${a.tree}`;
-    h.setItem(review.id, by, { state: 'done', outcome: verdict });
+    if (structuredReview(h, review, a.commit)) {
+      // This dedicated authenticated transition may stamp the check; generic item_set remains forbidden.
+      h.db.run(`UPDATE items SET state='done', outcome=?, updated_by=?, updated_at=?, landing_approval_id=NULL WHERE id=?`, verdict, by, now(), review.id);
+    } else h.setItem(review.id, by, { state: 'done', outcome: verdict });
     const approval = h.emit({ type: 'landing.approved', entity: ['item', review.id], actor: by,
       summary: `Review round ${review.round} approved commit ${a.commit} on master`,
       payload: { review_event_id: review.review_event_id, round: review.round, ref: 'refs/heads/master',
@@ -62,6 +85,7 @@ export function approveLanding(h: Harness, by: number, a: Request & { round: num
 
 function approvedReview(h: Harness, a: Request) {
   const review = assignedReview(h, a.review_item);
+  structuredReview(h, review, a.commit);
   const event = h.db.get<Approval>(`SELECT id,actor_id,payload FROM events
     WHERE id=? AND type='landing.approved' AND entity_type='item' AND entity_id=?`,
     review.landing_approval_id, review.id);

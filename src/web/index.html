@@ -1016,6 +1016,9 @@ function renderTicket(t) {
       t.tags.map(x => el('span', { class: 'muted' }, '#' + x))),
     el('div', { class: 'now' + (t.now ? '' : ' unset'), title: 'Where it is at right now' }, t.now ? linkify(t.now) : 'No “now” line set'),
     t.result ? el('div', { class: 'result' }, el('span', { class: 'cap' }, 'Result'), linkify(t.result)) : null,
+    t.review ? el('section', {}, el('h3', {}, `Review round ${t.review.round}${t.review.superseded ? ' · superseded' : ''}`),
+      el('pre', { style: 'white-space:pre-wrap;font:inherit' }, t.review.outcome),
+      t.review.result ? el('a', { href: t.review.report_link, target: '_blank', rel: 'noopener' }, 'Full review report') : null) : null,
     items.length ? el('div', { class: 'prog' }, items.map(x => el('a', { href: '#', onclick: e => { e.preventDefault(); sections[x.k].scrollIntoView({ behavior: 'smooth', block: 'start' }); } },
       el('b', {}, x.name), `${x.done}/${x.total}`, el('span', { class: 'pbar' }, el('i', { style: `width:${x.total ? Math.round(100 * x.done / x.total) : 100}%` }))))) : null);
   const itemRow = i => el('div', { class: 'item ' + i.state },

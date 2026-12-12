@@ -229,6 +229,15 @@ CREATE TABLE IF NOT EXISTS vault (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', rel_path TEXT NOT NULL,
   bytes INTEGER NOT NULL DEFAULT 0, staff_id INTEGER NOT NULL, session_id INTEGER, ticket_id INTEGER, created_at TEXT NOT NULL
 );
+-- T-141 / D-66: optional structured rounds. Legacy events/chats remain untouched.
+CREATE TABLE IF NOT EXISTS review_rounds (
+  request_event_id INTEGER PRIMARY KEY REFERENCES events(id),
+  ticket_id INTEGER NOT NULL REFERENCES tickets(id), round INTEGER NOT NULL,
+  requester_id INTEGER NOT NULL REFERENCES staff(id), reviewer_id INTEGER NOT NULL REFERENCES staff(id),
+  item_id INTEGER NOT NULL REFERENCES items(id), source_id TEXT NOT NULL, packet_json TEXT NOT NULL,
+  result_json TEXT, result_event_id INTEGER REFERENCES events(id),
+  created_at TEXT NOT NULL, submitted_at TEXT, superseded_at TEXT, UNIQUE(ticket_id, round)
+);
 `;
 
 export const now = () => new Date().toISOString();

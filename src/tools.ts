@@ -10,6 +10,7 @@ import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { fullHistory, renderHistory } from './records.ts';
 import { requestRestart } from './host-control.ts';
 import { approveLanding, requestLanding, landingStatus } from './landing-queue.ts';
+import { reviewPacketSchema, reviewVerdictSchema } from './reviews.ts';
 
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
 export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean };
@@ -269,9 +270,20 @@ tool('item_set', 'Update an item. state "done": it has been addressed (checklist
   text: z.string().optional().describe('Reword the item'),
   reason: z.string().optional().describe('One line on why. Required when you change a ticket someone else is working (for a strike, the outcome serves).'),
 }, (c, a) => c.h.setItem(parseId(a.item), c.staffId, a));
-tool('review_request', 'Ask for a review of a ticket once its work is done. For the assignee or owner, or a manager; no manager needs to choose a reviewer. Routes to this ticket\'s reviewer, else an eligible independent reviewer of related work (parent, sibling, dependency, found-in), else the same area, else a fresh reviewer. Every non-review item must be done or struck; status becomes "review" and the assignee stays. A duplicate pending request returns the existing round/chat; post extra context there. After findings or rework, call again for a new round with the same reviewer. An unavailable assigned reviewer needs owner action. For a bounded preparation review while implementation remains open, ticket_create a dedicated task with the same owner, yourself as assignee and depends_on pointing to the implementation ticket; define only the bounded deliverable and evidence, complete its items, then call review_request on that task. This does not approve or complete the implementation ticket.', {
+tool('review_request', 'Request independent review as assignee, owner or manager; automatic affinity chooses the reviewer. Every non-review item must be done or struck; status becomes review and the assignee stays. Include packet for an immutable exact-source brief and one structured verdict/report/result notice to the requester; use review_get to read it. Duplicate identical pending requests return the existing round. After corrections, enter rework and resubmit the packet for the same reviewer. Unavailable assigned reviewers need owner action. Omit packet for compatible legacy chat/check reviews. For bounded preparation while implementation stays open, ticket_create a dedicated task with the same owner, yourself as assignee and depends_on pointing to implementation; complete only that deliverable and request its review.', {
   ticket: id('e.g. T-12'), note: z.string().optional().describe('What to look at this round, e.g. what changed since the last one'),
-}, (c, a) => c.h.reviewRequest(c.staffId, parseId(a.ticket), a.note));
+  packet: reviewPacketSchema.optional().describe('Structured review: exact commit or retained artifact plus SHA-256, optional branch/PRs, and one scope/evidence brief. Reviewer returns one report/result notice without routine chat. Omit only for legacy chat reviews.'),
+}, (c, a) => c.h.reviewRequest(c.staffId, parseId(a.ticket), a.note, a.packet));
+
+tool('review_get', 'Read the immutable source packet and full structured review report for a ticket/round. Same all-staff read access as ticket_get. Legacy rounds remain in their linked chat. Reports remain available after sign-off; no automatic expiry.', {
+  ticket: id('T-n'), round: z.number().int().positive().optional(),
+}, (c, a) => c.h.getReview(parseId(a.ticket), a.round));
+
+tool('review_submit', 'Assigned reviewer only: submit one independent verdict for the exact current structured round/source_id from review_get. Include every actionable finding with P1/P2/P3, location and requested change, plus the full supporting report. PASS allows only optional P3 findings; changes_requested needs findings. One result notice goes only to the requester. Exact retries are idempotent; changed verdicts require rework/new review_request. This does not approve Git publication.', {
+  ticket: id('T-n'), round: z.number().int().positive(), source_id: z.string().regex(/^[a-f0-9]{64}$/),
+  ...reviewVerdictSchema.shape,
+}, (c, a) => c.h.submitReview(c.staffId, parseId(a.ticket), a.round, a.source_id,
+  { verdict: a.verdict, summary: a.summary, findings: a.findings, report: a.report }));
 tool('template_list', 'Ticket templates: reusable brief skeletons with default tags and checklist items.', {}, c => c.h.templates());
 tool('template_define', 'Create or update a ticket template. Requires management rights.', {
   slug: z.string(), name: z.string().optional(), kind: z.enum(TICKET_KINDS).optional(), brief: z.string().optional(), tags, items: itemSpec,

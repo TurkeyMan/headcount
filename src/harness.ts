@@ -9,6 +9,8 @@ import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
 import type { AccountUsage } from './accounts.ts';
 import { selectWorker } from './worker-selection.ts';
+import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink } from './reviews.ts';
+import type { ReviewPacket, ReviewRound, ReviewVerdict } from './reviews.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
@@ -636,7 +638,7 @@ export class Harness {
   /** Record an event and fan it out as notices to explicit recipients and matching subscribers. */
   emit(e: {
     type: string; entity: EntityRef; actor?: number; summary: string; notify?: (number | null | undefined)[];
-    urgent?: boolean; tags?: string[]; project_id?: number | null; payload?: Record<string, unknown>;
+    urgent?: boolean; tags?: string[]; project_id?: number | null; payload?: Record<string, unknown>; explicitOnly?: boolean;
   }): number {
     const [etype, eid] = e.entity;
     const eventId = this.db.insert('INSERT INTO events (type,entity_type,entity_id,actor_id,summary,payload,created_at) VALUES (?,?,?,?,?,?,?)',
@@ -647,7 +649,7 @@ export class Harness {
     for (const t of e.tags ?? []) targets.push(['tag', normTag(t)]);
     const recipients = new Set<number>();
     for (const n of e.notify ?? []) if (n) recipients.add(n);
-    for (const [tt, tv] of targets)
+    for (const [tt, tv] of e.explicitOnly ? [] : targets)
       for (const r of this.db.all<{ staff_id: number }>('SELECT staff_id FROM subscriptions WHERE target_type=? AND target=?', tt, tv)) recipients.add(r.staff_id);
     if (e.actor) recipients.delete(e.actor);
     for (const sid of recipients) {
@@ -1330,6 +1332,13 @@ export class Harness {
             fail(`Sign-off is not yours to give. Set status to "review" and put the result on the ticket; ${this.handleOf(before.owner_id) ?? 'the owner'} signs it off.`);
         }
         set('status', patch.status);
+        if (patch.status !== 'review' && !closed(patch.status)) {
+          this.db.run('UPDATE review_rounds SET superseded_at=? WHERE ticket_id=? AND superseded_at IS NULL', now(), id);
+          for (const r of this.db.all<{ item_id: number }>('SELECT DISTINCT item_id FROM review_rounds WHERE ticket_id=?', id)) {
+            this.db.run(`UPDATE items SET state='open', outcome=NULL, updated_by=?, updated_at=? WHERE id=? AND state<>'struck'`, by, now(), r.item_id);
+            this.clearReviewApproval(r.item_id);
+          }
+        }
         this.db.run('UPDATE tickets SET closed_at=? WHERE id=?', closed(patch.status) ? now() : null, id);
         // the assignee starting work needs no action from anyone: quiet (subscribers only)
         const quietStart = patch.status === 'in_progress' && (before.status === 'open' || before.status === 'backlog') && by === before.assignee_id;
@@ -1437,12 +1446,17 @@ export class Harness {
   setItem(itemId: number, by: number, patch: { state?: 'open' | 'done' | 'struck'; outcome?: string; text?: string; reason?: string }) {
     return this.db.tx(() => {
       const it = this.db.get<Item>('SELECT * FROM items WHERE id=?', itemId) ?? fail(`No such item: #${itemId}`);
+      const ticketOwner = it.owner_type === 'ticket' && this.ticket(it.owner_id).owner_id === by;
+      if (this.db.get('SELECT 1 FROM review_rounds WHERE item_id=? LIMIT 1', itemId)
+        && !(patch.state === 'struck' && (ticketOwner || this.canManage(this.staff(by))) && patch.reason))
+        fail('Use review_submit for a structured review verdict. An owner/manager may strike its check with a reason to reroute; use ticket_update for rework.');
       const outcome = patch.outcome ? terse(patch.outcome, LINE, 'Outcome') : it.outcome;
       if (patch.state === 'struck' && !patch.outcome) fail('Striking an item needs an outcome: one line saying why it turned out wrong or was abandoned, so nobody repeats it.');
       if (it.sub_ticket_id && patch.state && patch.state !== it.state) fail(`Item #${itemId} follows T-${it.sub_ticket_id}; change that ticket's status instead.`);
       if (patch.state === 'done' && it.kind === 'check' && !patch.outcome) fail('Checking off a checklist item needs an outcome: one line of proof (what you ran, saw or verified).');
       const text = patch.text ? terse(patch.text, LINE, 'Item') : it.text, state = patch.state ?? it.state;
       this.db.run('UPDATE items SET text=?, state=?, outcome=?, updated_by=?, updated_at=?, landing_approval_id=NULL WHERE id=?', text, state, outcome, by, now(), itemId);
+      this.clearReviewApproval(itemId);
       const mark = state === 'done' ? '✓' : state === 'struck' ? '✗' : '○';
       const newlyStruck = state === 'struck' && it.state !== 'struck';
       let added = '';
@@ -1524,6 +1538,9 @@ export class Harness {
     const workdirs = JSON.parse(t.workdirs) as string[];
     if (workdirs.length) out.push('Workdirs: ' + workdirs.join(', '));
     const links = this.linksOf('ticket', id);
+    const review = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', id);
+    if (review) out.push(`Review: round ${review.round}${this.getReview(id, review.round).superseded ? ' (superseded)' : ''}, @${this.staff(review.reviewer_id).handle}, source ${review.source_id}; review_get(ticket=T-${id}, round=${review.round})`,
+      review.result_json ? reviewResultText(id, review.round, JSON.parse(review.result_json)) : 'Review verdict pending.');
     if (links.length) out.push('Linked: ' + links.join('; '));
     if (t.result) out.push(`Result: ${t.result}`);
     const n = opts.log ?? 8, total = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM ticket_log WHERE ticket_id=?', id)!.n;
@@ -1950,14 +1967,23 @@ export class Harness {
    * The assignee is not changed and the reviewer gets no write access (T-25). The ticket goes to "review" with the review check
    * (an item with reviewer_id) open; the reviewer ticks it with a one-line verdict. Findings go in one review chat per ticket.
    */
-  reviewRequest(by: number, ticketId: number, note?: string) {
+  reviewRequest(by: number, ticketId: number, note?: string, packet?: ReviewPacket) {
     return this.db.tx(() => {
       const t = this.ticket(ticketId), me = this.staff(by);
+      const source = packet ? packetIdentity(reviewPacketSchema.parse({ ...packet, brief: [packet.brief, note?.trim()].filter(Boolean).join('\n\n') })) : undefined;
+      if (packet?.artifact && !existsSync(this.vaultPath(parseId(packet.artifact)))) fail('Review artifact is not accessible in the vault.');
       if (closed(t.status)) fail(`T-${t.id} is ${t.status}; there is nothing to review. Ask the owner to reopen it.`);
       if (by !== t.assignee_id && by !== t.owner_id && !this.canManage(me)) fail(`Only the assignee or owner of T-${t.id} (or a manager) can ask for its review.`);
       const blocking = this.itemsOf('ticket', t.id).filter(i => i.state === 'open' && !i.reviewer_id);
       if (blocking.length) fail(`T-${t.id} has open items: ${blocking.map(i => `#${i.id} ${i.text}`).join('; ')}. Mark each done (with its outcome) or strike it (with the reason) before asking for review.`);
       let item = this.db.get<Item>(`SELECT * FROM items WHERE owner_type='ticket' AND owner_id=? AND reviewer_id IS NOT NULL AND state<>'struck' ORDER BY id DESC LIMIT 1`, t.id);
+      if (item && !source && this.db.get('SELECT 1 FROM review_rounds WHERE item_id=? LIMIT 1', item.id))
+        fail('This check uses structured reviews. Supply its source packet; review_get shows the previous packet.');
+      if (item && t.status === 'review' && item.state === 'open' && !item.outcome) {
+        const pendingPacket = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE item_id=? ORDER BY round DESC LIMIT 1', item.id);
+        if (pendingPacket && !pendingPacket.superseded_at && !pendingPacket.result_json && source?.id !== pendingPacket.source_id)
+          fail('This pending round has an immutable packet. Enter rework before requesting a different source; use review_get for its packet.');
+      }
       let reviewer: Staff | undefined, how: string;
       const skipped: string[] = [];
       if (item) {
@@ -1967,10 +1993,16 @@ export class Harness {
         // A retry while the reviewer has not returned findings must not invalidate an active round.
         // Rework (leaving review) or a verdict outcome makes the next request a new round.
         if (t.status === 'review' && item.state === 'open' && !item.outcome && reviewer.status === 'active' && this.activeSession(reviewer.id)) {
-          const pending = this.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1`, t.id);
+          const pending = this.db.get<{ id: number; payload: string }>(`SELECT id,payload FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1`, t.id);
           if (pending) {
             const prior = JSON.parse(pending.payload);
-            if (prior.reviewer === reviewer.id) return `Review round ${prior.round} of T-${t.id} is already pending with @${reviewer.handle}; check #${item.id}, findings in C-${prior.conversation}. No new round created. Post additional context there; after findings or rework, call review_request again.`;
+            const structured = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE request_event_id=?', pending.id);
+            if (structured && prior.round === structured.round && !structured.superseded_at) {
+              if (!source || source.id !== structured.source_id) fail('This pending round has an immutable packet. Enter rework before requesting a different source; use review_get for its packet.');
+              return `Review round ${structured.round} of T-${t.id} is already pending with @${reviewer.handle}; source ${structured.source_id}. Use review_get; no new round created.`;
+            }
+            if (!structured && source) fail('A legacy round is pending. Enter rework before switching to a structured packet.');
+            if (!structured && prior.reviewer === reviewer.id) return `Review round ${prior.round} of T-${t.id} is already pending with @${reviewer.handle}; check #${item.id}, findings in C-${prior.conversation}. No new round created. Post additional context there; after findings or rework, call review_request again.`;
           }
         }
         how = 'reviewer of this ticket';
@@ -1987,8 +2019,24 @@ export class Harness {
           t.id, `Reviewed by @${reviewer.handle}: one-line verdict`, reviewer.id, by, now(), now());
         item = this.db.get<Item>('SELECT * FROM items WHERE id=?', itemId)!;
       } else this.db.run(`UPDATE items SET state='open', outcome=NULL, updated_by=?, updated_at=?, landing_approval_id=NULL WHERE id=?`, by, now(), item.id);
+      this.clearReviewApproval(item.id);
       const round = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=?`, t.id)!.n + 1;
       if (t.status !== 'review') this.updateTicket(t.id, by, { status: 'review' });
+      if (source) {
+        const ask = `Review round ${round} of T-${t.id}, requested by @${me.handle}. Source ${source.id}.\n\n${source.json}\n\n`
+          + `Read ticket_get and review_get(ticket=T-${t.id}, round=${round}), verify this exact source independently, then use review_submit with this round and source_id. `
+          + `Return one overall verdict, every actionable finding grouped P1/P2/P3 with location and requested change, and the full supporting report. `
+          + `Use direct clarification only for missing facts that block review. Do not post routine progress/verdict chat or use item_set. Do not edit files, change status or assignee. This generic verdict does not grant Git publication approval.`;
+        const live = this.activeSession(reviewer.id);
+        const event = this.emit({ type: 'review.requested', entity: ['ticket', t.id], actor: by, explicitOnly: true, urgent: true,
+          notify: live ? [reviewer.id] : [], summary: ask,
+          payload: { reviewer: reviewer.id, round, check: item.id, requester: by, source_id: source.id, reason: how, revived: !!revived, skipped: [...new Set(skipped)] } });
+        this.db.run(`INSERT INTO review_rounds (request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+          event, t.id, round, by, reviewer.id, item.id, source.id, source.json, now());
+        if (!live) this.queuePrompt(reviewer.id, ask, { ticket_id: t.id, position: REVIEW_POOL });
+        this.logTicket(t.id, by, 'note', `Review round ${round} → @${reviewer.handle} (${how}); check #${item.id}; structured source ${source.id}`);
+        return `Review round ${round} of T-${t.id} → @${reviewer.handle} (${how}). Source ${source.id}; use review_get for packet/report. One result notice will return to @${me.handle}.`;
+      }
       // one review chat per ticket, between whoever asks and the reviewer; later rounds reuse it
       let convId = this.reviewChat(t.id, reviewer.id);
       const ask = `Review round ${round} of T-${t.id} "${t.title}", requested by @${me.handle}.${note?.trim() ? `\n\n${note.trim()}` : ''}\n\n`
@@ -2008,6 +2056,60 @@ export class Harness {
         summary: `T-${t.id} review round ${round} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}), C-${convId}` });
       this.logTicket(t.id, by, 'note', `Review round ${round} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}); check #${item.id}; findings in C-${convId}`);
       return `Review round ${round} of T-${t.id} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}). T-${t.id} is in review with check #${item.id} open for their verdict; findings come in C-${convId}. Answer them there; end your turn while you wait.`;
+    });
+  }
+
+  /** T-125 owns this optional column. Never create an approval here; all review-bearing changes invalidate it. */
+  private clearReviewApproval(itemId: number) {
+    const row = this.db.get<Record<string, unknown>>('SELECT * FROM items WHERE id=?', itemId);
+    if (row && 'landing_approval_id' in row) this.db.run('UPDATE items SET landing_approval_id=NULL WHERE id=?', itemId);
+  }
+
+  /** Same all-staff read authorization as ticket_get; reports stay retained even after sign-off. */
+  getReview(ticketId: number, round?: number) {
+    this.ticket(ticketId);
+    const r = round === undefined
+      ? this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', ticketId)
+      : this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? AND round=?', ticketId, round);
+    if (!r) return fail('No structured review packet for this ticket/round. Legacy review findings remain in their linked chat.');
+    const result: ReviewVerdict | null = r.result_json ? JSON.parse(r.result_json) : null;
+    return { ticket: `T-${r.ticket_id}`, round: r.round, request_event_id: r.request_event_id,
+      requester: '@' + this.staff(r.requester_id).handle, reviewer: '@' + this.staff(r.reviewer_id).handle, check: r.item_id,
+      source_id: r.source_id, packet: JSON.parse(r.packet_json), result,
+      outcome: result ? reviewResultText(ticketId, r.round, result) : 'pending',
+      report_link: reviewReportLink(ticketId, r.round), retention: 'retained; no automatic expiry',
+      superseded: !!r.superseded_at || r.request_event_id !== this.db.get<{ id: number }>(`SELECT id FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1`, ticketId)?.id,
+      submitted_at: r.submitted_at };
+  }
+
+  submitReview(by: number, ticketId: number, round: number, sourceId: string, input: ReviewVerdict) {
+    return this.db.tx(() => {
+      const r = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? AND round=?', ticketId, round)
+        ?? fail('No structured round. Use the existing review chat for legacy requests.');
+      const t = this.ticket(ticketId), reviewer = this.staff(by);
+      if (by !== r.reviewer_id || reviewer.status !== 'active' || this.reviewIneligible(reviewer, t, r.requester_id, true))
+        fail('Only the active assigned independent reviewer can submit this verdict.');
+      if (sourceId !== r.source_id) fail('Source fingerprint does not match the immutable review packet.');
+      const latest = this.db.get<{ id: number }>(`SELECT id FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1`, ticketId);
+      const item = this.db.get<Item>('SELECT * FROM items WHERE id=?', r.item_id)!;
+      if (r.superseded_at || latest?.id !== r.request_event_id || item.reviewer_id !== by || item.state === 'struck') fail('This review round is superseded or rerouted. Read the latest packet.');
+      const result = reviewVerdictSchema.parse(input), json = JSON.stringify(result);
+      if (r.result_json) {
+        if (json !== r.result_json) fail('A verdict is already recorded; corrections require rework and a new review_request round.');
+        return reviewResultText(ticketId, round, result);
+      }
+      if (t.status !== 'review' || item.state !== 'open') fail('Ticket/check is no longer pending review. Request a new round after rework.');
+      const outcome = `${result.verdict === 'pass' ? 'PASS' : 'CHANGES'}: ${result.summary}`.slice(0, LINE);
+      this.db.run('UPDATE items SET state=?, outcome=?, updated_by=?, updated_at=? WHERE id=?', result.verdict === 'pass' ? 'done' : 'open', outcome, by, now(), item.id);
+      this.clearReviewApproval(item.id);
+      const text = reviewResultText(ticketId, round, result);
+      const event = this.emit({ type: 'review.completed', entity: ['ticket', ticketId], actor: by,
+        notify: [r.requester_id], explicitOnly: true, urgent: true, summary: text,
+        payload: { request_event_id: r.request_event_id, round, source_id: sourceId, reviewer: by, check: item.id,
+          verdict: result.verdict, summary: result.summary, findings: result.findings, report: reviewReportLink(ticketId, round) } });
+      this.db.run('UPDATE review_rounds SET result_json=?, result_event_id=?, submitted_at=? WHERE request_event_id=?', json, event, now(), r.request_event_id);
+      this.logTicket(ticketId, by, 'note', `Review round ${round}: ${outcome}; report ${reviewReportLink(ticketId, round)}`);
+      return text;
     });
   }
 

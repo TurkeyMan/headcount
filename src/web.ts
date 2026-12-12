@@ -109,6 +109,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     const total = h.db.get<{ n: number }>('SELECT COUNT(*) n FROM ticket_log WHERE ticket_id=?', id)!.n;
     return {
       ...ticketSummary(t), brief: t.brief, result: t.result, spend: h.spendOf('ticket', id), tags: h.tagsOf('ticket', id), created_at: t.created_at,
+      review: h.db.get('SELECT 1 FROM review_rounds WHERE ticket_id=? LIMIT 1', id) ? h.getReview(id) : null,
       project: t.project_id ? 'P:' + h.project(t.project_id).slug : null, milestone: t.milestone_id ? `M-${t.milestone_id}` : null,
       parent: t.parent_id ? ticketSummary(h.ticket(t.parent_id)) : null, origin: t.origin_ticket_id ? ticketSummary(h.ticket(t.origin_ticket_id)) : null,
       items: h.itemsOf('ticket', id).map(i => ({ id: i.id, kind: i.kind, text: i.text, state: i.state, outcome: i.outcome, sub: i.sub_ticket_id ? ticketSummary(h.ticket(i.sub_ticket_id)) : null })),
@@ -204,6 +205,11 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     // T-56: blocked tickets, agents silent after a nudge, stoppage reason counts (the manager view)
     ['GET', /^\/api\/stoppages$/, () => h.stoppages()],
     ['GET', /^\/api\/ticket\/T?-?(\d+)$/, m => ticketDetail(Number(m[1]), 200)],
+    ['GET', /^\/api\/tickets\/(\d+)\/reviews\/(\d+)\/report$/, m => {
+      const review = h.getReview(Number(m[1]), Number(m[2]));
+      if (!review.result) throw new HarnessError('This review report is still pending.');
+      return new FileReply('text/plain; charset=utf-8', Buffer.from(`${review.superseded ? 'Historical/superseded round.\n\n' : ''}${review.outcome}\n\n${review.result.report}`));
+    }],
     ['GET', /^\/api\/tickets$/, (_m, _b, url) => h.findTickets({ open_only: url.searchParams.get('all') !== '1', limit: 200 }).map(ticketSummary)],
     ['GET', /^\/api\/accounts$/, () => ({ default: h.defaultAccount()?.name ?? null, accounts: h.accounts().map(a => ({ ...h.accountView(a), checked_at: a.usage_at })) })],
     // T-57: bounded reset detail, all-time/monthly waste summaries and account ledger spend.
