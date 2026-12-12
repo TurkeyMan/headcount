@@ -1358,6 +1358,42 @@ export class Harness {
       summary: `Landed: T-${t.id} "${t.title}" — ${excerpt(t.result ?? '(no result recorded)', 240)}` });
   }
 
+  /** Self-attributed activity, independent of ticket state and ticket logs. */
+  statusUpdate(p: { by: number; session_id?: number; ticket_id?: number; text: string }) {
+    return this.db.tx(() => {
+      const me = this.staff(p.by);
+      if (me.kind !== 'agent' || me.status === 'retired') fail('Progress updates require an active agent identity.');
+      const session = p.session_id !== undefined ? this.session(p.session_id) : this.activeSession(me.id);
+      if (session && (session.staff_id !== me.id || this.activeSession(me.id)?.id !== session.id))
+        fail('Progress updates require your current active session.');
+      // Normalize whitespace, but reject controls and bidi formatting that could impersonate another row.
+      if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(p.text))
+        fail('Progress text must not contain control characters.');
+      const text = terse(p.text, LOG_LINE, 'Progress text');
+      const authorized = (t: Ticket) => t.assignee_id === me.id && !['done', 'cancelled'].includes(t.status);
+      let ticket: Ticket | undefined;
+      if (p.ticket_id !== undefined) {
+        ticket = this.ticket(p.ticket_id);
+        if (!authorized(ticket)) fail('Progress ticket must be open and assigned to you.');
+      } else if (session?.ticket_id) {
+        const current = this.ticket(session.ticket_id);
+        if (authorized(current)) ticket = current;
+      }
+      const payload = { text, session: session?.id ?? null, ticket: ticket?.id ?? null };
+      const previous = this.db.get<{ id: number; payload: string; created_at: string }>(
+        "SELECT id,payload,created_at FROM events WHERE type='worker.progress' AND actor_id=? ORDER BY id DESC LIMIT 1", me.id);
+      if (previous && Date.now() - Date.parse(previous.created_at) < 60_000) {
+        const old = JSON.parse(previous.payload);
+        if (old.text === text && old.session === payload.session && old.ticket === payload.ticket)
+          return { event: previous.id, recorded: false };
+      }
+      const event = this.emit({ type: 'worker.progress', entity: ticket ? ['ticket', ticket.id] : ['staff', me.id], actor: me.id,
+        project_id: ticket?.project_id, tags: ticket ? this.tagsOf('ticket', ticket.id) : [], payload,
+        summary: `@${me.handle}${ticket ? ` (T-${ticket.id})` : ''}: ${text}` });
+      return { event, recorded: true };
+    });
+  }
+
   /** Append one terse line to a ticket's log. */
   noteTicket(id: number, by: number, text: string) {
     const t = this.ticket(id);
