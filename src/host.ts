@@ -674,6 +674,10 @@ export class Host {
       ...(process.platform === 'win32' ? [`windows.sandbox=${toml(process.env.HARNESS_CODEX_WINDOWS_SANDBOX ?? 'unelevated')}`] : []),
     ] });
     let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false, limited: Outcome['limited'];
+    let aborted = false, completed = false, succeeded = false;
+    // Codex acknowledges acceptance, not an answer to each input. Keep accepted steers until this turn succeeds (T-46).
+    // Entries are allocated before the RPC so concurrent replies cannot reorder distinct, even identical, inputs.
+    const steers: { asPrompt: string; convs: number[]; accepted: boolean }[] = [], pending = new Set<Promise<boolean>>();
     let usageFirst: Parameters<typeof codexTurnSpend>[0], usageLatest: Parameters<typeof codexTurnSpend>[1];   // token counts this turn reported (T-41)
     let ended!: () => void;
     const done = new Promise<void>(r => { ended = r; });
@@ -685,24 +689,32 @@ export class Host {
         else if (it.type === 'fileChange') this.transcript(sessionId, `USES edit ${JSON.stringify((it.changes ?? []).map((c: { path: string }) => c.path)).slice(0, 400)}${it.status === 'failed' || it.status === 'declined' ? ` → ${it.status}` : ''}`);
         else if (it.type === 'mcpToolCall' && it.server !== 'harness') this.transcript(sessionId, `USES ${it.server}.${it.tool} ${JSON.stringify(it.arguments).slice(0, 300)}`);
         else if (it.type === 'webSearch') this.transcript(sessionId, `USES web search ${String(it.query ?? '').slice(0, 200)}`);
-      } else if (method === 'turn/started') turnId = p.turn.id;
+      } else if (method === 'turn/started' && p.threadId === threadId && !completed) turnId = p.turn.id;
       else if (method === 'turn/completed') {
+        if (p.threadId !== threadId || p.turn.id !== turnId || completed) return;
+        completed = true; stopped = true;
+        succeeded = p.turn.status === 'completed';
         if (p.turn.status === 'failed') {
           error = codexError(p.turn.error?.message);
           const info = JSON.stringify(p.turn.error?.codexErrorInfo ?? '');
           if (/usageLimit|rateLimit/i.test(info) || isLimitError(error)) limited = { reason: error.slice(0, 160) };
         }
-        else if (p.turn.status === 'interrupted' && !stopped) error = 'turn interrupted';
+        else if (p.turn.status === 'interrupted' && !aborted) error = 'turn interrupted';
         ended();
       } else if (method === 'account/rateLimits/updated') this.usageSoon();
       else if (method === 'thread/tokenUsage/updated' && p.tokenUsage?.total && turnId && p.turnId === turnId) { usageFirst ??= p.tokenUsage; usageLatest = p.tokenUsage; }   // T-41
     };
     void srv.exited.then(() => { if (!error && !stopped) error = `Codex exited unexpectedly: ${srv.stderr.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').pop()?.slice(0, 300) ?? ''}`; ended(); });
     this.running.set(sessionId, {
-      abort: () => { stopped = true; error = 'aborted by host'; if (threadId && turnId) void srv.request('turn/interrupt', { threadId, turnId }).catch(() => {}); setTimeout(() => { srv.kill(); ended(); }, 1500); },
-      steer: async text => {
+      abort: () => { aborted = true; stopped = true; error = 'aborted by host'; if (threadId && turnId) void srv.request('turn/interrupt', { threadId, turnId }).catch(() => {}); setTimeout(() => { srv.kill(); ended(); }, 1500); },
+      steer: async (text, _urgent, asPrompt, convs) => {
         if (!threadId || !turnId || stopped) return false;
-        try { await srv.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] }, 15_000); return true; } catch { return false; }
+        const entry = { asPrompt, convs, accepted: false }; steers.push(entry);
+        const request = (async () => {
+          try { await srv.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] }, 15_000); entry.accepted = true; return true; } catch { return false; }
+        })();
+        pending.add(request);
+        try { return await request; } finally { pending.delete(request); }
       },
     });
     try {
@@ -725,9 +737,14 @@ export class Host {
       stopped = true;
       srv.kill();
       await Promise.race([srv.exited, new Promise(r => setTimeout(r, 5000))]);   // let it release the home directory before anything cleans up
+      await Promise.all(pending);   // an acceptance racing completion/abort must be accounted for before returning
     }
+    if (aborted) { error = 'aborted by host'; limited = undefined; }   // a late failed completion must not replace the host stop
+    const accepted = steers.filter(x => x.accepted), answered = succeeded && !error;
     void tag;
-    return { error, spend: codexTurnSpend(usageFirst, usageLatest), ...(limited ? { limited } : {}) };
+    return { error, spend: codexTurnSpend(usageFirst, usageLatest),
+      unanswered: answered ? [] : accepted.map(x => x.asPrompt), unansweredConvs: answered ? [] : accepted.flatMap(x => x.convs),
+      answeredConvs: answered ? accepted.flatMap(x => x.convs) : [], ...(limited ? { limited } : {}) };
   }
 
   /** Close a session for good: clean the home directory and retire temporary workers. */
