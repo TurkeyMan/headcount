@@ -72,17 +72,17 @@ nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } n
 .pausedtag { color: var(--warn); font-weight: 600; }
 /* T-49: waiting on someone. Icon in the row's left padding; its card sits on <body> like .menu */
 .person .wait { position: absolute; top: 6px; width: 14px; height: 16px; display: flex; align-items: center; justify-content: center; color: #6c8fb5; cursor: default; border-radius: 3px; }
-.person .model { display: flex; align-items: center; justify-content: center; width: 24px; height: 22px; color: var(--muted); }
+.person .model { display: flex; align-items: center; justify-content: center; width: 24px; height: 24px; color: var(--muted); }
 .person.agent { grid-template-columns: 24px minmax(0, 1fr); }
 /* T-77: the model shape carries state; frames and inset marks preserve non-colour cues. */
 .model.working, .model.queued { color: var(--good); }
 .model.stopped { color: #6c8fb5; }
 .model.held, .model.paused, .model.pausing, .model.needs_input { color: var(--warn); }
 .model.failed { color: var(--bad); }
-.model.sleeping, .model.retired { opacity: .65; }
-.model.sleeping .model-mark { stroke-dasharray: 1 2; }
-.model.working svg, .model.queued svg, .model.pausing svg { animation: pulse 1.2s ease-in-out infinite; }
-.model.needs_input svg { animation: nudge 2s ease-in-out infinite; }
+.model.working svg, .model.queued svg, .model.pausing svg { animation: model-pulse 1.2s ease-in-out infinite; }
+.model.needs_input svg { animation: model-nudge 2s ease-in-out infinite; }
+@keyframes model-pulse { 50% { opacity: .9; transform: scale(.9); } }
+@keyframes model-nudge { 0%, 80%, 100% { transform: none; } 90% { transform: scale(1.1); } }
 .person .wait:hover, .person .wait.open, .person .wait:focus-visible { color: var(--ink); background: var(--panel); }
 .waitpop { position: fixed; z-index: 50; max-width: 340px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.18); padding: 4px 0 6px; font-size: 13px; }
 .waitpop .head { padding: 4px 10px 6px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); margin-bottom: 4px; }
@@ -588,13 +588,15 @@ function modelIcon(model, state) {
   const icon = el('span', { class: 'model ' + (STATE_LABEL[state] ? state : 'unknown'), role: 'img', title, 'aria-label': title });
   const frame = state === 'queued' ? '<circle cx="10" cy="10" r="9" stroke-dasharray="2 2"/>'
     : state === 'held' ? '<circle cx="10" cy="10" r="9"/>'
+    : state === 'sleeping' ? '<circle cx="10" cy="10" r="9" stroke-dasharray=".5 2.5"/>'
+    : state === 'retired' ? '<path d="M1 15v4h18v-4"/>'
     : state === 'failed' ? '<rect x="1" y="1" width="18" height="18" rx="1"/>' : '';
   const badge = state === 'paused' || state === 'pausing' ? 'M14 12v6M18 12v6'
     : state === 'failed' ? 'M13 13l5 5M18 13l-5 5'
     : state === 'retired' ? 'M12 15l2 2 4-5'
     : state === 'needs_input' ? 'M13 13c0-3 5-3 5 0 0 2-2.5 1.5-2.5 3M15.5 18v.1' : '';
-  const size = state === 'needs_input' ? 20 : family === 'luna' || family === 'haiku' ? 16 : 18;
-  icon.innerHTML = `<svg viewBox="0 0 20 20" width="${size}" height="${size}" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">${frame}<path class="model-mark" transform="translate(2 2)" d="${paths[family] || 'M8 2l6 6-6 6-6-6ZM8 6v3M8 11v.1'}"/>${badge ? `<rect x="11" y="11" width="9" height="9" rx="2" fill="var(--panel)" stroke="none"/><path d="${badge}" stroke-width="1.6"/>` : ''}</svg>`;
+  const size = state === 'needs_input' || state === 'retired' ? 22 : 20;
+  icon.innerHTML = `<svg viewBox="0 0 20 20" width="${size}" height="${size}" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><g class="model-state-frame">${frame}</g><path class="model-mark" transform="translate(2 2)" d="${paths[family] || 'M8 2l6 6-6 6-6-6ZM8 6v3M8 11v.1'}"/>${badge ? `<rect x="11" y="11" width="9" height="9" rx="2" fill="var(--panel)" stroke="none"/><path class="model-state-mark" d="${badge}" stroke-width="${state === 'retired' ? 2.2 : 1.6}"/>` : ''}</svg>`;
   return icon;
 }
 /** T-49: who an idle agent is waiting on (`staff[].waiting`, derived server side). An icon in the row's left padding;
