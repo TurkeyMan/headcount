@@ -322,8 +322,8 @@ const field = (label, control) => el('div', {}, el('label', {}, label), control)
 // ── state, sidebar, routing ──
 let S = { me: '', staff: [], unread: 0, retired: 0, decisions: [], accounts: [] }, viewTimer = null;
 const main = document.getElementById('main');
-const STATE_LABEL = { held: 'waiting for limit', working: 'working', queued: 'starting', needs_input: 'needs input', stopped: 'stopped', sleeping: 'asleep', failed: 'failed', human: 'human', paused: 'paused', pausing: 'pausing' };
-const STATE_HELP = { paused: 'Paused by a person: nothing of theirs runs and notices wait until they are resumed', pausing: 'Paused: finishing the turn in progress, then waits until resumed', held: 'Paused: its account reached a usage limit. Resumes by itself when the limit resets', working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
+const STATE_LABEL = { retired: 'finished', held: 'waiting for limit', working: 'working', queued: 'starting', needs_input: 'needs input', stopped: 'stopped', sleeping: 'asleep', failed: 'failed', human: 'human', paused: 'paused', pausing: 'pausing' };
+const STATE_HELP = { retired: 'Retired worker: a direct message, human or manager mention, or follow-up assignment starts a fresh session', paused: 'Paused by a person: nothing of theirs runs and notices wait until they are resumed', pausing: 'Paused: finishing the turn in progress, then waits until resumed', held: 'Paused: its account reached a usage limit. Resumes by itself when the limit resets', working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
 function ago(at) { if (!at) return ''; const m = Math.round((Date.now() - Date.parse(at)) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; }
 function until(at) { if (!at) return ''; const m = Math.round((Date.parse(at) - Date.now()) / 60000); return m <= 0 ? 'resetting' : m < 60 ? `resets in ${m} min` : m < 1440 ? `resets in ${Math.round(m / 60)} h` : `resets in ${Math.round(m / 1440)} d`; }
 function meter(w) {
@@ -400,8 +400,7 @@ function renderSide() {
     link('inbox', 'Inbox', S.unread ? el('span', { class: 'badge' }, S.unread) : null), link('conversations', 'Conversations'),
     S.decisions.length ? link('decisions', el('span', { class: 'ask' }, S.decisions.some(d => d.kind === 'assistance') ? 'Needs you' : 'Decisions needed'), el('span', { class: 'badge', style: 'background:var(--warn);color:#fff' }, S.decisions.length)) : null,
     link('tickets', 'Tickets'), link('kb', 'Knowledge base'), link('roles', 'Roles'), link('accounts', 'Accounts'),
-    link('stoppages', 'Stoppages', S.stopped ? el('span', { class: 'badge', style: 'background:var(--warn);color:#fff', title: 'Blocked tickets and agents silent after a nudge' }, S.stopped) : null),
-    S.retired ? link('graveyard', 'Graveyard', el('span', { class: 'muted', style: 'font-weight:400' }, S.retired)) : null].filter(Boolean));
+    link('stoppages', 'Stoppages', S.stopped ? el('span', { class: 'badge', style: 'background:var(--warn);color:#fff', title: 'Blocked tickets and agents silent after a nudge' }, S.stopped) : null)].filter(Boolean));
   document.getElementById('limits').replaceChildren(el('a', { href: '#/accounts' }, el('h2', { style: 'margin:4px 0 0' }, 'Usage limits'),
     S.accounts.map(a => [el('div', { class: 'acct' }, el('span', {}, a.name), el('span', { class: 'muted', style: 'font-weight:400' }, a.provider)),
       a.paused_until ? el('div', { class: 'err', style: 'font-size:12px;margin:2px 0', title: a.paused_reason || '' }, `Paused until ${new Date(a.paused_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}: ${a.paused_reason || 'usage limit reached'}`) : null,
@@ -421,14 +420,15 @@ function teamTree(selected) {
     el('span', {}, tickRefsIn((p.display || p.name) + (p.handle === S.me ? ' (you)' : '')),
       el('div', { class: 'sub' }, p.state === 'needs_input' ? el('span', { class: 'ask' }, 'needs input · ') : null,
         p.status === 'paused' ? el('span', { class: 'pausedtag' }, STATE_LABEL[p.state] + ' · ') : null,
-        label || (p.ticket ? null : 'worker'), label && p.ticket ? ' · ' : null, p.ticket ? ticketRef(p.ticket, p.ticket_label, p.ticket_title, true) : null)),
-    p.kind === 'agent' && p.handle !== S.me ? moreButton(p) : null);
+        p.status === 'retired' ? ['last active ', p.since ? ago(p.since) : 'unknown', ' · '] : null, label || (p.ticket ? null : 'worker'), label && p.ticket ? ' · ' : null, p.ticket ? ticketRef(p.ticket, p.ticket_label, p.ticket_title, true) : null)),
+    p.kind === 'agent' && p.handle !== S.me && p.status !== 'retired' ? moreButton(p) : null);
   const heading = (pos, depth, vacant) => el('a', { class: 'orgpos' + (vacant ? ' vacant' : ''), href: '#/roles/' + pos.slug, style: pad(depth), title: pos.kind === 'worker' ? 'Worker pool: temporary workers are spawned into it per ticket' : 'Vacant position' },
     pos.title + (pos.kind === 'worker' ? ' pool' : '') + (vacant ? ' · vacant' : ''));
+  const active = S.staff.filter(s => s.status !== 'retired');
   const org = S.org || [], out = [], seen = new Set();
   const walk = (parent, depth) => {
     for (const pos of org.filter(x => x.reports_to === parent)) {
-      const who = S.staff.filter(s => s.positions.some(x => x.slug === pos.slug));
+      const who = active.filter(s => s.positions.some(x => x.slug === pos.slug));
       who.forEach(s => seen.add(s.handle));
       if (pos.kind === 'worker') { out.push(heading(pos, depth, !who.length)); who.forEach(s => out.push(person(s, depth + 1, ''))); }
       else if (who.length) who.forEach(s => out.push(person(s, depth, pos.title)));
@@ -437,8 +437,15 @@ function teamTree(selected) {
     }
   };
   walk(null, 0);
-  const unseated = S.staff.filter(s => !seen.has(s.handle));
+  const unseated = active.filter(s => !seen.has(s.handle));
   if (unseated.length) out.push(el('div', { class: 'orgpos vacant', style: pad(0) + ';margin-top:6px' }, 'No position'), ...unseated.map(s => person(s, 1, s.positions.map(x => x.title).join(', ') || 'no seat')));
+  const finished = S.staff.filter(s => s.status === 'retired').sort((a, b) => (b.finished_at || '').localeCompare(a.finished_at || '') || b.handle.localeCompare(a.handle));
+  if (finished.length) {
+    const fold = el('details', { class: 'finished' }, el('summary', { class: 'orgpos', style: 'cursor:pointer' }, `Finished workers (${finished.length})`), finished.map(p => person(p, 1, '')));
+    fold.open = local.get('finished-open') === 'yes';
+    fold.addEventListener('toggle', () => local.set('finished-open', fold.open ? 'yes' : 'no'));
+    out.push(fold);
+  }
   return out;
 }
 // T-58: shared stroke weight and currentColor keep the model marks consistent with either theme.
@@ -575,7 +582,7 @@ async function route() {
     else if (section === 'inbox') await viewInbox();
     else if (section === 'accounts') await viewAccounts(id);
     else if (section === 'decisions') await viewDecisions();
-    else if (section === 'graveyard') await viewGraveyard(id);
+    else if (section === 'graveyard') { location.hash = id ? '#/team/' + id : '#/team'; }
     else if (section === 'stoppages') await viewStoppages();
     // the landing view replaces the bare entry rather than adding one, so Back from it leaves the app instead of bouncing here again
     else location.replace('#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me));
@@ -816,33 +823,6 @@ async function viewTickets(id) {
   let seen = '';
   const load = async () => { const t = await api('ticket/' + id), j = JSON.stringify(t); if (j !== seen) { seen = j; detail.replaceChildren(renderTicket(t)); } };
   await load(); every(load, 4000);
-}
-
-// ── graveyard (T-36, C-14): agents who have left, with what they worked and reviewed and when they ended ──
-async function viewGraveyard(handle) {
-  const rows = await api('graveyard');
-  const tlist = ts => ts.map(t => ticketRef(t.ref, t.short, t.title, true));
-  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('span', { class: 'muted', style: 'font-size:12px' }, `${rows.length} former agent${rows.length === 1 ? '' : 's'}, most recently ended first`)),
-    rows.map(r => el('a', { class: 'trow' + (r.handle === handle ? ' on' : ''), href: '#/graveyard/' + r.handle, title: r.name },
-      el('div', { class: 'l1' }, el('span', { class: 'ref' }, '@' + r.handle), r.role ? el('span', { class: 'muted' }, r.role) : null,
-        el('span', { class: 'cnt', title: r.ended_at ? 'Ended ' + new Date(r.ended_at).toLocaleString() : 'Never ran a session' }, r.ended_at ? ago(r.ended_at) : '—')),
-      r.worked.length || r.reviewed.length ? el('div', { class: 'l2' }, r.worked.length ? ['worked ', tlist(r.worked)] : null, r.worked.length && r.reviewed.length ? ' · ' : null, r.reviewed.length ? ['reviewed ', tlist(r.reviewed)] : null) : null)),
-    rows.length ? null : el('div', { class: 'empty' }, 'Nobody has left yet.'));
-  const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Graveyard'), el('div', { class: 'meta' }, 'Workers and reviewers whose sessions have ended: what they worked on and when they left. Their chats and tickets stay on record.')),
-    el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
-  const r = rows.find(x => x.handle === handle);
-  if (!r) return detail.append(el('div', { class: 'muted' }, 'Pick someone to see what they did.'));
-  const chips = ts => ts.length ? el('div', { class: 'chips' }, ts.map(t => tChip(t))) : el('span', { class: 'muted' }, 'none');
-  detail.append(el('div', { class: 'tk' },
-    el('div', {}, el('span', { class: 'id' }, '@' + r.handle), r.role ? el('span', { class: 'muted' }, ' · ' + r.role) : null),
-    el('h1', {}, r.name),
-    el('div', { class: 'meta' }, el('span', { class: 'chip' }, el('b', {}, 'ended'), r.ended_at ? new Date(r.ended_at).toLocaleString() : 'never ran'),
-      el('span', { class: 'chip' }, el('b', {}, 'sessions'), String(r.sessions)), r.swept ? el('span', { class: 'chip', title: 'Ended by the host after a day without work (D-4)' }, 'idle sweep') : null),
-    r.summary ? el('div', { class: 'result' }, el('span', { class: 'cap' }, 'Last summary'), linkify(r.summary)) : null,
-    el('h2', {}, 'Worked'), el('div', { class: 'card' }, chips(r.worked)),
-    el('h2', {}, 'Reviewed'), el('div', { class: 'card' }, chips(r.reviewed)),
-    el('p', {}, el('a', { href: '#/team/' + r.handle + '/session' }, 'Open their sessions and transcripts'))));
 }
 
 // ── knowledge base ──

@@ -306,7 +306,8 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   manu('conv_invite', { conversation: `C-${c}`, members: ['rex'] });
   as('rex')('conv_post', { conversation: `C-${c}`, message: 'invited, so I can post' });
   h.retire(h.staff('rex').id);
-  assert.ok(!h.members(c).some(m => m.handle === 'rex'), 'retired workers leave their conversations');
+  assert.ok(h.members(c).some(m => m.handle === 'rex'), 'retired workers retain their conversations');
+  assert.ok(!h.messageAudience(c, h.staff('manu').id, 999999).includes(h.staff('rex').id), 'implicit audience excludes retirees');
   assert.ok(h.db.get('SELECT 1 FROM messages WHERE conversation_id=? AND author_id=?', c, h.staff('rex').id), 'their messages stay');
   // hard limits: an agent cannot open or grow a chat past MAX_AGENT_CHAT; agent-only bursts trip a breaker until a human posts
   const { MAX_AGENT_CHAT, AGENT_BURST } = await import('../src/harness.ts');
@@ -349,7 +350,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   morgan('conv_post', { conversation: `C-${c}`, message: '@extra0 one more: is it per request?' });
   guest('conv_post', { conversation: `C-${c}`, message: 'Per request.' });
   for (const x of ['manu', 'morgan', 'sam', 'quinn', ...crowd]) notices(x);
-  ok('group chats: an agent message wakes humans, mentions and the author it answers; agents cannot join by posting; retired workers leave; size cap and burst breaker; a mentioned outsider answers once per mention without joining');
+  ok('group chats: an agent message wakes humans, mentions and the author it answers; agents cannot join by posting; retired workers retain membership; size cap and burst breaker; a mentioned outsider answers once per mention without joining');
 }
 
 // ── awareness, not review: experts hear in one quiet line what landed ──
@@ -855,6 +856,44 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   ok('review affinity: review_request routes same ticket → lineage → area → fresh, keeps the assignee, grants no writes, gates done not review, idle sweep skips the waiting, graveyard, revival');
 }
 
+// T-64: retirement is reversible without losing identity, memberships or prior sessions.
+{
+  h.hire({ handle: 'retirement-peer', kind: 'agent', position: 'coder' });
+  const worker = h.hire({ handle: 'retirement-coder', kind: 'agent', position: 'coder', manager: 'morgan' });
+  const first = h.queuePrompt(worker.id, 'original work');
+  const dm = h.openConversation({ by: h.staff('retirement-peer').id, members: [worker.handle], message: 'hello' });
+  h.closeSession(first, 'signed off');
+  assert.ok(h.isMember(dm, worker.id));
+  assert.equal(h.activeSession(worker.id), undefined);
+  const group = h.openConversation({ by: h.staff('retirement-peer').id, members: ['morgan', worker.handle], message: 'routine group message' });
+  assert.equal(h.staff(worker.id).status, 'retired', 'implicit group messages do not revive');
+  const reply = as('retirement-peer')('conv_post', { conversation: `C-${group}`, message: '@retirement-coder was the author' });
+  assert.match(String(reply), /is retired; ask a manager/);
+  assert.equal(h.staff(worker.id).status, 'retired', 'ordinary agent mentions do not revive');
+  h.post(dm, h.staff('retirement-peer').id, 'follow-up question');
+  const second = h.activeSession(worker.id)!;
+  assert.equal(h.staff(worker.id).status, 'active');
+  assert.notEqual(first, second.id);
+  assert.match(second.prompt!, new RegExp(`Earlier session: S-${first}`));
+  assert.equal(h.session(first).status, 'done');
+  assert.ok(h.seatsOf(worker.id).some(p => p.slug === 'coder'));
+  h.closeSession(second.id, 'answered');
+  h.post(group, h.staff('manu').id, '@retirement-coder please answer');
+  assert.equal(h.staff(worker.id).status, 'active', 'human mention revives');
+  h.closeSession(h.activeSession(worker.id)!.id, 'answered');
+  h.post(group, h.staff('morgan').id, '@retirement-coder please answer');
+  assert.equal(h.staff(worker.id).status, 'active', 'manager mention revives');
+  h.closeSession(h.activeSession(worker.id)!.id, 'answered');
+  const follow = h.createTicket({ by: h.staff('morgan').id, title: 'retire follow-up', assignee: worker.handle });
+  assert.equal(h.activeSession(worker.id)!.ticket_id, follow, 'new assigned ticket revives with correct ticket');
+  h.closeSession(h.activeSession(worker.id)!.id, 'done');
+  const other = h.createTicket({ by: h.staff('morgan').id, title: 'retire reassignment' });
+  h.updateTicket(other, h.staff('morgan').id, { assignee: worker.handle });
+  assert.equal(h.activeSession(worker.id)!.ticket_id, other, 'reassignment revives too');
+  assert.ok(h.db.get('SELECT 1 FROM messages WHERE conversation_id=?', dm));
+  ok('retirement retains history; DM, human/manager mention and follow-up assignment revive a fresh coder session');
+}
+
 // ── T-56: rest notes, assistance requests, the idle nudge (design C-44) ──
 {
   const { Host } = await import('../src/host.ts');
@@ -1011,6 +1050,18 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
     h.db.run("UPDATE staff SET status='active' WHERE id=?", staffId);
     h.db.run("INSERT INTO sessions (staff_id,status,model,runtime,created_at,updated_at) VALUES (?,'idle','claude-haiku-5-5','claude',?,?)", staffId, new Date().toISOString(), new Date().toISOString());
     assert.equal((await model())!.name, 'claude-haiku-5-5', 'next session updates model');
+    const last = h.activeSession(staffId)!;
+    const finishedTicket = h.createTicket({ by: h.staff('morgan').id, title: 'Finished model work', label: 'model work' });
+    h.db.run('UPDATE sessions SET ticket_id=? WHERE id=?', finishedTicket, last.id);
+    h.closeSession(last.id, 'finished');
+    h.retire(staffId);
+    assert.deepEqual(await model(), { name: 'claude-haiku-5-5', runtime: 'claude', source: 'session' }, 'retired row retains last model');
+    const retired = (await (await fetch(web.url + '/api/state')).json()).staff.find((s: any) => s.handle === 'model-check');
+    assert.equal(retired.state, 'retired');
+    assert.equal(retired.ticket, `T-${finishedTicket}`);
+    assert.equal(retired.ticket_label, 'model work');
+    assert.ok(retired.since && retired.finished_at);
+
   } finally { web.close(); }
   ok('web staff model: live session wins, unreported stays unknown, defaults only without live session, updates across sessions');
 }

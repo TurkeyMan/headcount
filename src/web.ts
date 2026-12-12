@@ -24,18 +24,19 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
     if (s.kind === 'human') return { state: 'human', session: null as string | null, ticket: null as string | null, ticket_label: null as string | null, ticket_title: null as string | null, now: '' };
     const live = h.activeSession(s.id);
     const last = live ?? h.db.get<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 1', s.id);
-    const ticket = live?.ticket_id ? h.ticket(live.ticket_id) : undefined;
+    const ticket = (s.status === 'retired' ? last : live)?.ticket_id;
+    const work = ticket ? h.ticket(ticket) : undefined;
     // working: mid-turn. queued: about to start. needs_input: has asked someone for a decision and is waiting on it.
     // stopped: finished a turn recently and will wake on the next notice. sleeping: nothing for a long while, or no session at all.
     const asking = h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM requests WHERE asker_id=? AND status='open'`, s.id)!.n;
     // held: queued, but its account is paused at a usage limit until the reset
     const pause = live?.status === 'queued' ? h.accountPause(live.account_id ? h.account(live.account_id) : h.runtimeFor(s).account ?? h.defaultAccount()) : null;
     // T-43: paused by a person (staff.status); pausing = paused, but the turn in progress is still finishing
-    const state = s.status === 'paused' ? (live?.status === 'running' ? 'pausing' : 'paused')
+    const state = s.status === 'retired' ? 'retired' : s.status === 'paused' ? (live?.status === 'running' ? 'pausing' : 'paused')
       : live?.status === 'running' ? 'working' : pause ? 'held' : live?.status === 'queued' ? 'queued' : asking ? 'needs_input'
       : !live && last?.status === 'failed' ? 'failed' : live && Date.now() - Date.parse(live.updated_at) < DEEP_SLEEP_MS ? 'stopped' : 'sleeping';
-    return { state, held_until: pause?.until ?? null, since: (live ?? last)?.updated_at ?? null, session: last ? `S-${last.id}` : null, ticket: ticket ? `T-${ticket.id}` : null,
-      ticket_label: ticket ? shortLabel(ticket) : null, ticket_title: ticket?.title ?? null, now: ticket?.now ?? '' };
+    return { state, held_until: pause?.until ?? null, since: (live ?? last)?.updated_at ?? null, finished_at: s.status === 'retired' ? last?.ended_at ?? last?.updated_at ?? null : null, session: last ? `S-${last.id}` : null, ticket: work ? `T-${work.id}` : null,
+      ticket_label: work ? shortLabel(work) : null, ticket_title: work?.title ?? null, now: work?.now ?? '' };
   };
   // Workers are named "Coder · T-37 <ticket title>" (older spawns) or "... <label>" (T-37 on): show the short form either way, without renaming anyone.
   const displayName = (s: Staff) => s.name.replace(/^(.+ · T-(\d+)) .+?( \(#\d+\))?$/, (whole, head: string, n: string, k = '') => {
@@ -43,7 +44,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
     return t ? `${head} ${shortLabel(t)}${k}` : whole;
   });
   const staffRow = (s: Staff, w: WaitInputs = waitInputs(h)) => {
-    const a = activity(s), live = w.live.get(s.id);
+    const a = activity(s), live = w.live.get(s.id) ?? (s.status === 'retired' ? h.db.get<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 1', s.id) : undefined);
     // T-58: a live session keeps its model even after staff/role defaults change. NULL means it has not reported yet.
     const model = s.kind === 'human' ? null : live
       ? { name: live.model, runtime: live.runtime, source: 'session' }
@@ -115,7 +116,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number }) {
       host: hostAlive(), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
-      staff: (w => h.staffList().map(s => staffRow(s, w)))(waitInputs(h)),
+      staff: (w => h.staffList(true).map(s => staffRow(s, w)))(waitInputs(h)),
       // The position tree org_chart walks; occupants come from each staff row's `positions`. Sidebar team list (T-19).
       org: (ps => ps.map(p => ({ slug: p.slug, title: p.title, kind: p.kind, reports_to: ps.find(x => x.id === p.reports_to)?.slug ?? null })))(h.positions()),
       retired: h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM staff WHERE status='retired'`)!.n,

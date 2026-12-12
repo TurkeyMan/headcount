@@ -23,7 +23,7 @@ export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
-  usage_mark: string | null; prompt_convs: string; pause_now: number;
+  usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null;
 };
 /** What one turn spent (T-41). null = the runtime did not report it. tokens_in excludes cache reads and writes. */
 export type Spend = { cost_usd: number | null; tokens_in: number | null; tokens_out: number | null; cache_read: number | null; cache_write: number | null };
@@ -485,8 +485,7 @@ export class Harness {
 
   retire(staffId: number) {
     this.db.run(`UPDATE staff SET status='retired' WHERE id=?`, staffId);
-    // a retired worker leaves its conversations: its messages stay, it no longer counts as a member
-    this.db.run('DELETE FROM conversation_members WHERE staff_id=?', staffId);
+    // Keep conversations and history: retirement is reversible (T-64).
     this.db.run(`UPDATE seats SET until=? WHERE staff_id=? AND (until IS NULL OR until>?)`, now(), staffId, now());
   }
 
@@ -734,10 +733,10 @@ export class Harness {
    */
   messageAudience(convId: number, authorId: number, messageId: number): number[] {
     const members = this.members(convId);
-    if (members.length <= 2 || this.staff(authorId).kind === 'human') return members.map(m => m.id);
+    if (members.length <= 2 || this.staff(authorId).kind === 'human') return members.filter(m => m.status !== 'retired').map(m => m.id);
     const prev = this.db.get<{ author_id: number }>('SELECT author_id FROM messages WHERE conversation_id=? AND id<? ORDER BY id DESC LIMIT 1', convId, messageId);
     // the author being answered is woken only if a member: a guest who answered a mention is not drawn back in
-    const answered = prev && prev.author_id !== authorId && members.some(m => m.id === prev.author_id) ? [prev.author_id] : [];
+    const answered = prev && prev.author_id !== authorId && members.some(m => m.id === prev.author_id && m.status !== 'retired') ? [prev.author_id] : [];
     return [...members.filter(m => m.kind === 'human').map(m => m.id), ...answered];
   }
 
@@ -913,6 +912,11 @@ export class Harness {
       this.db.run('UPDATE conversation_members SET last_read_id=? WHERE conversation_id=? AND staff_id=?', id, convId, authorId);
       const mentioned = [...new Set([...body.matchAll(/@([a-z0-9][a-z0-9_-]*)/g)].map(m => this.db.get<{ id: number }>('SELECT id FROM staff WHERE handle=?', m[1])?.id))]
         .filter((x): x is number => !!x && x !== authorId);
+      const members = this.members(convId), dm = c.kind === 'chat' && members.length === 2;
+      const author = this.staff(authorId);
+      for (const sid of new Set([...(dm ? members.map(m => m.id) : []), ...((author.kind === 'human' || this.canManage(author)) ? mentioned : [])])) {
+        if (sid !== authorId) this.reviveWorker(this.staff(sid), `a message in C-${convId}`, undefined, [convId]);
+      }
       // members (and humans, who join by posting) hear the message as usual; an agent mentioned from outside gets it with its own context window
       const guests = mentioned.filter(x => !this.isMember(convId, x) && this.staff(x).kind === 'agent');
       this.emit({
@@ -1237,6 +1241,7 @@ export class Harness {
       for (const it of [...(tpl ? JSON.parse(tpl.items) as { kind: string; text: string }[] : []), ...(p.items ?? [])])
         this.db.run('INSERT INTO items (owner_type,owner_id,kind,text,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?)', 'ticket', id, it.kind, terse(it.text, LINE, 'Item'), p.by, now(), now());
       const t = this.ticket(id);
+      if (t.assignee_id) this.reviveWorker(this.staff(t.assignee_id), `assignment to T-${id}`, id);
       // a sub-ticket shows up on its parent as a scope item whose state follows it
       if (parent && !this.db.get(`SELECT 1 FROM items WHERE owner_type='ticket' AND owner_id=? AND sub_ticket_id=?`, parent.id, id))
         this.db.run(`INSERT INTO items (owner_type,owner_id,kind,text,sub_ticket_id,created_by,created_at,updated_at) VALUES ('ticket',?,?,?,?,?,?,?)`, parent.id, 'scope', t.title, id, p.by, now(), now());
@@ -1279,7 +1284,7 @@ export class Harness {
       if (patch.owner) { const o = this.staff(patch.owner); if (o.id !== before.owner_id) { set('owner_id', o.id); changes.push(`owner → @${o.handle}`); loud = true; type = 'ticket.assigned'; } }
       if (patch.assignee !== undefined) {
         const a = patch.assignee ? this.staff(patch.assignee) : null;
-        if ((a?.id ?? null) !== before.assignee_id) { set('assignee_id', a?.id ?? null); changes.push(a ? `assigned to @${a.handle}` : 'unassigned'); loud = true; type = 'ticket.assigned'; }
+        if ((a?.id ?? null) !== before.assignee_id) { if (a) this.reviveWorker(a, `assignment to T-${id}`, id); set('assignee_id', a?.id ?? null); changes.push(a ? `assigned to @${a.handle}` : 'unassigned'); loud = true; type = 'ticket.assigned'; }
       }
       // A signed-off ticket stays signed off: a late status from the assignee (who cannot know it was closed) is dropped, the rest of the update applies.
       let dropped = '';
@@ -1681,7 +1686,7 @@ export class Harness {
       else how = 'new reviewer';
       const revived = reviewer?.status === 'retired';
       if (!reviewer) reviewer = this.hireReviewer(t, me);
-      else if (revived) this.reviveReviewer(reviewer);
+      else if (revived) this.reviveWorker(reviewer, 'another review round', undefined, [], false);
       // the review check: created on the first round, reopened on a later one
       if (!item) {
         const itemId = this.db.insert(`INSERT INTO items (owner_type,owner_id,kind,text,reviewer_id,created_by,created_at,updated_at) VALUES ('ticket',?,'check',?,?,?,?,?)`,
@@ -1770,11 +1775,26 @@ export class Harness {
     return this.hire({ handle, name, kind: 'agent', position: pos!.slug, manager: manager.handle, by: asker.id });
   }
 
-  /** Step (a) only: the ticket's own reviewer was retired by the idle sweep. Same person again, so rounds stay with one name and one chat (#146). */
-  private reviveReviewer(s: Staff) {
+  /** Retirement keeps identity and history; an intentional contact starts a fresh session, never an old native session. */
+  private reviveWorker(s: Staff, reason: string, ticketId?: number, conversations: number[] = [], queue = true) {
+    if (s.status !== 'retired' || s.kind !== 'agent') return;
+    const role = this.db.get<Position>(`SELECT p.* FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=? AND p.kind='worker' ORDER BY st.id DESC LIMIT 1`, s.id);
+    if (!role) return;
+    const last = this.db.get<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 1', s.id);
     this.db.run(`UPDATE staff SET status='active' WHERE id=?`, s.id);
-    this.seat(s.id, REVIEW_POOL);
-    this.emit({ type: 'staff.revived', entity: ['staff', s.id], summary: `@${s.handle} is back to review another round` });
+    this.seat(s.id, role.slug);
+    if (queue) this.queuePrompt(s.id, `You have been revived for ${reason}. Your role is ${role.title}. `
+      + (last ? `Earlier session: S-${last.id}. Read its record if needed; its home and native session have ended. ` : '')
+      + (ticketId ? `Read T-${ticketId} with ticket_get and carry out the follow-up assignment.` : `Read ${conversations.map(id => `C-${id}`).join(', ')} with conv_read and answer the new message.`),
+      { ticket_id: ticketId, position: role.slug, conversations });
+    this.emit({ type: 'staff.revived', entity: ['staff', s.id], summary: `@${s.handle} is back for ${reason}` });
+  }
+
+  /** A plain agent's mention is recorded but must not accidentally start a paid session. */
+  retiredMentionWarning(body: string): string {
+    const handles = [...new Set([...body.matchAll(/@([a-z0-9][a-z0-9_-]*)/g)].map(m => m[1]))]
+      .filter(handle => this.db.get<Staff>('SELECT * FROM staff WHERE handle=?', handle)?.status === 'retired');
+    return handles.map(handle => `@${handle} is retired; ask a manager to reassign or revive.`).join(' ');
   }
 
   /** Is this agent a reviewer (seated in the reviewer pool, or on some review check)? Their worker instructions differ (#148). */

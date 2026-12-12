@@ -122,14 +122,19 @@ tool('conv_open', 'Open a recorded conversation with one or more staff (agents o
   agenda: z.string().optional().describe('What this conversation is meant to settle'), message: z.string().optional().describe('Opening message'), images: imagesArg,
   tags, about: z.array(z.string()).optional().describe('References this concerns, e.g. ["T-12","kb:deploy-process"]'),
   urgent: z.boolean().optional(),
-}, (c, a) => `Opened C-${c.h.openConversation({ ...a, images: readImages(c, a.images), by: c.staffId })}`);
+}, (c, a) => {
+  const id = c.h.openConversation({ ...a, images: readImages(c, a.images), by: c.staffId });
+  const warning = c.h.retiredMentionWarning(a.message ?? '');
+  return `Opened C-${id}` + (warning ? `\n${warning}` : '');
+});
 tool('conv_post', 'Post a message to a conversation you are a member of, or answer once where you were @mentioned without being a member (you do not join). In a chat of two the other person is notified; in a group chat only the people you @mention and the author you are answering are woken (humans see everything). @handle mentions notify that person even if they are not a member. Posting to a concluded conversation reopens it.', {
   conversation: id('e.g. C-5'), message: z.string().describe('May be empty when images are given'), urgent: z.boolean().optional(), images: imagesArg,
 }, (c, a) => {
   const images = readImages(c, a.images);
   const mid = c.h.post(parseId(a.conversation), c.staffId, a.message, a.urgent, images);
   const ids = c.h.db.all<{ id: number }>('SELECT id FROM attachments WHERE message_id=? ORDER BY id', mid).map(x => `A-${x.id}`);
-  return ids.length ? `Posted with ${ids.join(', ')}` : 'Posted';
+  const warning = c.h.retiredMentionWarning(a.message);
+  return (ids.length ? `Posted with ${ids.join(', ')}` : 'Posted') + (warning ? `\n${warning}` : '');
 });
 tool('attachment_view', 'Look at an image someone posted in a conversation. Messages show images as markers like "[image A-12: name.png]"; pass the A-n here to see the image itself. Only do so when you need to: an image costs far more than text.', {
   attachment: id('e.g. A-12'),
