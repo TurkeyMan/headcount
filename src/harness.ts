@@ -5,6 +5,8 @@ import { randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { DB, DATA_DIR, ftsQuery, now } from './db.ts';
 import { recordUsage, usageHistory, archivedUsage } from './usage.ts';
+import { codexCostEstimate } from './codex-cost.ts';
+import type { CostGroup } from './codex-cost.ts';
 import type { AccountUsage } from './accounts.ts';
 
 export type Position = {
@@ -1757,7 +1759,17 @@ export class Harness {
       ? this.db.get<any>(`SELECT ${cols('1.0/json_array_length(l.conversation_ids)')} FROM ledger l, json_each(l.conversation_ids) j WHERE j.value=?`, id)
       : this.db.get<any>(`SELECT ${cols('1')} FROM ledger WHERE ${kind === 'session' ? 'session_id' : 'ticket_id'}=?`, id);
     const n = (v: number | null) => v == null ? null : Math.round(v);
+    // Group before repricing: model changes within a session retain their own exact rates.
+    // Conversation allocation uses the same weight as reported spend, before rounding.
+    const from = kind === 'conversation' ? 'ledger l, json_each(l.conversation_ids) j' : 'ledger l';
+    const where = kind === 'conversation' ? 'j.value=?' : `l.${kind === 'session' ? 'session_id' : 'ticket_id'}=?`;
+    const weight = kind === 'conversation' ? '1.0/json_array_length(l.conversation_ids)' : '1.0';
+    const groups = this.db.all<CostGroup>(`SELECT model, COUNT(*) turns, ${weight} weight,
+      SUM(tokens_in) tokens_in, SUM(tokens_out) tokens_out, SUM(cache_read) cache_read, SUM(cache_write) cache_write
+      FROM ${from} WHERE ${where} AND l.runtime='codex' AND l.cost_usd IS NULL
+      GROUP BY model, ${weight}, tokens_in IS NULL, tokens_out IS NULL, cache_read IS NULL`, id);
     return { turns: r.turns as number, cost_usd: r.cost_usd == null ? null : Math.round(r.cost_usd * 10000) / 10000,
+      api_estimate: codexCostEstimate(groups),
       tokens_in: n(r.tokens_in), tokens_out: n(r.tokens_out), cache_read: n(r.cache_read), cache_write: n(r.cache_write),
       unpriced: (r.unpriced ?? 0) as number, uncounted: (r.uncounted ?? 0) as number, estimate: kind === 'conversation' };
   }

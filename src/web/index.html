@@ -235,16 +235,32 @@ const when = iso => { const d = new Date(iso), today = new Date().toDateString()
 const list = s => s.split(',').map(x => x.trim()).filter(Boolean);
 /** T-41: spend (sum of ledger turns) as a compact chip: cost, then tokens. The tooltip says what is counted and what is missing. */
 const tok = n => n == null ? '?' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n);
+const usd = n => '$' + n.toFixed(n < 1 ? 4 : 2);
+function estimateLine(e) {
+  if (!e || !e.turns) return null;
+  const label = `API-equivalent estimate — partial: ${e.usd == null ? 'unavailable' : usd(e.usd)} · ${e.covered_turns}/${e.turns} Codex turns with priced components · writes excluded`;
+  return el('details', { class: 'apiestimate', style: 'font-size:12px;white-space:normal;overflow-wrap:anywhere', title: e.assumptions },
+    el('summary', { style: 'cursor:pointer' }, label),
+    el('div', {}, `${e.assumptions} Rate version: ${e.rate_version}. ${e.unsupported_turns} unsupported-model turns; ${e.missing_token_turns} supported-model turns with missing token fields. ${e.omitted_write_tokens} reported write tokens omitted (zero may mean unreported).`),
+    e.models.map(m => el('div', {}, `${m.model || 'Unknown model'}: ${m.turns} turns; ${m.usd == null ? 'unavailable' : usd(m.usd)}. `,
+      m.rates ? el('a', { href: m.source, target: '_blank', rel: 'noopener' }, `Source: USD/M input ${m.rates.input}, cache read ${m.rates.cached_input}, output ${m.rates.output}`) : 'No verified rate.')),
+    el('a', { href: e.subscription_source, target: '_blank', rel: 'noopener' }, 'Subscription allowance and API billing are separate'));
+}
+function sessionCostLabel(s) {
+  const sp = s.spend, e = sp?.api_estimate;
+  return [sp?.cost_usd == null ? 'reported cost unknown' : `${usd(sp.cost_usd)} reported`,
+    e?.turns ? `API eq. partial ${e.usd == null ? 'unavailable' : usd(e.usd)} (${e.covered_turns}/${e.turns} turns; writes excluded)` : ''].filter(Boolean).join(' · ');
+}
 function spendChip(sp, what) {
   if (!sp || !sp.turns) return el('span', { class: 'chip spend', title: `No turns recorded for this ${what} yet. Spend is counted from the ledger, per finished turn.` }, el('b', {}, 'spend'), '—');
   const priced = sp.turns - sp.unpriced, counted = sp.turns - sp.uncounted;
-  const cost = priced ? '$' + (sp.cost_usd < 10 ? sp.cost_usd.toFixed(sp.cost_usd < 1 ? 3 : 2) : Math.round(sp.cost_usd)) : 'no cost';
+  const cost = priced ? usd(sp.cost_usd) + ' reported' : 'reported cost unknown';
   const tokens = counted ? `${tok(sp.tokens_in)} in · ${tok(sp.tokens_out)} out · ${tok((sp.cache_read || 0) + (sp.cache_write || 0))} cache` : '';
   const tip = [`${sp.estimate ? '≈ ' : ''}${sp.turns} turn${sp.turns === 1 ? '' : 's'} charged to this ${what}.`,
     sp.estimate ? 'Estimate: each turn woken by this conversation is split evenly among the conversations it handled.' : '',
     counted ? `Tokens: ${sp.tokens_in} input, ${sp.tokens_out} output, ${sp.cache_read} cache read, ${sp.cache_write} cache write.` : '',
     sp.unpriced ? `${sp.unpriced} turn(s) reported no cost (Codex reports tokens only).` : '', sp.uncounted ? `${sp.uncounted} turn(s) reported no tokens.` : ''].filter(Boolean).join('\n');
-  return el('span', { class: 'chip spend', title: tip }, el('b', {}, sp.estimate ? 'spend ≈' : 'spend'), [cost, tokens].filter(Boolean).join(' · '));
+  return el('span', {}, el('span', { class: 'chip spend', title: tip }, el('b', {}, sp.estimate ? 'spend ≈' : 'spend'), [cost, tokens].filter(Boolean).join(' · ')), estimateLine(sp.api_estimate));
 }
 /** T-78: the last completed turn's observed cache reuse, and separately whether the session can be carried on. History only:
  *  the harness has no reading of the cache's current state or expiry, so it never shows one (kb:harness-session-cache-visibility-and-idle-warming-t74). */
@@ -681,7 +697,7 @@ async function viewStaff(handle, tab) {
     let current = d.sessions[0].id, count = -1;
     const log = el('div', { class: 'log' });
     const picker = el('select', { style: 'width:auto', onchange: () => { current = picker.value; count = -1; load(); } },
-      d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · $${s.cost_usd}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
+      d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · ${sessionCostLabel(s)}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
     const info = el('div', { class: 'muted', style: 'margin-top:8px' });
     const KIND = { PROMPT: 'received', STEER: 'received while working', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
     // T-7: the activity log (the harness's short notes) or the full record (every message, call and result, across runtimes)
