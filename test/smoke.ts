@@ -250,7 +250,9 @@ throws(() => manu('account_define', { name: 'team-b', kind: 'api_key_env', value
 manu('account_define', { name: 'team-b', kind: 'api_key_env', value: 'TEAM_B_KEY' });
 seedModelCatalog(h, 'team-b', 'claude-sonnet-5-5', 'claude-opus-5-5');
 manu('position_define', { slug: 'coder', model: 'claude-sonnet-5-5', account: 'team-b' });
-throws(() => morgan('worker_spawn', { position: 'coder', brief: 'outside the list', model: 'claude-opus-5-5' }), /No eligible/);
+// T-222: an explicit model outside the role's default list is used, not refused.
+const outsideList = JSON.parse(morgan('worker_spawn', { position: 'coder', brief: 'outside the list', model: 'claude-opus-5-5' })).worker;
+assert.equal(h.runtimeFor(h.staff(outsideList)).model, 'claude-opus-5-5');
 manu('position_define', { slug: 'coder', worker_model_pairs: [{ account_id: h.account('team-b').id, model: 'claude-opus-5-5' }] });
 const w2 = JSON.parse(morgan('worker_spawn', { position: 'coder', brief: 'hard one', model: 'claude-opus-5-5' })).worker;
 const rt = h.runtimeFor(h.staff(w2));
@@ -258,7 +260,7 @@ assert.deepEqual([rt.model, rt.account?.name], ['claude-opus-5-5', 'team-b']);
 manu('staff_set', { handle: 'sam', model: 'claude-haiku-5-5' });
 assert.equal(h.runtimeFor(h.staff('sam')).model, 'claude-haiku-5-5');
 assert.equal(h.runtimeFor(h.staff('morgan')).model, null);
-ok('accounts hold references only; explicit spawn choices narrow the role list');
+ok('accounts hold references only; explicit spawn choices are honoured outside the role list');
 
 // ── accounts decide the runtime ──
 assert.deepEqual(h.accounts().filter(a => a.kind === 'default').map(a => a.provider).sort(), ['claude', 'codex']);
