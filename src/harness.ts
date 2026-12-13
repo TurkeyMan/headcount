@@ -2294,7 +2294,6 @@ export class Harness {
       const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,first_prompt_state,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, carriedFirstPrompt ? 1 : 0,
         this.snapshotRoleWorkdirs(s.position_id), now(), now());
-      if (s.private_broadcast) this.protectBroadcastRecord(to, me.id);
       this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
       // a session that is not mid-turn has no turn end to close it: close it now
       if (s.status !== 'running') this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
@@ -2307,18 +2306,8 @@ export class Harness {
     return result;
   }
 
-  /** Mark a session before exposing broadcast text to it. This carries across native runtime switches. */
-  protectBroadcastRecord(sessionId: number, staffId: number) {
-    this.db.run('UPDATE sessions SET private_broadcast=1 WHERE id=? AND staff_id=? AND private_broadcast=0', sessionId, staffId);
-  }
-
-  canViewBroadcastRecord(by: number, s: Session): boolean {
-    return by === s.staff_id || !s.private_broadcast;
-  }
-
-  /** Humans, the agent and its managers can read ordinary records. Broadcast records stay with the agent. */
+  /** Humans, the agent and its managers can read a session's record. Receiving an announcement changes nothing (T-223). */
   mayReadRecord(by: number, s: Session): boolean {
-    if (!this.canViewBroadcastRecord(by, s)) return false;
     const me = this.staff(by), who = this.staff(s.staff_id);
     return me.kind === 'human' || me.id === who.id || this.managersOf(who).some(m => m.id === me.id);
   }
@@ -2435,8 +2424,7 @@ export class Harness {
     if (opts.before_id !== undefined) { where.push('x.id < ?'); params.push(opts.before_id); }
     return this.db.all<any>(
       `SELECT x.id, '@'||s.handle AS staff, x.status, x.ticket_id, x.turns, round(x.cost_usd,3) AS cost_usd, x.updated_at,
-              CASE WHEN x.private_broadcast=0 THEN x.summary END AS summary,
-              CASE WHEN x.private_broadcast=0 THEN x.error END AS error
+              x.summary, x.error
        FROM sessions x JOIN staff s ON s.id=x.staff_id ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
        ORDER BY x.id DESC LIMIT ?`, ...params, limit).map(r => ({ ...r, id: `S-${r.id}`, ticket_id: r.ticket_id ? `T-${r.ticket_id}` : null }));
   }
@@ -2764,7 +2752,7 @@ export class Harness {
     const s = this.session(sessionId), me = this.staff(s.staff_id);
     if (summary) this.db.run('UPDATE sessions SET summary=? WHERE id=?', summary, s.id);
     this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
-    const summarySuffix = s.private_broadcast ? '' : `: ${summary ?? s.summary ?? '(no summary)'}`;
+    const summarySuffix = `: ${summary ?? s.summary ?? '(no summary)'}`;
     this.emit({ type: 'session.ended', entity: ['session', s.id], actor: retiredBy ?? me.id, notify: this.managersOf(me).map(m => m.id),
       lazyForManagers: retiredBy === undefined,
       summary: retiredBy === undefined ? `@${me.handle} finished S-${s.id}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}${summarySuffix}`
@@ -2790,7 +2778,7 @@ export class Harness {
       const reviewed = this.db.all<{ id: number }>(`SELECT DISTINCT owner_id id FROM items WHERE owner_type='ticket' AND reviewer_id=?`, s.id).map(r => r.id);
       return {
         handle: s.handle, name: s.name, role: role?.title ?? null, role_slug: role?.slug ?? null, ended_at: s.ended, sessions: this.db.get<{ n: number }>('SELECT COUNT(*) n FROM sessions WHERE staff_id=?', s.id)!.n,
-        summary: last?.private_broadcast ? null : last?.summary ?? last?.error ?? null, swept: !!last?.summary?.startsWith(SWEEP_SUMMARY),
+        summary: last?.summary ?? last?.error ?? null, swept: !!last?.summary?.startsWith(SWEEP_SUMMARY),
         worked: worked.filter(id => !reviewed.includes(id)).map(brief).filter(Boolean), reviewed: reviewed.map(brief).filter(Boolean),
       };
     });

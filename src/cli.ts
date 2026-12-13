@@ -294,8 +294,6 @@ async function main() {
       if (!existsSync(file)) throw new HarnessError('No transcript for that session yet.');
       const lines = readFileSync(file, 'utf8').trimEnd().split('\n').slice(-Number(rest[1] ?? 80));
       const session = h.session(sessionId);
-      if (session.private_broadcast && !h.canViewBroadcastRecord(me(), session))
-        throw new HarnessError(`S-${sessionId}'s record is private to its agent.`);
       console.log(lines.join('\n'));
       break;
     }

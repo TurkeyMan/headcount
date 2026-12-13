@@ -505,7 +505,6 @@ export class Host {
           if (notices.length) {
             const text = '[Announcements. Do not acknowledge or reply. Carry out requested actions within your authorized scope.]\n'
               + notices.map(n => `- ${n.body}`).join('\n');
-            this.h.protectBroadcastRecord(live.id, staff_id);
             this.h.queuePrompt(staff_id, text + this.unreadLine(staff_id));
             this.acknowledge(notices.map(n => n.id));
           }
@@ -758,7 +757,6 @@ export class Host {
     const dispatch = renderedTask ?? given;
     const firstPromptState = renderedTask === undefined ? s.first_prompt_state ?? 0 : 1;
     const startConvs: number[] = JSON.parse(s.prompt_convs || '[]');   // read before the UPDATE below clears it (s is re-read after)
-    if (repository?.hasPersonalNotes) h.protectBroadcastRecord(s.id, me.id);
     h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', first_prompt_state=?, pause_now=0, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: dispatch, convs: startConvs }), firstPromptState, home, now(), s.id);
     return { home, workspaceInstructions, prompt, dispatch, firstPromptState, firstRun, startConvs };
   }
@@ -826,7 +824,7 @@ export class Host {
     const providerPrompt = hasUnreadBroadcast
       ? prompt + '\n\n[There are unread announcements in your Inbox. Use inbox(broadcasts_only=true, mark_read=true) to read them. No acknowledgement or reply is expected.]'
       : prompt;
-    this.opts.log(`${tag} turn ${s.turns + 1} (${s.runtime ?? 'claude'}${s.model ? ` ${s.model}` : ''}${account ? `, ${account.name}` : ''})${s.private_broadcast ? '' : ` ← ${prompt.split('\n')[0].slice(0, 120)}`}`);
+    this.opts.log(`${tag} turn ${s.turns + 1} (${s.runtime ?? 'claude'}${s.model ? ` ${s.model}` : ''}${account ? `, ${account.name}` : ''})${` ← ${prompt.split('\n')[0].slice(0, 120)}`}`);
     this.transcript(sessionId, `PROMPT ${providerPrompt}`);
     try {
       const workspace = this.workspaceView(sessionId);
@@ -966,7 +964,7 @@ export class Host {
       if ((d.kind === 'hold' || d.kind === 'retry') && !row.error && this.outageState(sessionId).attempts)
         h.emit({ type: 'session.recovered', entity: ['session', sessionId], actor: me.id, summary: `S-${sessionId} previous runtime error had recovered before this turn` });
       const type = d.kind === 'hold' ? 'session.held' : d.kind === 'retry' ? 'session.retried' : !out.error && row.error ? 'session.recovered' : null;
-      const publicError = row.private_broadcast ? 'See the private session record for details.' : d.error;
+      const publicError = d.error;
       if (type) h.emit({ type, entity: ['session', sessionId], actor: me.id,
         summary: `S-${sessionId} (@${me.handle}) ${d.kind === 'hold' ? 'held after runtime outage' : d.kind === 'retry' ? 'retrying runtime error' : 'recovered'}${publicError ? `: ${publicError}` : ''}` });
     };
@@ -978,7 +976,6 @@ export class Host {
         // The same transaction retires the old row and preserves the prepared input on its successor.
         const successor = h.queuePrompt(me.id, d.prompt, { conversations });
         if (nextFirstPromptState === 1) h.db.run('UPDATE sessions SET first_prompt_state=1 WHERE id=?', successor);
-        if (row.private_broadcast) h.protectBroadcastRecord(successor, me.id);
       } catch (error) {
         // Account selection fails before inserting a successor. The failed row retains its prepared input.
         if (!(error instanceof RoleAccountUnavailableError)) throw error;
@@ -999,7 +996,7 @@ export class Host {
         recordRetry(d, s);
         return d;
       });
-      const publicError = s.private_broadcast ? 'See the private session record for details.' : error;
+      const publicError = error;
       if (unanswered.length) this.transcript(sessionId, `REQUEUED ${unanswered.length} steered message(s) the turn never answered`);
       const managers = h.managersOf(me).map(m => m.id);
       if (kind === 'requeue' && out.paused) {
@@ -1021,7 +1018,7 @@ export class Host {
         this.opts.log(`${tag} FAILED: ${publicError}`);
       } else if (kind === 'finish') {
         this.finish(h.session(sessionId));
-        this.opts.log(`${tag} ended${s.private_broadcast ? '' : `: ${s.summary ?? ''}`}`);
+        this.opts.log(`${tag} ended: ${s.summary ?? ''}`);
       } else if (kind === 'idle') this.opts.log(`${tag} ${status}${cost ? ` ($${cost.toFixed(3)})` : ''}`);
     } catch (e) {
       this.opts.log(`${tag} bookkeeping after the turn failed: ${(e as Error).stack}`);

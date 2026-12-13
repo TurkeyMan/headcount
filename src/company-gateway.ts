@@ -84,9 +84,7 @@ export class CompanyGateway {
     else if (log && Number.isSafeInteger(Number(log[1]))) {
       const id = Number(log[1]);
       grant('session-log', `S-${id}`);
-      if (!harness.canViewBroadcastRecord(staffId, harness.session(id))) throw Error('Pane resource denied');
       value = paneSessionLog(harness, id, 400);
-      if (!harness.canViewBroadcastRecord(staffId, harness.session(id))) throw Error('Pane resource denied');
     } else throw Error('Unknown pane resource');
     return { company, value };
   }

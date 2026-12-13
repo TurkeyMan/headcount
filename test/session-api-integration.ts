@@ -46,12 +46,7 @@ try {
     ...staff.sessions[0],home:recordedHome,progress:{summary:'@agent: Checking the session API',at},
   });
   assert.deepEqual((await get('staff/agent')).sessions,staff.sessions);
-  h.protectBroadcastRecord(sid,agentId);
-  const privateSession=await get(`session/S-${sid}`);
-  assert.equal(privateSession.private_record,true);
-  assert.equal(privateSession.progress,null);
-  assert.equal(privateSession.home,null);
-  h.db.run("UPDATE sessions SET private_broadcast=0,status='done',keep_home=0 WHERE id=?",sid);
+  h.db.run("UPDATE sessions SET status='done',keep_home=0 WHERE id=?",sid);
   assert.equal((await get(`session/S-${sid}`)).home,null);
   h.db.run('UPDATE sessions SET keep_home=1 WHERE id=?',sid);
   assert.equal((await get(`session/S-${sid}`)).home,recordedHome);

@@ -4,7 +4,7 @@ import { commandFile, commandLogPath, commandOutput, commandResult, recordComman
 import { cpSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { BROADCAST_DELIVERIES, BROADCAST_TYPE, Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
+import { BROADCAST_DELIVERIES, Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
@@ -479,8 +479,6 @@ tool('inbox', 'Your notices. Broadcast notices are awareness only and need no ac
   broadcasts_only: z.boolean().optional().describe('Only announcements. With mark_read, mark only the returned announcements read.'),
 }, (c, a) => {
   const rows = c.h.inbox(c.staffId, a);
-  if (c.sessionId !== undefined && rows.some(row => row.type === BROADCAST_TYPE))
-    c.h.protectBroadcastRecord(c.sessionId, c.staffId);
   if (a.mark_read) c.h.markRead(c.staffId, a.broadcasts_only ? rows.map(row => row.id) : undefined);
   return rows;
 });
@@ -544,12 +542,11 @@ tool('record_read', 'Read a page of a session\'s full record (every message, too
 }, (c, a) => {
   const s = c.h.session(parseId(a.session));
   const requireAccess = (session: typeof s) => {
-    if (!c.h.canViewBroadcastRecord(c.staffId, session)) throw new HarnessError(`S-${s.id}'s record is private to its agent.`);
     if (!c.h.mayReadRecord(c.staffId, session)) throw new HarnessError(`Only a human, @${c.h.staff(s.staff_id).handle} or their manager can read S-${s.id}'s record.`);
   };
   requireAccess(s);
   const { recordView, renderHistory } = recordsFor(c.h.context);
-  const entries = recordView(s.id, c.staffId === s.staff_id);
+  const entries = recordView(s.id);
   requireAccess(c.h.session(s.id));
   const page = renderHistory(entries, a);
   if (!page.total) return `S-${s.id} has no record yet${a.find ? ' matching that' : ''}.`;
@@ -587,7 +584,6 @@ function runTool(ctx: Ctx, name: string, args: unknown): unknown {
   const def = TOOLS.find(t => t.name === name);
   if (!def) throw new HarnessError(`No such tool: ${name}`);
   if (def.humanOnly && ctx.h.staff(ctx.staffId).kind !== 'human') throw new HarnessError(`${name} is for humans only. Talk to the agent in a conversation instead.`);
-  if (name === 'broadcast_notice' && ctx.sessionId !== undefined) ctx.h.protectBroadcastRecord(ctx.sessionId, ctx.staffId);
   const schema = z.object(def.shape);
   const parsed = (def.strict ? schema.strict() : schema).safeParse(args ?? {});
   if (!parsed.success) throw new HarnessError(`Bad arguments for ${name}: ${parsed.error.issues.map(i => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
