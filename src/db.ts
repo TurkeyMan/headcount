@@ -347,6 +347,8 @@ export class DB {
         this.ensureColumn('positions', 'worker_model_pairs', 'TEXT'); // exact account/model choices for worker pools
         this.ensureColumn('positions', 'deleted_at', 'TEXT'); // retain historical seat/session foreign keys
         this.ensureColumn('staff', 'model', 'TEXT');
+        // D-16/T-83: future explicit names bypass legacy worker-name shortening. Prior intent is unknown.
+        this.ensureColumn('staff', 'name_custom', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('staff', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('staff', 'broadcast_wake', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('staff', 'admin_retired_at', 'TEXT'); // explicit retirement never revives automatically
