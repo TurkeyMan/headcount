@@ -123,11 +123,13 @@ console.log('PASS combined T-1/T-7 pinned first turn, explicit queued switch and
 // Disposable old-schema copy, reopened twice: nullable migration preserves data and is idempotent.
 h.db.raw.close(); cpSync(path, join(dir, 'legacy.db'));
 const legacy = new DB(join(dir, 'legacy.db'));
-legacy.raw.exec('ALTER TABLE positions DROP COLUMN worker_models'); legacy.raw.close();
+legacy.raw.exec('ALTER TABLE positions DROP COLUMN worker_models; ALTER TABLE positions DROP COLUMN worker_model_pairs'); legacy.raw.close();
 for (let i = 0; i < 2; i++) {
   const migrated = new DB(join(dir, 'legacy.db'));
   assert.equal(migrated.get<any>(`SELECT worker_models FROM positions WHERE slug='worker'`).worker_models, null);
   assert.equal(migrated.all<any>('PRAGMA table_info(positions)').filter(c => c.name === 'worker_models').length, 1);
+  assert.equal(migrated.get<any>(`SELECT worker_model_pairs FROM positions WHERE slug='worker'`).worker_model_pairs, null);
+  assert.equal(migrated.all<any>('PRAGMA table_info(positions)').filter(c => c.name === 'worker_model_pairs').length, 1);
   migrated.raw.close();
 }
 const concurrent = new Harness(new DB(path));
@@ -155,7 +157,7 @@ const disposable = verify.defineAccount({ name: 'disposable', provider: 'codex' 
 verify.setAccountUsage(disposable.id, usage(1)); verify.deleteAccount('disposable');
 assert.equal(selectWorker([model], verify.accounts(), new Map()).choice?.account.id, a.id, 'deleted profiles are not candidates');
 assert.equal(verify.session(sid).account_id, a.id);
-// T-59 owns historical ID non-reuse; this ticket never stores account IDs in the role list.
+// The legacy model-only list still stores model IDs.
 assert.deepEqual(JSON.parse(verify.position('worker').worker_models!), [model]);
 verify.defineAccount({ name: 'disposable', provider: 'claude' });
 assert.equal(selectWorker([model], [verify.account('disposable')], new Map()).choice, undefined, 'replacement provider is evaluated afresh');
@@ -164,8 +166,47 @@ console.log('PASS idempotent copied-schema migration, four concurrent allocation
 const port = 20000 + Math.floor(Math.random() * 20000);
 const server = startWeb(verify, { me: 'boss', port });
 const base = `http://localhost:${port}/api`;
+const saveRole = async (args: object) => (await fetch(base + '/tool/position_define', {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args),
+})).json();
+const exact = { slug: 'exact', title: 'Exact choices', kind: 'worker', account: 'c', model: opus };
+const pair = { account_id: b.id, model };
+assert.equal((await saveRole({ ...exact, worker_model_pairs: [pair, pair] })).ok, true);
+assert.match((await saveRole({ slug: 'exact', worker_model_pairs: [{ ...pair, model: 'gpt-invalid' }] })).error, /not listed/);
+assert.match((await saveRole({ slug: 'exact', worker_model_pairs: [{ ...pair, account_id: 999999 }] })).error, /No such account/);
+assert.match((await saveRole({ slug: 'manager', worker_model_pairs: [pair] })).error, /only for worker/);
+verify.setAccountUsage(a.id, usage(1)); verify.setAccountUsage(b.id, usage(70));
+const exactWorker = verify.spawnWorker({ by: boss, position: 'exact', brief: 'Exact account', model });
+assert.equal(exactWorker.selection.account_id, b.id, 'same model on an unlisted account is ineligible even at better pace');
+assert.throws(() => verify.spawnWorker({ by: boss, position: 'exact', brief: 'Wrong model', model: opus }), /Explicit model/);
+const bypass = verify.spawnWorker({ by: boss, position: 'exact', brief: 'Explicit account', account: 'a' });
+assert.equal(bypass.selection, undefined);
+assert.equal(verify.staff(bypass.worker.slice(1)).account_id, a.id);
+verify.setAccountUsage(b.id, usage(100));
+assert.throws(() => verify.spawnWorker({ by: boss, position: 'exact', brief: 'Held exact choice' }), /No eligible/);
+
+const removed = verify.defineAccount({ name: 'recreated', provider: 'codex' });
+verify.setAccountUsage(removed.id, usage(1));
+const removedPair = { account_id: removed.id, model };
+verify.definePosition({ slug: 'stale', title: 'Stale choice', kind: 'worker', worker_model_pairs: [removedPair] });
+verify.deleteAccount(removed.name);
+const replacement = verify.defineAccount({ name: removed.name, provider: 'codex' });
+verify.setAccountUsage(replacement.id, usage(1));
+assert.notEqual(replacement.id, removed.id);
+assert.equal((await saveRole({ slug: 'stale', title: 'Unrelated edit', worker_model_pairs: [removedPair] })).ok, true);
+assert.throws(() => verify.spawnWorker({ by: boss, position: 'stale', brief: 'Deleted exact choice' }), /No eligible/);
+
 const positions: any[] = await (await fetch(base + '/positions')).json();
 assert.deepEqual(positions.find(p => p.slug === 'worker').worker_models, [model]);
+assert.deepEqual(positions.find(p => p.slug === 'exact').worker_model_pairs, [{ ...pair, account: 'b' }]);
+assert.equal((await saveRole({ slug: 'exact', worker_model_pairs: [] })).ok, true);
+const fixedWorker = verify.spawnWorker({ by: boss, position: 'exact', brief: 'Fixed defaults again' });
+assert.equal(fixedWorker.selection, undefined);
+const fixedRuntime = verify.runtimeFor(verify.staff(fixedWorker.worker.slice(1)));
+assert.equal(fixedRuntime.account?.id, c.id);
+assert.equal(fixedRuntime.model, opus);
+assert.equal(verify.session(Number(exactWorker.session.slice(2))).account_id, b.id, 'existing session stays pinned after clearing');
+console.log('PASS exact pairs through the role tool and API, exclusions, override, deleted-account identity, and fixed fallback');
 const detail: any = await (await fetch(base + '/staff/' + worker.handle)).json();
 assert.equal(detail.sessions.find((s: any) => s.id === first.session).selection.model, model);
 assert.equal(detail.sessions.find((s: any) => s.id === first.session).account, 'a');
@@ -174,7 +215,6 @@ assert.equal(liveRow.selection.model, model, 'fresh session endpoint retains cre
 assert.equal(liveRow.account, 'a');
 assert.ok('cache' in liveRow && 'resumable' in liveRow && 'switching' in liveRow, 'T-78/T-7 session metadata is preserved');
 
-server.close();
 // Compile the actual browser module to catch syntax errors in the edited form/session rendering.
 const html = readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
 const js = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/)![1];
@@ -184,7 +224,13 @@ const pickerSource = js.slice(js.indexOf('async function runtimePicker('), js.in
 function node(tag: string, attrs: any = {}, ...children: any[]): any {
   const n: any = { tag, ...attrs, children: children.flat(), listeners: {}, value: attrs.value ?? '',
     addEventListener(k: string, fn: any) { this.listeners[k] = fn; },
-    replaceChildren(...items: any[]) { this.children = items.flat(); } };
+    append(...items: any[]) { this.children.push(...items.flat()); },
+    replaceChildren(...items: any[]) {
+      this.children = items.flat();
+      if (this.tag === 'select') this.value = this.children[0]?.value ?? '';
+    },
+    get options() { return this.children; },
+    focus() {} };
   if (tag === 'select') n.value = (n.children.find((x: any) => x.selected) ?? n.children[0])?.value ?? '';
   return n;
 }
@@ -204,7 +250,117 @@ auto.account.value = ''; auto.account.listeners.change();
 assert.match(auto.says.textContent, /Account and model selected at worker creation/);
 const fixed = await picker('', '', fallback);
 assert.match(fixed.says.textContent, /Will run in Claude Code on claude/);
+fixed.setSuitableModels([model]); assert.match(fixed.says.textContent, /Account and model selected at worker creation/);
+fixed.setSuitableModels([]); assert.match(fixed.says.textContent, /Will run in Claude Code on claude/);
 console.log('PASS actual picker automatic, model-only, explicit-account and unchanged fixed preview states');
 
+const editorSource = js.slice(js.indexOf('function roleRuntimeEditor('), js.indexOf('async function viewRoles('));
+const editor = new Function('el', editorSource + '; return roleRuntimeEditor;')(node);
+const kind = { value: 'worker', addEventListener(_type: string, change: () => void) { this.change = change; }, change() {} };
+const { element, settings } = editor({ ...exact, resolved: { account: 'c', model: opus }, worker_models: [model] }, kind,
+  [verify.accountView(verify.account('a')), verify.accountView(verify.account('b')), verify.accountView(verify.account('c'))], 'claude');
+const [box, remove] = element.children[1].children, [choices, add] = element.children[2].children;
+const hint = element.children[3];
+assert.equal(box.options[0].children[0], `Any compatible account - ${model}`);
+assert.equal(remove.disabled, true);
+assert.ok(!choices.options.some((option: any) => option.children[0] === `b - ${model}`));
+box.selectedIndex = 0; box.listeners.change(); remove.listeners.click();
+assert.match(hint.textContent, /Uses fixed defaults \(c - claude-opus-5-5\)/);
+choices.value = choices.options.find((option: any) => option.children[0] === `b - ${model}`).value;
+choices.listeners.change(); add.listeners.click();
+assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [pair], account: 'c', model: opus });
+assert.equal(box.options[0].children[0], `b - ${model}`);
+assert.ok(!choices.options.some((option: any) => option.children[0] === `b - ${model}`));
+remove.listeners.click();
+assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [], account: 'c', model: opus });
+kind.value = 'standing'; kind.change();
+assert.equal(choices.disabled, true);
+assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [], account: 'c', model: opus });
+box.selectedIndex = 0; box.listeners.change(); remove.listeners.click();
+choices.value = choices.options.find((option: any) => option.children[0] === `a - ${model}`).value;
+choices.listeners.change(); add.listeners.click();
+assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [], account: 'a', model });
+console.log('PASS Roles list add/remove, no duplicate, legacy conversion, empty fallback and fixed standing settings');
+
+// Drive the actual Roles view and its Save action against the HTTP API through DOM stand-ins.
+const roleSource = js.slice(js.indexOf('function roleRuntimeEditor('), js.indexOf('// ── inbox ──', js.indexOf('async function viewRoles(')));
+const formHelpers = js.slice(js.indexOf('function act('), js.indexOf('// ── state, sidebar, routing ──'));
+const main = node('main', {});
+const read = async (path: string) => (await fetch(base + '/' + path)).json();
+const viewRoles = new Function('api', 'tool', 'el', 'main', 'refresh', 'route', 'list',
+  pickerSource + formHelpers + roleSource + '; return viewRoles;')(
+    read, async (name: string, args: object) => {
+      assert.equal(name, 'position_define');
+      const result = await saveRole(args);
+      if (!result.ok) throw Error(result.error);
+      return result.result;
+    }, node, main, () => {}, () => {}, () => []);
+function findNode(root: any, matches: (candidate: any) => boolean): any {
+  if (matches(root)) return root;
+  for (const child of root.children ?? []) {
+    if (!child) continue;
+    const match = findNode(child, matches);
+    if (match) return match;
+  }
+}
+function currentForm() {
+  const editorRoot = findNode(main, n => n.children?.[0]?.class === 'role-model-heading');
+  const toggle = editorRoot.children[0].children[1];
+  const [list, minus] = editorRoot.children[1].children;
+  const [picker, plus] = editorRoot.children[2].children;
+  const save = findNode(main, n => n.tag === 'button' && n.children[0] === 'Save');
+  return {
+    openOtherList: () => toggle.listeners.click(),
+    entries: () => list.options.map((option: any) => option.children[0]),
+    add(label: string) {
+      picker.value = picker.options.find((option: any) => option.children[0] === label).value;
+      picker.listeners.change(); plus.listeners.click();
+    },
+    removeFirst() {
+      list.selectedIndex = 0;
+      list.listeners.change(); minus.listeners.click();
+    },
+    save: () => save.onclick(),
+  };
+}
+const exactRole = async () => (await read('positions')).find((p: any) => p.slug === 'exact');
+await viewRoles('exact');
+const initialForm = currentForm();
+initialForm.add(`b - ${model}`);
+initialForm.openOtherList();
+assert.deepEqual(initialForm.entries(), [`c - ${opus}`]);
+initialForm.removeFirst();
+initialForm.add(`a - ${model}`);
+await initialForm.save();
+assert.deepEqual((await exactRole()).worker_model_pairs, [{ ...pair, account: 'b' }], 'editing fixed fallback keeps the pacing list');
+assert.equal((await exactRole()).account, 'a');
+assert.equal((await exactRole()).model, model);
+
+await viewRoles('exact');
+const reopened = currentForm();
+assert.deepEqual(reopened.entries(), [`b - ${model}`]);
+reopened.removeFirst();
+await reopened.save();
+assert.deepEqual((await exactRole()).worker_model_pairs, []);
+assert.ok(findNode(main, n => n.textContent?.includes(`Will run in Codex on a, model ${model}`)));
+reopened.openOtherList();
+assert.deepEqual(reopened.entries(), [`a - ${model}`]);
+reopened.removeFirst();
+reopened.add('b - Default model');
+await reopened.save();
+assert.equal((await exactRole()).account, 'b');
+assert.equal((await exactRole()).model, '');
+reopened.removeFirst();
+await reopened.save();
+assert.equal((await exactRole()).account, '');
+assert.equal((await exactRole()).model, '');
+await viewRoles('exact');
+const inherited = currentForm();
+assert.deepEqual(inherited.entries(), []);
+inherited.openOtherList();
+assert.deepEqual(inherited.entries(), []);
+console.log('PASS Roles DOM/HTTP Save and reopen: replace worker fallback under active pacing, clear pool, set account default, clear fallback');
+
 console.log('PASS role API, selected-pair/reason API and browser module syntax');
+await server.close();
 verify.db.raw.close(); rmSync(dir, { recursive: true, force: true });
