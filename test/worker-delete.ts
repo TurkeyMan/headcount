@@ -1,6 +1,6 @@
 // T-237 / D-118: deleting a retired worker's records (staff_delete). Disposable home only; no runtime runs.
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -38,19 +38,28 @@ const at = () => new Date().toISOString();
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 let seq = 0;
 /** A finished session with every file a real one leaves: home (with a junction out), record, log and the runtime's own transcript. */
-function session(staffId: number, handle: string, runtime: 'claude' | 'codex', ticket: number | null) {
+/** Record lines as the host writes them; the first part is compressed by the real sweep, the rest stays plain, like a live record. */
+function writeRecord(id: number, lines: object[], compressFirst: number) {
+  const text = (ls: object[], from: number) => ls.map((l, i) => JSON.stringify({ seq: from + i + 1, at: at(), ...l })).join('\n') + '\n';
+  writeFileSync(records.recordPath(id), text(lines.slice(0, compressFirst), 0));
+  records.compressRecord(id);
+  writeFileSync(records.recordPath(id), text(lines.slice(compressFirst), compressFirst));
+  records.forgetRecord(id);
+}
+function session(staffId: number, handle: string, runtime: 'claude' | 'codex', ticket: number | null, opts: { home?: string; record?: (nid: string) => object[] } = {}) {
   const nid = uuid(++seq);
   const id = h.db.insert(`INSERT INTO sessions (staff_id,status,sdk_session_id,runtime,account_id,ticket_id,turns,cost_usd,created_at,updated_at,ended_at,token)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, staffId, 'done', nid, runtime, runtime === 'claude' ? accountId : null, ticket, 2, 1.5, at(), at(), at(), 'secret-token');
-  const home = join(h.context.homesDir, `S-${id}-${handle}`);
+  const home = opts.home ?? join(h.context.homesDir, `S-${id}-${handle}`);
   h.db.run('UPDATE sessions SET home_dir=? WHERE id=?', home, id);
   mkdirSync(join(home, 'wt'), { recursive: true });
   writeFileSync(join(home, 'wt', 'file.txt'), 'work');
   symlinkSync(outside, join(home, 'wt', 'node_modules'), 'junction');      // must be unlinked, never followed
   assert.ok(lstatSync(join(home, 'wt', 'node_modules')).isSymbolicLink() && existsSync(join(home, 'wt', 'node_modules', 'live-package.js')), 'fixture junction reaches outside');
   mkdirSync(h.context.recordsDir, { recursive: true }); mkdirSync(h.context.logsDir, { recursive: true });
-  writeFileSync(records.recordPath(id), '{"seq":1}\n');
-  writeFileSync(records.compressedPath(id), 'zst');
+  const lines = opts.record?.(nid) ?? [{ src: runtime, nid, e: {} }, { src: 'harness', e: { type: 'turn' } }];
+  writeRecord(id, lines, Math.max(1, lines.length - 2));
+  assert.ok(existsSync(records.compressedPath(id)) && existsSync(records.recordPath(id)), 'fixture record has both parts');
   writeFileSync(join(h.context.logsDir, `S-${id}.log`), 'log');
   if (runtime === 'claude') {
     const project = join(profile, 'projects', home.replace(/[^a-zA-Z0-9]/g, '-'));
@@ -72,12 +81,28 @@ const w2 = h.hire({ handle: 'coder-t1-2', kind: 'agent', position: 'coder', mana
 h.db.run('UPDATE tickets SET assignee_id=?, owner_id=? WHERE id=?', w1.id, manu, t1);   // direct: assignment would queue a session
 const conv = h.openConversation({ by: manu, members: [w1.handle], message: `Hello @${w1.handle}` });
 h.post(conv, w1.id, 'Reply from the worker');
-const s1 = session(w1.id, w1.handle, 'claude', t1), s2 = session(w1.id, w1.handle, 'codex', t1), s3 = session(w2.id, w2.handle, 'claude', t1);
+// S1 ran as three native sessions: Claude on the machine's own account, then Codex (machine default), then Claude on "profile".
+const OLD1 = uuid(501), OLD2 = uuid(502);
+const s1 = session(w1.id, w1.handle, 'claude', t1, { record: nid => [
+  { src: 'claude', nid: OLD1, e: {} },
+  { src: 'harness', e: { type: 'switch', mode: 'translated', from: { runtime: 'claude', account: null, nid: OLD1 }, to: { runtime: 'codex', account: null } } },
+  { src: 'harness', e: { type: 'segment', runtime: 'codex', nid: OLD2 } }, { src: 'codex', nid: OLD2, e: {} },
+  { src: 'harness', e: { type: 'switch', mode: 'translated', from: { runtime: 'codex', account: null, nid: OLD2 }, to: { runtime: 'claude', account: 'profile' } } },
+  { src: 'claude', nid, e: {} }] }), s2 = session(w1.id, w1.handle, 'codex', t1), s3 = session(w2.id, w2.handle, 'claude', t1);
 for (const s of [s1, s2, s3]) {
   const row = h.session(s.id);
   h.recordTurn(row, { cost_usd: 1.25, tokens_in: 100, tokens_out: 50, cache_read: 10, cache_write: 5 }, [conv]);
 }
 // session events: one typed input (private), one ordinary
+// S1's earlier native transcripts, where those runtimes keep them, plus an unrelated neighbour in the machine-default Claude dir
+const defaultProject = join(process.env.CLAUDE_CONFIG_DIR!, 'projects', s1.home.replace(/[^a-zA-Z0-9]/g, '-'));
+mkdirSync(defaultProject, { recursive: true });
+writeFileSync(join(defaultProject, `${OLD1}.jsonl`), '{}'); writeFileSync(join(defaultProject, `${uuid(997)}.jsonl`), 'someone else');
+const day0 = join(codexHome, 'sessions', '2026', '12', '13');
+mkdirSync(day0, { recursive: true }); writeFileSync(join(day0, `rollout-2026-12-13T00-00-00-${OLD2}.jsonl`), '{}');
+// someone who follows staff events: the purge's audit must reach them without waking them
+h.hire({ handle: 'watcher', kind: 'agent', position: 'manager' });
+h.subscribe(h.staff('watcher').id, 'event_type', 'staff.*');
 h.emit({ type: 'session.input', entity: ['session', s1.id], actor: manu, notify: [w1.id], summary: 'private typed text', payload: { text: 'private typed text' } });
 h.emit({ type: 'session.failed', entity: ['session', s2.id], summary: 'failed while quoting a prompt: secret prompt', payload: { prompt: 'secret prompt' } });
 h.db.run('UPDATE tickets SET origin_session_id=? WHERE id=?', s1.id, t1);
@@ -171,7 +196,59 @@ assert.equal(existsSync(join(project, `${s1.nid}.jsonl`)), false); assert.equal(
 assert.equal(existsSync(join(project, `${uuid(999)}.jsonl`)), true, 'another session file survives');
 const day = join(codexHome, 'sessions', '2026', '12', '14');
 assert.deepEqual(readdirSync(day), [`rollout-2026-12-14T00-00-00-${uuid(998)}.jsonl`], 'only the deleted thread rollout went');
-ok('files: homes, records, logs and exact native transcripts removed; junction target and neighbouring transcripts untouched');
+// earlier segments of S1: the machine-default Claude transcript and the Codex thread from before its switches
+assert.equal(existsSync(join(defaultProject, `${OLD1}.jsonl`)), false, 'earlier Claude segment removed');
+assert.equal(existsSync(join(defaultProject, `${uuid(997)}.jsonl`)), true, 'unrelated Claude transcript survives');
+assert.deepEqual(readdirSync(day0), [], 'earlier Codex segment removed');
+ok('files: homes, records, logs and every native segment (incl. pre-switch Claude and Codex) removed; junction target and neighbours untouched');
+
+// ── containment: a home reached through a junction under the homes folder is refused; the tree outside stays byte-identical ──
+const { removeTreeWithin } = await import('../src/worker-delete.ts');
+const elsewhere = mkdtempSync(join(tmpdir(), 'harness-delete-elsewhere-'));
+mkdirSync(join(elsewhere, 'S-0-coder-t9', 'deep'), { recursive: true });
+writeFileSync(join(elsewhere, 'S-0-coder-t9', 'deep', 'precious.txt'), 'keep me');
+const tree = (d: string): string[] => readdirSync(d, { recursive: true, withFileTypes: true }).map(f => join(f.parentPath, f.name))
+  .map(f => f + (lstatSync(f).isFile() ? ':' + readFileSync(f, 'utf8') : '')).sort();
+const elsewhereBefore = tree(elsewhere);
+symlinkSync(elsewhere, join(h.context.homesDir, 'via-junction'), 'junction');
+assert.throws(() => removeTreeWithin(join(h.context.homesDir, 'via-junction', 'S-0-coder-t9'), h.context.homesDir), /resolves outside/);
+assert.deepEqual(tree(elsewhere), elsewhereBefore);
+let posix = 'skipped (no symlink privilege on this Windows account)';
+try {   // the POSIX kind of link (a directory symlink), where the account may create one
+  symlinkSync(elsewhere, join(h.context.homesDir, 'via-symlink'), 'dir');
+  assert.throws(() => removeTreeWithin(join(h.context.homesDir, 'via-symlink', 'S-0-coder-t9'), h.context.homesDir), /resolves outside/);
+  assert.deepEqual(tree(elsewhere), elsewhereBefore);
+  posix = 'checked';
+} catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EPERM') throw e; }
+// through the tool: a worker whose home sits behind that junction, and a segment from an account that no longer exists
+const w3 = h.hire({ handle: 'coder-t9', kind: 'agent', position: 'coder', manager: 'morgan' });
+const s4 = session(w3.id, w3.handle, 'codex', null, { home: join(h.context.homesDir, 'via-junction', 'S-0-coder-t9') });
+const s5 = session(w3.id, w3.handle, 'claude', null, { record: nid => [{ src: 'claude', nid: uuid(601), e: {} },
+  { src: 'harness', e: { type: 'switch', mode: 'resume', from: { runtime: 'claude', account: 'retired-profile', nid: uuid(601) }, to: { runtime: 'claude', account: 'profile' } } },
+  { src: 'claude', nid, e: {} }] });
+const elsewhereWithHome = tree(elsewhere);
+h.takeNotices(w3.id); call('manu', 'staff_retire', { handle: w3.handle });
+const r3 = del('manu', w3.handle);
+assert.deepEqual(tree(elsewhere), elsewhereWithHome, 'nothing outside the homes folder changed');
+assert.equal(r3.files_failed.length, 1); assert.match(r3.files_failed[0], /resolves outside/);
+assert.equal(r3.native_unresolved.length, 1); assert.match(r3.native_unresolved[0], new RegExp(`S-${s5.id}: native session ${uuid(601)} ran under account "retired-profile", which no longer exists`));
+assert.match(r3.recovery, /deleting again is not possible/);
+assert.equal(existsSync(s5.home), false, 'the other home still went');
+const incomplete = h.db.get<any>("SELECT * FROM events WHERE type='staff.delete_incomplete' AND entity_id=?", w3.id)!;
+const kept = JSON.parse(incomplete.payload);
+assert.deepEqual({ files_failed: kept.files_failed, native_unresolved: kept.native_unresolved }, { files_failed: r3.files_failed, native_unresolved: r3.native_unresolved });
+assert.equal(h.db.get("SELECT 1 FROM events WHERE type='staff.delete_incomplete' AND entity_id=?", w1.id), undefined, 'a clean purge records no leftovers');
+ok(`containment: an intermediate junction cannot carry removal outside (POSIX dir symlink ${posix}); partial purge reported, retained and explained`);
+
+// ── the audit is lazy: a subscriber gets it, but it never wakes or steers them ──
+const { awarenessNoticeSql, QUIET_TYPES } = await import('../src/notices.ts');
+const watcher = h.staff('watcher').id;
+const audit2 = h.db.all<any>(`SELECT e.type, ${awarenessNoticeSql(QUIET_TYPES)} AS lazy FROM notices n JOIN events e ON e.id=n.event_id
+  WHERE n.staff_id=? AND n.delivered_at IS NULL AND e.type IN ('staff.deleted','staff.delete_incomplete') ORDER BY n.id`, watcher);
+assert.deepEqual(audit2.map(x => x.type), ['staff.deleted', 'staff.deleted', 'staff.deleted', 'staff.delete_incomplete'], 'subscribers get the audit');
+assert.ok(audit2.every(x => x.lazy === 1), 'never a reason to wake: awareness only, not even a quiet batch');
+assert.equal(h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM sessions WHERE staff_id=?`, watcher)!.n, 0, 'nothing queued for the watcher');
+ok('audit: staff.deleted and staff.delete_incomplete reach subscribers as lazy notices only');
 
 // ── the old handle resolves to nobody and is never reissued ──
 assert.throws(() => h.staff('coder-t1'), /No such staff member/);
@@ -217,5 +294,5 @@ try {
 ok('web: state, ticket, conversation and stub session render; deleted sessions and handles are clean not-founds');
 
 h.db.raw.close();
-rmSync(dir, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true });
+rmSync(dir, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); rmSync(elsewhere, { recursive: true, force: true });
 console.log('worker-delete: all passed');

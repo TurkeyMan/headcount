@@ -18,7 +18,8 @@ import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
 import type { CodeRef, CodeRefFields } from './code-refs.ts';
 import { awarenessNoticeSql, QUIET_TYPES } from './notices.ts';
 import { recordsFor } from './records.ts';
-import { nativeTranscriptTargets, removeNativeTargets, removeTreeWithin } from './worker-delete.ts';
+import { nativeSegments, nativeTranscriptTargets, removeNativeTargets, removeTreeWithin } from './worker-delete.ts';
+import type { RecordLine } from './records.ts';
 import type { NativeTarget } from './worker-delete.ts';
 
 export type Position = {
@@ -2204,10 +2205,31 @@ export class Harness {
       const at = now();
       // Native transcripts: resolved exactly now (accounts may change later), removed after commit. A runtime id still used by a
       // session that survives (someone else's) is never touched.
-      const native: NativeTarget[] = sessions.filter(s => s.sdk_session_id &&
-          !this.db.get(`SELECT 1 FROM sessions WHERE sdk_session_id=? AND id NOT IN ${list}`, s.sdk_session_id))
-        .map(s => { const a = s.account_id ? this.db.get<Account>('SELECT * FROM accounts WHERE id=?', s.account_id) : undefined;
-          return nativeTranscriptTargets(s, a?.kind === 'config_dir' ? a.value : undefined); });
+      // Every segment counts, not only the current one: earlier thread ids, runtime and account switches (from the record's provenance).
+      const native: NativeTarget[] = [];
+      for (const s of sessions) {
+        const current = s.account_id ? this.db.get<Account>('SELECT * FROM accounts WHERE id=?', s.account_id) : undefined;
+        let lines: RecordLine[] | null = null;
+        try { lines = records.readRecord(s.id); } catch (e) {
+          native.push({ session: s.id, runtime: s.runtime ?? 'claude', files: [], dirs: [], unresolved: `S-${s.id}: its record could not be read (${(e as Error).message}); native transcripts beyond its current one are unknown` });
+        }
+        const hasRecord = existsSync(records.recordPath(s.id)) || existsSync(records.compressedPath(s.id));
+        if (!hasRecord && s.sdk_session_id) native.push({ session: s.id, runtime: s.runtime ?? 'claude', files: [], dirs: [],
+          unresolved: `S-${s.id}: has no record, so only its current native transcript is known; earlier segments, if any, were not found` });
+        const segs = nativeSegments(lines ?? [], { runtime: s.runtime, nid: s.sdk_session_id, account: current?.name ?? null }) ?? [];
+        for (const seg of segs) {
+          if (this.db.get(`SELECT 1 FROM sessions WHERE sdk_session_id=? AND id NOT IN ${list}`, seg.nid)) {
+            native.push({ session: s.id, runtime: seg.runtime, files: [], dirs: [], unresolved: `S-${s.id}: native session ${seg.nid} is also used by a session that is kept; left alone` });
+            continue;
+          }
+          const a = seg.account === null ? undefined : this.db.get<Account>('SELECT * FROM accounts WHERE name=?', seg.account);
+          if (seg.account !== null && !a) {
+            native.push({ session: s.id, runtime: seg.runtime, files: [], dirs: [], unresolved: `S-${s.id}: native session ${seg.nid} ran under account "${seg.account}", which no longer exists; its transcript location is unknown` });
+            continue;
+          }
+          native.push(nativeTranscriptTargets({ id: s.id, runtime: seg.runtime, sdk_session_id: seg.nid, home_dir: s.home_dir }, a?.kind === 'config_dir' ? a.value : undefined));
+        }
+      }
 
       // One stub session holds what other records link to: cost (ledger), command results, decisions, vault items, origins.
       let stub: number | null = null;
@@ -2248,7 +2270,7 @@ export class Harness {
       this.emit({ type: 'staff.deleted', entity: ['staff', id], actor: by,
         summary: `@${me.handle} deleted the records of retired worker @${who.handle} (now @${tombstone}): ${ids.length} session${ids.length === 1 ? '' : 's'} and their transcripts.`,
         payload: { ...removed, stub_session: stub } });
-      return { handle: who.handle, tombstone, stub, sessions, native, removed };
+      return { id, handle: who.handle, tombstone, stub, sessions, native, removed };
     });
 
     // After commit: files cannot roll back, so a failure here is reported, never undone. Homes only inside the homes folder.
@@ -2265,9 +2287,15 @@ export class Harness {
       if (t.unresolved) unresolved.push(t.unresolved);
       const r = removeNativeTargets(t); files += r.removed; failed.push(...r.failed);
     }
+    // What is left on disk is retained where an operator can find it (paths only, no content), not just shown once.
+    if (failed.length || unresolved.length)
+      this.emit({ type: 'staff.delete_incomplete', entity: ['staff', plan.id], actor: by,
+        summary: `Deleting the records of @${plan.handle} left ${failed.length} file${failed.length === 1 ? '' : 's'} in place and ${unresolved.length} native transcript${unresolved.length === 1 ? '' : 's'} unresolved. Remove them by hand after checking each path; deleting again is not possible.`,
+        payload: { files_failed: failed, native_unresolved: unresolved } });
     return { deleted: '@' + plan.handle, now_shown_as: DELETED_WORKER_NAME, tombstone: '@' + plan.tombstone, sessions_deleted: plan.sessions.length,
       stub_session: plan.stub ? `S-${plan.stub}` : null, removed: plan.removed, files_removed: files,
-      ...(failed.length ? { files_failed: failed } : {}), ...(unresolved.length ? { native_unresolved: unresolved } : {}) };
+      ...(failed.length ? { files_failed: failed } : {}), ...(unresolved.length ? { native_unresolved: unresolved } : {}),
+      ...(failed.length || unresolved.length ? { recovery: 'The records are deleted; deleting again is not possible. Check each listed path and remove it by hand if it belongs to this worker (a link: remove the link itself, never its target). The list is kept in the staff.delete_incomplete event.' } : {}) };
   }
 
   /** Queue a prompt for an agent: continues their live session if there is one, else starts a new one. */

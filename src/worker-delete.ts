@@ -23,8 +23,13 @@ export function removeTreeWithin(dir: string, within: string): boolean {
   const root = resolve(within), target = resolve(dir);
   if (!isInside(target, root)) throw new Error(`${target} is not inside ${root}`);
   if (!existsSync(target) && !isLink(target)) return false;
+  // Canonical containment (T-237 review): a link anywhere on the way (an intermediate junction under the root) must not carry
+  // the target outside. The parent is resolved, so a target that is itself a link is judged by where the link sits, not where it points.
+  const realParent = realpathSync(resolve(target, '..')), realWithin = realpathSync(root);
+  if (realParent !== realWithin && !isInside(realParent, realWithin)) throw new Error(`${target} resolves outside ${root}; nothing removed`);
   if (isLink(target)) { removeLink(target); return true; }   // the home itself is a link: drop the link, leave what it points at
   const realRoot = realpathSync(target);
+  if (!isInside(realRoot, realWithin)) throw new Error(`${target} resolves outside ${root}; nothing removed`);
   // Pass 1: drop links, check that every real entry stays inside. Nothing but links is removed until the whole tree checks out.
   const links: string[] = [];
   const walk = (p: string) => {
@@ -81,6 +86,40 @@ export function nativeTranscriptTargets(s: { id: number; runtime: string | null;
     return out;
   }
   return { ...out, unresolved: `S-${s.id}: unknown runtime ${runtime}; native transcript left alone` };
+}
+
+export type NativeSegment = { runtime: string; nid: string; account: string | null };
+
+/**
+ * Every native session a harness session ran as, with the account each ran under (T-237 review: earlier thread ids and
+ * runtime/account switches, not only the current one). From the record's own provenance only:
+ * - native ids: each content line's `nid`, and each `segment` marker's (runtime, nid);
+ * - accounts: the record is cut into epochs by `switch` markers; an epoch's account is that switch's `from.account` (a name,
+ *   null = the machine's own), and the last epoch's is the session's current account. A Claude resume keeps its id across a
+ *   move, so one id can appear under two accounts: both are returned.
+ * The current (runtime, sdk_session_id) is always included in the last epoch. Returns null when the record cannot be read.
+ */
+export function nativeSegments(lines: { src: string; nid?: string; sub?: string; e: any }[] | null,
+  current: { runtime: string | null; nid: string | null; account: string | null }): NativeSegment[] | null {
+  if (!lines) return null;
+  const out = new Map<string, NativeSegment>();
+  let epoch: { runtime: string; nid: string }[] = [];
+  const close = (account: string | null) => {
+    for (const s of epoch) out.set(`${s.runtime}\u0000${s.nid}\u0000${account ?? ''}`, { ...s, account });
+    epoch = [];
+  };
+  for (const l of lines) {
+    if (l.src === 'claude' || l.src === 'codex') { if (l.nid) epoch.push({ runtime: l.src, nid: l.nid }); continue; }
+    const e = l.e ?? {};
+    if (e.type === 'segment' && e.nid) epoch.push({ runtime: e.runtime ?? 'claude', nid: e.nid });
+    else if (e.type === 'switch') {
+      if (e.from?.nid) epoch.push({ runtime: e.from.runtime ?? 'claude', nid: e.from.nid });
+      close(e.from?.account ?? null);
+    }
+  }
+  if (current.nid) epoch.push({ runtime: current.runtime ?? 'claude', nid: current.nid });
+  close(current.account);
+  return [...out.values()];
 }
 
 /** Remove what nativeTranscriptTargets found. Subagent folders hold only transcripts; they are removed link-safely within their project folder. */

@@ -89,6 +89,7 @@ dialog.menu-dialog { width: min(420px, calc(100vw - 32px)); box-sizing: border-b
 dialog.menu-dialog::backdrop { background: #0006; }
 dialog.menu-dialog h2 { margin-top: 0; }
 dialog.menu-dialog ul { padding-left: 20px; }
+dialog.menu-dialog ul.delete-left { max-height: 180px; overflow: auto; overflow-wrap: anywhere; font-size: 12px; }
 dialog.menu-dialog button.danger { background: var(--bad); color: #fff; border-color: var(--bad); font-weight: 600; }
 .pausedtag { color: var(--warn); font-weight: 600; }
 /* T-49: waiting on someone. Icon in the row's left padding; its card sits on <body> like .menu */
@@ -1348,8 +1349,16 @@ function menuDialog(p, { cls, title, body, submit, danger, onSubmit, focus, busy
     if (saving) return;
     setBusy(true); note.textContent = '';
     try {
-      await onSubmit();
-      await refresh(); dialog.close();
+      const outcome = await onSubmit();
+      await refresh();
+      // The action is done but left something for a person to finish (T-237 partial purge): keep the dialog open on that report.
+      if (outcome?.report) {
+        const close = el('button', { type: 'button', class: 'primary', onclick: () => dialog.close() }, 'Close');
+        form.replaceChildren(el('h2', { id: cls + '-title' }, outcome.title || title), ...[outcome.report].flat(Infinity).filter(Boolean), el('div', { class: 'actions' }, close));
+        close.focus();
+        return;
+      }
+      dialog.close();
       if (location.hash.startsWith('#/team/' + p.handle) || location.hash.startsWith('#/tickets')) route();
     } catch (err) { note.textContent = err.message; }
     finally { setBusy(false); }
@@ -1401,7 +1410,18 @@ function openDelete(p) {
         el('li', {}, 'Kept: their messages, tickets, reviews, landings and cost, shown as "Deleted worker".'),
         el('li', {}, `@${p.handle} is never given to anyone else. Text that mentions it is not changed.`)),
       el('label', { for: 'delete-confirm', id: 'delete-hint' }, `Type ${p.handle} to confirm`), typed],
-    onSubmit: () => tool('staff_delete', { handle: p.handle, confirm: typed.value }) });
+    onSubmit: async () => {
+      const r = await tool('staff_delete', { handle: p.handle, confirm: typed.value });
+      const failed = r?.files_failed || [], unresolved = r?.native_unresolved || [];
+      if (!failed.length && !unresolved.length) return null;
+      // The records are gone and the worker cannot be selected again, so this report is the operator's one view of what is left.
+      // It is also kept in the staff.delete_incomplete event. Nothing is retried automatically.
+      return { title: `${who}: deleted, with files left over`, report: [
+        el('p', {}, `@${p.handle}'s records were deleted (now ${r.tombstone}), but some files could not be removed or located. Deleting again is not possible.`),
+        failed.length ? [el('p', {}, el('b', {}, 'Could not be removed')), el('ul', { class: 'delete-left' }, failed.map(f => el('li', {}, el('code', {}, f))))] : null,
+        unresolved.length ? [el('p', {}, el('b', {}, 'Not located, so left alone')), el('ul', { class: 'delete-left' }, unresolved.map(f => el('li', {}, f)))] : null,
+        el('p', {}, 'Check each path, then remove it by hand if it belongs to this worker. Look out for links to shared folders such as node_modules: remove a link itself (rmdir without /s), never what it points at. This list is also kept in the events feed as staff.delete_incomplete.')] };
+    } });
   const go = dialog.querySelector('button[type=submit]');
   check = () => { go.disabled = typed.value.trim().replace(/^@/, '').toLowerCase() !== p.handle; };
   typed.addEventListener('input', check); check();
