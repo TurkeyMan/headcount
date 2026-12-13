@@ -12,8 +12,9 @@ import { selectWorker } from './worker-selection.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
-  reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null;
+  reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null; worker_model_pairs: string | null;
 };
+type WorkerModelPair = { account_id: number; account: string; model: string };
 export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null };
 export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; kind: 'decision' | 'assistance'; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
 /** Whether a model name belongs to a provider. Claude models are named claude-*; anything else is taken to be Codex's. */
@@ -203,6 +204,7 @@ export class Harness {
   definePosition(p: {
     slug: string; title?: string; description?: string; role_prompt?: string; reports_to?: string;
     kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[]; worker_models?: string[];
+    worker_model_pairs?: Pick<WorkerModelPair, 'account_id' | 'model'>[];
   }): Position {
     const existing = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', p.slug);
     const accountId = p.account === undefined ? existing?.account_id ?? null : p.account ? this.account(p.account).id : null;
@@ -210,20 +212,52 @@ export class Harness {
     const models = p.worker_models === undefined ? JSON.parse(existing?.worker_models ?? '[]') as string[] : p.worker_models;
     if (!Array.isArray(models) || models.length > 50 || models.some(m => typeof m !== 'string' || !m.trim() || m.length > 200)) fail('worker_models must contain up to 50 nonempty model IDs');
     const workerModels = [...new Set(models.map(m => m.trim()))];
-    if (workerModels.length && (p.kind ?? existing?.kind ?? 'standing') !== 'worker') fail('Suitable models are only for worker roles');
+    const previousPairs = this.workerModelPairs(existing);
+    const pairs = p.worker_model_pairs === undefined ? previousPairs : this.validateWorkerModelPairs(p.worker_model_pairs, previousPairs);
+    if ((workerModels.length || pairs.length) && (p.kind ?? existing?.kind ?? 'standing') !== 'worker') fail('Suitable models are only for worker roles');
     if (workerModels.length && (accountId || (p.model === undefined ? existing?.model : p.model))) fail('Clear the fixed role account and model to use suitable models');
+    const storedModels = workerModels.length ? JSON.stringify(workerModels) : null;
+    const storedPairs = pairs.length ? JSON.stringify(pairs) : null;
     if (!existing) {
       if (!p.title) fail('A new position needs a title');
-      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, workerModels.length ? JSON.stringify(workerModels) : null, now());
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, now());
       if (p.expertise) this.setTags('position', this.position(slugify(p.slug)).id, p.expertise);
       return this.position(slugify(p.slug));
     }
-    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=? WHERE id=?',
+    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=? WHERE id=?',
       p.title ?? existing.title, p.description ?? existing.description, p.role_prompt ?? existing.role_prompt, parent, p.kind ?? existing.kind,
-      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, workerModels.length ? JSON.stringify(workerModels) : null, existing.id);
+      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, existing.id);
     if (p.expertise) this.setTags('position', existing.id, p.expertise);
     return this.position(existing.id);
+  }
+
+  workerModelPairs(position?: Position): WorkerModelPair[] {
+    return JSON.parse(position?.worker_model_pairs ?? '[]');
+  }
+
+  private validateWorkerModelPairs(input: Pick<WorkerModelPair, 'account_id' | 'model'>[], previous: WorkerModelPair[]): WorkerModelPair[] {
+    if (!Array.isArray(input) || input.length > 50) fail('worker_model_pairs must contain up to 50 account/model pairs');
+    const pairs: WorkerModelPair[] = [];
+    for (const pair of input) {
+      if (!Number.isSafeInteger(pair?.account_id) || pair.account_id < 1 ||
+          typeof pair.model !== 'string' || !pair.model.trim() || pair.model.length > 200) {
+        fail('Each worker_model_pairs entry needs an account ID and a nonempty model ID');
+      }
+      const { account_id, model } = pair;
+      if (pairs.some(p => p.account_id === account_id && p.model === model)) continue;
+      const saved = previous.find(p => p.account_id === account_id && p.model === model);
+      if (saved) {
+        pairs.push(saved); // Keep existing choices editable if a catalogue changes or an account is deleted.
+      } else {
+        const account = this.account(account_id);
+        if (!modelFits(account.provider, model) || !this.accountView(account).usage?.models?.some(m => m.id === model)) {
+          fail(`Model ${model} is not listed for account ${account.name}`);
+        }
+        pairs.push({ account_id, account: account.name, model });
+      }
+    }
+    return pairs;
   }
 
   // ── accounts and models ──
@@ -306,7 +340,7 @@ export class Harness {
   accountView(a: Account) {
     const cli = a.provider === 'codex' ? 'codex login' : 'claude', variable = a.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
     return {
-      name: a.name, provider: a.provider, kind: a.kind, value: a.value, note: a.note,
+      id: a.id, name: a.name, provider: a.provider, kind: a.kind, value: a.value, note: a.note,
       sign_in: a.kind === 'config_dir' ? `$env:${variable}='${a.value}'; ${cli}` : a.kind === 'default' ? cli : `set ${a.value} where the host runs`,
       usage: a.usage_json ? JSON.parse(a.usage_json) as { ok: boolean; windows: { label: string; used_pct: number | null; resets_at: string | null }[]; models: { id: string; name?: string; default?: boolean }[]; [k: string]: unknown } : null,
     };
@@ -586,7 +620,8 @@ export class Harness {
     const walk = (parent: number | null, depth: number) => {
       for (const p of positions.filter(x => x.reports_to === parent)) {
         const who = this.occupants(p.id).map(s => `@${s.handle}${s.kind === 'human' ? ' (human)' : ''}`);
-        lines.push(`${'  '.repeat(depth)}- ${p.title} [${p.slug}${p.worker_models ? ', suitable models: ' + JSON.parse(p.worker_models).join(', ') : ''}${p.kind === 'worker' ? ', worker pool' : ''}]: ${who.join(', ') || 'vacant'}`);
+        const models = [...JSON.parse(p.worker_models ?? '[]'), ...this.workerModelPairs(p).map(pair => `${pair.account} - ${pair.model}`)];
+        lines.push(`${'  '.repeat(depth)}- ${p.title} [${p.slug}${models.length ? ', suitable models: ' + models.join(', ') : ''}${p.kind === 'worker' ? ', worker pool' : ''}]: ${who.join(', ') || 'vacant'}`);
         walk(p.id, depth + 1);
       }
     };
@@ -1627,9 +1662,11 @@ export class Harness {
       // Serialize the live-session check as well as the account choice across tool processes.
       if (this.activeSession(staffId)) return this.queuePrompt(staffId, prompt, opts);
       const configured = pos?.kind === 'worker' ? JSON.parse(pos.worker_models ?? '[]') as string[] : [];
-      const models = s.model ? configured.filter(m => m === s.model) : configured;
+      const pairs = pos?.kind === 'worker' ? this.workerModelPairs(pos) : [];
+      const choices = [...configured, ...pairs.filter(pair => !configured.includes(pair.model))];
+      const models = s.model ? choices.filter(m => (typeof m === 'string' ? m : m.model) === s.model) : choices;
       let selection: ReturnType<typeof selectWorker> | undefined;
-      if (configured.length && !s.account_id && !pos?.account_id) {
+      if (!s.account_id && (pairs.length || (configured.length && !pos?.account_id))) {
         if (!models.length) fail(`Explicit model ${s.model} is not in the suitable-model list for ${pos!.slug}`);
         const active = new Map<number, number>();
         for (const live of this.db.all<Session>(`SELECT * FROM sessions WHERE status IN ('queued','running','idle')`)) {

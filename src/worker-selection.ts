@@ -4,16 +4,18 @@ import type { Account } from './harness.ts';
 export const WORKER_USAGE_MAX_AGE_MS = 15 * 60_000;
 export const WEEK_MS = 7 * 86400_000;
 export const WEEKLY_RESERVE_RELAX_MS = 6 * 3600_000;
-type Reading = { account: Account; model: string; compatibility: 'reported' | 'unknown';
+type Reading = { account: Account; model: string; order: number; compatibility: 'reported' | 'unknown';
   quota: 'known' | 'unknown'; note: string; used_pct: number | null; resets_at: string | null;
   checked_at: string | null; active: number; pace: number | null; reserve: boolean;
   weekly: { key: string; used_pct: number; resets_at: string; elapsed: number; pace: number; reserve: boolean }[] };
 const fits = (provider: string, model: string) => (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
 const object = (s: string | null): any => { try { const o = JSON.parse(s ?? 'null'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
 
-export function selectWorker(models: string[], accounts: Account[], active: Map<number, number>, at = Date.now()) {
+export function selectWorker(models: (string | { account_id: number; model: string })[], accounts: Account[], active: Map<number, number>, at = Date.now()) {
   const candidates: Reading[] = [], excluded: { account: string; model: string; reason: string }[] = [];
-  for (const account of accounts) for (const model of models) {
+  for (const account of accounts) for (const [order, entry] of models.entries()) {
+    if (typeof entry !== 'string' && entry.account_id !== account.id) continue;
+    const model = typeof entry === 'string' ? entry : entry.model;
     if (!fits(account.provider, model)) continue;
     const u = object(account.usage_json), windows: any[] = Array.isArray(u.windows) ? u.windows : [];
     const reject = (reason: string) => excluded.push({ account: account.name, model, reason });
@@ -62,7 +64,7 @@ export function selectWorker(models: string[], accounts: Account[], active: Map<
         pace: (w.used_pct / 100) / Math.max(elapsed, 1 / 168),
         reserve: w.used_pct >= 90 && reset - at > WEEKLY_RESERVE_RELAX_MS });
     }
-    candidates.push({ account, model, compatibility: reported ? 'reported' : 'unknown', quota: known ? 'known' : 'unknown', note,
+    candidates.push({ account, model, order, compatibility: reported ? 'reported' : 'unknown', quota: known ? 'known' : 'unknown', note,
       used_pct: known ? Math.max(...observations.map(w => w.used_pct)) : null,
       resets_at: known ? observations.map(w => w.resets_at).sort()[0] : null,
       checked_at: Number.isFinite(checked) ? new Date(checked).toISOString() : null,
@@ -72,7 +74,7 @@ export function selectWorker(models: string[], accounts: Account[], active: Map<
   const known = candidates.filter(c => c.quota === 'known'), pool = known.length ? known : candidates;
   pool.sort((a, b) => (known.length ? Number(a.reserve) - Number(b.reserve) || a.pace! - b.pace!
     || (a.resets_at ? Date.parse(a.resets_at) : Infinity) - (b.resets_at ? Date.parse(b.resets_at) : Infinity) : 0)
-    || a.active - b.active || a.account.id - b.account.id || models.indexOf(a.model) - models.indexOf(b.model));
+    || a.active - b.active || a.account.id - b.account.id || a.order - b.order);
   const choice = pool[0];
   const reason = !choice ? 'No eligible account/model pair' : choice.quota === 'known'
     ? `Weekly cycle pace ${choice.pace!.toFixed(4)} (lower is preferred); ${choice.weekly.map(w => `${w.key}: ${w.used_pct}% used / ${(w.elapsed * 100).toFixed(2)}% cycle elapsed, reset ${w.resets_at}`).join('; ')}. ${choice.reserve ? '90% soft reserve used because no unreserved known-quota candidate remains' : 'No reserve penalty (below 90% or within final 6 hours)'}. One-hour elapsed floor; earlier weekly reset, live sessions and stable order break ties. Percentages are not comparable absolute credits`
