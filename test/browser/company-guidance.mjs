@@ -46,6 +46,20 @@ try {
   await page.setViewportSize({width:1440,height:1000});await page.locator('.client-rail a[href="#/settings"]').click();await page.locator('.configuration-category[href="#/settings"]').click();await page.locator('main h1').filter({hasText:'Settings'}).waitFor();
   await page.locator('.configuration-category[href="#/company"]').click();await page.locator('main form').waitFor();
   await page.goBack();await page.locator('main h1').filter({hasText:'Settings'}).waitFor();await page.goForward();await page.locator('main form').waitFor();
+  // Lose a real save acknowledgement. The existing journal must keep one origin-
+  // bound Check after navigating to Beta; no replay against either company.
+  await page.goto(ready.url+'/c/alpha/#/company');await page.locator('main form').waitFor();
+  let sends=0;
+  await page.route('**/api/company/alpha/tool/startup_guidance_set',async route=>{sends++;await route.fetch();await route.abort('failed');});
+  await page.locator('[data-company-guidance=text]').fill('Saved alpha with lost acknowledgement');
+  await page.getByRole('button',{name:'Save startup guidance',exact:true}).click();
+  await page.getByRole('status').filter({hasText:'nothing was resent'}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Save startup guidance',exact:true}).isDisabled(),true);assert.equal(sends,1);
+  await page.unroute('**/api/company/alpha/tool/startup_guidance_set');
+  await page.goto(ready.url+'/c/beta/#/company');await page.locator('main form').waitFor();
+  const check=page.getByRole('link',{name:'Check in Alpha registered',exact:true});await check.waitFor();assert.equal(await check.getAttribute('href'),'/c/alpha/#/company');
+  assert.equal((await(await fetch(ready.url+'/api/company/alpha/company-guidance')).json()).company.text,'Saved alpha with lost acknowledgement');
+  assert.equal((await(await fetch(ready.url+'/api/company/beta/company-guidance')).json()).company.text,'Existing beta guidance');
   // Missing registry must not turn the runtime ID into a synthetic display name.
   const missing=await context.newPage();missing.on('pageerror',e=>errors.push(String(e)));
   await missing.route('**/api/company-registry',route=>route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({companies:[]})}));
