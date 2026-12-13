@@ -17,7 +17,7 @@ import type { Ctx } from './tools.ts';
 import { prepareSessionHome } from './home-bootstrap.ts';
 import { startupDocuments } from './startup-documents.ts';
 import { restartFile } from './host-control.ts';
-import { sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
+import { availableRoleWorkdirs, canonicalIfAvailable, sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
 import { codexSandbox, codexSandboxNotice } from './codex-sandbox.ts';
 import type { CodexSandbox } from './codex-sandbox.ts';
 
@@ -72,7 +72,7 @@ The same applies in the other direction. When a colleague asks you something, an
 
 **A person typing in your session.** A message headed \`[@handle, typing in this session]\` is that human typing directly into this session; they are reading its transcript. Reply to them in plain text here. Anything others need from it (a decision, a change of scope) still goes on the ticket or into a conversation.
 
-**Workspace.** Your current directory is your home for this session. Write only there and in the work directories explicitly granted by your tickets or the operator's shared worker configuration. The home directory is deleted when the session ends: use \`vault_store\` for anything worth keeping.`;
+**Workspace.** Your current directory is your home for this session. Write only there and in the work directories explicitly granted by your tickets, your session's role, or the operator's shared worker configuration. The home directory is deleted when the session ends: use \`vault_store\` for anything worth keeping.`;
 
 /** The standing prompt for a session: who you are, your role, your side-context, and the house rules. */
 export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs = workerWorkdirsFromEnv(), sandbox: CodexSandbox = codexSandbox()): string {
@@ -99,6 +99,8 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
   out.push('Announcements need no acknowledgement, reply, or follow-up conversation. If an announcement asks you to act, act only within the scope you are authorized to carry out. Use broadcast_notice for short updates that need no reply.');
   if (session.runtime === 'codex') out.push(`## Shell access\n${codexSandboxNotice(sandbox)}`);
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
+  const roleWorkdirs = availableRoleWorkdirs(h.sessionRoleWorkdirs(session));
+  if (roleWorkdirs.length) out.push(`## Role work directories\nThe operator assigned these additional directories to your session's role: ${JSON.stringify(roleWorkdirs)}. Runtime and tool permissions still apply.`);
   if (acting?.kind === 'worker') out.push(session.ticket_id && h.isReviewer(me.id)
     // T-36 #148: reviewers are routed rounds and related tickets by review_request, so they outlive any one ticket
     ? `**You are a reviewer.** Later rounds and related tickets come back to you through review_request. For a structured packet, read review_get, verify the exact source independently and call review_submit with its numeric round and source_id, one overall verdict, every actionable finding grouped P1/P2/P3 with location and requested change, and the full supporting report. The ticket delivers one result to the requester. Use direct clarification only for missing facts blocking review; no routine progress/verdict chat or item_set for packet rounds. Legacy requests without a packet keep their linked review chat and item_set verdict. Never change a ticket's status or assignee and never edit files. After a verdict or ticket close, end your turn and stay idle; do NOT call session_end. The host ends your session after a day without work. If told to stop, call session_end at once.`
@@ -619,28 +621,36 @@ export class Host {
   /** Directories this session may write to: its home, plus whatever the staff member's open assigned tickets currently grant.
    *  Re-read on every call, so a ticket assigned to a standing agent mid-session takes effect without a new session (T-18).
    *  The session's own ticket grants nothing unless they are its assignee. Shared operator roots apply to every role (D60). */
-  private writable(session: Session): string[] {
-    return workerWorkspace(session.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(session.staff_id)).writableDirectories;
+  private workspace(session: Session) {
+    const roleWorkdirs = availableRoleWorkdirs(this.h.sessionRoleWorkdirs(session));
+    return { roleWorkdirs, ...workerWorkspace(session.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(session.staff_id), roleWorkdirs) };
   }
 
   /** Operator diagnostics only: configured paths, not effective-policy attestation. */
   workspaceView(sessionId: number) {
     const s = this.h.session(sessionId);
     return { backend: s.runtime ?? 'claude', ...(s.runtime === 'codex' ? { codexSandbox: this.opts.codexSandbox } : {}), sharedWorkdirs: [...this.opts.sharedWorkdirs],
-      ...workerWorkspace(s.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(s.staff_id)),
+      ...this.workspace(s),
       status: 'configured' as const };
   }
 
   private policy(sessionId: number): CanUseTool {
     return async (toolName, input, o) => {
       if (toolName.startsWith('mcp__harness__')) return { behavior: 'allow' };
-      const allowed = this.writable(this.h.session(sessionId));
-      const ok = (p: string) => allowed.some(d => inside(d, p));
+      const session = this.h.session(sessionId);
+      const { cwd, writableDirectories: allowed } = workerWorkspace(session.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(session.staff_id));
+      const roleWorkdirs = availableRoleWorkdirs(this.h.sessionRoleWorkdirs(session));
+      const ok = (p: string) => {
+        if (allowed.some(d => inside(d, p))) return true;
+        if (!roleWorkdirs.some(d => inside(d, p))) return false;
+        const canonical = canonicalIfAvailable(p);
+        return !!canonical && roleWorkdirs.some(d => inside(d, p) && inside(d, canonical));
+      };
       const deny = (p: string) => ({ behavior: 'deny' as const,
-        message: `${p} is outside your workspace. You may write in your home directory and your assigned-ticket/operator-configured work directories (${allowed.join(', ')}). If the task needs another location, ask the ticket owner to grant it, or escalate.` });
+        message: `${p} is outside your workspace. You may write in your home directory and your assigned-ticket/operator-configured work directories (${[...new Set([...allowed, ...roleWorkdirs])].join(', ')}). If the task needs another location, ask the ticket owner to grant it, or escalate.` });
       if (FILE_WRITE_TOOLS.has(toolName)) {
         const target = String(input.file_path ?? input.notebook_path ?? '');
-        return target && ok(resolve(allowed[0], target)) ? { behavior: 'allow' } : deny(target || '(no path)');
+        return target && ok(resolve(cwd, target)) ? { behavior: 'allow' } : deny(target || '(no path)');
       }
       if (toolName === 'Bash' && o.blockedPath && !ok(o.blockedPath)) return deny(o.blockedPath);
       return { behavior: 'allow' };
@@ -962,7 +972,7 @@ export class Host {
         prompt: input(),
         options: {
           cwd: home,
-          additionalDirectories: this.writable(s).slice(1),
+          additionalDirectories: this.workspace(s).additionalDirectories,
           systemPrompt: { type: 'preset', preset: 'claude_code', append: buildSystemPrompt(h, s, this.opts.sharedWorkdirs) },
           mcpServers: { harness: server },
           canUseTool: this.policy(sessionId),
@@ -1145,7 +1155,7 @@ export class Host {
         }
       }
       if (thread?.path) this.codexPaths.set(threadId, thread.path);
-      const extra = this.writable(s).slice(1);
+      const extra = this.workspace(s).additionalDirectories;
       if (aborted) throw new Error('aborted by host');
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }],
         sandboxPolicy: this.opts.codexSandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, CODEX_NETWORK) })).turn.id;

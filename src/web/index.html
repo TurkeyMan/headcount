@@ -1451,6 +1451,62 @@ function roleRuntimeEditor(p, accounts, recentPairs = []) {
   };
 }
 
+function roleWorkdirsView(workdirs, saveFolders) {
+  const roots = list => list.length ? el('ul', {}, list.map(path => el('li', {}, el('code', {}, path))))
+    : el('p', { class: 'muted' }, 'No additional folders.');
+  const preview = view => el('div', {},
+    view.configured.some(path => !view.available.includes(path))
+      ? el('p', { class: 'muted' }, 'Unavailable or redirected folders are skipped.') : null,
+    el('h3', {}, 'Shared across roles'), roots(view.shared),
+    el('details', {}, el('summary', {}, 'Folders sent to each backend'),
+      el('h3', {}, 'Claude'), roots(view.claude),
+      el('p', { class: 'muted' }, 'Used by the SDK and Harness file-tool checks. Shell confinement depends on the host.'),
+      el('h3', {}, 'Codex'), view.codex === null
+        ? el('p', { class: 'muted' }, 'Full access is enabled. Codex does not receive a writable-root policy.') : roots(view.codex)));
+  const report = el('div', {}, preview(workdirs));
+  const paths = [...workdirs.configured];
+  let version = workdirs.version;
+  const selected = el('select', { size: '4', 'aria-label': 'Role folders' });
+  const path = el('input', { id: 'role-folder-path', placeholder: 'Absolute folder path' });
+  const add = act('Add folder', () => change('add'), '');
+  const edit = act('Update selected', () => change('edit'), '');
+  const remove = act('Remove selected', () => change('remove'), '');
+  const save = act('Save folders', async () => {
+    controls.disabled = true;
+    try {
+      const view = await saveFolders([...paths], version);
+      version = view.version;
+      paths.splice(0, paths.length, ...view.configured);
+      report.replaceChildren(preview(view));
+      draw();
+    } finally { controls.disabled = false; }
+  });
+  const controls = el('fieldset', { style: 'border:0;padding:0;margin:0' }, selected,
+    el('label', { for: path.id }, 'Folder path'), path, el('div', { class: 'actions' }, add, edit, remove, save));
+  const draw = (index = -1) => {
+    selected.replaceChildren(...paths.map(folder => el('option', {}, folder)));
+    selected.selectedIndex = index;
+    path.value = selected.value;
+  };
+  const change = action => {
+    const index = selected.selectedIndex;
+    const next = path.value.trim();
+    if (action !== 'add' && index < 0) throw new Error('Select a folder first.');
+    if (action !== 'remove' && !next) throw new Error('Enter a folder path.');
+    if (action !== 'remove' && paths.some((folder, i) => folder === next && (i !== index || action === 'add')))
+      throw new Error('That folder is already listed.');
+    if (action === 'add') draw(paths.push(next) - 1);
+    if (action === 'edit') { paths[index] = next; draw(index); }
+    if (action === 'remove') { paths.splice(index, 1); draw(); }
+    return 'Ready to save';
+  };
+  selected.addEventListener('change', () => { path.value = selected.value; });
+  draw();
+  return el('section', { class: 'card' }, el('h2', {}, 'Additional folders'),
+    el('p', { class: 'muted' }, 'Sessions start in their own home folder. New sessions also inherit these folders from their role. Removing a folder takes effect on the next turn. Shared and assigned ticket folders can grant access separately.'),
+    saveFolders ? controls : roots(paths), report);
+}
+
 async function viewRoles(slug, sub) {
   const positions = await api('positions');
   const depth = p => { let d = 0; for (let x = p; x && x.reports_to && d < 20; x = positions.find(y => y.slug === x.reports_to)) d++; return d; };
@@ -1499,6 +1555,9 @@ async function viewRoles(slug, sub) {
       return 'Saved. Applies when a new session starts.';
     }))));
   if (isNew) return;
+
+  if (p.workdirs) detail.append(roleWorkdirsView(p.workdirs, (folders, version) =>
+    api('positions/' + p.slug + '/workdirs', { folders, version })));
 
   detail.append(el('h2', {}, p.kind === 'worker' ? `In this pool now (${p.past} spawned in total)` : 'Seated in this role'),
     el('p', { class: 'muted' }, 'Address this role in an announcement with ', el('code', {}, `@[${p.slug}]`), '.'),

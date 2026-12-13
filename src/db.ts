@@ -18,6 +18,12 @@ CREATE TABLE IF NOT EXISTS positions (
   kind TEXT NOT NULL DEFAULT 'standing',      -- standing: persistent role | worker: pool for spawned temporary staff
   model TEXT, can_manage INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS position_workdirs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  position_id INTEGER NOT NULL REFERENCES positions(id),
+  path TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (position_id, path)
+);
 CREATE TABLE IF NOT EXISTS staff (
   id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
   kind TEXT NOT NULL,                          -- agent | human
@@ -310,6 +316,7 @@ export class DB {
         this.ensureColumn('sessions', 'active_prompt', 'TEXT');   // T-66: JSON { text, convs } retained until the turn outcome commits
         this.ensureColumn('sessions', 'private_broadcast', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('sessions', 'first_prompt_state', 'INTEGER NOT NULL DEFAULT 0'); // 0 unprepared, 1 prepared in flight/queued, 2 settled
+        this.ensureColumn('sessions', 'role_workdir_ids', "TEXT NOT NULL DEFAULT '[]'");
         this.ensureColumn('projects', 'startup_guidance', "TEXT NOT NULL DEFAULT ''");
         this.ensureColumn('notices', 'claimed_session', 'INTEGER');   // delivery ownership, not the addressee (D-1)
         this.ensureColumn('notices', 'broadcast_pending', 'INTEGER NOT NULL DEFAULT 0');

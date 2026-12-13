@@ -1,4 +1,4 @@
-// Operator-configured shared write directories. No role/grant registry or sandbox override.
+// Workspace path handling and backend policy mapping.
 import { realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
@@ -30,7 +30,7 @@ export function workerWorkdirsFromEnv(raw = process.env.HARNESS_WORKER_WORKDIRS)
   return sharedWorkerWorkdirs(value);
 }
 
-function canonicalIfAvailable(p: string): string | undefined {
+export function canonicalIfAvailable(p: string): string | undefined {
   let current = resolve(p);
   const missing: string[] = [];
   for (;;) {
@@ -42,9 +42,18 @@ function canonicalIfAvailable(p: string): string | undefined {
   }
 }
 
+/** A stored role grant is bound to its canonical directory name. Skip it when
+ * it disappears or a symlink/junction redirects that name elsewhere. */
+export function availableRoleWorkdirs(roots: readonly string[]): string[] {
+  return roots.filter(root => {
+    try { return realpathSync.native(root) === root && statSync(root).isDirectory(); }
+    catch { return false; }
+  });
+}
+
 /** Home is implicit cwd in both runtimes. Do not ask sandbox setup to apply another ACL to
  * a redundant home descendant. Preserve other ticket roots even when currently unavailable. */
-export function workerWorkspace(home: string, shared: readonly string[], tickets: readonly string[]) {
+export function workerWorkspace(home: string, shared: readonly string[], tickets: readonly string[], role: readonly string[] = []) {
   const canonicalHome = canonicalIfAvailable(home), cwd = canonicalHome ?? resolve(home);
   const additional: string[] = [];
   for (const p of [...shared, ...tickets]) {
@@ -52,6 +61,7 @@ export function workerWorkspace(home: string, shared: readonly string[], tickets
     if (canonicalHome && actual && containsPath(canonicalHome, actual)) continue;
     additional.push(actual ?? resolve(p));
   }
+  for (const root of role) if (!containsPath(cwd, root)) additional.push(root);
   const additionalDirectories = [...new Set(additional)];
   return { cwd, additionalDirectories, writableDirectories: [cwd, ...additionalDirectories] };
 }
