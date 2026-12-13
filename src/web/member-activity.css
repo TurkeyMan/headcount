@@ -30,5 +30,6 @@
 .resizable-worker { overflow:hidden; }
 .resizable-worker > .member-activity-host { flex:0 0 44%; min-height:0; max-height:none; }
 .resizable-worker > .member-chat-host { min-height:0; overflow:hidden; }
+.resizable-worker .activity-current { max-height:min(100px,25%); }
 .resizable-worker .worker-progress { max-height:30%; overflow:auto; flex:none; }
 .resizable-worker .member-chat-host > .muted { flex:none; }

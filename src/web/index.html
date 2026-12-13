@@ -1575,7 +1575,7 @@ async function viewStaff(handle, tab) {
       body.classList.add('resizable-worker');activityHost.id='worker-activity-panel';
       body.append(activityHost,divider,chatHost);
       splitResize=mountPanelResizer({handle:divider,container:body,orientation:'horizontal',
-        bounds:()=>{const available=Math.max(0,body.clientHeight-divider.offsetHeight);return {min:Math.min(120,available*.4),max:Math.max(0,available-Math.min(220,available*.6))};},
+        bounds:()=>{const available=Math.max(0,body.clientHeight-divider.offsetHeight);return {min:Math.min(180,available*.4),max:Math.max(0,available-Math.min(220,available*.6))};},
         read:()=>Math.max(0,body.clientHeight-divider.offsetHeight)*workerActivityFraction,
         write:value=>{const available=Math.max(0,body.clientHeight-divider.offsetHeight);activityHost.style.flexBasis=value+'px';if(available)workerActivityFraction=value/available;}});
     }else body.append(activityHost,chatHost);
