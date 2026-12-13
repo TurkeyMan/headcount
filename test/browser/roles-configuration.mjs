@@ -37,7 +37,8 @@ try{
    await page.locator('.client-rail a[href="#/settings"]').click();assert.equal(await title.inputValue(),'UNSAVED '+width);assert.ok(await title.evaluate(n=>n===window.roleInput));
   });
   await step('Settings and Accounts retain their categories; Roles returns to remembered selection',async()=>{
-   await category('Settings');await page.locator('#main .settings-grid').waitFor();await category('Accounts');await page.getByRole('button',{name:'Save',exact:true}).waitFor();
+   await category('Settings');await page.locator('#main h1').filter({hasText:/^Settings$/}).waitFor();await category('Accounts');await drawer();
+   await page.locator('.configuration-accounts a[href="#/accounts/first"]').click();await page.getByRole('button',{name:'Save',exact:true}).waitFor();
    await category('Roles');await ordinaryTitle().waitFor();assert.match(page.url(),/#\/roles\/coder$/);assert.equal(await ordinaryTitle().inputValue(),'Coder');
    await drawer();await page.screenshot({path:resolve(out,width+'-ordinary.png')});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await close();
   });
@@ -51,8 +52,8 @@ try{
   await step('late ordinary Roles read cannot overwrite another configuration category',async()=>{
    let held,resolveHeld;const pending=new Promise(r=>resolveHeld=r);
    await page.route('**/api/positions',async route=>{const response=await route.fetch();held={route,response};resolveHeld();});
-   await page.evaluate(()=>location.hash='#/roles/coder');await pending;await category('Settings');await page.locator('#main .settings-grid').waitFor();
-   await held.route.fulfill({response:held.response});await page.unroute('**/api/positions');assert.equal(await page.locator('#main .settings-grid').count(),1);assert.equal(await page.locator('.configuration-roles').isVisible(),false);
+   await page.evaluate(()=>location.hash='#/roles/coder');await pending;await category('Settings');await page.locator('#main h1').filter({hasText:/^Settings$/}).waitFor();
+   await held.route.fulfill({response:held.response});await page.unroute('**/api/positions');assert.equal(await page.locator('#main h1').filter({hasText:/^Settings$/}).count(),1);assert.equal(await page.locator('.configuration-roles').isVisible(),false);
   });
   await step('scoped real grants mount Roles list/editor without ordinary fallback',async()=>{
    await page.goto(fixture.scopedUrl+'/#/roles/same-role');await ordinaryTitle().waitFor();assert.equal(await ordinaryTitle().inputValue(),'OpenWatt role');await drawer();
