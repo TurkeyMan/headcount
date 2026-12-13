@@ -1,6 +1,10 @@
+// Marks this process as a fixture first: company resolution then refuses a non-temporary (e.g. live) HARNESS_HOME.
+import './fixtures/disposable-home.ts';
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // Deliberately model-free child: exercises real process death with durable host state.
+// Run only via test/host-process.ts, which forks it with a disposable home and an IPC channel.
 if (!process.env.HARNESS_HOME) throw new Error('Child fixture requires an explicit temporary HARNESS_HOME');
+if (!process.send) throw new Error('Child fixture must be forked by test/host-process.ts');
 // Fixture identity derives from its own home, never from an inherited production company.
 delete process.env.HARNESS_COMPANY;
 delete process.env.HARNESS_SESSION;

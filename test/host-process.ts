@@ -1,4 +1,5 @@
 // Run where child processes are permitted: real kill/reopen plus CLI process replacement.
+import { disposableHome } from './fixtures/disposable-home.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { fork, spawn } from 'node:child_process';
@@ -10,7 +11,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 
-const root = mkdtempSync(join(tmpdir(), 'harness-process-'));
+const root = disposableHome('harness-process-');
 const active = new Set<ChildProcess>();
 function fixtureEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, HARNESS_HOME: home };
