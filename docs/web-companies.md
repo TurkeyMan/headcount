@@ -1,0 +1,119 @@
+# One Headcount app for every registered company (T-219)
+
+The normal Serve web app serves every company whose SQLite database holds a verified company record (T-218,
+`src/company-registration.ts`). There is one shell, one set of routes and one selector. The T203 dedicated
+`/companies` page and its Projects-only mode are retired, and the path returns 404.
+
+## Startup
+
+`openWebCompanies(primary, operator, config)` in `src/web-companies.ts`:
+
+- **No `--companies`, no record in the Serve DB:** this is the legacy app, unchanged. There is no selector and no company routes, and `/api/company-registry` returns `[]`.
+- **No `--companies`, record present:** Headcount alone, bound through the same company path as every other company.
+- **`--companies file.json`:** Headcount first, then the secondaries:
+
+  ```json
+  { "version": 2, "revision": "r1", "companies": [
+    { "id": "<Serve runtime company id>", "home": "<Serve home>", "operator": "<Serve operator>" },
+    { "id": "openwatt", "home": "D:/companies/openwatt", "operator": "<local human handle>" } ] }
+  ```
+
+Every company passes the same checks before any secondary handle opens:
+
+- `CompanyRegistry` checks root overlap, aliases, duplicate IDs and canonical paths.
+- Database files must be distinct (by canonical path and device/inode).
+- The DB record must match: `checkCompany` (read-only preflight), or `readCompany` on Headcount's borrowed handle. The record ID and home must equal the registered entry.
+- The operator must be an active local human in that company's own DB.
+
+After a secondary opens, its file identity and record are read again through the owned handle. Any failure closes every
+owned handle and refuses startup. The owner row confers no permission: each company's operator is mapped explicitly.
+
+## Binding
+
+- **Server:** `/api/company/<id>/<rest>` runs the ordinary `/api/<rest>` route on that company's `Harness`, as its operator. Unprefixed `/api/*` remains Headcount (legacy). An unknown or empty ID returns 404 and never falls back.
+- **Page:** `/c/<id>/` serves the same `index.html`. At load the page derives one immutable API base, and every `api()`, `tool()`, inbox, attachment, command-result, log/screenshot and review-report URL uses that base. Switching company loads the other company's page.
+  - Bare `/` resumes the last still-registered company (`localStorage`).
+  - Unqualified hash deep links (`/#/tickets/T-1`) stay Headcount links.
+  - `/c/<unknown>/` returns a 404 page.
+
+## Writes across navigation
+
+Each write is journalled in `localStorage` (`headcount.writes`) before it is sent, and removed when its response arrives.
+
+- **Lost response or the page leaves:** on a network error, switch, Back, Reload or close, the entry becomes an *unknown* bound to its origin company. Every company page shows it with a "Check in <company>" link to the origin route. It is never retried, completed or released automatically, and the person dismisses it.
+- **Switching company:** the selector waits up to 10 s for in-flight writes, then leaves. Anything still pending stays unknown, never "failed".
+- **Pending entries from another page:** these show as unknown after 2 minutes.
+
+## Lifecycle
+
+- **Headcount:** its `Harness`, `Host` and DB handle are borrowed. The CLI owns and closes them, and web close leaves them open.
+- **Secondaries:** web close stops accepting connections, waits for every admitted company-qualified handler to settle, then closes the owned secondary handles. A listen error closes them too.
+
+## Secondary action table
+
+Headcount keeps every route and tool unchanged. A secondary company has no Host, so nothing may queue, wake, restart or
+probe a runtime for it. The table lives in `SECONDARY_ROUTES` and `SECONDARY_TOOLS` in `src/web-companies.ts`. It is an
+allowlist: any route or tool missing from it, including tools added later, is refused with **403 before its handler runs**,
+before any DB access for that request.
+
+Classes:
+- **read:** no writes.
+- **record:** writes rows or files in that company's own DB/home only. Stored events and notices stay local records with no Host to deliver them.
+
+Two layers sit behind the table:
+
+1. `FencedHarness` overrides `queuePrompt` and `handOver`, the only paths that create or requeue sessions. Callers include worker spawn, reviewer hire, worker revival, handover and directed prompts. Any indirect path from an allowed tool throws.
+2. Every secondary `POST /api/tool/*` runs inside one DB transaction, so a fenced throw rolls back everything that tool did.
+
+### Direct routes
+
+| Route | Class |
+|---|---|
+| `GET /api/state`, `/settings`, `/model-options`, `/staff/:handle`, `/staff/:handle/activity`, `/staff/:handle/progress` | read |
+| `GET /api/session/:id`, `/session/:id/log`, `/session/:id/record` | read |
+| `GET /api/conversations`, `/conversation/:id`, `/conversation-page`, `/inbox` | read |
+| `GET /api/positions`, `/graveyard`, `/stoppages`, `/tickets`, `/ticket/:id`, `/tickets/:id/reviews/:round/report` | read |
+| `GET /api/accounts`, `/usage-history`, `/accounts/:name/history` | read (DB rows only) |
+| `GET /api/command-result/:id/:file`, `/attachment/:id` | read |
+| `POST /api/inbox/read` | record |
+| `POST /api/positions/:slug/workdirs` | record |
+| `POST /api/tool/:name` | per tool, below |
+| `POST /api/accounts/refresh` | **refused**: provider usage probe |
+
+For secondaries, PR status refresh and Host settings observation are not wired at all: `prStatuses` and `hostSettings` are undefined.
+
+### Tools
+
+- **read:** account_list, attachment_view, command_result_view, conv_list, conv_read, decision_list, events_recent, inbox,
+  kb_history, kb_read, knowledge_query, org_chart, project_list, project_status, record_read, review_get, search,
+  sessions_list, sessions_summary, staff_list, stoppages, subscriptions, tags_list, template_list, ticket_get, ticket_list,
+  vault_search, who_knows, whoami.
+- **record:** ask_assistance, ask_decision, broadcast_wake (a preference flag), code_ref_add/remove/update,
+  context_delete/set, conv_conclude/edit/invite/open/post, decision_answer/withdraw, escalate, expertise_set, issue_file,
+  item_add/set, kb_archive/write, link_add, milestone_set, position_define/delete, project_define, rest_note,
+  review_submit, seat_assign, staff_pause, staff_set, startup_guidance_set, status_update, subscribe/unsubscribe,
+  template_define, ticket_create/note/update.
+  - A record tool can reach worker revival or a directed prompt indirectly, for example by assigning a retired agent or answering a decision. That path hits the fence and the whole call rolls back with an error.
+- **record, with argument limits:**
+  - `broadcast_notice`: refused when `wake_related_idle` is set.
+  - `staff_hire`: only `kind: "human"`.
+- **refused (absent from the table):**
+  - Queue or steer sessions: worker_spawn, session_input/switch/handover/end, handover_give, review_request.
+  - host_restart.
+  - Provider config: account_define/delete.
+  - Headcount host git: land_request/review/status/assert_rebase.
+  - Files outside the company DB: vault_store/fetch, record_command, startup_homes_backfill.
+  - Not classified: finalisation_*.
+
+`test/web-companies.ts` asserts that every current tool is either classified or refused, and that the table names only existing tools.
+
+## Checks
+
+- `test/web-companies.ts` (in `npm test`): real HTTP over disposable homes with colliding local IDs (T-1, C-1, A-1, @operator):
+  - legacy, Headcount-alone parity, three-company routing
+  - denial before handlers, fence rollback
+  - lifecycle, refused bindings
+- `test/browser/web-companies.ts` (in the web-boot CI job): real Chromium:
+  - Headcount alone, selector switching, history and deep links
+  - per-company attachments, unknown company
+  - a held acknowledgement across a company switch, then Reload
