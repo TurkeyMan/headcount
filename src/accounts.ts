@@ -13,7 +13,7 @@ import type { Account, Harness } from './harness.ts';
 export type UsageWindow = { key?: string; duration_ms?: number; label: string; used_pct: number | null; resets_at: string | null };
 export type AccountUsage = {
   ok: boolean; checked_at: string; identity?: string; plan?: string; windows: UsageWindow[];
-  models: { id: string; name?: string; default?: boolean }[]; default_model?: string; note?: string; error?: string;
+  models: { id: string; name?: string; default?: boolean }[]; model_first_seen?: Record<string, string | null>; default_model?: string; note?: string; error?: string;
 };
 
 /** The environment a session of this account runs with. Secrets are read from the host's own environment, never stored. */
@@ -88,13 +88,30 @@ export class CodexServer {
 const iso = (seconds: number | null | undefined) => seconds ? new Date(seconds * 1000).toISOString() : null;
 const spanLabel = (mins: number | null | undefined) => !mins ? 'Limit' : mins === 300 ? '5-hour' : mins === 10080 ? 'Weekly' : mins % 1440 === 0 ? `${mins / 1440}-day` : `${Math.round(mins / 60)}-hour`;
 
+type CodexModel = { id?: string; model?: string; displayName?: string; isDefault?: boolean; hidden?: boolean };
+
+async function codexPickerModels(srv: CodexServer) {
+  const models: CodexModel[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page: { data?: CodexModel[]; nextCursor?: string | null } =
+      await srv.request('model/list', { includeHidden: false, ...(cursor ? { cursor } : {}) });
+    models.push(...(page.data ?? []).filter(model => !model.hidden));
+    cursor = page.nextCursor || undefined;
+    if (!cursor || seen.has(cursor)) break;
+    seen.add(cursor);
+  } while (cursor);
+  return models;
+}
+
 async function probeCodex(a: Account): Promise<AccountUsage> {
   const { env } = accountEnv(a), srv = new CodexServer({ env });
   try {
     await srv.init();
     const acct = (await srv.request('account/read', {})).account;
     if (!acct) return { ok: false, checked_at: now(), windows: [], models: [], error: 'Not signed in' };
-    const [limits, models] = await Promise.all([srv.request('account/rateLimits/read').catch(() => null), srv.request('model/list', {}).catch(() => ({ data: [] }))]);
+    const [limits, models] = await Promise.all([srv.request('account/rateLimits/read').catch(() => null), codexPickerModels(srv).catch(() => [])]);
     const windows: UsageWindow[] = [], notes: string[] = [];
     const byId = Object.entries((limits?.rateLimitsByLimitId ?? (limits?.rateLimits ? { codex: limits.rateLimits } : {})) as Record<string, any>);
     for (const [limitId, l] of byId) {
@@ -104,8 +121,8 @@ async function probeCodex(a: Account): Promise<AccountUsage> {
       if (l.credits?.hasCredits) notes.push(l.credits.unlimited ? 'unlimited credits' : `credits ${l.credits.balance}`);
     }
     return { ok: true, checked_at: now(), identity: acct.email ?? acct.type, plan: acct.planType ?? acct.type, windows,
-      models: (models.data ?? []).map((m: any) => ({ id: m.id ?? m.model, name: m.displayName, default: !!m.isDefault })),
-      default_model: (models.data ?? []).find((m: any) => m.isDefault)?.id, note: notes.join('; ') || undefined };
+      models: models.flatMap(m => { const id = m.id ?? m.model; return id ? [{ id, name: m.displayName, default: !!m.isDefault }] : []; }),
+      default_model: models.find(m => m.isDefault)?.id ?? models.find(m => m.isDefault)?.model, note: notes.join('; ') || undefined };
   } finally { srv.kill(); }
 }
 

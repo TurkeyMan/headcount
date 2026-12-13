@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,6 +15,7 @@ const { Host, buildSystemPrompt } = await import('../src/host.ts');
 const h = new Harness(new DB(join(fixture, 'main.db')));
 h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker' });
 h.defineAccount({ name: 'codex', provider: 'codex', kind: 'default' });
+seedModelCatalog(h, 'codex', 'gpt-6.1-sol');
 let count = 0, nonce = 0;
 async function test(name: string, fn: () => void | Promise<void>) { await fn(); console.log(`PASS ${++count} ${name}`); }
 function session(resume: boolean) {

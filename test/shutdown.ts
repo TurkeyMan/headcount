@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +14,7 @@ const { restartFile, hostState } = await import('../src/host-control.ts');
 
 function fixture() {
   const h = new Harness(new DB(':memory:'));
+  seedModelCatalog(h, 'claude', 'claude-opus-5-5');
   h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
   h.definePosition({ slug: 'worker', title: 'Worker', reports_to: 'manager' });
   h.hire({ handle: 'boss', kind: 'human', position: 'manager' });
@@ -35,7 +37,7 @@ function signal() {
 for (const runtime of ['claude', 'codex'] as const) {
   const { h, host, sid } = fixture();
   const account = h.defineAccount({ name: 'fixture-runtime', provider: runtime, kind: 'default' });
-  h.db.run("UPDATE sessions SET runtime=?, account_id=?, sdk_session_id=?, token='fixture-token' WHERE id=?", runtime, account.id, `saved-${runtime}`, sid);
+  h.db.run("UPDATE sessions SET runtime=?, account_id=?, model=?, sdk_session_id=?, token='fixture-token' WHERE id=?", runtime, account.id, runtime === 'codex' ? 'gpt-6.1-sol' : 'claude-opus-5-5', `saved-${runtime}`, sid);
   let release!: (out: any) => void;
   const steers: string[] = [];
   const started = signal();

@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -9,6 +10,7 @@ const {Harness}=await import('../src/harness.ts');
 const {startWeb}=await import('../src/web.ts');
 const records=await import('../src/records.ts');
 const h=new Harness();
+seedModelCatalog(h, 'codex', 'gpt-6.1-sol');
 h.definePosition({slug:'manager',title:'Manager',can_manage:true});
 h.hire({handle:'tester',kind:'human',position:'manager'});
 h.hire({handle:'agent',kind:'agent',position:'manager'});

@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // Isolated, model-free contract tests for T-116.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -10,6 +11,7 @@ const { DB } = await import('../src/db.ts');
 const { callTool, toolsFor } = await import('../src/tools.ts');
 const { buildSystemPrompt } = await import('../src/host.ts');
 const h = new Harness();
+seedModelCatalog(h, 'claude', 'claude-opus-5-5');
 try {
   h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
   h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'manager' });

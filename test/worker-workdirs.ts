@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // D60 first cut: new disposable model-free tests, not the denied D51 suites.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
@@ -44,6 +45,7 @@ import type { CodexServer } from '../src/accounts.ts';
 const h = new Harness(new DB(join(fixture, 'main.db')));
 for (const slug of ['coder', 'reviewer', 'maintainer']) h.definePosition({ slug, title: slug, kind: slug === 'maintainer' ? 'standing' : 'worker' });
 for (const runtime of ['codex', 'claude'] as const) h.defineAccount({ name: runtime, provider: runtime, kind: 'default' });
+seedModelCatalog(h, 'codex', 'gpt-6.1-sol');
 let nonce = 0;
 function session(runtime: 'codex' | 'claude', role = 'coder', resume = false) {
   const staff = h.hire({ handle: `fixture-${++nonce}`, kind: 'agent', position: role });

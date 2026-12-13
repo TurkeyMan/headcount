@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,7 @@ const dir = mkdtempSync(join(tmpdir(), 'codex-cost-'));
 process.env.HARNESS_HOME = dir;
 const { Harness } = await import('../src/harness.ts');
 const h = new Harness();
+seedModelCatalog(h, 'codex', 'gpt-6.1-sol');
 try {
   h.definePosition({ slug: 'coder', title: 'Coder' });
   h.hire({ handle: 'tester', kind: 'human', position: 'coder' });
