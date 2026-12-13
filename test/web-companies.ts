@@ -1,0 +1,178 @@
+// T-219: one normal web app over every registered company database, through real ordinary HTTP.
+// Disposable homes only; no Host, provider, probe or child execution.
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, renameSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CompanyContext } from '../src/company.ts';
+import { DB } from '../src/db.ts';
+import { Harness } from '../src/harness.ts';
+import { startWeb } from '../src/web.ts';
+import { registerCompany } from '../src/company-registration.ts';
+import { openWebCompanies, secondaryAllows, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
+import { TOOLS } from '../src/tools.ts';
+const TOOL_NAMES = TOOLS.map(t => t.name);
+
+const root = mkdtempSync(join(tmpdir(), 'headcount-web-companies-'));
+let groups = 0;
+const pass = (name: string) => console.log(`PASS ${++groups} ${name}`);
+const NAMES: Record<string, string> = { headcount: 'Headcount', openwatt: 'OpenWatt', beautifulcode: 'BeautifulCode' };
+
+/** A company home with colliding local IDs: every company has @operator, project "same", ticket T-1 and conversation C-1. */
+function company(id: string, register = true) {
+  const context = new CompanyContext(join(root, id), id), h = new Harness(new DB(context));
+  h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
+  h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker' });
+  h.hire({ handle: 'operator', name: `${NAMES[id]} operator`, kind: 'human', position: 'manager' });
+  h.hire({ handle: 'peer', name: 'Peer', kind: 'human', position: 'manager' });
+  const by = h.staff('operator').id;
+  h.defineProject({ slug: 'same', name: `${NAMES[id]} project`, by });
+  h.createTicket({ by, title: `${NAMES[id]} ticket`, project: 'same' });
+  if (register) registerCompany(h.db, { name: NAMES[id], owner: 'operator' });
+  return { context, h };
+}
+const config = (entries: { id: string; home: string; operator?: string }[]) => ({ version: 2, revision: 'fixture-v1',
+  companies: entries.map(e => ({ operator: 'operator', ...e })) });
+async function listen(h: Harness, companies?: ReturnType<typeof openWebCompanies>) {
+  let web!: ReturnType<typeof startWeb>;
+  await new Promise<void>(onListening => { web = startWeb(h, { me: 'operator', port: 0, companies, onListening }); });
+  const call = async (path: string, body?: unknown) => {
+    const r = await fetch(web.url + path, body === undefined ? { redirect: 'manual' } : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const text = await r.text();
+    let json: any; try { json = JSON.parse(text); } catch { json = text; }
+    return { status: r.status, json, headers: r.headers };
+  };
+  return { web, call };
+}
+
+// 1. Before registration: legacy app unchanged, no selector, no company routes.
+const legacy = company('legacy', false);
+{
+  const companies = openWebCompanies(legacy.h, 'operator', undefined);
+  assert.equal(companies.list.length, 0);
+  const { web, call } = await listen(legacy.h, companies);
+  assert.deepEqual((await call('/api/company-registry')).json, { companies: [] });
+  assert.equal((await call('/api/state')).json.me, 'operator');
+  assert.equal((await call('/api/company/legacy/state')).status, 404);
+  assert.equal((await call('/c/legacy/')).status, 404);
+  await web.close();
+  assert.equal(legacy.h.db.raw.isOpen, true, 'borrowed primary handle stays open after web close');
+  pass('unregistered database keeps the legacy app; company routes and pages are absent');
+}
+
+// 2. Headcount alone: same routes and data through the company prefix as unprefixed.
+const headcount = company('headcount');
+{
+  const companies = openWebCompanies(headcount.h, 'operator', undefined);
+  assert.deepEqual(companies.list.map(c => [c.id, c.name, c.primary]), [['headcount', 'Headcount', true]]);
+  const { web, call } = await listen(headcount.h, companies);
+  assert.deepEqual((await call('/api/company-registry')).json, { companies: [{ id: 'headcount', name: 'Headcount', primary: true }] });
+  for (const path of ['state', 'ticket/T-1', 'tickets', 'positions', 'conversation-page', 'inbox', 'accounts', 'settings', 'staff/operator']) {
+    const [plain, scoped] = [await call('/api/' + path), await call('/api/company/headcount/' + path)];
+    assert.equal(scoped.status, 200, path);
+    // Volatile fields aside, the prefixed read is the same read.
+    const strip = (v: any) => JSON.stringify(v, (k, x) => ['since', 'updated_at', 'port', 'checked_at', 'at', 'observed_at'].includes(k) ? undefined : x);
+    assert.ok(strip(scoped.json) === strip(plain.json), `prefixed read differs: ${path}`);
+  }
+  const created = await call('/api/company/headcount/tool/ticket_create', { title: 'Headcount via prefix' });
+  assert.equal(created.status, 200);
+  assert.ok(headcount.h.db.get("SELECT 1 FROM tickets WHERE title='Headcount via prefix'"));
+  // Headcount keeps runtime tools: worker_spawn reaches its handler (failing for its own reasons), never the secondary 403.
+  assert.notEqual((await call('/api/company/headcount/tool/worker_spawn', { position: 'coder' })).status, 403);
+  assert.equal((await call('/c/headcount/')).status, 200);
+  assert.equal((await call('/c/headcount')).status, 308);
+  await web.close();
+  assert.equal(headcount.h.db.raw.isOpen, true);
+  pass('Headcount alone: prefixed reads equal legacy reads, writes land in its DB, runtime tools unchanged');
+}
+
+// 3. Three companies with colliding local IDs.
+const openwatt = company('openwatt'), beautifulcode = company('beautifulcode');
+openwatt.h.db.raw.close(); beautifulcode.h.db.raw.close();
+const three = config([{ id: 'headcount', home: headcount.context.home }, { id: 'openwatt', home: openwatt.context.home },
+  { id: 'beautifulcode', home: beautifulcode.context.home }]);
+{
+  const companies = openWebCompanies(headcount.h, 'operator', three);
+  const { web, call } = await listen(headcount.h, companies);
+  assert.deepEqual((await call('/api/company-registry')).json.companies.map((c: any) => c.name), ['Headcount', 'OpenWatt', 'BeautifulCode']);
+  for (const id of ['headcount', 'openwatt', 'beautifulcode']) {
+    assert.equal((await call(`/api/company/${id}/ticket/T-1`)).json.title, `${NAMES[id]} ticket`);
+    assert.equal((await call(`/api/company/${id}/state`)).json.staff[0].name, `${NAMES[id]} operator`);
+    const posted = await call(`/api/company/${id}/tool/ticket_note`, { ticket: 'T-1', text: `note for ${id}` });
+    assert.equal(posted.status, 200, JSON.stringify(posted.json));
+  }
+  const notes = (h: Harness) => h.db.all<{ body: string }>("SELECT body FROM ticket_log WHERE body LIKE 'note for %'").map(r => r.body);
+  assert.deepEqual(notes(headcount.h), ['note for headcount']);
+  assert.deepEqual(notes(companies.get('openwatt')!.h), ['note for openwatt']);
+  assert.deepEqual(notes(companies.get('beautifulcode')!.h), ['note for beautifulcode']);
+  // Attachments and review reports are plain URLs; the prefix alone selects the database.
+  const attach = (id: string) => companies.get(id)!.h;
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const opened = await call('/api/company/openwatt/tool/conv_open', { members: ['peer'], title: 'image', message: 'image', images: [{ data: png, name: 'ow.png' }] });
+  assert.equal(opened.status, 200, JSON.stringify(opened.json).slice(0, 300));
+  assert.equal(attach('openwatt').db.get<{ n: number }>('SELECT COUNT(*) n FROM attachments')!.n, 1);
+  assert.equal(attach('beautifulcode').db.get<{ n: number }>('SELECT COUNT(*) n FROM attachments')!.n, 0);
+  assert.equal((await call('/api/company/openwatt/attachment/A-1')).status, 200);
+  assert.equal((await call('/api/company/beautifulcode/attachment/A-1')).status, 400);
+  // Unknown or malformed company never falls back.
+  for (const path of ['/api/company/nope/state', '/api/company//state', '/api/company/openwatt', '/api/company/NOPE/tool/ticket_create'])
+    assert.equal((await call(path, path.includes('/tool/') ? { title: 'x' } : undefined)).status, 404, path);
+  assert.equal((await call('/c/nope/')).status, 404);
+  assert.equal(headcount.h.db.get<{ n: number }>("SELECT COUNT(*) n FROM tickets WHERE title='x'")!.n, 0);
+  pass('three companies: same local IDs resolve and write per company; attachments bind by prefix; unknown company 404 without fallback');
+
+  // 4. Secondary action table: runtime, probe and unclassified operations fail closed before the handler.
+  const sessions = (h: Harness) => h.db.get<{ n: number }>('SELECT COUNT(*) n FROM sessions')!.n;
+  const before = sessions(attach('openwatt'));
+  const denied: [string, unknown?][] = [
+    ['/api/company/openwatt/tool/worker_spawn', { position: 'coder' }], ['/api/company/openwatt/tool/session_input', { session: 'S-1', text: 'x' }],
+    ['/api/company/openwatt/tool/session_switch', { session: 'S-1' }], ['/api/company/openwatt/tool/session_handover', { session: 'S-1' }],
+    ['/api/company/openwatt/tool/review_request', { ticket: 'T-1' }], ['/api/company/openwatt/tool/host_restart', { dry_run: false }],
+    ['/api/company/openwatt/tool/account_define', { name: 'x' }], ['/api/company/openwatt/tool/land_request', {}],
+    ['/api/company/openwatt/tool/vault_store', {}], ['/api/company/openwatt/tool/future_tool', {}],
+    ['/api/company/openwatt/tool/broadcast_notice', { recipients: ['@operator'], message: 'x', wake_related_idle: true }],
+    ['/api/company/openwatt/tool/staff_hire', { handle: 'bot', kind: 'agent', position: 'manager' }],
+    ['/api/company/openwatt/accounts/refresh', {}],
+  ];
+  for (const [path, body] of denied) assert.equal((await call(path, body)).status, 403, path);
+  assert.equal(sessions(attach('openwatt')), before);
+  assert.equal((await call('/api/company/openwatt/tool/staff_hire', { handle: 'person', kind: 'human', position: 'manager' })).status, 200);
+  assert.equal((await call('/api/company/openwatt/tool/broadcast_notice', { recipients: ['@person'], message: 'hello' })).status, 200);
+  // The fence behind the table: any indirect path that would create a session throws and the tool's transaction rolls back.
+  assert.throws(() => attach('openwatt').queuePrompt(attach('openwatt').staff('operator').id, 'x'), /Runtime work is unavailable/);
+  assert.equal(sessions(attach('openwatt')), before);
+  // Every current tool is classified or refused by omission; a newly added tool is refused until classified.
+  for (const name of TOOL_NAMES) assert.equal(secondaryAllows('POST /api/tool/:name', name, {}), Object.hasOwn(SECONDARY_TOOLS, name) && name !== 'staff_hire', name);
+  assert.ok(Object.keys(SECONDARY_TOOLS).every(name => TOOL_NAMES.includes(name)), 'table names only existing tools');
+  assert.equal(Object.hasOwn(SECONDARY_ROUTES, 'POST /api/accounts/refresh'), false);
+  pass('secondary runtime, probe, file and unclassified operations refused before handlers; session fence rolls back');
+
+  // 5. Lifecycle: web close settles and closes owned secondaries only.
+  const owned = ['openwatt', 'beautifulcode'].map(id => companies.get(id)!.h.db.raw);
+  await web.close();
+  assert.deepEqual(owned.map(raw => raw.isOpen), [false, false]);
+  assert.equal(headcount.h.db.raw.isOpen, true);
+  pass('web close closes owned secondary handles and leaves the borrowed Headcount handle to its CLI lifecycle');
+}
+
+// 6. Bad bindings refuse startup and leave no secondary handle open.
+{
+  const closedAfter = (bad: unknown, pattern: RegExp) => {
+    assert.throws(() => openWebCompanies(headcount.h, 'operator', bad), pattern);
+    // On Windows an open SQLite file cannot be renamed; on every platform rename proves nothing of ours holds it.
+    for (const f of [openwatt, beautifulcode]) { renameSync(f.context.dbPath, f.context.dbPath + '.moved'); renameSync(f.context.dbPath + '.moved', f.context.dbPath); }
+  };
+  closedAfter(config([{ id: 'openwatt', home: openwatt.context.home }]), /first company must be the Serve database/);
+  closedAfter(config([{ id: 'headcount', home: headcount.context.home }, { id: 'wrongid', home: openwatt.context.home }]), /different company|does not match its runtime context/);
+  closedAfter(config([{ id: 'headcount', home: headcount.context.home, operator: 'nobody' }]), /Serve operator/);
+  closedAfter(config([{ id: 'headcount', home: headcount.context.home }, { id: 'openwatt', home: openwatt.context.home, operator: 'nobody' }]), /no active local human/);
+  closedAfter(config([{ id: 'headcount', home: headcount.context.home }, { id: 'openwatt', home: openwatt.context.home }, { id: 'again', home: openwatt.context.home }]), /overlapping|distinct/);
+  const unregistered = company('unregistered', false); unregistered.h.db.raw.close();
+  closedAfter(config([{ id: 'headcount', home: headcount.context.home }, { id: 'openwatt', home: openwatt.context.home }, { id: 'unregistered', home: unregistered.context.home }]), /no company record/);
+  assert.throws(() => openWebCompanies(headcount.h, 'operator', { ...three, version: 1 }));
+  pass('mismatched ID, operator, overlap, missing record or wrong first company refuse startup and close every owned handle');
+}
+
+legacy.h.db.raw.close(); headcount.h.db.raw.close();
+rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+console.log(`PASS web-companies ${groups} groups`);

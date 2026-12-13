@@ -418,7 +418,6 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         '/assets/octicons.js': ['octicons.js', 'text/javascript; charset=utf-8'],
         '/assets/pr-status.js': ['pr-status.js', 'text/javascript; charset=utf-8'],
         '/assets/management-application.js': ['management-application.js', 'text/javascript; charset=utf-8'],
-        '/assets/local-company-entry.js': ['local-company-entry.js', 'text/javascript; charset=utf-8'],
         '/assets/management-recovery.js': ['management-recovery.js', 'text/javascript; charset=utf-8'],
         '/assets/role-access.js': ['role-access.js', 'text/javascript; charset=utf-8'],
         '/assets/role-create.js': ['role-create.js', 'text/javascript; charset=utf-8'],
@@ -448,8 +447,14 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         if (!asset) return send(res, 404, { error: 'Unknown asset' });
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', asset[0]), 'utf8'), asset[1]);
       }
-      if (req.method === 'GET' && !path.startsWith('/api/'))
+      if (req.method === 'GET' && !path.startsWith('/api/')) {
+        // T-219: /c/<id>/ is the same app bound to one registered company; the page derives its API base from this path.
+        const page = /^\/c\/([^/]*)(\/.*)?$/.exec(path);
+        if (page && !companyRoutes.has(decodeURIComponent(page[1])))
+          return send(res, 404, '<!doctype html><meta charset="utf-8"><title>Unknown company</title><p>Unknown company. <a href="/">Open Headcount</a></p>', 'text/html');
+        if (page && !page[2]) { res.writeHead(308, { location: `/c/${page[1]}/`, 'cache-control': 'no-store' }); return res.end(); }
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8'), 'text/html');
+      }
       // This server acts with a human's authority: only accept same-origin JSON requests.
       const origin = req.headers.origin;
       if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { ok: false, error: 'Cross-origin request refused' });

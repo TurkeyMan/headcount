@@ -292,17 +292,67 @@ function el(tag, attrs, ...kids) {
   for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k.nodeType ? k : document.createTextNode(String(k)));
   return e;
 }
+// T-219: one company per page. /c/<id>/ binds every request, link and image this page makes to that company's database;
+// switching company loads the other company's page. The plain / page (no registered company record) is the legacy app.
+const COMPANY = (m => m ? decodeURIComponent(m[1]) : null)(/^\/c\/([^/]+)\//.exec(location.pathname));
+const API = COMPANY ? `/api/company/${encodeURIComponent(COMPANY)}/` : '/api/';
+// Write journal (localStorage, shared by every company page on this origin). Each write is journalled before it is sent
+// and removed only when its response arrives. A write whose response is lost (network error, or the page left by switch,
+// Back or Reload) stays as a genuine unknown bound to its origin company: shown with a Check link to that company, never
+// retried, completed or released by this page.
+const WRITE_JOURNAL = 'headcount.writes', PAGE_ID = crypto.randomUUID(), STALE_PENDING_MS = 120_000;
+const inFlightWrites = new Map();
+const journal = {
+  read() { try { const v = JSON.parse(localStorage.getItem(WRITE_JOURNAL) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } },
+  update(fn) { try { localStorage.setItem(WRITE_JOURNAL, JSON.stringify(fn(journal.read()))); } catch {} renderUnknownWrites(); },
+};
+const writeRefs = args => ['ticket', 'session', 'conversation', 'slug', 'handle', 'project', 'position'].map(k => args?.[k]).filter(v => typeof v === 'string' || typeof v === 'number').slice(0, 2).join(' ');
+function trackWrite(promise, what) {
+  const id = crypto.randomUUID();
+  journal.update(rows => [...rows, { id, page: PAGE_ID, state: 'pending', company: COMPANY, what, route: location.hash, at: new Date().toISOString() }]);
+  const tracked = promise.then(response => { journal.update(rows => rows.filter(row => row.id !== id)); return response; },
+    error => { journal.update(rows => rows.map(row => row.id === id ? { ...row, state: 'unknown' } : row)); throw error; });
+  inFlightWrites.set(id, tracked);
+  tracked.catch(() => {}).finally(() => inFlightWrites.delete(id));
+  return tracked;
+}
+// Leaving the page cannot learn an outcome: whatever is still in flight becomes unknown at its origin.
+window.addEventListener('pagehide', () => {
+  if (inFlightWrites.size) journal.update(rows => rows.map(row => row.page === PAGE_ID && row.state === 'pending' ? { ...row, state: 'unknown' } : row));
+});
+window.addEventListener('beforeunload', event => { if (inFlightWrites.size) event.preventDefault(); });
+let companyNames = new Map(), unknownHost = null;
+function renderUnknownWrites() {
+  if (!unknownHost) return;
+  const now = Date.now();
+  const rows = journal.read().filter(row => row.state === 'unknown' || row.page !== PAGE_ID && now - Date.parse(row.at) > STALE_PENDING_MS);
+  unknownHost.replaceChildren(...rows.map(row => {
+    const name = row.company ? companyNames.get(row.company) || row.company : 'Headcount';
+    const href = (row.company ? `/c/${encodeURIComponent(row.company)}/` : '/') + (row.route || '');
+    return el('div', { class: 'card err', role: 'status' },
+      `Outcome unknown in ${name}: ${row.what} (${when(row.at)}). It was not resent. `,
+      el('a', { href }, `Check in ${name}`), ' ',
+      el('button', { type: 'button', onclick: () => journal.update(all => all.filter(other => other.id !== row.id)) }, 'Dismiss'));
+  }));
+}
+window.addEventListener('storage', event => { if (event.key === WRITE_JOURNAL) renderUnknownWrites(); });
+/** Wait a bounded time for in-flight writes before leaving; anything still pending is left as unknown, never as failed. */
+async function settleWrites(ms = 10_000) {
+  if (!inFlightWrites.size) return;
+  await Promise.race([Promise.allSettled([...inFlightWrites.values()]), new Promise(ok => setTimeout(ok, ms))]);
+}
 async function api(path, body, signal) {
   if(companyBinding){if(body)throw Error('Scoped projections are read-only');return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).read(path,signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal);}
   const epoch=contextEpoch;
   if(injectedContext===null)throw new Error('Company context unavailable');
-  const r = await fetch('/api/' + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {signal:signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal}); const j = await r.json();
+  const request = fetch(API + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {signal:signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal});
+  const r = await (body ? trackWrite(request, path) : request); const j = await r.json();
   if(epoch!==contextEpoch)throw new Error('Obsolete company read');
   if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
 async function tool(name, args) {
   if(companyBinding)return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).tool(name,args);
-  const r = await fetch('/api/tool/' + name, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args || {}) });
+  const r = await trackWrite(fetch(API + 'tool/' + name, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args || {}) }), `${name} ${writeRefs(args)}`.trim());
   const j = await r.json(); if (!j.ok) throw new Error(j.error || r.statusText); return j.result;
 }
 const when = iso => { const d = new Date(iso), today = new Date().toDateString() === d.toDateString();
@@ -389,7 +439,7 @@ function richText(text, ticketRefs, imageContext, messageId) {
   for (const m of text.matchAll(/\[image A-(\d+): ([^\]\n]*)\]\n?/g)) {
     const key = `${messageId}:${occurrence++}`;
     const button = el('button', { type: 'button', class: 'att-open', 'data-image-key': key, title: `View A-${m[1]}: ${m[2]}`, 'aria-label': `View image: ${m[2] || 'A-' + m[1]}`,
-      onclick: () => openChatImage(imageContext || { messages: [{ id: messageId, body: text }] }, key, button) }, el('img', { class: 'att', src: '/api/attachment/' + m[1], alt: m[2], loading: 'lazy' }));
+      onclick: () => openChatImage(imageContext || { messages: [{ id: messageId, body: text }] }, key, button) }, el('img', { class: 'att', src: API + 'attachment/' + m[1], alt: m[2], loading: 'lazy' }));
     frag.append(linkify(text.slice(last, m.index), ticketRefs), button);
     last = m.index + m[0].length;
   }
@@ -440,7 +490,7 @@ function openChatImage(context, selectedKey, opener) {
     const img = el('img', { alt: item.name || `Image A-${item.id}` });
     img.onload = () => { if (current() && !busy && version === revision) status.textContent = ''; };
     img.onerror = () => { if (current() && version === revision) { status.textContent = 'Image unavailable. Retry or choose another image.'; retry.hidden = false; } };
-    stage.replaceChildren(img); img.src = '/api/attachment/' + item.id;
+    stage.replaceChildren(img); img.src = API + 'attachment/' + item.id;
   }
   async function move(direction) {
     if (!current()) return close();
@@ -1824,7 +1874,7 @@ function renderTicket(t) {
     t.result ? el('div', { class: 'result' }, el('span', { class: 'cap' }, 'Result'), linkify(t.result)) : null,
     t.review ? el('section', {}, el('h3', {}, `Review round ${t.review.round}${t.review.superseded ? ' · superseded' : ''}`),
       el('pre', { style: 'white-space:pre-wrap;font:inherit' }, t.review.outcome),
-      t.review.result ? el('a', { href: t.review.report_link, target: '_blank', rel: 'noopener' }, 'Full review report') : null) : null,
+      t.review.result ? el('a', { href: String(t.review.report_link).replace(/^\/api\//, API), target: '_blank', rel: 'noopener' }, 'Full review report') : null) : null,
     codeReferenceRow(t),
     items.length ? el('div', { class: 'prog' }, items.map(x => el('a', { href: '#', onclick: e => { e.preventDefault(); sections[x.k].scrollIntoView({ behavior: 'smooth', block: 'start' }); } },
       el('b', {}, x.name), `${x.done}/${x.total}`, el('span', { class: 'pbar' }, el('i', { style: `width:${x.total ? Math.round(100 * x.done / x.total) : 100}%` }))))) : null);
@@ -1855,9 +1905,9 @@ function renderTicket(t) {
         el('summary', {}, `R-${r.id} / exit ${r.exit_code} / ${r.command}`, r.item_id ? ` / proves #${r.item_id}` : ''),
         el('div', { class: 'muted' }, `${r.by}${r.session_id ? ' / S-' + r.session_id : ''} / ${r.started_at} to ${r.ended_at}`),
         el('div', {}, 'cwd: ', el('code', {}, r.cwd)), r.note ? el('p', {}, r.note) : null,
-        el('div', {}, `${r.retained_bytes} bytes retained of ${r.original_bytes}`, el('a', { href: `/api/command-result/${r.id}/log`, download: `R-${r.id}.txt`, style: 'margin-left:12px' }, 'Download log')),
+        el('div', {}, `${r.retained_bytes} bytes retained of ${r.original_bytes}`, el('a', { href: `${API}command-result/${r.id}/log`, download: `R-${r.id}.txt`, style: 'margin-left:12px' }, 'Download log')),
         el('pre', { style: 'max-height:300px;overflow:auto;white-space:pre-wrap' }, r.tail),
-        r.screenshot_mime ? el('a', { href: `/api/command-result/${r.id}/screenshot`, target: '_blank' }, el('img', { class: 'att', src: `/api/command-result/${r.id}/screenshot`, alt: `R-${r.id} screenshot`, loading: 'lazy' })) : null))] : null,
+        r.screenshot_mime ? el('a', { href: `${API}command-result/${r.id}/screenshot`, target: '_blank' }, el('img', { class: 'att', src: `${API}command-result/${r.id}/screenshot`, alt: `R-${r.id} screenshot`, loading: 'lazy' })) : null))] : null,
     t.log.total ? log : null);
 }
 
@@ -2432,24 +2482,45 @@ async function viewInbox() {
     el('div', { class: 'body' }, broadcastComposer(), rows.length ? rows.map(n => el('div', { class: 'card', style: n.read ? 'opacity:.6' : '' },
       el('div', { class: 'muted' }, when(n.created_at) + ' · ' + (n.type === 'notice.broadcast' ? 'Announcement · no reply needed' : n.type) + (n.urgent ? ' · urgent' : '')),
       el('div', {}, linkify(n.body)))) : el('div', { class: 'empty' }, 'Nothing yet.')));
-  await fetch('/api/inbox/read', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); refresh();
+  await trackWrite(fetch(API + 'inbox/read', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }), 'mark inbox read'); refresh();
 }
 
 window.addEventListener('hashchange', route);
-if(document.body.hasAttribute('data-company-management')) {
-  setInjectedContext(null);
-  if(!location.hash)history.replaceState(null,'','#/projects');
-  shell.identity.parentElement.append(el('a',{href:'/'},'Back to ordinary app'));
-  let localCompanies;
-  void import('/assets/local-company-entry.js').then(({installLocalCompanyEntry})=>installLocalCompanyEntry({
-    configure:configureCompanyManagement,
-    onError:error=>{setInjectedContext(null);localCompanies?.attachSelector();shell.viewHost.replaceChildren(el('p',{class:'empty err'},error.message));},
-  })).then(binding=>{localCompanies=binding;}).catch(()=>{setInjectedContext(null);shell.viewHost.replaceChildren(el('p',{class:'empty err'},'Company management unavailable'));});
-} else {
-  if(document.body.hasAttribute('data-local-companies'))shell.identity.parentElement.append(el('a',{href:'/companies'},'Companies'));
+// T-219: the registry lists every company whose database has a verified company record, Headcount first.
+const LAST_COMPANY = 'headcount.company';
+async function startCompanies() {
+  let registry = [];
+  try { const r = await fetch('/api/company-registry'); if (r.ok) registry = (await r.json()).companies; } catch {}
+  if (!registry.length) return true;   // No registered company yet: the legacy single-database app, unchanged.
+  companyNames = new Map(registry.map(c => [c.id, c.name]));
+  if (!COMPANY) {
+    // Unqualified deep links are Headcount links; a bare / resumes the last selection that is still registered.
+    const primary = registry.find(c => c.primary) || registry[0];
+    let last = null; try { last = localStorage.getItem(LAST_COMPANY); } catch {}
+    const target = location.hash ? primary : registry.find(c => c.id === last) || primary;
+    location.replace(`/c/${encodeURIComponent(target.id)}/${location.hash}`);
+    return false;
+  }
+  try { localStorage.setItem(LAST_COMPANY, COMPANY); } catch {}
+  const select = el('select', { 'aria-label': 'Company', onchange: async () => {
+    const next = select.value;
+    if (next === COMPANY) return;
+    select.disabled = true;
+    await settleWrites();   // bounded; anything unsettled stays journalled as unknown at its origin
+    location.assign(`/c/${encodeURIComponent(next)}/`);
+  } }, registry.map(c => el('option', { value: c.id, selected: c.id === COMPANY }, c.name)));
+  shell.companyHost.replaceChildren(el('label', {}, 'Company ', select));
+  document.title = `${companyNames.get(COMPANY) || COMPANY} · Headcount`;
+  return true;
+}
+unknownHost = el('section', { class: 'write-unknowns', 'aria-live': 'polite' });
+shell.viewHost.parentElement.prepend(unknownHost);
+renderUnknownWrites();
+void startCompanies().then(run => {
+  if (!run) return;
   refresh().then(route);
   setInterval(() => refresh().catch(() => {}), 3000);
-}
+});
 </script>
 </body>
 </html>
