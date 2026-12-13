@@ -49,6 +49,8 @@ const { companyName, registerCompany } = await import('./company-registration.ts
 const h = new Harness();
 const { captureSession, compressRecord, compressedPath, recordPath } = recordsFor(h.context);
 const CONFIG = h.context.configPath;
+// D101 authorizes only this company. Copied config is not authority for another home.
+const PR_STATUS_COMPANY_ID = 'home-8953d1df920d527796acbbae';
 
 function me(): number {
   const handle = asFlag ?? process.env.HARNESS_USER ?? (existsSync(CONFIG) ? JSON.parse(readFileSync(CONFIG, 'utf8')).me : undefined);
@@ -156,9 +158,11 @@ async function main() {
       if (isProviderHome(h)) throw new HarnessError('Coordinated homes require a qualified entry; ordinary serve/daemon/web is unavailable');
       const companyConfig = flag('companies');
       if (companyConfig && cmd === 'daemon') throw new HarnessError('Company databases need a web listener');
+      const startupConfig = cmd === 'daemon' ? undefined : (await import('./startup-config.ts')).readStartupConfig(CONFIG);
       // T-219: Headcount (this database) plus any registered company databases, each verified against its own company record.
       const companies = cmd === 'daemon' ? undefined : (await import('./web-companies.ts')).openStartupWebCompanies(
-        h, h.staff(me()).handle, companyConfig);
+        h, h.staff(me()).handle, companyConfig, startupConfig);
+      let prStatuses: import('./pr-status.ts').PrStatusCache | undefined;
       let host: import('./host.ts').Host | undefined;
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
@@ -168,7 +172,8 @@ async function main() {
         if (stopping || preparingLandingRestart) return;
         stopping = true;
         try {
-          const closed = web?.close();
+          const closed = web?.close().finally(() => prStatuses?.dispose());
+          if (!closed) prStatuses?.dispose();
           await host?.stop(500, 20_000, closed ? [closed] : []);
           await closed;
           if (!host) h.db.get('PRAGMA wal_checkpoint(TRUNCATE)');
@@ -263,14 +268,15 @@ async function main() {
         const { startWeb } = await import('./web.ts');
         const portFlag = flag('port');
         const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
-        try { web = startWeb(h, { me: who, port, companies, onListening: () => landings?.markServeReady(),
+        prStatuses = (await import('./pr-status-startup.ts')).openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
+        try { web = startWeb(h, { me: who, port, companies, prStatuses, onListening: () => landings?.markServeReady(),
           portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',
           hostSettings: host ? () => {
             const snapshot = host!.settings();
             if (snapshot.sources.maxConcurrent === 'HostOptions.maxConcurrent constructor argument') snapshot.sources.maxConcurrent = 'CLI --max → HostOptions.maxConcurrent';
             return snapshot;
           } : undefined }); }
-        catch (error) { companies?.close(); throw error; }
+        catch (error) { prStatuses?.dispose(); companies?.close(); throw error; }
         console.log(`[web] ${web.url} (acting as @${who}, loopback only)`);
       }
       process.on('SIGINT', () => { void shutdown(); });

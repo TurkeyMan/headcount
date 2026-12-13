@@ -10,6 +10,7 @@ import { Harness, HarnessError } from './harness.ts';
 import { CompanyContext, companyRootKey } from './company.ts';
 import { CompanyRegistry } from './company-registry.ts';
 import { checkCompany, readCompany, type CompanyRecord } from './company-registration.ts';
+import { readStartupConfig } from './startup-config.ts';
 
 export type WebCompany = Readonly<{ id: string; name: string; primary: boolean; h: Harness; operator: string }>;
 export type WebCompanies = Readonly<{ list: readonly WebCompany[]; get(id: string): WebCompany | undefined; close(): void }>;
@@ -142,7 +143,7 @@ export function openWebCompanies(primary: Harness, operator: string, config: unk
 }
 
 /** Resolve the operator's registry once at startup, before creating the web listener. */
-export function openStartupWebCompanies(primary: Harness, operator: string, companyFlag?: string): WebCompanies {
+export function openStartupWebCompanies(primary: Harness, operator: string, companyFlag?: string, startupConfig?: import('./startup-config.ts').StartupConfig): WebCompanies {
   if (companyFlag) {
     console.info('[web] company registry source: --companies');
     return openWebCompanies(primary, operator, JSON.parse(readFileSync(resolve(companyFlag), 'utf8')));
@@ -150,7 +151,9 @@ export function openStartupWebCompanies(primary: Harness, operator: string, comp
 
   const configPath = primary.context.configPath;
   try {
-    const path: unknown = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8'))?.companyRegistryPath : undefined;
+    const config=startupConfig??readStartupConfig(configPath);
+    if(config.error)throw config.error;
+    const path: unknown = config.value.companyRegistryPath;
     if (path !== undefined) {
       if (typeof path !== 'string' || !path.trim()) throw new HarnessError('companyRegistryPath must be a nonempty path');
       const registry: unknown = JSON.parse(readFileSync(resolve(dirname(configPath), path), 'utf8'));
