@@ -150,6 +150,7 @@ async function main() {
       const source = landingSource;
       if (source) {
         const { Landings } = await import('./landings.ts');
+        const { githubSyncDestination } = await import('./landing-git.ts');
         const { prepareServeRestart, restartServe } = await import('./landing-restart.ts');
         replaceConfiguredServe = async () => {
           if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
@@ -163,6 +164,7 @@ async function main() {
         };
         landings = new Landings(h, {
           source, target: landingBoot!.target, expectedBootHead: landingBoot!.head, log: console.error,
+          syncDestination: process.env.HARNESS_LAND_SYNC_GITHUB === '1' ? githubSyncDestination(source) : undefined,
           stopping: () => stopping || preparingLandingRestart, restart: replaceConfiguredServe,
         });
       }

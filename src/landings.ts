@@ -3,14 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Harness } from './harness.ts';
-import { checkCandidate, importCandidate, prepareCandidate, publishCandidate } from './landing-git.ts';
+import { checkCandidate, importCandidate, LandingConflict, prepareCandidate, publishCandidate, pushLandedMaster } from './landing-git.ts';
 import { cleanTarget, commonGitDir, publicationLocked, recoverPublication, targetHead } from './landing-worktree.ts';
-import { recordLanding, verifyLanding, type Landing } from './landing-queue.ts';
+import { recordLanding, recordLandingSync, verifyLanding, type Landing } from './landing-queue.ts';
 
 type Options = {
   target: string;
   expectedBootHead?: string;
   source: string;
+  syncDestination?: string;
   restart: () => Promise<void>;
   log: (line: string) => void;
   stopping?: () => boolean;
@@ -22,6 +23,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 export class Landings {
   private pending?: Promise<void>;
   private ready = false;
+  private attemptedSync?: number;
   private readonly h: Harness;
   private readonly options: Options;
   private readonly bootHead: string;
@@ -49,8 +51,14 @@ export class Landings {
       ORDER BY CASE WHEN state='queued' THEN 1 ELSE 0 END,id LIMIT 1`);
   }
 
+  private pendingSync() {
+    if (!this.options.syncDestination) return;
+    return this.h.db.get<Landing>(`SELECT * FROM landings WHERE state='succeeded'
+      AND sync_state IN ('pending','blocked') ORDER BY id LIMIT 1`);
+  }
+
   private async run() {
-    if (!this.next()) return;
+    if (!this.pendingSync() && !this.next()) return;
     // A second serve process or HARNESS_HOME pointing at the same Git common directory
     // shares the SQLite write lock. OS-held locks are released even on abrupt exit.
     const lock = new DatabaseSync(this.lockPath);
@@ -60,9 +68,37 @@ export class Landings {
         if ((error as { errcode?: number }).errcode === 5) return;
         throw error;
       }
+      const sync = this.pendingSync();
+      if (sync) {
+        await this.syncMaster(sync);
+        return;
+      }
       const row = this.next();
       if (row && row.state !== 'blocked') await this.process(row);
     } finally { lock.close(); }
+  }
+
+  private async syncMaster(row: Landing) {
+    // Leave a blocked entry in place until an operator reconciles refs and restarts.
+    if (this.attemptedSync === row.id || this.options.stopping?.()) return;
+    this.attemptedSync = row.id;
+    let scratch: string | undefined;
+    try {
+      const { target, syncDestination } = this.options;
+      const candidate = row.candidate_id!;
+      if (syncDestination !== row.sync_destination) throw new Error('The configured GitHub destination changed.');
+      cleanTarget(target, this.bootHead);
+      scratch = mkdtempSync(join(tmpdir(), 'harness-landing-sync-'));
+      const observed = await pushLandedMaster(target, scratch, syncDestination, row.base_id, candidate, this.bootHead);
+      recordLandingSync(this.h, row, 'succeeded', `GitHub master confirmed at ${observed}.`);
+    } catch (error) {
+      recordLandingSync(this.h, row, 'blocked', `GitHub master sync paused. ${errorText(error)} Restart serve after reconciliation to retry.`);
+    } finally {
+      if (scratch) {
+        try { rmSync(scratch, { recursive: true, force: true }); }
+        catch (error) { this.options.log(`[landing ${row.id}] Could not remove the sync checkout: ${errorText(error)}`); }
+      }
+    }
   }
 
   private async process(row: Landing) {
@@ -82,7 +118,9 @@ export class Landings {
         return;
       }
       if (this.bootHead === row.candidate_id) {
-        recordLanding(this.h, row, 'succeeded', `Serve is listening on published commit ${row.candidate_id}.`);
+        recordLanding(this.h, row, 'succeeded', `Serve is listening on published commit ${row.candidate_id}.`, {
+          syncDestination: this.options.syncDestination,
+        });
       } else if (row.state === 'restart_pending') {
         try { await restart(); }
         catch (error) {
@@ -97,31 +135,32 @@ export class Landings {
 
   private async checkAndPublish(row: Landing) {
     const { target, source, log, check = checkCandidate } = this.options;
+    const master = this.bootHead;
     let original: ReturnType<typeof verifyLanding>;
     try {
       original = verifyLanding(this.h, row);
-      cleanTarget(target, row.base_id);
-      if (this.bootHead !== row.base_id) throw new Error('Serve is running a different revision from the requested master base.');
+      cleanTarget(target, master);
+      if (original && master !== row.base_id) throw new Error('Target master moved from the expected HEAD of the asserted rebase.');
     } catch (error) {
       recordLanding(this.h, row, 'failed', errorText(error));
       return;
     }
-    recordLanding(this.h, row, 'checking', 'Checking the exact reviewed commit in a disposable checkout.');
+    recordLanding(this.h, row, 'checking', 'Preparing and checking the landing in a disposable checkout.');
     row = { ...row, state: 'checking' };
     let scratch: string | undefined;
     try {
       scratch = mkdtempSync(join(tmpdir(), 'harness-landing-'));
-      const { candidate, candidateDir, rebaseMethod } = await prepareCandidate(source, scratch, row, original);
+      const { candidate, candidateDir, rebaseMethod, merge } = await prepareCandidate(source, target, scratch, row, master, original);
       await check(candidateDir, scratch, line => log(`[landing ${row.id}] ${line}`));
       verifyLanding(this.h, row);
-      cleanTarget(target, row.base_id);
+      cleanTarget(target, master);
       await importCandidate(target, candidateDir, candidate);
       // Commit the journal before touching the shared index or worktree. Keep the
       // reviewer-round recheck and ref publication under one host DB write lock.
       this.h.db.tx(() => {
         if (this.options.stopping?.()) throw new Error('Serve is already stopping. Request the landing again after restart.');
         verifyLanding(this.h, row);
-        cleanTarget(target, row.base_id);
+        cleanTarget(target, master);
         if (original && rebaseMethod) this.h.emit({
           type: 'landing.rebase_verified', entity: ['landing', row.id], explicitOnly: true,
           summary: `Landing ${row.id} carries the original approval across a verified conflict-free rebase`,
@@ -129,9 +168,16 @@ export class Landings {
             review_event_id: row.review_event_id, reviewer_id: row.reviewer_id, original, method: rebaseMethod,
             ref: 'refs/heads/master', commit: row.commit_id, base: row.base_id, tree: row.tree_id },
         });
-        recordLanding(this.h, row, 'publishing', 'Checks passed. Publishing the reviewed commit.', candidate);
+        if (merge) this.h.emit({
+          type: 'landing.merge_verified', entity: ['landing', row.id], explicitOnly: true,
+          summary: `Landing ${row.id} passed checks on clean merge ${merge.commit}`,
+          payload: { approval: row.approval_event_id, review_event_id: row.review_event_id, reviewer_id: row.reviewer_id,
+            reviewed: { commit: row.commit_id, base: row.review_base_id ?? row.base_id, tree: row.tree_id },
+            merge: { ...merge, base: master } },
+        });
+        recordLanding(this.h, row, 'publishing', 'Checks passed. Publishing the checked commit.', { candidate, publicationBase: master });
       });
-      row = { ...row, state: 'publishing', candidate_id: candidate };
+      row = { ...row, state: 'publishing', candidate_id: candidate, review_base_id: row.review_base_id ?? row.base_id, base_id: master };
       this.h.db.tx(() => {
         verifyLanding(this.h, row);
         publishCandidate(target, row, candidate);
@@ -139,7 +185,7 @@ export class Landings {
       this.settlePublication(row);
     } catch (error) {
       if (row.state === 'publishing') this.settlePublication(row, errorText(error));
-      else recordLanding(this.h, row, 'failed', errorText(error));
+      else recordLanding(this.h, row, 'failed', errorText(error), { notifyAssignee: error instanceof LandingConflict });
     } finally {
       if (scratch) {
         try { rmSync(scratch, { recursive: true, force: true }); }
@@ -160,7 +206,7 @@ export class Landings {
       return;
     }
     if (outcome === 'published') {
-      recordLanding(this.h, row, 'restart_pending', `Published reviewed commit ${row.candidate_id}. Awaiting serve restart.`);
+      recordLanding(this.h, row, 'restart_pending', `Published commit ${row.candidate_id}. Awaiting serve restart.`);
     } else {
       recordLanding(this.h, row, 'failed', `${problem}\nMaster and tracked files are at ${row.base_id}.`);
     }

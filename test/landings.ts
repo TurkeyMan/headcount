@@ -47,7 +47,8 @@ function git(cwd: string, ...args: string[]) {
 const content = (path: string) => readFileSync(path, 'utf8').trim();
 const context = Array.from({ length: 10 }, (_, i) => `context ${i}\n`).join('');
 
-function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' | 'divergent' = 'merge', structured = false) {
+function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' | 'divergent' = 'merge', structured = false,
+  attributes?: string) {
   const dir = join(home, label), target = join(dir, 'target'), source = join(dir, 'source');
   mkdirSync(target, { recursive: true });
   git(target, 'init', '-b', 'master');
@@ -56,6 +57,7 @@ function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' |
   writeFileSync(join(target, '.gitignore'), 'ignored.dat\ndata/\n');
   const suffix = structured ? context : '';
   writeFileSync(join(target, 'tracked'), 'base\n' + suffix);
+  if (attributes) writeFileSync(join(target, '.gitattributes'), attributes);
   if (structured) {
     writeFileSync(join(target, 'original-name'), 'content to rename\n');
     writeFileSync(join(target, 'binary'), Buffer.from([0, 1, 2]));
@@ -137,11 +139,30 @@ function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' |
   return { target, source, base, commit, tree, h, dbPath: join(dir, 'test.db'), manager, worker, reviewer, ticket, check, args, queue, state, assertPreserved, verdict, round, approve };
 }
 type Fixture = ReturnType<typeof fixture>;
-function runner(f: Fixture, options: { check?: () => Promise<void>; restart?: () => Promise<void> } = {}) {
+function runner(f: Fixture, options: { check?: (cwd: string) => Promise<void>; restart?: () => Promise<void>; syncDestination?: string } = {}) {
   const host = new Landings(f.h, { target: f.target, source: f.source, log: console.error,
-    check: options.check ?? (async () => {}), restart: options.restart ?? (async () => {}), });
+    check: options.check ?? (async () => {}), restart: options.restart ?? (async () => {}), syncDestination: options.syncDestination });
   host.markServeReady();
   return host;
+}
+
+function queueTopic(f: Fixture, name: string, path: string, contents: string) {
+  git(f.source, 'switch', '-c', name, f.base);
+  writeFileSync(join(f.source, path), contents);
+  git(f.source, 'add', path);
+  git(f.source, 'commit', '-m', name);
+  const commit = git(f.source, 'rev-parse', 'HEAD'), tree = git(f.source, 'rev-parse', 'HEAD^{tree}');
+  const ticket = f.h.createTicket({ by: f.manager, title: name, assignee: 'worker' });
+  const tool = (staffId: number, name: string, args: Record<string, unknown>) => callTool({ h: f.h, staffId }, name, args);
+  tool(f.worker, 'review_request', { ticket, packet: { commit, brief: `Review ${name}` } });
+  const review = f.h.getReview(ticket);
+  const reviewer = f.h.staff(review.reviewer.slice(1)).id;
+  tool(reviewer, 'review_submit', { ticket, round: review.round, source_id: review.source_id,
+    verdict: 'pass', summary: 'Review passed', report: 'Independent report', findings: [] });
+  const args = { review_item: review.check, commit, base: f.base, tree };
+  tool(reviewer, 'land_review', { ...args, round: review.round });
+  const row = JSON.parse(tool(f.manager, 'land_request', args)) as Landing;
+  return { row, ticket, review: f.h.getReview(ticket) };
 }
 
 function rebaseFixture(label: string, upstream: 'disjoint' | 'same-file' | 'conflict') {
@@ -179,6 +200,75 @@ function rebaseFixture(label: string, upstream: 'disjoint' | 'same-file' | 'conf
 }
 
 try {
+  {
+    const f = fixture('queued-prs', 'linear', true, 'tracked merge=union\n');
+    const remote = join(dirname(f.target), 'remote.git').replaceAll('\\', '/');
+    git(dirname(f.target), 'clone', '--bare', '--no-hardlinks', f.target, remote);
+    const remoteHead = () => git(remote, 'rev-parse', 'refs/heads/master');
+    const first = f.queue();
+    const second = queueTopic(f, 'second-pr', 'independent', 'second change');
+    const conflict = queueTopic(f, 'conflicting-pr', 'tracked', 'conflicting change\n' + context);
+    const checked: string[] = [];
+    const boot = () => runner(f, { syncDestination: remote, check: async cwd => { checked.push(git(cwd, 'rev-parse', 'HEAD')); } });
+    await boot().tick();
+    const firstMerge = f.state(first);
+    assert.equal(firstMerge.state, 'restart_pending', firstMerge.detail!);
+    assert.equal(firstMerge.sync_state, null);
+    assert.equal(remoteHead(), f.base);
+    assert.equal(git(f.target, 'show', '-s', '--format=%P', 'HEAD'), `${f.base} ${first.commit_id}`);
+    const successor = boot();
+    await successor.tick(); // Confirm the first checked merge after restart.
+    assert.equal(f.state(first).state, 'succeeded');
+    assert.equal(f.state(first).sync_state, 'pending');
+    assert.equal(remoteHead(), f.base);
+    await successor.tick();
+    assert.equal(f.state(first).sync_state, 'succeeded', f.state(first).sync_detail!);
+    assert.equal(remoteHead(), firstMerge.candidate_id);
+    await successor.tick();
+    const secondMerge = f.state(second.row);
+    assert.equal(secondMerge.state, 'restart_pending', secondMerge.detail!);
+    assert.equal(secondMerge.review_base_id, f.base);
+    assert.equal(secondMerge.base_id, firstMerge.candidate_id);
+    assert.equal(secondMerge.approval_event_id, second.row.approval_event_id);
+    assert.equal(git(f.target, 'show', '-s', '--format=%P', 'HEAD'), `${firstMerge.candidate_id} ${second.row.commit_id}`);
+    assert.equal(content(join(f.target, 'independent')), 'second change');
+    assert.equal(content(join(f.target, 'tracked')).replaceAll('\r\n', '\n'), 'reviewed\n' + context.trim());
+    assert.deepEqual(checked, [firstMerge.candidate_id, secondMerge.candidate_id]);
+    assert.deepEqual(f.h.getReview(second.ticket), second.review);
+    const proof = f.h.db.get<{ payload: string }>(
+      "SELECT payload FROM events WHERE type='landing.merge_verified' AND entity_type='landing' AND entity_id=?", second.row.id);
+    assert.deepEqual(JSON.parse(proof!.payload).merge,
+      { commit: secondMerge.candidate_id, base: firstMerge.candidate_id, tree: git(f.target, 'rev-parse', 'HEAD^{tree}') });
+    const finalHost = boot();
+    await finalHost.tick();
+    assert.equal(f.state(second.row).state, 'succeeded');
+    // Simulate a conflicting external ref update using only disposable repositories.
+    git(remote, 'update-ref', 'refs/heads/master', f.base);
+    await finalHost.tick();
+    assert.equal(f.state(second.row).sync_state, 'blocked');
+    assert.match(f.state(second.row).sync_detail!, /expected.*Reconcile/);
+    assert.equal(remoteHead(), f.base);
+    assert.equal(f.state(conflict.row).state, 'queued');
+    await finalHost.tick();
+    assert.equal(f.state(conflict.row).state, 'queued', 'blocked sync holds the landing queue');
+    assert.equal(f.h.inbox(f.manager).filter(item => item.type === 'landing.sync_blocked').length, 1);
+    // Simulate a push that completed before the host recorded it. Retry confirms it idempotently.
+    git(remote, 'fetch', f.target, secondMerge.candidate_id!);
+    git(remote, 'update-ref', 'refs/heads/master', secondMerge.candidate_id!);
+    const recovered = boot();
+    await recovered.tick();
+    assert.equal(f.state(second.row).sync_state, 'succeeded');
+    assert.equal(remoteHead(), secondMerge.candidate_id);
+    assert.equal(f.state(conflict.row).state, 'queued');
+    await recovered.tick();
+    assert.equal(f.state(conflict.row).state, 'failed');
+    assert.match(f.state(conflict.row).detail!, /Merge conflicts.*Rebase the PR.*review of the resolution delta/);
+    assert.equal(git(f.target, 'rev-parse', 'HEAD'), secondMerge.candidate_id);
+    assert.equal(checked.length, 2);
+    assert.ok(f.h.inbox(f.worker).some(item => item.type === 'landing.failed' && item.body.includes(`T-${conflict.ticket}`)));
+    assert.equal(f.h.db.get("SELECT id FROM events WHERE type='landing.rebase_asserted'"), undefined);
+    console.log(`PASS queued PRs: shared reviewed base ${f.base}; ${first.commit_id} → ${firstMerge.candidate_id}; ${second.row.commit_id} → ${secondMerge.candidate_id}; remote sync blocked and recovered; conflict flagged on T-${conflict.ticket}`);
+  }
   for (const upstream of ['disjoint', 'same-file'] as const) {
     const f = rebaseFixture(`rebase-${upstream}`, upstream);
     const original = f.h.getReview(f.ticket);
@@ -253,7 +343,7 @@ try {
     const host = runner(f);
     await host.tick();
     assert.equal(f.state(row).state, 'restart_pending', f.state(row).detail!);
-    assert.equal(git(f.target, 'rev-parse', 'HEAD'), f.commit);
+    assert.equal(git(f.target, 'show', '-s', '--format=%P', 'HEAD'), `${f.base} ${f.commit}`);
     assert.equal(git(f.target, 'rev-parse', 'HEAD^{tree}'), f.tree);
     assert.equal(content(join(f.target, 'tracked')), 'second reviewed commit');
     assert.equal(content(join(f.target, 'seed.log')), 'untracked');
@@ -355,7 +445,7 @@ try {
   {
     const f = fixture('publication-recovery'), row = f.queue();
     git(f.target, 'fetch', f.source, f.commit);
-    recordLanding(f.h, row, 'publishing', 'Fixture publication intent', f.commit);
+    recordLanding(f.h, row, 'publishing', 'Fixture publication intent', { candidate: f.commit });
     git(f.target, 'read-tree', '-m', '-u', f.base, f.commit);
     await runner(f).tick();
     assert.equal(f.state(row).state, 'failed');
@@ -471,7 +561,7 @@ try {
       await exited;
     }
   }
-  console.log('PASS landings: exact linear head and transition merge, history and authority refusal, checkout protection, rollback and durable restart');
+  console.log('PASS landings: reviewed heads and transition merge, history and authority refusal, checkout protection, rollback and durable restart');
 } finally {
   await cleanupFixtures();
 }

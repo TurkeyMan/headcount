@@ -186,6 +186,8 @@ CREATE TABLE IF NOT EXISTS landings (
   approval_event_id INTEGER REFERENCES events(id),
   rebase_assertion_id INTEGER REFERENCES events(id),
   commit_id TEXT NOT NULL, base_id TEXT NOT NULL, tree_id TEXT NOT NULL,
+  review_base_id TEXT,
+  sync_destination TEXT, sync_state TEXT, sync_detail TEXT,
   state TEXT NOT NULL, candidate_id TEXT, detail TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS landings_state ON landings(state, id);
@@ -318,6 +320,10 @@ export class DB {
         this.ensureColumn('items', 'landing_approval_id', 'INTEGER REFERENCES events(id)');
         this.ensureColumn('landings', 'approval_event_id', 'INTEGER REFERENCES events(id)');
         this.ensureColumn('landings', 'rebase_assertion_id', 'INTEGER REFERENCES events(id)');
+        this.ensureColumn('landings', 'review_base_id', 'TEXT');
+        this.ensureColumn('landings', 'sync_destination', 'TEXT');
+        this.ensureColumn('landings', 'sync_state', 'TEXT');
+        this.ensureColumn('landings', 'sync_detail', 'TEXT');
         this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
         this.ensureColumn('sessions', 'switch_json', 'TEXT');   // T-7: a model/account change or handover waiting to be applied, and how the session came to be (JSON)
         // T-57: a database made by an earlier cut of the usage tables lacks these; the archive indexes need them, so they come after
