@@ -28,12 +28,24 @@ const web=startWeb(h,{me:'tester',port});
 try {
   const get=async(path:string)=>{const r=await fetch(web.url+'/api/'+path);assert.equal(r.status,200);return r.json();};
   const staff=await get('staff/agent'),session=await get(`session/S-${sid}`);
-  assert.deepEqual(session,staff.sessions[0]);
+  assert.ok(!Object.hasOwn(staff.sessions[0], 'progress'));
+  assert.deepEqual(session,{...staff.sessions[0],progress:null});
   assert.deepEqual(session.switching,{pending:{model:'gpt-6-sol',account:null},handover:{model:'gpt-6-astra',account:null},from:'S-42',to:'S-43'});
   assert.ok(session.record_bytes>0);
   assert.equal(session.cache.cache_read,2000000);assert.equal(session.cache.scope,'turn aggregate');
   assert.equal(session.resumable,'resumable');assert.equal(session.spend.api_estimate.usd,3.2);assert.equal(session.spend.cost_usd,null);
   assert.ok(Array.isArray(await get(`session/S-${sid}/log`)));
   const record=await get(`session/S-${sid}/record`);assert.ok(record.total>0&&record.entries.length>0);
-  console.log('PASS combined real HTTP: shared sessionRow identity, switching lineage/pending/handover, record bytes/record/log endpoints, cache/resumability and separate cost estimate');
+  const agentId=h.staff('agent').id;
+  const {event}=h.statusUpdate({by:agentId,session_id:sid,text:'Checking the session API'});
+  const {created_at:at}=h.db.get<{created_at:string}>('SELECT created_at FROM events WHERE id=?',event)!;
+  assert.deepEqual(await get(`session/S-${sid}`),{
+    ...staff.sessions[0],progress:{summary:'@agent: Checking the session API',at},
+  });
+  assert.deepEqual((await get('staff/agent')).sessions,staff.sessions);
+  h.protectBroadcastRecord(sid,agentId);
+  const privateSession=await get(`session/S-${sid}`);
+  assert.equal(privateSession.private_record,true);
+  assert.equal(privateSession.progress,null);
+  console.log('PASS combined real HTTP: shared session fields, detail-only authorized progress, switching, records, cache, resumability and cost');
 } finally {web.close();await new Promise(resolve=>setTimeout(resolve,100));h.db.raw.close();rmSync(home,{recursive:true,force:true});}
