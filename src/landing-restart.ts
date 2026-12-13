@@ -5,12 +5,44 @@ import { dirname, join } from 'node:path';
 type Invocation = { execPath: string; execArgv: string[]; argv: string[]; cwd: string; env: NodeJS.ProcessEnv };
 export type Waiter = { arm(): Promise<void>; cancel(): void };
 
-// Runs independently of both versions of the application, with only Node built-ins.
+// Runs independently of both versions of the application, with only Node built-ins until
+// the replacement fails at startup; only then does it load the dependency gate module.
 const bootstrap = `
   const { spawn } = require('node:child_process');
   const oldPid = Number(process.argv[1]);
-  const executable = process.argv[2];
-  const args = process.argv.slice(3);
+  const checkout = process.argv[2];
+  const gateModule = process.argv[3];
+  const executable = process.argv[4];
+  const args = process.argv.slice(5);
+  let attempts = 0;
+  // T-215: a replacement that dies at startup because its dependencies do not load gets one
+  // verified repair and a second start. Nothing else runs now, so npm cannot disturb a live Serve.
+  // Any other early exit (a deliberate kill, a preflight refusal) is left for the operator, and
+  // so is a repair that does not verify: starting again would only fail the same way.
+  const recover = async () => {
+    try {
+      const { ServeDependencyGate } = await import(gateModule);
+      const { repaired } = await new ServeDependencyGate(checkout, { log: line => console.error(line) }).ensure();
+      if (!repaired) return false;
+      console.error('[landing] Dependencies of', checkout, 'repaired and verified. Starting the replacement again.');
+      return true;
+    } catch (error) {
+      console.error('[landing] Dependency repair did not verify; not starting the replacement again. Operator recovery is needed:',
+        error && error.message ? error.message : error, ...(error && error.problems ? error.problems.slice(0, 5) : []));
+      return false;
+    }
+  };
+  const start = () => {
+    attempts++;
+    const started = Date.now();
+    const serve = spawn(executable, args, { stdio: 'inherit', env: process.env, windowsHide: true });
+    serve.on('error', error => { console.error('[landing] Replacement could not start:', error); process.exitCode = 1; });
+    serve.on('exit', async (code, signal) => {
+      console.error('[landing] Replacement serve exited:', signal || code);
+      process.exitCode = code || (signal ? 1 : 0);
+      if ((code || signal) && attempts === 1 && checkout && gateModule && Date.now() - started < 60000 && await recover()) start();
+    });
+  };
   let armed = false;
   process.on('disconnect', () => { if (!armed) process.exit(1); });
   process.on('message', message => {
@@ -24,12 +56,7 @@ const bootstrap = `
         if (error.code === 'ESRCH') {
           clearInterval(timer);
           console.log('[landing] Old PID exited. Starting replacement serve.');
-          const serve = spawn(executable, args, { stdio: 'inherit', env: process.env, windowsHide: true });
-          serve.on('error', error => { console.error('[landing] Replacement could not start:', error); process.exitCode = 1; });
-          serve.on('exit', (code, signal) => {
-            console.error('[landing] Replacement serve exited:', signal || code);
-            process.exitCode = code || 1;
-          });
+          start();
           return;
         }
         if (error.code !== 'EPERM') {
@@ -49,13 +76,14 @@ const bootstrap = `
 
 export async function prepareServeRestart(dataDir: string, invocation: Invocation = {
   execPath: process.execPath, execArgv: process.execArgv, argv: process.argv.slice(1), cwd: process.cwd(), env: process.env,
-}): Promise<Waiter> {
-  const log = join(dataDir, 'logs', 'host-serve.out.log');
+}, repairCheckout = '', log = join(dataDir, 'logs', 'host-serve.out.log')): Promise<Waiter> {
   mkdirSync(dirname(log), { recursive: true });
   const fd = openSync(log, 'a');
+  const gateModule = repairCheckout ? new URL('./serve-dependencies.ts', import.meta.url).href : '';
   let child;
   try {
-    child = spawn(invocation.execPath, ['-e', bootstrap, String(process.pid), invocation.execPath, ...invocation.execArgv, ...invocation.argv],
+    child = spawn(invocation.execPath, ['-e', bootstrap, String(process.pid), repairCheckout, gateModule,
+      invocation.execPath, ...invocation.execArgv, ...invocation.argv],
       { cwd: invocation.cwd, env: invocation.env, detached: true, windowsHide: true, stdio: ['ignore', fd, fd, 'ipc'] });
   } finally { closeSync(fd); }
   const cancel = () => { if (child.connected) child.disconnect(); child.kill(); };
