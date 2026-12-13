@@ -37,7 +37,7 @@ try{
   const sideBox=await page.locator('.client-sidebar').boundingBox();assert.ok(sideBox.width<=width-56);assert.ok(sideBox.width>=240);
   await page.keyboard.press('Home');await page.keyboard.press('ArrowRight');assert.equal(Number(await side.getAttribute('aria-valuenow')),Number(await side.getAttribute('aria-valuemin'))+16);
   pass(width,'People keyboard bounds leave usable workspace/drawer');
-  if(width===400)await page.keyboard.press('Escape');
+  if(width===400){await page.screenshot({path:resolve(out,`${width}-drawer.png`)});await page.keyboard.press('Escape');}
   await box.focus();fixture.addProgress('T227 POLL '+width);await page.waitForFunction(w=>document.querySelector('.worker-progress')?.textContent.includes('T227 POLL '+w),width);
   assert.equal(await box.inputValue(),'KEEP T227 '+width);assert.ok(await box.evaluate(n=>n===window.t227Box&&document.activeElement===n));
   assert.equal(await page.locator('#main .composer textarea').count(),1);pass(width,'poll/resize retain exact composer, draft and focus');
@@ -48,7 +48,7 @@ try{
   await page.evaluate(()=>location.hash='#/team/worker/activity');await box.waitFor();assert.equal(await box.inputValue(),'KEEP T227 '+width);
   pass(width,'destination navigation restores origin draft');
   await page.screenshot({path:resolve(out,`${width}-worker.png`)});
-  await page.locator('.client-rail a[href="#/conversations"]').click();await page.locator('.client-title').filter({hasText:'Conversations'}).waitFor();
+  await page.locator('.client-rail a[href="#/conversations"]').click();await page.locator('#main h1').filter({hasText:'Conversations'}).waitFor();
   await page.evaluate(c=>location.hash='#/conversations/C-'+c,conv);await page.locator('#main .composer textarea').waitFor();
   assert.equal(await page.locator('.activity-resizer').count(),0);assert.match(page.url(),/\/conversations\/C-/);pass(width,'global Chats and C-n conversation stay separate');
   await context.close();
