@@ -1,9 +1,8 @@
 // Human entry point. Humans are staff: every harness tool is available here as
 //   harness <tool> key=value ...        (run `harness tools` to list them)
 // plus a few shortcuts and the `daemon` command that hosts agent sessions.
-import { closeSync, existsSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 
 const argv = process.argv.slice(2);
@@ -133,7 +132,8 @@ async function main() {
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
       let preparingLandingRestart = false;
-      const shutdown = async (restart = false) => {
+      // A restart's replacement is started by its waiter once this process has exited (replaceServe).
+      const shutdown = async () => {
         if (stopping || preparingLandingRestart) return;
         stopping = true;
         try {
@@ -142,18 +142,6 @@ async function main() {
           await closed;
           if (!host) h.db.get('PRAGMA wal_checkpoint(TRUNCATE)');
           h.db.raw.close();
-          if (restart) {
-            // Old scheduler and listener have stopped before the replacement starts.
-            const fd = openSync(join(h.context.home, 'host.log'), 'a');
-            try {
-              const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {
-                env: h.context.childEnv(process.env), cwd: process.cwd(),
-                detached: true, windowsHide: true, stdio: ['ignore', fd, fd],
-              });
-              await new Promise<void>((ok, bad) => { child.once('spawn', ok); child.once('error', bad); });
-              child.unref();
-            } finally { closeSync(fd); }
-          }
           process.exit(0);
         } catch (e) { console.error('[host] shutdown failed:', e); process.exit(1); }
       };
@@ -183,13 +171,28 @@ async function main() {
         if (dependencyHold) alertManagers('host.restart_unheld', 'Serve dependencies verified again. The held restart is proceeding.', false);
         dependencyHold = undefined;
       };
+      // Every restart goes through the dependency gate and then a detached waiter, which starts the
+      // replacement once this process has exited and repairs once if it dies at startup.
+      const { prepareServeRestart, restartServe } = await import('./landing-restart.ts');
+      const replaceServe = async (invocation?: Parameters<typeof prepareServeRestart>[1], log?: string) => {
+        if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
+        // Before any waiter or shutdown: on failure the current Serve keeps running and the caller retries later.
+        await checkRestartDependencies();
+        if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
+        preparingLandingRestart = true;
+        try {
+          await restartServe(() => prepareServeRestart(h.context.home, invocation, checkoutDir, log), async () => {
+            preparingLandingRestart = false;
+            await shutdown();
+          });
+        } finally { preparingLandingRestart = false; }
+      };
       let landings: import('./landings.ts').Landings | undefined;
       let replaceConfiguredServe: (() => Promise<void>) | undefined;
       const source = followsGithub ? 'https://github.com/TurkeyMan/headcount.git' : landingSource;
       if (source) {
         const { Landings } = await import('./landings.ts');
         const { githubSyncDestination } = await import('./landing-git.ts');
-        const { prepareServeRestart, restartServe } = await import('./landing-restart.ts');
         let githubFollower;
         if (followsGithub) {
           const workflowBlob = process.env.HARNESS_GITHUB_CI_WORKFLOW_BLOB;
@@ -202,19 +205,7 @@ async function main() {
               workflowId: 452088994, workflowPath: '.github/workflows/full-suite.yml', workflowBlob, jobName: 'Linux landing suite' }),
           };
         }
-        replaceConfiguredServe = async () => {
-          if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
-          // Before any waiter or shutdown: on failure the current Serve keeps running and the caller retries later.
-          await checkRestartDependencies();
-          if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
-          preparingLandingRestart = true;
-          try {
-            await restartServe(() => prepareServeRestart(h.context.home, undefined, checkoutDir), async () => {
-              preparingLandingRestart = false;
-              await shutdown();
-            });
-          } finally { preparingLandingRestart = false; }
-        };
+        replaceConfiguredServe = () => replaceServe();
         landings = new Landings(h, {
           source, target: landingBoot!.target, expectedBootHead: landingBoot!.head, log: console.error,
           syncDestination: process.env.HARNESS_LAND_SYNC_GITHUB === '1' ? githubSyncDestination(source) : undefined,
@@ -227,7 +218,10 @@ async function main() {
         const maxFlag = flag('max');
         host = new Host(h, { ...(maxFlag === undefined ? {} : { maxConcurrent: Number(maxFlag) }), onRestart: () => {
           if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
-          else void checkRestartDependencies().then(() => shutdown(true), error => console.error('[host] restart held:', error.message));
+          // Plain restart: same invocation and child environment, replacement output to host.log as before.
+          else void replaceServe({ execPath: process.execPath, execArgv: process.execArgv, argv: process.argv.slice(1),
+            cwd: process.cwd(), env: h.context.childEnv(process.env) }, join(h.context.home, 'host.log'))
+            .catch(error => console.error('[host] restart handoff failed:', error));
         },
           restartAllowed: () => !preparingLandingRestart,
           landingTick: () => { if (!stopping) void landings?.tick(); } });
