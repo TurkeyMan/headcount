@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>T-102 isolated message pane fixture</title>
+<link rel="stylesheet" href="/src/web/message-panes.css">
+<style>
+:root{--line:#b6bdc8;--accent:#175caa;font:14px system-ui;color:#182536;background:#f2f4f7}*{box-sizing:border-box}body{margin:0}button,textarea{font:inherit}button{cursor:pointer;border:1px solid #b6bdc8;background:#fff;color:inherit;padding:5px 9px}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #175caa}header{display:flex;gap:6px;align-items:center;padding:6px;border-bottom:1px solid #b6bdc8;flex-wrap:wrap}header strong{margin-right:auto}.workspace{height:calc(100dvh - 100px);background:#fff}#outcomes{max-height:65px;overflow:auto;font-size:12px;padding:4px}.message-pane-content .msgs{flex:1;overflow:auto;padding:8px;min-height:100px}.msg{padding:8px 0;border-bottom:1px solid #ddd}.text{white-space:pre-wrap;overflow-wrap:anywhere}.who,.message-metadata{font-size:12px;color:#4a596c}.message-metadata{padding:6px}.composer{display:flex;border-top:1px solid #b6bdc8;gap:4px;padding:6px;flex-shrink:0}textarea{min-width:0;flex:1;min-height:65px;resize:vertical}.err{color:#a52121;padding:3px}.attbar{display:flex;flex-shrink:0}.attbar[hidden]{display:none}.thumb img{width:44px;height:44px;object-fit:contain}.thumb{display:flex}.results{white-space:pre-wrap}
+</style>
+<header><strong id="company">Alpha · fixture</strong><button id="worker">Open Riley</button><button id="conversation">Open C-1</button><button id="session">Open S-1</button><button id="switch">Switch company</button><button id="away">Visit Attention</button></header>
+<main id="host" class="workspace"></main><div id="attention" hidden>Attention fixture — return to Messages to restore panes.<button id="back">Messages</button></div><div id="outcomes" role="status"></div><pre id="results" class="results" hidden></pre>
+<script type="module">
+import {createMessagePanes} from '/src/web/message-panes.js';
+import {createMessageRenderer} from '/src/web/message-renderer.js';
+import {createDestinationStore} from '/src/web/message-state.js';
+import {installMessageWorkspace,mountMessageOutcomes} from '/src/web/message-workspace.js';
+const companies=[{id:'alpha',name:'Alpha'},{id:'beta',name:'Beta'}],host=document.querySelector('#host'),log=document.querySelector('#outcomes');
+let company=companies[0],controller,workspace,failed=false,heldRead=null,heldWrite=null,serial=2,reads=0;
+const writes=[],store=createDestinationStore({storage:localStorage,legacyCompanyId:'alpha'}),data=new Map();
+const dm={kind:'worker',id:'riley',view:'chat',label:'Riley'},conv={kind:'conversation',id:'C-1',label:'C-1 Project'},session={kind:'worker',id:'riley',view:'session',sessionId:'S-1',label:'Riley · S-1'};
+const wait=ms=>new Promise(ok=>setTimeout(ok,ms));
+const deferred=()=>{let resolve;const promise=new Promise(ok=>resolve=ok);return {promise,resolve};};
+function record(origin,id){const key=origin.companyId+':'+id;if(!data.has(key))data.set(key,{id,title:origin.companyName+' project',members:['@manu','@riley','@morgan'],messages:[{author:'@riley',body:origin.companyName+' conversation '+id+' ready.'}],ticket_refs:{}});return data.get(key);}
+async function read(origin,path,signal){reads++;if(heldRead){const hold=heldRead;heldRead=null;await hold.promise;return {messages:[{body:'STALE RESPONSE'}],members:[]};}if(path.startsWith('staff/'))return {dm:'C-2',sessions:[{id:'S-1',status:'running'}]};if(path.startsWith('session/'))return [{kind:'PROMPT',text:origin.companyName+' session input'}];return structuredClone(record(origin,path.split('/')[1]));}
+async function write(origin,tool,args){writes.push({origin,tool,args:structuredClone(args)});if(heldWrite){const hold=heldWrite;heldWrite=null;await hold.promise;}if(failed)throw new Error('Simulated post failure');if(tool==='session_input')return 'Accepted session input';const id=tool==='conv_open'?'C-'+(++serial):args.conversation;record(origin,id).messages.push({author:'@manu',body:args.message});return tool==='conv_open'?'Opened '+id:'Posted';}
+mountMessageOutcomes({host:log,store});
+function create(){workspace=installMessageWorkspace({shell:{paneHost:host,viewHost:document.querySelector('#attention')},company,store,transport:{read,write},me:'manu',pollMs:60});controller=workspace.controller;workspace.setVisible(true);return controller;}
+function switchCompany(){company=company===companies[0]?companies[1]:companies[0];workspace.setContext(company);document.querySelector('#company').textContent=company.name+' · fixture';}
+document.querySelector('#worker').onclick=()=>controller.open(dm);document.querySelector('#conversation').onclick=()=>controller.open(conv);document.querySelector('#session').onclick=()=>controller.open(session);document.querySelector('#switch').onclick=switchCompany;
+document.querySelector('#away').onclick=()=>workspace.setVisible(false);document.querySelector('#back').onclick=()=>workspace.setVisible(true);
+create();
+function populate(){controller.open(dm);controller.open(conv);controller.open(session);controller.open({kind:'conversation',id:'C-3',label:'C-3 Review'});store.draft(company,dm).setText('Riley draft retained with pasted image');store.draft(company,conv).setText('Project draft — separate destination');controller.focus(controller.snapshot().panes[1].key);}
+function check(value,label){if(!value)throw new Error(label);results.push(label);}
+let results=[];
+async function runChecks(){
+ results=[];
+ const first=controller.open(dm);check(controller.open(dm)===first&&controller.snapshot().panes.length===1,'Duplicate open focuses existing destination');
+ controller.open(conv);controller.open(session);const fourth=controller.open({kind:'conversation',id:'C-3',label:'Review'});check(controller.open({kind:'conversation',id:'C-4'})===null&&controller.snapshot().panes.length===4,'Four-pane limit does not evict');
+ controller.move(fourth,0);controller.resize(fourth,2);check(controller.snapshot().panes[0].key===fourth&&controller.snapshot().panes[0].weight===2,'Reorder and resize snapshot');
+ const draft=store.draft(company,dm);draft.setText('persist draft');const image=new File(['fixture'],'image.png',{type:'image/png'});draft.state.files.push({file:image,name:image.name,url:URL.createObjectURL(image)});draft.changed();
+ controller.close(first);check(draft.state.files.length===1,'Close retains attachment');controller.open(dm);await wait(100);check(host.querySelectorAll('textarea').length===4&&[...host.querySelectorAll('textarea')].some(x=>x.value==='persist draft'),'Reopen restores text and file');
+ const beforeFocus=document.activeElement;await wait(120);check(document.activeElement===beforeFocus,'Polling preserves focus');
+ controller.suspend();const count=reads;await wait(120);check(reads===count,'Navigation stops pane polling');controller.resume();await wait(100);check(draft.state.text==='persist draft','Navigation restores destination draft');
+ workspace.setVisible(false);check(host.hidden&&!document.querySelector('#attention').hidden,'Workspace shows complementary view visibility');workspace.setVisible(true);check(!host.hidden&&document.querySelector('#attention').hidden,'Workspace restores visible pane host');
+ workspace.setContext(null);workspace.setVisible(true);check(host.hidden&&controller.snapshot().company===null&&workspace.openDestination(conv)===false,'Null context clears panes and prevents stale reopening');workspace.setContext(company);workspace.setVisible(true);await wait(100);check(draft.state.text==='persist draft'&&!host.hidden,'Explicit reactivation restores original context');
+ heldRead=deferred();const pendingRead=heldRead;await wait(75);switchCompany();controller.open(conv);pendingRead.resolve();await wait(100);check(!host.textContent.includes('STALE RESPONSE'),'Company switch suppresses stale response');check(store.draft(company,dm).state.text==='','Same IDs in second company do not leak drafts');switchCompany();await wait(100);check(draft.state.text==='persist draft','Company return restores original draft');
+ // Release an origin-bound accepted write after closing its pane and switching companies.
+ draft.state.files.splice(0).forEach(item=>URL.revokeObjectURL(item.url));draft.setText('origin write');heldWrite=deferred();const pendingWrite=heldWrite;
+ const box=[...host.querySelectorAll('textarea')].find(x=>x.value==='origin write');box.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await wait(20);check(draft.state.busy,'Send acquires destination busy lock');box.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ controller.close(first);switchCompany();pendingWrite.resolve();await wait(100);check(writes.length===1&&writes[0].origin.companyId==='alpha','Duplicate Enter and company switch keep one original write');check(store.outcomes().some(x=>x.origin.companyId==='alpha'&&x.status==='success'),'Off-view outcome retains company label');switchCompany();controller.open(dm);await wait(100);
+ failed=true;draft.setText('keep on failure');draft.state.files.push({file:image,name:image.name,url:URL.createObjectURL(image)});draft.changed();const retryBox=[...host.querySelectorAll('textarea')].find(x=>x.value==='keep on failure');retryBox.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await wait(100);check(draft.state.text==='keep on failure'&&draft.state.error==='Simulated post failure'&&draft.state.files.length===1,'Failed send retains text file and inline error');failed=false;
+ const Reader=window.FileReader;window.FileReader=class extends Reader{readAsDataURL(){queueMicrotask(()=>this.onerror());}};retryBox.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await wait(60);window.FileReader=Reader;check(draft.state.files.length===1&&draft.state.text==='keep on failure'&&draft.state.error==='Image read failed','FileReader failure retains text and file');
+ draft.setText('dispose origin');heldWrite=deferred();const disposal=heldWrite;retryBox.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await wait(20);workspace.dispose();disposal.resolve();await wait(100);check(store.outcomes().at(-1).origin.companyId==='alpha'&&store.outcomes().at(-1).status==='success'&&log.lastElementChild.textContent.includes('Alpha'),'Outcome view survives full workspace disposal');
+ create();populate();await wait(120);document.querySelector('#results').textContent=results.join('\n');return results;
+}
+window.fixture={runChecks,populate,get controller(){return controller;},get workspace(){return workspace;},store,companies,dm,conv,session,writes};
+window.fixtureReady=true;
+</script></html>
