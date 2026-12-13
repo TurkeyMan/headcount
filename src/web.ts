@@ -175,6 +175,53 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
             from: st.from_session ? `S-${st.from_session}` : null, to: st.to_session ? `S-${st.to_session}` : null }))(h.switchState(x)),
           record_bytes: recordSize(x.id) });
 
+  // T-29: explicit display contract. Never serialize event payloads or unknown summaries.
+  const activityLabels: Record<string, string> = {
+    'worker.progress': 'Progress', 'ticket.created': 'Filed ticket', 'ticket.updated': 'Updated ticket',
+    'ticket.revised': 'Revised ticket', 'ticket.progress': 'Ticket progress', 'ticket.misdirection': 'Changed ticket',
+    'ticket.status': 'Changed ticket status', 'ticket.assigned': 'Changed ticket assignment',
+    'ticket.landed': 'Completed ticket', 'review.requested': 'Requested review',
+    'kb.created': 'Wrote article', 'kb.updated': 'Updated article', 'kb.archived': 'Archived article',
+    'conversation.opened': 'Opened conversation', 'conversation.invited': 'Invited participants',
+    'conversation.concluded': 'Concluded conversation', 'message.posted': 'Posted message',
+    'session.input': 'Sent session input', 'session.ended': 'Ended session',
+    'staff.paused': 'Paused member', 'staff.resumed': 'Resumed member', 'rest.noted': 'Recorded a rest note',
+  };
+  const activityPage = (handle: string, before: string | null) => {
+    const member = h.staff(handle);
+    if (before !== null && (!/^[1-9]\d*$/.test(before) || !Number.isSafeInteger(Number(before))))
+      throw new HarnessError('Invalid activity cursor');
+    // This route inherits startWeb's single-human authority, as do ticket/KB reads.
+    // No future cross-company principal is inferred here. Bind a scoped Harness at integration.
+    const readableRef = (ref: string) => {
+      if (!/^(T-\d+|C-\d+|kb:[a-z0-9-]+)$/.test(ref)) return false;
+      try { h.resolveRef(ref); return true; } catch { return false; }
+    };
+    const rows = h.db.all<{ id: number; type: string; entity_type: string; entity_id: number; summary: string; created_at: string }>(
+      `SELECT id,type,entity_type,entity_id,summary,created_at FROM events WHERE actor_id=? AND id<?
+       AND type IN (${Object.keys(activityLabels).map(() => '?').join(',')}) ORDER BY id DESC LIMIT 51`,
+      member.id, before === null ? Number.MAX_SAFE_INTEGER : Number(before), ...Object.keys(activityLabels));
+    const events = rows.slice(0, 50).map(e => {
+      const refs = new Set<string>();
+      const entity = ['ticket', 'conversation', 'kb_article'].includes(e.entity_type)
+        ? h.refString([e.entity_type, e.entity_id] as EntityRef) : null;
+      if (entity && readableRef(entity)) refs.add(entity);
+      // Only approved progress text and summaries of readable tickets/articles carry content.
+      const readableEntity = !!entity && refs.has(entity);
+      const textAllowed = e.type === 'worker.progress' && (e.entity_type === 'staff' && e.entity_id === member.id || e.entity_type === 'ticket' && readableEntity)
+        || /^ticket\.(created|updated|revised|progress|misdirection|landed|status|assigned)$/.test(e.type) && e.entity_type === 'ticket' && readableEntity
+        || /^kb\.(created|updated|archived)$/.test(e.type) && e.entity_type === 'kb_article' && readableEntity;
+      const summary = textAllowed ? e.summary.replace(/\s+/g, ' ').slice(0, 320) : activityLabels[e.type];
+      for (const m of summary.matchAll(/\b(T-\d+|C-\d+|kb:[a-z0-9-]+)\b/g)) if (readableRef(m[0])) refs.add(m[0]);
+      return { id: e.id, type: e.type, at: e.created_at, summary, refs: [...refs] };
+    });
+    const active = h.activeSession(member.id);
+    const current = active?.ticket_id ? h.ticket(active.ticket_id) : undefined;
+    const assigned = current?.assignee_id === member.id && !['done', 'cancelled'].includes(current.status) ? current : undefined;
+    return { member: member.handle, current: assigned ? ticketSummary(assigned) : null, events,
+      older: rows.length > 50 ? rows[49].id : null };
+  };
+
   type Progress = { summary: string; at: string };
   // Only shared progress summaries, in event order. Other actors' ticket changes don't count as this agent's work.
   const memberProgress = (staffId: number) => h.db.all<Progress>(
@@ -187,6 +234,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
      AND json_extract(payload, '$.session')=? ORDER BY id DESC LIMIT 1`, x.staff_id, x.id) ?? null;
 
   const routes: [method: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
+    ['GET', /^\/api\/staff\/([\w-]+)\/activity$/, (m, _b, url) => activityPage(m[1], url.searchParams.get('before'))],
     ['GET', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET', /^\/api\/state$/, () => ({
       host: hostAlive(), can_restart: h.canManage(h.staff(meId)), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
@@ -307,6 +355,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'knowledge-base.mjs'), 'utf8'), 'text/javascript');
       // Explicit no-build asset allowlist; never use a request path as a filesystem path.
       const assets: Record<string, [string, string]> = {
+        '/assets/member-activity.js': ['member-activity.js', 'text/javascript; charset=utf-8'],
+        '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],
         '/assets/management-application.js': ['management-application.js', 'text/javascript; charset=utf-8'],
         '/assets/management-recovery.js': ['management-recovery.js', 'text/javascript; charset=utf-8'],
         '/assets/role-access.js': ['role-access.js', 'text/javascript; charset=utf-8'],
