@@ -13,7 +13,7 @@ const host = new Host(h, { maxConcurrent: 0, debounceMs: 0, log: () => {} });
 host['usageDue'] = Infinity;
 if (process.argv[2] === 'recover') {
   host.start();
-  process.send?.({ sessions: h.db.all('SELECT id,status,prompt,active_prompt,sdk_session_id FROM sessions'), requests: h.db.all('SELECT * FROM requests'), notices: h.db.all('SELECT * FROM notices') });
+  process.send?.({ company: h.context.id, home: h.context.home, sessions: h.db.all('SELECT id,status,prompt,active_prompt,sdk_session_id FROM sessions'), requests: h.db.all('SELECT * FROM requests'), notices: h.db.all('SELECT * FROM notices') });
   await host.stop(); h.db.raw.close();
   process.exit(0);
 }
@@ -51,7 +51,7 @@ await Promise.race([started, turn.then(() => { throw new Error('Fixture turn end
 h.emit({ type: 'test.input', entity: ['session', sid], actor: h.staff('boss').id, notify: [h.staff('agent').id], summary: 'child queued steer' });
 host.tick();
 await Promise.resolve();
-process.send?.({ ready: true, sid, idle, paused, requests: h.db.all('SELECT * FROM requests') });
+process.send?.({ ready: true, company: h.context.id, home: h.context.home, sid, idle, paused, requests: h.db.all('SELECT * FROM requests') });
 process.on('message', message => {
   if (message !== 'stop') return;
   void (async () => { await host.stop(0); await turn; h.db.raw.close(); process.exit(0); })();

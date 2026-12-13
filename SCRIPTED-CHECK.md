@@ -1,0 +1,9 @@
+# T-101 standalone list browser checks
+
+Author prepared; browser NOT RUN. Run `node verify.mjs --permitted-browser-run` only in a permitted browser helper session. Stop on denial; do not retry using another launch route. The runner serves only the three allowlisted fixture/module/style files on a fresh ephemeral loopback port, launches one fresh owned Edge profile with ephemeral CDP, and closes only its own browser process tree and server. No live Harness, credentials, production data, existing browser discovery or company routing.
+
+Capture 1440/1280/400 widths: Mine and untagged Discover at each. Retain evidence/report.json, browser.log, edge.log and six screenshots. Inspect screenshots visually and report each width PASS/FAIL/NOT RUN; scripted success alone is insufficient. No touch verification claimed.
+
+Assertions: default actual membership, concluded included, 40-row page and older loading, meaningful activity promotion with stable selection/row DOM/focus, independent text/file draft unchanged, older/recent deduplication, empty Discover makes no all-list request, older untagged outsider found, stable C-n plus company callback, late query success and company error suppressed, company state retained, suspend, detached snapshot. Runner additionally uses real mouse and Tab/Enter keyboard events and checks overflow. DB test separately verifies real FTS, timestamp ties, cursor scope/limits, moving rows between pages, conclude/reopen and metadata/read non-activity. Fixture page uses a synthetic numeric cursor; it does not prove the actual DB cursor or production routing. Combined shell and actual-landed integration NOT RUN.
+
+After execution send retained evidence to T-101/lead, including exact source hashes. The kit source must not be changed during execution; report any failure for an author fix and a newly retained candidate.

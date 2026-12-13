@@ -1,0 +1,15 @@
+.personal-conversations { font: inherit; min-width: 0; }
+.personal-conversations button,.personal-conversations input,.personal-conversations select { font: inherit; }
+.pc-modes { display: flex; }
+.pc-modes button { flex: 1; border-radius: 0; padding: 8px; }
+.pc-modes button[aria-pressed="true"] { background: #195fc1; color: #fff; border-color: #195fc1; font-weight: 700; }
+.personal-conversations form { display: flex; padding: 8px 4px; gap: 4px; }
+.personal-conversations input { min-width: 0; width: 100%; }
+.personal-conversations select { max-width: 100%; }
+.pc-notice { padding: 4px 8px; font-size: 12px; }
+.pc-row { display: block; width: 100%; padding: 8px; text-align: left; border: 0; border-bottom: 1px solid #aaa6; border-radius: 0; background: transparent; color: inherit; }
+.pc-row strong,.pc-row span { display: block; overflow-wrap: anywhere; }
+.pc-row span { font-size: 12px; }
+.pc-row[aria-current="true"] { background: #195fc120; box-shadow: inset 3px 0 #195fc1; }
+.personal-conversations :focus-visible { outline: 2px solid #195fc1; outline-offset: -2px; }
+@media (max-width: 759px) { .personal-conversations button { min-height: 44px; } }

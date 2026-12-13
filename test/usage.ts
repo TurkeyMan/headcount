@@ -92,8 +92,10 @@ try {
   const reopened = new Harness();
   assert.equal(reopened.usageHistory(a.id).windows.find(w => w.key === 'weekly')!.periods, 3);
   reopened.db.raw.close();
-  const html = readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
-  new Script(html.match(/<script>([\s\S]*?)<\/script>/)![1]);
+  const html = readFileSync(process.argv.find(arg => arg.startsWith('--html='))?.slice(7) || new URL('../src/web/index.html', import.meta.url), 'utf8');
+  const inline = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/);
+  assert.ok(inline, 'Expected inline classic or module application script');
+  new Script(inline[1].replace(/^import .*;\r?$/gm, '')); // Full module syntax checked separately.
   const live = new Harness();
   const port = 19000 + Math.floor(Math.random() * 10000);
   const web = startWeb(live, { me: 'manu', port });

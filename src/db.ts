@@ -1,11 +1,22 @@
 // SQLite storage for the harness. One file, WAL mode, safe for the daemon and CLI to share.
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { CompanyContext, DEFAULT_COMPANY } from './company.ts';
 
-export const DATA_DIR = resolve(process.env.HARNESS_HOME ?? join(import.meta.dirname, '..', 'data'));
+// Compatibility export; runtime consumers use their owning Harness context.
+export const DATA_DIR = DEFAULT_COMPANY.home;
 
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS command_results (
+  id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id), item_id INTEGER REFERENCES items(id),
+  command TEXT NOT NULL, cwd TEXT NOT NULL, exit_code INTEGER NOT NULL,
+  started_at TEXT NOT NULL, ended_at TEXT NOT NULL, staff_id INTEGER NOT NULL REFERENCES staff(id),
+  session_id INTEGER REFERENCES sessions(id), vault_id INTEGER NOT NULL REFERENCES vault(id),
+  original_bytes INTEGER NOT NULL, retained_bytes INTEGER NOT NULL, screenshot_mime TEXT,
+  note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS command_results_ticket ON command_results(ticket_id,id);
+
 -- ── org ──
 CREATE TABLE IF NOT EXISTS positions (
   id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
@@ -137,6 +148,15 @@ CREATE TABLE IF NOT EXISTS tickets (
   due_at TEXT, workdirs TEXT NOT NULL DEFAULT '[]', result TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
 );
+-- Declared pointers, separate from verified review/merge evidence.
+CREATE TABLE IF NOT EXISTS ticket_code_refs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+  version INTEGER NOT NULL DEFAULT 1,
+  repo_url TEXT, local_path TEXT, branch TEXT, base_ref TEXT, pr_url TEXT, title TEXT,
+  added_by INTEGER NOT NULL REFERENCES staff(id), added_at TEXT NOT NULL,
+  updated_by INTEGER NOT NULL REFERENCES staff(id), updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ticket_code_refs_ticket ON ticket_code_refs(ticket_id, id);
 -- structured state of a ticket or project: what is in scope, the risks and considerations, checklist entries.
 -- open -> done when addressed; struck when the assessment turned out wrong (kept, crossed out, with the reason).
 CREATE TABLE IF NOT EXISTS items (
@@ -248,10 +268,14 @@ export class DB {
   raw: DatabaseSync;
   private depth = 0;
 
-  constructor(path?: string) {
+  readonly context: CompanyContext;
+
+  constructor(pathOrContext?: string | CompanyContext) {
+    this.context = pathOrContext instanceof CompanyContext ? pathOrContext : DEFAULT_COMPANY;
+    let path = typeof pathOrContext === 'string' ? pathOrContext : undefined;
     if (!path) {
-      mkdirSync(DATA_DIR, { recursive: true });
-      path = join(DATA_DIR, 'harness.db');
+      mkdirSync(this.context.home, { recursive: true });
+      path = this.context.dbPath;
     }
     this.raw = new DatabaseSync(path);
     try {

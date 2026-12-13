@@ -5,19 +5,20 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from '
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import { DATA_DIR, now } from './db.ts';
+import { now } from './db.ts';
 import { Harness, HarnessError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
 import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import type { Account, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
-import { RECORD_DORMANT_MS, appendClaude, captureSession, claudeStore, codexItems, compressRecord, dormantRecords, history, recordMark, toClaudeEntries, toCodexItems } from './records.ts';
+import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
-import { restartFile } from './host-control.ts';
 import { sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
 import { codexSandbox, codexSandboxNotice } from './codex-sandbox.ts';
 import type { CodexSandbox } from './codex-sandbox.ts';
+import { hasProviderEntry, hasUnprovenProviderEntry, isProviderHome, installProviderEntry, enterProviderTurn } from './provider-entry.ts';
+import type { CoordinatedProviderEntry, EntryResult } from './provider-entry.ts';
 
 const inside = containsPath;
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -115,7 +116,7 @@ export type HostOptions = {
   sharedWorkdirs?: string[]; backends?: WorkerBackends;
   maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number;
   idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
-  onRestart?: () => void; restartAllowed?: () => boolean; landingTick?: () => void;
+  onRestart?: () => void; restartAllowed?: () => boolean; landingTick?: () => void; coordinated?: CoordinatedProviderEntry;
 };
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
@@ -123,7 +124,7 @@ type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: str
 type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
-type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
+export type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
 
 /** A runtime's running totals for a whole session (T-41). Token fields are absent when the runtime gave none. */
 export type Totals = { cost: number; in?: number; out?: number; cache_read?: number; cache_write?: number };
@@ -240,7 +241,7 @@ export class Host {
   h: Harness;
   private running = new Map<number, Live>();
   private timer?: ReturnType<typeof setInterval>;
-  private opts: Required<Omit<HostOptions, 'onRestart' | 'backends'>> & Pick<HostOptions, 'onRestart'>;
+  private opts: Required<Omit<HostOptions, 'onRestart' | 'coordinated' | 'backends'>> & Pick<HostOptions, 'onRestart' | 'coordinated'>;
   private backends: WorkerBackends;
   private usageDue = 0;
   private clockDue = 0;
@@ -253,7 +254,9 @@ export class Host {
   private stopTask?: Promise<void>;
   private tasks = new Set<Promise<void>>();
   private deliveries = new Map<number, Set<Promise<void>>>();
+  private entryAttempts = new Map<number, symbol>();
   private background = new Set<Promise<unknown>>();
+  private get records() { return recordsFor(this.h.context); }
   private claudeQuery = query;   // SDK boundary, replaceable by model-free event-stream fixtures
 
   private track(p: Promise<unknown>) {
@@ -266,12 +269,15 @@ export class Host {
   }
 
   private marker(clean: boolean) {
-    mkdirSync(DATA_DIR, { recursive: true });
-    writeFileSync(join(DATA_DIR, 'host.alive'), JSON.stringify({ pid: process.pid, at: now(), running: this.running.size, clean, restartable: !!this.opts.onRestart }));
+    mkdirSync(this.h.context.home, { recursive: true });
+    writeFileSync(this.h.context.hostAlivePath, JSON.stringify({ pid: process.pid, at: now(), running: this.running.size, clean, restartable: !!this.opts.onRestart }));
   }
 
   constructor(h: Harness, opts: HostOptions = {}) {
+    if (opts.coordinated && opts.landingTick !== undefined) throw new HarnessError('Coordinated landing adapter is not qualified');
     this.h = h;
+    if (opts.coordinated) installProviderEntry(h, opts.coordinated);
+    else if (hasProviderEntry(h) || isProviderHome(h)) throw Error('Bound Harness requires its coordinated Host; no legacy fallback');
     this.backends = opts.backends ?? {};
     this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, nudgeIdleMs: NUDGE_IDLE_MS, nudgeEveryMs: 60_000, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, ...opts,
       sharedWorkdirs: opts.sharedWorkdirs === undefined ? workerWorkdirsFromEnv() : sharedWorkerWorkdirs(opts.sharedWorkdirs),
@@ -285,10 +291,14 @@ export class Host {
 
   start() {
     if (this.timer || this.tasks.size) throw new Error('Host already started or still draining');
+    if (hasProviderEntry(this.h) && (hasUnprovenProviderEntry(this.h) || this.h.db.get<{ n: number }>(
+      `SELECT (SELECT COUNT(*) FROM sessions WHERE status='running' OR active_prompt IS NOT NULL)
+       + (SELECT COUNT(*) FROM notices WHERE claimed_session IS NOT NULL) n`)!.n))
+      throw Error('Coordinated recovery requires trusted reconciliation; original work retained');
     this.stopping = false;
     this.stopTask = undefined;
     let clean = false;
-    try { clean = JSON.parse(readFileSync(join(DATA_DIR, 'host.alive'), 'utf8')).clean === true; } catch { /* first or unclean start */ }
+    try { clean = JSON.parse(readFileSync(this.h.context.hostAlivePath, 'utf8')).clean === true; } catch { /* first or unclean start */ }
     this.opts.log(`[host] previous exit: ${clean ? 'clean' : 'unclean or first start'}`);
     this.h.db.tx(() => {
       for (const s of this.h.db.all<Session>(`SELECT * FROM sessions WHERE status='running'`)) {
@@ -327,6 +337,7 @@ export class Host {
       }
       if (this.h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n)
         throw new Error('Host drain left running sessions; refusing clean marker');
+      if (hasUnprovenProviderEntry(this.h)) throw new Error('Provider whole-tree outcome unproven; refusing clean marker');
       const checkpoint = this.h.db.get<{ busy: number }>('PRAGMA wal_checkpoint(TRUNCATE)');
       if (checkpoint?.busy) throw new Error('WAL checkpoint busy; refusing clean marker');
       this.marker(true);
@@ -338,15 +349,15 @@ export class Host {
   tick() {
     if (this.stopping) return;
     let restart: { pid: number } | undefined;
-    try { restart = JSON.parse(readFileSync(restartFile, 'utf8')); } catch { /* no request */ }
+    try { restart = JSON.parse(readFileSync(this.h.context.hostRestartPath, 'utf8')); } catch { /* no request */ }
     if (restart && (restart.pid !== process.pid || this.opts.restartAllowed())) {
-      rmSync(restartFile, { force: true });
+      rmSync(this.h.context.hostRestartPath, { force: true });
       if (restart.pid === process.pid && this.opts.onRestart) {
         this.opts.onRestart();
         return;
       }
     }
-    this.opts.landingTick();
+    if (!this.opts.coordinated) this.opts.landingTick();
     // a heartbeat, so the web UI can tell people whether anything is actually running the agents
     if (Date.now() - this.beatAt > 4000) { this.beatAt = Date.now(); try { this.marker(false); } catch { /* not fatal */ } }
     const cutoff = new Date(Date.now() - this.opts.debounceMs).toISOString();
@@ -476,7 +487,7 @@ export class Host {
     const nid = s.sdk_session_id;
     if (!nid) return;
     try {
-      const { file } = captureSession(s, this.profileDir(s), this.codexPaths.get(nid));
+      const { file } = this.records.captureSession(s, this.profileDir(s), this.codexPaths.get(nid));
       if (file) this.codexPaths.set(nid, file);
     } catch (e) { this.opts.log(`[S-${s.id}] could not update its record: ${(e as Error).message}`); }
   }
@@ -515,17 +526,17 @@ export class Host {
       else set({ model, account_id: acct?.id ?? null });
       note = `[Your session was moved from ${from} to ${to}. Your full history came with it.]`; mode = 'resume';
     } else {
-      const hist = history(s.id, nid);
+      const hist = this.records.history(s.id, nid);
       if (!hist.length) throw new Error(`the record holds no history for ${fromRt} session ${nid}`);
       if (toRt === 'claude') {
-        const { nid: fresh, entries } = toClaudeEntries(hist, { cwd: home, model });
-        appendClaude(s.id, fresh, entries);
+        const { nid: fresh, entries } = this.records.toClaudeEntries(hist, { cwd: home, model });
+        this.records.appendClaude(s.id, fresh, entries);
         set({ runtime: 'claude', model, account_id: acct?.id ?? null, sdk_session_id: fresh, usage_mark: null });
       } else set({ runtime: 'codex', model, account_id: acct?.id ?? null, sdk_session_id: null, usage_mark: null }, { seed: { from_nid: nid, mode: 'translated' } });
       note = `[Your session was moved from ${from} to ${to}. Your earlier history was carried over as text: past tool calls and results are written out, your earlier reasoning did not carry over, and your tools may be named differently now. Check the state of anything you were in the middle of before carrying on.]`;
       mode = 'translated';
     }
-    recordMark(s.id, { type: 'switch', mode, from: { runtime: fromRt, model: s.model, account: fromAcct?.name ?? null, nid }, to: { runtime: toRt, model, account: acct?.name ?? null }, by: p.by });
+    this.records.recordMark(s.id, { type: 'switch', mode, from: { runtime: fromRt, model: s.model, account: fromAcct?.name ?? null, nid }, to: { runtime: toRt, model, account: acct?.name ?? null }, by: p.by });
     h.emit({ type: 'session.switched', entity: ['session', s.id], actor: p.by, notify: h.managersOf(me).map(m => m.id).filter(id => id !== p.by),
       summary: `S-${s.id} (@${me.handle}) moved from ${from} to ${to}${mode === 'translated' ? ' (history translated)' : ''}` });
     this.transcript(s.id, `SWITCHED ${from} → ${to} (${mode})`);
@@ -568,8 +579,8 @@ export class Host {
   /** The session's transcript is diagnostics: a failed write must never change what happens to the session (T-33 review). */
   private transcript(sessionId: number, line: string) {
     try {
-      mkdirSync(join(DATA_DIR, 'logs'), { recursive: true });
-      appendFileSync(join(DATA_DIR, 'logs', `S-${sessionId}.log`), `[${now()}] ${line}\n`);
+      mkdirSync(this.h.context.logsDir, { recursive: true });
+      appendFileSync(join(this.h.context.logsDir, `S-${sessionId}.log`), `[${now()}] ${line}\n`);
     } catch { /* not fatal */ }
   }
 
@@ -607,6 +618,10 @@ export class Host {
   /** Run one turn of a session: deliver its pending prompt and let the agent work until it stops. */
   runTurn(sessionId: number): Promise<void> {
     if (this.stopping || this.running.has(sessionId)) return Promise.resolve();
+    if (hasProviderEntry(this.h)) {
+      const current = this.h.session(sessionId);
+      if (current.status !== 'queued' || current.active_prompt) return Promise.resolve();
+    }
     const task = this.doRunTurn(sessionId);
     this.tasks.add(task);
     void task.finally(() => this.tasks.delete(task)).catch(e => this.opts.log(`[host] turn failed: ${e}`));
@@ -616,7 +631,10 @@ export class Host {
   private async doRunTurn(sessionId: number): Promise<void> {
     const h = this.h;
     let aborted = false;
-    this.running.set(sessionId, { abort: () => { aborted = true; } });
+    const coordinated = hasProviderEntry(h), entryAbort = new AbortController();
+    const entryAttempt = Symbol('provider attempt');
+    if (coordinated) this.entryAttempts.set(sessionId, entryAttempt);
+    this.running.set(sessionId, { abort: () => { aborted = true; entryAbort.abort(); } });
     let s = h.session(sessionId);
     const me: Staff = h.staff(s.staff_id), tag = `[S-${sessionId} @${me.handle}]`;
     const given = s.prompt;   // as queued, before the starting points below are added (they are added again on a fresh start)
@@ -633,7 +651,7 @@ export class Host {
       ].filter(Boolean);
       if (lines.length) prompt += `\n\n[Starting points the harness found for this ticket. Read and ask before exploring from scratch.]\n${lines.join('\n')}`;
     }
-    const home = s.home_dir ?? join(DATA_DIR, 'homes', `S-${sessionId}-${me.handle}`);
+    const home = s.home_dir ?? join(this.h.context.homesDir, `S-${sessionId}-${me.handle}`);
     mkdirSync(home, { recursive: true });
     const startConvs: number[] = JSON.parse(s.prompt_convs || '[]');   // read before the UPDATE below clears it (s is re-read after)
     this.turnConvs.set(sessionId, new Set(startConvs));
@@ -644,6 +662,7 @@ export class Host {
         // Handover starts fresh natively, but inherits the source's execution settings before explicit target options apply.
         h.db.run('UPDATE sessions SET token=? WHERE id=?', randomBytes(24).toString('hex'), sessionId);
       } else {
+        // A disconnected/company-seeded session may already have a validated fixed execution tuple.
         const rt = s.account_id && s.runtime
           ? { account: h.account(s.account_id), model: s.model, provider: s.runtime }
           : h.runtimeFor(me, s.position_id ? h.position(s.position_id) : undefined);
@@ -692,14 +711,63 @@ export class Host {
       initialCarried = true;
     } else try {
       const turn: Turn = { s, me, prompt, home, account, tag };
-      out = aborted ? { error: 'aborted by host' } : await (s.runtime === 'codex' ? this.runCodex(turn) : this.runClaude(turn));
+      if (coordinated) {
+        // Retain the fully prepared input (including switch/start context), once.
+        h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs }), sessionId);
+        let result: EntryResult<Outcome>;
+        if (aborted || !account || !s.runtime || !s.model) result = { kind: 'denied', reason: 'Stopped or unresolved execution tuple' };
+        else result = await enterProviderTurn(h, {
+          company: h.context.id, companyHome: h.context.home, request: `S-${s.id}:turn-${s.turns + 1}`,
+          reason: 'turn', session: s.id, turn: s.turns + 1, account: account.id, runtime: s.runtime,
+          model: s.model, home, prompt, workdirs: this.writable(s),
+        }, { signal: entryAbort.signal, onLive: live => {
+          if (typeof live?.abort !== 'function' || (live.steer !== undefined && typeof live.steer !== 'function'))
+            throw Error('Invalid coordinated runtime control');
+          if (entryAbort.signal.aborted || this.entryAttempts.get(sessionId) !== entryAttempt) { live.abort(); return; }
+          this.running.set(sessionId, { abort: () => { aborted = true; entryAbort.abort(); live.abort(); },
+            steer: live.steer ? (...args) => this.entryAttempts.get(sessionId) === entryAttempt && !entryAbort.signal.aborted
+              ? live.steer!(...args) : Promise.resolve(false) : undefined });
+        } });
+        if (result.kind !== 'completed') {
+          await Promise.all(this.deliveries.get(sessionId) ?? []);
+          h.db.tx(() => {
+            if (result.kind === 'denied') {
+              const current = h.session(sessionId), queued = current.prompt;
+              const convs = [...new Set([...startConvs, ...JSON.parse(current.prompt_convs || '[]') as number[]])];
+              h.db.run(`UPDATE sessions SET status='queued', active_prompt=NULL, prompt=?, prompt_convs=?, error=?, updated_at=? WHERE id=?`,
+                [prompt, queued].filter(Boolean).join('\n\n'), JSON.stringify(convs), result.reason, now(), sessionId);
+              // No admission/runtime exposure: claims are replayable, not acknowledged.
+              h.db.run('UPDATE notices SET claimed_session=NULL WHERE claimed_session=?', sessionId);
+            } else {
+              // Unknown start remains running/active with claims intact. No automatic recovery/retry.
+              h.db.run('UPDATE sessions SET error=?, updated_at=? WHERE id=?', result.reason, now(), sessionId);
+            }
+          });
+          this.deliveries.delete(sessionId); this.turnConvs.delete(sessionId); this.running.delete(sessionId); this.entryAttempts.delete(sessionId);
+          return; // No turn ledger, count increment, acknowledgement or capacity release.
+        }
+        out = result.value; // Application result only; authority release is absent here.
+      } else out = aborted ? { error: 'aborted by host' } : await (s.runtime === 'codex' ? this.runCodex(turn) : this.runClaude(turn));
     } catch (e) {
+      if (coordinated) {
+        // Any failure after entering this boundary is uncertain, not a retry or acknowledgement.
+        try { h.db.run('UPDATE sessions SET error=?, updated_at=? WHERE id=?', 'Coordinated entry/bookkeeping uncertain', now(), sessionId); }
+        finally { this.deliveries.delete(sessionId); this.turnConvs.delete(sessionId); this.running.delete(sessionId); this.entryAttempts.delete(sessionId); }
+        return;
+      }
       out = { error: (e as Error).message };
     }
     // Complete claim-to-queue transfers before committing this turn's acknowledgements.
-    await Promise.all(this.deliveries.get(sessionId) ?? []);
+    try { await Promise.all(this.deliveries.get(sessionId) ?? []); }
+    catch (error) {
+      if (!coordinated) throw error;
+      try { h.db.run('UPDATE sessions SET error=?, updated_at=? WHERE id=?', 'Coordinated delivery handoff uncertain', now(), sessionId); }
+      finally { this.deliveries.delete(sessionId); this.turnConvs.delete(sessionId); this.running.delete(sessionId); this.entryAttempts.delete(sessionId); }
+      return; // Failed claim-to-queue transfer must not become acknowledgement.
+    }
     this.deliveries.delete(sessionId);
     this.running.delete(sessionId);
+    this.entryAttempts.delete(sessionId);
     // Detect a raw usage limit before shutdown replaces the runtime error.
     if (out.error && !out.limited && isLimitError(out.error)) out.limited = { reason: out.error.replace(/^.*?(you'?ve hit|usage limit|rate limit)/i, '$1').slice(0, 160) };
     const interruptedDuringStop = this.stopping && !!out.error;
@@ -846,7 +914,8 @@ export class Host {
       steer: async (text, urgent, asPrompt, convs) => { if (closed) return false; push(text, urgent ? 'now' : 'next', asPrompt, convs); return true; },
     });
 
-    const { env, error: envError } = accountEnv(account);
+    const accountEnvironment = accountEnv(account);
+    const env = this.h.context.childEnv(accountEnvironment.env), envError = accountEnvironment.error;
     let error = envError, totals: Totals | undefined;
     try {
       if (error) throw new Error(error);
@@ -867,7 +936,7 @@ export class Host {
           env,
           resume: s.sdk_session_id ?? undefined,
           // T-7: the harness's record is the transcript's durable copy: every entry is mirrored into it, and a resume is served from it
-          sessionStore: claudeStore(sessionId) as never,
+          sessionStore: this.records.claudeStore(sessionId) as never,
           abortController: ac,
           extraArgs: { 'replay-user-messages': null },
         },
@@ -875,7 +944,7 @@ export class Host {
       for await (const m of run) {
         if (m.type === 'system' && m.subtype === 'init') {
           h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', m.session_id, m.model ?? null, sessionId);   // record the model actually in use
-          if (m.session_id !== s.sdk_session_id) try { recordMark(sessionId, { type: 'segment', runtime: 'claude', nid: m.session_id, model: m.model ?? s.model }); } catch { /* bookkeeping */ }
+          if (m.session_id !== s.sdk_session_id) try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'claude', nid: m.session_id, model: m.model ?? s.model }); } catch { /* bookkeeping */ }
         }
         else if (m.type === 'user' && 'isReplay' in m && m.isReplay) { if (typeof m.message.content === 'string') { unread = Math.max(0, unread - 1); replayed.add(m.uuid); } }
         else if (m.type === 'rate_limit_event') {
@@ -924,15 +993,15 @@ export class Host {
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
   private async runCodex({ s, me, prompt, home, account, tag }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
-    const { env } = accountEnv(account);
+    const env = this.h.context.childEnv(accountEnv(account).env);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
-    Object.assign(env, { HARNESS_HOME: DATA_DIR, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
+    Object.assign(env, { HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
     // the sandbox cannot write the user's npm cache; give npm one inside the worker's home
     env.npm_config_cache ??= join(home, '.npm-cache');
     const srv = (this.backends.codex ?? (options => new CodexServer(options)))({ env, config: [
       `mcp_servers.harness.command=${toml(process.execPath)}`,
       `mcp_servers.harness.args=${toml(['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'])}`,
-      `mcp_servers.harness.env_vars=${toml(['HARNESS_HOME', 'HARNESS_SESSION', 'HARNESS_TOKEN'])}`,
+      `mcp_servers.harness.env_vars=${toml(['HARNESS_HOME', 'HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN'])}`,
       'mcp_servers.harness.default_tools_approval_mode="approve"',
       'mcp_servers.harness.startup_timeout_sec=60',
       // the sandbox that confines shell commands to the session's directories; on Windows the variant that needs no administrator setup
@@ -994,7 +1063,7 @@ export class Host {
         const t = (await srv.request('thread/start', common)).thread;
         threadId = t.id;
         h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', threadId, common.model ?? null, sessionId);
-        try { recordMark(sessionId, { type: 'segment', runtime: 'codex', nid: threadId, model: common.model ?? null }); } catch { /* bookkeeping */ }
+        try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'codex', nid: threadId, model: common.model ?? null }); } catch { /* bookkeeping */ }
         return t;
       };
       // T-7: history for a new thread, from the record. Responses API items, in batches.
@@ -1005,18 +1074,18 @@ export class Host {
         try { thread = (await srv.request('thread/resume', { threadId, excludeTurns: true, ...common })).thread; }
         catch (e) {
           // Codex no longer has the thread: carry on in a new one holding the recorded history
-          const lost = threadId, items = codexItems(sessionId, lost, { strip: true });
+          const lost = threadId, items = this.records.codexItems(sessionId, lost, { strip: true });
           if (!/not found|no rollout|unknown thread|does not exist|no such/i.test((e as Error).message) || !items.length) throw e;
           this.opts.log(`${tag} Codex no longer has thread ${lost}; restoring it from the record (${items.length} items)`);
           thread = await start();
           await inject(items);
-          recordMark(sessionId, { type: 'restore', from_nid: lost, items: items.length });
+          this.records.recordMark(sessionId, { type: 'restore', from_nid: lost, items: items.length });
         }
       } else {
         thread = await start();
         const seed = h.switchState(s).seed;
         if (seed) {
-          const items = seed.mode === 'raw' ? codexItems(sessionId, seed.from_nid, { strip: true, reasoning: false }) : toCodexItems(history(sessionId, seed.from_nid));
+          const items = seed.mode === 'raw' ? this.records.codexItems(sessionId, seed.from_nid, { strip: true, reasoning: false }) : this.records.toCodexItems(this.records.history(sessionId, seed.from_nid));
           await inject(items);
           h.setSwitchState(sessionId, { ...h.switchState(h.session(sessionId)), seed: undefined });
           this.transcript(sessionId, `SEEDED the new thread with ${items.length} item(s) of history (${seed.mode})`);
@@ -1085,9 +1154,9 @@ export class Host {
     if (Date.now() < this.compressDue) return;
     this.compressDue = Date.now() + 60 * 60_000;
     let n = 0, before = 0, after = 0;
-    for (const id of dormantRecords(RECORD_DORMANT_MS)) {
+    for (const id of this.records.dormantRecords(RECORD_DORMANT_MS)) {
       if (this.running.has(id)) continue;
-      try { const r = compressRecord(id); if (r) { n++; before += r.before; after += r.after; } }
+      try { const r = this.records.compressRecord(id); if (r) { n++; before += r.before; after += r.after; } }
       catch (e) { this.opts.log(`[S-${id}] could not compress its record: ${(e as Error).message}`); }
     }
     if (n) this.opts.log(`[host] compressed ${n} dormant session record(s): ${(before / 1e6).toFixed(1)} MB → ${(after / 1e6).toFixed(1)} MB`);

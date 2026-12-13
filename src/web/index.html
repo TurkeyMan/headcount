@@ -29,6 +29,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
 button:hover { border-color: var(--muted); } button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
 button.link { background: none; border: none; padding: 0; color: var(--accent); }
+.ticket-editor { width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
+.ticket-editor::backdrop { background: rgba(0,0,0,.4); }
+.ticket-editor label { margin-top: 12px; } .ticket-editor label input, .ticket-editor label select, .ticket-editor label textarea { display: block; margin-top: 4px; }
+.ticket-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.tk .item .item-edit { grid-column: 2; justify-self: start; font-size: 12px; }
 input, select, textarea { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; width: 100%; }
 textarea { resize: vertical; min-height: 70px; line-height: 1.45; } input[type=checkbox] { width: auto; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -162,6 +167,9 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
 .st.done { color: var(--good); border-color: var(--good); background: none; } .st.cancelled { text-decoration: line-through; background: none; } .st.backlog { border-style: dashed; background: none; }
 .st.high { color: var(--warn); border-color: var(--warn); background: none; } .st.urgent { color: #fff; background: var(--bad); border-color: var(--bad); }
 .tk { max-width: 900px; }
+.tk .command-result { min-width: 0; overflow-wrap: anywhere; }
+.tk .command-result img { display: block; max-width: 100%; height: auto; }
+.tk .command-result code { white-space: normal; overflow-wrap: anywhere; }
 .tk .id { font: 600 13px var(--mono); color: var(--muted); margin-right: 8px; } .tk .lbl { font-weight: 600; color: var(--accent); }
 .tk h1 { font-size: 19px; line-height: 1.3; margin: 2px 0 8px; overflow-wrap: anywhere; }
 .tk .meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); }
@@ -205,19 +213,38 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
   body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); } #side { border-right: none; border-bottom: 1px solid var(--line); max-height: 40vh; overflow: auto; }
   main { height: auto; min-height: 60vh; } .split { grid-template-columns: 1fr; } .split > .list { border-right: none; border-bottom: 1px solid var(--line); max-height: 34vh; } .grid2 { grid-template-columns: 1fr; }
 }
+/* T-77: the model shape carries state; frames and inset marks preserve non-colour cues. */
+.model.working, .model.queued { color: var(--good); }
+.model.stopped { color: #6c8fb5; }
+.model.held, .model.paused, .model.pausing, .model.needs_input { color: var(--warn); }
+.model.failed { color: var(--bad); }
+.model.working svg, .model.queued svg, .model.pausing svg { animation: model-pulse 1.2s ease-in-out infinite; }
+.model.needs_input svg { animation: model-nudge 2s ease-in-out infinite; }
+@keyframes model-pulse { 50% { opacity: .9; transform: scale(.9); } }
+@keyframes model-nudge { 0%, 80%, 100% { transform: none; } 90% { transform: scale(1.1); } }
+
+@media (prefers-reduced-motion: reduce) { .dot, .model svg { animation: none !important; } }
 </style>
+<link rel="stylesheet" href="/assets/shell.css">
+<link rel="stylesheet" href="/assets/attention.css">
+<link rel="stylesheet" href="/assets/personal-conversations.css">
+<link rel="stylesheet" href="/assets/message-panes.css">
+<link rel="stylesheet" href="/assets/tickets.css">
 </head>
 <body>
-<aside id="side">
-  <header>Harness<small id="whoami"></small></header>
-  <div id="hoststate"></div>
-  <nav id="nav"></nav>
-  <h2>Team</h2>
-  <div id="team"></div>
-  <div id="limits"></div>
-</aside>
 <main id="main"></main>
-<script>
+<link rel="stylesheet" href="/assets/projects.css">
+<script type="module">
+import { createManagementApplication } from "/assets/management-application.js";
+import { loadRoleAccess, renderRoleUnavailable, scopedRoleRuntimePicker } from "/assets/role-access.js";
+import { mountRoleCreate } from "/assets/role-create.js";
+import { mountProjects } from "/assets/projects.js";
+import { createCompanyBinding } from "/assets/company-binding.js";
+import { createTicketsView } from "/assets/tickets.js";
+import { createShell } from "/assets/shell.js";
+import { createAttentionBinding } from "/assets/attention-binding.js";
+import { installPersonalConversations } from "/assets/personal-conversations.js";
+import { installMessageWorkspace } from "/assets/message-workspace.js";
 'use strict';
 // ── helpers ──
 function el(tag, attrs, ...kids) {
@@ -230,10 +257,15 @@ function el(tag, attrs, ...kids) {
   return e;
 }
 async function api(path, body) {
-  const r = await fetch('/api/' + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : undefined); const j = await r.json();
+  if(companyBinding){if(body)throw Error('Scoped projections are read-only');return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).read(path,contextReadAbort.signal);}
+  const epoch=contextEpoch;
+  if(injectedContext===null)throw new Error('Company context unavailable');
+  const r = await fetch('/api/' + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {signal:contextReadAbort.signal}); const j = await r.json();
+  if(epoch!==contextEpoch)throw new Error('Obsolete company read');
   if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
 async function tool(name, args) {
+  if(companyBinding)return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).tool(name,args);
   const r = await fetch('/api/tool/' + name, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args || {}) });
   const j = await r.json(); if (!j.ok) throw new Error(j.error || r.statusText); return j.result;
 }
@@ -292,10 +324,11 @@ function cacheLine(s) {
 }
 const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : /^D-\d+$/.test(ref) ? '#/decisions' : ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref : '#/kb/' + ref.slice(3);
 /** Text with T-12, C-5, kb:slug and @handle turned into links. */
-function linkify(text) {
+function linkify(text, ticketRefs) {
   const frag = document.createDocumentFragment(); let last = 0;
   for (const m of String(text).matchAll(/\b(T-\d+|C-\d+|kb:[a-z0-9-]+)|(?<![\w.])@[a-z0-9][a-z0-9_-]*/g)) {
-    frag.append(text.slice(last, m.index), el('a', { href: hrefFor(m[0]) }, m[0])); last = m.index + m[0].length;
+    const ref = m[0], t = ticketRefs && !/\w/.test(text[m.index + ref.length] || '') && Object.hasOwn(ticketRefs, ref) ? ticketRefs[ref] : null;
+    frag.append(text.slice(last, m.index), el('a', { href: hrefFor(ref), title: t ? `${ref} ${t.title}` : null }, t && t.short ? `${ref} ${t.short}` : ref)); last = m.index + ref.length;
   }
   frag.append(text.slice(last)); return frag;
 }
@@ -314,13 +347,13 @@ function tickRefsIn(text) {
   frag.append(text.slice(last)); return frag;
 }
 /** Message text: markers "[image A-n: name]" become the image (T-22), the rest is linkified. */
-function richText(text) {
+function richText(text, ticketRefs) {
   const frag = document.createDocumentFragment(); let last = 0; text = String(text);
   for (const m of text.matchAll(/\[image A-(\d+): ([^\]\n]*)\]\n?/g)) {
-    frag.append(linkify(text.slice(last, m.index)), el('a', { href: '/api/attachment/' + m[1], target: '_blank', title: `A-${m[1]}: ${m[2]}` }, el('img', { class: 'att', src: '/api/attachment/' + m[1], alt: m[2], loading: 'lazy' })));
+    frag.append(linkify(text.slice(last, m.index), ticketRefs), el('a', { href: '/api/attachment/' + m[1], target: '_blank', title: `A-${m[1]}: ${m[2]}` }, el('img', { class: 'att', src: '/api/attachment/' + m[1], alt: m[2], loading: 'lazy' })));
     last = m.index + m[0].length;
   }
-  frag.append(linkify(text.slice(last))); return frag;
+  frag.append(linkify(text.slice(last), ticketRefs)); return frag;
 }
 /** Pending files live only for this page, under the same destination key as text drafts. */
 const chatDrafts = new Map(), draftViews = new Set();
@@ -385,11 +418,11 @@ function imageTray(box, key, dropOn) {
   };
 }
 /** Run an action from a form, showing the outcome beside its button. */
-function act(label, fn, cls = 'primary') {
+function act(label, fn, cls = 'primary', enabled = () => true) {
   const note = el('span'), btn = el('button', { class: cls, type: 'button', onclick: async () => {
     btn.disabled = true; note.className = 'muted'; note.textContent = '';
     try { const msg = await fn(); note.className = 'okmsg'; note.textContent = typeof msg === 'string' ? msg : 'Saved'; }
-    catch (e) { note.className = 'err'; note.textContent = e.message; } finally { btn.disabled = false; }
+    catch (e) { note.className = 'err'; note.textContent = e.message; } finally { btn.disabled = !enabled(); }
   } }, label);
   return [btn, note];
 }
@@ -398,6 +431,179 @@ const field = (label, control) => el('div', {}, el('label', {}, label), control)
 // ── state, sidebar, routing ──
 let S = { me: '', staff: [], unread: 0, retired: 0, decisions: [], accounts: [] }, viewTimer = null;
 const main = document.getElementById('main');
+const shell = createShell({ root: document.body, onNavigate: ({destination}) => {
+  if (messageWorkspace && location.hash===destination) route(); else location.hash=destination;
+} });
+let messageWorkspace,companyBinding,managementApplication,managementOutcomeHost;
+let injectedContext, contextEpoch=0, routeEpoch=0, contextReadAbort=new AbortController();
+let personalIndexHost, attentionIndex, attentionHost;
+let ticketView, ticketSidebar, ticketDetail;
+let attentionCounts={requests:null,unreadAlerts:null};
+// Separate released company follow-on; uncalled at ordinary startup.
+function configureCompanyManagement(options) {
+  if(options.application&&managementApplication&&options.application!==managementApplication)throw Error('Cannot replace the app-owned outcome ledger');
+  managementApplication ||= options.application || createManagementApplication({request:options.request,state:options.state});
+  if(options.request&&!managementApplication.acceptsRequest(options.request))throw Error('Cannot replace the trusted credential request');
+  if(options.state&&options.state!==managementApplication.state)throw Error('App-owned state must survive binding replacement');
+  companyBinding?.roleCreate?.setContext(null);companyBinding?.roleCreate?.setVisible(false);
+  companyBinding?.dispose();companyBinding?.projects?.dispose();companyBinding?.projectsHost?.remove();companyBinding?.projectsSidebar?.remove();
+  shell.setViewAvailable('projects',false);
+  let binding;
+  binding=managementApplication.bind({...options,selectorHost:shell.companyHost,
+    onContext:company=>{
+      setInjectedContext(null);
+      if(!company)return;
+      const scope=binding.scope({kind:'management',id:'state'});
+      void scope.read('state',contextReadAbort.signal).then(state=>{
+        if(companyBinding!==binding||!binding.isCurrent(scope.origin))return;
+        S=state;setInjectedContext(company);binding.attachSelector();
+      }).catch(error=>{if(companyBinding===binding&&binding.isCurrent(scope.origin))options.onError?.(error);});
+    }});
+  companyBinding=binding;binding.application=managementApplication;
+  binding.createRoleHint=options.createRoleHint===true;
+  if(binding.createRoleHint){
+    managementApplication.roleCreateHost ||= el('section',{hidden:true,class:'role-create-view'});
+    managementApplication.roleCreate ||= mountRoleCreate({host:managementApplication.roleCreateHost,
+      scope:(destination,options)=>companyBinding.scope(destination,options),
+      recoverySource:managementApplication.recovery,observations:managementApplication.tools.observations,
+      canShow:()=>companyBinding?.createRoleHint===true});
+    binding.roleCreate=managementApplication.roleCreate;binding.roleCreateHost=managementApplication.roleCreateHost;
+  }
+
+  if(!managementOutcomeHost){managementOutcomeHost=el('section',{class:'management-outcomes'});shell.viewHost.parentElement.append(managementOutcomeHost);}
+  managementApplication.mountOutcomes(managementOutcomeHost);
+  if(options.readPaths.includes('projects')) {
+    binding.projectsHost=el('section',{hidden:true});binding.projectsSidebar=el('section');
+    binding.projects=mountProjects({host:binding.projectsHost,sidebarHost:binding.projectsSidebar,
+      scope:(destination,options)=>binding.scope(destination,options),recoverySource:managementApplication.recovery,observations:managementApplication.tools.observations});
+    shell.setViewAvailable('projects',true);
+  }
+  return binding;
+}
+function managementCalls(destination) {
+  if(!companyBinding)return {api,tool};
+  const scope=companyBinding.scope(destination);
+  return {api:path=>scope.read(path,contextReadAbort.signal),tool:scope.tool,origin:scope.origin};
+}
+
+// D36: only an explicitly injected identity/transport may use these hooks.
+function configureAttentionIndex(options) {
+  if(injectedContext&&options.context?.id!==injectedContext.id)throw new Error('Attention context must match injected company');
+  attentionIndex?.dispose();attentionHost?.remove();attentionCounts={requests:null,unreadAlerts:null};
+  attentionHost=el('section',{hidden:true});shell.viewHost.append(attentionHost);
+  let binding;
+  binding=createAttentionBinding({...options,host:attentionHost,context:{...options.context,activationEpoch:contextEpoch},
+    onCounts:counts=>{if(binding&&attentionIndex===binding){attentionCounts=counts;renderSide();options.onCounts?.(counts);}},
+    isCurrent:origin=>attentionIndex===binding&&injectedContext?.id===origin?.id&&origin.activationEpoch===contextEpoch
+  });
+  const dispose=binding.dispose;
+  binding.dispose=()=>{dispose();if(attentionIndex===binding){attentionIndex=null;attentionCounts={requests:null,unreadAlerts:null};renderSide();}};
+  attentionIndex=binding;
+  if(injectedContext?.id===options.context?.id)void binding.resumeCounts();
+  renderSide();return binding;
+}
+/** Synchronous presentation invalidation. Origin draft/outcome stores are never cleared. */
+function setInjectedContext(next) {
+  if(next!=null&&(typeof next.id!=='string'||!next.id))throw new Error('Valid explicit company required');
+  invalidateKb();
+  injectedContext=null;contextEpoch++;routeEpoch++;contextReadAbort.abort();contextReadAbort=new AbortController();clearInterval(viewTimer);
+  personalConversationIndex?.suspend();attentionIndex?.suspend();companyBinding?.projects?.setContext(null);companyBinding?.roleCreate?.setContext(null);
+  ticketView?.suspend();ticketSidebar?.replaceChildren();ticketDetail?.replaceChildren();
+  shell.viewHost.hidden=true;
+  messageWorkspace?.setContext(null);attentionIndex?.setContext(null);
+  // Epoch invalidation precedes native close: queued close handlers cannot restore old focus, including ABA.
+  personDetails?.dialog.close();modelDialog?.close();
+  for(const dialog of document.querySelectorAll('dialog.ticket-editor[open],dialog.code-ref-dialog[open]')){dialog.close();dialog.remove();}
+  closeWait();closeMenu();
+  shell.clearContext();main.replaceChildren();main.hidden=false;
+  attentionHost && (attentionHost.hidden=true);
+  const neutral=el('p',{class:'empty',tabindex:-1},'No company selected');
+  shell.viewHost.replaceChildren(neutral);
+  messageWorkspace?.setVisible(false);shell.viewHost.hidden=false;
+  neutral.focus();
+  if(next==null)return;
+  const company=Object.freeze({...next});
+  // Counts may emit synchronously; keep presentation unavailable until hosts are reattached.
+  personalConversationIndex?.setContext(company);companyBinding?.projects?.setContext(company);companyBinding?.roleCreate?.setContext(company);
+  attentionIndex?.setContext(Object.freeze({...company,activationEpoch:contextEpoch}));messageWorkspace?.setContext(company);
+  // Explicit injected company only; no ordinary-startup identity is inferred.
+  ticketView?.setContext(Object.freeze({...company,companyId:company.id}));
+  if(ticketView && parts()[0]==='tickets') {
+    const restored=ticketView.snapshot();
+    history.replaceState(null,'',`#/tickets/${restored.ticketId || ''}${restored.includeClosed?'/all':''}`);
+  }
+  shell.viewHost.replaceChildren(main,...(attentionHost?[attentionHost]:[]),...(companyBinding?.projectsHost?[companyBinding.projectsHost]:[]),...(companyBinding?.roleCreateHost?[companyBinding.roleCreateHost]:[]));
+  shell.setSidebar('team',teamContext);
+  if(personalIndexHost)shell.setSidebar('conversations',personalIndexHost);
+  if(companyBinding?.projectsSidebar)shell.setSidebar('projects',companyBinding.projectsSidebar);
+  injectedContext=company;
+  void attentionIndex?.resumeCounts();
+  return route();
+}
+// Explicit caller injection only (D-36). Ordinary single-home startup is unchanged.
+function renderTranscriptMessage(item, destination, response = {}) {
+  return el('div', { class: 'msg' }, el('div', { class: 'who' }, item.author || item.kind),
+    el('div', { class: 'text' }, destination.view === 'session' ? linkify(item.text ?? '') : richText(item.body ?? '', response.ticket_refs)));
+}
+// Optional explicit adapter installation only (D36); never called at ordinary startup.
+function configureTickets({context,api,tool,reportOutcome}) {
+  if(typeof context?.companyId!=='string'||!context.companyId ||
+      [api,tool,reportOutcome].some(value=>typeof value!=='function'))throw new Error('Explicit ticket context and bound adapters required');
+  if(injectedContext && injectedContext.id!==context.companyId)throw new Error('Ticket context must match injected company');
+  ticketView?.dispose();
+  ticketSidebar=el('div',{});ticketDetail=el('div',{class:'detail'});
+  const view=createTicketsView({sidebarHost:ticketSidebar,detailHost:ticketDetail,context,api,tool,reportOutcome,
+    onNavigate:({ticketId,includeClosed},origin)=>{
+      if(ticketView!==view || injectedContext===null || (injectedContext && injectedContext.id!==origin.companyId))return;
+      const hash=`#/tickets/${ticketId || ''}${includeClosed?'/all':''}`;
+      if(location.hash!==hash)location.hash=hash;
+      shell.closeDrawer();
+    }});
+  ticketView=view;view.suspend();
+  if(injectedContext!==null && parts()[0]==='tickets')void route();
+  return view;
+}
+function configureMessageWorkspace(options) {
+  if(typeof options.company?.id!=='string'||!options.company.id)throw new Error('Valid initial company required; defer installation');
+  messageWorkspace?.dispose();
+  messageWorkspace = installMessageWorkspace({shell,renderMessage:renderTranscriptMessage,...options});
+  return messageWorkspace;
+}
+let personalConversationIndex;
+function configurePersonalConversationIndex({ context, adapter, openConversation }) {
+  personalConversationIndex?.dispose();
+  personalConversationIndex = installPersonalConversations({ shell, context, adapter,
+    openConversation: (destination,origin) => {
+      const result=openConversation(destination,origin);
+      if (result!==false) shell.closeDrawer();
+      return result;
+    } });
+  personalIndexHost=shell.sidebarHost.querySelector('.personal-conversations').parentElement;
+  if (parts()[0] !== 'conversations') personalConversationIndex.suspend();
+  return personalConversationIndex;
+}
+
+shell.viewHost.append(main);
+const teamContext = el('div', {class:'team-context'});
+const peopleSearch = el('input', {class:'team-search', type:'search', placeholder:'Find a person…', 'aria-label':'Find a person', oninput: filterPeople});
+const team = el('div', {id:'team'});
+team.addEventListener('click',e=>{
+  const link=e.target.closest('.person-name');
+  // A closed pane must reopen even when the selected person's URL did not change.
+  if (messageWorkspace && link?.hash===location.hash) { e.preventDefault(); route(); }
+});
+const limits = el('div', {id:'limits'});
+const hoststate = el('div', {id:'hoststate'});
+teamContext.append(peopleSearch, hoststate, team, limits);
+shell.setSidebar('team',teamContext);
+// Company registry/project ownership is not inferred by this current-home renderer.
+// The approved T-88/T-92 adapter mounts into shell.companyHost/projectHost.
+let personDetails = null;
+function filterPeople() {
+  const query = peopleSearch.value.trim().toLowerCase();
+  for (const row of team.querySelectorAll('.person')) row.hidden = !!query && !row.dataset.search.includes(query);
+}
+
 const STATE_LABEL = { retired: 'finished', held: 'waiting for limit', working: 'working', queued: 'starting', needs_input: 'needs input', stopped: 'stopped', sleeping: 'asleep', failed: 'failed', human: 'human', paused: 'paused', pausing: 'pausing' };
 const STATE_HELP = { retired: 'Retired worker: a direct message, human or manager mention, or follow-up assignment starts a fresh session', paused: 'Paused by a person: nothing of theirs runs and notices wait until they are resumed', pausing: 'Paused: finishing the turn in progress, then waits until resumed', held: 'Paused: its account reached a usage limit. Resumes by itself when the limit resets', working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
 function ago(at) { if (!at) return ''; const m = Math.round((Date.now() - Date.parse(at)) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; }
@@ -419,9 +625,9 @@ function sideChat(r) {
     if (asked !== request || route !== location.hash || !msgs.isConnected) return;
     // The request itself is first only while the bounded window still includes it.
     const rest = c.total_messages > c.messages.length ? c.messages : c.messages.slice(1);
-    const next = JSON.stringify(rest);
+    const next = JSON.stringify([rest, c.ticket_refs || {}]);
     if (next === snapshot) return; snapshot = next;
-    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, richText(m.body)))));
+    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, richText(m.body, c.ticket_refs)))));
     if (!rest.length) msgs.append(el('div', { class: 'muted' }, 'No questions yet.'));
   };
   const draftKey = 'conv:' + r.side_chat;
@@ -480,44 +686,66 @@ const sendsOnEnter = e => e.key === 'Enter' && !e.shiftKey && !e.isComposing && 
 
 function renderSide() {
   const [section, id] = parts();
-  document.getElementById('whoami').textContent = 'signed in as @' + S.me;
-  document.getElementById('hoststate').replaceChildren(S.host === false ? el('div', { class: 'offline', title: 'This page only shows and records. Agents run when the host process is running: start the harness with `harness serve`.' },
-    el('strong', {}, 'Agents are not running. '), `Messages are recorded${S.waiting_on_host ? `; ${S.waiting_on_host} waiting to be delivered` : ''}. Start the harness with `, el('code', {}, 'harness serve'), '.') : '');
-  if (S.host && S.can_restart) document.getElementById('hoststate').append(el('button', { onclick: async () => {
-    try {
-      const plan = await tool('host_restart', { dry_run: true });
-      const list = plan.interrupted.map(s => 'S-' + s.id + ' @' + s.handle).join(', ') || 'none';
-      if (!confirm('Restart the host? Active turns: ' + list + '. Queued sessions: ' + plan.queued.length + '. Active work will resume.')) return;
-      await tool('host_restart', { dry_run: false });
-    } catch (e) { alert(e.message); }
-  } }, 'Restart host'));
-  const link = (hash, label, extra) => el('a', { href: '#/' + hash, class: section === hash ? 'on' : '' }, label, extra);
-  document.getElementById('nav').replaceChildren(...[
-    link('inbox', 'Inbox', S.unread ? el('span', { class: 'badge' }, S.unread) : null), link('conversations', 'Conversations'),
-    S.decisions.length ? link('decisions', el('span', { class: 'ask' }, S.decisions.some(d => d.kind === 'assistance') ? 'Needs you' : 'Decisions needed'), el('span', { class: 'badge', style: 'background:var(--warn);color:#fff' }, S.decisions.length)) : null,
-    link('tickets', 'Tickets'), link('kb', 'Knowledge base'), link('roles', 'Roles'), link('accounts', 'Accounts'),
-    link('stoppages', 'Stoppages', S.stopped ? el('span', { class: 'badge', style: 'background:var(--warn);color:#fff', title: 'Blocked tickets and agents silent after a nudge' }, S.stopped) : null)].filter(Boolean));
+  if (injectedContext===null) {
+    shell.identity.textContent = '';
+    shell.update({view:'none',title:'Select company',attentionCount:null,unreadCount:null,unreadAlerts:null});
+    return;
+  }
+  shell.identity.textContent = '@' + S.me;
+  shell.update({ view: section==='create-role'?'roles':section || 'team', title: {team:'Messages',conversations:'Messages',kb:'Find',decisions:'Attention',projects:'Projects','create-role':'Create role'}[section] || section,
+    destination: location.hash, attentionCount: injectedContext!==undefined ? attentionCounts.requests : S.decisions.length, unreadCount: injectedContext!==undefined ? null : S.unread, unreadAlerts: injectedContext!==undefined ? attentionCounts.unreadAlerts : S.unread });
+  hoststate.replaceChildren(S.host==null?el('div',{class:'muted'},'Host state unavailable.'):S.host === false ? el('div', {class:'offline'}, el('strong',{},'Agents are not running. '),'Messages are recorded; waiting for the host.') : '');
+  if (injectedContext===undefined && S.host && S.can_restart) {
+    const restartEpoch=contextEpoch;
+    const currentRestart=()=>injectedContext===undefined && contextEpoch===restartEpoch;
+    hoststate.append(el('button', {onclick:async()=>{
+      if(!currentRestart())return;
+      try {
+        const plan=await tool('host_restart',{dry_run:true});
+        if(!currentRestart())return;
+        const list=plan.interrupted.map(s=>'S-'+s.id+' @'+s.handle).join(', ')||'none';
+        if(!confirm('Restart the host? Active turns: '+list+'. Queued sessions: '+plan.queued.length+'. Active work will resume.'))return;
+        if(!currentRestart())return;
+        await tool('host_restart',{dry_run:false});
+      } catch(error) {if(currentRestart())alert(error.message);}
+    }},'Restart host'));
+  }
   document.getElementById('limits').replaceChildren(el('a', { href: '#/accounts' }, el('h2', { style: 'margin:4px 0 0' }, 'Usage limits'),
-    S.accounts.map(a => [el('div', { class: 'acct' }, el('span', {}, a.name), el('span', { class: 'muted', style: 'font-weight:400' }, a.provider)),
+    Array.isArray(S.accounts)?S.accounts.map(a => [el('div', { class: 'acct' }, el('span', {}, a.name), el('span', { class: 'muted', style: 'font-weight:400' }, a.provider)),
       a.paused_until ? el('div', { class: 'err', style: 'font-size:12px;margin:2px 0', title: a.paused_reason || '' }, `Paused until ${new Date(a.paused_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}: ${a.paused_reason || 'usage limit reached'}`) : null,
-      a.ok === null ? el('div', { class: 'muted', style: 'font-size:12px' }, 'not checked yet') : a.ok ? (a.windows.length ? a.windows.map(meter) : el('div', { class: 'muted', style: 'font-size:12px' }, 'no plan limits')) : el('div', { class: 'err', style: 'font-size:12px;margin:0' }, a.error || 'unavailable')])));
-  document.getElementById('team').replaceChildren(...teamTree(section === 'team' ? id : null));
+      a.ok === null ? el('div', { class: 'muted', style: 'font-size:12px' }, 'not checked yet') : a.ok ? (a.windows.length ? a.windows.map(meter) : el('div', { class: 'muted', style: 'font-size:12px' }, 'no plan limits')) : el('div', { class: 'err', style: 'font-size:12px;margin:0' }, a.error || 'unavailable')]):el('div',{class:'muted'},'Account usage unavailable.')));
+  const focused = team.contains(document.activeElement) ? document.activeElement : null;
+  const focusedHandle = focused?.closest('.person')?.dataset.handle;
+  const focusedClass = ['person-name','row-info','row-ref','more','wait'].find(c=>focused?.classList.contains(c));
+  const scroll = team.scrollTop;
+  team.replaceChildren(...teamTree(section === 'team' ? id : null));
+  team.scrollTop = scroll;
+  filterPeople();
+  if (focusedHandle && focusedClass) [...team.querySelectorAll('.person')].find(n=>n.dataset.handle===focusedHandle)?.querySelector('.'+focusedClass)?.focus({preventScroll:true});
   refreshWait();
+  refreshPersonDetails();
 }
 /** The team list as the position tree (same walk as org_chart): each person under the position above theirs.
  *  Worker pools get a heading with their live workers beneath; someone in several positions appears in each;
  *  people without a seat are grouped at the end. */
 function teamTree(selected) {
-  const pad = depth => `padding-left:${16 + depth * 16}px`;
-  const person = (p, depth, label) => el('a', { class: 'person' + (p.kind === 'agent' ? ' agent' : '') + (selected === p.handle ? ' on' : ''), href: '#/team/' + p.handle, style: pad(depth), title: STATE_HELP[p.state] + (p.kind === 'agent' && p.since ? ' · last active ' + ago(p.since) : '') + (waits(p) ? ' · ' + waitSummary(p) : '') },
-    waits(p) ? waitIcon(p, 16 + depth * 16 - 15) : null,
-    p.kind === 'agent' ? modelIcon(p.model) : null,
-    el('span', { class: 'dot ' + p.state }),
-    el('span', {}, tickRefsIn((p.display || p.name) + (p.handle === S.me ? ' (you)' : '')),
-      el('div', { class: 'sub' }, p.state === 'needs_input' ? el('span', { class: 'ask' }, 'needs input · ') : null,
-        p.status === 'paused' ? el('span', { class: 'pausedtag' }, STATE_LABEL[p.state] + ' · ') : null,
-        p.status === 'retired' ? ['last active ', p.since ? ago(p.since) : 'unknown', ' · '] : null, label || (p.ticket ? null : 'worker'), label && p.ticket ? ' · ' : null, p.ticket ? ticketRef(p.ticket, p.ticket_label, p.ticket_title, true) : null)),
-    p.kind === 'agent' && p.handle !== S.me && p.status !== 'retired' ? moreButton(p) : null);
+  const pad = depth => `--depth:${Math.min(depth, 3)}`;
+  const person = (p, depth, label) => {
+    const fullName = p.display || p.name || p.handle;
+    // Legacy generated worker labels repeat their ticket reference; custom names stay literal.
+    const generated = !p.name_custom && /^.+? · T-\d+ (.+?)( \(#\d+\))?$/.exec(fullName);
+    const name = generated ? generated[1] + (generated[2] || '') : fullName;
+    const status = ['needs_input','failed','paused','pausing','held'].includes(p.state) ? STATE_LABEL[p.state] : '';
+    return el('div', {class:'person' + (p.kind === 'agent' ? ' agent' : '') + (selected === p.handle ? ' on' : ''), style:pad(depth),
+      'data-handle':p.handle, 'data-search':[name,p.display,p.handle,label,p.ticket,p.ticket_label].filter(Boolean).join(' ').toLowerCase()},
+      p.kind === 'agent' ? modelIcon(p.model,p.state) : el('span',{class:'dot '+p.state, role:'img','aria-label':STATE_LABEL[p.state] || p.state}),
+      el('a', {class:'person-name', href:'#/team/'+p.handle, title:name+' · @'+p.handle},name,p.handle === S.me ? ' (you)' : ''),
+      status ? el('span',{class:'row-state '+p.state},status) : null,
+      p.ticket ? el('a',{class:'row-ref',href:'#/tickets/'+p.ticket,title:[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')},p.ticket) : null,
+      waits(p) ? waitIcon(p,0) : null,
+      el('button',{class:'row-info',type:'button','aria-label':'Details for @'+p.handle, onclick:e=>openPersonDetails(p.handle,e.currentTarget)},'ⓘ'),
+      p.kind === 'agent' && p.handle !== S.me && p.status !== 'retired' ? moreButton(p) : null);
+  };
   const heading = (pos, depth, vacant) => el('a', { class: 'orgpos' + (vacant ? ' vacant' : ''), href: '#/roles/' + pos.slug, style: pad(depth), title: pos.kind === 'worker' ? 'Worker pool: temporary workers are spawned into it per ticket' : 'Vacant position' },
     pos.title + (pos.kind === 'worker' ? ' pool' : '') + (vacant ? ' · vacant' : ''));
   const active = S.staff.filter(s => s.status !== 'retired');
@@ -544,8 +772,58 @@ function teamTree(selected) {
   }
   return out;
 }
+function personDetailContent(p) {
+  const pair = (name,value) => [el('dt',{},name),el('dd',{},value || 'Unknown')];
+  return el('dl',{},pair('Handle','@'+p.handle),pair('Name',p.name || p.display),
+    pair('Position',(p.positions || []).map(x=>x.title).join(', ')),
+    pair('State',(STATE_LABEL[p.state] || p.state) + ' · ' + (STATE_HELP[p.state] || 'Status not reported')),
+    pair('Model',p.model?.name ? p.model.name + (p.model.source === 'default' ? ' (default for next session)' : '') : 'Not reported'),
+    pair('Task',p.ticket ? el('a',{href:'#/tickets/'+p.ticket},[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')) : 'No current task'),
+    pair('Last active',p.since ? ago(p.since) : 'Unknown'),pair('Waiting',waitSummary(p) || 'No recorded wait'));
+}
+function refreshPersonDetails() {
+  if (!personDetails) return;
+  const p = S.staff.find(p=>p.handle === personDetails.handle);
+  if (!p) { personDetails.dialog.close(); return; }
+  // Content only: polling never replaces the focused Close button.
+  const signature=JSON.stringify([p.name,p.display,p.positions,p.state,p.model,p.ticket,p.ticket_label,p.ticket_title,ago(p.since),p.waiting,p.rest]);
+  if (personDetails.signature===signature) return;
+  personDetails.signature=signature;
+  const active=personDetails.content.contains(document.activeElement) ? document.activeElement : null;
+  const href=active?.getAttribute('href');
+  personDetails.content.replaceChildren(personDetailContent(p));
+  if (active) ([...personDetails.content.querySelectorAll('a[href]')].find(a=>a.getAttribute('href')===href) || personDetails.dialog.querySelector('button'))?.focus();
+}
+function openPersonDetails(handle,trigger) {
+  personDetails?.dialog.close();
+  const epochAtOpen=contextEpoch;
+  const content=el('div'), dialog=el('dialog',{class:'person-details','aria-labelledby':'person-detail-title',tabindex:-1});
+  const close=el('button',{type:'button',onclick:()=>dialog.close()},'Close');
+  dialog.append(el('header',{},el('strong',{id:'person-detail-title'},'Person details'),close),content);
+  const cycle = e => {
+    if (!dialog.open || e.key !== 'Tab') return;
+    const targets=[...dialog.querySelectorAll('a[href],button,input,select,textarea,[tabindex="0"]')]
+      .filter(n=>!n.disabled && !n.closest('[hidden]') && n.getClientRects().length);
+    const first=targets[0], last=targets.at(-1), active=document.activeElement;
+    if (!first) { e.preventDefault(); dialog.focus(); }
+    else if (!dialog.contains(active) || e.shiftKey && active===first) { e.preventDefault(); (e.shiftKey?last:first).focus(); }
+    else if (!e.shiftKey && active===last) { e.preventDefault(); first.focus(); }
+  };
+  document.addEventListener('keydown',cycle,true);
+  const closed=()=>{
+    document.removeEventListener('keydown',cycle,true);
+    dialog.remove(); if (personDetails?.dialog === dialog) personDetails=null;
+    if (epochAtOpen!==contextEpoch) return;
+    const row=[...team.querySelectorAll('.person')].find(n=>n.dataset.handle===handle);
+    (trigger.isConnected ? trigger : row?.querySelector('.row-info'))?.focus();
+  };
+  dialog.addEventListener('close',closed,{once:true}); document.body.append(dialog);
+  personDetails={handle,content,dialog}; refreshPersonDetails(); dialog.showModal(); close.focus();
+}
+addEventListener('hashchange',()=>personDetails?.dialog.close());
+
 // T-58: shared stroke weight and currentColor keep the model marks consistent with either theme.
-function modelIcon(model) {
+function modelIcon(model, state) {
   const name = model?.name, runtime = model?.runtime;
   const family = runtime === 'codex' ? /(?:^|-)(astra|sol|terra|luna)(?:-|$)/i.exec(name || '')?.[1]?.toLowerCase()
     : runtime === 'claude' ? /(?:^|-)(fable|opus|sonnet|haiku)(?:-|$)/i.exec(name || '')?.[1]?.toLowerCase() : null;
@@ -559,10 +837,21 @@ function modelIcon(model) {
     sonnet: 'M3 13l2-5 7-6 2 2-6 7-5 2ZM5 8l3 3M2 15l5-5',
     haiku: 'M4 4h8M2 8h12M4 12h8',
   };
-  const title = name ? `${name}${model.source === 'default' ? ' (default for next session)' : ''}`
+  const modelTitle = name ? `${name}${model.source === 'default' ? ' (default for next session)' : ''}`
     : model?.source === 'session' ? 'Model not reported yet' : 'Model default not known';
-  const icon = el('span', { class: 'model', role: 'img', title, 'aria-label': title });
-  icon.innerHTML = `<svg viewBox="0 0 16 16" width="${family === 'luna' || family === 'haiku' ? 14 : 16}" height="16" aria-hidden="true"><path d="${paths[family] || 'M8 2l6 6-6 6-6-6ZM8 6v3M8 11v.1'}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  const label = STATE_LABEL[state] || 'unknown status', title = `${modelTitle} · ${label}. ${STATE_HELP[state] || 'Status not reported'}`;
+  const icon = el('span', { class: 'model ' + (STATE_LABEL[state] ? state : 'unknown'), role: 'img', title, 'aria-label': title });
+  const frame = state === 'queued' ? '<circle cx="10" cy="10" r="9" stroke-dasharray="2 2"/>'
+    : state === 'held' ? '<circle cx="10" cy="10" r="9"/>'
+    : state === 'sleeping' ? '<circle cx="10" cy="10" r="9" stroke-dasharray=".5 2.5"/>'
+    : state === 'retired' ? '<path d="M1 15v4h18v-4"/>'
+    : state === 'failed' ? '<rect x="1" y="1" width="18" height="18" rx="1"/>' : '';
+  const badge = state === 'paused' || state === 'pausing' ? 'M14 12v6M18 12v6'
+    : state === 'failed' ? 'M13 13l5 5M18 13l-5 5'
+    : state === 'retired' ? 'M12 15l2 2 4-5'
+    : state === 'needs_input' ? 'M13 13c0-3 5-3 5 0 0 2-2.5 1.5-2.5 3M15.5 18v.1' : '';
+  const size = state === 'needs_input' || state === 'retired' ? 22 : 20;
+  icon.innerHTML = `<svg viewBox="0 0 20 20" width="${size}" height="${size}" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><g class="model-state-frame">${frame}</g><path class="model-mark" transform="translate(2 2)" d="${paths[family] || 'M8 2l6 6-6 6-6-6ZM8 6v3M8 11v.1'}"/>${badge ? `<rect x="11" y="11" width="9" height="9" rx="2" fill="var(--panel)" stroke="none"/><path class="model-state-mark" d="${badge}" stroke-width="${state === 'retired' ? 2.2 : 1.6}"/>` : ''}</svg>`;
   return icon;
 }
 /** T-49: who an idle agent is waiting on (`staff[].waiting`, derived server side). An icon in the row's left padding;
@@ -663,17 +952,44 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && menuFor) c
 addEventListener('hashchange', closeMenu);
 addEventListener('resize', closeMenu);
 document.getElementById('side')?.addEventListener('scroll', closeMenu);
-async function refresh() { S = await api('state'); renderSide(); }
+async function refresh() { if(injectedContext===null)return;const state=await api('state');S=state;renderSide(); }
 
 async function route() {
-  kbEpoch++;
-  kbActive?.dispose(); kbActive = null;
-  const kbRenderEpoch = kbEpoch;
+  const epoch=contextEpoch,sequence=++routeEpoch;
+  invalidateKb();
+  const kbRenderEpoch=kbEpoch;
+  if(injectedContext===null)return;
   if (modelDialog && location.hash !== modelDialogHash) modelDialog.close();
   clearInterval(viewTimer);
   const [section, id, tab] = parts();
+  if(section!=='tickets')ticketView?.suspend();
+  if (personalConversationIndex) {
+    if (section === 'conversations') personalConversationIndex.resume(); else personalConversationIndex.suspend();
+  }
   renderSide();
+  companyBinding?.projects?.setVisible(section==='projects');
+  companyBinding?.roleCreate?.setVisible(section==='create-role');
+  if(section==='projects'&&companyBinding?.projects)main.hidden=true;
+  else if(main.hidden)main.hidden=false;
+  if(attentionIndex){
+    const active=section==='decisions';attentionHost.hidden=!active;main.hidden=active;
+    if(active){personalConversationIndex?.suspend();messageWorkspace?.setVisible(false);attentionIndex.resume();return;}
+    attentionIndex.suspend();
+  }
   try {
+    if(section==='create-role'){
+      if(!companyBinding?.roleCreate||!companyBinding.createRoleHint)throw Error('Role creation unavailable');
+      messageWorkspace?.setVisible(false);main.hidden=true;return;
+    }
+    if(section==='projects'&&companyBinding?.projects){messageWorkspace?.setVisible(false);main.hidden=true;return;}
+    if (messageWorkspace) {
+      const messages = section === 'team' && (!tab || tab === 'chat') || section === 'conversations' && id !== 'new';
+      messageWorkspace.setVisible(messages);
+      if (messages) {
+        if (id) messageWorkspace.openDestination(section === 'team' ? {kind:'worker',id,view:'chat'} : {kind:'conversation',id});
+        return;
+      }
+    }
     if (section === 'team' && id) await viewStaff(id, tab);
     else if (section === 'conversations') await viewConversations(id);
     else if (section === 'tickets') await viewTickets(id);
@@ -686,7 +1002,7 @@ async function route() {
     else if (section === 'stoppages') await viewStoppages();
     // the landing view replaces the bare entry rather than adding one, so Back from it leaves the app instead of bouncing here again
     else location.replace('#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me));
-  } catch (e) { if (section === 'kb' && kbRenderEpoch !== kbEpoch) return; main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
+  } catch (e) { if(epoch===contextEpoch&&sequence===routeEpoch&&(section!=='kb'||kbRenderEpoch===kbEpoch))main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
 }
 
 // ── transcript pane shared by DMs and conversations ──
@@ -704,12 +1020,12 @@ function chatPane(convId, send, draftKey, onConv) {
     if (asked !== request || destination !== (draft.convId || convId) || route !== location.hash || !node.isConnected) return;
     if (onConv) onConv(c); // membership of the conversation actually shown and sent to
     // The API returns at most 200 messages: equal lengths can contain newer posts.
-    const next = JSON.stringify(c.messages);
+    const next = JSON.stringify([c.messages, c.ticket_refs || {}]);
     if (next === snapshot) return;
     const atBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 60 || !snapshot;
     snapshot = next;
     msgs.replaceChildren(...c.messages.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') },
-      el('div', { class: 'who' }, el('a', { href: hrefFor(m.author) }, m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, richText(m.body)))));
+      el('div', { class: 'who' }, el('a', { href: hrefFor(m.author) }, m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, richText(m.body, c.ticket_refs)))));
     if (atBottom) msgs.scrollTop = msgs.scrollHeight;
   }
   async function submit() {
@@ -729,6 +1045,7 @@ function chatPane(convId, send, draftKey, onConv) {
 let modelDialog = null, modelDialogHash = '';
 async function openModelDialog(d) {
   if (modelDialog) return;
+  const epochAtOpen=contextEpoch;
   const origin = document.activeElement;
   let session = d.active;
   if (!session) return;
@@ -740,7 +1057,7 @@ async function openModelDialog(d) {
   const description = el('p');
   dialog.append(el('h1', { id: 'model-dialog-title' }, 'Change model for @' + d.handle),
     description, content, status, cancel);
-  dialog.addEventListener('close', () => { dialog.remove(); if (modelDialog === dialog) modelDialog = null; if (origin?.isConnected) origin.focus(); });
+  dialog.addEventListener('close', () => { dialog.remove(); if (modelDialog === dialog) modelDialog = null; if (epochAtOpen===contextEpoch && origin?.isConnected) origin.focus(); });
   document.body.append(dialog); dialog.showModal();
   try {
     // The header's closure predates prior actions. Re-read lifecycle state each time the picker opens.
@@ -761,7 +1078,7 @@ async function openModelDialog(d) {
     const chosen = el('p');
     const actions = el('div', { class: 'actions' });
     const submit = name => async () => {
-      if (!selected || busy) return;
+      if (!dialog.open || epochAtOpen!==contextEpoch || !selected || busy) return;
       busy = true; actions.querySelectorAll('button').forEach(b => b.disabled = true);
       account.disabled = true;
       try {
@@ -798,6 +1115,7 @@ async function openModelDialog(d) {
 }
 
 async function viewStaff(handle, tab) {
+  const {api,tool}=managementCalls({kind:'management',id:'staff:'+handle});
   const asked = location.hash, d = await api('staff/' + handle), agent = d.kind === 'agent';
   if (location.hash !== asked) return;   // navigated elsewhere while this loaded: the newer view owns the page (and the URL)
   const tabs = [['chat', 'Chat'], ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
@@ -811,7 +1129,7 @@ async function viewStaff(handle, tab) {
   if (sec === 'team' && who === handle && !shown) history.replaceState(history.state, '', `#/team/${encodeURIComponent(handle)}/${tab}`);
   const top = el('div', { class: 'top' }, el('h1', { title: d.name !== d.display ? d.name : null }, linkify(d.display || d.name)),
     el('div', { class: 'meta' }, '@' + d.handle + ' · ' + (d.positions.map(p => p.title).join(', ') || 'no seat') + ' · ',
-      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('button', { class: 'pill model-action', disabled: !d.active, onclick: () => openModelDialog(d), title: d.active ? 'Change the model for this live session' : 'No live session. Change next-session defaults in Settings.' }, d.active ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`, d.active ? ' ▾' : '') : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
+      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('button', { class: 'pill model-action', disabled: !d.active, onclick: () => openModelDialog(d), title: d.active ? 'Change the model for this live session' : 'No live session. Change next-session defaults in Settings.' }, d.active && (d.active.started || d.active.model) ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`, d.active ? ' ▾' : '') : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
     el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label))));
   const body = el('div', { class: 'body' });
   const asking = (d.asking || []).filter(r => r.status === 'open');
@@ -885,7 +1203,7 @@ async function viewStaff(handle, tab) {
       const s = d.sessions.find(x => x.id === current);
       moveBox.hidden = !['running', 'idle', 'queued'].includes(s.status);
       if (moveBox.hidden) return;
-      const rt = await runtimePicker('', '', { account: s.account, account_source: 'as now', model: s.model, model_source: 'as now' });
+      const rt = await runtimePicker('', '', { account: s.account, account_source: 'as now', model: s.model, model_source: 'as now' }, [], api);
       const msg = el('div', { class: 'muted', style: 'margin-top:6px' });
       const go = (toolName, extra = {}) => async () => {
         try { msg.className = 'muted'; msg.textContent = String(await tool(toolName, { session: s.id, ...(rt.account.value ? { account: rt.account.value } : {}), ...(rt.modelValue ? { model: rt.modelValue } : {}), ...extra })); setTimeout(route, 3000); }
@@ -930,7 +1248,7 @@ async function viewStaff(handle, tab) {
       agent ? [el('h2', {}, 'Standing prompt for the next turn'), el('div', { class: 'card' }, el('pre', {}, d.system_prompt))] : null].flat(Infinity).filter(Boolean));
   } else if (tab === 'settings') {
     const name = el('input', { value: d.name });
-    const { account, model, says } = await runtimePicker(d.account, d.model, { ...d.fallback, by_account: d.by_account });
+    const { account, model, says } = await runtimePicker(d.account, d.model, { ...d.fallback, by_account: d.by_account }, [], api);
     const live = d.active && d.active.started ? d.active : null;
     const persona = el('textarea', { value: d.persona || '', style: 'min-height:120px' }), expertise = el('input', { value: d.expertise.join(', '), placeholder: 'repos, subsystems, domains (comma separated)' });
     body.append(live ? el('div', { class: 'card', style: 'border-left:4px solid var(--good)' }, el('strong', {}, `Running now: ${live.model || 'model not reported yet'}`),
@@ -945,13 +1263,16 @@ async function viewStaff(handle, tab) {
 
 // ── conversations ──
 async function viewConversations(id) {
-  const all = await api('conversations');
-  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: '#/conversations/new' }, el('button', { class: 'primary' }, 'New conversation'))),
-    all.map(c => el('a', { class: 'row' + (c.id === id ? ' on' : ''), href: '#/conversations/' + c.id }, c.title,
-      el('div', { class: 'sub' }, `${c.id}${c.kind === 'chat' ? '' : ' · ' + c.kind} · ${c.status} · ${c.messages} msgs · ${c.members.join(' ')}${c.tags.length ? ' · #' + c.tags.join(' #') : ''}`))),
-    all.length ? null : el('div', { class: 'empty' }, 'No conversations yet.'));
   const detail = el('div', { class: 'detail' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Conversations'), el('div', { class: 'meta' }, 'Every exchange between staff, human or agent, is recorded here.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Conversations'), el('div', { class: 'meta' }, 'Every exchange between staff, human or agent, is recorded here.')), el('div', { class: 'body flush' }, el('div', { class: 'split contextual' }, detail)));
+  if (!personalConversationIndex) {
+    const all = await api('conversations');
+    const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: '#/conversations/new' }, el('button', { class: 'primary' }, 'New conversation'))),
+      all.map(c => el('a', { class: 'row' + (c.id === id ? ' on' : ''), href: '#/conversations/' + c.id }, c.title,
+        el('div', { class: 'sub' }, `${c.id}${c.kind === 'chat' ? '' : ' · ' + c.kind} · ${c.status} · ${c.messages} msgs · ${c.members.join(' ')}${c.tags.length ? ' · #' + c.tags.join(' #') : ''}`))),
+      all.length ? null : el('div', { class: 'empty' }, 'No conversations yet.'));
+    shell.setSidebar('conversations',listEl);
+  }
   if (id === 'new') {
     const title = el('input'), agenda = el('textarea'), tags = el('input', { placeholder: 'comma separated' }), message = el('textarea');
     const boxes = S.staff.filter(s => s.handle !== S.me).map(s => [s.handle, el('input', { type: 'checkbox' })]);
@@ -996,6 +1317,118 @@ function refChip(ref, kids, tip) {
 }
 const tChip = (t, cap) => refChip(t.ref, [cap ? el('b', {}, cap) : null, t.ref, ' ', t.short, statusChip(t.status)], `${t.ref} ${t.title}`);
 const metaChip = (cap, ref) => refChip(ref, [el('b', {}, cap), ref]);
+// Editors live outside the polled detail pane so a refresh cannot erase unfinished input.
+function ticketForm(title, specs, save, submit = 'Save') {
+  const controls = {}, error = el('div', { role: 'alert', style: 'color:var(--bad);white-space:pre-wrap' });
+  const dialog = el('dialog', { class: 'ticket-editor', 'aria-label': title });
+  const form = el('form', { onsubmit: async e => {
+    e.preventDefault(); button.disabled = true; error.textContent = '';
+    try { await save(Object.fromEntries(Object.entries(controls).map(([k, c]) => [k, c.value]))); dialog.close(); }
+    catch (e) { error.textContent = e.message; } finally { button.disabled = false; }
+  } }, el('h1', {}, title));
+  for (const [key, label, value, options] of specs) {
+    const opts = options || {}, c = opts.choices
+      ? el('select', {}, opts.choices.map(x => el('option', { value: x }, x.replaceAll('_', ' '))))
+      : el(opts.multi ? 'textarea' : 'input', { type: 'text', rows: opts.multi ? 3 : null, maxlength: opts.max, required: opts.required });
+    c.value = value ?? ''; c.name = key; controls[key] = c;
+    form.append(el('label', {}, label, c));
+  }
+  const button = el('button', { type: 'submit', class: 'primary' }, submit);
+  form.append(error, el('div', { class: 'ticket-actions' }, button, el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel')));
+  dialog.append(form); document.body.append(dialog);
+  const leave = () => dialog.close(); addEventListener('hashchange', leave);
+  dialog.addEventListener('close', () => { removeEventListener('hashchange', leave); dialog.remove(); }, { once: true });
+  dialog.showModal(); return dialog;
+}
+const ticketActions = (...kids) => el('div', { class: 'ticket-actions' }, kids);
+function editTicket(t) {
+  const fresh = !t, values = t || { kind: 'task', priority: 'normal' };
+  const fields = [['title', 'Title', values.title, { required: true, max: 160 }], ['label', 'Short label', values.label, { max: 24 }],
+    ['kind', 'Kind', values.kind, { choices: ['task', 'epic', 'issue'] }], ['priority', 'Priority', values.priority, { choices: ['low', 'normal', 'high', 'urgent'] }],
+    ['brief', 'Brief', values.brief, { multi: true }], ['assignee', 'Assignee handle (blank for unassigned)', values.assignee], ['owner', 'Owner handle (defaults to you)', values.owner],
+    ['project', 'Project (P:slug)', values.project], ['due_at', 'Due date (YYYY-MM-DD)', values.due_at], ['tags', 'Tags (comma separated)', values.tags?.join(', ')]];
+  if (fresh) for (const [k, cap] of ITEM_KINDS) fields.push([k, cap + ' (one item per line)', '', { multi: true }]);
+  else fields.push(['status', 'Status', t.status, { choices: ['backlog', 'open', 'in_progress', 'blocked', 'review', 'done', 'cancelled'] }],
+    ['now', 'Now', t.now, { max: 160 }], ['result', 'Result', t.result, { multi: true }]);
+  ticketForm(fresh ? 'New ticket' : 'Edit ' + t.ref, fields, async v => {
+    const args = fresh ? {} : { ticket: t.ref };
+    for (const [k] of fields) {
+      if (ITEM_KINDS.some(([kind]) => kind === k)) continue;
+      const old = k === 'tags' ? (values.tags || []).join(', ') : values[k] ?? '';
+      if (!fresh && v[k] === old) continue;
+      if (fresh && !v[k].trim()) continue;
+      if ((k === 'owner' || k === 'project') && !v[k].trim()) throw new Error(k + ' cannot be cleared.');
+      args[k] = k === 'tags' ? list(v[k]) : v[k];
+    }
+    if (fresh) args.items = ITEM_KINDS.flatMap(([kind]) => v[kind].split('\n').map(text => text.trim()).filter(Boolean).map(text => ({ kind, text })));
+    const result = await tool(fresh ? 'ticket_create' : 'ticket_update', args);
+    if (fresh) { const ref = /^T-\d+/.exec(result)?.[0]; if (ref) location.hash = '#/tickets/' + ref; else await route(); }
+    else await route();
+  }, fresh ? 'Create ticket' : 'Save changes');
+}
+function editTicketItem(t, i) {
+  const fields = i ? [['text', 'Item', i.text, { required: true, max: 160 }],
+    ['state', 'State', i.state, { choices: ['open', 'done', 'struck'] }], ['outcome', 'Outcome / proof / why struck', i.outcome, { max: 160 }]]
+    : [['kind', 'Kind', 'scope', { choices: ITEM_KINDS.map(([k]) => k) }], ['text', 'Item', '', { required: true, max: 160 }]];
+  fields.push(['reason', 'Reason for this change', '', { required: true, max: 160 }]);
+  ticketForm(i ? `Edit #${i.id}` : 'Add item to ' + t.ref, fields, async v => {
+    if (!v.text.trim() || !v.reason.trim()) throw new Error('Item and reason are required.');
+    if (i && (v.state === 'struck' || (v.state === 'done' && i.kind === 'check')) && !v.outcome.trim()) throw new Error('Give an outcome: proof for a check, or why it was struck.');
+    await tool(i ? 'item_set' : 'item_add', { ...v, ...(i ? { item: i.id } : { on: t.ref }) }); await route();
+  });
+}
+function signOffTicket(t) {
+  ticketForm('Sign off ' + t.ref, [['result', 'Result', t.result, { multi: true }]], async v => {
+    await tool('ticket_update', { ticket: t.ref, status: 'done', result: v.result }); await route();
+  }, 'Sign off');
+}
+// Code reference editors live outside polled ticket DOM so typed values and errors survive refreshes.
+function editCodeRef(t, r) {
+  const fields = {}, error = el('div', { class: 'err', role: 'alert' });
+  const specs = [['repo_url', 'Repository URL (HTTPS)'], ['local_path', 'Local checkout path'], ['branch', 'Branch / full ref'],
+    ['base_ref', 'Landing / base ref'], ['pr_url', 'PR URL (HTTPS)'], ['title', 'Title']];
+  const dialog = el('dialog', { class:'code-ref-dialog', style: 'width:min(560px,calc(100vw - 32px));max-height:90vh;overflow:auto' });
+  const close = () => { dialog.close(); dialog.remove(); };
+  const form = el('form', {}, el('h2', {}, `${r ? 'Edit' : 'Add'} code reference · ${t.ref}`),
+    specs.map(([key, label]) => { fields[key] = el('input', { value: r?.[key] || '', style: 'width:100%' }); return field(label, fields[key]); }),
+    error);
+  const cancel = el('button', { type: 'button', onclick: close }, 'Cancel');
+  const save = el('button', { type: 'submit' }, 'Save');
+  const remove = r ? el('button', { type: 'button', onclick: () => submit(true) }, 'Remove reference') : null;
+  let busy = false;
+  const submit = async deleting => {
+    if (busy) return; busy = true;
+    for (const b of [save, cancel, remove].filter(Boolean)) b.disabled = true;
+    error.textContent = '';
+    try {
+      const args = { ticket: t.ref, ...(r ? { reference: r.id, version: r.version } : {}) };
+      if (!deleting) for (const [key, input] of Object.entries(fields)) args[key] = input.value.trim() || null;
+      await tool(deleting ? 'code_ref_remove' : r ? 'code_ref_update' : 'code_ref_add', args);
+      close(); if (parts()[0] === 'tickets') await route();
+    } catch (e) { error.textContent = e.message; }
+    finally { busy = false; for (const b of [save, cancel, remove].filter(Boolean)) b.disabled = false; }
+  };
+  form.addEventListener('submit', e => { e.preventDefault(); submit(false); });
+  dialog.addEventListener('cancel', e => { e.preventDefault(); if (!busy) close(); });
+  form.append(el('div', { class: 'actions' }, save, cancel, remove));
+  dialog.append(form); document.body.append(dialog); dialog.showModal();
+}
+function codeReferenceRow(t) {
+  if (!t.code_refs?.length && !t.can_edit_code_refs) return null;
+  const safeUrl = v => { try { const u = new URL(v); return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash ? u.href : null; } catch { return null; } };
+  const external = (url, label) => el(safeUrl(url) ? 'a' : 'span', { href: safeUrl(url), target: '_blank', rel: 'noopener noreferrer' }, label);
+  return el('div', { class: 'code-refs', style: 'margin:10px 0;overflow-wrap:anywhere;min-width:0' },
+    (t.code_refs || []).map(r => el('div', { style: 'margin-bottom:5px;min-width:0' },
+      el('span', { title: 'Declared pointer; not verified review or merge evidence' }, '[',
+        r.branch ? external(r.branch_url, r.branch) : null, r.branch && r.pr_url ? ' - ' : null,
+        r.pr_url ? external(r.pr_url, r.pr_label) : null, ']'),
+      ' ', el('span', { class: 'muted' }, r.repo_url ? external(r.repo_url, r.repo_url) : r.local_path),
+      t.can_edit_code_refs ? [' ', el('button', { class: 'link', onclick: () => editCodeRef(t, r) }, 'Edit')] : null,
+      el('details', {}, el('summary', { class: 'muted' }, 'Source details'),
+        el('div', {}, `Reference ${r.id} v${r.version} · declared pointer`),
+        ['repo_url', 'local_path', 'branch', 'base_ref', 'pr_url', 'title'].filter(k => r[k]).map(k => el('div', {}, `${k.replaceAll('_', ' ')}: ${r[k]}`))))),
+    t.can_edit_code_refs ? el('button', { class: 'link', onclick: () => editCodeRef(t) }, 'Add code reference') : null);
+}
 const ticketUi = {};   // per ticket: whether the long brief and the log are expanded, kept across polls and revisits
 
 function renderTicket(t) {
@@ -1019,12 +1452,15 @@ function renderTicket(t) {
     t.review ? el('section', {}, el('h3', {}, `Review round ${t.review.round}${t.review.superseded ? ' · superseded' : ''}`),
       el('pre', { style: 'white-space:pre-wrap;font:inherit' }, t.review.outcome),
       t.review.result ? el('a', { href: t.review.report_link, target: '_blank', rel: 'noopener' }, 'Full review report') : null) : null,
+    codeReferenceRow(t),
     items.length ? el('div', { class: 'prog' }, items.map(x => el('a', { href: '#', onclick: e => { e.preventDefault(); sections[x.k].scrollIntoView({ behavior: 'smooth', block: 'start' }); } },
       el('b', {}, x.name), `${x.done}/${x.total}`, el('span', { class: 'pbar' }, el('i', { style: `width:${x.total ? Math.round(100 * x.done / x.total) : 100}%` }))))) : null);
   const itemRow = i => el('div', { class: 'item ' + i.state },
     el('span', { class: 'box', title: i.state }), el('div', {}, el('span', { class: 'num' }, '#' + i.id), el('span', { class: 'txt' }, linkify(i.text)),
+      (t.command_results || []).filter(r => r.item_id === i.id).map(r => el('a', { href: '#', class: 'chip', onclick: e => { e.preventDefault(); const row = document.getElementById(`command-result-${r.id}`); row.open = true; row.scrollIntoView({ block: 'nearest' }); } }, `R-${r.id}`)),
       i.sub ? [' → ', ticketRef(i.sub.ref, i.sub.short, i.sub.title), ' ', statusChip(i.sub.status), i.sub.assignee ? ` ${i.sub.assignee}` : ''] : null),
-    i.outcome ? el('div', { class: 'out' }, linkify(i.outcome)) : null);
+    i.outcome ? el('div', { class: 'out' }, linkify(i.outcome)) : null,
+    el('button', { class: 'link item-edit', onclick: () => editTicketItem(t, i), 'aria-label': 'Edit item #' + i.id }, 'Edit'));
   const refs = [
     t.depends_on.length ? ['Depends on', t.depends_on.map(d => tChip(d))] : null,
     t.links.length ? ['Linked', t.links.map(l => refChip(l.ref, [l.ref, l.title ? el('span', {}, l.title) : null, l.note ? el('span', { class: 'muted' }, '· ' + l.note) : null], [l.title, l.note].filter(Boolean).join(' — ') || l.ref))] : null,
@@ -1034,21 +1470,42 @@ function renderTicket(t) {
     el('summary', {}, `Log · ${t.log.total} entr${t.log.total === 1 ? 'y' : 'ies'}${t.log.total > t.log.entries.length ? `, latest ${t.log.entries.length} shown` : ''}, newest first`),
     [...t.log.entries].reverse().map(l => el('div', { class: 'logrow' }, el('span', { class: 'when' }, when(l.at)), el('a', { href: hrefFor(l.by) }, l.by), el('span', { class: 'lb' }, linkify(l.body)))));
   return el('div', { class: 'tk' }, head,
+    ticketActions(el('button', { onclick: () => editTicket(t) }, 'Edit ticket'), el('button', { onclick: () => editTicketItem(t) }, 'Add item'),
+      !['done', 'cancelled'].includes(t.status) ? el('button', { onclick: () => signOffTicket(t) }, 'Sign off') : null),
     t.brief.trim() ? [el('h2', {}, 'Brief'), el('div', { class: 'card' }, brief,
       longBrief ? el('div', { class: 'more' }, el('button', { class: 'link', onclick: e => { ui.brief = !ui.brief; brief.classList.toggle('clamped', !ui.brief); e.target.textContent = ui.brief ? 'Show less' : 'Show the full brief'; } }, ui.brief ? 'Show less' : 'Show the full brief')) : null)] : null,
     items.map(x => [sections[x.k] = el('h2', {}, x.name, el('span', { class: 'n' }, `${x.done}/${x.total}${x.g.length > x.total ? ` · ${x.g.length - x.total} struck` : ''}`)),
       el('div', { class: 'card items', style: 'padding:0' }, x.g.map(itemRow))]),
     refs.length ? [el('h2', {}, 'References'), el('div', { class: 'card refs' }, refs.map(([cap, chips]) => [el('span', { class: 'cap' }, cap), el('div', { class: 'chips' }, chips)]))] : null,
+    (t.command_results || []).length ? [el('h2', {}, 'Command results'), t.command_results.map(r =>
+      el('details', { class: 'card command-result', id: `command-result-${r.id}` },
+        el('summary', {}, `R-${r.id} / exit ${r.exit_code} / ${r.command}`, r.item_id ? ` / proves #${r.item_id}` : ''),
+        el('div', { class: 'muted' }, `${r.by}${r.session_id ? ' / S-' + r.session_id : ''} / ${r.started_at} to ${r.ended_at}`),
+        el('div', {}, 'cwd: ', el('code', {}, r.cwd)), r.note ? el('p', {}, r.note) : null,
+        el('div', {}, `${r.retained_bytes} bytes retained of ${r.original_bytes}`, el('a', { href: `/api/command-result/${r.id}/log`, download: `R-${r.id}.txt`, style: 'margin-left:12px' }, 'Download log')),
+        el('pre', { style: 'max-height:300px;overflow:auto;white-space:pre-wrap' }, r.tail),
+        r.screenshot_mime ? el('a', { href: `/api/command-result/${r.id}/screenshot`, target: '_blank' }, el('img', { class: 'att', src: `/api/command-result/${r.id}/screenshot`, alt: `R-${r.id} screenshot`, loading: 'lazy' })) : null))] : null,
     t.log.total ? log : null);
 }
 
 async function viewTickets(id) {
+  if(ticketView) {
+    shell.setSidebar('tickets',ticketSidebar);main.replaceChildren(ticketDetail);
+    const saved=ticketView.snapshot();
+    const ticketId=id || saved.ticketId;
+    const includeClosed=parts()[2]==='all' || (!id && saved.includeClosed);
+    if(ticketId!==saved.ticketId || includeClosed!==saved.includeClosed) {
+      ticketView.suspend();await ticketView.navigate({ticketId,includeClosed});
+    }
+    await ticketView.resume();return;
+  }
   const all = parts()[2] === 'all', rows = await api('tickets' + (all ? '?all=1' : ''));
-  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: `#/tickets/${id || ''}/${all ? '' : 'all'}` }, all ? 'Hide closed' : 'Show closed'), el('span', { class: 'muted', style: 'margin-left:auto;font-size:12px' }, `${rows.length} ${all ? 'tickets' : 'open'}`)),
+  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('button', { onclick: () => editTicket() }, 'New ticket'), el('a', { href: `#/tickets/${id || ''}/${all ? '' : 'all'}` }, all ? 'Hide closed' : 'Show closed'), el('span', { class: 'muted', style: 'margin-left:auto;font-size:12px' }, `${rows.length} ${all ? 'tickets' : 'open'}`)),
     rows.map(t => ticketRow(t, t.ref === id, `#/tickets/${t.ref}${all ? '/all' : ''}`)),
     rows.length ? null : el('div', { class: 'empty' }, 'No open tickets.'));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Tickets'), el('div', { class: 'meta' }, 'Tasks, epics and issues. Where each one is at, at a glance.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Tickets'), el('div', { class: 'meta' }, 'Tasks, epics and issues. Where each one is at, at a glance.')), el('div', { class: 'body flush' }, el('div', { class: 'split contextual' }, detail)));
+  shell.setSidebar('tickets',listEl);
   if (!id) return detail.append(el('div', { class: 'muted' }, 'Pick a ticket.'));
   let seen = '';
   const load = async () => { const t = await api('ticket/' + id), j = JSON.stringify(t); if (j !== seen) { seen = j; detail.replaceChildren(renderTicket(t)); } };
@@ -1058,45 +1515,61 @@ async function viewTickets(id) {
 // ── knowledge base ──
 const kbState = { query: '', tags: [], types: [] };
 let kbActive = null, kbEpoch = 0;
+function invalidateKb(){kbEpoch++;kbActive?.node?.replaceChildren();kbActive?.dispose();kbActive=null;}
 async function viewKb(slug) {
-  const epoch = kbEpoch;
+  if(injectedContext!==undefined||companyBinding){
+    shell.setSidebar('kb',el('div',{class:'empty'},'Knowledge base unavailable for this company context'));
+    main.replaceChildren(el('div',{class:'empty'},'Knowledge base unavailable for this company context'));
+    return;
+  }
+  const epoch=contextEpoch,sequence=routeEpoch,kbRenderEpoch=kbEpoch;
+  const current=()=>injectedContext===undefined&&!companyBinding&&epoch===contextEpoch&&sequence===routeEpoch&&kbRenderEpoch===kbEpoch;
+  const kbTool=async(name,args)=>{
+    if(!current())throw Error('Obsolete knowledge context');
+    const value=await tool(name,args);
+    if(!current())throw Error('Obsolete knowledge context');
+    return value;
+  };
   const { createKnowledgeList } = await import('/knowledge-base.mjs');
-  if (epoch !== kbEpoch) return;
-  kbActive = createKnowledgeList({ el, tool, state: kbState, onChange: route, articleSlug: slug });
-  const listEl = kbActive.node;
-  const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Knowledge base'), el('div', { class: 'meta' }, 'Short tagged articles holding company and project state, in place of private agent memory.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  if(!current())return;
+  kbActive=createKnowledgeList({el,tool:kbTool,state:kbState,onChange:()=>{if(current())void route();},articleSlug:slug});
+  const listEl=kbActive.node;
+  const detail=el('div',{class:'detail',style:'padding:18px 24px'});
+  main.replaceChildren(el('div',{class:'top'},el('h1',{},'Knowledge base'),el('div',{class:'meta'},'Short tagged articles holding company and project state, in place of private agent memory.')),el('div',{class:'body flush'},el('div',{class:'split contextual'},detail)));
+  shell.setSidebar('kb',listEl);
   kbActive.start();
   const editor = (a) => {
     const title = el('input', { value: a ? a.title : '' }), tags = el('input', { value: a ? a.tags.join(', ') : '', placeholder: 'comma separated' });
     const bodyBox = el('textarea', { value: a ? a.body : '', style: 'min-height:320px;font-family:var(--mono);font-size:13px' }), note = el('input', { placeholder: 'What changed and why (one line)' });
     return el('div', { class: 'card' }, el('div', { class: 'grid2' }, field('Title', title), field('Tags', tags)), field('Body (markdown, kept short)', bodyBox), a ? field('Change note', note) : null,
       el('div', { class: 'actions' }, act(a ? 'Save new version' : 'Publish', async () => {
-        const r = await tool('kb_write', { slug: a ? a.slug : undefined, title: title.value, body: bodyBox.value, tags: list(tags.value), note: note.value || undefined });
+        if(!current())return '';
+        const r = await kbTool('kb_write', { slug: a ? a.slug : undefined, title: title.value, body: bodyBox.value, tags: list(tags.value), note: note.value || undefined });
+        if(!current())return '';
         location.hash = '#/kb/' + r.slug.slice(3); if (a) route(); return 'Saved';
       }), a ? el('a', { href: '#/kb/' + slug }, 'Cancel') : null));
   };
   if (slug === 'new') detail.append(editor(null));
   else if (slug) {
-    const editing = parts()[2] === 'edit', a = await tool('kb_read', { slug });
-    if (epoch !== kbEpoch) return;
+    const editing = parts()[2] === 'edit', a = await kbTool('kb_read', { slug });
+    if (!current()) return;
     if (editing) return detail.append(editor(a));
-    const history = await tool('kb_history', { slug });
-    if (epoch !== kbEpoch) return;
+    const history = await kbTool('kb_history', { slug });
+    if (!current()) return;
     detail.append(el('div', { class: 'card' }, el('h1', {}, a.title),
       el('div', { class: 'muted', style: 'margin:4px 0 12px' }, linkify(`${a.slug} · v${a.version} · ${a.updated_by} · ${when(a.updated_at)} · ${a.tags.map(t => '#' + t).join(' ')}${a.archived ? ' · archived' : ''}`)),
       el('pre', { style: 'font:14px/1.6 system-ui,sans-serif' }, linkify(a.body)),
       a.related.length ? el('div', { class: 'muted', style: 'margin-top:12px' }, 'Related: ', linkify(a.related.join('; '))) : null,
       el('div', { class: 'actions' }, el('a', { href: `#/kb/${slug}/edit` }, el('button', {}, 'Edit')),
-        act('Archive', async () => { if (!confirm('Archive this article? It stops appearing in search.')) return ''; await tool('kb_archive', { slug }); location.hash = '#/kb'; return 'Archived'; }, ''))),
+        act('Archive', async () => { if (!current() || !confirm('Archive this article? It stops appearing in search.')) return ''; await kbTool('kb_archive', { slug }); if(!current())return ''; location.hash = '#/kb'; return 'Archived'; }, ''))),
       el('h2', {}, 'History'), el('div', { class: 'card' }, history.map(v => el('div', {}, linkify(`v${v.version} · ${v.author} · ${when(v.created_at)}${v.note ? ' · ' + v.note : ''}`)))));
   } else detail.append(el('div', { class: 'muted' }, 'Pick an article, search, or write a new one.'));
 }
 
 // ── account + model picker: the account decides the runtime, and offers the models to choose from ──
 /** `fallback` says what leaving both on default comes to: { account, model, account_source, model_source }. */
-async function runtimePicker(accountName, modelName, fallback, suitableModels = []) {
-  const { accounts } = await api('accounts');
+async function runtimePicker(accountName, modelName, fallback, suitableModels = [], read = api) {
+  const { accounts } = await read('accounts');
   const runs = a => a ? (a.provider === 'codex' ? 'Codex' : 'Claude Code') : '';
   const account = el('select', {}, el('option', { value: '' }, suitableModels.length ? 'Automatic: selected at worker creation' : `Default: ${fallback.account || 'none'} (${fallback.account_source})`),
     accounts.map(a => el('option', { value: a.name, selected: a.name === accountName }, `${a.name} · ${runs(a)}`)));
@@ -1235,10 +1708,17 @@ async function viewDecisions() {
 
 // ── roles ──
 async function viewRoles(slug, sub) {
-  const positions = await api('positions');
+  const {api,tool,origin}=managementCalls({kind:'management',id:'role:'+(slug||'list')});
+  const boundCompany=companyBinding,openedRoute=routeEpoch;
+  const isCurrent=()=>!boundCompany||(companyBinding===boundCompany&&boundCompany.isCurrent(origin)&&routeEpoch===openedRoute);
+  const positions = await api('positions');if(!isCurrent())return;
+  let access;
+  if(boundCompany&&slug){access=await loadRoleAccess(api,slug);if(!isCurrent())return;
+    if(!access.allowed){renderRoleUnavailable({el,host:main,summary:positions.find(role=>role.slug===slug),access});return;}}
+
   const depth = p => { let d = 0; for (let x = p; x && x.reports_to && d < 20; x = positions.find(y => y.slug === x.reports_to)) d++; return d; };
-  const ordered = []; const walk = parent => positions.filter(p => p.reports_to === parent).forEach(p => { ordered.push(p); walk(p.slug); }); walk('');
-  const listEl = el('div', { class: 'list tree' }, el('div', { class: 'bar' }, el('a', { href: '#/roles/new' }, el('button', { class: 'primary' }, 'New role'))),
+  const ordered = []; const walk = parent => positions.filter(p => (p.reports_to??'') === parent).forEach(p => { ordered.push(p); walk(p.slug); }); walk('');
+  const listEl = el('div', { class: 'list tree' }, el('div', { class: 'bar' }, boundCompany?(boundCompany.createRoleHint?el('a',{href:'#/create-role'},el('button',{class:'primary'},'Create role')):el('span',{class:'muted'},'Role creation unavailable in this scoped checkpoint.')):el('a', { href: '#/roles/new' }, el('button', { class: 'primary' }, 'New role'))),
     ordered.map(p => el('a', { href: '#/roles/' + p.slug, class: slug === p.slug ? 'on' : '', style: `padding-left:${16 + depth(p) * 16}px` }, p.title,
       el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, (p.kind === 'worker' ? 'worker pool · ' : '') + (p.occupants.map(h => '@' + h).join(' ') || 'vacant')))));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
@@ -1246,43 +1726,56 @@ async function viewRoles(slug, sub) {
 
   if (!slug) return detail.append(el('div', { class: 'muted' }, 'Pick a role to edit it, add people to it, or spawn workers into it.'));
 
-  const isNew = slug === 'new', p = positions.find(x => x.slug === slug) || { slug: '', title: '', description: '', role_prompt: '', kind: 'standing', model: '', account: '', reports_to: '', can_manage: false, occupants: [], context: [], past: 0 };
+  const isNew = slug === 'new'&&(!boundCompany||!positions.some(role=>role.slug===slug)), p = positions.find(x => x.slug === slug) || { slug: '', title: '', description: '', role_prompt: '', kind: 'standing', model: '', account: '', reports_to: '', can_manage: false, occupants: [], context: [], past: 0 };
   if (!isNew && !p.slug) return detail.append(el('div', { class: 'err' }, 'No such role.'));
-  const rt = await runtimePicker(p.account, p.model, isNew ? { account: (await api('accounts')).default, account_source: 'the default account', model: null, model_source: "the account's own default" } : { ...p.resolved, by_account: p.by_account, ...(p.account ? { account: (await api('accounts')).default, account_source: 'the default account' } : {}), ...(p.model ? { model: null, model_source: "the account's own default" } : {}) });
+  if(access)Object.assign(p,access.editor,access.runtime);
+  const rt = access?scopedRoleRuntimePicker({el,slug,access,read:api,isCurrent}):await runtimePicker(p.account, p.model, isNew ? { account: (await api('accounts')).default, account_source: 'the default account', model: null, model_source: "the account's own default" } : { ...p.resolved, by_account: p.by_account, ...(p.account ? { account: (await api('accounts')).default, account_source: 'the default account' } : {}), ...(p.model ? { model: null, model_source: "the account's own default" } : {}) }, [], api);
   const f = {
     slug: el('input', { value: p.slug, disabled: !isNew, placeholder: 'short-id' }), title: el('input', { value: p.title }),
     kind: el('select', {}, [['standing', 'Standing role (persistent)'], ['worker', 'Worker pool (temporary agents per task)']].map(([k, label]) => el('option', { value: k, selected: p.kind === k }, label))),
     reports_to: el('select', {}, el('option', { value: '' }, 'nobody (top of the chart)'), positions.filter(x => x.slug !== p.slug).map(x => el('option', { value: x.slug, selected: x.slug === p.reports_to }, x.title))),
     description: el('textarea', { value: p.description }), role_prompt: el('textarea', { value: p.role_prompt, style: 'min-height:220px' }),
     can_manage: el('input', { type: 'checkbox', checked: p.can_manage }),
-    worker_models: el('textarea', { value: (p.worker_models || []).join('\n'), placeholder: 'One suitable model ID per line', style: 'min-height:80px' }),
+    worker_models: boundCompany ? null : el('textarea', { value: (p.worker_models || []).join('\n'), placeholder: 'One suitable model ID per line', style: 'min-height:80px' }),
     expertise: el('input', { value: (p.expertise || []).join(', '), placeholder: 'repos, subsystems, domains (comma separated)' }),
   };
-  const suitable = field('Suitable models (optional, worker roles)', f.worker_models);
-  const suitableNote = el('div', { class: 'muted' }, 'Automatic credit balancing chooses among these models. Clear the fixed Account and Model above to enable it. Leave empty to use the fixed defaults.');
-  const showSuitable = () => { suitable.hidden = suitableNote.hidden = f.kind.value !== 'worker'; };
-  f.kind.addEventListener('change', showSuitable); showSuitable();
+  let suitable=null,suitableNote=null;
+  if(!boundCompany) {
+    suitable=field('Suitable models (optional, worker roles)',f.worker_models);
+    suitableNote=el('div',{class:'muted'},'Automatic credit balancing chooses among these models. Clear the fixed Account and Model above to enable it. Leave empty to use the fixed defaults.');
+    const showSuitable=()=>{suitable.hidden=suitableNote.hidden=f.kind.value!=='worker';};
+    f.kind.addEventListener('change',showSuitable);showSuitable();
+  }
+  if(access)f.kind.disabled=true;
+  const roleAct=(label,run)=>{const action=act(label,run,'primary',()=>rt.valid!==false);rt.bindSave?.(action[0]);return action;};
   detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New role' : p.title),
     el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to), field('Account', rt.account), field('Model', rt.model)), rt.says, suitable, suitableNote,
     field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
     el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
-    el('div', { class: 'actions' }, act(isNew ? 'Create role' : 'Save', async () => {
-      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind: f.kind.value, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, model: rt.modelValue, account: rt.account.value, can_manage: f.can_manage.checked, worker_models: f.kind.value === 'worker' ? f.worker_models.value.split(/[\n,]+/).map(x => x.trim()).filter(Boolean) : [], expertise: list(f.expertise.value) });
+    el('div', { class: 'actions' }, roleAct(isNew ? 'Create role' : 'Save', async () => {
+      if(!isCurrent())throw Error('Obsolete company action');
+      if(rt.valid===false)throw Error('Role runtime selection unavailable');
+      const roleArgs = { slug: f.slug.value.trim(), title: f.title.value, kind: f.kind.value, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, model: rt.modelValue, account: rt.account.value, can_manage: f.can_manage.checked, expertise: list(f.expertise.value) };
+      if(!boundCompany)roleArgs.worker_models=f.kind.value==='worker'?f.worker_models.value.split(/[\n,]+/).map(x=>x.trim()).filter(Boolean):[];
+      await tool('position_define',roleArgs);
       if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'); else refresh(); return 'Saved. Applies to each agent from its next turn.';
     }))));
   if (isNew) return;
 
-  detail.append(el('h2', {}, p.kind === 'worker' ? `In this pool now (${p.past} spawned in total)` : 'Seated in this role'),
+  detail.append(el('h2', {}, p.kind === 'worker' ? `In this pool now (${p.past==null?'total unavailable':p.past+' spawned in total'})` : 'Seated in this role'),
     el('div', { class: 'card' }, p.occupants.length ? el('div', { class: 'chips' }, p.occupants.map(h => el('a', { class: 'chip', href: '#/team/' + h }, '@' + h))) : el('span', { class: 'muted' }, p.kind === 'worker' ? 'No workers running.' : 'Vacant.')));
   if (p.kind === 'worker') {
+    if(boundCompany)detail.append(el('p',{role:'status'},'Worker dispatch unavailable in this checkpoint.'));
+    else {
     const brief = el('textarea', { placeholder: 'What this worker should do. If you name a ticket, the ticket is its brief and this is extra instruction.' }), ticket = el('input', { placeholder: 'T-12 (optional)' });
-    const wr = await runtimePicker('', '', { ...p.resolved, account_source: p.account ? 'set on this pool' : 'the default account', model_source: p.model ? 'set on this pool' : p.resolved.model_source }, p.worker_models || []);
+    const wr = await runtimePicker('', '', { ...p.resolved, account_source: p.account ? 'set on this pool' : 'the default account', model_source: p.model ? 'set on this pool' : p.resolved.model_source }, p.worker_models || [], api);
     detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, p.worker_models?.length ? el('div', { class: 'muted' }, 'Automatic choice from suitable models: ' + p.worker_models.join(', ') + '. Account overrides use that account; model overrides constrain the list.') : null, field('Brief', brief),
       el('div', { class: 'grid2' }, field('Account', wr.account), field('Model', wr.model), field('Ticket to hand over', ticket)), wr.says,
       el('div', { class: 'actions' }, act('Spawn', async () => {
         const r = await tool('worker_spawn', { position: p.slug, brief: brief.value || undefined, ticket: ticket.value.trim() || undefined, model: wr.modelValue || undefined, account: wr.account.value || undefined });
         await refresh(); location.hash = '#/team/' + r.worker.slice(1) + '/session'; return 'Spawned ' + r.worker;
       }), el('span', { class: 'muted' }, 'The worker reports to you, runs in its own home directory, and leaves when it is done.'))));
+    }
   } else {
     const handle = el('input', { placeholder: 'handle' }), name = el('input', { placeholder: 'display name' }), persona = el('textarea', { placeholder: 'Optional: individual character and working style' });
     const kind = el('select', {}, el('option', { value: 'agent' }, 'Agent'), el('option', { value: 'human' }, 'Human'));

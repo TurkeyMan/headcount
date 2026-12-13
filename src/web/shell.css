@@ -1,0 +1,80 @@
+/* Study02 compact, flat client shell. Existing content keeps its renderer. */
+:root { --accent: #4658cb; --accent-ink: #fff; --bg: #f6f7fa; --soft: #edf0fc; --line: #dfe3ec; }
+@media (prefers-color-scheme: dark) { :root { --accent: #acb7ff; --accent-ink: #171b2e; --bg: #191c23; --soft: #292f43; --line: #394052; } }
+body { display: block; overflow: hidden; }
+[hidden] { display: none !important; }
+.client-shell { height: 100dvh; display: grid; grid-template-columns: 64px 320px minmax(0,1fr); }
+.client-rail { display: flex; flex-direction: column; gap: 3px; padding: 8px 3px; overflow-y: auto; background: var(--soft); border-right: 1px solid var(--line); }
+.client-rail .rail-entry { position: relative; min-height: 44px; padding: 8px 2px; display: flex; flex-direction: column; justify-content: center; align-items: center; font-size: 11px; color: var(--ink); border: 1px solid transparent; border-radius: 3px; }
+.client-rail .rail-entry[aria-current] { background: var(--panel); color: var(--accent); font-weight: 700; border-color: var(--accent); }
+.client-rail .badge { padding: 0 4px; font-size: 10px; }
+.client-brand { height: 32px; text-align: center; font-size: 20px; font-weight: 700; color: var(--accent); }
+.client-sidebar { min-height: 0; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); }
+.company-slot { padding: 10px 12px; border-bottom: 1px solid var(--line); min-height: 40px; }
+.company-slot:empty, .project-slot:empty { display: none; }
+.project-slot { padding: 4px 12px; }
+.sidebar-heading { height: 40px; flex: 0 0 40px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); font-size: 12px; }
+.context-host { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.context-host > * { min-height: 0; flex: 1; }
+.context-host > .list { width: auto; border: 0; overflow: auto; }
+.context-host .bar { padding: 8px; flex-wrap: wrap; }
+.client-work { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.client-toolbar { height: 40px; flex: 0 0 40px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.client-title { font-size: 13px; }
+.client-identity { margin-left: auto; font-size: 11px; color: var(--muted); }
+.client-view, .message-pane-host { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+#main { flex: 1; min-height: 0; min-width: 0; }
+#main > .top { padding: 6px 12px; min-height: 40px; }
+#main > .top h1 { font-size: 14px; }
+#main > .top .meta { font-size: 11px; }
+#main .body { padding: 12px; }
+#main .body.flush { padding: 0; }
+#main .split.contextual { display: flex; height: 100%; }
+#main .split.contextual > .detail { flex: 1; min-width: 0; }
+.card, button, input, select, textarea { border-radius: 3px; }
+.card { padding: 12px; box-shadow: none; }
+.drawer-toggle, .drawer-close, .drawer-backdrop { display: none; }
+.team-context { display: flex; flex-direction: column; }
+.team-search { margin: 8px; width: calc(100% - 16px); font-size: 12px; }
+#team { flex: 1; min-height: 0; overflow-y: auto; padding: 0 4px 10px; }
+.person, .person.agent { display: flex; align-items: center; gap: 4px; height: 32px; padding: 0 2px 0 calc(4px + var(--depth,0) * 6px); position: relative; font-size: 12px; }
+.person .person-name { color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 24px; flex: 1; }
+.person .model { flex: 0 0 24px; margin: 0; height: 24px; }
+.person .dot { flex: 0 0 9px; margin: 0 7px; }
+.person .row-ref { flex: 0 0 auto; max-width: 52px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.person .row-state { flex: 0 0 auto; color: var(--warn); font-size: 10px; font-weight: 600; }
+.person .row-state.failed { color: var(--bad); }
+.person .row-info, .person .more { position: static; flex: 0 0 24px; min-width: 24px; height: 28px; line-height: 24px; padding: 0; opacity: 1; border: 0; background: transparent; color: var(--muted); text-align: center; }
+.person .wait { position: static; flex: 0 0 18px; width: 18px; height: 28px; }
+.person.on, .person:hover, .person:focus-within { background: var(--soft); }
+.orgpos { padding: 8px 6px 3px !important; font-size: 10px; }
+.person-details { max-width: min(420px,calc(100vw - 24px)); width: 420px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 16px; overflow-wrap: anywhere; }
+.person-details::backdrop { background: #0006; }
+.person-details header { display: flex; justify-content: space-between; gap: 10px; }
+.person-details dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; font-size: 13px; }
+.person-details dt { color: var(--muted); }
+.person-details dd { margin: 0; }
+.filters button.active, button[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); font-weight: 700; border-color: var(--accent); }
+@media (max-width: 1024px) and (min-width: 761px) { .client-shell { grid-template-columns: 60px 280px minmax(0,1fr); } }
+@media (max-width: 760px) {
+  .client-shell { grid-template-columns: 56px minmax(0,1fr); }
+  .client-sidebar { position: fixed; z-index: 80; inset: 0 auto 0 56px; width: min(340px,calc(100vw - 56px)); overflow-y: auto; transform: translateX(-120%); visibility: hidden; }
+  #side.client-sidebar { max-height: none; border-bottom: 0; }
+  .drawer-open .client-sidebar { transform: none; visibility: visible; }
+  .drawer-open .drawer-backdrop { display: block; position: fixed; inset: 0; z-index: 70; background: #0005; border: 0; border-radius: 0; }
+  .drawer-toggle, .drawer-close { display: inline-block; min-height: 36px; font-size: 12px; }
+  .sidebar-heading { min-height: 48px; position: sticky; top: 0; background: var(--panel); z-index: 1; }
+  .client-toolbar { padding: 0 6px; gap: 6px; }
+  .client-identity { max-width: 85px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .client-title { font-size: 12px; }
+  .context-host, .team-context { flex: none; }
+  #team { flex: none; overflow: visible; }
+  .person, .person.agent { height: 44px; }
+  .person .row-info, .person .more, .person .wait { min-width: 30px; height: 44px; }
+  .client-rail .rail-entry { font-size: 10px; }
+  .client-view .split.contextual { display: flex; }
+  .client-view .split.contextual > .detail { display: block; }
+}
+
+.management-outcomes { flex:0 0 auto; min-height:0; max-height:120px; overflow:auto; background:var(--panel); border-top:1px solid var(--line); padding:6px; font-size:12px; overflow-wrap:anywhere; }
+.management-outcomes:empty { display:none; }

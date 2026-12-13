@@ -4,7 +4,8 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { DATA_DIR, now } from './db.ts';
+import { now } from './db.ts';
+import { companyRootKey } from './company.ts';
 import { Harness, HarnessError } from './harness.ts';
 import { callToolContent, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
@@ -14,6 +15,9 @@ import type { Ctx } from './tools.ts';
  * otherwise the server acts as the given human.
  */
 export function identify(h: Harness, env: NodeJS.ProcessEnv, fallbackStaffId?: () => number): Ctx {
+  if ((env.HARNESS_COMPANY !== undefined && env.HARNESS_COMPANY !== h.context.id)
+    || (env.HARNESS_HOME !== undefined && companyRootKey(env.HARNESS_HOME) !== companyRootKey(h.context.home)))
+    throw new HarnessError('Company context mismatch.');
   if (env.HARNESS_SESSION) {
     const s = h.session(Number(env.HARNESS_SESSION));
     const token = h.db.get<{ token: string | null }>('SELECT token FROM sessions WHERE id=?', s.id)?.token;
@@ -28,8 +32,8 @@ export async function serveStdio(ctx: Ctx) {
   const server = new McpServer({ name: 'harness', version: '1.0.0' });
   const record = (line: string) => {
     if (!ctx.sessionId) return;
-    mkdirSync(join(DATA_DIR, 'logs'), { recursive: true });
-    appendFileSync(join(DATA_DIR, 'logs', `S-${ctx.sessionId}.log`), `[${now()}] ${line}\n`);
+    mkdirSync(ctx.h.context.logsDir, { recursive: true });
+    appendFileSync(join(ctx.h.context.logsDir, `S-${ctx.sessionId}.log`), `[${now()}] ${line}\n`);
   };
   for (const t of toolsFor(ctx.h, ctx.staffId)) {
     server.registerTool(t.name, { description: t.description, inputSchema: t.shape }, async (args: unknown) => {

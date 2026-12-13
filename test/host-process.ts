@@ -1,5 +1,6 @@
 // Run outside the Codex sandbox via local-helper: real kill/reopen plus CLI process replacement.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { fork, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
@@ -18,6 +19,7 @@ function fixtureEnv(home: string): NodeJS.ProcessEnv {
   delete env.HARNESS_TOKEN;
   return env;
 }
+const fixtureCompany = (home: string) => `home-${createHash('sha256').update(process.platform === 'win32' ? home.toLowerCase() : home).digest('hex').slice(0, 24)}`;
 function child(mode: string, home: string) {
   const p = fork(join(import.meta.dirname, 'shutdown-child.ts'), [mode], { env: fixtureEnv(home), execArgv: ['--disable-warning=ExperimentalWarning'], silent: true });
   active.add(p); p.once('exit', () => active.delete(p));
@@ -39,6 +41,8 @@ try {
     const p = child(runtime, home);
     const ready = await message(p);
     assert.equal(ready.ready, true);
+    assert.equal(ready.home, home);
+    assert.equal(ready.company, fixtureCompany(home));
     const exited = once(p, 'exit');
     if (graceful) p.send('stop'); else p.kill('SIGKILL'); // Windows uses TerminateProcess, the equivalent uncatchable kill.
     await exited;
@@ -46,6 +50,8 @@ try {
     const recoveredExit = once(recover, 'exit');
     const recovered = await message(recover);
     await recoveredExit;
+    assert.equal(recovered.home, home);
+    assert.equal(recovered.company, ready.company);
     const s = recovered.sessions.find((s: any) => s.id === ready.sid);
     assert.equal(s.status, 'queued');
     assert.equal(s.sdk_session_id, `native-${runtime}`);

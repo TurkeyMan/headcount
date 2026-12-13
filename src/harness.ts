@@ -1,9 +1,10 @@
+import { commandResults } from './command-results.ts';
 // Domain core: org chart and seats, side-context, conversations, knowledge base, tickets/items,
 // projects, events and notices, vault. Plain synchronous DB work; tools and CLI are thin wrappers.
 import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
-import { DB, DATA_DIR, ftsQuery, now } from './db.ts';
+import { DB, ftsQuery, now } from './db.ts';
 import { recordUsage, usageHistory, archivedUsage } from './usage.ts';
 import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
@@ -11,6 +12,8 @@ import type { AccountUsage } from './accounts.ts';
 import { selectWorker } from './worker-selection.ts';
 import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink } from './reviews.ts';
 import type { ReviewPacket, ReviewRound, ReviewVerdict } from './reviews.ts';
+import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
+import type { CodeRef, CodeRefFields } from './code-refs.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
@@ -141,6 +144,8 @@ export class Harness {
   db: DB;
   constructor(db: DB = new DB()) { this.db = db; this.ensureDefaultAccounts(); }
 
+  get context() { return this.db.context; }
+
   // ───────────────────────────── references ─────────────────────────────
 
   /** "T-12", "C-5", "V-3", "S-2", "kb:slug", "P:slug" → [entity_type, id] */
@@ -248,7 +253,7 @@ export class Harness {
     const kind = p.kind ?? existing?.kind ?? 'default';
     let value = (p.value ?? (existing?.kind === kind ? existing.value : '')).trim();
     if (kind === 'default') value = '';
-    if (kind === 'config_dir' && !value) value = join(DATA_DIR, 'accounts', name);
+    if (kind === 'config_dir' && !value) value = join(this.context.accountsDir, name);
     if (kind === 'api_key_env') {
       if (provider === 'codex') fail('Codex accounts are a sign-in: use kind "default" or "config_dir". To use an API key, sign that profile in with it using the Codex CLI.');
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) fail('For api_key_env, give the NAME of an environment variable (e.g. ANTHROPIC_API_KEY_TEAM_B), not the key itself. Keys are never stored in the harness.');
@@ -897,7 +902,7 @@ export class Harness {
         throw new HarnessError(`C-${convId} has had ${burst} agent messages in ${AGENT_BURST_MINUTES} minutes with no human in between, so agents are paused there. Put the outcome or the open question on the ticket, or ask a human (ask_decision) if you are stuck. Do not move the discussion to another chat.`);
     }
     const types = this.checkImages(images);
-    const dir = join(DATA_DIR, 'attachments');
+    const dir = this.context.attachmentsDir;
     const staged: { tmp: string; final: string; placed: boolean }[] = [];
     try {
       if (images.length) mkdirSync(dir, { recursive: true });
@@ -906,7 +911,7 @@ export class Harness {
         const s = { tmp, final: '', placed: false }; staged.push(s);
         writeFileSync(tmp, img.bytes);
         return { ...types[i], name: img.name, bytes: img.bytes.length,
-          place: (rel: string) => { s.final = join(DATA_DIR, rel); renameSync(s.tmp, s.final); s.placed = true; } };
+          place: (rel: string) => { s.final = join(this.context.home, rel); renameSync(s.tmp, s.final); s.placed = true; } };
       }));
     } catch (e) {
       for (const s of staged) if (s.placed) rmSync(s.final, { force: true });   // the rows were rolled back: their files go too
@@ -1007,6 +1012,51 @@ export class Harness {
       `SELECT c.id, c.title, c.kind, c.status, c.updated_at, c.summary, (SELECT COUNT(*) FROM messages WHERE conversation_id=c.id) AS messages
        FROM conversations c WHERE ${where.join(' AND ')} ORDER BY c.updated_at DESC LIMIT ?`, ...params, opts.limit ?? 30)
       .map(r => ({ ...r, id: `C-${r.id}`, tags: this.tagsOf('conversation', r.id), members: this.members(r.id).map(m => '@' + m.handle) }));
+  }
+
+  /** Bounded UI index; current reads, not a snapshot across concurrent activity. */
+  conversationPage(opts: { member?: number; mode?: string; query?: string; status?: string; cursor?: string; limit?: number } = {}) {
+    const mode = opts.mode ?? 'mine', query = (opts.query ?? '').trim();
+    if (!['mine', 'discover'].includes(mode)) fail('Invalid conversation mode');
+    if (mode === 'mine' && !opts.member) fail('Mine requires a bound caller');
+    if (query.length > 200) fail('Conversation search is limited to 200 characters');
+    if (opts.status && !['open', 'concluded'].includes(opts.status)) fail('Invalid conversation status');
+    const limit = opts.limit ?? 40;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail('Page size must be 1–100');
+    const q = ftsQuery(query);
+    if (mode === 'discover' && !q) return { rows: [], nextCursor: null, hasMore: false, searchRequired: true };
+    const where = ['1=1'], params: (string | number)[] = [];
+    if (mode === 'mine') {
+      where.push('EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)');
+      params.push(opts.member!);
+    }
+    if (opts.status) { where.push('c.status=?'); params.push(opts.status); }
+    if (q) {
+      where.push(`(c.id IN (SELECT rowid FROM conv_fts WHERE conv_fts MATCH ?)
+        OR c.id IN (SELECT m.conversation_id FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid WHERE messages_fts MATCH ?)
+        OR c.id IN (SELECT cm.conversation_id FROM conversation_members cm JOIN staff s ON s.id=cm.staff_id WHERE instr(lower(s.handle),?)>0 OR instr(lower(s.name),?)>0)
+        OR 'c-'||c.id=?)`);
+      params.push(q, q, query.toLowerCase().replace(/^@/, ''), query.toLowerCase().replace(/^@/, ''), query.toLowerCase());
+    }
+    // Bind cursors to their query so accidental reuse never silently loses results.
+    const scope = JSON.stringify([mode, mode === 'mine' ? opts.member : null, query, opts.status ?? '']);
+    if (opts.cursor) {
+      if (opts.cursor.length > 2000) fail('Invalid conversation cursor');
+      let cursor: any;
+      try { cursor = JSON.parse(Buffer.from(opts.cursor, 'base64url').toString('utf8')); } catch { fail('Invalid conversation cursor'); }
+      if (!cursor || cursor.scope !== scope || typeof cursor.at !== 'string' || !/^\d{4}-\d\d-\d\dT/.test(cursor.at) || !Number.isSafeInteger(cursor.id) || cursor.id < 1) fail('Invalid conversation cursor');
+      where.push('(c.updated_at < ? OR (c.updated_at = ? AND c.id < ?))');
+      params.push(cursor.at, cursor.at, cursor.id);
+    }
+    const found = this.db.all<any>(`SELECT c.id,c.title,c.kind,c.status,c.updated_at,c.summary,
+      (SELECT COUNT(*) FROM messages WHERE conversation_id=c.id) AS messages
+      FROM conversations c WHERE ${where.join(' AND ')} ORDER BY c.updated_at DESC,c.id DESC LIMIT ?`, ...params, limit + 1);
+    const hasMore = found.length > limit, page = found.slice(0, limit), last = page.at(-1);
+    return {
+      rows: page.map(r => ({ ...r, id: `C-${r.id}`, tags: this.tagsOf('conversation', r.id), members: this.members(r.id).map(m => '@' + m.handle) })),
+      hasMore, searchRequired: false,
+      nextCursor: hasMore ? Buffer.from(JSON.stringify({ scope, at: last.updated_at, id: last.id })).toString('base64url') : null,
+    };
   }
 
   concludeConversation(convId: number, by: number, summary: string) {
@@ -1282,6 +1332,61 @@ export class Harness {
     });
   }
 
+  canEditCodeRefs(ticketId: number, by: number): boolean {
+    const t = this.ticket(ticketId), actor = this.staff(by);
+    return by === t.assignee_id || by === t.owner_id || this.canManage(actor);
+  }
+
+  codeRefs(ticketId: number): CodeRef[] {
+    this.ticket(ticketId);
+    return this.db.all<CodeRef>('SELECT * FROM ticket_code_refs WHERE ticket_id=? ORDER BY id', ticketId);
+  }
+
+  /** Identity comes from the bound caller; version checks protect stale editors. */
+  saveCodeRef(ticketId: number, by: number, fields: Partial<CodeRefFields>, refId?: number, version?: number): CodeRef {
+    return this.db.tx(() => {
+      if (!this.canEditCodeRefs(ticketId, by)) fail('Only the ticket assignee, owner or a manager may edit code references.');
+      const previous = refId === undefined ? undefined : this.codeRefs(ticketId).find(r => r.id === refId) ?? fail('No such code reference on this ticket.');
+      if (previous && previous.version !== version) fail('Code reference changed; reopen the editor before saving.');
+      let values: CodeRefFields;
+      try { values = normalizeCodeRef({ ...previous, ...fields }); } catch (e) { fail((e as Error).message); }
+      const at = now();
+      const id = previous ? previous.id : this.db.insert(`INSERT INTO ticket_code_refs
+        (ticket_id,repo_url,local_path,branch,base_ref,pr_url,title,added_by,added_at,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        ticketId, ...CODE_REF_FIELDS.map(k => values[k]), by, at, by, at);
+      if (previous) this.db.run(`UPDATE ticket_code_refs SET repo_url=?,local_path=?,branch=?,base_ref=?,pr_url=?,title=?,version=version+1,updated_by=?,updated_at=? WHERE id=?`,
+        ...CODE_REF_FIELDS.map(k => values[k]), by, at, id);
+      const row = this.codeRefs(ticketId).find(r => r.id === id)!;
+      this.codeRefChanged(ticketId, by, previous ? 'updated' : 'added', row);
+      return row;
+    });
+  }
+
+  removeCodeRef(ticketId: number, by: number, refId: number, version: number): string {
+    return this.db.tx(() => {
+      if (!this.canEditCodeRefs(ticketId, by)) fail('Only the ticket assignee, owner or a manager may edit code references.');
+      const row = this.codeRefs(ticketId).find(r => r.id === refId) ?? fail('No such code reference on this ticket.');
+      if (row.version !== version) fail('Code reference changed; reopen the editor before removing.');
+      this.db.run('DELETE FROM ticket_code_refs WHERE id=? AND ticket_id=?', refId, ticketId);
+      this.codeRefChanged(ticketId, by, 'removed', row);
+      return 'Code reference removed';
+    });
+  }
+
+  private codeRefChanged(ticketId: number, by: number, action: string, row: CodeRef) {
+    const t = this.ticket(ticketId);
+    this.db.run('UPDATE tickets SET updated_at=? WHERE id=?', now(), ticketId);
+    this.logTicket(ticketId, by, 'change', `Code reference ${row.id} v${row.version} ${action}`);
+    this.emit({ type: 'ticket.code_ref', entity: ['ticket', ticketId], actor: by,
+      project_id: t.project_id, tags: this.tagsOf('ticket', ticketId), payload: { action, reference: row },
+      summary: `T-${ticketId} — @${this.staff(by).handle} ${action} code reference ${row.id} (declared pointer)` });
+  }
+
+  renderCodeRefs(ticketId: number): string {
+    const rows = this.codeRefs(ticketId);
+    return rows.length ? 'Code references (declared pointers; not merge evidence):\n' + rows.map(r => '  ' + codeRefText(r)).join('\n') : '';
+  }
+
   updateTicket(id: number, by: number, patch: Partial<{
     status: string; title: string; label: string; brief: string; kind: string; priority: string; due_at: string; owner: string; assignee: string;
     now: string; result: string; workdirs: string[]; tags: string[]; add_depends_on: number[]; project: string; milestone: number;
@@ -1543,6 +1648,11 @@ export class Harness {
       review.result_json ? reviewResultText(id, review.round, JSON.parse(review.result_json)) : 'Review verdict pending.');
     if (links.length) out.push('Linked: ' + links.join('; '));
     if (t.result) out.push(`Result: ${t.result}`);
+    const evidence = commandResults(this, id);
+    if (evidence.length) out.push('Command results (read with command_result_view):', ...evidence.map(r =>
+      `  R-${r.id}: ${r.command} · exit ${r.exit_code} · ${this.handleOf(r.staff_id)}${r.session_id ? ` S-${r.session_id}` : ''}${r.item_id ? ` · proves #${r.item_id}` : ''} · V-${r.vault_id}${r.original_bytes > r.retained_bytes ? ' (head/tail retained)' : ''}`));
+    const codeRefs = this.renderCodeRefs(id);
+    if (codeRefs) out.push(codeRefs);
     const n = opts.log ?? 8, total = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM ticket_log WHERE ticket_id=?', id)!.n;
     if (n && total) {
       out.push(`Log (${Math.min(n, total)} of ${total})`);
@@ -2040,6 +2150,7 @@ export class Harness {
       // one review chat per ticket, between whoever asks and the reviewer; later rounds reuse it
       let convId = this.reviewChat(t.id, reviewer.id);
       const ask = `Review round ${round} of T-${t.id} "${t.title}", requested by @${me.handle}.${note?.trim() ? `\n\n${note.trim()}` : ''}\n\n`
+        + (this.renderCodeRefs(t.id) ? this.renderCodeRefs(t.id) + '\n\n' : '')
         + `@${reviewer.handle}: read the ticket with ticket_get${round > 1 ? ' and what changed since your last round' : ''}, then check the work yourself. Post findings here, addressed to @${me.handle}. `
         + `Then set check #${item.id} with a one-line verdict: done if it passes, or leave it open with an outcome saying what must change. Do not change the ticket's status or assignee, and do not edit files.`;
       const live = this.activeSession(reviewer.id);
@@ -2463,7 +2574,7 @@ export class Harness {
     const a = this.db.get<Attachment & { conversation_id: number; author: string }>(
       `SELECT a.*, m.conversation_id, '@'||s.handle AS author FROM attachments a JOIN messages m ON m.id=a.message_id JOIN staff s ON s.id=a.created_by WHERE a.id=?`, id)
       ?? fail(`No such attachment: A-${id}`);
-    const root = join(DATA_DIR, 'attachments'), file = join(DATA_DIR, a.path);
+    const root = this.context.attachmentsDir, file = join(this.context.home, a.path);
     if (dirname(file) !== root) fail(`A-${id} has a bad path on record.`);
     if (!existsSync(file)) fail(`The file for A-${id} is missing.`);
     return { ...a, file };
@@ -2488,8 +2599,8 @@ export class Harness {
     if (!existsSync(p.src)) fail(`Nothing at ${p.src}`);
     const id = this.db.insert('INSERT INTO vault (title,description,rel_path,staff_id,session_id,ticket_id,created_at) VALUES (?,?,?,?,?,?,?)',
       p.title, p.description ?? '', '', p.by, p.session_id ?? null, p.ticket_id ?? null, now());
-    const rel = join(String(id), basename(p.src)), dest = join(DATA_DIR, 'vault', rel);
-    mkdirSync(join(DATA_DIR, 'vault', String(id)), { recursive: true });
+    const rel = join(String(id), basename(p.src)), dest = join(this.context.vaultDir, rel);
+    mkdirSync(join(this.context.vaultDir, String(id)), { recursive: true });
     cpSync(p.src, dest, { recursive: true });
     const size = (f: string): number => statSync(f).isDirectory() ? readdirSync(f).reduce((n, c) => n + size(join(f, c)), 0) : statSync(f).size;
     this.db.run('UPDATE vault SET rel_path=?, bytes=? WHERE id=?', rel, size(dest), id);
@@ -2512,7 +2623,7 @@ export class Harness {
 
   vaultPath(id: number): string {
     const v = this.db.get<{ rel_path: string }>('SELECT rel_path FROM vault WHERE id=?', id) ?? fail(`No such vault item: V-${id}`);
-    return join(DATA_DIR, 'vault', v.rel_path);
+    return join(this.context.vaultDir, v.rel_path);
   }
 }
 

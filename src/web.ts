@@ -1,20 +1,22 @@
+import { commandFile, commandOutput, commandResults } from './command-results.ts';
 // Local web UI server. The browser acts as one human staff member; every change goes through the same
 // tools agents use (POST /api/tool/<name>), so the UI cannot do anything the harness rules do not allow.
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DATA_DIR } from './db.ts';
 import { Harness, HarnessError, shortLabel } from './harness.ts';
 import type { EntityRef, Session, Staff, Ticket } from './harness.ts';
 import { hostState } from './host-control.ts';
 import { buildSystemPrompt } from './host.ts';
 import { callTool } from './tools.ts';
 import { refreshAccounts } from './accounts.ts';
-import { fullHistory, recordSize } from './records.ts';
+import { recordsFor } from './records.ts';
 import { restOf, waitInputs, waitingOn } from './waiting.ts';
 import { modelOptions } from './model-options.ts';
+import { webDm, webConversation, parseWebSessionLog } from './web-message-resources.ts';
 import type { WaitInputs } from './waiting.ts';
+import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
 
@@ -45,7 +47,30 @@ export const resumability = (s: Pick<Session, 'status' | 'sdk_session_id'>) =>
 /** A route's reply that is a file rather than JSON. */
 class FileReply { mime: string; data: Buffer; constructor(mime: string, data: Buffer) { this.mime = mime; this.data = data; } }
 
+/** Page-local metadata, using the same Harness/database as the ticket route. No cross-company cache.
+ *  The current single-company human web API has no additional ticket read ACL. Retain that
+ *  route's visibility checks when integrating company-scoped authorization (T-92). */
+export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
+  const ids = new Set<number>();
+  let budget = 1_000_000;
+  for (const { body } of messages) {
+    const text = body.slice(0, budget); budget -= text.length;
+    for (const m of text.matchAll(/\bT-([1-9]\d*)\b/g)) {
+      if (text.length < body.length && m.index! + m[0].length === text.length) continue;
+      const id = Number(m[1]);
+      if (Number.isSafeInteger(id)) ids.add(id);
+      if (ids.size === 256) break;
+    }
+    if (!budget || ids.size === 256) break;
+  }
+  if (!ids.size) return {};
+  const rows = h.db.all<{ id: number; title: string; label: string | null }>(
+    `SELECT id,title,label FROM tickets WHERE id IN (${[...ids].map(() => '?').join(',')}) ORDER BY id`, ...ids);
+  return Object.fromEntries(rows.map(t => [`T-${t.id}`, { short: shortLabel(t), title: t.title }]));
+}
+
 export function startWeb(h: Harness, opts: { me: string; port?: number; onListening?: () => void }) {
+  const { fullHistory, recordSize } = recordsFor(h.context);
   const port = opts.port ?? 4780, meId = h.staff(opts.me).id;
 
   const activity = (s: Staff) => {
@@ -79,18 +104,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       : (r => ({ name: r.model, runtime: r.provider, source: 'default' }))(h.explainRuntime(s));
     return { handle: s.handle, name: s.name, display: displayName(s), kind: s.kind, status: s.status, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, model, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w) };
   };
-  const dmWith = (other: number) => h.db.get<{ id: number }>(
-    `SELECT c.id FROM conversations c WHERE c.kind='chat'
-       AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)
-       AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)
-       AND (SELECT COUNT(*) FROM conversation_members WHERE conversation_id=c.id)=2 ORDER BY c.updated_at DESC LIMIT 1`, meId, other)?.id
-    // T-28: others may have joined a chat since (an @mention adds them), so fall back to the latest chat one of the two opened that both are still in.
-    // Only untitled chats (auto-named "@a ↔ @b" by openConversation) count: a titled one is a topic, not their 1:1 (agreed with @riley, C-11).
-    ?? h.db.get<{ id: number }>(
-    `SELECT c.id FROM conversations c WHERE c.kind='chat' AND c.title IN (?,?) AND c.created_by IN (?,?)
-       AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)
-       AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)
-       ORDER BY c.updated_at DESC LIMIT 1`, `@${h.staff(meId).handle} ↔ @${h.staff(other).handle}`, `@${h.staff(other).handle} ↔ @${h.staff(meId).handle}`, meId, other, meId, other)?.id;
+  const dmWith = (other: number) => webDm(h, meId, other);
 
   // T-38: tickets as records for the UI to draw (the text from renderTicket stays the agents' view).
   const handleOf = (id: number | null) => id ? '@' + h.staff(id).handle : null;
@@ -114,7 +128,10 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       parent: t.parent_id ? ticketSummary(h.ticket(t.parent_id)) : null, origin: t.origin_ticket_id ? ticketSummary(h.ticket(t.origin_ticket_id)) : null,
       items: h.itemsOf('ticket', id).map(i => ({ id: i.id, kind: i.kind, text: i.text, state: i.state, outcome: i.outcome, sub: i.sub_ticket_id ? ticketSummary(h.ticket(i.sub_ticket_id)) : null })),
       depends_on: h.db.all<Ticket>('SELECT t.* FROM ticket_deps d JOIN tickets t ON t.id=d.depends_on WHERE d.ticket_id=? ORDER BY t.id', id).map(ticketSummary),
+      command_results: commandResults(h, id).map(r => ({ ...r, by: '@' + h.staff(r.staff_id).handle, tail: commandOutput(h, r.id).slice(-4000) })),
       workdirs: JSON.parse(t.workdirs) as string[],
+      code_refs: h.codeRefs(id).map(r => ({ ...r, label: codeRefLabel(r), pr_label: codeRefLabel({ ...r, branch: null }).slice(1, -1), branch_url: codeRefBranchUrl(r) })),
+      can_edit_code_refs: h.canEditCodeRefs(id, meId),
       links: h.db.all<{ t: string; i: number; note: string | null }>(
         `SELECT to_type AS t, to_id AS i, note FROM links WHERE from_type='ticket' AND from_id=?
          UNION SELECT from_type, from_id, note FROM links WHERE to_type='ticket' AND to_id=?`, id, id)
@@ -125,19 +142,13 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
   };
 
   /** Whether a host process is running the agents right now: it leaves a heartbeat every few seconds. */
-  const hostAlive = () => { return !!hostState(); };
+  const hostAlive = () => { return !!hostState(h.context); };
 
   /** Parse a session's audit log into entries. */
   function sessionLog(id: number, tail: number) {
-    const file = join(DATA_DIR, 'logs', `S-${id}.log`);
+    const file = join(h.context.logsDir, `S-${id}.log`);
     if (!existsSync(file)) return [];
-    const entries: { at: string; kind: string; text: string }[] = [];
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      const m = /^\[(\d{4}-\d\d-\d\dT[\d:.]+Z)\] (PROMPT|STEER|TOOL|USES|THINKS) ?(.*)$/.exec(line);
-      if (m) entries.push({ at: m[1], kind: m[2], text: m[3] });
-      else if (entries.length && line) entries[entries.length - 1].text += '\n' + line;
-    }
-    return entries.slice(-tail);
+    return parseWebSessionLog(readFileSync(file, 'utf8'), tail);
   }
 
   /** One session as the Session tab shows it; also served alone so the tab can keep it current while open (T-78). */
@@ -191,8 +202,16 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       return { total: all.length, entries: all.slice(-tail).map((t, i) => ({ n: all.length - Math.min(tail, all.length) + i + 1, kind: t.kind, role: t.role,
         name: t.kind === 'text' ? null : t.name, text: t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output })) };
     }],
+    ['GET', /^\/api\/conversation-page$/, (_m, _b, url) => h.conversationPage({
+      member: meId, mode: url.searchParams.get('mode') ?? 'mine', query: url.searchParams.get('query') ?? '',
+      status: url.searchParams.get('status') || undefined, cursor: url.searchParams.get('cursor') || undefined,
+      limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 40,
+    })],
     ['GET', /^\/api\/conversations$/, (_m, _b, url) => h.listConversations({ member: url.searchParams.get('mine') === '1' ? meId : undefined, limit: 100 })],
-    ['GET', /^\/api\/conversation\/C?-?(\d+)$/, m => ({ ...h.readConversation(Number(m[1]), meId, { limit: 200 }), spend: h.spendOf('conversation', Number(m[1])) })],
+    ['GET', /^\/api\/conversation\/C?-?(\d+)$/, m => {
+      const c = webConversation(h, meId, Number(m[1]));
+      return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
+    }],
     ['GET', /^\/api\/positions$/, () => h.positions().map(p => ({
       slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage,
       reports_to: p.reports_to ? h.position(p.reports_to).slug : '', account: p.account_id ? h.account(p.account_id).name : '', occupants: h.occupants(p.id).map(s => s.handle),
@@ -216,6 +235,9 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     ['GET', /^\/api\/usage-history$/, () => h.archivedUsage()],
     ['GET', /^\/api\/accounts\/([^/]+)\/history$/, m => h.usageHistory(h.account(decodeURIComponent(m[1])).id)],
     ['POST', /^\/api\/accounts\/refresh$/, async (_m, body) => { await refreshAccounts(h, body?.name); return { ok: true }; }],
+    ['GET', /^\/api\/command-result\/R?-?(\d+)\/(log|screenshot)$/, m => {
+      const f = commandFile(h, Number(m[1]), m[2] === 'screenshot'); return new FileReply(f.mime, readFileSync(f.file));
+    }],
     // T-22: the image behind an attachment. Only files recorded in the attachments table are served; the id is the only input.
     ['GET', /^\/api\/attachment\/A?-?(\d+)$/, m => { const a = h.attachment(Number(m[1])); return new FileReply(a.mime, readFileSync(a.file)); }],
     ['GET', /^\/api\/inbox$/, () => h.inbox(meId, { include_read: true, limit: 60 })],
@@ -241,6 +263,36 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     try {
       if (req.method === 'GET' && url.pathname === '/knowledge-base.mjs')
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'knowledge-base.mjs'), 'utf8'), 'text/javascript');
+      // Explicit no-build asset allowlist; never use a request path as a filesystem path.
+      const assets: Record<string, [string, string]> = {
+        '/assets/management-application.js': ['management-application.js', 'text/javascript; charset=utf-8'],
+        '/assets/management-recovery.js': ['management-recovery.js', 'text/javascript; charset=utf-8'],
+        '/assets/role-access.js': ['role-access.js', 'text/javascript; charset=utf-8'],
+        '/assets/role-create.js': ['role-create.js', 'text/javascript; charset=utf-8'],
+        '/assets/projects.js': ['projects.js', 'text/javascript; charset=utf-8'],
+        '/assets/projects.css': ['projects.css', 'text/css; charset=utf-8'],
+        '/assets/company-binding.js': ['company-binding.js', 'text/javascript; charset=utf-8'],
+        '/assets/company-message-transport.js': ['company-message-transport.js', 'text/javascript; charset=utf-8'],
+        '/assets/tickets.js': ['tickets.js', 'text/javascript; charset=utf-8'],
+        '/assets/tickets.css': ['tickets.css', 'text/css; charset=utf-8'],
+        '/assets/shell.js': ['shell.js', 'text/javascript'],
+        '/assets/attention-binding.js': ['attention-binding.js', 'text/javascript; charset=utf-8'],
+        '/assets/attention.js': ['attention.js', 'text/javascript; charset=utf-8'],
+        '/assets/attention.css': ['attention.css', 'text/css; charset=utf-8'],
+        '/assets/shell.css': ['shell.css', 'text/css'],
+        '/assets/personal-conversations.js': ['personal-conversations.js', 'text/javascript; charset=utf-8'],
+        '/assets/personal-conversations.css': ['personal-conversations.css', 'text/css; charset=utf-8'],
+        '/assets/message-state.js': ['message-state.js', 'text/javascript'],
+        '/assets/message-renderer.js': ['message-renderer.js', 'text/javascript'],
+        '/assets/message-panes.js': ['message-panes.js', 'text/javascript'],
+        '/assets/message-workspace.js': ['message-workspace.js', 'text/javascript'],
+        '/assets/message-panes.css': ['message-panes.css', 'text/css'],
+      };
+      if (req.method === 'GET' && url.pathname.startsWith('/assets/')) {
+        const asset = assets[url.pathname];
+        if (!asset) return send(res, 404, { error: 'Unknown asset' });
+        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', asset[0]), 'utf8'), asset[1]);
+      }
       if (req.method === 'GET' && !url.pathname.startsWith('/api/'))
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8'), 'text/html');
       // This server acts with a human's authority: only accept same-origin JSON requests.

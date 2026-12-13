@@ -1,0 +1,63 @@
+{
+  "base": "7a26b798baf796c54a7f99603f2a16caf0084c78",
+  "checks": [
+    {
+      "name": "landed request and notice API shapes with actual recipient/company",
+      "pass": true
+    },
+    {
+      "name": "capped50 counts and latest60 notices remain honest",
+      "pass": true
+    },
+    {
+      "name": "actual event types and body references retained",
+      "pass": true
+    },
+    {
+      "name": "opening HTTP index neither marks notices read nor resolves requests",
+      "pass": true
+    },
+    {
+      "name": "changed actual HTTP recipient rejects displayed prior scope before POST",
+      "pass": true
+    },
+    {
+      "name": "company context/name mismatch rejected before POST",
+      "pass": true
+    },
+    {
+      "name": "rebound incompatible home is unknown and cannot write",
+      "pass": true
+    },
+    {
+      "name": "existing server same-origin guard retained",
+      "pass": true
+    },
+    {
+      "name": "one explicit full-scope POST clears unseen unread without resolving requests",
+      "pass": true
+    },
+    {
+      "name": "other recipient and separate company remain unchanged",
+      "pass": true
+    },
+    {
+      "name": "separate explicit company adapter reads its own actual data",
+      "pass": true
+    },
+    {
+      "name": "unknown bound company display cannot issue HTTP write",
+      "pass": true
+    },
+    {
+      "name": "owned HTTP serves exact combined entry with uncalled optional Attention hook",
+      "pass": true
+    }
+  ],
+  "cleanup": {
+    "serversClosed": 3,
+    "databasesClosed": 2,
+    "onlyDisposableHome": true,
+    "disposableHomeRemoved": true
+  }
+}

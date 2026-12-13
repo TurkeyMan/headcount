@@ -7,8 +7,9 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import { DATA_DIR, now } from './db.ts';
+import { now } from './db.ts';
 import type { Account, Harness } from './harness.ts';
+import { hasProviderEntry, isProviderHome, enterProviderProbe } from './provider-entry.ts';
 
 export type UsageWindow = { key?: string; duration_ms?: number; label: string; used_pct: number | null; resets_at: string | null };
 export type AccountUsage = {
@@ -88,8 +89,8 @@ export class CodexServer {
 const iso = (seconds: number | null | undefined) => seconds ? new Date(seconds * 1000).toISOString() : null;
 const spanLabel = (mins: number | null | undefined) => !mins ? 'Limit' : mins === 300 ? '5-hour' : mins === 10080 ? 'Weekly' : mins % 1440 === 0 ? `${mins / 1440}-day` : `${Math.round(mins / 60)}-hour`;
 
-async function probeCodex(a: Account): Promise<AccountUsage> {
-  const { env } = accountEnv(a), srv = new CodexServer({ env });
+async function probeCodex(h: Harness, a: Account): Promise<AccountUsage> {
+  const env = h.context.childEnv(accountEnv(a).env), srv = new CodexServer({ env });
   try {
     await srv.init();
     const acct = (await srv.request('account/read', {})).account;
@@ -109,14 +110,15 @@ async function probeCodex(a: Account): Promise<AccountUsage> {
   } finally { srv.kill(); }
 }
 
-async function probeClaude(a: Account): Promise<AccountUsage> {
-  const { env, error } = accountEnv(a);
+async function probeClaude(h: Harness, a: Account): Promise<AccountUsage> {
+  const accountEnvironment = accountEnv(a);
+  const { error } = accountEnvironment, env = h.context.childEnv(accountEnvironment.env);
   if (error) return { ok: false, checked_at: now(), windows: [], models: [], error };
   const ac = new AbortController();
   let release!: () => void;
   const hold = new Promise<void>(r => { release = r; });
   // a session that is never given a prompt: it answers control requests and spends nothing
-  const q = query({ prompt: (async function* (): AsyncGenerator<SDKUserMessage> { await hold; })(), options: { cwd: DATA_DIR, env, settingSources: [], abortController: ac } });
+  const q = query({ prompt: (async function* (): AsyncGenerator<SDKUserMessage> { await hold; })(), options: { cwd: h.context.home, env, settingSources: [], abortController: ac } });
   void (async () => { try { for await (const _ of q) { /* drain */ } } catch { /* closed */ } })();
   const within = <T>(p: Promise<T>) => Promise.race([p, new Promise<T>((_, bad) => setTimeout(() => bad(new Error('timed out')), 45_000))]);
   try {
@@ -136,15 +138,21 @@ async function probeClaude(a: Account): Promise<AccountUsage> {
   } finally { release(); ac.abort(); }
 }
 
-const inFlight = new Map<number, Promise<AccountUsage>>();
+const refreshers = new WeakMap<Harness, Map<number, Promise<AccountUsage>>>();
 /** Read one account's identity, limits and models, and store the result on the account. */
 export function refreshAccount(h: Harness, a: Account): Promise<AccountUsage> {
-  let p = inFlight.get(a.id);
+  if (isProviderHome(h) && !hasProviderEntry(h)) return Promise.resolve({ ok: false, checked_at: now(), windows: [], models: [], error: 'Coordinated enrollment/reconciliation required; no legacy probe' });
+  let inFlight = refreshers.get(h);
+  if (!inFlight) { inFlight = new Map(); refreshers.set(h, inFlight); }
+  const pending = inFlight;
+  let p = pending.get(a.id);
   if (!p) {
-    p = (a.provider === 'codex' ? probeCodex(a) : probeClaude(a))
+    p = (hasProviderEntry(h) ? enterProviderProbe(h, a.id, a.provider).then(result => result.kind === 'completed'
+      ? result.value : { ok: false, checked_at: now(), windows: [], models: [], error: `Coordinated probe ${result.kind}: ${result.reason}` })
+      : a.provider === 'codex' ? probeCodex(h, a) : probeClaude(h, a))
       .catch((e: Error): AccountUsage => ({ ok: false, checked_at: now(), windows: [], models: [], error: e.message.slice(0, 300) }))
-      .then(u => { h.setAccountUsage(a.id, u); return u; }).finally(() => { inFlight.delete(a.id); });
-    inFlight.set(a.id, p);
+      .then(u => { h.setAccountUsage(a.id, u); return u; }).finally(() => { pending.delete(a.id); });
+    pending.set(a.id, p);
   }
   return p;
 }

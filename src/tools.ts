@@ -1,3 +1,4 @@
+import { commandFile, commandLogPath, commandOutput, commandResult, recordCommand } from './command-results.ts';
 // The harness tool set. Each tool is bound to a caller identity (ctx), so an agent can only ever act as itself.
 // The same definitions serve agent sessions (as MCP tools) and humans (through the CLI).
 import { cpSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -7,10 +8,10 @@ import { Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS,
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
-import { fullHistory, renderHistory } from './records.ts';
 import { requestRestart } from './host-control.ts';
 import { approveLanding, requestLanding, landingStatus } from './landing-queue.ts';
 import { reviewPacketSchema, reviewVerdictSchema } from './reviews.ts';
+import { recordsFor } from './records.ts';
 
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
 export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean };
@@ -87,6 +88,27 @@ function readImages(c: Ctx, list: z.infer<typeof imagesArg>): ImageFile[] | unde
 }
 
 // ── identity & org ──
+// T-62: explicitly recorded evidence, usable by workers and local helpers.
+tool('record_command', 'Attach evidence of a command already run to a ticket (does not execute it). Retains at most 64 KiB UTF-8 output, keeping head and tail. Supply output or log_path in your granted workspace, an optional checklist item and at most one screenshot.', {
+  ticket: id('T-n'), item: id('Checklist item number').optional(), command: z.string().min(1), cwd: z.string().min(1),
+  exit_code: z.number().int(), started_at: z.string(), ended_at: z.string(), note: z.string().optional(),
+  output: z.string().optional(), log_path: z.string().optional(), screenshot: imagesArg,
+}, (c, a) => {
+  if ((a.output == null) === (a.log_path == null)) throw new HarnessError('Give exactly one of output or log_path.');
+  if ((a.screenshot?.length ?? 0) > 1) throw new HarnessError('At most one screenshot per command result.');
+  const file = a.log_path == null ? undefined : commandLogPath(c.h, c.sessionId, c.home, a.log_path);
+  return recordCommand(c.h, { by: c.staffId, sessionId: c.sessionId, ticket: parseId(a.ticket), item: a.item == null ? undefined : parseId(a.item),
+    command: a.command, cwd: a.cwd, exit_code: a.exit_code, started_at: a.started_at, ended_at: a.ended_at, note: a.note,
+    output: a.output, file, screenshot: readImages(c, a.screenshot)?.[0] });
+});
+tool('command_result_view', 'Read retained command output as text with metadata, without filesystem access. Set screenshot to view its optional image.', {
+  result: id('R-n'), screenshot: z.boolean().optional(),
+}, (c, a) => {
+  const r = commandResult(c.h, parseId(a.result));
+  if (a.screenshot) { const f = commandFile(c.h, r.id, true); return new ToolImage(`R-${r.id} screenshot`, f.mime, readFileSync(f.file)); }
+  return { ...r, output: commandOutput(c.h, r.id) };
+});
+
 tool('whoami', 'Your identity, seats, managers, reports, side-context, assigned tickets and unread notice count. Start here when you wake up unsure of your state.', {}, c => {
   const me = c.h.staff(c.staffId), seats = c.h.seatsOf(me.id);
   return {
@@ -258,6 +280,24 @@ tool('ticket_update', 'Change a ticket. Keep `now` current: one line saying wher
   const { ticket, ...patch } = a;
   return c.h.updateTicket(parseId(ticket), c.staffId, { ...patch, add_depends_on: patch.add_depends_on?.map(parseId) });
 });
+const codeRefFields = {
+  repo_url: z.string().nullable().optional().describe('Credential-free HTTPS repository identity; distinct from checkout path'),
+  local_path: z.string().nullable().optional().describe('Absolute local checkout location; does not grant access or establish remote identity'),
+  branch: z.string().nullable().optional().describe('Declared branch/ref, preferably full refs/heads/...'),
+  base_ref: z.string().nullable().optional().describe('Intended landing/base ref; no default inferred'),
+  pr_url: z.string().nullable().optional().describe('Credential-free HTTPS PR pointer, not proof of merge'),
+  title: z.string().nullable().optional(),
+};
+tool('code_ref_add', 'Add a declared code pointer to a ticket. Give repository URL or local checkout path, and branch or PR URL. Add separate rows for multiple PRs; do not assume they share a branch. Assignee, owner or manager only. No fetch or merge verification.', {
+  ticket: id('T-12'), ...codeRefFields,
+}, (c, a) => { const { ticket, ...fields } = a; return c.h.saveCodeRef(parseId(ticket), c.staffId, fields); });
+tool('code_ref_update', 'Update a declared code pointer. Omitted fields remain; null or empty clears a field. Supply current version to reject stale changes. No verified review or merge evidence is changed.', {
+  ticket: id('T-12'), reference: z.number().int().positive(), version: z.number().int().positive(), ...codeRefFields,
+}, (c, a) => { const { ticket, reference, version, ...fields } = a; return c.h.saveCodeRef(parseId(ticket), c.staffId, fields, reference, version); });
+tool('code_ref_remove', 'Remove a declared code pointer from its ticket, with current version. Assignee, owner or manager only; no filesystem or remote changes.', {
+  ticket: id('T-12'), reference: z.number().int().positive(), version: z.number().int().positive(),
+}, (c, a) => c.h.removeCodeRef(parseId(a.ticket), c.staffId, a.reference, a.version));
+
 tool('ticket_note', 'Append one terse line to a ticket log: a finding, a decision, a handover fact. Not for discussion (open a conversation and link it) and not for status (use ticket_update now).', {
   ticket: id('e.g. T-12'), text: z.string().describe('One line, max 240 chars'),
 }, (c, a) => { c.h.noteTicket(parseId(a.ticket), c.staffId, a.text); return 'Noted'; });
@@ -419,6 +459,7 @@ tool('record_read', 'Read a page of a session\'s full record (every message, too
 }, (c, a) => {
   const s = c.h.session(parseId(a.session));
   if (!c.h.mayReadRecord(c.staffId, s)) throw new HarnessError(`Only a human, @${c.h.staff(s.staff_id).handle} or their manager can read S-${s.id}'s record.`);
+  const { fullHistory, renderHistory } = recordsFor(c.h.context);
   const page = renderHistory(fullHistory(s.id), a);
   if (!page.total) return `S-${s.id} has no record yet${a.find ? ' matching that' : ''}.`;
   return [`S-${s.id}: ${page.total} entries${a.find ? ` matching "${a.find}"` : ''}. Page with offset; entries are numbered.`, ...page.lines].join('\n\n');
