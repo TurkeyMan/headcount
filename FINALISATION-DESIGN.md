@@ -22,6 +22,10 @@ own reviewed grant and ownership/retention evidence.
   local history, requires the PR head to equal the reviewed commit and the actual
   two-parent merge's second parent, and proves that merge reaches trusted master.
   Provider/reference/master changes during observation make the result stale.
+  The provider adapter pins REST 2022-11-28 because 2026-03-10 removed
+  merge_commit_sha. Missing fields remain unconfirmed. Each observation has a
+  deterministic evidence key for caller-side idempotent logging; no new journal
+  or database table is installed here.
   An optional current-binding callback rechecks the effective review/reference
   state. Without it the result describes a frozen historical snapshot only.
 - `observeRequiredPrUnits` aggregates the supplied required units, each with its

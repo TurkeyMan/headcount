@@ -17,7 +17,7 @@ git('merge', '--no-ff', 'ticket/T-76', '-m', 'actual PR merge'); const M = git('
 const identity = { root: realpathSync.native(repo), gitDir: realpathSync.native(join(repo, '.git')), commonDir: realpathSync.native(join(repo, '.git')) };
 const policy: GithubPrPolicy = { repository: 'example/test-only', repositoryId: 123, baseBranch: 'master', history: identity, masterRef: 'refs/heads/master' };
 const ref = { id: 1, version: 1, ticketId: 'T-76', repoUrl: 'https://github.com/example/test-only', branch: 'refs/heads/ticket/T-76', baseRef: 'refs/heads/master', prUrl: 'https://github.com/example/test-only/pull/14' };
-const unit: ReviewedPrUnit = { company: 'fixture-company', ticket: 76, sourceId: 'packet-source-identity', prNumber: 14,
+const unit: ReviewedPrUnit = { company: 'fixture-company', ticket: 76, sourceId: '1'.repeat(64), prNumber: 14, referenceOrigin: 'code-ref',
   request: { requestId: 'request', unitId: 'unit', reviewRoundId: 'round-1', reviewAttestationId: 'test-pass-attestation', reviewedRevision: R, reviewedReference: ref, currentReference: { ...ref } },
   codeReferenceSnapshot: { id: 1, version: 1, ticket_id: 76, repo_url: ref.repoUrl, local_path: null, branch: ref.branch, base_ref: ref.baseRef, pr_url: ref.prUrl,
     title: 'reviewed pointer', added_by: 1, updated_by: 1, added_at: 'fixture', updated_at: 'fixture' } };
@@ -36,6 +36,7 @@ async function check(name: string, expected: string, fixture: Fixture = {}, inpu
   const before = hashes(); let prCalls = 0;
   const fake: typeof fetch = async (url, options) => {
     assert.equal(options?.redirect, 'error'); assert.equal(options?.method, undefined); assert.ok(options?.signal);
+    assert.equal(new Headers(options?.headers).get('X-GitHub-Api-Version'), '2022-11-28');
     let data: unknown;
     const path = String(url).replace('https://api.github.com/repos/example/test-only', '');
     if (path === '') data = { id: fixture.repoId ?? 123, full_name: 'example/test-only' };
@@ -54,6 +55,7 @@ async function check(name: string, expected: string, fixture: Fixture = {}, inpu
 }
 const positive = await check('ordinary two-parent merge bound to reviewed head', 'verified_pr_merge');
 assert.equal(positive.outcome, 'synthetic-would-confirm-historical');
+assert.equal((await check('repeat observation dedup identity', 'verified_pr_merge')).evidence.observationKey, positive.evidence.observationKey);
 await check('denied provider', 'source_unavailable', { status: 403 });
 await check('missing provider', 'source_unavailable', { status: 404 });
 await check('wrong immutable repo', 'source_identity_mismatch', { repoId: 456 });
@@ -64,8 +66,11 @@ await check('closed but unmerged', 'not_merged', { pr: { merged: false } });
 await check('queued without completed merge', 'not_merged', { pr: { merged_at: null } });
 await check('reviewed head changed', 'reviewed_head_mismatch', { pr: { head: { sha: base } } });
 await check('missing merge result', 'merge_result_unconfirmed', { pr: { merge_commit_sha: null } });
+await check('API version omits merge result field', 'merge_result_unconfirmed', { pr: { merge_commit_sha: undefined } });
 await check('missing merge object', 'commit_unavailable', { pr: { merge_commit_sha: 'f'.repeat(40) } });
 await check('squash or rebase result', 'unsupported_merge_history', { pr: { merge_commit_sha: R } });
+const unrelated = git('commit-tree', git('rev-parse', 'HEAD^{tree}'), '-p', base, '-p', R, '-m', 'unpublished merge');
+await check('merge not reachable on master', 'merge_result_unconfirmed', { pr: { merge_commit_sha: unrelated } });
 const wrongParent = structuredClone(unit); wrongParent.request.reviewedRevision = base;
 await check('actual second parent differs from reviewed head', 'reviewed_head_mismatch', { pr: { head: { sha: base } } }, wrongParent);
 await check('PR moved during observation', 'stale_source', { mutateSecondPr: true });
@@ -80,12 +85,17 @@ const wrongTicket = structuredClone(unit); wrongTicket.ticket = 99;
 await check('cross ticket unit', 'review_binding_missing', {}, wrongTicket);
 const missingCompany = structuredClone(unit); missingCompany.company = '';
 await check('missing company identity', 'review_binding_missing', {}, missingCompany);
+const missingSnapshot = structuredClone(unit); delete missingSnapshot.codeReferenceSnapshot;
+await check('code-ref origin requires frozen full row', 'review_binding_missing', {}, missingSnapshot);
+assert.throws(() => createGithubPrObserver({ ...policy, masterRef: 'refs/heads/master~1' }), /Invalid/);
 const syntheticPlan = await observeRequiredPrUnits([unit], async () => positive);
 assert.equal(syntheticPlan.readyForInventory, false); assert.equal(syntheticPlan.finalised, false);
 assert.equal(syntheticPlan.coverage, 'supplied-required-units-only');
 await assert.rejects(() => observeRequiredPrUnits([unit, unit], async () => positive), /Duplicate/);
 const empty = await observeRequiredPrUnits([], async () => positive); assert.equal(empty.readyForInventory, false);
-const boundRealShape = { ...positive, outcome: 'confirmed-historical' as const }; // hypothetical trusted result shape only
+assert.equal((await observeRequiredPrUnits([unit], async () => ({ ...positive, outcome: 'confirmed-historical' }))).readyForInventory, false);
+const boundRealShape = { ...positive, outcome: 'confirmed-historical' as const, evidenceClass: 'github-api-read-only' as const,
+  evidence: { ...positive.evidence, productionProviderProof: true } }; // hypothetical trusted result shape only
 assert.equal((await observeRequiredPrUnits([unit], async () => boundRealShape)).readyForInventory, true);
 assert.equal((await observeRequiredPrUnits([unit], async () => ({ ...boundRealShape, unitId: 'other-unit' }))).readyForInventory, false);
 assert.equal((await observeRequiredPrUnits([unit], async () => ({ ...boundRealShape, evidence: { binding: 'other-source' } }))).readyForInventory, false);
