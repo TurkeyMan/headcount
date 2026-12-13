@@ -447,6 +447,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         if (!asset) return send(res, 404, { error: 'Unknown asset' });
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', asset[0]), 'utf8'), asset[1]);
       }
+      // The retired T203 dedicated company page stays absent.
+      if (path === '/companies' || path.startsWith('/companies/')) return send(res, 404, { ok: false, error: 'Not found' });
       if (req.method === 'GET' && !path.startsWith('/api/')) {
         // T-219: /c/<id>/ is the same app bound to one registered company; the page derives its API base from this path.
         const page = /^\/c\/([^/]*)(\/.*)?$/.exec(path);
