@@ -26,13 +26,17 @@ own reviewed grant and ownership/retention evidence.
   merge_commit_sha. Missing fields remain unconfirmed. Each observation has a
   deterministic evidence key for caller-side idempotent logging; no new journal
   or database table is installed here.
-  An optional current-binding callback rechecks the effective review/reference
-  state. Without it the result describes a frozen historical snapshot only.
+  A trusted live current-binding callback is required to recheck the effective
+  review/reference state. Without it, or if its source is unavailable, the
+  observer returns unconfirmed before contacting the provider.
 - `observeRequiredPrUnits` aggregates the supplied required units, each with its
   own frozen company/ticket/round/source/head and optional complete T-84 code-ref
   row/version. It binds the plan to those inputs and observed master SHAs. It does
   not claim that the supplied set is the complete ticket. Duplicate units, empty
   sets, mismatched reports and synthetic results cannot enable inventory.
+  Aggregation requires its own live binding reader and checks every supplied
+  required unit again after all asynchronous observations finish. A changed
+  earlier unit or unavailable current source prevents inventory readiness.
 
 The caller must authenticate source registration, the review verdict/attestation,
 and completeness of required units. T-141 review_rounds retains immutable source

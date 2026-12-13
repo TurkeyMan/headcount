@@ -32,7 +32,7 @@ function hashes() {
 }
 type Fixture = { repoId?: number; master?: string; pr?: object; status?: number; mutateSecondPr?: boolean };
 const reports: unknown[] = [];
-async function check(name: string, expected: string, fixture: Fixture = {}, input = structuredClone(unit), currentBinding?: () => string) {
+async function check(name: string, expected: string, fixture: Fixture = {}, input = structuredClone(unit), currentBinding: () => string = () => reviewedUnitBinding(input)) {
   const before = hashes(); let prCalls = 0;
   const fake: typeof fetch = async (url, options) => {
     assert.equal(options?.redirect, 'error'); assert.equal(options?.method, undefined); assert.ok(options?.signal);
@@ -55,6 +55,10 @@ async function check(name: string, expected: string, fixture: Fixture = {}, inpu
 }
 const positive = await check('ordinary two-parent merge bound to reviewed head', 'verified_pr_merge');
 assert.equal(positive.outcome, 'synthetic-would-confirm-historical');
+let omittedCalls = 0;
+const omitted = await createGithubPrObserver(policy, async () => { omittedCalls++; throw Error('must not contact provider'); })(unit);
+assert.equal(omitted.reasonCode, 'current_binding_unavailable'); assert.equal(omitted.outcome, 'unconfirmed'); assert.equal(omittedCalls, 0);
+await check('live binding reader unavailable', 'current_binding_unavailable', {}, structuredClone(unit), () => { throw Error('review store unavailable'); });
 assert.equal((await check('repeat observation dedup identity', 'verified_pr_merge')).evidence.observationKey, positive.evidence.observationKey);
 await check('denied provider', 'source_unavailable', { status: 403 });
 await check('missing provider', 'source_unavailable', { status: 404 });
@@ -88,16 +92,48 @@ await check('missing company identity', 'review_binding_missing', {}, missingCom
 const missingSnapshot = structuredClone(unit); delete missingSnapshot.codeReferenceSnapshot;
 await check('code-ref origin requires frozen full row', 'review_binding_missing', {}, missingSnapshot);
 assert.throws(() => createGithubPrObserver({ ...policy, masterRef: 'refs/heads/master~1' }), /Invalid/);
-const syntheticPlan = await observeRequiredPrUnits([unit], async () => positive);
+const liveBinding = () => reviewedUnitBinding(unit); // authoritative fixture state, separate from supplied snapshot
+const syntheticPlan = await observeRequiredPrUnits([unit], async () => positive, liveBinding);
 assert.equal(syntheticPlan.readyForInventory, false); assert.equal(syntheticPlan.finalised, false);
 assert.equal(syntheticPlan.coverage, 'supplied-required-units-only');
 await assert.rejects(() => observeRequiredPrUnits([unit, unit], async () => positive), /Duplicate/);
 const empty = await observeRequiredPrUnits([], async () => positive); assert.equal(empty.readyForInventory, false);
-assert.equal((await observeRequiredPrUnits([unit], async () => ({ ...positive, outcome: 'confirmed-historical' }))).readyForInventory, false);
+assert.equal((await observeRequiredPrUnits([unit], async () => ({ ...positive, outcome: 'confirmed-historical' }), liveBinding)).readyForInventory, false);
 const boundRealShape = { ...positive, outcome: 'confirmed-historical' as const, evidenceClass: 'github-api-read-only' as const,
   evidence: { ...positive.evidence, productionProviderProof: true } }; // hypothetical trusted result shape only
-assert.equal((await observeRequiredPrUnits([unit], async () => boundRealShape)).readyForInventory, true);
-assert.equal((await observeRequiredPrUnits([unit], async () => ({ ...boundRealShape, unitId: 'other-unit' }))).readyForInventory, false);
-assert.equal((await observeRequiredPrUnits([unit], async () => ({ ...boundRealShape, evidence: { binding: 'other-source' } }))).readyForInventory, false);
-writeFileSync(join(root, 'integrity-and-reports.json'), JSON.stringify({ reports, syntheticPlan, note: 'All provider responses in this suite are synthetic; no real provider capability is established by them.' }, null, 2));
+assert.equal((await observeRequiredPrUnits([unit], async () => boundRealShape, liveBinding)).readyForInventory, true);
+assert.equal((await observeRequiredPrUnits([unit], async () => ({ ...boundRealShape, unitId: 'other-unit' }), liveBinding)).readyForInventory, false);
+assert.equal((await observeRequiredPrUnits([unit], async () => ({ ...boundRealShape, evidence: { binding: 'other-source' } }), liveBinding)).readyForInventory, false);
+let observedWithoutReader = 0;
+const missingLive = await observeRequiredPrUnits([unit], async () => { observedWithoutReader++; return boundRealShape; });
+assert.equal(missingLive.readyForInventory, false); assert.equal(missingLive.reasonCode, 'current_binding_unavailable'); assert.equal(observedWithoutReader, 0);
+const uncheckedShape = { ...boundRealShape, evidence: { ...boundRealShape.evidence, currentness: 'frozen-snapshot-only' } };
+assert.equal((await observeRequiredPrUnits([unit], async () => uncheckedShape, liveBinding)).readyForInventory, false);
+const second = structuredClone(unit); second.request.unitId = 'second-unit'; second.request.requestId = 'second-request';
+const reportFor = (u: ReviewedPrUnit) => ({ ...boundRealShape, unitId: u.request.unitId, requestId: u.request.requestId,
+  evidence: { ...boundRealShape.evidence, binding: reviewedUnitBinding(u) } });
+const liveRegressionPlans = [];
+for (const changed of ['code-ref-version', 'effective-review-round']) {
+  const liveUnits = new Map([[unit.request.unitId, structuredClone(unit)], [second.request.unitId, structuredClone(second)]]);
+  const plan = await observeRequiredPrUnits([unit, second], async u => {
+    if (u.request.unitId === second.request.unitId) {
+      if (changed === 'code-ref-version') liveUnits.get(unit.request.unitId)!.codeReferenceSnapshot!.version++;
+      else liveUnits.get(unit.request.unitId)!.request.reviewRoundId = 'new-effective-review';
+    }
+    return reportFor(u);
+  }, u => reviewedUnitBinding(liveUnits.get(u.request.unitId)!));
+  assert.equal(plan.reports.length, 2); assert.equal(plan.readyForInventory, false); assert.equal(plan.reasonCode, 'review_drift');
+  liveRegressionPlans.push({ changed, plan });
+}
+let liveReads = 0;
+const unavailableAtEnd = await observeRequiredPrUnits([unit], async () => boundRealShape, () => {
+  if (++liveReads > 1) throw Error('live review store unavailable at aggregate return');
+  return reviewedUnitBinding(unit);
+});
+assert.equal(unavailableAtEnd.readyForInventory, false); assert.equal(unavailableAtEnd.reasonCode, 'current_binding_unavailable');
+const healthyMap = new Map([[unit.request.unitId, unit], [second.request.unitId, second]]);
+assert.equal((await observeRequiredPrUnits([unit, second], async u => reportFor(u), u => reviewedUnitBinding(healthyMap.get(u.request.unitId)!))).readyForInventory, true);
+console.log('PASS live-currentness regressions: missing reader, unchecked evidence and earlier-unit change during later observation stop inventory');
+writeFileSync(join(root, 'integrity-and-reports.json'), JSON.stringify({ reports, syntheticPlan, missingLive, unavailableAtEnd, liveRegressionPlans,
+  note: 'All provider responses in this suite are synthetic; no real provider capability is established by them.' }, null, 2));
 console.log(`GitHub PR observation tests passed; retained fixtures: ${root}`);

@@ -50,7 +50,7 @@ export function createGithubPrObserver(input: GithubPrPolicy, injectedFetcher?: 
     const initial = observePullRequest(req);
     const evidence: Record<string, unknown> = { company: unit.company, ticket: unit.ticket, sourceId: unit.sourceId, binding,
       repository: policy.repository, repositoryId: policy.repositoryId, prNumber: unit.prNumber,
-      reviewedUnit: unit, currentness: currentBinding ? 'rechecked-at-return' : 'frozen-snapshot-only',
+      reviewedUnit: unit, currentness: 'not-established',
       productionProviderProof: !injectedFetcher,
       provenance: 'pinned GitHub HTTPS API plus registered local history; caller supplies review and registration authority' };
     const out = (code: string, nextAction: string): Observation => {
@@ -60,7 +60,11 @@ export function createGithubPrObserver(input: GithubPrPolicy, injectedFetcher?: 
         evidenceClass: injectedFetcher ? 'synthetic-test-only' : 'github-api-read-only', outcome: 'unconfirmed', reasonCode: code, nextAction, evidence };
     };
     if (initial.reasonCode !== 'provider_unavailable') return out(initial.reasonCode, initial.nextAction);
-    const current = () => reviewedUnitBinding(inputUnit) === binding && (!currentBinding || currentBinding() === binding);
+    const current = () => {
+      if (!currentBinding) return 'unavailable';
+      try { return reviewedUnitBinding(inputUnit) === binding && currentBinding() === binding ? 'current' : 'changed'; }
+      catch { return 'unavailable'; }
+    };
     try {
       if (!unit.company.trim() || !positive(unit.ticket) || req.reviewedReference.ticketId !== `T-${unit.ticket}` || !/^[a-f0-9]{64}$/.test(unit.sourceId)
         || !positive(unit.prNumber) || req.reviewedReference.baseRef !== `refs/heads/${policy.baseBranch}`) {
@@ -79,7 +83,9 @@ export function createGithubPrObserver(input: GithubPrPolicy, injectedFetcher?: 
         || row.repo_url !== (req.reviewedReference.repoUrl ?? null) || row.local_path !== (req.reviewedReference.localPath ?? null)
         || row.branch !== (req.reviewedReference.branch ?? null) || row.base_ref !== (req.reviewedReference.baseRef ?? null)
         || row.pr_url !== (req.reviewedReference.prUrl ?? null))) return out('review_drift', 'Reconcile the complete frozen code-reference row with this review.');
-      if (!current()) return out('review_drift', 'The effective review or code reference changed; rebuild the observation from its actual approved source.');
+      const before = current();
+      if (before === 'unavailable') return out('current_binding_unavailable', 'Provide a trusted live effective-review/code-reference reader; a frozen input is insufficient.');
+      if (before !== 'current') return out('review_drift', 'The effective review or code reference changed; rebuild the observation from its actual approved source.');
       const identity = inspectIdentity(policy.history);
       const localMaster = readGit(identity.root, 'rev-parse', '--verify', `${policy.masterRef}^{commit}`).trim();
       const repo = await read<{ id: number; full_name: string }> ('');
@@ -103,31 +109,51 @@ export function createGithubPrObserver(input: GithubPrPolicy, injectedFetcher?: 
       catch { return out('merge_result_unconfirmed', 'Prove that the actual merge commit is reachable on the pinned master source.'); }
       const again = await read<Pr>(`/pulls/${unit.prNumber}`);
       const masterAgain = await read<{ object: { sha: string } }>(`/git/ref/heads/${encodeURIComponent(policy.baseBranch)}`);
-      if (!current() || prIdentity(again) !== prIdentity(pr) || masterAgain.object?.sha !== localMaster
+      if (prIdentity(again) !== prIdentity(pr) || masterAgain.object?.sha !== localMaster
         || readGit(identity.root, 'rev-parse', '--verify', policy.masterRef).trim() !== localMaster
         || JSON.stringify(inspectIdentity(policy.history)) !== JSON.stringify(identity)) return out('stale_source', 'Review/reference or source moved during observation; retry using a current frozen input.');
+      const atReturn = current();
+      if (atReturn === 'unavailable') return out('current_binding_unavailable', 'Restore the trusted live review/reference reader before confirming this observation.');
+      if (atReturn !== 'current') return out('stale_source', 'Effective review/reference changed during observation; retry using the actual approved source.');
+      evidence.currentness = 'rechecked-at-return';
       return { ...out('verified_pr_merge', 'Produce the separately approved post-merge inventory/plan; this evidence grants no cleanup authority.'),
         outcome: injectedFetcher ? 'synthetic-would-confirm-historical' : 'confirmed-historical' };
     } catch { return out('source_unavailable', 'Restore provider read access and complete registered history, then retry without changing shared state.'); }
   };
 }
 
-export async function observeRequiredPrUnits(units: readonly ReviewedPrUnit[], observer: (unit: ReviewedPrUnit) => Promise<Observation>) {
+export async function observeRequiredPrUnits(units: readonly ReviewedPrUnit[], observer: (unit: ReviewedPrUnit) => Promise<Observation>,
+  currentBindingFor?: (unit: ReviewedPrUnit) => string) {
   const frozen = structuredClone(units), binding = createHash('sha256').update(JSON.stringify(canonical(frozen))).digest('hex');
   const reports: Observation[] = [];
   const keys = new Set<string>();
   for (const unit of frozen) {
     const key = JSON.stringify([unit.company, unit.ticket, unit.request.unitId]);
     if (keys.has(key)) throw new Error('Duplicate required review unit.');
-    keys.add(key); reports.push(await observer(unit));
+    keys.add(key);
   }
+  const expected = frozen.map(reviewedUnitBinding);
+  const live = () => {
+    if (!currentBindingFor) return 'unavailable';
+    try { return frozen.every((unit, i) => currentBindingFor(structuredClone(unit)) === expected[i]) ? 'current' : 'changed'; }
+    catch { return 'unavailable'; }
+  };
+  const before = live();
+  if (before === 'current') for (const unit of frozen) reports.push(await observer(structuredClone(unit)));
+  // Earlier units can become stale while later units await provider responses.
+  const atReturn = live();
   const unchanged = binding === createHash('sha256').update(JSON.stringify(canonical(units))).digest('hex');
+  const current = before === 'current' && atReturn === 'current' && unchanged;
   return { mode: 'read-only-post-merge-plan', binding, units: frozen, reports, coverage: 'supplied-required-units-only',
-    readyForInventory: unchanged && reports.length > 0 && reports.every((r, i) => r.outcome === 'confirmed-historical'
+    currentness: atReturn, reasonCode: before === 'unavailable' || atReturn === 'unavailable' ? 'current_binding_unavailable'
+      : !current ? 'review_drift' : 'observations_complete',
+    readyForInventory: current && reports.length === frozen.length && reports.length > 0 && reports.every((r, i) => r.outcome === 'confirmed-historical'
       && r.adapter === 'github-pr-v1' && r.evidenceClass === 'github-api-read-only' && r.evidence.productionProviderProof === true
+      && r.evidence.currentness === 'rechecked-at-return'
       && r.unitId === frozen[i]!.request.unitId && r.requestId === frozen[i]!.request.requestId
       && r.reviewRoundId === frozen[i]!.request.reviewRoundId && r.reviewAttestationId === frozen[i]!.request.reviewAttestationId
       && r.reviewedRevision === frozen[i]!.request.reviewedRevision && r.evidence.binding === reviewedUnitBinding(frozen[i]!)),
     finalised: false, actions: [],
-    nextAction: 'Inventory explicitly owned artifacts, verify retention/protection and obtain a concrete execution grant; whole-ticket completeness is not established.' };
+    nextAction: !current ? 'Supply a trusted live review/reference reader and rebuild the plan against current effective units.'
+      : 'Inventory explicitly owned artifacts, verify retention/protection and obtain a concrete execution grant; whole-ticket completeness is not established.' };
 }
