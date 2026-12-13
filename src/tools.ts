@@ -64,7 +64,7 @@ tool('startup_homes_backfill', 'Inventory existing company session homes and opt
 const objectId = z.string().regex(/^[0-9a-f]{40}$/);
 const landingObjects = {
   commit: objectId.describe('Full reviewed commit ID from the configured source'),
-  base: objectId.describe('Full expected master HEAD'),
+  base: objectId.describe('Full reviewed base commit ID'),
   tree: objectId.describe('Full reviewed resulting tree ID'),
 };
 tool('land_review', 'Record a PASS for an exact reviewed master landing, bound to its head, base and tree. Only the active assigned reviewer can record it using the round number in the review request. Marks the review check done.', {
@@ -72,7 +72,7 @@ tool('land_review', 'Record a PASS for an exact reviewed master landing, bound t
   round: z.number().int().positive().describe('Exact round number from the review request'),
   ...landingObjects,
 }, (c, a) => approveLanding(c.h, c.staffId, { ...a, review_item: parseId(a.review_item) }));
-tool('land_request', 'Queue an exact master landing as manager. Use land_review for a direct approval, or supply a land_assert_rebase ID and tuple from events_recent(type="landing.rebase_asserted") to carry the original approval. The host verifies carry-forward and runs the landing checks.', {
+tool('land_request', 'Queue a reviewed head as manager using its exact land_review tuple. The host checks a clean merge into current master and publishes that commit. For an explicitly rebased head, supply the land_assert_rebase ID and tuple from events_recent(type="landing.rebase_asserted").', {
   review_item: id('Reviewer-owned check ID, e.g. 601'),
   rebase_assertion: z.number().int().positive().optional().describe('Assertion ID returned by land_assert_rebase for this exact tuple'),
   ...landingObjects,
