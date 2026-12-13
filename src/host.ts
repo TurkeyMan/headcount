@@ -16,6 +16,8 @@ import { callToolContent, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { restartFile } from './host-control.ts';
 import { sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
+import { codexSandbox, codexSandboxNotice } from './codex-sandbox.ts';
+import type { CodexSandbox } from './codex-sandbox.ts';
 
 const inside = containsPath;
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -71,7 +73,7 @@ The same applies in the other direction. When a colleague asks you something, an
 **Workspace.** Your current directory is your home for this session. Write only there and in the work directories explicitly granted by your tickets or the operator's shared worker configuration. The home directory is deleted when the session ends: use \`vault_store\` for anything worth keeping.`;
 
 /** The standing prompt for a session: who you are, your role, your side-context, and the house rules. */
-export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs = workerWorkdirsFromEnv()): string {
+export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs = workerWorkdirsFromEnv(), sandbox: CodexSandbox = codexSandbox()): string {
   const me = h.staff(session.staff_id);
   const seats = h.seatsOf(me.id);
   const acting: Position | undefined = session.position_id ? h.position(session.position_id) : seats[0];
@@ -88,6 +90,7 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
     + (seats.length > 1 ? ` You also hold: ${seats.filter(p => p.id !== acting?.id).map(p => p.title).join(', ')}.` : '')
     + ` Use \`org_chart\` and \`staff_list\` to see everyone else.`);
   out.push(HOUSE_RULES);
+  if (session.runtime === 'codex') out.push(`## Shell access\n${codexSandboxNotice(sandbox)}`);
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
   if (acting?.kind === 'worker') out.push(session.ticket_id && h.isReviewer(me.id)
     // T-36 #148: reviewers are routed rounds and related tickets by review_request, so they outlive any one ticket
@@ -107,6 +110,7 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
 
 export type WorkerBackends = { query?: typeof query; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer };
 export type HostOptions = {
+  codexSandbox?: CodexSandbox;
   sharedWorkdirs?: string[]; backends?: WorkerBackends;
   maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number;
   idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
@@ -269,7 +273,8 @@ export class Host {
     this.h = h;
     this.backends = opts.backends ?? {};
     this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, nudgeIdleMs: NUDGE_IDLE_MS, nudgeEveryMs: 60_000, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, ...opts,
-      sharedWorkdirs: opts.sharedWorkdirs === undefined ? workerWorkdirsFromEnv() : sharedWorkerWorkdirs(opts.sharedWorkdirs) };
+      sharedWorkdirs: opts.sharedWorkdirs === undefined ? workerWorkdirsFromEnv() : sharedWorkerWorkdirs(opts.sharedWorkdirs),
+      codexSandbox: codexSandbox(opts.codexSandbox ?? process.env.HARNESS_CODEX_SANDBOX) };
     // logging is diagnostics: a failing logger must never leave a session half-handled (T-33 review)
     const log = this.opts.log;
     this.opts.log = line => { try { log(line); } catch { /* not fatal */ } };
@@ -577,7 +582,7 @@ export class Host {
   /** Operator diagnostics only: configured paths, not effective-policy attestation. */
   workspaceView(sessionId: number) {
     const s = this.h.session(sessionId);
-    return { backend: s.runtime ?? 'claude', sharedWorkdirs: [...this.opts.sharedWorkdirs],
+    return { backend: s.runtime ?? 'claude', ...(s.runtime === 'codex' ? { codexSandbox: this.opts.codexSandbox } : {}), sharedWorkdirs: [...this.opts.sharedWorkdirs],
       ...workerWorkspace(s.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(s.staff_id)),
       status: 'configured' as const };
   }
@@ -670,6 +675,10 @@ export class Host {
       const workspace = this.workspaceView(sessionId);
       this.opts.log(`${tag} ${workspace.backend} configured write roots: ${JSON.stringify(workspace.writableDirectories)}`);
       this.transcript(sessionId, `CONFIGURED WORKDIRS ${JSON.stringify(workspace)}`);
+      if (s.runtime === 'codex') {
+        this.opts.log(`${tag} ${codexSandboxNotice(this.opts.codexSandbox)}`);
+        this.transcript(sessionId, codexSandboxNotice(this.opts.codexSandbox));
+      }
     } catch { this.opts.log(`${tag} configured workdir report unavailable`); } // diagnostics must not strand a running turn
 
     let out: Outcome;
@@ -926,9 +935,9 @@ export class Host {
       'mcp_servers.harness.default_tools_approval_mode="approve"',
       'mcp_servers.harness.startup_timeout_sec=60',
       // the sandbox that confines shell commands to the session's directories; on Windows the variant that needs no administrator setup
-      ...(process.platform === 'win32' ? [`windows.sandbox=${toml(process.env.HARNESS_CODEX_WINDOWS_SANDBOX ?? 'unelevated')}`] : []),
+      ...(this.opts.codexSandbox === 'confined' && process.platform === 'win32' ? [`windows.sandbox=${toml(process.env.HARNESS_CODEX_WINDOWS_SANDBOX ?? 'unelevated')}`] : []),
       // network for shell commands (package installs, docs, browsers); HARNESS_CODEX_NETWORK=off turns it off
-      `sandbox_workspace_write.network_access=${CODEX_NETWORK}`,
+      ...(this.opts.codexSandbox === 'confined' ? [`sandbox_workspace_write.network_access=${CODEX_NETWORK}`] : []),
     ] });
     let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false, limited: Outcome['limited'];
     let aborted = false, completed = false, succeeded = false;
@@ -977,7 +986,7 @@ export class Host {
     try {
       await srv.init();
       if (aborted) throw new Error('aborted by host');
-      const common = { cwd: home, approvalPolicy: 'never', sandbox: 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs), model: s.model ?? process.env.HARNESS_CODEX_MODEL ?? undefined };
+      const common = { cwd: home, approvalPolicy: 'never', sandbox: this.opts.codexSandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox), model: s.model ?? process.env.HARNESS_CODEX_MODEL ?? undefined };
       const start = async () => {
         // without a model named, take the account's own default: the profile's configured model may not be one this sign-in can use
         if (!common.model) common.model = ((await srv.request('model/list', {}).catch(() => ({ data: [] }))).data as { id: string; isDefault?: boolean }[]).find(m => m.isDefault)?.id;
@@ -1016,7 +1025,7 @@ export class Host {
       const extra = this.writable(s).slice(1);
       if (aborted) throw new Error('aborted by host');
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }],
-        sandboxPolicy: codexWorkspacePolicy(extra, CODEX_NETWORK) })).turn.id;
+        sandboxPolicy: this.opts.codexSandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, CODEX_NETWORK) })).turn.id;
       await done;
     } catch (e) {
       error ??= (e as Error).message;
