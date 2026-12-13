@@ -122,7 +122,7 @@ const HELP = `harness — agent cooperation harness
   init [--me handle] [--name "Your Name"] [--company-name "Company"]  starter org; optional explicit company record
   company-register --name "Company" --owner handle  register the existing owning DB; never rename runtime ID
   company-check                            read-only existing DB company identity check
-  serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional local company management
+  serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional extra company databases in the selector
   restart [--dry-run]                       gracefully restart the running host (manager only)
   daemon [--max N]                          host agent sessions only
   web [--port 4780]                         web UI only (when a daemon is already running elsewhere)
@@ -154,9 +154,11 @@ async function main() {
       const { isProviderHome } = await import('./provider-entry.ts');
       if (isProviderHome(h)) throw new HarnessError('Coordinated homes require a qualified entry; ordinary serve/daemon/web is unavailable');
       const companyConfig = flag('companies');
-      if (companyConfig && cmd === 'daemon') throw new HarnessError('Company management needs a web listener');
-      const companyManagement = companyConfig ? (await import('./local-company-management.ts')).openLocalCompanyManagement(
-        h, h.staff(me()).handle, () => JSON.parse(readFileSync(resolve(companyConfig), 'utf8'))) : undefined;
+      if (companyConfig && cmd === 'daemon') throw new HarnessError('Company databases need a web listener');
+      // T-219: Headcount (this database) plus any registered company databases, each verified against its own company record.
+      // Without --companies, Headcount alone once it has a record; before registration the legacy app is unchanged.
+      const companies = cmd === 'daemon' ? undefined : (await import('./web-companies.ts')).openWebCompanies(
+        h, h.staff(me()).handle, companyConfig ? JSON.parse(readFileSync(resolve(companyConfig), 'utf8')) : undefined);
       let host: import('./host.ts').Host | undefined;
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
@@ -237,14 +239,14 @@ async function main() {
         const { startWeb } = await import('./web.ts');
         const portFlag = flag('port');
         const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
-        try { web = startWeb(h, { me: who, port, companyManagement, onListening: () => landings?.markServeReady(),
+        try { web = startWeb(h, { me: who, port, companies, onListening: () => landings?.markServeReady(),
           portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',
           hostSettings: host ? () => {
             const snapshot = host!.settings();
             if (snapshot.sources.maxConcurrent === 'HostOptions.maxConcurrent constructor argument') snapshot.sources.maxConcurrent = 'CLI --max → HostOptions.maxConcurrent';
             return snapshot;
           } : undefined }); }
-        catch (error) { companyManagement?.close(); throw error; }
+        catch (error) { companies?.close(); throw error; }
         console.log(`[web] ${web.url} (acting as @${who}, loopback only)`);
       }
       process.on('SIGINT', () => { void shutdown(); });

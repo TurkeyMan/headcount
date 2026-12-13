@@ -23,6 +23,7 @@ import type { WaitInputs } from './waiting.ts';
 import { codexSandbox } from './codex-sandbox.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
+import { secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
 
@@ -75,10 +76,15 @@ export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
   return Object.fromEntries(rows.map(t => [`T-${t.id}`, { short: shortLabel(t), title: t.title }]));
 }
 
-export function startWeb(h: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
-  companyManagement?: import('./local-company-management.ts').LocalCompanyManagement; prStatuses?: PrStatusCache }) {
+export function startWeb(primaryHarness: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
+  companies?: WebCompanies; prStatuses?: PrStatusCache }) {
+  const port = opts.port ?? 4780;
+  /** T-219: the same routes for every company, bound to that company's Harness and its DB-local operator.
+   *  Only Headcount (primary) sees host settings and refreshes remote PR status; secondaries have no Host. */
+  const companyApp = (h: Harness, me: string, primary: boolean) => {
   const { recordView, recordSize } = recordsFor(h.context);
-  const port = opts.port ?? 4780, meId = h.staff(opts.me).id;
+  const meId = h.staff(me).id;
+  const prStatuses = primary ? opts.prStatuses : undefined, hostSettings = primary ? opts.hostSettings : undefined;
   const sharedWorkdirs = workerWorkdirsFromEnv();
   const codexMode = codexSandbox();
   const workdirs = (grants: ReturnType<Harness['positionWorkdirs']>) => {
@@ -131,9 +137,9 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     const unique = new Map<string, PrLink>();
     for (const links of tickets.values()) for (const link of links) unique.set(link.url.toLowerCase(), link);
     // One host-owned cache batch; no remote fetch or refresh from individual row rendering.
-    opts.prStatuses?.refresh(h.context.id, [...unique.values()]);
+    prStatuses?.refresh(h.context.id, [...unique.values()]);
     return rows.map(row => ({ ...row, pr_links: (row.ticket && tickets.get(row.ticket) || []).map(link =>
-      opts.prStatuses?.project(h.context.id, link) ?? { url: link.url, number: link.number, state: 'unknown', age_seconds: null, stale: true }) }));
+      prStatuses?.project(h.context.id, link) ?? { url: link.url, number: link.number, state: 'unknown', age_seconds: null, stale: true }) }));
   };
 
   // T-38: tickets as records for the UI to draw (the text from renderTicket stays the agents' view).
@@ -252,12 +258,13 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     `SELECT summary, created_at AS at FROM events WHERE type='worker.progress' AND actor_id=?
      AND json_extract(payload, '$.session')=? ORDER BY id DESC LIMIT 1`, x.staff_id, x.id) ?? null;
 
-  const routes: [method: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
-    ['GET', /^\/api\/staff\/([\w-]+)\/activity$/, (m, _b, url) => activityPage(m[1], url.searchParams.get('before'))],
-    ['GET', /^\/api\/settings$/, () => settingsView({ home: h.context.home, host: opts.hostSettings?.(), port: boundPort(),
+  // Each key ("METHOD /api/path/:param") names the route in the secondary action table (web-companies.ts).
+  const routes: [key: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
+    ['GET /api/staff/:handle/activity', /^\/api\/staff\/([\w-]+)\/activity$/, (m, _b, url) => activityPage(m[1], url.searchParams.get('before'))],
+    ['GET /api/settings', /^\/api\/settings$/, () => settingsView({ home: h.context.home, host: hostSettings?.(), port: boundPort(),
       portSource: opts.portSource ?? (opts.port === undefined ? 'startWeb default' : 'startWeb port argument'), me: h.staff(meId).handle })],
-    ['GET', /^\/api\/model-options$/, () => modelOptions(h)],
-    ['GET', /^\/api\/state$/, () => ({
+    ['GET /api/model-options', /^\/api\/model-options$/, () => modelOptions(h)],
+    ['GET /api/state', /^\/api\/state$/, () => ({
       host: hostAlive(), can_restart: h.canManage(h.staff(meId)), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
@@ -268,7 +275,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       // T-56: blocked tickets plus agents silent after a nudge, for the Stoppages badge
       stopped: (x => x.blocked.length + x.silent.length)(h.stoppages()),
     })],
-    ['GET', /^\/api\/staff\/([\w-]+)$/, m => {
+    ['GET /api/staff/:handle', /^\/api\/staff\/([\w-]+)$/, m => {
       const s = h.staff(m[1]), seats = h.seatsOf(s.id);
       const sessions = h.db.all<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 12', s.id);
       const current = h.activeSession(s.id) ?? sessions[0];
@@ -288,18 +295,18 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
         tickets: h.findTickets({ assignee: s.handle, open_only: true }).map(ticketSummary), owned: h.findTickets({ owner: s.handle, open_only: true }).map(ticketSummary),
       };
     }],
-    ['GET', /^\/api\/staff\/([\w-]+)\/progress$/, m => {
+    ['GET /api/staff/:handle/progress', /^\/api\/staff\/([\w-]+)\/progress$/, m => {
       const s = h.staff(m[1]);
       return s.kind === 'agent' ? memberProgress(s.id) : [];
     }],
-    ['GET', /^\/api\/session\/S?-?(\d+)$/, m => {
+    ['GET /api/session/:id', /^\/api\/session\/S?-?(\d+)$/, m => {
       const session = h.session(Number(m[1])), row = sessionRow(session);
       const home = h.mayReadRecord(meId, session) && (session.status !== 'done' || session.keep_home) ? session.home_dir : null;
       return { ...row, home, progress: row.private_record ? null : sessionProgress(session) };
     }],
-    ['GET', /^\/api\/session\/S?-?(\d+)\/log$/, (m, _b, url) => sessionLog(Number(m[1]), Number(url.searchParams.get('tail') ?? 300))],
+    ['GET /api/session/:id/log', /^\/api\/session\/S?-?(\d+)\/log$/, (m, _b, url) => sessionLog(Number(m[1]), Number(url.searchParams.get('tail') ?? 300))],
     // T-7: the full record, as one history across runtimes: [{n, kind, role, name, text}], newest last
-    ['GET', /^\/api\/session\/S?-?(\d+)\/record$/, (m, _b, url) => {
+    ['GET /api/session/:id/record', /^\/api\/session\/S?-?(\d+)\/record$/, (m, _b, url) => {
       const session = h.session(Number(m[1]));
       if (!h.canViewBroadcastRecord(meId, session)) return { total: 0, entries: [] };
       const all = recordView(session.id, meId === session.staff_id), tail = Number(url.searchParams.get('tail') ?? 400);
@@ -307,19 +314,19 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       return { total: all.length, entries: all.slice(-tail).map((t, i) => ({ n: all.length - Math.min(tail, all.length) + i + 1, kind: t.kind, role: t.role,
         name: t.kind === 'text' ? null : t.name, text: t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output })) };
     }],
-    ['GET', /^\/api\/conversation-page$/, (_m, _b, url) => h.conversationPage({
+    ['GET /api/conversation-page', /^\/api\/conversation-page$/, (_m, _b, url) => h.conversationPage({
       member: meId, mode: url.searchParams.get('mode') ?? 'mine', query: url.searchParams.get('query') ?? '',
       status: url.searchParams.get('status') || undefined, cursor: url.searchParams.get('cursor') || undefined,
       limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 40,
     })],
-    ['GET', /^\/api\/conversations$/, (_m, _b, url) => h.listConversations({ member: url.searchParams.get('mine') === '1' ? meId : undefined, limit: 100 })],
-    ['GET', /^\/api\/conversation\/C?-?(\d+)$/, (m, _b, url) => {
+    ['GET /api/conversations', /^\/api\/conversations$/, (_m, _b, url) => h.listConversations({ member: url.searchParams.get('mine') === '1' ? meId : undefined, limit: 100 })],
+    ['GET /api/conversation/:id', /^\/api\/conversation\/C?-?(\d+)$/, (m, _b, url) => {
       const raw = url.searchParams.get('before_id');
       if (raw !== null && (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw)))) throw new HarnessError('Invalid before_id');
       const c = webConversation(h, meId, Number(m[1]), raw === null ? undefined : Number(raw));
       return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
     }],
-    ['GET', /^\/api\/positions$/, () => h.positions().map(p => ({
+    ['GET /api/positions', /^\/api\/positions$/, () => h.positions().map(p => ({
       slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage,
       worker_model_pairs: h.workerModelPairs(p), role_model_choices: h.roleModelChoices(p),
       workdirs: workdirs(h.positionWorkdirs(p.id)),
@@ -329,36 +336,46 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       by_account: Object.fromEntries(h.accounts().map(a => [a.name, h.explainRuntime(undefined, { ...p, account_id: a.id, model: null })])),
     }))],
     // The same loopback trust as other Roles writes. Agent MCP tools do not expose this operation.
-    ['POST', /^\/api\/positions\/([\w-]+)\/workdirs$/, (m, body) =>
+    ['POST /api/positions/:slug/workdirs', /^\/api\/positions\/([\w-]+)\/workdirs$/, (m, body) =>
       workdirs(h.savePositionWorkdirs(m[1], body?.folders, body?.version))],
     // T-36 (C-14): agents who have left, with what they worked and reviewed and when they ended
-    ['GET', /^\/api\/graveyard$/, () => h.graveyard()],
+    ['GET /api/graveyard', /^\/api\/graveyard$/, () => h.graveyard()],
     // T-56: blocked tickets, agents silent after a nudge, stoppage reason counts (the manager view)
-    ['GET', /^\/api\/stoppages$/, () => h.stoppages()],
-    ['GET', /^\/api\/ticket\/T?-?(\d+)$/, m => ticketDetail(Number(m[1]), 200)],
-    ['GET', /^\/api\/tickets\/(\d+)\/reviews\/(\d+)\/report$/, m => {
+    ['GET /api/stoppages', /^\/api\/stoppages$/, () => h.stoppages()],
+    ['GET /api/ticket/:id', /^\/api\/ticket\/T?-?(\d+)$/, m => ticketDetail(Number(m[1]), 200)],
+    ['GET /api/tickets/:id/reviews/:round/report', /^\/api\/tickets\/(\d+)\/reviews\/(\d+)\/report$/, m => {
       const review = h.getReview(Number(m[1]), Number(m[2]));
       if (!review.result) throw new HarnessError('This review report is still pending.');
       return new FileReply('text/plain; charset=utf-8', Buffer.from(`${review.superseded ? 'Historical/superseded round.\n\n' : ''}${review.outcome}\n\n${review.result.report}`));
     }],
-    ['GET', /^\/api\/tickets$/, (_m, _b, url) => h.findTickets({ open_only: url.searchParams.get('all') !== '1', limit: 200 }).map(ticketSummary)],
-    ['GET', /^\/api\/accounts$/, () => ({ default: h.defaultAccount()?.name ?? null, accounts: h.accounts().map(a => ({ ...h.accountView(a), checked_at: a.usage_at })) })],
+    ['GET /api/tickets', /^\/api\/tickets$/, (_m, _b, url) => h.findTickets({ open_only: url.searchParams.get('all') !== '1', limit: 200 }).map(ticketSummary)],
+    ['GET /api/accounts', /^\/api\/accounts$/, () => ({ default: h.defaultAccount()?.name ?? null, accounts: h.accounts().map(a => ({ ...h.accountView(a), checked_at: a.usage_at })) })],
     // T-57: bounded reset detail, all-time/monthly waste summaries and account ledger spend.
-    ['GET', /^\/api\/usage-history$/, () => h.archivedUsage()],
-    ['GET', /^\/api\/accounts\/([^/]+)\/history$/, m => h.usageHistory(h.account(decodeURIComponent(m[1])).id)],
-    ['POST', /^\/api\/accounts\/refresh$/, async (_m, body) => { await refreshAccounts(h, body?.name); return { ok: true }; }],
-    ['GET', /^\/api\/command-result\/R?-?(\d+)\/(log|screenshot)$/, m => {
+    ['GET /api/usage-history', /^\/api\/usage-history$/, () => h.archivedUsage()],
+    ['GET /api/accounts/:name/history', /^\/api\/accounts\/([^/]+)\/history$/, m => h.usageHistory(h.account(decodeURIComponent(m[1])).id)],
+    ['POST /api/accounts/refresh', /^\/api\/accounts\/refresh$/, async (_m, body) => { await refreshAccounts(h, body?.name); return { ok: true }; }],
+    ['GET /api/command-result/:id/:file', /^\/api\/command-result\/R?-?(\d+)\/(log|screenshot)$/, m => {
       const f = commandFile(h, Number(m[1]), m[2] === 'screenshot'); return new FileReply(f.mime, readFileSync(f.file));
     }],
     // T-22: the image behind an attachment. Only files recorded in the attachments table are served; the id is the only input.
-    ['GET', /^\/api\/attachment\/A?-?(\d+)$/, m => { const a = h.attachment(Number(m[1])); return new FileReply(a.mime, readFileSync(a.file)); }],
-    ['GET', /^\/api\/inbox$/, () => h.inbox(meId, { include_read: true, limit: 60 })],
-    ['POST', /^\/api\/inbox\/read$/, () => { h.markRead(meId); return { ok: true }; }],
-    ['POST', /^\/api\/tool\/(\w+)$/, (m, body) => {
-      const text = callTool({ h, staffId: meId }, m[1], body ?? {});
+    ['GET /api/attachment/:id', /^\/api\/attachment\/A?-?(\d+)$/, m => { const a = h.attachment(Number(m[1])); return new FileReply(a.mime, readFileSync(a.file)); }],
+    ['GET /api/inbox', /^\/api\/inbox$/, () => h.inbox(meId, { include_read: true, limit: 60 })],
+    ['POST /api/inbox/read', /^\/api\/inbox\/read$/, () => { h.markRead(meId); return { ok: true }; }],
+    ['POST /api/tool/:name', /^\/api\/tool\/(\w+)$/, (m, body) => {
+      // A secondary tool runs in one transaction: if any indirect path reaches the runtime fence, nothing of it commits.
+      const run = () => callTool({ h, staffId: meId }, m[1], body ?? {});
+      const text = primary ? run() : h.db.tx(run);
       try { return { ok: true, result: JSON.parse(text) }; } catch { return { ok: true, result: text }; }
     }],
   ];
+  return routes;
+  };
+  const legacyRoutes = companyApp(primaryHarness, opts.me, true);
+  // Headcount reuses the legacy route table (same Harness, same operator, checked in openWebCompanies).
+  const companyRoutes = new Map((opts.companies?.list ?? []).map(c => [c.id, { company: c,
+    routes: c.primary && c.h === primaryHarness && c.operator === primaryHarness.staff(opts.me).handle ? legacyRoutes : companyApp(c.h, c.operator, c.primary) }]));
+  if ((opts.companies?.list ?? []).some(c => c.primary && companyRoutes.get(c.id)!.routes !== legacyRoutes))
+    throw new HarnessError('The primary company must be the Serve database and operator');
 
   const send = (res: ServerResponse, code: number, body: unknown, type = 'application/json') => {
     res.writeHead(code, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-store' });
@@ -370,30 +387,28 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     req.on('end', () => ok(data)); req.on('error', bad);
   });
 
+  // Admitted company-qualified requests; close settles them before closing owned company databases.
   const companyWork = new Set<Promise<unknown>>();
   let closing: Promise<void> | undefined;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+    // T-219: /api/company/<id>/<rest> runs the ordinary /api/<rest> route on that company only. An unknown ID never falls back.
+    const scoped = /^\/api\/company\/([^/]*)(\/.*)?$/.exec(url.pathname);
+    if (!scoped) return serve(req, res, url, legacyRoutes, undefined, url.pathname);
+    const entry = companyRoutes.get(decodeURIComponent(scoped[1]));
+    if (!entry || !scoped[2]) return send(res, 404, { ok: false, error: 'Unknown company' });
+    const work = serve(req, res, url, entry.routes, entry.company, '/api' + scoped[2]);
+    companyWork.add(work);
+    try { await work; } finally { companyWork.delete(work); }
+  });
+  async function serve(req: IncomingMessage, res: ServerResponse, url: URL, routes: typeof legacyRoutes, company: WebCompany | undefined, path: string) {
     try {
-      const companyPath = url.pathname === '/api/company-management' || url.pathname === '/api/companies'
-        || url.pathname.startsWith('/api/companies/') || url.pathname === '/api/outcomes';
-      if (companyPath) {
-        if (!opts.companyManagement) return send(res, 404, { ok: false, error: 'Company management disabled' });
-        const address = server.address(), actualPort = address && typeof address !== 'string' ? address.port : port;
-        // Choose only from server-owned loopback authorities, never arbitrary Host/Forwarded input.
-        const origins = [`http://127.0.0.1:${actualPort}`, `http://localhost:${actualPort}`];
-        const origin = origins.find(origin => new URL(origin).host === req.headers.host?.toLowerCase());
-        if (!origin) return send(res, 403, { ok: false, error: 'Access denied' });
-        const work = opts.companyManagement.handle(req, res, origin);
-        companyWork.add(work);
-        let handled: boolean;
-        try { handled = await work; } finally { companyWork.delete(work); }
-        if (handled) return;
-        return send(res, 404, { ok: false, error: 'Unknown company route' });
+      if (company && !path.startsWith('/api/')) return send(res, 404, { ok: false, error: 'Not found' });
+      if (req.method === 'GET' && path === '/api/company-registry') {
+        if (company) return send(res, 404, { ok: false, error: 'Not found' });
+        // DB-owned names; Headcount first. Empty until the Serve database has its company record.
+        return send(res, 200, { companies: (opts.companies?.list ?? []).map(c => ({ id: c.id, name: c.name, primary: c.primary })) });
       }
-      if (url.pathname.startsWith('/companies/')) return send(res, 404, { ok: false, error: 'Not found' });
-      if (url.pathname === '/companies' && !opts.companyManagement)
-        return send(res, 404, { ok: false, error: 'Company management disabled' });
       if (req.method === 'GET' && url.pathname === '/knowledge-base.mjs')
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'knowledge-base.mjs'), 'utf8'), 'text/javascript');
       // Explicit no-build asset allowlist; never use a request path as a filesystem path.
@@ -428,24 +443,28 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
         '/assets/message-workspace.js': ['message-workspace.js', 'text/javascript'],
         '/assets/message-panes.css': ['message-panes.css', 'text/css'],
       };
-      if (req.method === 'GET' && url.pathname.startsWith('/assets/')) {
-        const asset = assets[url.pathname];
+      if (req.method === 'GET' && path.startsWith('/assets/')) {
+        const asset = assets[path];
         if (!asset) return send(res, 404, { error: 'Unknown asset' });
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', asset[0]), 'utf8'), asset[1]);
       }
-      if (req.method === 'GET' && !url.pathname.startsWith('/api/'))
-        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8').replace(/^<body>/m,
-          url.pathname === '/companies' ? '<body data-company-management>' : opts.companyManagement ? '<body data-local-companies>' : '<body>'), 'text/html');
+      if (req.method === 'GET' && !path.startsWith('/api/'))
+        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8'), 'text/html');
       // This server acts with a human's authority: only accept same-origin JSON requests.
       const origin = req.headers.origin;
       if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { ok: false, error: 'Cross-origin request refused' });
       if (req.method === 'POST' && !/^application\/json/.test(req.headers['content-type'] ?? '')) return send(res, 415, { ok: false, error: 'JSON only' });
-      for (const [method, pattern, handler] of routes) {
-        const m = req.method === method ? pattern.exec(url.pathname) : null;
+      for (const [key, pattern, handler] of routes) {
+        const method = key.slice(0, key.indexOf(' '));
+        const m = req.method === method ? pattern.exec(path) : null;
         if (!m) continue;
         // posting with images (T-22): up to 4 × 5 MB as base64, plus the message; every other route keeps the 2 MB cap
-        const raw = method === 'POST' ? await readBody(req, /^\/api\/tool\/conv_(post|open)$/.test(url.pathname) ? 30_000_000 : 2_000_000) : '';
-        const out = await handler(m, raw ? JSON.parse(raw) : undefined, url);
+        const raw = method === 'POST' ? await readBody(req, /^\/api\/tool\/conv_(post|open)$/.test(path) ? 30_000_000 : 2_000_000) : '';
+        const body = raw ? JSON.parse(raw) : undefined;
+        // Secondary companies: only classified database operations; everything else stops here, before its handler.
+        if (company && !company.primary && !secondaryAllows(key, key === 'POST /api/tool/:name' ? m[1] : undefined, body ?? {}))
+          return send(res, 403, { ok: false, error: `Not available for company ${company.id}: it has no runtime here` });
+        const out = await handler(m, body, url);
         if (out instanceof FileReply) {
           res.writeHead(200, { 'content-type': out.mime, 'content-length': out.data.length, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'" });
           return res.end(out.data);
@@ -457,9 +476,10 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       if (!(e instanceof HarnessError)) console.error(e);
       send(res, e instanceof HarnessError ? 400 : 500, { ok: false, error: (e as Error).message });
     }
-  });
+  }
   server.listen(port, '127.0.0.1', opts.onListening);   // loopback only: there is no sign-in
-  server.once('error', error => { try { opts.companyManagement?.close(); } finally { throw error; } });
+  // Owned secondary handles close with the web; the borrowed Headcount handle stays with its CLI lifecycle.
+  server.once('error', error => { try { opts.companies?.close(); } finally { throw error; } });
   const boundPort = () => {
     const address = server.address();
     return port === 0 && address && typeof address !== 'string' ? address.port : port;
@@ -471,7 +491,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       await new Promise<void>((ok, bad) => { server.close(e => e ? bad(e) : ok()); server.closeIdleConnections(); });
       // A disconnected socket does not settle an awaited application handler.
       while (companyWork.size) await Promise.allSettled([...companyWork]);
-      opts.companyManagement?.close();
+      opts.companies?.close();
     })(),
   };
 }
