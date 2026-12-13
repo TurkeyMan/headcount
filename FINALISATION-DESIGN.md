@@ -77,7 +77,41 @@ future mutation, revalidate current review/source identity, every artifact's
 ownership/files/index/stashes/refs, retention, process identities and quiescence.
 Journal partial success; a tag or missing path alone never proves prior cleanup.
 
-## Verification
+## D-103 metadata increment
+
+T-202 round 2 / V-690 defines the separately reviewed metadata contract.
+`finalisation_artifact_record`, `finalisation_plan_record`,
+`finalisation_observation_record` and `finalisation_metadata_get` expose it through
+the ordinary CLI, MCP and HTTP tool entry points. Writes require the ticket's
+active assignee, owner or manager; operator assertions additionally require a
+manager. Unknown input fields are rejected, including at the outer tool boundary.
+
+Artifacts are declarations, operator metadata assertions or withdrawals. Plans
+freeze nominated review rows, exact artifact versions and the entire current
+ticket code-reference set. They do not establish complete ticket coverage or
+physical ownership. Observations are only `simulated`, `blocked` or `note`.
+Every row has immutable `mode=metadata` and `execution_authority=none`; there is
+no grant, executor, lifecycle hook or Finalised transition in this increment.
+
+Three append-only tables retain canonical version-1 JSON and domain-separated
+SHA-256 hashes. Intact database checks validate encoding, envelopes, event
+provenance and company/ticket membership. Immediate transactions capture snapshots
+and compare expected predecessors/versions; unique successors and attempt numbers
+resolve competing writers. Identical actor/request/body retries are idempotent;
+conflicting retries fail. Drift derives stale state without rewriting history.
+Simulated observations remain historical metadata even when their plan is current.
+
+`npm run test:finalisation-metadata` exercises model/tool, CLI and HTTP entry
+points, raw database constraints, two-process CAS races, rollback, reopen and
+side-effect sentinels in retained isolated databases. It never creates or removes
+the declared artifact path. Privileged replacement of the schema or validation
+function is outside the intact application database boundary.
+
+Execution remains subject to a later authority decision after T-53 provisioning
+and T-150 retention exist. T-73 shared/live/data and retained evidence exclusions
+remain in force. This increment does not complete T-76.
+
+## Read-only observation verification
 
 `npm run test:finalisation` runs the artifact, local observation, implicit-fetch
 and GitHub PR suites with actual local Git fixtures and synthetic provider replies.

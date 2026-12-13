@@ -2,6 +2,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { CompanyContext, DEFAULT_COMPANY } from './company.ts';
+import { FINALISATION_METADATA_SCHEMA } from './finalisation-metadata-schema.ts';
+import { validateMetadataHash } from './finalisation-metadata-format.ts';
 
 // Compatibility export; runtime consumers use their owning Harness context.
 export const DATA_DIR = DEFAULT_COMPANY.home;
@@ -285,6 +287,7 @@ CREATE TABLE IF NOT EXISTS review_rounds (
   result_json TEXT, result_event_id INTEGER REFERENCES events(id),
   created_at TEXT NOT NULL, submitted_at TEXT, superseded_at TEXT, UNIQUE(ticket_id, round)
 );
+${FINALISATION_METADATA_SCHEMA}
 `;
 
 export const now = () => new Date().toISOString();
@@ -324,6 +327,10 @@ export class DB {
         }
       }
       this.raw.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+      this.raw.function('finalisation_hash_v1', { deterministic: true }, (kind, json) => {
+        if (typeof kind !== 'string' || typeof json !== 'string') throw Error('Invalid metadata hash input');
+        return validateMetadataHash(kind, json);
+      });
       // Take the write lock before any schema inspection: a waiting opener must
       // observe the previous initializer's committed migrations, not stale columns.
       this.tx(() => {
