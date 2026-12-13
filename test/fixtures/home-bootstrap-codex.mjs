@@ -1,0 +1,19 @@
+// Disposable JSON-RPC peer for the real CodexServer child-process/launch boundary. No model, network or harness tools.
+import { createInterface } from 'node:readline';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+let cwd;
+const send = m => process.stdout.write(JSON.stringify(m) + '\n');
+createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line); if (m.id === undefined) return;
+  let result = {};
+  if (m.method === 'thread/start' || m.method === 'thread/resume') { cwd = m.params.cwd; result = { thread: { id: 'fixture-thread' } }; }
+  if (m.method === 'turn/start') {
+    writeFileSync(process.env.HOME_BOOTSTRAP_TEST_PROOF, JSON.stringify({ cwd, agents: readFileSync(join(cwd, 'AGENTS.md'), 'utf8'), claude: readFileSync(join(cwd, 'CLAUDE.md'), 'utf8'), input: m.params.input[0].text }));
+    send({ method: 'turn/started', params: { threadId: 'fixture-thread', turn: { id: 'fixture-turn' } } });
+    result = { turn: { id: 'fixture-turn' } };
+  }
+  if (m.method === 'thread/read') result = { thread: { id: 'fixture-thread', turns: [] } };
+  send({ id: m.id, result });
+  if (m.method === 'turn/start') send({ method: 'turn/completed', params: { threadId: 'fixture-thread', turn: { id: 'fixture-turn', status: 'completed', items: [] } } });
+});

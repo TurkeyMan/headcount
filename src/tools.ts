@@ -1,7 +1,7 @@
 // The harness tool set. Each tool is bound to a caller identity (ctx), so an agent can only ever act as itself.
 // The same definitions serve agent sessions (as MCP tools) and humans (through the CLI).
 import { cpSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { BROADCAST_DELIVERIES, BROADCAST_TYPE, Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
 import type { ImageFile } from './harness.ts';
@@ -11,6 +11,9 @@ import { recordView, renderHistory } from './records.ts';
 import { requestRestart } from './host-control.ts';
 import { approveLanding, assertLandingRebase, requestLanding, landingStatus } from './landing-queue.ts';
 import { reviewPacketSchema, reviewVerdictSchema } from './reviews.ts';
+import { backfillSessionInstructions } from './home-bootstrap.ts';
+import { startupDocuments } from './startup-documents.ts';
+import type { Session } from './harness.ts';
 
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
 export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean };
@@ -22,6 +25,42 @@ const defs: ToolDef[] = [];
 const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (ctx: Ctx, a: z.infer<z.ZodObject<S>>) => unknown) =>
   defs.push({ name, description, shape, run: run as ToolDef['run'] });
 const requireManager = (c: Ctx) => { if (!c.h.canManage(c.h.staff(c.staffId))) throw new HarnessError('Your position does not carry management rights for this. Ask your manager.'); };
+const startupText = z.string().max(8000);
+const startupRecord = z.object({ slug: z.string(), text: startupText }).strict();
+tool('startup_guidance_set', 'Configure company, project and role startup guidance in this company. Saving the company record enables repository templates for new sessions. Omitted fields stay as they are.', {
+  company: z.object({ name: z.string().trim().min(1).max(160), text: startupText }).strict().optional(),
+  projects: z.array(startupRecord).max(100).optional(), roles: z.array(startupRecord).max(100).optional(),
+}, (c, a) => { requireManager(c); c.h.setStartupGuidance(c.staffId, a); return { saved: true }; });
+tool('startup_homes_backfill', 'Inventory existing company session homes and optionally create their missing instruction pair. Defaults to preview. Preserves existing instruction files, skips running and missing homes, and never starts or restarts sessions.', {
+  apply: z.boolean().default(false),
+}, (c, { apply }) => {
+  requireManager(c);
+  const { h } = c;
+  if (!h.startupGuidance()) throw new HarnessError('Configure company startup guidance before backfilling homes');
+  const database = h.db.get<{ file: string }>("SELECT file FROM pragma_database_list WHERE name='main'")?.file;
+  if (!database || !isAbsolute(database)) throw new HarnessError('Backfill requires a file-backed company database');
+  const root = join(dirname(database), 'homes');
+  const homes = h.db.all<{ home_dir: string; id: number }>(
+    'SELECT home_dir, MAX(id) AS id FROM sessions WHERE home_dir IS NOT NULL GROUP BY home_dir ORDER BY id');
+  const results = homes.map(home => {
+    try {
+      return h.db.tx(() => {
+        const session = h.db.get<Session>('SELECT * FROM sessions WHERE home_dir=? ORDER BY id DESC LIMIT 1', home.home_dir);
+        if (!session) return { session: `S-${home.id}`, outcome: 'no retained session' };
+        const ref = `S-${session.id}`;
+        if (h.db.get("SELECT 1 FROM sessions WHERE home_dir=? AND status='running'", home.home_dir))
+          return { session: ref, outcome: 'running session' };
+        const staff = h.staff(session.staff_id);
+        const role = session.position_id ? h.position(session.position_id) : h.seatsOf(staff.id)[0];
+        const documents = startupDocuments(h, session, staff, role);
+        return { session: ref, outcome: backfillSessionInstructions(root, home.home_dir, documents!.homeText, apply) };
+      });
+    } catch (error) {
+      return { session: `S-${home.id}`, outcome: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  return { apply, results };
+});
 const objectId = z.string().regex(/^[0-9a-f]{40}$/);
 const landingObjects = {
   commit: objectId.describe('Full reviewed commit ID from the configured source'),
@@ -441,7 +480,7 @@ tool('handover_give', 'Hand your work over to a fresh session of yourself, with 
   const r = c.h.handOver(c.sessionId, a.brief);
   return `Handed over to S-${r.to}. This session closes when the turn ends: stop here.`;
 });
-tool('record_read', 'Read a page of a session\'s full record (every message, tool call and result, across runtimes), newest last. Use it after a handover to look up detail your brief left out, or to see what a session did. Records containing broadcasts are private to the agent. Other records are also available to its managers and humans.', {
+tool('record_read', 'Read a page of a session\'s full record (every message, tool call and result, across runtimes), newest last. Use it after a handover to look up detail your brief left out, or to see what a session did. Records containing private notices or startup notes are private to the agent. Other records are also available to its managers and humans.', {
   session: id('e.g. S-12'), offset: z.number().int().min(0).optional().describe('Entry to start from (0-based); default: the last page'),
   limit: z.number().int().min(1).max(200).optional().describe('Entries per page (default 40)'), find: z.string().optional().describe('Only entries containing this text'),
 }, (c, a) => {

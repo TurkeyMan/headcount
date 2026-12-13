@@ -40,7 +40,32 @@ ok('positions, multiple occupants, temporary seats');
 morgan('context_set', { key: 'focus', value: 'uploader reliability' });
 morgan('context_set', { scope: 'eng-manager', key: 'release-freeze', value: 'none until Jan' });
 assert.equal(h.ctxList('position', h.position('eng-manager').id)[0].updated_by, '@morgan');
-ok('side-context on staff and on position');
+const roleContextNotices = (handle: string) =>
+  h.inbox(h.staff(handle).id).filter(n => n.type === 'position.context_changed');
+assert.equal(roleContextNotices('sam').length, 1);
+assert.equal(roleContextNotices('manu').length, 0, 'former occupants do not receive role changes');
+assert.equal(roleContextNotices('morgan').length, 0, 'the editor does not receive their own change');
+morgan('context_set', { scope: 'eng-manager', key: 'release-freeze', value: 'none until Jan' });
+morgan('context_set', { key: 'focus', value: 'private personal note' });
+morgan('context_set', { scope: 'eng-manager', key: 'release-freeze', value: 'freeze lifted' });
+morgan('context_set', { scope: 'eng-manager', key: 'scratch', value: 'private to this role' });
+morgan('context_delete', { scope: 'eng-manager', key: 'scratch' });
+morgan('context_delete', { scope: 'eng-manager', key: 'scratch' });
+const changes = roleContextNotices('sam');
+assert.equal(changes.length, 4, 'only actual shared additions, edits, and removals notify');
+assert.ok(changes.some(n => /removed shared side-context/.test(n.body)));
+assert.ok(changes.some(n => /updated shared side-context/.test(n.body)));
+assert.ok(changes.every(n => n.urgent === 0 && !/private|freeze lifted|scratch/.test(n.body)));
+const { Host: ContextNoticeHost } = await import('../src/host.ts');
+const contextNoticeHost = new ContextNoticeHost(h, { maxConcurrent: 0, debounceMs: 0, log: () => {} });
+(contextNoticeHost as any).usageDue = Infinity;
+contextNoticeHost.tick();
+assert.equal(h.activeSession(h.staff('sam').id), undefined, 'role context notices do not start a session');
+assert.equal(roleContextNotices('sam').length, 4, 'lazy notices remain in the inbox');
+notices('sam');
+morgan('context_set', { scope: 'eng-manager', key: 'release-freeze', value: 'none until Jan' });
+notices('sam');
+ok('role side-context changes quietly notify current peers and keep values out of notices');
 
 // ── a manager writes a ticket and spawns a worker ──
 h.defineTemplate({ slug: 'bug', kind: 'task', tags: ['bug'], items: [{ kind: 'check', text: 'Regression test added' }] });
