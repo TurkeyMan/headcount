@@ -1,5 +1,5 @@
 // Local web UI server. The browser acts as one human staff member; every change goes through the same
-// tools agents use (POST /api/tool/<name>), so the UI cannot do anything the harness rules do not allow.
+// tools agents use (POST /api/tool/<name>) or a dedicated local settings endpoint.
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
@@ -15,6 +15,8 @@ import { recordView, recordSize } from './records.ts';
 import { restOf, waitInputs, waitingOn } from './waiting.ts';
 import { modelOptions } from './model-options.ts';
 import type { WaitInputs } from './waiting.ts';
+import { codexSandbox } from './codex-sandbox.ts';
+import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
 
@@ -47,6 +49,15 @@ class FileReply { mime: string; data: Buffer; constructor(mime: string, data: Bu
 
 export function startWeb(h: Harness, opts: { me: string; port?: number; onListening?: () => void }) {
   const port = opts.port ?? 4780, meId = h.staff(opts.me).id;
+  const sharedWorkdirs = workerWorkdirsFromEnv();
+  const codexMode = codexSandbox();
+  const workdirs = (grants: ReturnType<Harness['positionWorkdirs']>) => {
+    const configured = grants.map(grant => grant.path);
+    const available = availableRoleWorkdirs(configured);
+    const roots = [...new Set([...sharedWorkdirs, ...available])];
+    return { configured, available, version: grants.map(grant => grant.id).join(','),
+      shared: sharedWorkdirs, claude: roots, codex: codexMode === 'full' ? null : roots };
+  };
 
   const activity = (s: Staff) => {
     if (s.kind === 'human') return { state: 'human', session: null as string | null, ticket: null as string | null, ticket_label: null as string | null, ticket_title: null as string | null, now: '' };
@@ -219,11 +230,15 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     ['GET', /^\/api\/positions$/, () => h.positions().map(p => ({
       slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage,
       worker_model_pairs: h.workerModelPairs(p), role_model_choices: h.roleModelChoices(p),
+      workdirs: workdirs(h.positionWorkdirs(p.id)),
       reports_to: p.reports_to ? h.position(p.reports_to).slug : '', account: p.account_id ? h.account(p.account_id).name : '', occupants: h.occupants(p.id).map(s => s.handle),
       past: h.db.get<{ n: number }>(`SELECT COUNT(DISTINCT staff_id) n FROM seats WHERE position_id=?`, p.id)!.n,
       context: h.ctxList('position', p.id), expertise: h.tagsOf('position', p.id), resolved: h.explainRuntime(undefined, p),
       by_account: Object.fromEntries(h.accounts().map(a => [a.name, h.explainRuntime(undefined, { ...p, account_id: a.id, model: null })])),
     }))],
+    // The same loopback trust as other Roles writes. Agent MCP tools do not expose this operation.
+    ['POST', /^\/api\/positions\/([\w-]+)\/workdirs$/, (m, body) =>
+      workdirs(h.savePositionWorkdirs(m[1], body?.folders, body?.version))],
     // T-36 (C-14): agents who have left, with what they worked and reviewed and when they ended
     ['GET', /^\/api\/graveyard$/, () => h.graveyard()],
     // T-56: blocked tickets, agents silent after a nudge, stoppage reason counts (the manager view)

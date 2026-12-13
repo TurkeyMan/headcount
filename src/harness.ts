@@ -12,12 +12,14 @@ import { selectWorker } from './worker-selection.ts';
 import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink } from './reviews.ts';
 import type { ReviewPacket, ReviewRound, ReviewVerdict } from './reviews.ts';
 import { renderEntry } from './startup-documents.ts';
+import { sharedWorkerWorkdirs } from './worker-workdirs.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
   reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null; worker_model_pairs: string | null;
 };
 type WorkerModelPair = { account_id: number; account: string; model: string };
+type RoleWorkdir = { id: number; path: string };
 export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null };
 export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; kind: 'decision' | 'assistance'; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
 /** Whether a model name belongs to a provider. Claude models are named claude-*; anything else is taken to be Codex's. */
@@ -36,6 +38,7 @@ export type Session = {
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
   usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
   first_prompt_state?: 0 | 1 | 2;
+  role_workdir_ids?: string;
 };
 /** T-7: a session's pending model/account change or handover, and its lineage. Stored as sessions.switch_json. */
 export type SwitchState = {
@@ -210,6 +213,37 @@ export class Harness {
   }
 
   positions(): Position[] { return this.db.all<Position>('SELECT * FROM positions ORDER BY id'); }
+
+  positionWorkdirs(positionId: number | null): RoleWorkdir[] {
+    return this.db.all('SELECT id,path FROM position_workdirs WHERE position_id=? ORDER BY sort_order,id', positionId);
+  }
+
+  /** Replace the role's ordered list and retain the identities of unchanged grants. */
+  savePositionWorkdirs(slug: string, input: unknown, version: unknown): RoleWorkdir[] {
+    if (!Array.isArray(input) || input.length > 64) fail('Additional folders must be a list of up to 64 absolute directory paths.');
+    return this.db.tx(() => {
+      const { id } = this.position(slug);
+      const current = this.positionWorkdirs(id);
+      if (version !== current.map(grant => grant.id).join(',')) fail('The folder list changed. Reload Roles before saving.');
+      const existing = new Map(current.map(grant => [grant.path, grant.id]));
+      const folders = new Set<string>();
+      for (const path of input as unknown[]) {
+        // Keep existing entries editable even if their directory has gone offline.
+        if (typeof path === 'string' && existing.has(path)) folders.add(path);
+        else {
+          try { folders.add(sharedWorkerWorkdirs([path])[0]); }
+          catch (error) { fail((error as Error).message); }
+        }
+      }
+      for (const grant of current) if (!folders.has(grant.path)) this.db.run('DELETE FROM position_workdirs WHERE id=?', grant.id);
+      [...folders].forEach((path, index) => {
+        const grantId = existing.get(path);
+        if (grantId === undefined) this.db.run('INSERT INTO position_workdirs (position_id,path,sort_order) VALUES (?,?,?)', id, path, index);
+        else this.db.run('UPDATE position_workdirs SET sort_order=? WHERE id=? AND sort_order<>?', index, grantId, index);
+      });
+      return this.positionWorkdirs(id);
+    });
+  }
 
   /** Create or update a position. */
   definePosition(p: {
@@ -1857,8 +1891,9 @@ export class Harness {
         }
       }
 
-      const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)`,
-        staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null, now(), now());
+      const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+        staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null,
+        this.snapshotRoleWorkdirs(pos?.id ?? null), now(), now());
       if (selection?.choice) {
         const c = selection.choice;
         this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, c.account.provider, id);
@@ -1872,6 +1907,18 @@ export class Harness {
       }
       return id;
     });
+  }
+
+  private snapshotRoleWorkdirs(positionId: number | null): string {
+    return JSON.stringify(this.positionWorkdirs(positionId).map(grant => grant.id));
+  }
+
+  // Only the original grants still present on the role apply. Removing and then
+  // re-adding the same path creates a new grant for future sessions.
+  sessionRoleWorkdirs(session: Session): string[] {
+    if (!session.position_id || !session.role_workdir_ids || session.role_workdir_ids === '[]') return [];
+    const original = new Set<number>(JSON.parse(session.role_workdir_ids));
+    return this.positionWorkdirs(session.position_id).filter(grant => original.has(grant.id)).map(grant => grant.path);
   }
 
   // ───────────────────────────── switching and handover (T-7) ─────────────────────────────
@@ -2018,8 +2065,9 @@ export class Harness {
       // A fresh native session inherits the source's fixed execution settings, not today's staff/role defaults.
       // An already prepared first prompt still waiting in the source queue travels as literal text.
       const carriedFirstPrompt = s.status !== 'running' && s.first_prompt_state === 1 && !!s.prompt;
-      const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,first_prompt_state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, carriedFirstPrompt ? 1 : 0, now(), now());
+      const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,first_prompt_state,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, carriedFirstPrompt ? 1 : 0,
+        this.snapshotRoleWorkdirs(s.position_id), now(), now());
       if (s.private_broadcast) this.protectBroadcastRecord(to, me.id);
       this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
       // a session that is not mid-turn has no turn end to close it: close it now

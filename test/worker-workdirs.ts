@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { containsPath, sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy } from '../src/worker-workdirs.ts';
 const fixture = mkdtempSync(join(import.meta.dirname, 'worker-workdirs-fixture-'));
 process.env.HARNESS_HOME = fixture;
+process.env.HARNESS_CODEX_SANDBOX = 'confined';
 delete process.env.HARNESS_WORKER_WORKDIRS;
-for (const name of ['shared', 'ticket', 'home/nested', '..valid', 'sibling']) mkdirSync(join(fixture, name), { recursive: true });
+for (const name of ['shared', 'ticket', 'role', 'home/nested', '..valid', 'sibling']) mkdirSync(join(fixture, name), { recursive: true });
 const actual = (name: string) => realpathSync.native(join(fixture, name));
 let count = 0;
 async function test(name: string, fn: () => void | Promise<void>) { await fn(); console.log(`PASS ${++count} ${name}`); }
@@ -99,7 +100,7 @@ await test('both real Host launch paths carry shared and ticket roots, expose th
   }
   assert.ok(diagnostics.some(line => line.includes('configured write roots:') && line.includes(JSON.stringify(actual('shared')))));
 });
-await test('shared config applies to different roles without role-schema or grant records', async () => {
+await test('shared config applies to different roles with no role grants', async () => {
   for (const role of ['reviewer', 'maintainer']) {
     const id = session('codex', role); await host.runTurn(id);
     assert.ok(host.workspaceView(id).additionalDirectories.includes(actual('shared')));
@@ -128,6 +129,45 @@ await test('home-only real Host still sends an explicit Codex turn policy', asyn
   const policy = calls.findLast(c => c.method === 'turn/start')!.params.sandboxPolicy;
   assert.deepEqual(policy.writableRoots, []);
   assert.equal(policy.networkAccess, process.env.HARNESS_CODEX_NETWORK !== 'off');
+});
+await test('role grants reach both backend launch paths and removals survive re-adding the same path', async () => {
+  const roleRoot = actual('role');
+  const legacy = session('codex');
+  const [grant] = h.savePositionWorkdirs('coder', [roleRoot], '');
+  assert.deepEqual(host.workspaceView(legacy).roleWorkdirs, []);
+  const unrelated = session('codex', 'reviewer');
+  assert.deepEqual(host.workspaceView(unrelated).roleWorkdirs, []);
+  const codex = session('codex'), claude = session('claude');
+  const staff = h.staff(h.session(codex).staff_id);
+  h.createTicket({ by: staff.id, title: 'Role plus ticket', assignee: staff.handle, workdirs: [actual('ticket')] });
+  await host.runTurn(codex);
+  assert.equal(h.session(codex).error, null);
+  assert.deepEqual(calls.findLast(c => c.method === 'turn/start')!.params.sandboxPolicy.writableRoots,
+    [actual('shared'), actual('ticket'), roleRoot]);
+  await host.runTurn(claude);
+  assert.equal(h.session(claude).error, null);
+  const options = calls.findLast(c => c.method === 'query')!.params;
+  assert.deepEqual(options.additionalDirectories, [actual('shared'), roleRoot]);
+  const write = () => options.canUseTool('Write', { file_path: join(roleRoot, 'new.txt') }, {});
+  assert.equal((await write()).behavior, 'allow');
+  h.savePositionWorkdirs('coder', [], String(grant.id));
+  h.savePositionWorkdirs('coder', [roleRoot], '');
+  assert.equal((await write()).behavior, 'deny');
+  h.queuePrompt(staff.id, 'Next turn');
+  await host.runTurn(codex);
+  assert.deepEqual(calls.findLast(c => c.method === 'turn/start')!.params.sandboxPolicy.writableRoots, [actual('shared'), actual('ticket')]);
+  const successor = h.handOver(codex, 'The assigned ticket and captured role directories were verified in this disposable session. Continue with the latest role directories and preserve the assigned ticket workspace.');
+  assert.deepEqual(host.workspaceView(successor.to).roleWorkdirs, [roleRoot]);
+});
+await test('saving ordered grants is atomic and retains unchanged grant identities', () => {
+  const initial = h.savePositionWorkdirs('reviewer', [actual('role'), actual('sibling')], '');
+  const version = initial.map(grant => grant.id).join(',');
+  assert.throws(() => h.savePositionWorkdirs('reviewer', [actual('ticket')], ''), /list changed/);
+  assert.throws(() => h.savePositionWorkdirs('reviewer', [actual('ticket'), 'relative'], version), /absolute/);
+  assert.throws(() => h.savePositionWorkdirs('reviewer', [join(fixture, 'missing-folder')], version), /unavailable/);
+  assert.deepEqual(h.positionWorkdirs(h.position('reviewer').id), initial);
+  const updated = h.savePositionWorkdirs('reviewer', [actual('sibling'), join(fixture, 'home', '..', 'role'), actual('role')], version);
+  assert.deepEqual(updated, initial.slice().reverse());
 });
 console.log(`Worker workdirs: ${count} model-free groups PASS; no native model, browser or live policy changes.`);
 h.db.raw.close();
