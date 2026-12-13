@@ -867,6 +867,11 @@ async function viewStaff(handle, tab) {
         sw.pending ? el('b', {}, `Switches to ${sw.pending.model || (sw.pending.model === null ? 'the default model' : s.model || 'the same model')}${sw.pending.account ? ' on ' + sw.pending.account : ''} at its next turn. `) : '',
         sw.handover ? el('b', {}, 'Handover asked for: waiting for the agent\'s brief. ') : '',
         s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '', cacheLine(s));
+      if (s.private_record) {
+        count = -1;
+        log.replaceChildren(el('div', { class: 'muted' }, 'This record is private to the agent because it contains announcement activity.'));
+        return;
+      }
       const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
       if (wantView === 'record') {
         const r = payload;
@@ -1417,6 +1422,7 @@ async function viewRoles(slug, sub) {
   if (isNew) return;
 
   detail.append(el('h2', {}, p.kind === 'worker' ? `In this pool now (${p.past} spawned in total)` : 'Seated in this role'),
+    el('p', { class: 'muted' }, 'Address this role in an announcement with ', el('code', {}, `@[${p.slug}]`), '.'),
     el('div', { class: 'card' }, p.occupants.length ? el('div', { class: 'chips' }, p.occupants.map(h => el('a', { class: 'chip', href: '#/team/' + h }, '@' + h))) : el('span', { class: 'muted' }, p.kind === 'worker' ? 'No workers running.' : 'Vacant.')));
   if (p.kind === 'worker') {
     const brief = el('textarea', { placeholder: 'What this worker should do. If you name a ticket, the ticket is its brief and this is extra instruction.' }), ticket = el('input', { placeholder: 'T-12 (optional)' });
@@ -1443,10 +1449,38 @@ async function viewRoles(slug, sub) {
 }
 
 // ── inbox ──
+function broadcastComposer() {
+  const audience = el('input', { id: 'broadcast-audience', 'aria-describedby': 'broadcast-audience-help',
+    placeholder: '@riley, #T-158, @[coder]' });
+  const ticket = el('input', { id: 'broadcast-ticket', placeholder: 'T-158' });
+  const message = el('textarea', { id: 'broadcast-message', maxlength: 500, rows: 3 });
+  const delivery = el('select', { id: 'broadcast-delivery', 'aria-describedby': 'broadcast-delivery-help' },
+    el('option', { value: 'next_turn' }, 'Inbox · show on next turn'),
+    el('option', { value: 'wake_related_idle' }, 'Wake related or opted-in idle agents'),
+    el('option', { value: 'wake_all_idle' }, 'Wake all idle recipients'));
+  return el('details', { class: 'card' }, el('summary', {}, 'Send an announcement'),
+    el('p', { class: 'muted' }, 'No reply is expected.'),
+    el('label', { for: audience.id }, 'Recipients'), audience,
+    el('p', { id: 'broadcast-audience-help', class: 'muted' }, 'Separate recipients with commas. Use @handle for a person, #T-123 for ticket watchers, and @[role-slug] for everyone in a role.'),
+    el('label', { for: ticket.id }, 'Related ticket (optional)'), ticket,
+    el('label', { for: delivery.id }, 'Delivery'), delivery,
+    el('p', { id: 'broadcast-delivery-help', class: 'muted' }, 'Wake options apply to agents with an idle session. Running agents see it on their next turn. Staff without a session receive it in their Inbox.'),
+    el('label', { for: message.id }, 'Message'), message,
+    el('div', { class: 'actions' }, act('Send announcement', async () => {
+      const ref = ticket.value.trim();
+      const { recipients } = await tool('broadcast_notice', {
+        recipients: list(audience.value), message: message.value, delivery: delivery.value, ticket: ref || undefined,
+      });
+      message.value = '';
+      return `Sent to ${recipients} ${recipients === 1 ? 'recipient' : 'recipients'}.`;
+    })));
+}
 async function viewInbox() {
   const rows = await api('inbox');
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Inbox'), el('div', { class: 'meta' }, 'Notices addressed to you: messages, ticket changes, escalations, and anything you subscribed to.')),
-    el('div', { class: 'body' }, rows.length ? rows.map(n => el('div', { class: 'card', style: n.read ? 'opacity:.6' : '' }, el('div', { class: 'muted' }, when(n.created_at) + ' · ' + n.type + (n.urgent ? ' · urgent' : '')), el('div', {}, linkify(n.body)))) : el('div', { class: 'empty' }, 'Nothing yet.')));
+    el('div', { class: 'body' }, broadcastComposer(), rows.length ? rows.map(n => el('div', { class: 'card', style: n.read ? 'opacity:.6' : '' },
+      el('div', { class: 'muted' }, when(n.created_at) + ' · ' + (n.type === 'notice.broadcast' ? 'Announcement · no reply needed' : n.type) + (n.urgent ? ' · urgent' : '')),
+      el('div', {}, linkify(n.body)))) : el('div', { class: 'empty' }, 'Nothing yet.')));
   await fetch('/api/inbox/read', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); refresh();
 }
 

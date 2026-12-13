@@ -27,7 +27,7 @@ h.hire({ handle: 'morgan', kind: 'agent', position: 'eng-manager' });
 h.hire({ handle: 'sam', kind: 'agent', position: 'eng-manager' });           // two occupants of one position
 const manu = as('manu'), morgan = as('morgan');
 assert.deepEqual(h.managersOf(h.staff('morgan')).map(s => s.handle), ['manu']);
-assert.match(h.orgChart(), /Engineering Manager \[eng-manager\]: @morgan, @sam/);
+assert.match(h.orgChart(), /Engineering Manager @\[eng-manager\]: @morgan, @sam/);
 manu('seat_assign', { handle: 'manu', position: 'eng-manager', until: '2099-01-01' });   // a human takes a seat for a while
 assert.equal(h.occupants(h.position('eng-manager').id).length, 3);
 manu('seat_assign', { handle: 'manu', position: 'eng-manager', remove: true });

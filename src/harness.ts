@@ -24,9 +24,13 @@ export const modelFits = (provider: string, model: string | null | undefined) =>
 export type Staff = {
   id: number; handle: string; name: string; kind: 'agent' | 'human';
   manager_id: number | null; status: 'active' | 'paused' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
+  broadcast_wake: number;
 };
+export const BROADCAST_TYPE = 'notice.broadcast';
+export const BROADCAST_DELIVERIES = ['next_turn', 'wake_related_idle', 'wake_all_idle'] as const;
 export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
+  private_broadcast: number;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
   usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
@@ -623,7 +627,8 @@ export class Harness {
       for (const p of positions.filter(x => x.reports_to === parent)) {
         const who = this.occupants(p.id).map(s => `@${s.handle}${s.kind === 'human' ? ' (human)' : ''}`);
         const models = [...JSON.parse(p.worker_models ?? '[]'), ...this.workerModelPairs(p).map(pair => `${pair.account} - ${pair.model}`)];
-        lines.push(`${'  '.repeat(depth)}- ${p.title} [${p.slug}${models.length ? ', suitable models: ' + models.join(', ') : ''}${p.kind === 'worker' ? ', worker pool' : ''}]: ${who.join(', ') || 'vacant'}`);
+        const details = [...(p.kind === 'worker' ? ['worker pool'] : []), ...(models.length ? ['suitable models ' + models.join(', ')] : [])];
+        lines.push(`${'  '.repeat(depth)}- ${p.title} @[${p.slug}]${details.length ? ` (${details.join(' · ')})` : ''}: ${who.join(', ') || 'vacant'}`);
         walk(p.id, depth + 1);
       }
     };
@@ -674,6 +679,7 @@ export class Harness {
   emit(e: {
     type: string; entity: EntityRef; actor?: number; summary: string; notify?: (number | null | undefined)[];
     urgent?: boolean; tags?: string[]; project_id?: number | null; payload?: Record<string, unknown>; explicitOnly?: boolean;
+    noticeBody?: string;
   }): number {
     const [etype, eid] = e.entity;
     const eventId = this.db.insert('INSERT INTO events (type,entity_type,entity_id,actor_id,summary,payload,created_at) VALUES (?,?,?,?,?,?,?)',
@@ -689,9 +695,54 @@ export class Harness {
     if (e.actor) recipients.delete(e.actor);
     for (const sid of recipients) {
       if (this.db.get<Staff>('SELECT status FROM staff WHERE id=?', sid)?.status === 'retired') continue;   // a paused agent's notices wait for them (T-43)
-      this.db.run('INSERT INTO notices (staff_id,event_id,urgent,body,created_at) VALUES (?,?,?,?,?)', sid, eventId, e.urgent ? 1 : 0, e.summary, now());
+      this.db.run('INSERT INTO notices (staff_id,event_id,urgent,body,created_at,broadcast_pending) VALUES (?,?,?,?,?,?)',
+        sid, eventId, e.urgent ? 1 : 0, e.noticeBody ?? e.summary, now(),
+        e.type === BROADCAST_TYPE && (e.payload?.delivery === 'wake_related_idle' || e.payload?.delivery === 'wake_all_idle') ? 1 : 0);
     }
     return eventId;
+  }
+
+  broadcast(p: { by: number; message: string; recipients: string[]; ticket?: number; delivery?: typeof BROADCAST_DELIVERIES[number] }) {
+    const message = p.message.trim();
+    if (!message || message.length > 500) fail('Broadcast messages must contain 1–500 characters.');
+    return this.db.tx(() => {
+      const sender = this.staff(p.by);
+      if (sender.status !== 'active') fail('Only active staff can send broadcasts.');
+      const related = new Set<number>(p.ticket === undefined ? [] : [this.ticket(p.ticket).id]);
+      const audience = new Set<number>();
+      for (const selector of new Set(p.recipients.map(ref => ref.trim()))) {
+        const position = /^@\[([a-z0-9][a-z0-9_-]*)\]$/i.exec(selector);
+        const watchers = /^#?t-(\d+)$/i.exec(selector);
+        if (/^@[a-z0-9][a-z0-9_-]*$/i.test(selector)) audience.add(this.staff(selector).id);
+        else if (position) {
+          for (const staff of this.occupants(this.position(position[1].toLowerCase()).id)) audience.add(staff.id);
+        } else if (watchers) {
+          const ticketId = this.ticket(parseId(watchers[1])).id;
+          related.add(ticketId);
+          for (const row of this.db.all<{ staff_id: number }>(
+            "SELECT staff_id FROM subscriptions WHERE target_type='ticket' AND target=?", String(ticketId))) audience.add(row.staff_id);
+        } else fail(`Invalid recipient "${selector}". Use @handle, #T-123, or @[role-slug].`);
+      }
+      const recipients = [...audience].filter(id => id !== sender.id && this.staff(id).status !== 'retired');
+      if (!recipients.length) fail('No eligible recipients for this broadcast.');
+      const relatedTickets = [...related];
+      const entityTicket = p.ticket ?? (relatedTickets.length === 1 ? relatedTickets[0] : undefined);
+      const references = relatedTickets.map(id => `T-${id}`).join(', ');
+      this.emit({
+        type: BROADCAST_TYPE, entity: entityTicket !== undefined ? ['ticket', entityTicket] : ['staff', sender.id],
+        actor: sender.id, summary: `@${sender.handle} sent a broadcast notice`,
+        noticeBody: `@${sender.handle}${references ? ` · ${references}` : ''}: ${message}`,
+        notify: recipients, explicitOnly: true, payload: { delivery: p.delivery ?? 'next_turn', related_tickets: relatedTickets },
+      });
+      return recipients.length;
+    });
+  }
+
+  setBroadcastWake(staffId: number, enabled: boolean) {
+    const recipient = this.staff(staffId);
+    if (recipient.kind !== 'agent' || recipient.status === 'retired') fail('Only agents can opt in to broadcast wakes.');
+    this.db.run('UPDATE staff SET broadcast_wake=? WHERE id=?', enabled ? 1 : 0, staffId);
+    return enabled;
   }
 
   subscribe(staffId: number, targetType: string, target: string): string {
@@ -723,11 +774,12 @@ export class Harness {
           : s.target_type === 'staff' ? '@' + this.staff(Number(s.target)).handle : s.target }));
   }
 
-  inbox(staffId: number, opts: { include_read?: boolean; limit?: number } = {}) {
+  inbox(staffId: number, opts: { include_read?: boolean; broadcasts_only?: boolean; limit?: number } = {}) {
     return this.db.all<{ id: number; urgent: number; body: string; created_at: string; read: number; type: string }>(
       `SELECT n.id, n.urgent, n.body, n.created_at, n.read_at IS NOT NULL AS read, e.type
        FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? ${opts.include_read ? '' : 'AND n.read_at IS NULL'}
-       ORDER BY n.id DESC LIMIT ?`, staffId, opts.limit ?? 50);
+       ${opts.broadcasts_only ? 'AND e.type=?' : ''} ORDER BY n.id DESC LIMIT ?`,
+      staffId, ...(opts.broadcasts_only ? [BROADCAST_TYPE] : []), opts.limit ?? 50);
   }
 
   markRead(staffId: number, ids?: number[]) {
@@ -738,11 +790,13 @@ export class Harness {
   /** Host side: collect a staff member's undelivered notices and mark them delivered and read. */
   takeNotices(staffId: number, claimSession?: number): { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number }[] {
     return this.db.tx(() => {
+      const pending = 'n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL';
+      const ordinary = 'NOT EXISTS (SELECT 1 FROM events e WHERE e.id=n.event_id AND e.type=?)';
       const rows = this.db.all<any>(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id FROM notices n JOIN events e ON e.id=n.event_id
-        WHERE n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL ORDER BY n.urgent DESC, n.id`, staffId);
+        WHERE ${pending} AND e.type<>? ORDER BY n.urgent DESC, n.id`, staffId, BROADCAST_TYPE);
       if (claimSession != null)
-        this.db.run('UPDATE notices SET claimed_session=? WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', claimSession, staffId);
-      else this.db.run('UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', now(), now(), staffId);
+        this.db.run(`UPDATE notices AS n SET claimed_session=? WHERE ${pending} AND ${ordinary}`, claimSession, staffId, BROADCAST_TYPE);
+      else this.db.run(`UPDATE notices AS n SET delivered_at=?, read_at=? WHERE ${pending} AND ${ordinary}`, now(), now(), staffId, BROADCAST_TYPE);
       return rows;
     });
   }
@@ -1851,6 +1905,7 @@ export class Harness {
       // A fresh native session inherits the source's fixed execution settings, not today's staff/role defaults.
       const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, now(), now());
+      if (s.private_broadcast) this.protectBroadcastRecord(to, me.id);
       this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
       // a session that is not mid-turn has no turn end to close it: close it now
       if (s.status !== 'running') this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
@@ -1863,8 +1918,18 @@ export class Harness {
     return result;
   }
 
-  /** May this person read that session's record? Humans, the agent itself (any of its sessions) and its managers. */
+  /** Mark a session before exposing broadcast text to it. This carries across native runtime switches. */
+  protectBroadcastRecord(sessionId: number, staffId: number) {
+    this.db.run('UPDATE sessions SET private_broadcast=1 WHERE id=? AND staff_id=? AND private_broadcast=0', sessionId, staffId);
+  }
+
+  canViewBroadcastRecord(by: number, s: Session): boolean {
+    return by === s.staff_id || !s.private_broadcast;
+  }
+
+  /** Humans, the agent and its managers can read ordinary records. Broadcast records stay with the agent. */
   mayReadRecord(by: number, s: Session): boolean {
+    if (!this.canViewBroadcastRecord(by, s)) return false;
     const me = this.staff(by), who = this.staff(s.staff_id);
     return me.kind === 'human' || me.id === who.id || this.managersOf(who).some(m => m.id === me.id);
   }
@@ -1976,7 +2041,9 @@ export class Harness {
     if (opts.active_only) where.push(`x.status IN ('queued','running','idle')`);
     if (opts.before_id !== undefined) { where.push('x.id < ?'); params.push(opts.before_id); }
     return this.db.all<any>(
-      `SELECT x.id, '@'||s.handle AS staff, x.status, x.ticket_id, x.turns, round(x.cost_usd,3) AS cost_usd, x.updated_at, x.summary, x.error
+      `SELECT x.id, '@'||s.handle AS staff, x.status, x.ticket_id, x.turns, round(x.cost_usd,3) AS cost_usd, x.updated_at,
+              CASE WHEN x.private_broadcast=0 THEN x.summary END AS summary,
+              CASE WHEN x.private_broadcast=0 THEN x.error END AS error
        FROM sessions x JOIN staff s ON s.id=x.staff_id ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
        ORDER BY x.id DESC LIMIT ?`, ...params, limit).map(r => ({ ...r, id: `S-${r.id}`, ticket_id: r.ticket_id ? `T-${r.ticket_id}` : null }));
   }
@@ -2085,7 +2152,8 @@ export class Harness {
       if (!live) {
         // nobody to wake: a new session takes the request as its prompt, so the chat notice is not delivered a second time
         this.db.run(`UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=? AND delivered_at IS NULL AND event_id IN
-          (SELECT id FROM events WHERE (entity_type='conversation' AND entity_id=?) OR (entity_type='ticket' AND entity_id=?))`, now(), now(), reviewer.id, convId, t.id);
+          (SELECT id FROM events WHERE type<>? AND ((entity_type='conversation' AND entity_id=?) OR (entity_type='ticket' AND entity_id=?)))`,
+          now(), now(), reviewer.id, BROADCAST_TYPE, convId, t.id);
         const earlier = revived ? `You reviewed T-${t.id} before, in an earlier session that has since ended. Your earlier findings are in C-${convId}: read them first.\n\n` : '';
         this.queuePrompt(reviewer.id, `${earlier}You have been asked to review T-${t.id} (C-${convId}).\n\n${ask}`, { ticket_id: t.id, position: REVIEW_POOL, conversations: [convId] });
       }
@@ -2280,8 +2348,9 @@ export class Harness {
     const s = this.session(sessionId), me = this.staff(s.staff_id);
     if (summary) this.db.run('UPDATE sessions SET summary=? WHERE id=?', summary, s.id);
     this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
+    const summarySuffix = s.private_broadcast ? '' : `: ${summary ?? s.summary ?? '(no summary)'}`;
     this.emit({ type: 'session.ended', entity: ['session', s.id], actor: me.id, notify: this.managersOf(me).map(m => m.id),
-      summary: `@${me.handle} finished S-${s.id}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}: ${summary ?? s.summary ?? '(no summary)'}` });
+      summary: `@${me.handle} finished S-${s.id}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}${summarySuffix}` });
     const seats = this.seatsOf(me.id);
     // a temporary worker leaves with its session, unless the session handed over to another of its own (T-7)
     if (me.manager_id && seats.length && seats.every(p => p.kind === 'worker') && !this.activeSession(me.id)) this.retire(me.id);
@@ -2303,7 +2372,7 @@ export class Harness {
       const reviewed = this.db.all<{ id: number }>(`SELECT DISTINCT owner_id id FROM items WHERE owner_type='ticket' AND reviewer_id=?`, s.id).map(r => r.id);
       return {
         handle: s.handle, name: s.name, role: role?.title ?? null, role_slug: role?.slug ?? null, ended_at: s.ended, sessions: this.db.get<{ n: number }>('SELECT COUNT(*) n FROM sessions WHERE staff_id=?', s.id)!.n,
-        summary: last?.summary ?? last?.error ?? null, swept: !!last?.summary?.startsWith(SWEEP_SUMMARY),
+        summary: last?.private_broadcast ? null : last?.summary ?? last?.error ?? null, swept: !!last?.summary?.startsWith(SWEEP_SUMMARY),
         worked: worked.filter(id => !reviewed.includes(id)).map(brief).filter(Boolean), reviewed: reviewed.map(brief).filter(Boolean),
       };
     });

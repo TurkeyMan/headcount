@@ -253,9 +253,14 @@ async function main() {
       break;
     }
     case 'log': {
-      const file = join(DATA_DIR, 'logs', `S-${parseId(rest[0])}.log`);
+      const sessionId = parseId(rest[0]);
+      const file = join(DATA_DIR, 'logs', `S-${sessionId}.log`);
       if (!existsSync(file)) throw new HarnessError('No transcript for that session yet.');
-      console.log(readFileSync(file, 'utf8').trimEnd().split('\n').slice(-Number(rest[1] ?? 80)).join('\n'));
+      const lines = readFileSync(file, 'utf8').trimEnd().split('\n').slice(-Number(rest[1] ?? 80));
+      const session = h.session(sessionId);
+      if (session.private_broadcast && !h.canViewBroadcastRecord(me(), session))
+        throw new HarnessError(`S-${sessionId}'s record is private to its agent.`);
+      console.log(lines.join('\n'));
       break;
     }
     case 'run': {
