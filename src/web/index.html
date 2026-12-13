@@ -632,7 +632,7 @@ function setInjectedContext(next) {
   messageWorkspace?.setContext(null);attentionIndex?.setContext(null);
   // Epoch invalidation precedes native close: queued close handlers cannot restore old focus, including ABA.
   personDetails?.dialog.close();modelDialog?.close();
-  for(const dialog of document.querySelectorAll('dialog.ticket-editor[open],dialog.code-ref-dialog[open]')){dialog.close();dialog.remove();}
+  for(const dialog of document.querySelectorAll('dialog.ticket-editor[open],dialog.code-ref-dialog[open],dialog.pool-add-dialog[open]')){dialog.close();dialog.remove();}
   closeWait();closeMenu();
   shell.clearContext();main.replaceChildren();main.hidden=false;
   attentionHost && (attentionHost.hidden=true);
@@ -866,8 +866,15 @@ function teamTree(selected) {
       el('button',{class:'row-info',type:'button','aria-label':'Details for @'+p.handle, onclick:e=>openPersonDetails(p.handle,e.currentTarget)},'ⓘ'),
       p.kind === 'agent' && p.handle !== S.me && p.status !== 'retired' ? moreButton(p) : null);
   };
-  const heading = (pos, depth, vacant) => el('a', { class: 'orgpos' + (vacant ? ' vacant' : ''), href: '#/roles/' + pos.slug, style: pad(depth), title: pos.kind === 'worker' ? 'Worker pool: temporary workers are spawned into it per ticket' : 'Vacant position' },
-    pos.title + (pos.kind === 'worker' ? ' pool' : '') + (vacant ? ' · vacant' : ''));
+  const heading = (pos, depth, vacant) => {
+    const link = el('a', { class: 'orgpos' + (vacant ? ' vacant' : ''), href: '#/roles/' + pos.slug, style: pad(depth), title: pos.kind === 'worker' ? 'Worker pool: temporary workers are spawned into it per ticket' : 'Vacant position' },
+      pos.title + (pos.kind === 'worker' ? ' pool' : '') + (vacant ? ' · vacant' : ''));
+    // T-193: "+" adds a named agent to a worker pool (ordinary mode only; scoped company checkpoints have no worker dispatch).
+    if (pos.kind !== 'worker' || companyBinding) return link;
+    return el('div', { class: 'orgpool', 'data-pool': pos.slug }, link,
+      el('button', { class: 'pool-add', type: 'button', title: `Add a named agent to the ${pos.title} pool`, 'aria-label': `Add an agent to the ${pos.title} pool`,
+        onclick: e => openPoolAdd(pos, e.currentTarget) }, '+'));
+  };
   const active = S.staff.filter(s => s.status !== 'retired');
   const org = S.org || [], out = [], seen = new Set();
   const walk = (parent, depth) => {
@@ -941,6 +948,62 @@ function openPersonDetails(handle,trigger) {
   personDetails={handle,content,dialog}; refreshPersonDetails(); dialog.showModal(); close.focus();
 }
 addEventListener('hashchange',()=>personDetails?.dialog.close());
+
+/** T-193: a handle from a display name, within hire()'s rule (lowercase letters, digits, - or _; starts with a letter or digit). */
+function handleFromName(name) {
+  return name.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, '').slice(0, 40).replace(/[-_]+$/, '');
+}
+/** T-193: "+" on a worker pool heading. Asks for a name, then hires an agent into the pool through staff_hire (management rights
+ *  are checked server-side). The agent waits idle until someone gives it work. Cancel or Escape creates nothing. */
+function openPoolAdd(pos, trigger) {
+  document.querySelector('dialog.pool-add-dialog')?.close();
+  const epochAtOpen = contextEpoch;
+  const name = el('input', { id: 'pool-add-name', autocomplete: 'off', maxlength: 80, placeholder: 'e.g. Ada', 'aria-describedby': 'pool-add-handle pool-add-error' });
+  const handleLine = el('div', { id: 'pool-add-handle', class: 'muted' });
+  const error = el('div', { id: 'pool-add-error', class: 'err', role: 'alert' });
+  const create = el('button', { class: 'primary', type: 'submit' }, 'Create');
+  const cancel = el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel');
+  const check = () => {
+    const n = name.value.trim(), h = handleFromName(n);
+    if (!n) return { problem: 'Enter a name.' };
+    if (!h) return { problem: 'The name needs at least one letter or digit (a–z, 0–9) to make a handle.' };
+    if (S.staff.some(s => s.handle === h)) return { h, problem: `@${h} is already taken. Choose a different name.` };
+    return { n, h };
+  };
+  const preview = () => { const h = handleFromName(name.value.trim()); handleLine.textContent = h ? `Handle: @${h}` : 'Handle: derived from the name'; error.textContent = ''; };
+  name.addEventListener('input', preview);
+  const form = el('form', { onsubmit: async e => {
+    e.preventDefault();
+    const c = check();
+    if (c.problem) { error.textContent = c.problem; name.focus(); return; }
+    create.disabled = cancel.disabled = name.disabled = true; error.textContent = '';
+    try {
+      await tool('staff_hire', { handle: c.h, name: c.n, kind: 'agent', position: pos.slug });
+      if (epochAtOpen !== contextEpoch) return;
+      dialog.close();
+      await refresh();
+      location.hash = '#/team/' + c.h;
+    } catch (err) {
+      const taken = /Handle @(\S+) is taken/.exec(err.message);
+      error.textContent = taken ? `@${taken[1]} is already taken. Choose a different name.` : err.message;
+      create.disabled = cancel.disabled = name.disabled = false; name.focus();
+    }
+  } },
+    el('label', { for: 'pool-add-name' }, 'Name'), name, handleLine, error,
+    el('p', { class: 'muted' }, 'The agent joins the pool and waits until you message it or give it a ticket.'),
+    el('div', { class: 'actions' }, create, cancel));
+  const dialog = el('dialog', { class: 'pool-add-dialog', 'aria-labelledby': 'pool-add-title' },
+    el('h2', { id: 'pool-add-title' }, `Add an agent to the ${pos.title} pool`), form);
+  dialog.addEventListener('cancel', e => { if (create.disabled) e.preventDefault(); });
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    if (epochAtOpen !== contextEpoch) return;
+    (trigger.isConnected ? trigger : team.querySelector(`.orgpool[data-pool="${CSS.escape(pos.slug)}"] .pool-add`))?.focus();
+  }, { once: true });
+  document.body.append(dialog); preview(); dialog.showModal(); name.focus();
+}
+addEventListener('hashchange', () => document.querySelector('dialog.pool-add-dialog')?.close());
 
 // T-58: shared stroke weight and currentColor keep the model marks consistent with either theme.
 function modelIcon(model, state) {
