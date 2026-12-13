@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, readdirSync, realpathSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Landing, LandingTuple } from './landing-queue.ts';
@@ -8,6 +8,16 @@ import { MASTER, TAIL, cleanTarget, gitArgs, gitEnv, localGit,
 
 const GIT_TIMEOUT = 120_000;
 const CHECK_TIMEOUT = 180_000;
+
+class CommandExit extends Error {
+  readonly code: number | null;
+  constructor(message: string, code: number | null) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export class LandingConflict extends Error {}
 
 function command(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeout: number, label: string, stdin: number | 'ignore' = 'ignore'): Promise<string> {
   return new Promise((done, fail) => {
@@ -36,12 +46,12 @@ function command(file: string, args: string[], cwd: string, env: NodeJS.ProcessE
     child.once('close', (code, signal) => {
       clearTimeout(timer);
       if (code === 0 && !expired) done(stdout.trim());
-      else fail(new Error(`${label} ${expired ? 'timed out' : `failed (${signal ?? code})`}\n${tail(output)}`));
+      else fail(new CommandExit(`${label} ${expired ? 'timed out' : `failed (${signal ?? code})`}\n${tail(output)}`, expired ? null : code));
     });
   });
 }
 
-const git = (cwd: string, args: string[], env = gitEnv()) =>
+const git = (cwd: string, args: string[], env: NodeJS.ProcessEnv = gitEnv()) =>
   command('git', gitArgs(args), cwd, env, GIT_TIMEOUT, `git ${args[0]}`);
 
 function trustedSource(source: string) {
@@ -74,6 +84,7 @@ async function verifyTuple(cwd: string, { commit, base, tree }: LandingTuple, al
   }
   if (await git(cwd, ['rev-parse', `${commit}^{tree}`]) !== tree)
     throw new Error('The resulting commit does not match the reviewed base and tree.');
+  return transitionMerge;
 }
 
 async function patchId(cwd: string, path: string, base: string, commit: string) {
@@ -130,26 +141,57 @@ async function verifyRebase(cwd: string, scratch: string, original: LandingTuple
   }
 }
 
-export async function prepareCandidate(source: string, scratch: string, row: Landing, original?: LandingTuple) {
+async function mergeReviewedHead(cwd: string, scratch: string, master: string, reviewed: LandingTuple) {
+  // Ignore host merge drivers and global attributes. The union driver can
+  // silently resolve overlaps, so require review if a merge would invoke it.
+  const noConfig = join(scratch, 'unused-git-config');
+  const env = { ...gitEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: noConfig,
+    GIT_ATTR_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'Harness', GIT_AUTHOR_EMAIL: 'landing@harness.invalid',
+    GIT_COMMITTER_NAME: 'Harness', GIT_COMMITTER_EMAIL: 'landing@harness.invalid' };
+  const base = await git(cwd, ['merge-base', '--all', master, reviewed.commit], env);
+  if (base === reviewed.commit) throw new Error('The reviewed head is already included in master.');
+  if (base !== reviewed.base)
+    throw new Error('Current master and the reviewed head must share exactly the approved merge base. Review the updated PR delta.');
+  let tree: string;
+  try {
+    tree = await git(cwd, ['-c', `core.attributesFile=${noConfig}`, '-c', 'merge.union.driver=false',
+      'merge-tree', '--write-tree', '--no-messages', master, reviewed.commit], env);
+  } catch (error) {
+    if (error instanceof CommandExit && error.code === 1) {
+      throw new LandingConflict(`Merge conflicts on master ${master}. Rebase the PR, resolve the conflicts and request review of the resolution delta.\n${error.message}`);
+    }
+    throw error;
+  }
+  if (!/^[0-9a-f]{40}$/.test(tree)) throw new Error('Git did not return a single clean merge tree.');
+  const commit = await git(cwd, ['commit-tree', tree, '-p', master, '-p', reviewed.commit,
+    '-m', `Merge reviewed change ${reviewed.commit}`], env);
+  return { commit, tree };
+}
+
+export async function prepareCandidate(source: string, target: string, scratch: string, row: Landing, master: string, original?: LandingTuple) {
   const trusted = trustedSource(source);
   const candidateDir = join(scratch, 'checkout');
   mkdirSync(candidateDir);
   await git(candidateDir, ['init', '--template=', '--initial-branch=master']);
-  const rebased = { commit: row.commit_id, base: row.base_id, tree: row.tree_id };
-  await fetchCommit(candidateDir, trusted, rebased.commit);
-  await verifyTuple(candidateDir, rebased, !original);
+  const reviewed = { commit: row.commit_id, base: row.review_base_id ?? row.base_id, tree: row.tree_id };
+  await fetchCommit(candidateDir, trusted, reviewed.commit);
+  const transitionMerge = await verifyTuple(candidateDir, reviewed, !original);
   let rebaseMethod: Awaited<ReturnType<typeof verifyRebase>> | undefined;
   if (original) {
     await fetchCommit(candidateDir, trusted, original.commit);
     await verifyTuple(candidateDir, original, false);
-    rebaseMethod = await verifyRebase(candidateDir, scratch, original, rebased);
+    rebaseMethod = await verifyRebase(candidateDir, scratch, original, reviewed);
   }
-  const candidate = row.commit_id;
+  if (transitionMerge && master !== reviewed.base)
+    throw new Error('A prebuilt merge can only land on its approved first parent. Review the updated PR delta.');
+  if (master !== reviewed.base) await fetchCommit(candidateDir, target, master);
+  const merge = original || transitionMerge ? undefined : await mergeReviewedHead(candidateDir, scratch, master, reviewed);
+  const candidate = merge?.commit ?? reviewed.commit;
   await git(candidateDir, ['checkout', '--detach', candidate]);
   // A source landing does not install or replace the live host's dependencies.
-  if (await git(candidateDir, ['diff', '--name-only', row.base_id, candidate, '--', 'package-lock.json']))
+  if (await git(candidateDir, ['diff', '--name-only', master, candidate, '--', 'package-lock.json']))
     throw new Error('The dependency lock changed. Deploy dependencies separately before enabling a source-only landing.');
-  return { candidate, candidateDir, rebaseMethod };
+  return { candidate, candidateDir, rebaseMethod, merge };
 }
 
 const manualFixtures = new Set([
@@ -183,6 +225,72 @@ export async function checkCandidate(cwd: string, scratch: string, log: (line: s
 
 export async function importCandidate(target: string, candidateDir: string, candidate: string) {
   await git(target, ['fetch', '--no-tags', '--no-write-fetch-head', '--', resolve(candidateDir), candidate]);
+}
+
+export function githubSyncDestination(source: string) {
+  const match = /^https:\/\/github\.com\/([a-z\d-]+)\/([a-z\d_.-]+)$/i.exec(source.replace(/\.git$/, ''));
+  if (!match || ['.', '..'].includes(match[2]))
+    throw new Error('GitHub master sync requires a canonical HTTPS GitHub landing source.');
+  return `https://github.com/${match[1]}/${match[2]}.git`;
+}
+
+export async function pushLandedMaster(target: string, scratch: string, destination: string, base: string, candidate: string,
+  currentMaster = candidate) {
+  if (![base, candidate, currentMaster].every(oid => /^[0-9a-f]{40}$/.test(oid)) || base === candidate)
+    throw new Error('The GitHub sync journal does not contain valid publication object IDs.');
+  const unusedConfig = join(scratch, 'unused-git-config');
+  const env: NodeJS.ProcessEnv = { ...gitEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: unusedConfig,
+    GH_PROMPT_DISABLED: '1', HARNESS_SYNC_DESTINATION: destination, HARNESS_SYNC_BASE: base, HARNESS_SYNC_CANDIDATE: candidate };
+  for (const key of Object.keys(env)) if (/^(GH|GITHUB)(_ENTERPRISE)?_TOKEN$/i.test(key)) delete env[key];
+  await git(scratch, ['init', '--template=', '--initial-branch=master'], env);
+  const remoteGit = (args: string[]) => git(scratch,
+    ['-c', 'http.followRedirects=false', '-c', 'credential.helper=!gh auth git-credential', ...args], env);
+  const remoteHead = async () => {
+    let output: string;
+    try { output = await remoteGit(['ls-remote', '--exit-code', '--refs', '--', destination, MASTER]); }
+    catch { throw new Error('Could not read GitHub master. Check the repository and the authorized host login.'); }
+    const match = /^([0-9a-f]{40})\trefs\/heads\/master$/.exec(output);
+    if (!match) throw new Error('The repository did not advertise one exact master ref.');
+    return match[1];
+  };
+
+  const old = await remoteHead();
+  if (currentMaster !== candidate) {
+    // An operator may have disabled sync, landed locally, then caught GitHub up.
+    // Confirm ancestry locally so an older outbox entry can be settled without a write.
+    if (old !== currentMaster) throw new Error('Local master advanced with sync disabled. Reconcile the audited range before retrying sync.');
+    await git(scratch, ['fetch', '--no-tags', '--', target, currentMaster], env);
+    await git(scratch, ['merge-base', '--is-ancestor', candidate, currentMaster], env);
+    return old;
+  }
+  if (old === candidate) return old;
+  if (old !== base) throw new Error(`GitHub master is ${old}; expected ${base}. Reconcile the refs before retrying sync.`);
+  await git(scratch, ['fetch', '--no-tags', '--', target, candidate], env);
+  await git(scratch, ['merge-base', '--is-ancestor', base, candidate], env);
+  const hooks = join(scratch, 'sync-hooks');
+  mkdirSync(hooks);
+  // Git feeds the exact old OID it will put in the server-side ref transaction.
+  writeFileSync(join(hooks, 'pre-push'), `#!/bin/sh
+set -eu
+IFS=' ' read -r local_ref local_oid remote_ref remote_oid
+test "$2" = "$HARNESS_SYNC_DESTINATION"
+test "$local_oid" = "$HARNESS_SYNC_CANDIDATE"
+test "$remote_ref" = refs/heads/master
+test "$remote_oid" = "$HARNESS_SYNC_BASE"
+if IFS= read -r extra; then exit 1; fi
+`, { mode: 0o755 });
+  try {
+    await remoteGit(['-c', `core.hooksPath=${hooks}`, 'push', '--no-force', '--no-signed', '--no-follow-tags',
+      '--recurse-submodules=no', '--', destination, `${candidate}:${MASTER}`]);
+  } catch {
+    // Transport can fail after receive-pack commits. Re-read before reporting failure.
+    const observed = await remoteHead();
+    if (observed === candidate) return observed;
+    throw new Error(`GitHub did not accept the guarded push. Master is ${observed}; expected ${base} before the push.`);
+  }
+  const observed = await remoteHead();
+  if (observed !== candidate) throw new Error(`GitHub master is ${observed}; expected the landed commit ${candidate} after the push.`);
+  return observed;
 }
 
 export function publishCandidate(target: string, row: Landing, candidate: string) {

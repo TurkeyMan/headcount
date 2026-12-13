@@ -51,7 +51,7 @@ function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge')
   git(target, 'config', 'user.email', 'fixture@harness.invalid');
   git(target, 'add', '.');
   git(target, 'commit', '-m', 'Fixture base');
-  const base = git(target, 'rev-parse', 'HEAD');
+  const reviewBase = git(target, 'rev-parse', 'HEAD');
   git(target, 'switch', '-c', 'topic');
   const cli = join(target, 'src', 'cli.ts'), marker = join(home, 'application-source-loaded');
   writeFileSync(cli, `import { writeFileSync as writeFixtureMarker } from 'node:fs';\nwriteFixtureMarker(${JSON.stringify(marker)}, 'candidate loaded');\n` +
@@ -59,9 +59,15 @@ function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge')
   writeFileSync(join(target, 'tracked'), 'candidate');
   git(target, 'add', '.');
   git(target, 'commit', '-m', 'Fixture candidate topic');
+  const reviewed = git(target, 'rev-parse', 'HEAD'), tree = git(target, 'rev-parse', 'HEAD^{tree}');
+  git(target, 'switch', 'master');
+  writeFileSync(join(target, 'upstream'), 'master advanced independently');
+  git(target, 'add', 'upstream');
+  git(target, 'commit', '-m', 'Fixture advanced master');
+  const base = git(target, 'rev-parse', 'HEAD');
   git(target, 'switch', '-c', 'candidate', base);
   git(target, 'merge', '--no-ff', '-m', 'Fixture candidate merge', 'topic');
-  const candidate = git(target, 'rev-parse', 'HEAD'), tree = git(target, 'rev-parse', 'HEAD^{tree}');
+  const candidate = git(target, 'rev-parse', 'HEAD');
   git(target, 'switch', 'master');
   writeFileSync(join(target, 'seed.log'), 'keep untracked');
   const dbPath = join(home, 'harness.db'), h = new Harness(new DB(dbPath));
@@ -71,8 +77,8 @@ function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge')
   const event = h.emit({ type: 'review.requested', entity: ['ticket', ticket], summary: 'Fixture request' });
   const time = new Date().toISOString();
   h.db.run(`INSERT INTO landings(requester_id,review_item_id,review_event_id,review_stamp,reviewer_id,verdict,
-    commit_id,base_id,tree_id,state,candidate_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'publishing',?,?,?)`,
-    boss, item, event, time, boss, 'Fixture', candidate, base, tree, candidate, time, time);
+    commit_id,base_id,tree_id,review_base_id,state,candidate_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'publishing',?,?,?)`,
+    boss, item, event, time, boss, 'Fixture', reviewed, base, tree, reviewBase, candidate, time, time);
   h.db.raw.close();
   return { target, home, cli, marker, base, candidate, dbPath };
 }
@@ -165,6 +171,7 @@ try {
         if (mode === 'staged') refused(preloaded, /Unable to acquire serve\/recovery lock/);
       }
       assert.equal(readFileSync(join(fixture.target, 'seed.log'), 'utf8'), 'keep untracked');
+      assert.equal(readFileSync(join(fixture.target, 'upstream'), 'utf8'), 'master advanced independently');
       console.log(`PASS actual serve entry with publication journal: ${mode}`);
     } finally {
       if (p.exitCode === null && p.signalCode === null) p.kill('SIGKILL');
