@@ -332,9 +332,11 @@ export class DB {
         this.ensureColumn('positions', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('positions', 'worker_models', 'TEXT'); // optional suitable-model list; inside serialized initialization
         this.ensureColumn('positions', 'worker_model_pairs', 'TEXT'); // exact account/model choices for worker pools
+        this.ensureColumn('positions', 'deleted_at', 'TEXT'); // retain historical seat/session foreign keys
         this.ensureColumn('staff', 'model', 'TEXT');
         this.ensureColumn('staff', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('staff', 'broadcast_wake', 'INTEGER NOT NULL DEFAULT 0');
+        this.ensureColumn('staff', 'admin_retired_at', 'TEXT'); // explicit retirement never revives automatically
         this.ensureColumn('sessions', 'model', 'TEXT');
         this.ensureColumn('sessions', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('accounts', 'usage_json', 'TEXT');   // last reading of identity, limits and models

@@ -177,6 +177,10 @@ tool('position_define', 'Create or update a position (role). Requires management
   account: z.string().optional().describe('Legacy account for the role model entry. Prefer an exact account/model pair. "" clears it.'), can_manage: z.boolean().optional(),
   expertise: z.array(z.string()).optional().describe('Topics this role is the authority on (repos, subsystems, domains), so others can find its occupants with who_knows'),
 }, (c, a) => { requireManager(c); const p = c.h.definePosition(a); return `Position ${p.slug} "${p.title}" saved`; });
+tool('position_delete', 'Remove a role while retaining historical records. Requires management rights. Supply the exact current occupants to retire an occupied worker pool. Agents with pending work or sessions that are not quiescent prevent removal.', {
+  slug: z.string(),
+  expected_occupants: z.array(z.string()).default([]).describe('Exact current occupant handles. Omit for a vacant role.'),
+}, (c, a) => c.h.deletePosition(c.staffId, a.slug, a.expected_occupants));
 tool('staff_hire', 'Add a standing staff member (agent or human) and seat them in a position. Requires management rights. For temporary task workers use worker_spawn.', {
   handle: z.string(), name: z.string().optional(), kind: z.enum(['agent', 'human']), position: z.string().describe('Position slug'),
   persona: z.string().optional().describe('Individual character/working style, beyond the role prompt'),

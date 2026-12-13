@@ -1299,8 +1299,13 @@ export class Host {
 
   /** Close a session for good: clean the home directory and retire temporary workers. */
   private finish(s: Session, summary?: string) {
-    this.h.closeSession(s.id, summary);
-    if (s.home_dir && !s.keep_home) this.removeHome(s.home_dir);
+    const home = this.h.db.tx(() => {
+      const current = this.h.session(s.id);
+      if (current.status !== s.status || (s.status === 'idle' && current.updated_at !== s.updated_at)) return;
+      this.h.closeSession(current.id, summary);
+      return current.keep_home ? undefined : current.home_dir;
+    });
+    if (home) this.removeHome(home);
   }
 
   /**

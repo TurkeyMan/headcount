@@ -1,4 +1,4 @@
-// Run outside the Codex sandbox via local-helper: real kill/reopen plus CLI process replacement.
+// Run where child processes are permitted: real kill/reopen plus CLI process replacement.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { fork, spawn } from 'node:child_process';

@@ -1,4 +1,4 @@
-// Paid, opt-in SDK check. Run via local-helper with a signed-in DEFAULT profile; never the live organisation DB.
+// Paid, opt-in SDK check. Run with a signed-in DEFAULT profile against a disposable organisation DB.
 // node test/live-shutdown.ts <claude|codex> [model]
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';
