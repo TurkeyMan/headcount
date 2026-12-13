@@ -18,7 +18,8 @@ a maintenance window and the operator's backup procedure. Registration commands 
 
 ## Stage A — Headcount alone
 
-1. Deploy the reviewed revision through the normal source/Serve lifecycle, **without** `--companies`.
+1. Deploy the reviewed revision through the normal source/Serve lifecycle with neither `--companies` nor
+   `companyRegistryPath` configured.
 2. Restart Serve as before and confirm that `/` is the unchanged legacy app: there is no company selector and
    `/api/company-registry` returns `{"companies":[]}`.
 3. Stop Serve through the approved procedure. In the same environment as Serve, follow the "Headcount registration in place" steps in
@@ -88,6 +89,13 @@ Only after stage A is verified and Morgan has approved the secondary scope (see 
 
 Secondaries have no Host, so messages and mentions there are stored as undelivered notices. Before any later step attaches a Host to a secondary (T-92), review those notices: under T-221 a human's direct message or mention starts the addressed agent.
 
-**Rollback for B:** remove only `companyRegistryPath` from the primary `config.json` and request an ordinary restart; a deployment
-using the explicit flag must remove that flag instead. The app returns to Headcount alone (stage A), and the secondary homes
-and records stay as they are. To remove one company, remove its registry entry and restart.
+**Rollback for B:** remove `companyRegistryPath` from the primary `config.json`, preserving all other keys. If the Serve
+invocation also passes `--companies`, remove that flag and its argument through the approved launcher procedure. Clear both
+sources before restarting. If you remove only the flag, startup uses any remaining config path and can mount its secondaries.
+For a config-only deployment, request an ordinary restart. If launcher arguments changed, use the approved relaunch procedure
+with the updated invocation because an ordinary restart reuses the running arguments.
+
+After restart, verify the new process logs `[web] company registry source: none (Headcount only)` and that
+`/api/company-registry` lists only the registered Headcount ID. Confirm the selector agrees. Retain the registry file, all
+company homes and databases, and committed records. To remove just one company, remove its entry from the effective registry
+and restart.

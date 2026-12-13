@@ -272,7 +272,9 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
     try {
       assert.deepEqual((await call('/api/company-registry')).json.companies.map((c: { id: string }) => c.id), ids);
       assert.equal((await call('/api/company/headcount/state')).json.me, 'operator');
-      if (!ids.includes('openwatt')) assert.equal((await call('/api/company/openwatt/state')).status, 404);
+      for (const secondary of ['openwatt', 'beautifulcode']) {
+        if (!ids.includes(secondary)) assert.equal((await call(`/api/company/${secondary}/state`)).status, 404);
+      }
     } finally {
       await web.close();
     }
@@ -293,10 +295,12 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   writeFileSync(registryPath, JSON.stringify({ ...three, version: 1 }));
   await check(['headcount']);
   writeFileSync(registryPath, JSON.stringify(three));
+  await check(['headcount', 'openwatt'], flagPath);
+  // Dropping the flag alone activates the alternate config registry.
   await check(['headcount', 'openwatt', 'beautifulcode']);
   setPath();
   await check(['headcount']);
-  pass('config-relative registry enables companies, flag takes precedence, and invalid or removed config leaves Headcount available');
+  pass('config-relative registry and flag precedence work, and clearing both sources leaves Headcount alone');
 }
 
 legacy.h.db.raw.close(); headcount.h.db.raw.close();
