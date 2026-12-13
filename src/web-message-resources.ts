@@ -17,8 +17,8 @@ export function webDm(h: Harness, meId: number, other: number) {
        AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)
        ORDER BY c.updated_at DESC LIMIT 1`, `@${h.staff(meId).handle} ↔ @${h.staff(other).handle}`, `@${h.staff(other).handle} ↔ @${h.staff(meId).handle}`, meId, other, meId, other)?.id;
 }
-export function webConversation(h: Harness, meId: number, id: number) {
-  return { ...h.readConversation(id, meId, { limit: 200 }), spend: h.spendOf('conversation', id) };
+export function webConversation(h: Harness, meId: number, id: number, before_id?: number) {
+  return { ...h.readConversation(id, meId, { limit: 200, before_id }), spend: h.spendOf('conversation', id) };
 }
 export function parseWebSessionLog(text: string, tail: number) {
   const entries: { at: string; kind: string; text: string }[] = [];
