@@ -326,6 +326,24 @@ tool('ticket_update', 'Change a ticket. Keep `now` current: one line saying wher
   const { ticket, ...patch } = a;
   return c.h.updateTicket(parseId(ticket), c.staffId, { ...patch, add_depends_on: patch.add_depends_on?.map(parseId) });
 });
+const codeRefFields = {
+  repo_url: z.string().nullable().optional().describe('Credential-free HTTPS repository identity; distinct from checkout path'),
+  local_path: z.string().nullable().optional().describe('Absolute local checkout location; does not grant access or establish remote identity'),
+  branch: z.string().nullable().optional().describe('Declared branch/ref, preferably full refs/heads/...'),
+  base_ref: z.string().nullable().optional().describe('Intended landing/base ref; no default inferred'),
+  pr_url: z.string().nullable().optional().describe('Credential-free HTTPS PR pointer, not proof of merge'),
+  title: z.string().nullable().optional(),
+};
+tool('code_ref_add', 'Add a declared code pointer to a ticket. Give repository URL or local checkout path, and branch or PR URL. Add separate rows for multiple PRs; do not assume they share a branch. Assignee, owner or manager only. No fetch or merge verification.', {
+  ticket: id('T-12'), ...codeRefFields,
+}, (c, a) => { const { ticket, ...fields } = a; return c.h.saveCodeRef(parseId(ticket), c.staffId, fields); });
+tool('code_ref_update', 'Update a declared code pointer. Omitted fields remain; null or empty clears a field. Supply current version to reject stale changes. No verified review or merge evidence is changed.', {
+  ticket: id('T-12'), reference: z.number().int().positive(), version: z.number().int().positive(), ...codeRefFields,
+}, (c, a) => { const { ticket, reference, version, ...fields } = a; return c.h.saveCodeRef(parseId(ticket), c.staffId, fields, reference, version); });
+tool('code_ref_remove', 'Remove a declared code pointer from its ticket, with current version. Assignee, owner or manager only; no filesystem or remote changes.', {
+  ticket: id('T-12'), reference: z.number().int().positive(), version: z.number().int().positive(),
+}, (c, a) => c.h.removeCodeRef(parseId(a.ticket), c.staffId, a.reference, a.version));
+
 tool('ticket_note', 'Append one terse line to a ticket log: a finding, a decision, a handover fact. Not for discussion (open a conversation and link it) and not for status (use ticket_update now).', {
   ticket: id('e.g. T-12'), text: z.string().describe('One line, max 240 chars'),
 }, (c, a) => { c.h.noteTicket(parseId(a.ticket), c.staffId, a.text); return 'Noted'; });

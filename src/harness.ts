@@ -14,6 +14,8 @@ import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultTe
 import type { ReviewPacket, ReviewRound, ReviewVerdict } from './reviews.ts';
 import { renderEntry } from './startup-documents.ts';
 import { sharedWorkerWorkdirs } from './worker-workdirs.ts';
+import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
+import type { CodeRef, CodeRefFields } from './code-refs.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
@@ -1501,6 +1503,61 @@ export class Harness {
     });
   }
 
+  canEditCodeRefs(ticketId: number, by: number): boolean {
+    const t = this.ticket(ticketId), actor = this.staff(by);
+    return by === t.assignee_id || by === t.owner_id || this.canManage(actor);
+  }
+
+  codeRefs(ticketId: number): CodeRef[] {
+    this.ticket(ticketId);
+    return this.db.all<CodeRef>('SELECT * FROM ticket_code_refs WHERE ticket_id=? ORDER BY id', ticketId);
+  }
+
+  /** Identity comes from the bound caller; version checks protect stale editors. */
+  saveCodeRef(ticketId: number, by: number, fields: Partial<CodeRefFields>, refId?: number, version?: number): CodeRef {
+    return this.db.tx(() => {
+      if (!this.canEditCodeRefs(ticketId, by)) fail('Only the ticket assignee, owner or a manager may edit code references.');
+      const previous = refId === undefined ? undefined : this.codeRefs(ticketId).find(r => r.id === refId) ?? fail('No such code reference on this ticket.');
+      if (previous && previous.version !== version) fail('Code reference changed; reopen the editor before saving.');
+      let values: CodeRefFields;
+      try { values = normalizeCodeRef({ ...previous, ...fields }); } catch (e) { fail((e as Error).message); }
+      const at = now();
+      const id = previous ? previous.id : this.db.insert(`INSERT INTO ticket_code_refs
+        (ticket_id,repo_url,local_path,branch,base_ref,pr_url,title,added_by,added_at,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        ticketId, ...CODE_REF_FIELDS.map(k => values[k]), by, at, by, at);
+      if (previous) this.db.run(`UPDATE ticket_code_refs SET repo_url=?,local_path=?,branch=?,base_ref=?,pr_url=?,title=?,version=version+1,updated_by=?,updated_at=? WHERE id=?`,
+        ...CODE_REF_FIELDS.map(k => values[k]), by, at, id);
+      const row = this.codeRefs(ticketId).find(r => r.id === id)!;
+      this.codeRefChanged(ticketId, by, previous ? 'updated' : 'added', row);
+      return row;
+    });
+  }
+
+  removeCodeRef(ticketId: number, by: number, refId: number, version: number): string {
+    return this.db.tx(() => {
+      if (!this.canEditCodeRefs(ticketId, by)) fail('Only the ticket assignee, owner or a manager may edit code references.');
+      const row = this.codeRefs(ticketId).find(r => r.id === refId) ?? fail('No such code reference on this ticket.');
+      if (row.version !== version) fail('Code reference changed; reopen the editor before removing.');
+      this.db.run('DELETE FROM ticket_code_refs WHERE id=? AND ticket_id=?', refId, ticketId);
+      this.codeRefChanged(ticketId, by, 'removed', row);
+      return 'Code reference removed';
+    });
+  }
+
+  private codeRefChanged(ticketId: number, by: number, action: string, row: CodeRef) {
+    const t = this.ticket(ticketId);
+    this.db.run('UPDATE tickets SET updated_at=? WHERE id=?', now(), ticketId);
+    this.logTicket(ticketId, by, 'change', `Code reference ${row.id} v${row.version} ${action}`);
+    this.emit({ type: 'ticket.code_ref', entity: ['ticket', ticketId], actor: by,
+      project_id: t.project_id, tags: this.tagsOf('ticket', ticketId), payload: { action, reference: row },
+      summary: `T-${ticketId} — @${this.staff(by).handle} ${action} code reference ${row.id} (declared pointer)` });
+  }
+
+  renderCodeRefs(ticketId: number): string {
+    const rows = this.codeRefs(ticketId);
+    return rows.length ? 'Code references (declared pointers; not merge evidence):\n' + rows.map(r => '  ' + codeRefText(r)).join('\n') : '';
+  }
+
   updateTicket(id: number, by: number, patch: Partial<{
     status: string; title: string; label: string; brief: string; kind: string; priority: string; due_at: string; owner: string; assignee: string;
     now: string; result: string; workdirs: string[]; tags: string[]; add_depends_on: number[]; project: string; milestone: number;
@@ -1765,6 +1822,8 @@ export class Harness {
     const evidence = commandResults(this, id);
     if (evidence.length) out.push('Command results (read with command_result_view):', ...evidence.map(r =>
       `  R-${r.id}: ${r.command} · exit ${r.exit_code} · ${this.handleOf(r.staff_id)}${r.session_id ? ` S-${r.session_id}` : ''}${r.item_id ? ` · proves #${r.item_id}` : ''} · V-${r.vault_id}${r.original_bytes > r.retained_bytes ? ' (head/tail retained)' : ''}`));
+    const codeRefs = this.renderCodeRefs(id);
+    if (codeRefs) out.push(codeRefs);
     const n = opts.log ?? 8, total = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM ticket_log WHERE ticket_id=?', id)!.n;
     if (n && total) {
       out.push(`Log (${Math.min(n, total)} of ${total})`);
@@ -2298,13 +2357,14 @@ export class Harness {
       const round = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=?`, t.id)!.n + 1;
       if (t.status !== 'review') this.updateTicket(t.id, by, { status: 'review' });
       if (source) {
-        const ask = this.startupGuidance() ? renderEntry('review', {
+        const ask = (this.startupGuidance() ? renderEntry('review', {
           'task.round': String(round), 'task.ticket': `T-${t.id}`, 'task.requester': me.handle,
           'task.sourceid': source.id, 'task.packet': source.json,
         }) : `Review round ${round} of T-${t.id}, requested by @${me.handle}. Source ${source.id}.\n\n${source.json}\n\n`
           + `Read ticket_get and review_get(ticket=T-${t.id}, round=${round}), verify this exact source independently, then use review_submit with this round and source_id. `
           + `Return one overall verdict, every actionable finding grouped P1/P2/P3 with location and requested change, and the full supporting report. `
-          + `Use direct clarification only for missing facts that block review. Do not post routine progress/verdict chat or use item_set. Do not edit files, change status or assignee. This generic verdict does not grant Git publication approval.`;
+          + `Use direct clarification only for missing facts that block review. Do not post routine progress/verdict chat or use item_set. Do not edit files, change status or assignee. This generic verdict does not grant Git publication approval.`)
+          + (this.renderCodeRefs(t.id) ? '\n\n' + this.renderCodeRefs(t.id) : '');
         const live = this.activeSession(reviewer.id);
         const event = this.emit({ type: 'review.requested', entity: ['ticket', t.id], actor: by, explicitOnly: true, urgent: true,
           notify: live ? [reviewer.id] : [], summary: ask,
@@ -2318,6 +2378,7 @@ export class Harness {
       // one review chat per ticket, between whoever asks and the reviewer; later rounds reuse it
       let convId = this.reviewChat(t.id, reviewer.id);
       const ask = `Review round ${round} of T-${t.id} "${t.title}", requested by @${me.handle}.${note?.trim() ? `\n\n${note.trim()}` : ''}\n\n`
+        + (this.renderCodeRefs(t.id) ? this.renderCodeRefs(t.id) + '\n\n' : '')
         + `@${reviewer.handle}: read the ticket with ticket_get${round > 1 ? ' and what changed since your last round' : ''}, then check the work yourself. Post findings here, addressed to @${me.handle}. `
         + `Then set check #${item.id} with a one-line verdict: done if it passes, or leave it open with an outcome saying what must change. Do not change the ticket's status or assignee, and do not edit files.`;
       const live = this.activeSession(reviewer.id);

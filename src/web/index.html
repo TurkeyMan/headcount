@@ -1160,6 +1160,53 @@ function signOffTicket(t) {
     await tool('ticket_update', { ticket: t.ref, status: 'done', result: v.result }); await route();
   }, 'Sign off');
 }
+// Code reference editors live outside polled ticket DOM so typed values and errors survive refreshes.
+function editCodeRef(t, r) {
+  const fields = {}, error = el('div', { class: 'err', role: 'alert' });
+  const specs = [['repo_url', 'Repository URL (HTTPS)'], ['local_path', 'Local checkout path'], ['branch', 'Branch / full ref'],
+    ['base_ref', 'Landing / base ref'], ['pr_url', 'PR URL (HTTPS)'], ['title', 'Title']];
+  const dialog = el('dialog', { style: 'width:min(560px,calc(100vw - 32px));max-height:90vh;overflow:auto' });
+  const close = () => { dialog.close(); dialog.remove(); };
+  const form = el('form', {}, el('h2', {}, `${r ? 'Edit' : 'Add'} code reference · ${t.ref}`),
+    specs.map(([key, label]) => { fields[key] = el('input', { value: r?.[key] || '', style: 'width:100%' }); return field(label, fields[key]); }),
+    error);
+  const cancel = el('button', { type: 'button', onclick: close }, 'Cancel');
+  const save = el('button', { type: 'submit' }, 'Save');
+  const remove = r ? el('button', { type: 'button', onclick: () => submit(true) }, 'Remove reference') : null;
+  let busy = false;
+  const submit = async deleting => {
+    if (busy) return; busy = true;
+    for (const b of [save, cancel, remove].filter(Boolean)) b.disabled = true;
+    error.textContent = '';
+    try {
+      const args = { ticket: t.ref, ...(r ? { reference: r.id, version: r.version } : {}) };
+      if (!deleting) for (const [key, input] of Object.entries(fields)) args[key] = input.value.trim() || null;
+      await tool(deleting ? 'code_ref_remove' : r ? 'code_ref_update' : 'code_ref_add', args);
+      close(); if (parts()[0] === 'tickets') await route();
+    } catch (e) { error.textContent = e.message; }
+    finally { busy = false; for (const b of [save, cancel, remove].filter(Boolean)) b.disabled = false; }
+  };
+  form.addEventListener('submit', e => { e.preventDefault(); submit(false); });
+  dialog.addEventListener('cancel', e => { e.preventDefault(); if (!busy) close(); });
+  form.append(el('div', { class: 'actions' }, save, cancel, remove));
+  dialog.append(form); document.body.append(dialog); dialog.showModal();
+}
+function codeReferenceRow(t) {
+  if (!t.code_refs?.length && !t.can_edit_code_refs) return null;
+  const safeUrl = v => { try { const u = new URL(v); return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash ? u.href : null; } catch { return null; } };
+  const external = (url, label) => el(safeUrl(url) ? 'a' : 'span', { href: safeUrl(url), target: '_blank', rel: 'noopener noreferrer' }, label);
+  return el('div', { class: 'code-refs', style: 'margin:10px 0;overflow-wrap:anywhere;min-width:0' },
+    (t.code_refs || []).map(r => el('div', { style: 'margin-bottom:5px;min-width:0' },
+      el('span', { title: 'Declared pointer; not verified review or merge evidence' }, '[',
+        r.branch ? external(r.branch_url, r.branch) : null, r.branch && r.pr_url ? ' - ' : null,
+        r.pr_url ? external(r.pr_url, r.pr_label) : null, ']'),
+      ' ', el('span', { class: 'muted' }, r.repo_url ? external(r.repo_url, r.repo_url) : r.local_path),
+      t.can_edit_code_refs ? [' ', el('button', { class: 'link', onclick: () => editCodeRef(t, r) }, 'Edit')] : null,
+      el('details', {}, el('summary', { class: 'muted' }, 'Source details'),
+        el('div', {}, `Reference ${r.id} v${r.version} · declared pointer`),
+        ['repo_url', 'local_path', 'branch', 'base_ref', 'pr_url', 'title'].filter(k => r[k]).map(k => el('div', {}, `${k.replaceAll('_', ' ')}: ${r[k]}`))))),
+    t.can_edit_code_refs ? el('button', { class: 'link', onclick: () => editCodeRef(t) }, 'Add code reference') : null);
+}
 const ticketUi = {};   // per ticket: whether the long brief and the log are expanded, kept across polls and revisits
 
 function renderTicket(t) {
@@ -1183,6 +1230,7 @@ function renderTicket(t) {
     t.review ? el('section', {}, el('h3', {}, `Review round ${t.review.round}${t.review.superseded ? ' · superseded' : ''}`),
       el('pre', { style: 'white-space:pre-wrap;font:inherit' }, t.review.outcome),
       t.review.result ? el('a', { href: t.review.report_link, target: '_blank', rel: 'noopener' }, 'Full review report') : null) : null,
+    codeReferenceRow(t),
     items.length ? el('div', { class: 'prog' }, items.map(x => el('a', { href: '#', onclick: e => { e.preventDefault(); sections[x.k].scrollIntoView({ behavior: 'smooth', block: 'start' }); } },
       el('b', {}, x.name), `${x.done}/${x.total}`, el('span', { class: 'pbar' }, el('i', { style: `width:${x.total ? Math.round(100 * x.done / x.total) : 100}%` }))))) : null);
   const itemRow = i => el('div', { class: 'item ' + i.state },

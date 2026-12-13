@@ -157,6 +157,15 @@ CREATE TABLE IF NOT EXISTS tickets (
   due_at TEXT, workdirs TEXT NOT NULL DEFAULT '[]', result TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
 );
+-- Declared pointers, separate from verified review/merge evidence.
+CREATE TABLE IF NOT EXISTS ticket_code_refs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+  version INTEGER NOT NULL DEFAULT 1,
+  repo_url TEXT, local_path TEXT, branch TEXT, base_ref TEXT, pr_url TEXT, title TEXT,
+  added_by INTEGER NOT NULL REFERENCES staff(id), added_at TEXT NOT NULL,
+  updated_by INTEGER NOT NULL REFERENCES staff(id), updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ticket_code_refs_ticket ON ticket_code_refs(ticket_id, id);
 -- structured state of a ticket or project: what is in scope, the risks and considerations, checklist entries.
 -- open -> done when addressed; struck when the assessment turned out wrong (kept, crossed out, with the reason).
 CREATE TABLE IF NOT EXISTS items (
