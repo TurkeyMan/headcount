@@ -1,7 +1,7 @@
 import { retainVaultBundle } from './vault-bundle.ts';
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { DATA_DIR, now } from './db.ts';
+import { now } from './db.ts';
 import { HarnessError } from './harness.ts';
 import type { Harness } from './harness.ts';
 
@@ -74,7 +74,7 @@ export function commandResult(h: Harness, id: number): CommandResult {
   return row;
 }
 export function commandFile(h: Harness, id: number, screenshot = false) {
-  const r = commandResult(h, id), root = join(DATA_DIR, 'vault');
+  const r = commandResult(h, id), root = h.context.vaultDir;
   const dir = h.vaultPath(r.vault_id), expected = join(root, String(r.vault_id), 'command-result');
   if (resolve(dir) !== resolve(expected) || !inside(realpathSync(root), realpathSync(dir))) throw new HarnessError('Invalid command vault path.');
   const file = join(dir, screenshot ? 'screenshot' : 'output.txt');
