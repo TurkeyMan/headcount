@@ -169,7 +169,11 @@ assert.equal(secondaryAllows('POST /api/tool/:name', 'staff_delete', { handle: '
 ok('guards: not retired, not human caller, human target, bad confirmation, open ticket, pending review round, landing in flight, live session; none write anything');
 
 // ── the purge ──
-const r1 = del('manu', w1.handle, '@coder-t1');
+// T-222's start banner can name the account; it must not survive on the tombstone.
+h.recordStartFailure(w1.id, 'Account "profile" is rate limited');
+const pre = h.staff(w1.id);
+assert.equal(pre.start_error, 'Account "profile" is rate limited'); assert.ok(pre.start_error_at, 'precondition: a start failure is recorded');
+const r1 =del('manu', w1.handle, '@coder-t1');
 const r2 = del('manu', w2.handle);
 const tomb1 = h.staff(w1.id), tomb2 = h.staff(w2.id);
 assert.equal(r1.tombstone, `@deleted-worker-${w1.id}`);
