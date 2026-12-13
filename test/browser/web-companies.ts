@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ServerResponse } from 'node:http';
 import { chromium } from 'playwright';
 import type { Page } from 'playwright';
 import { CompanyContext } from '../../src/company.ts';
@@ -147,6 +148,72 @@ try {
     assert.equal(await card.count(), 0);
     await page.unroute('**/api/company/openwatt/inbox/read');
     pass('held acknowledgement across company switch: applied once, shown as unknown with origin Check, not resent, survives reload');
+  }
+  const unreadOf = (h: Harness) => h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE read_at IS NULL AND staff_id=?', h.staff('operator').id)!.n;
+  const unknownCard = (name: string) => page.locator('.write-unknowns .card').filter({ hasText: `Outcome unknown in ${name}` });
+  {
+    // Applied writes whose acknowledgement cannot be read in full: (a) headers delivered then the body is cut off
+    // (declared length longer than what arrives), (b) a complete but malformed body. Both stay unknown at their origin.
+    const cases = [
+      { id: 'headcount', name: 'Headcount', h: headcount.h, cut: true },
+      { id: 'beautifulcode', name: 'BeautifulCode', h: companies.get('beautifulcode')!.h, cut: false },
+    ];
+    for (const c of cases) {
+      assert.ok(unreadOf(c.h) > 0);
+      const pattern = `**/api/company/${c.id}/inbox/read`;
+      // (a) At the real server: the write commits, status and headers go out with part of the body, then the socket drops.
+      // (b) In the browser: the applied response is replaced by a complete but malformed body.
+      const end = ServerResponse.prototype.end;
+      if (c.cut) ServerResponse.prototype.end = function (this: ServerResponse, chunk?: any, ...rest: any[]) {
+        if (!(this.req?.url ?? '').endsWith(`/api/company/${c.id}/inbox/read`)) return (end as (...args: any[]) => ServerResponse).call(this, chunk, ...rest);
+        this.write(String(chunk).slice(0, 6));
+        setTimeout(() => this.socket?.destroy(), 50);
+        return this;
+      } as typeof end;
+      else await page.route(pattern, async route => {
+        await route.fetch();   // the server applies it
+        await route.fulfill({ status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":tr' }).catch(() => {});
+      });
+      const before = posts.length;
+      await page.goto(`${web.url}/c/${c.id}/#/inbox`);
+      await unknownCard(c.name).waitFor();
+      assert.equal(unreadOf(c.h), 0, 'write applied on the server');
+      assert.equal(await unknownCard(c.name).getByRole('link', { name: `Check in ${c.name}` }).getAttribute('href'), `/c/${c.id}/#/inbox`);
+      ServerResponse.prototype.end = end;
+      await page.unroute(pattern);
+      await page.goto(`${web.url}/c/openwatt/#/tickets/T-1`);   // reload elsewhere: still journalled, not resent
+      await unknownCard(c.name).waitFor();
+      assert.equal(posts.slice(before).filter(p => p === `/api/company/${c.id}/inbox/read`).length, 1, 'sent once, never replayed');
+      await unknownCard(c.name).getByRole('button', { name: 'Dismiss' }).click();
+    }
+    pass('applied write with interrupted or malformed acknowledgement: unknown at origin, survives reload, not resent');
+  }
+  {
+    // Journal failures refuse dispatch: nothing is sent, and damaged history is reported and left untouched.
+    const ow = companies.get('openwatt')!.h;
+    ow.db.run('UPDATE notices SET read_at=NULL WHERE staff_id=?', ow.staff('operator').id);
+    const unread = unreadOf(ow);
+    assert.ok(unread > 0);
+    await page.goto(`${web.url}/c/openwatt/#/tickets/T-1`);
+    await page.getByText('OpenWatt ticket').first().waitFor();
+    let before = posts.length;
+    // (a) Storage refuses writes (quota or denied).
+    await page.evaluate(() => { Storage.prototype.setItem = () => { throw new DOMException('quota', 'QuotaExceededError'); }; });
+    await page.evaluate(() => { location.hash = '#/inbox'; });
+    await page.getByText(/Not sent: this change could not be recorded first/).first().waitFor();
+    assert.equal(posts.length, before, 'no unjournalled write is sent');
+    assert.equal(unreadOf(ow), unread);
+    // (b) A damaged stored journal: refused, reported, and the stored bytes are not replaced.
+    await page.reload();   // real setItem again
+    await page.evaluate(() => localStorage.setItem('headcount.writes', '{damaged'));
+    before = posts.length;
+    await page.goto(`${web.url}/c/openwatt/#/inbox`);
+    await page.locator('.write-unknowns .card').filter({ hasText: 'change log is damaged' }).waitFor();
+    assert.equal(posts.length, before);
+    assert.equal(unreadOf(ow), unread);
+    assert.equal(await page.evaluate(() => localStorage.getItem('headcount.writes')), '{damaged');
+    await page.evaluate(() => localStorage.removeItem('headcount.writes'));
+    pass('journal storage failure or damaged journal: write refused before sending, existing history kept and reported');
   }
   {
     // Secondary runtime actions are refused before any handler, from the same UI calls.

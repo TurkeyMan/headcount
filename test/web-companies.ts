@@ -95,6 +95,10 @@ const openwatt = company('openwatt'), beautifulcode = company('beautifulcode');
   h.hire({ handle: 'oldworker', kind: 'agent', position: 'coder' });
   h.openConversation({ by: h.staff('operator').id, members: ['peer', 'oldworker'], title: 'retired member' });
   h.db.run("UPDATE staff SET status='retired' WHERE handle='oldworker'");
+  // An active agent with running, queued and idle session rows (e.g. an imported database): pause/resume would touch them.
+  h.hire({ handle: 'busy', kind: 'agent', position: 'coder' });
+  for (const status of ['running', 'queued', 'stopped'])
+    h.db.run('INSERT INTO sessions (staff_id,status,prompt,created_at,updated_at) VALUES (?,?,?,?,?)', h.staff('busy').id, status, 'fixture', '2026-01-01', '2026-01-01');
 }
 openwatt.h.db.raw.close(); beautifulcode.h.db.raw.close();
 const three = config([{ id: 'headcount', home: headcount.context.home }, { id: 'openwatt', home: openwatt.context.home },
@@ -141,14 +145,22 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
     ['/api/company/openwatt/tool/broadcast_notice', { recipients: ['@operator'], message: 'x', delivery: 'wake_related_idle' }],
     ['/api/company/openwatt/tool/broadcast_notice', { recipients: ['@operator'], message: 'x', delivery: 'wake_all_idle' }],
     ['/api/company/openwatt/tool/position_delete', { slug: 'manager', expected_occupants: ['operator'] }],
+    ['/api/company/openwatt/tool/staff_pause', { handle: 'busy', now: true }], ['/api/company/openwatt/tool/staff_pause', { handle: 'busy', paused: false }],
     ['/api/company/openwatt/tool/staff_hire', { handle: 'bot', kind: 'agent', position: 'manager' }],
     ['/api/company/openwatt/accounts/refresh', {}],
   ];
   // A denied operation changes nothing at all in the company database (no notice, wake, session or row of any kind).
   const snapshot = (h: Harness) => JSON.stringify(h.db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '%fts%' ORDER BY name").map(({ name }) => [name, h.db.get(`SELECT COUNT(*) n FROM "${name}"`)]));
   const rows = snapshot(attach('openwatt'));
+  const sessionRows = (h: Harness) => JSON.stringify(h.db.all('SELECT * FROM sessions ORDER BY id'));
+  const sessionsBefore = sessionRows(attach('openwatt'));
   for (const [path, body] of denied) assert.equal((await call(path, body)).status, 403, path);
   assert.equal(snapshot(attach('openwatt')), rows);
+  assert.equal(sessionRows(attach('openwatt')), sessionsBefore, 'running/queued/idle session rows unchanged');
+  assert.equal(attach('openwatt').staff('busy').status, 'active');
+  // Behind the table, the fence refuses the direct session writers too.
+  assert.throws(() => attach('openwatt').setPaused(attach('openwatt').staff('operator').id, 'busy', true, { now: true }), /unavailable/);
+  assert.equal(sessionRows(attach('openwatt')), sessionsBefore);
   assert.equal(sessions(attach('openwatt')), before);
   assert.equal((await call('/api/company/openwatt/tool/staff_hire', { handle: 'person', kind: 'human', position: 'manager' })).status, 200);
   assert.equal((await call('/api/company/openwatt/tool/broadcast_notice', { recipients: ['@person'], message: 'hello' })).status, 200);

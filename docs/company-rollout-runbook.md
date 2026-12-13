@@ -25,6 +25,9 @@ a maintenance window and the operator's backup procedure. Registration commands 
    `docs/company-registration.md`:
    `company-check` (expect "not registered") → `company-register --name Headcount --owner <approved human>` →
    `company-check`. Write down the printed runtime `id` and `home` exactly; stage B uses them.
+   If Headcount was already registered under T-218 on its own, the first `company-check` instead prints the record. Accept
+   it when every field matches the inventory (runtime ID, name Headcount, canonical home, approved human owner), skip
+   `company-register`, and go on to step 4. Any mismatch stops the rollout.
 4. Start Serve again, still without `--companies`. Verify:
    - `/` redirects to `/c/<id>/`, and the selector lists only "Headcount".
    - Existing unprefixed deep links such as `/#/tickets/T-1` open the same item under `/c/<id>/#/tickets/T-1`.

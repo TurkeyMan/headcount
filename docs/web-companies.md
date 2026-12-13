@@ -38,12 +38,15 @@ owned handle and refuses startup. The owner row confers no permission: each comp
 
 ## Writes across navigation
 
-Each write is journalled in `localStorage` (`headcount.writes`) before it is sent, and removed when its response arrives.
+Each write is journalled in `localStorage` (`headcount.writes`) before it is sent.
+
+- **Journal first, or not at all:** the pending entry must be stored and read back before the request starts. If storage refuses the write (denied, quota) or the stored journal cannot be read or parsed, the write is refused with "Not sent: this change could not be recorded first" and nothing is sent. Damaged history is never treated as empty or overwritten; the page reports it and leaves the stored bytes as they are.
+- **Removed only on a definite outcome:** the entry is removed after the complete response body has been read, parsed and validated: a tool reply `{ok:true}` with a 2xx status, or a server refusal `{ok:false}` with a 4xx status (other routes: 2xx with a JSON body, or a 4xx `{ok:false}`). Anything else is unknown: a cut-off or malformed body, a 5xx, or a reply of the wrong shape. If removing or marking the entry fails, the still-pending entry is shown as unknown anyway.
 
 - **Lost response or the page leaves:** on a network error, switch, Back, Reload or close, the entry becomes an *unknown* bound to its origin company. Every company page shows it with a "Check in <company>" link to the origin route. It is never retried, completed or released automatically, and the person dismisses it.
 - **What "Check in <company>" does:** it only opens the origin company's page at the route the write was made from, so the person can inspect the current state by hand. It reads no operation outcome, calls no outcome route and changes nothing; the entry stays *unknown* until the person dismisses it. No write is ever replayed.
 - **Switching company:** the selector waits up to 10 s for in-flight writes, then leaves. Anything still pending stays unknown, never "failed".
-- **Pending entries from another page:** these show as unknown after 2 minutes.
+- **Pending entries:** an entry from this page whose request is no longer running shows as unknown at once; one from another page shows as unknown after 2 minutes.
 
 ## Lifecycle
 
@@ -94,13 +97,14 @@ For secondaries, PR status refresh and Host settings observation are not wired a
 - **record:** ask_assistance, ask_decision, broadcast_wake (a preference flag), code_ref_add/remove/update,
   context_delete/set, conv_conclude/edit/invite/open/post, decision_answer/withdraw, escalate, expertise_set, issue_file,
   item_add/set, kb_archive/write, link_add, milestone_set, position_define, project_define, rest_note,
-  review_submit, seat_assign, staff_pause, staff_set, startup_guidance_set, status_update, subscribe/unsubscribe,
+  review_submit, seat_assign, staff_set, startup_guidance_set, status_update, subscribe/unsubscribe,
   template_define, ticket_create/note/update.
   - A record tool can reach worker revival or a directed prompt indirectly, for example by assigning a retired agent or answering a decision. That path hits the fence and the whole call rolls back with an error.
 - **record, with argument limits:**
   - `broadcast_notice`: only with `delivery` omitted or `next_turn` (an Inbox record). `wake_related_idle` and `wake_all_idle` are refused (T-158).
   - `inbox`: a read; with `mark_read: true` it also writes read flags on the operator's own notices (a record mutation, allowed).
-  - `position_delete`: only for a vacant role (`expected_occupants` empty). Deleting an occupied role retires its agents and can close a quiescent idle session (T-183). That is a session-state effect, so it is refused for secondaries. **For Morgan's scope decision:** allowing occupied-role deletion would be the only secondary path that changes session state.
+  - `staff_pause` is **refused** (absent from the table). Pausing a running agent with `now` writes `sessions.pause_now`, and resuming an agent clears it on its live session. Neither goes through `queuePrompt`/`handOver`, so `FencedHarness` also overrides `setPaused` and `closeSession` to throw, as a second line behind the table. The test keeps running, queued and idle session rows byte-identical across refused pause and resume calls.
+  - `position_delete`: only for a vacant role (`expected_occupants` empty). Deleting an occupied role retires its agents and can close a quiescent idle session (T-183). That is a session-state effect, so it is refused for secondaries. **For Morgan's scope decision:** with `staff_pause` and occupied-role deletion refused, no allowed secondary operation writes session state; allowing either would be a scope change.
   - `staff_hire`: only `kind: "human"`.
 - **refused (absent from the table):**
   - Queue or steer sessions: worker_spawn, session_input/switch/handover/end, handover_give, review_request.

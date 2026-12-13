@@ -300,53 +300,88 @@ async function api(path, body, signal) {
   if(companyBinding){if(body)throw Error('Scoped projections are read-only');return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).read(path,signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal);}
   const epoch=contextEpoch;
   if(injectedContext===null)throw new Error('Company context unavailable');
-  const request = fetch(API + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {signal:signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal});
-  const r = await (body ? trackWrite(request, path) : request); const j = await r.json();
+  if (body) return sendWrite(API + path, body, path, acceptRoute);
+  const r = await fetch(API + path, {signal:signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal}); const j = await r.json();
   if(epoch!==contextEpoch)throw new Error('Obsolete company read');
   if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
 async function tool(name, args) {
   if(companyBinding)return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).tool(name,args);
-  const r = await trackWrite(fetch(API + 'tool/' + name, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args || {}) }), `${name} ${writeRefs(args)}`.trim());
-  const j = await r.json(); if (!j.ok) throw new Error(j.error || r.statusText); return j.result;
+  return (await sendWrite(API + 'tool/' + name, args || {}, `${name} ${writeRefs(args)}`.trim(), acceptTool)).result;
 }
-// Write journal (localStorage, shared by every company page on this origin). Each write is journalled before it is sent
-// and removed only when its response arrives. A write whose response is lost (network error, or the page left by switch,
-// Back or Reload) stays as a genuine unknown bound to its origin company: shown with a Check link to that company, never
-// retried, completed or released by this page.
+// Write journal (localStorage, shared by every company page on this origin).
+// - A write is sent only after its pending entry is stored and read back; if the journal cannot be written, or the stored
+//   journal is unreadable, the write is refused before sending (nothing changes) and unreadable history is left as is.
+// - The entry is removed only after the complete acknowledgement is read, parsed and validated as a definite outcome.
+// - Anything else (network error, cut-off or malformed body, server fault, or the page left by switch, Back or Reload)
+//   leaves a genuine unknown bound to its origin company: shown with a Check link to that company, never retried,
+//   completed or released by this page. If even marking it unknown fails, the pending entry still shows as unknown.
 const WRITE_JOURNAL = 'headcount.writes', PAGE_ID = crypto.randomUUID(), STALE_PENDING_MS = 120_000;
 const inFlightWrites = new Map();
 const journal = {
-  read() { try { const v = JSON.parse(localStorage.getItem(WRITE_JOURNAL) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } },
-  update(fn) { try { localStorage.setItem(WRITE_JOURNAL, JSON.stringify(fn(journal.read()))); } catch {} renderUnknownWrites(); },
+  /** Throws when storage is unavailable or the stored journal is damaged; never treats either as an empty history. */
+  read() {
+    let raw;
+    try { raw = localStorage.getItem(WRITE_JOURNAL); } catch { throw new Error('browser storage is unavailable'); }
+    if (raw == null) return [];
+    let rows; try { rows = JSON.parse(raw); } catch { rows = null; }
+    if (!Array.isArray(rows)) throw new Error('the stored change log is damaged (left untouched)');
+    return rows;
+  },
+  write(fn) { localStorage.setItem(WRITE_JOURNAL, JSON.stringify(fn(journal.read()))); },
+  tryWrite(fn) { try { journal.write(fn); return true; } catch { return false; } finally { renderUnknownWrites(); } },
 };
 const writeRefs = args => ['ticket', 'session', 'conversation', 'slug', 'handle', 'project', 'position'].map(k => args?.[k]).filter(v => typeof v === 'string' || typeof v === 'number').slice(0, 2).join(' ');
-function trackWrite(promise, what) {
+// Definite outcomes only. A tool replies {ok:true,result} or, refused by the server, {ok:false,error} with a 4xx status.
+const acceptTool = (r, j) => j && typeof j === 'object' && typeof j.ok === 'boolean' && (j.ok ? r.ok : r.status >= 400 && r.status < 500) ? (j.ok ? 'ok' : 'refused') : 'unknown';
+const acceptRoute = (r, j) => r.ok && j !== undefined ? 'ok' : r.status >= 400 && r.status < 500 && j?.ok === false ? 'refused' : 'unknown';
+async function sendWrite(url, body, what, accept) {
   const id = crypto.randomUUID();
-  journal.update(rows => [...rows, { id, page: PAGE_ID, state: 'pending', company: COMPANY, what, route: location.hash, at: new Date().toISOString() }]);
-  const tracked = promise.then(response => { journal.update(rows => rows.filter(row => row.id !== id)); return response; },
-    error => { journal.update(rows => rows.map(row => row.id === id ? { ...row, state: 'unknown' } : row)); throw error; });
-  inFlightWrites.set(id, tracked);
-  tracked.catch(() => {}).finally(() => inFlightWrites.delete(id));
-  return tracked;
+  try {
+    journal.write(rows => [...rows, { id, page: PAGE_ID, state: 'pending', company: COMPANY, what, route: location.hash, at: new Date().toISOString() }]);
+    if (!journal.read().some(row => row.id === id)) throw new Error('the entry did not persist');
+  } catch (error) {
+    renderUnknownWrites();
+    throw new Error(`Not sent: this change could not be recorded first (${error.message}). Nothing was changed.`);
+  }
+  let settled; inFlightWrites.set(id, new Promise(ok => { settled = ok; }));
+  const unknown = () => {
+    journal.tryWrite(rows => rows.map(row => row.id === id ? { ...row, state: 'unknown' } : row));
+    return new Error(`Outcome unknown: ${what}. It was not resent; check before trying again.`);
+  };
+  try {
+    let r, j;
+    try { r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); j = JSON.parse(await r.text()); }
+    catch { throw unknown(); }
+    const outcome = accept(r, j);
+    if (outcome === 'unknown') throw unknown();
+    journal.tryWrite(rows => rows.filter(row => row.id !== id));   // if this fails the entry stays and shows as unknown
+    if (outcome === 'refused') throw new Error(j.error || r.statusText);
+    return j;
+  } finally { inFlightWrites.delete(id); settled(); renderUnknownWrites(); }
 }
 // Leaving the page cannot learn an outcome: whatever is still in flight becomes unknown at its origin.
 window.addEventListener('pagehide', () => {
-  if (inFlightWrites.size) journal.update(rows => rows.map(row => row.page === PAGE_ID && row.state === 'pending' ? { ...row, state: 'unknown' } : row));
+  if (inFlightWrites.size) journal.tryWrite(rows => rows.map(row => row.page === PAGE_ID && row.state === 'pending' ? { ...row, state: 'unknown' } : row));
 });
-window.addEventListener('beforeunload', event => { if (inFlightWrites.size) event.preventDefault(); });
-let companyNames = new Map(), unknownHost = null;
+window.addEventListener('beforeunload', event => { if (inFlightWrites.size) event.preventDefault(); });let companyNames = new Map(), unknownHost = null;
 function renderUnknownWrites() {
   if (!unknownHost) return;
   const now = Date.now();
-  const rows = journal.read().filter(row => row.state === 'unknown' || row.page !== PAGE_ID && now - Date.parse(row.at) > STALE_PENDING_MS);
+  let all;
+  try { all = journal.read(); } catch (error) {
+    unknownHost.replaceChildren(el('div', { class: 'card err', role: 'status' }, `Changes cannot be sent: ${error.message}. Earlier unknown outcomes may be in it; check recent changes by hand.`));
+    return;
+  }
+  // Pending entries whose request is no longer running here (or, from another page, for a while) are unknown too.
+  const rows = all.filter(row => row.state === 'unknown' || (row.page === PAGE_ID ? !inFlightWrites.has(row.id) : now - Date.parse(row.at) > STALE_PENDING_MS));
   unknownHost.replaceChildren(...rows.map(row => {
     const name = row.company ? companyNames.get(row.company) || row.company : 'Headcount';
     const href = (row.company ? `/c/${encodeURIComponent(row.company)}/` : '/') + (row.route || '');
     return el('div', { class: 'card err', role: 'status' },
       `Outcome unknown in ${name}: ${row.what} (${when(row.at)}). It was not resent. `,
       el('a', { href }, `Check in ${name}`), ' ',
-      el('button', { type: 'button', onclick: () => journal.update(all => all.filter(other => other.id !== row.id)) }, 'Dismiss'));
+      el('button', { type: 'button', onclick: () => journal.tryWrite(rows => rows.filter(other => other.id !== row.id)) }, 'Dismiss'));
   }));
 }
 window.addEventListener('storage', event => { if (event.key === WRITE_JOURNAL) renderUnknownWrites(); });
@@ -2483,7 +2518,7 @@ async function viewInbox() {
     el('div', { class: 'body' }, broadcastComposer(), rows.length ? rows.map(n => el('div', { class: 'card', style: n.read ? 'opacity:.6' : '' },
       el('div', { class: 'muted' }, when(n.created_at) + ' · ' + (n.type === 'notice.broadcast' ? 'Announcement · no reply needed' : n.type) + (n.urgent ? ' · urgent' : '')),
       el('div', {}, linkify(n.body)))) : el('div', { class: 'empty' }, 'Nothing yet.')));
-  await trackWrite(fetch(API + 'inbox/read', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }), 'mark inbox read'); refresh();
+  await sendWrite(API + 'inbox/read', {}, 'mark inbox read', acceptRoute); refresh();
 }
 
 window.addEventListener('hashchange', route);
