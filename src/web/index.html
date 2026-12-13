@@ -2151,7 +2151,7 @@ async function viewRoles(slug, sub) {
   const ordered = []; const walk = parent => positions.filter(p => (p.reports_to??'') === parent).forEach(p => { ordered.push(p); walk(p.slug); }); walk('');
   const listEl = el('div', { class: 'list tree' }, el('div', { class: 'bar' }, boundCompany?(boundCompany.createRoleHint?el('a',{href:'#/create-role'},el('button',{class:'primary'},'Create role')):el('span',{class:'muted'},'Role creation unavailable in this scoped checkpoint.')):el('a', { href: '#/roles/new' }, el('button', { class: 'primary' }, 'New role'))),
     ordered.map(p => el('a', { href: '#/roles/' + p.slug, class: slug === p.slug ? 'on' : '', style: `padding-left:${16 + depth(p) * 16}px` }, p.title,
-      el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, (p.kind === 'worker' ? 'worker pool · ' : '') + (p.occupants.map(h => '@' + h).join(' ') || 'vacant')))));
+      p.kind === 'worker' ? el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, 'worker pool') : null)));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Roles'), el('div', { class: 'meta' }, 'Positions define the role an agent assumes: its prompt, reporting line, and the account and model it runs on.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
 
@@ -2211,9 +2211,7 @@ async function viewRoles(slug, sub) {
   if (!boundCompany && p.workdirs) detail.append(roleWorkdirsView(p.workdirs, (folders, version) =>
     api('positions/' + p.slug + '/workdirs', { folders, version })));
 
-  detail.append(el('h2', {}, p.kind === 'worker' ? `In this pool now (${p.past} spawned in total)` : 'Seated in this role'),
-    el('p', { class: 'muted' }, 'Address this role in an announcement with ', el('code', {}, `@[${p.slug}]`), '.'),
-    el('div', { class: 'card' }, p.occupants.length ? el('div', { class: 'chips' }, p.occupants.map(h => el('a', { class: 'chip', href: '#/team/' + h }, '@' + h))) : el('span', { class: 'muted' }, p.kind === 'worker' ? 'No workers running.' : 'Vacant.')));
+  detail.append(el('p', { class: 'muted' }, 'Address this role in an announcement with ', el('code', {}, `@[${p.slug}]`), '.'));
   if (p.kind === 'worker') {
     if(boundCompany)detail.append(el('p',{role:'status'},'Worker dispatch unavailable in this checkpoint.'));
     else {
