@@ -76,8 +76,10 @@ try{
    await page.route(fixture.url+'/api/company/t252-alpha/projects',async route=>{entered();await gate;await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify([{slug:'late',name:'Late summary must not paint',lead:null,status:'active',health:'green',now:''}])});},{times:1});
    await projectAction('Refresh');await arrived;await clickCategory('accounts');await page.locator('h1').filter({hasText:/Accounts/}).waitFor();release();await page.waitForTimeout(100);assert.equal(await page.getByText('Late summary must not paint',{exact:true}).count(),0);
    await clickCategory('projects');await page.locator('.project-list [data-project="same"]').waitFor({state:'attached'});
+   await page.locator('.projects-view').waitFor();await page.getByRole('heading',{name:'Projects',exact:true}).waitFor();
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
    await page.screenshot({path:resolve(out,'projects-'+width+'.png'),fullPage:true});
+   if(width===400){await openSidebar();await page.screenshot({path:resolve(out,'projects-400-drawer.png'),fullPage:true});await closeSidebar();}
   });
   await context.close();
  }
