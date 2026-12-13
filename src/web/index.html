@@ -262,6 +262,7 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 <link rel="stylesheet" href="/assets/personal-conversations.css">
 <link rel="stylesheet" href="/assets/message-panes.css">
 <link rel="stylesheet" href="/assets/tickets.css">
+<link rel="stylesheet" href="/assets/member-activity.css">
 </head>
 <body>
 <main id="main"></main>
@@ -277,6 +278,7 @@ import { createShell } from "/assets/shell.js";
 import { createAttentionBinding } from "/assets/attention-binding.js";
 import { installPersonalConversations } from "/assets/personal-conversations.js";
 import { installMessageWorkspace } from "/assets/message-workspace.js";
+import { mountMemberActivity } from "/assets/member-activity.js";
 'use strict';
 // ── helpers ──
 function el(tag, attrs, ...kids) {
@@ -554,6 +556,7 @@ const shell = createShell({ root: document.body, onNavigate: ({destination}) => 
   if (messageWorkspace && location.hash===destination) route(); else location.hash=destination;
 } });
 let messageWorkspace,companyBinding,managementApplication,managementOutcomeHost;
+let memberPresentation;
 let injectedContext, contextEpoch=0, routeEpoch=0, contextReadAbort=new AbortController();
 let personalIndexHost, attentionIndex, attentionHost;
 let ticketView, ticketSidebar, ticketDetail;
@@ -602,7 +605,7 @@ function configureCompanyManagement(options) {
 function managementCalls(destination) {
   if(!companyBinding)return {api,tool};
   const scope=companyBinding.scope(destination);
-  return {api:path=>scope.read(path,contextReadAbort.signal),tool:scope.tool,origin:scope.origin};
+  return {api:(path,_body,signal=contextReadAbort.signal)=>scope.read(path,signal),tool:scope.tool,origin:scope.origin};
 }
 
 // D36: only an explicitly injected identity/transport may use these hooks.
@@ -625,6 +628,8 @@ function configureAttentionIndex(options) {
 function setInjectedContext(next) {
   if(next!=null&&(typeof next.id!=='string'||!next.id))throw new Error('Valid explicit company required');
   invalidateKb();
+  memberPresentation?.dispose();memberPresentation=null;
+  document.body.classList.remove('member-landing');
   injectedContext=null;contextEpoch++;routeEpoch++;contextReadAbort.abort();contextReadAbort=new AbortController();clearInterval(viewTimer);
   personalConversationIndex?.suspend();attentionIndex?.suspend();companyBinding?.projects?.setContext(null);companyBinding?.roleCreate?.setContext(null);
   ticketView?.suspend();ticketSidebar?.replaceChildren();ticketDetail?.replaceChildren();
@@ -1080,6 +1085,14 @@ async function route() {
   const kbRenderEpoch=kbEpoch;
   if(injectedContext===null)return;
   if (modelDialog && location.hash !== modelDialogHash) modelDialog.close();
+  const [nextSection,nextHandle,nextTab]=parts();
+  const nextMember=S.staff.find(s=>s.handle===nextHandle);
+  if(nextSection==='team'&&(['activity','chat','context'].includes(nextTab)||nextMember?.kind==='agent'&&['session','settings'].includes(nextTab)))local.set('member-tab',nextTab);
+  if(!messageWorkspace&&memberPresentation?.handle===nextHandle&&nextSection==='team'&&['activity','chat'].includes(nextTab)&&memberPresentation.isCurrent()){
+    renderSide();memberPresentation.show(nextTab);return;
+  }
+  memberPresentation?.dispose();memberPresentation=null;
+  document.body.classList.remove('member-landing');
   clearInterval(viewTimer);
   const [section, id, tab] = parts();
   if(section!=='tickets')ticketView?.suspend();
@@ -1103,7 +1116,7 @@ async function route() {
     }
     if(section==='projects'&&companyBinding?.projects){messageWorkspace?.setVisible(false);main.hidden=true;return;}
     if (messageWorkspace) {
-      const messages = section === 'team' && (!tab || tab === 'chat') || section === 'conversations' && id !== 'new';
+      const messages = section === 'team' && (!tab || tab === 'chat' || tab === 'activity') || section === 'conversations' && id !== 'new';
       messageWorkspace.setVisible(messages);
       if (messages) {
         if (id) messageWorkspace.openDestination(section === 'team' ? {kind:'worker',id,view:'chat'} : {kind:'conversation',id});
@@ -1292,14 +1305,16 @@ function workerProgressLine(withHistory = false) {
 }
 
 async function viewStaff(handle, tab) {
-  const {api,tool}=managementCalls({kind:'management',id:'staff:'+handle});
+  const calls=managementCalls({kind:'management',id:'staff:'+handle}),{api,tool}=calls;
+  const viewEpoch=contextEpoch,contextSignal=contextReadAbort.signal;
   const asked = location.hash, d = await api('staff/' + handle), agent = d.kind === 'agent';
-  if (location.hash !== asked) return;   // navigated elsewhere while this loaded: the newer view owns the page (and the URL)
-  const tabs = [['chat', 'Chat'], ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
+  if (location.hash !== asked || viewEpoch!==contextEpoch) return;
+  const tabs = [...(messageWorkspace?[]:[['activity','Activity']]),['chat', 'Chat'], ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
   // A tab picked explicitly is remembered; opening a member without one shows the remembered tab if this member has it.
   const has = k => tabs.some(([t]) => t === k);
   if (tab && has(tab)) local.set('member-tab', tab); else if (!tab) tab = local.get('member-tab');
-  if (!has(tab)) tab = 'chat';
+  if (!has(tab)) tab = messageWorkspace?'chat':'activity';
+  document.body.classList.toggle('member-landing',tab==='activity'||tab==='chat');
   // T-37: the URL names the tab shown, so reload and Back/Forward come back to it (replaces the entry: no extra Back step)
   // Only while the URL still names this member without a tab: after the await above the user may have moved on (Back, a link), and that newer entry must not be overwritten.
   const [sec, who, shown] = parts();
@@ -1310,14 +1325,24 @@ async function viewStaff(handle, tab) {
       el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('button', { class: 'pill model-action', disabled: !d.active, onclick: () => openModelDialog(d), title: d.active ? 'Change the model for this live session' : 'No live session. Change next-session defaults in Settings.' }, d.active && (d.active.started || d.active.model) ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`, d.active ? ' ▾' : '') : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
     el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label))));
   const body = el('div', { class: 'body' });
-  const isCurrent = () => origin === location.hash && body.isConnected;
+  const isCurrent = () => {
+    const [section,member,mode]=parts();
+    return viewEpoch===contextEpoch&&body.isConnected&&(origin===location.hash||['activity','chat'].includes(tab)&&section==='team'&&member===handle&&['activity','chat'].includes(mode));
+  };
   const asking = (d.asking || []).filter(r => r.status === 'open');
   main.replaceChildren(...[top, asking.length ? el('div', { class: 'askbar' }, asking.map(r => el('a', { href: '#/decisions' }, el('strong', {}, `${d.display || d.name} is waiting on ${r.to === '@' + S.me ? 'your' : r.to + "'s"} decision: `), r.question, ' ', el('u', {}, 'Open ' + r.id)))) : null, body].filter(Boolean));
 
-  if (tab === 'chat') {
+  if (tab === 'chat' || tab === 'activity') {
     body.className = 'body flush';
+    const activityHost=el('div',{class:'member-activity-host'}),chatHost=el('div',{class:'member-chat-host'});
+    body.append(activityHost,chatHost);
+    const controller=new AbortController();
+    const feed=mountMemberActivity({host:activityHost,handle,origin:calls.origin??null,signal:controller.signal,isCurrent,
+      read:(_origin,path,signal)=>api(path,undefined,AbortSignal.any([signal,contextSignal]))});
+    const show=mode=>{feed.setVisible(mode==='activity');for(const a of top.querySelectorAll('.tabs a'))a.classList.toggle('on',a.getAttribute('href').endsWith('/'+mode));};
+    memberPresentation={handle,isCurrent,show,dispose:()=>{controller.abort();feed.dispose();}};show(tab);
     const progress = workerProgressLine(true);
-    if (agent) body.append(progress.node);
+    if (agent) chatHost.append(progress.node);
     let progressRequest = 0;
     async function loadProgress() {
       const request = ++progressRequest;
@@ -1337,8 +1362,8 @@ async function viewStaff(handle, tab) {
       if (conv) { await tool('conv_post', { conversation: conv, message: text, images }); return conv; }
       return String(await tool('conv_open', { members: [handle], message: text, images })).replace('Opened ', '');
     }, 'dm:' + handle, showNotice);
-    body.append(notice);
-    body.append(handle === S.me ? el('div', { class: 'empty' }, 'This is you.') : pane.node);
+    chatHost.append(notice);
+    chatHost.append(handle === S.me ? el('div', { class: 'empty' }, 'This is you.') : pane.node);
     const loadChat = async () => {
       await Promise.all([handle === S.me ? null : pane.load(), agent ? loadProgress().catch(() => {}) : null]);
     };
