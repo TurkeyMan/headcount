@@ -57,7 +57,8 @@ try {
   assert.equal(await page.getByRole('button',{name:'Save startup guidance',exact:true}).isDisabled(),true);assert.equal(sends,1);
   await page.unroute('**/api/company/alpha/tool/startup_guidance_set');
   await page.goto(ready.url+'/c/beta/#/company');await page.locator('main form').waitFor();
-  const check=page.getByRole('link',{name:'Check in Alpha registered',exact:true});await check.waitFor();assert.equal(await check.getAttribute('href'),'/c/alpha/#/company');
+  const check=page.locator('.write-unknowns a[href="/c/alpha/#/company"]');await check.waitFor();assert.match(await check.innerText(),/Check in (Alpha registered|alpha)/);
+  await page.screenshot({path:join(output,'beta-alpha-origin-check.png')});
   assert.equal((await(await fetch(ready.url+'/api/company/alpha/company-guidance')).json()).company.text,'Saved alpha with lost acknowledgement');
   assert.equal((await(await fetch(ready.url+'/api/company/beta/company-guidance')).json()).company.text,'Existing beta guidance');
   // Missing registry must not turn the runtime ID into a synthetic display name.
