@@ -40,6 +40,7 @@ ok('positions, multiple occupants, temporary seats');
 morgan('context_set', { key: 'focus', value: 'uploader reliability' });
 morgan('context_set', { scope: 'eng-manager', key: 'release-freeze', value: 'none until Jan' });
 assert.equal(h.ctxList('position', h.position('eng-manager').id)[0].updated_by, '@morgan');
+throws(() => morgan('context_set', { key: 'too-long', value: 'x'.repeat(5000) }), /on the ticket or in the vault \(reusable knowledge in the knowledge base\)/);
 const roleContextNotices = (handle: string) =>
   h.inbox(h.staff(handle).id).filter(n => n.type === 'position.context_changed');
 assert.equal(roleContextNotices('sam').length, 1);

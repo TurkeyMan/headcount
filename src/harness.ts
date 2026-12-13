@@ -983,7 +983,7 @@ export class Harness {
   }
 
   ctxSet(by: Staff, scope: string, key: string, value: string) {
-    if (value.length > CTX_MAX) fail(`Side-context values are capped at ${CTX_MAX} characters. Put longer material in the knowledge base and keep a pointer here.`);
+    if (value.length > CTX_MAX) fail(`Side-context values are capped at ${CTX_MAX} characters. Put longer work material on the ticket or in the vault (reusable knowledge in the knowledge base) and keep a pointer here.`);
     const [type, id] = this.ctxOwner(by, scope);
     const contextKey = terse(key, 60, 'Context key');
     this.db.tx(() => {
