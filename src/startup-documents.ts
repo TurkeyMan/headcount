@@ -26,7 +26,15 @@ function template(name: string, values: Bindings, slots: Bindings = {}): string 
 }
 
 export function renderEntry(entry: Entry, values: Bindings): string {
-  return template(`entry/${entry}`, values).trim();
+  const lifecycle = entry === 'assignment' ? 'ticket'
+    : entry === 'review' || entry === 'review-legacy' ? 'reviewer' : undefined;
+  return template(`entry/${entry}`, values, testingGuidance(lifecycle)).trim();
+}
+
+function testingGuidance(lifecycle: 'ticket' | 'reviewer' | 'brief' | undefined): Bindings {
+  return lifecycle && lifecycle !== 'brief'
+    ? { 'headcount:testing': template(`testing/${lifecycle}`, {}) }
+    : {};
 }
 
 /** Expand explicit company-local KB references in selected records only. */
@@ -107,7 +115,7 @@ export function startupDocuments(h: Harness, session: Session, staff: Staff, rol
     ...(config.company_text ? { 'company:standards': expand(config.company_text) } : {}),
     ...(project?.startup_guidance ? { 'project:standards': expand(project.startup_guidance) } : {}),
     ...(roleText ? { 'headcount:role-guidance': template('ROLE-GUIDANCE', {}, { 'role:guidance': expand(roleText) }) } : {}),
-    ...(lifecycle ? { 'headcount:lifecycle': template('lifecycle/' + lifecycle, {}) } : {}),
+    ...(lifecycle ? { 'headcount:lifecycle': template('lifecycle/' + lifecycle, {}, testingGuidance(lifecycle)) } : {}),
   });
   const provenance = [...references.values()].map(article => `${article.slug} v${article.version}`).join(', ');
   const homeText = guide.trim() + '\n'
