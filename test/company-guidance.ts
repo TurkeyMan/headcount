@@ -28,9 +28,9 @@ try {
     const response=await fetch(web!.url+path,body===undefined?{}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     return {status:response.status,value:await response.json() as any};
   };
-  const before=fixtures.map(h=>h.db.raw.prepare('SELECT total_changes() AS n').get());
+  const before=companies.list.map(c=>c.h.db.raw.prepare('SELECT total_changes() AS n').get());
   for(const id of ['alpha','beta'])assert.deepEqual(await call(`/api/company/${id}/company-guidance`),{status:200,value:{exists:false,company:null,can_edit:true}});
-  assert.deepEqual(fixtures.map(h=>h.db.raw.prepare('SELECT total_changes() AS n').get()),before);
+  assert.deepEqual(companies.list.map(c=>c.h.db.raw.prepare('SELECT total_changes() AS n').get()),before);
   assert.equal((await call('/api/company/missing/company-guidance')).status,404);
   assert.equal((await call('/api/company/beta/company-registry')).status,404);
   const args={company:{name:'Shared guidance label',text:'Alpha only'}};

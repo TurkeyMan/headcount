@@ -51,6 +51,7 @@ try {
   await missing.route('**/api/company-registry',route=>route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({companies:[]})}));
   await missing.goto(ready.url+'/c/alpha/#/company');await missing.getByText('Company settings unavailable',{exact:true}).waitFor();assert.equal(await missing.locator('main form').count(),0);await missing.close();
   // Hold the real authorized read while leaving the route; its late response cannot repaint Inbox.
+  await page.goto(ready.url+'/c/beta/#/inbox');await page.locator('main h1').filter({hasText:'Inbox'}).waitFor();
   let release,seen=false;const held=new Promise(ok=>release=ok);
   await page.route('**/api/company/beta/company-guidance',async route=>{const response=await route.fetch();seen=true;await held;await route.fulfill({response});});
   await page.goto(ready.url+'/c/beta/#/company');for(let i=0;i<60&&!seen;i++)await pause(50);assert.ok(seen);
