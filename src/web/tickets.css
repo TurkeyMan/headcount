@@ -1,5 +1,5 @@
 /* T-103: scoped ticket surfaces; shared shell tokens may override these defaults. */
-.tickets-sidebar,.ticket-detail,.ticket-editor {color:var(--text,#dbe1ec);font:13px/1.5 system-ui,sans-serif;box-sizing:border-box;min-width:0}
+.tickets-sidebar,.ticket-detail,.ticket-editor {color:var(--text,var(--ink,#dbe1ec));font:13px/1.5 system-ui,sans-serif;box-sizing:border-box;min-width:0}
 .tickets-sidebar {padding:10px;display:flex;flex-direction:column;gap:8px}
 .ticket-toolbar,.ticket-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .ticket-toolbar {justify-content:space-between}
@@ -7,8 +7,8 @@
 .closed-filter {display:flex;align-items:center;gap:6px}
 .ticket-list {margin:0 -10px}
 .ticket-row {display:block;padding:9px 12px;border-top:1px solid var(--line,#303746);color:inherit;text-decoration:none;overflow-wrap:anywhere}
-.ticket-row:hover {background:var(--hover,#202a3b)}
-.ticket-row.selected {background:var(--selected,#24364c);box-shadow:inset 3px 0 var(--accent,#83baff)}
+.ticket-row:hover {background:var(--hover,var(--soft,#202a3b))}
+.ticket-row.selected {background:var(--selected,var(--soft,#24364c));box-shadow:inset 3px 0 var(--accent,#83baff)}
 .ticket-row-id {font-size:12px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .ticket-row-title {font-weight:550;margin:2px 0}
 .ticket-row-now,.ticket-row .muted {font-size:12px;color:var(--muted,#aab6c8)}
@@ -16,8 +16,9 @@
 .ticket-detail h1 {font-size:21px;font-weight:600;line-height:1.3;margin:5px 0 6px}
 .ticket-detail h2 {font-size:13px;font-weight:600;margin:0 0 5px}
 .ticket-identity {font-size:12px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.ticket-detail .st {font-size:12px;background:var(--surface,#202938);border-radius:2px;padding:1px 5px}
+.ticket-detail .st {font-size:12px;background:var(--surface,var(--panel,#202938));border-radius:2px;padding:1px 5px}
 .ticket-detail .blocked,.ticket-row .blocked {color:var(--bad,#ffaca7)}
+.ticket-row .st.blocked {background:var(--surface,var(--panel,#202938))}
 .ticket-detail .review,.ticket-row .review {color:var(--warn,#f2d58b)}
 .ticket-detail .done,.ticket-row .done {color:var(--good,#8dd3b3)}
 .ticket-assignee {font-size:12px;color:var(--muted,#aab6c8)}
@@ -29,7 +30,7 @@
 .ticket-detail .code-refs details {margin-top:3px}
 .ticket-detail .code-refs summary {cursor:pointer}
 .ticket-actions {margin:8px 0}
-.ticket-detail button,.tickets-sidebar button,.ticket-editor button {font:inherit;cursor:pointer;min-height:30px;padding:3px 9px;border:1px solid var(--line,#465166);border-radius:3px;background:var(--surface,#202938);color:inherit}
+.ticket-detail button,.tickets-sidebar button,.ticket-editor button {font:inherit;cursor:pointer;min-height:30px;padding:3px 9px;border:1px solid var(--line,#465166);border-radius:3px;background:var(--surface,var(--panel,#202938));color:inherit}
 .ticket-detail .link {padding:2px 5px;background:none;border:0;color:var(--accent,#83baff);text-decoration:underline}
 .ticket-items,.ticket-evidence {margin-top:15px}
 .ticket-item {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 10px;padding:7px 0;border-top:1px solid var(--line,#303746)}

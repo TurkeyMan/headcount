@@ -19,7 +19,7 @@ export function createMessageRenderer({read, write, me, renderMessage, renderSes
       check.hidden=!draft.state.uncertain;check.disabled=!reconcile||Boolean(draft.state.uncertain?.checking);
       check.title=draft.state.uncertain&&!draft.state.uncertain.reconcilable?'Refresh recorded status. A server check requires acknowledgement. Do not resend.':'';error.textContent=draft.state.error;tray.replaceChildren();
       for(const item of draft.state.files) {
-        const thumb=el('div','thumb'),image=el('img',''),remove=el('button','','Remove');image.src=item.url;image.alt=item.name;remove.type='button';
+        const thumb=el('div','thumb'),image=el('img',''),remove=el('button','','Remove');image.src=item.url;image.alt=item.name;remove.type='button';remove.setAttribute('aria-label','Remove '+item.name);
         remove.addEventListener('click',()=>{const i=draft.state.files.indexOf(item);if(i>=0){draft.state.files.splice(i,1);URL.revokeObjectURL(item.url);draft.changed();}});
         thumb.append(image,remove);tray.append(thumb);
       }

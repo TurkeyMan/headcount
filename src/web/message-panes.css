@@ -8,3 +8,8 @@
 .message-pane-size{height:14px;width:calc(100% - 12px);margin:3px 6px}.message-pane-content{display:flex;flex-direction:column;min-height:0;flex:1;overflow:auto}
 .message-pane.active{outline:1px solid var(--accent,#1665bf);outline-offset:-1px}
 @media(max-width:759px){.message-pane:not(.active){display:none}.message-pane{min-width:0;flex-basis:100%;max-width:100%;border-right:0}.message-pane-header button,.message-pane-tabs button{min-height:44px}.message-pane-size{display:none}}
+
+/* Pane-only text control; the legacy attachment tray keeps its own glyph style. */
+.message-pane .attbar .thumb{display:flex;align-items:center;gap:6px}
+.message-pane .attbar .thumb button{position:static;width:auto;height:auto;min-height:32px;padding:4px 8px;border-radius:4px;line-height:1.2;white-space:nowrap}
+@media(max-width:759px){.message-pane .attbar .thumb button{min-height:44px}}
