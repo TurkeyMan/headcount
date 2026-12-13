@@ -2,7 +2,8 @@
 // Headcount (the Serve database) is borrowed: its Harness, Host and close belong to the CLI.
 // Secondary companies are owned here: validated before any open, closed by the web lifecycle,
 // and fenced so no request can queue, wake, restart or probe a runtime for them (T-92 boundary).
-import { realpathSync, statSync } from 'node:fs';
+import { realpathSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { DB } from './db.ts';
 import { Harness, HarnessError } from './harness.ts';
@@ -47,7 +48,26 @@ const activeHuman = (h: Harness, operator: string, company: string) => {
 };
 
 /** Secondary companies have no Host. Any path that would create a session (directly or indirectly) fails and rolls back. */
-class FencedHarness extends Harness {
+export class FencedHarness extends Harness {
+  /** Attachment files placed by the tool call in progress (see runSecondaryTool); null outside one. */
+  private placed: string[] | null = null;
+  // Every image write goes through post (conv_post directly, conv_open via openConversation). Record exactly the files
+  // this call placed, from its own message's attachment rows, which are visible inside the still-open transaction.
+  override post(...args: Parameters<Harness['post']>): number {
+    const id = super.post(...args);
+    if (this.placed) for (const row of this.db.all<{ path: string }>('SELECT path FROM attachments WHERE message_id=?', id)) this.placed.push(join(this.context.home, row.path));
+    return id;
+  }
+  /** One secondary tool call: one SQLite transaction; if it fails, remove only the attachment files this call placed. */
+  runTool<T>(fn: () => T): T {
+    if (this.placed) throw new HarnessError('Nested secondary tool call');
+    const placed: string[] = [];
+    this.placed = placed;
+    try { return this.db.tx(fn); } catch (error) {
+      for (const file of placed) rmSync(file, { force: true });
+      throw error;
+    } finally { this.placed = null; }
+  }
   override queuePrompt(): number { throw new HarnessError('Runtime work is unavailable for this company'); }
   override handOver(): { from: number; to: number } { throw new HarnessError('Runtime work is unavailable for this company'); }
 }

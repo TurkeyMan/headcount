@@ -49,7 +49,7 @@ Each write is journalled in `localStorage` (`headcount.writes`) before it is sen
 
 - **Headcount:** its `Harness`, `Host` and DB handle are borrowed. The CLI owns and closes them, and web close leaves them open.
 - **Secondaries:** web close stops accepting connections, waits for every admitted company-qualified handler to settle, then closes the owned secondary handles. A listen error closes them too.
-- **Client abort (T-203 case):** a handler whose client disconnects mid-request still counts as admitted. Close waits for it to settle (an aborted body read rejects) before closing owned handles. The test sends half a request body, starts close, then drops the socket.
+- **Client abort (T-203 case):** a handler whose client disconnects mid-request still counts as admitted. Close waits for it to settle before closing owned handles. Two tests: (a) a secondary handler admitted and paused after parsing, whose client then disconnects; the owned DB stays open and usable until the handler is released, then close completes and closes it; (b) the parser case, half a request body then a dropped socket.
 
 ## Secondary action table
 
@@ -65,7 +65,7 @@ Classes:
 Two layers sit behind the table:
 
 1. `FencedHarness` overrides `queuePrompt` and `handOver`, the only paths that create or requeue sessions. Callers include worker spawn, reviewer hire, worker revival, handover and directed prompts. Any indirect path from an allowed tool throws.
-2. Every secondary `POST /api/tool/*` runs inside one SQLite transaction, so a fenced throw rolls back every row that tool wrote. The rollback covers SQLite only. The one file effect a classified tool has is an image attachment (`conv_open`/`conv_post` `images`), written inside that company's own `attachments/` directory. If the call fails, the files it created there are removed (`rollbackFiles` in `src/web.ts`); tool calls are synchronous, so nothing else writes that directory meanwhile.
+2. Every secondary `POST /api/tool/*` runs inside one SQLite transaction, so a fenced throw rolls back every row that tool wrote. The rollback covers SQLite only. The one file effect a classified tool has is an image attachment (`conv_open`/`conv_post` `images`), written inside that company's own `attachments/` directory. If the call fails, exactly the files that call placed are removed: `FencedHarness.post` records each placed path from the call's own attachment rows while the transaction is open, and `FencedHarness.runTool` removes only those. Files placed by any other request are never touched (tested with a foreign file written into the same directory during a failing call).
 3. A denied operation (403) runs no handler, so it leaves no row, notice, wake, session, file or external effect. The test compares the row count of every table before and after the denied set.
 
 ### Direct routes

@@ -10,7 +10,7 @@ import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
 import { startWeb } from '../src/web.ts';
 import { registerCompany } from '../src/company-registration.ts';
-import { openWebCompanies, secondaryAllows, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
+import { FencedHarness, openWebCompanies, secondaryAllows, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
 import { TOOLS } from '../src/tools.ts';
 const TOOL_NAMES = TOOLS.map(t => t.name);
 
@@ -166,6 +166,15 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   assert.equal(snapshot(ow), rowsBefore);
   assert.deepEqual(files(), filesBefore);
   assert.equal(ow.staff('oldworker').status, 'retired');
+  // Only this call's files: a file another writer adds to the same directory during a failing call is kept.
+  const foreign = join(dir, 'foreign-upload.png');
+  assert.throws(() => (ow as FencedHarness).runTool(() => {
+    ow.post(conv, ow.staff('operator').id, 'own', false, [{ name: 'own.png', bytes: Buffer.from(png.split(',')[1], 'base64') } as any]);
+    writeFileSync(foreign, 'other request');
+    throw new Error('late failure');
+  }), /late failure/);
+  assert.deepEqual(files(), [...filesBefore, 'foreign-upload.png'].sort());
+  rmSync(foreign);
   // Every current tool is classified or refused by omission; a newly added tool is refused until classified.
   for (const name of TOOL_NAMES) assert.equal(secondaryAllows('POST /api/tool/:name', name, {}), Object.hasOwn(SECONDARY_TOOLS, name) && name !== 'staff_hire', name);
   assert.equal(secondaryAllows('POST /api/tool/:name', 'broadcast_notice', { delivery: 'next_turn' }), true);
@@ -176,7 +185,30 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
 
   // 5. Lifecycle: web close settles and closes owned secondaries only.
   const owned = ['openwatt', 'beautifulcode'].map(id => companies.get(id)!.h.db.raw);
-  // An admitted request whose client goes away mid-body: close still waits for it, then closes owned handles (T-203 case).
+  // An admitted handler paused after parsing, whose client then disconnects: close waits for it before closing the
+  // owned DB, which stays open until the handler settles (T-203 case).
+  {
+    const owh = companies.get('openwatt')!.h as any;
+    let release!: (v: unknown) => void, entered!: () => void;
+    const inHandler = new Promise<void>(ok => { entered = ok; });
+    owh.stoppages = () => { entered(); return new Promise(ok => { release = ok; }); };
+    const abort = new AbortController();
+    const pending = fetch(web.url + '/api/company/openwatt/stoppages', { signal: abort.signal }).catch(() => 'aborted');
+    await inHandler;
+    abort.abort(); assert.equal(await pending, 'aborted');
+    const closing = web.close();
+    await new Promise(ok => setTimeout(ok, 200));
+    assert.equal(owned[0].isOpen, true, 'owned DB stays open while an admitted handler is pending');
+    assert.equal(owh.db.get('SELECT COUNT(*) n FROM staff').n > 0, true, 'handler can still use its DB');
+    release([]);
+    await closing;
+    assert.deepEqual(owned.map(raw => raw.isOpen), [false, false]);
+  }
+  // An admitted request whose client goes away mid-body (parser case), against a fresh listener: close still waits for it.
+  {
+  const again = openWebCompanies(headcount.h, 'operator', three);
+  const { web } = await listen(headcount.h, again);
+  const owned = ['openwatt', 'beautifulcode'].map(id => again.get(id)!.h.db.raw);
   const socket = connect(Number(new URL(web.url).port), '127.0.0.1');
   await new Promise(ok => socket.once('connect', ok));
   socket.write('POST /api/company/openwatt/tool/ticket_note HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"ticket":');
@@ -185,6 +217,7 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   socket.destroy();
   await Promise.race([closing, new Promise((_, bad) => setTimeout(() => bad(new Error('close hung on an aborted request')), 5000))]);
   assert.deepEqual(owned.map(raw => raw.isOpen), [false, false]);
+  }
   assert.equal(headcount.h.db.raw.isOpen, true);
   pass('web close closes owned secondary handles and leaves the borrowed Headcount handle to its CLI lifecycle');
 }

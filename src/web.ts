@@ -3,7 +3,7 @@ import { commandFile, commandOutput, commandResults } from './command-results.ts
 // tools agents use (POST /api/tool/<name>) or a dedicated local settings endpoint.
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BROADCAST_TYPE, Harness, HarnessError, shortLabel } from './harness.ts';
 import type { EntityRef, Session, Staff, Ticket } from './harness.ts';
@@ -23,17 +23,7 @@ import type { WaitInputs } from './waiting.ts';
 import { codexSandbox } from './codex-sandbox.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
-import { secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
-
-/** Run fn; if it throws, remove files it created in dir (direct children only) and rethrow. */
-function rollbackFiles<T>(dir: string, fn: () => T): T {
-  const list = () => existsSync(dir) ? readdirSync(dir) : [];
-  const before = new Set(list());
-  try { return fn(); } catch (error) {
-    for (const name of list()) if (!before.has(name)) rmSync(join(dir, name), { force: true });
-    throw error;
-  }
-}
+import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
 
@@ -373,11 +363,10 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['POST /api/inbox/read', /^\/api\/inbox\/read$/, () => { h.markRead(meId); return { ok: true }; }],
     ['POST /api/tool/:name', /^\/api\/tool\/(\w+)$/, (m, body) => {
       // A secondary tool runs in one transaction: if any indirect path reaches the runtime fence, nothing of it commits.
-      // SQLite rolls back; files are not transactional. Attachment files (the only files a classified tool writes, all inside
-      // this company's attachments directory) that the rolled-back call placed are removed. Tool calls are synchronous, so
-      // nothing else writes that directory meanwhile.
+      // SQLite rolls back; files are not transactional. runTool removes exactly the attachment files this call placed
+      // (the only files a classified tool writes), never another request's.
       const run = () => callTool({ h, staffId: meId }, m[1], body ?? {});
-      const text = primary ? run() : rollbackFiles(h.context.attachmentsDir, () => h.db.tx(run));
+      const text = primary ? run() : (h as FencedHarness).runTool(run);
       try { return { ok: true, result: JSON.parse(text) }; } catch { return { ok: true, result: text }; }
     }],
   ];
