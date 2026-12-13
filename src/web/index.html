@@ -81,9 +81,14 @@ nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } n
 .menu button .muted { display: block; font-size: 12px; }
 .menu .head { padding: 4px 10px 6px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); margin-bottom: 4px; }
 .menu .err { padding: 4px 10px; margin: 0; font-size: 12px; }
-dialog.rename { width: min(420px, calc(100vw - 32px)); box-sizing: border-box; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
-dialog.rename::backdrop { background: #0006; }
-dialog.rename h2 { margin-top: 0; }
+.menu .sep { border-top: 1px solid var(--line); margin: 4px 0; }
+.menu button.danger, .menu button.danger .muted { color: var(--bad); }
+/* Dialogs opened from the "..." menu (T-83 rename, T-236 retire): body-mounted, so the sidebar's re-render keeps their state */
+dialog.menu-dialog { width: min(420px, calc(100vw - 32px)); box-sizing: border-box; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
+dialog.menu-dialog::backdrop { background: #0006; }
+dialog.menu-dialog h2 { margin-top: 0; }
+dialog.menu-dialog ul { padding-left: 20px; }
+dialog.menu-dialog button.danger { background: var(--bad); color: #fff; border-color: var(--bad); font-weight: 600; }
 .pausedtag { color: var(--warn); font-weight: 600; }
 /* T-49: waiting on someone. Icon in the row's left padding; its card sits on <body> like .menu */
 .person .wait { position: absolute; top: 6px; width: 14px; height: 16px; display: flex; align-items: center; justify-content: center; color: #6c8fb5; cursor: default; border-radius: 3px; }
@@ -848,7 +853,7 @@ function filterPeople() {
 }
 
 const STATE_LABEL = { retired: 'finished', held: 'waiting for limit', working: 'working', queued: 'starting', needs_input: 'needs input', stopped: 'stopped', sleeping: 'asleep', failed: 'failed', human: 'human', paused: 'paused', pausing: 'pausing' };
-const STATE_HELP = { retired: 'Retired worker: a direct message, human or manager mention, or follow-up assignment starts a fresh session', paused: 'Paused by a person: nothing of theirs runs and notices wait until they are resumed', pausing: 'Paused: finishing the turn in progress, then waits until resumed', held: 'Paused: its account reached a usage limit. Resumes by itself when the limit resets', working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
+const STATE_HELP = { retired: 'Retired worker: a direct message, human or manager mention, or follow-up assignment starts a fresh session', retired_admin: 'Retired by a person from the menu: messages, mentions and assignments no longer start a session', paused: 'Paused by a person: nothing of theirs runs and notices wait until they are resumed', pausing: 'Paused: finishing the turn in progress, then waits until resumed', held: 'Paused: its account reached a usage limit. Resumes by itself when the limit resets', working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
 function ago(at) { if (!at) return ''; const m = Math.round((Date.now() - Date.parse(at)) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; }
 function until(at) { if (!at) return ''; const m = Math.round((Date.parse(at) - Date.now()) / 60000); return m <= 0 ? 'resetting' : m < 60 ? `resets in ${m} min` : m < 1440 ? `resets in ${Math.round(m / 60)} h` : `resets in ${Math.round(m / 1440)} d`; }
 function meter(w) {
@@ -1062,7 +1067,7 @@ function personDetailContent(p) {
   const pair = (name,value) => [el('dt',{},name),el('dd',{},value || 'Unknown')];
   return el('dl',{},pair('Handle','@'+p.handle),pair('Name',p.name || p.display),
     pair('Position',(p.positions || []).map(x=>x.title).join(', ')),
-    pair('State',(STATE_LABEL[p.state] || p.state) + ' · ' + (STATE_HELP[p.state] || 'Status not reported')),
+    pair('State',(STATE_LABEL[p.state] || p.state) + ' · ' + (STATE_HELP[p.state === 'retired' && p.admin_retired ? 'retired_admin' : p.state] || 'Status not reported')),
     pair('Model',p.model?.name ? p.model.name + (p.model.source === 'default' ? ' (default for next session)' : '') : 'Not reported'),
     pair('Task',p.ticket ? el('a',{href:'#/tickets/'+p.ticket},[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')) : 'No current task'),
     pair('Last active',p.since ? ago(p.since) : 'Unknown'),pair('Waiting',waitSummary(p) || 'No recorded wait'),
@@ -1291,10 +1296,12 @@ function openMenu(p, btn) {
     e.stopPropagation();
     menu.querySelectorAll('button').forEach(b => b.disabled = true);
     try { await tool('staff_pause', { handle: p.handle, ...args }); closeMenu(); await refresh(); if (location.hash.startsWith('#/team/' + p.handle) || location.hash.startsWith('#/tickets')) route(); }
-    catch (err) { note.hidden = false; note.textContent = err.message; menu.querySelectorAll('button').forEach(b => b.disabled = false); }
+    catch (err) { note.hidden = false; note.textContent = err.message; menu.querySelectorAll('button').forEach(b => b.disabled = b.dataset.unavailable === '1'); }
   };
   const item = (label, help, fn) => el('button', { type: 'button', role: 'menuitem', onclick: fn }, label, el('span', { class: 'muted' }, help));
+  const unavailable = (button, off, cls) => { button.className = cls; button.disabled = off; button.dataset.unavailable = off ? '1' : ''; return button; };
   const paused = p.status === 'paused', busy = p.state === 'working' || p.state === 'pausing';
+  const worker = (p.positions || []).every(x => x.kind === 'worker');   // standing roles end through their seats, not Retire
   const menu = el('div', { class: 'menu', role: 'menu', onclick: e => e.stopPropagation() },
     el('div', { class: 'head' }, `@${p.handle} · ${STATE_LABEL[p.state] || p.state}`),
     item('Rename', 'Change the display name; keep the same @handle', () => openRename(p)),
@@ -1302,6 +1309,9 @@ function openMenu(p, btn) {
               p.state === 'pausing' ? item('Stop the turn now', 'Cut the turn in progress short instead of letting it finish', run({ paused: true, now: true })) : null]
       : [item('Pause', busy ? 'Lets the turn in progress finish, then nothing runs until resumed' : 'Nothing of theirs runs until resumed; notices wait', run({ paused: true })),
          busy ? item('Pause now', 'Stops the turn in progress at once; it may be cut off mid-step', run({ paused: true, now: true })) : null],
+    // destructive actions last, each behind its own confirmation (T-235)
+    worker ? [el('div', { class: 'sep', role: 'separator' }),
+      unavailable(item('Retire…', busy ? 'Available once the turn in progress finishes' : 'Ends this worker for good; history is kept', () => openRetire(p)), busy, 'danger')] : null,
     note);
   document.body.append(menu);
   const r = btn.getBoundingClientRect(), w = menu.offsetWidth, hgt = menu.offsetHeight;
@@ -1310,38 +1320,61 @@ function openMenu(p, btn) {
   menu.querySelector('button')?.focus();
 }
 
-// Body-mounted native dialog retains draft/errors across sidebar polls and contains keyboard focus.
-function openRename(p) {
+/**
+ * A body-mounted native dialog for a "..." menu action (T-83 rename, T-236 retire). It keeps its draft and errors across
+ * sidebar polls, contains keyboard focus, refuses to close mid-request, closes on navigation and returns focus to the
+ * person's "..." button. onSubmit runs the action; a thrown error stays in the dialog for the person to read.
+ */
+function menuDialog(p, { cls, title, body, submit, danger, onSubmit, focus, busy }) {
   closeMenu();
-  document.querySelector('dialog.rename')?.close();
-  const name = el('input', { id: 'rename-name', value: p.name, maxlength: 120, required: true, autocomplete: 'off' });
+  document.querySelector('dialog.menu-dialog')?.close();
   const note = el('div', { class: 'err', role: 'alert' });
   let saving = false;
   const cancel = el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel');
-  const save = el('button', { type: 'submit', class: 'primary' }, 'Save name');
+  const save = el('button', { type: 'submit', class: danger ? 'danger' : 'primary' }, submit);
+  const setBusy = on => { saving = on; save.disabled = cancel.disabled = on; busy?.(on); };
   const form = el('form', { onsubmit: async e => {
     e.preventDefault();
     if (saving) return;
-    saving = true; save.disabled = cancel.disabled = true; name.readOnly = true; note.textContent = '';
+    setBusy(true); note.textContent = '';
     try {
-      await tool('staff_set', { handle: p.handle, name: name.value });
+      await onSubmit();
       await refresh(); dialog.close();
-      if (location.hash.startsWith('#/team/' + p.handle)) route();
+      if (location.hash.startsWith('#/team/' + p.handle) || location.hash.startsWith('#/tickets')) route();
     } catch (err) { note.textContent = err.message; }
-    finally { saving = false; save.disabled = cancel.disabled = false; name.readOnly = false; }
-  } }, el('h2', { id: 'rename-title' }, 'Rename agent'),
-    el('p', {}, `@${p.handle} stays the same. Use this name to find the agent when starting a conversation.`),
-    el('label', { for: 'rename-name' }, 'Display name'), name, note,
-    el('div', { class: 'actions' }, cancel, save));
-  const dialog = el('dialog', { class: 'rename', 'aria-labelledby': 'rename-title',
+    finally { setBusy(false); }
+  } }, el('h2', { id: cls + '-title' }, title), body, note, el('div', { class: 'actions' }, cancel, save));
+  const dialog = el('dialog', { class: 'menu-dialog ' + cls, 'aria-labelledby': cls + '-title',
     oncancel: e => { if (saving) e.preventDefault(); } }, form);
   const navigate = () => dialog.close();
   dialog.addEventListener('close', () => {
     removeEventListener('hashchange', navigate); dialog.remove();
-    [...document.querySelectorAll('.person[data-handle]')].find(row => row.dataset.handle === p.handle)?.querySelector('.more')?.focus();
+    const row = [...document.querySelectorAll('.person[data-handle]')].find(r => r.dataset.handle === p.handle);
+    (row?.querySelector('.more') || row?.querySelector('.person-name'))?.focus();   // a retired worker's row has no "..." any more
   }, { once: true });
   addEventListener('hashchange', navigate);
-  document.body.append(dialog); dialog.showModal(); name.focus(); name.select();
+  document.body.append(dialog); dialog.showModal(); (focus || cancel).focus();
+  return dialog;
+}
+
+function openRename(p) {
+  const name = el('input', { id: 'rename-name', value: p.name, maxlength: 120, required: true, autocomplete: 'off' });
+  menuDialog(p, { cls: 'rename', title: 'Rename agent', submit: 'Save name', focus: name, busy: on => { name.readOnly = on; },
+    body: [el('p', {}, `@${p.handle} stays the same. Use this name to find the agent when starting a conversation.`),
+      el('label', { for: 'rename-name' }, 'Display name'), name],
+    onSubmit: () => tool('staff_set', { handle: p.handle, name: name.value }) });
+  name.select();
+}
+
+/** T-236: sticky administrative retirement (staff_retire). Cancel has focus; the server re-checks everything and explains any blocker here. */
+function openRetire(p) {
+  const who = p.display || p.name || p.handle;
+  menuDialog(p, { cls: 'retire', title: `Retire ${who}?`, submit: 'Retire', danger: true,
+    body: [el('p', {}, `@${p.handle} stops for good. Messages, mentions and new assignments will no longer start a session for them.`),
+      el('ul', {}, el('li', {}, 'Their conversations, tickets, sessions and records stay as they are.'),
+        el('li', {}, 'An idle session is closed; its home folder is kept.'),
+        el('li', {}, 'This is refused while they are working or have open tickets, review checks, decisions or undelivered notices. Reassign or finish those first.'))],
+    onSubmit: () => tool('staff_retire', { handle: p.handle }) });
 }
 document.addEventListener('click', () => { if (menuFor) closeMenu(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && menuFor) closeMenu(); });

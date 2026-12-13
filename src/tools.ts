@@ -216,6 +216,9 @@ tool('staff_set', 'Change a staff member\'s own settings: model and account (ove
 tool('staff_pause', 'Pause or resume an agent. Paused, nothing of theirs runs: no session starts, notices to them wait unread, and their session is kept to carry on when resumed. By default a turn in progress finishes first; now=true stops it at once (it may be cut off mid-tool, so prefer the default). Their manager gets a quiet notice. For humans and the agent\'s own managers.', {
   handle: z.string(), paused: z.boolean().default(true).describe('false resumes'), now: z.boolean().optional().describe('Stop a turn in progress at once instead of letting it finish'),
 }, (c, a) => c.h.setPaused(c.staffId, a.handle, a.paused, { now: a.now }));
+tool('staff_retire', 'Retire a temporary worker for good. Sticky: mentions, messages, reassignment and review affinity no longer revive them, and they cannot take a seat. Refused while they are working, have a queued turn or a delivery in progress, or still hold open tickets, review checks, requests, reports or a project. An idle session is closed with its home kept; their subscriptions are removed. History, handle and records are kept. For humans and the worker\'s own managers.', {
+  handle: z.string(),
+}, (c, a) => c.h.retireWorker(c.staffId, a.handle));
 tool('account_list', 'The accounts agent sessions can run under, each with its provider (claude or codex), the models it offers and its current usage limits. An account is a named sign-in; secrets are never stored or shown.', {},
   c => c.h.accounts().map(a => { const v = c.h.accountView(a); return { id: v.id, name: v.name, provider: v.provider, kind: v.kind, note: v.note, default_model: v.default_model || v.usage?.default_model || null, signed_in: v.usage?.ok ?? null,
     limits: v.usage?.windows.map(w => `${w.label} ${w.used_pct ?? '?'}% used`) ?? [], models: v.usage?.models.map(m => m.id) ?? [] }; }));

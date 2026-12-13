@@ -72,7 +72,7 @@ export class FencedHarness extends Harness {
   override queuePrompt(): number { throw new HarnessError('Runtime work is unavailable for this company'); }
   override handOver(): { from: number; to: number } { throw new HarnessError('Runtime work is unavailable for this company'); }
   // The other direct session writes: pausing/resuming an agent (sessions.pause_now) and closing a session (occupied
-  // position_delete). Both are refused by the action table; this is the second line behind it.
+  // position_delete, staff_retire). Both are refused by the action table; this is the second line behind it.
   override setPaused(): string { throw new HarnessError('Pausing or resuming agents is unavailable for this company'); }
   override closeSession(): never { throw new HarnessError('Runtime work is unavailable for this company'); }
 }
@@ -212,7 +212,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   broadcast_notice: { class: 'record' as const, allow: a => a?.delivery === undefined || a.delivery === 'next_turn', note: 'delivery omitted or next_turn only; wake_related_idle and wake_all_idle refused' },
   position_delete: { class: 'record' as const, allow: a => !a?.expected_occupants?.length, note: 'vacant roles only; retiring occupants can close a session (T-183), so it is refused' },
   staff_hire: { class: 'record' as const, allow: a => a?.kind === 'human', note: 'humans only; agents are runtime staff' },
-  // Not listed, so refused: staff_pause (writes sessions.pause_now on a live session); worker_spawn, session_input/switch/handover/end, handover_give, review_request (queue sessions);
+  // Not listed, so refused: staff_pause (writes sessions.pause_now on a live session); staff_retire (closes a session, T-236); worker_spawn, session_input/switch/handover/end, handover_give, review_request (queue sessions);
   // host_restart; account_define/delete (provider config); land_* (Headcount host git); startup_homes_backfill,
   // record_command, vault_store, vault_fetch (files outside the company DB); finalisation_* (unclassified).
 });

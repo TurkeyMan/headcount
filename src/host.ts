@@ -11,8 +11,8 @@ import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import type { Account, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
-import { awarenessNoticeSql, LAZY_TYPES } from './notices.ts';
-export { LAZY_TYPES } from './notices.ts';
+import { awarenessNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
+export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
@@ -237,8 +237,6 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
   return { kind: 'idle', status: prompt ? 'queued' : 'idle', error: null, prompt };
 }
 
-/** Event types that are for awareness only: delivered with the next wake-up, never a reason for one. */
-export const QUIET_TYPES = ['ticket.landed', 'session.recovered'];
 const AWARENESS_TYPES = [...QUIET_TYPES, ...LAZY_TYPES, BROADCAST_TYPE];
 
 /** The prompt a session resumes on after a "Pause now" stopped it mid-turn (T-43, C-26). */
