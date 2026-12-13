@@ -32,7 +32,9 @@ async function unusedPort() {
   return address.port;
 }
 
-function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery') {
+const baselineLock = JSON.stringify({ lockfileVersion: 3, packages: {} });
+
+function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery' | 'github-dependency') {
   const target = join(root, mode, 'checkout'), home = join(root, mode, 'home');
   mkdirSync(target, { recursive: true });
   mkdirSync(home);
@@ -61,6 +63,8 @@ function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge' 
     const follower = join(target, 'src', 'github-deployment.ts');
     writeFileSync(follower, readFileSync(follower, 'utf8').replace('Date.now() + 30_000', 'Date.now() + 100'));
   }
+  const lock = join(target, 'package-lock.json');
+  if (mode === 'github-dependency') writeFileSync(lock, baselineLock);
   writeFileSync(join(target, 'tracked'), 'base');
   git(target, 'init', '-b', 'master');
   git(target, 'config', 'user.name', 'Fixture');
@@ -73,6 +77,9 @@ function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge' 
   writeFileSync(cli, `import { writeFileSync as writeFixtureMarker } from 'node:fs';\nwriteFixtureMarker(${JSON.stringify(marker)}, 'candidate loaded');\n` +
     readFileSync(cli, 'utf8'));
   writeFileSync(join(target, 'tracked'), 'candidate');
+  if (mode === 'github-dependency') writeFileSync(lock, JSON.stringify({
+    lockfileVersion: 3, packages: { 'node_modules/new-runtime-package': { version: '1.0.0' } },
+  }));
   git(target, 'add', '.');
   git(target, 'commit', '-m', 'Fixture candidate topic');
   const reviewed = git(target, 'rev-parse', 'HEAD'), tree = git(target, 'rev-parse', 'HEAD^{tree}');
@@ -200,7 +207,7 @@ try {
       await exited;
     }
   }
-  for (const mode of ['github', 'github-recovery'] as const) {
+  for (const mode of ['github', 'github-recovery', 'github-dependency'] as const) {
     const fixture = createFixture(mode);
     const port = await unusedPort();
     if (mode === 'github-recovery') {
@@ -210,6 +217,7 @@ try {
       db.raw.close();
       await stage(fixture, 'committed');
     }
+    if (mode === 'github-dependency') writeFileSync(join(fixture.home, 'ci-approved'), 'green');
     const args = ['--disable-warning=ExperimentalWarning', '--import', preload,
       fixture.cli, 'serve', '--as', 'boss', '--max', '0', '--port', String(port)];
     const p = spawn(process.execPath, args, { cwd: fixture.target, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: {
@@ -228,6 +236,21 @@ try {
     };
     const markerFile = join(fixture.home, 'host.alive');
     try {
+      if (mode === 'github-dependency') {
+        const refusal = 'The dependency lock changed. Operator provisioning is required';
+        for (let tries = 0; tries < 150 && !output.includes(refusal); tries++) await delay(100);
+        assert.ok(output.includes(refusal), output);
+        assert.deepEqual(git(fixture.target, 'rev-parse', 'HEAD', 'refs/heads/master').split(/\r?\n/), [fixture.base, fixture.base]);
+        assert.equal(readFileSync(join(fixture.target, 'package-lock.json'), 'utf8'), baselineLock);
+        assert.equal(rows().length, 0);
+        assert.equal(existsSync(join(fixture.home, 'logs', 'host-serve.out.log')), false);
+        assert.equal(JSON.parse(readFileSync(markerFile, 'utf8')).pid, p.pid);
+        const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(3000) });
+        assert.ok(response.ok);
+        await response.text();
+        console.log('PASS actual Serve follower holds a CI-approved dependency change for operator provisioning');
+        continue;
+      }
       if (mode === 'github') {
         for (let tries = 0; tries < 150 && !output.includes('Fixture CI still running'); tries++) await delay(100);
         assert.match(output, /held by CI \(pending\): Fixture CI still running/);

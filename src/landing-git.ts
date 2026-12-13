@@ -170,6 +170,12 @@ async function mergeReviewedHead(cwd: string, scratch: string, master: string, r
   return { commit, tree };
 }
 
+async function requireUnchangedDependencyLock(checkout: string, base: string, candidate: string) {
+  // Source-only deployment keeps the live host's existing dependency installation.
+  if (await git(checkout, ['diff', '--name-only', base, candidate, '--', 'package-lock.json']))
+    throw new Error('The dependency lock changed. Operator provisioning is required before a source-only deployment.');
+}
+
 export async function prepareCandidate(source: string, target: string, scratch: string, row: Landing, master: string, original?: LandingTuple) {
   const trusted = trustedSource(source);
   const candidateDir = join(scratch, 'checkout');
@@ -190,9 +196,7 @@ export async function prepareCandidate(source: string, target: string, scratch: 
   const merge = original || transitionMerge ? undefined : await mergeReviewedHead(candidateDir, scratch, master, reviewed);
   const candidate = merge?.commit ?? reviewed.commit;
   await git(candidateDir, ['checkout', '--detach', candidate]);
-  // A source landing does not install or replace the live host's dependencies.
-  if (await git(candidateDir, ['diff', '--name-only', master, candidate, '--', 'package-lock.json']))
-    throw new Error('The dependency lock changed. Deploy dependencies separately before enabling a source-only landing.');
+  await requireUnchangedDependencyLock(candidateDir, master, candidate);
   return { candidate, candidateDir, rebaseMethod, merge };
 }
 
@@ -311,6 +315,7 @@ export async function importGithubMaster(target: string, scratch: string, source
   if (localGit(checkout, 'rev-parse', '--verify', 'FETCH_HEAD^{commit}') !== candidate)
     throw new Error('GitHub master moved during fetch.');
   await git(checkout, ['merge-base', '--is-ancestor', base, candidate]);
+  await requireUnchangedDependencyLock(checkout, base, candidate);
   await importCandidate(target, checkout, candidate);
 }
 
