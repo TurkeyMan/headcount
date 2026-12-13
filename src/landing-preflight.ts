@@ -11,6 +11,8 @@ type Journal = {
   base_id: string; candidate_id: string | null; commit_id: string; tree_id: string;
 };
 
+type Deployment = { id: number; state: 'publishing' | 'restart_pending' | 'blocked'; base_id: string; candidate_id: string };
+
 function lease(path: string) {
   const db = new DatabaseSync(path);
   try { db.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE'); }
@@ -34,7 +36,35 @@ function record(db: DatabaseSync, row: Journal, state: 'failed' | 'blocked' | 'r
   } catch (error) { db.exec('ROLLBACK'); throw error; }
 }
 
-function recover(target: string, dbPath: string) {
+function recoverGithubDeployment(db: DatabaseSync, target: string, follower: boolean) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='github_deployments'").get()) return;
+  const row = db.prepare(`SELECT id,state,base_id,candidate_id FROM github_deployments
+    WHERE state IN ('publishing','restart_pending','blocked')`).get() as Deployment | undefined;
+  if (!row) return;
+  if (!follower || row.state === 'blocked') throw new Error('An unfinished GitHub deployment requires follower recovery.');
+  if (publicationLocked(target)) throw new Error('Git publication is still locked. Serve did not start.');
+  if (row.state === 'restart_pending') {
+    cleanTarget(target, row.candidate_id);
+    return row.id;
+  }
+  const record = (state: string, detail: string) => {
+    if (db.prepare('UPDATE github_deployments SET state=?,detail=? WHERE id=? AND state=?')
+      .run(state, detail, row.id, row.state).changes !== 1) throw new Error('GitHub deployment journal changed during startup.');
+  };
+  let published;
+  try { published = recoverPublication(target, row) === 'published'; }
+  catch (error) {
+    record('blocked', (error as Error).message);
+    throw error;
+  }
+  if (published) {
+    record('restart_pending', `Recovered GitHub deployment ${row.id}. Awaiting listener readiness.`);
+    return row.id;
+  }
+  record('rolled_back', `Recovered interrupted GitHub deployment at ${row.base_id}.`);
+}
+
+function recover(target: string, dbPath: string, follower: boolean) {
   if (!existsSync(dbPath)) return;
   const db = new DatabaseSync(dbPath);
   try {
@@ -42,9 +72,9 @@ function recover(target: string, dbPath: string) {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='landings'").get()) return;
     const rows = db.prepare(`SELECT id,requester_id,state,base_id,candidate_id,commit_id,tree_id FROM landings
       WHERE state IN ('blocked','publishing') ORDER BY id`).all() as Journal[];
-    if (rows.length === 0) return;
+    if (rows.length === 0) return recoverGithubDeployment(db, target, follower);
     const row = rows[0];
-    if (rows.length !== 1 || row.state === 'blocked')
+    if (follower || rows.length !== 1 || row.state === 'blocked')
       throw new Error('An unresolved landing journal requires operator recovery before serve can start.');
     if (publicationLocked(target)) throw new Error('Git publication is still locked. Serve did not start.');
     let outcome;
@@ -58,6 +88,7 @@ function recover(target: string, dbPath: string) {
       record(db, row, 'restart_pending', `Recovered published merge ${row.candidate_id}. Awaiting listener readiness.`);
     else
       record(db, row, 'failed', `Recovered interrupted publication and restored master ${row.base_id}.`);
+    return recoverGithubDeployment(db, target, follower);
   } finally { db.close(); }
 }
 
@@ -83,10 +114,12 @@ function preflight(entry: string) {
     dataLease = lease(join(dataDir, 'harness-serve-v1.sqlite'));
     const worktreeLease = lease(join(gitDir, 'harness-landing.sqlite'));
     try {
-      recover(target, join(dataDir, 'harness.db'));
+      const bootDeployment = recover(target, join(dataDir, 'harness.db'), process.env.HARNESS_FOLLOW_GITHUB === '1');
       const head = targetHead(target);
       cleanTarget(target, head);
-      Object.defineProperty(globalThis, Symbol.for('harness.landing.preflight.v1'), { value: { target, head } });
+      Object.defineProperty(globalThis, Symbol.for('harness.landing.preflight.v1'), {
+        value: { target, head, githubFollower: true, bootDeployment },
+      });
     } finally { worktreeLease.close(); }
   } catch (error) {
     dataLease?.close();

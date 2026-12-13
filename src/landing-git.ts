@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Landing, LandingTuple } from './landing-queue.ts';
 import { directNpmTests } from './landing-test-plan.ts';
@@ -170,6 +170,12 @@ async function mergeReviewedHead(cwd: string, scratch: string, master: string, r
   return { commit, tree };
 }
 
+async function requireUnchangedDependencyLock(checkout: string, base: string, candidate: string) {
+  // Source-only deployment keeps the live host's existing dependency installation.
+  if (await git(checkout, ['diff', '--name-only', base, candidate, '--', 'package-lock.json']))
+    throw new Error('The dependency lock changed. Operator provisioning is required before a source-only deployment.');
+}
+
 export async function prepareCandidate(source: string, target: string, scratch: string, row: Landing, master: string, original?: LandingTuple) {
   const trusted = trustedSource(source);
   const candidateDir = join(scratch, 'checkout');
@@ -190,9 +196,7 @@ export async function prepareCandidate(source: string, target: string, scratch: 
   const merge = original || transitionMerge ? undefined : await mergeReviewedHead(candidateDir, scratch, master, reviewed);
   const candidate = merge?.commit ?? reviewed.commit;
   await git(candidateDir, ['checkout', '--detach', candidate]);
-  // A source landing does not install or replace the live host's dependencies.
-  if (await git(candidateDir, ['diff', '--name-only', master, candidate, '--', 'package-lock.json']))
-    throw new Error('The dependency lock changed. Deploy dependencies separately before enabling a source-only landing.');
+  await requireUnchangedDependencyLock(candidateDir, master, candidate);
   return { candidate, candidateDir, rebaseMethod, merge };
 }
 
@@ -291,6 +295,30 @@ export function githubSyncDestination(source: string) {
   return `https://github.com/${match[1]}/${match[2]}.git`;
 }
 
+function githubRead(cwd: string, args: string[]) {
+  const env = { ...gitEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(cwd, 'unused-git-config'),
+    GIT_CEILING_DIRECTORIES: dirname(cwd) };
+  return git(cwd, ['-c', 'http.followRedirects=false', '-c', 'credential.helper=', ...args], env);
+}
+
+export async function githubMasterTip(scratch: string, source: string) {
+  const output = await githubRead(scratch, ['ls-remote', '--exit-code', '--refs', '--', source, MASTER]);
+  const match = /^([0-9a-f]{40})\trefs\/heads\/master$/.exec(output);
+  if (!match) throw new Error('The repository did not advertise one exact master ref.');
+  return match[1];
+}
+
+export async function importGithubMaster(target: string, scratch: string, source: string, base: string, candidate: string) {
+  const checkout = join(scratch, 'source');
+  await githubRead(scratch, ['clone', '--local', '--shared', '--no-checkout', '--', target, checkout]);
+  await githubRead(checkout, ['fetch', '--no-tags', '--no-recurse-submodules', '--', source, MASTER]);
+  if (localGit(checkout, 'rev-parse', '--verify', 'FETCH_HEAD^{commit}') !== candidate)
+    throw new Error('GitHub master moved during fetch.');
+  await git(checkout, ['merge-base', '--is-ancestor', base, candidate]);
+  await requireUnchangedDependencyLock(checkout, base, candidate);
+  await importCandidate(target, checkout, candidate);
+}
+
 export async function pushLandedMaster(target: string, scratch: string, destination: string, base: string, candidate: string,
   currentMaster = candidate) {
   if (![base, candidate, currentMaster].every(oid => /^[0-9a-f]{40}$/.test(oid)) || base === candidate)
@@ -351,18 +379,22 @@ if IFS= read -r extra; then exit 1; fi
 }
 
 export function publishCandidate(target: string, row: Landing, candidate: string) {
+  publishMaster(target, `Harness landing ${row.id}`, row.base_id, candidate);
+}
+
+export function publishMaster(target: string, reason: string, base: string, candidate: string) {
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', import.meta.filename,
-    '--publish', String(row.id), row.base_id, candidate, String(process.pid)],
+    '--publish', reason, base, candidate, String(process.pid)],
     { cwd: target, env: gitEnv(), windowsHide: true, timeout: 75_000, encoding: 'utf8' });
   if (result.error || result.status !== 0)
     throw new Error(`Git publication failed\n${tail(result.error?.message ?? result.stderr ?? '')}`);
 }
 
-async function publishWithRefLock(target: string, id: string, base: string, candidate: string, owner: number) {
-  if (!/^\d+$/.test(id) || ![base, candidate].every(oid => /^[0-9a-f]{40}$/.test(oid)) || !Number.isSafeInteger(owner) || owner < 1)
+async function publishWithRefLock(target: string, reason: string, base: string, candidate: string, owner: number) {
+  if (!/^Harness (landing|GitHub deployment) \d+$/.test(reason) || ![base, candidate].every(oid => /^[0-9a-f]{40}$/.test(oid)) || !Number.isSafeInteger(owner) || owner < 1)
     throw new Error('Invalid publication arguments.');
   cleanTarget(target, base);
-  const child = spawn('git', gitArgs(['update-ref', '-m', `Harness landing ${id}`, '--stdin']), {
+  const child = spawn('git', gitArgs(['update-ref', '-m', reason, '--stdin']), {
     cwd: target, env: gitEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
   });
   let errors = '';

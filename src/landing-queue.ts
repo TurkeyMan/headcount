@@ -149,6 +149,8 @@ export function requestLanding(h: Harness, by: number, a: Request & { rebase_ass
   requireManager(h, by);
   validateObjects(a);
   return h.db.tx(() => {
+    if (h.db.get('SELECT 1 FROM github_follower WHERE singleton=1'))
+      throw new HarnessError('GitHub master is the integration source. Merge the reviewed PR on GitHub.');
     const review = assignedReview(h, a.review_item);
     const { event, verdict } = a.rebase_assertion === undefined
       ? approvedReview(h, review, a)

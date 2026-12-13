@@ -13,9 +13,14 @@ const flag = (name: string): string | undefined => {
 const asFlag = flag('as');
 const [cmd = 'help', ...rest] = argv;
 const landingSource = cmd === 'serve' ? process.env.HARNESS_LAND_SOURCE : undefined;
-const landingBoot = Reflect.get(globalThis, Symbol.for('harness.landing.preflight.v1')) as { target: string; head: string } | undefined;
+const followsGithub = cmd === 'serve' && process.env.HARNESS_FOLLOW_GITHUB === '1';
+const landingBoot = Reflect.get(globalThis, Symbol.for('harness.landing.preflight.v1')) as {
+  target: string; head: string; githubFollower?: boolean; bootDeployment?: number;
+} | undefined;
 if (landingSource && landingBoot?.target !== realpathSync(resolve(import.meta.dirname, '..')))
   throw new Error('Configured landings require the operator-pinned pre-serve recovery preload.');
+if (followsGithub && (!landingSource || !landingBoot?.githubFollower || process.env.HARNESS_LAND_SYNC_GITHUB === '1'))
+  throw new Error('GitHub follow requires the follower-aware pinned preload and a landing source, with outbound sync disabled.');
 
 const { DATA_DIR } = await import('./db.ts');
 const { Harness, HarnessError, parseId } = await import('./harness.ts');
@@ -147,11 +152,23 @@ async function main() {
       };
       let landings: import('./landings.ts').Landings | undefined;
       let replaceConfiguredServe: (() => Promise<void>) | undefined;
-      const source = landingSource;
+      const source = followsGithub ? 'https://github.com/TurkeyMan/headcount.git' : landingSource;
       if (source) {
         const { Landings } = await import('./landings.ts');
         const { githubSyncDestination } = await import('./landing-git.ts');
         const { prepareServeRestart, restartServe } = await import('./landing-restart.ts');
+        let githubFollower;
+        if (followsGithub) {
+          const workflowBlob = process.env.HARNESS_GITHUB_CI_WORKFLOW_BLOB;
+          if (githubSyncDestination(landingSource!) !== source || !workflowBlob || !/^[0-9a-f]{40}$/.test(workflowBlob))
+            throw new Error('GitHub follow requires the canonical Headcount source and the operator-pinned CI workflow blob.');
+          const { createGithubMasterCiVerifier } = await import('./github-master-ci.ts');
+          githubFollower = {
+            bootDeployment: landingBoot!.bootDeployment,
+            verifyMasterCi: createGithubMasterCiVerifier({ repository: 'TurkeyMan/headcount', repositoryId: 1494069525,
+              workflowId: 452088994, workflowPath: '.github/workflows/full-suite.yml', workflowBlob, jobName: 'Linux landing suite' }),
+          };
+        }
         replaceConfiguredServe = async () => {
           if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
           preparingLandingRestart = true;
@@ -165,6 +182,7 @@ async function main() {
         landings = new Landings(h, {
           source, target: landingBoot!.target, expectedBootHead: landingBoot!.head, log: console.error,
           syncDestination: process.env.HARNESS_LAND_SYNC_GITHUB === '1' ? githubSyncDestination(source) : undefined,
+          githubFollower,
           stopping: () => stopping || preparingLandingRestart, restart: replaceConfiguredServe,
         });
       }
