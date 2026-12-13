@@ -408,6 +408,19 @@ export class Host {
     return this.stopTask;
   }
 
+  /** T-221/T-222: an agent the host cannot start is never silent. Logged once per distinct reason, and recorded on the staff
+   *  row for the agent page; the row is written only when the reason differs from the recorded one (a stuck agent does not
+   *  rewrite it every tick). Called after the failed transaction rolled back, so a failed write here cannot undo the rollback
+   *  that keeps the notices pending. queuePrompt clears the record on the next start, from whichever path. */
+  private reportStartFailure(staffId: number, reason: string) {
+    if (this.startFailures.get(staffId) !== reason) {
+      this.startFailures.set(staffId, reason);
+      this.opts.log(`[host] cannot start @${this.h.staff(staffId).handle}: ${reason}`);
+    }
+    try { this.h.recordStartFailure(staffId, reason); }
+    catch (e) { this.opts.log(`[host] could not record why @${this.h.staff(staffId).handle} cannot start: ${e}`); }
+  }
+
   /** One scheduling pass: launch queued sessions, turn pending notices into wake-ups or mid-turn messages, keep usage readings fresh. */
   tick() {
     if (this.stopping) return;
@@ -490,10 +503,7 @@ export class Host {
         // The transaction rolls back notice delivery. Other agents and usage refresh keep running.
         if (!(error instanceof RoleAccountUnavailableError)) throw error;
         // T-221/T-222: never silent. Log once per distinct reason; the notices stay pending for the next try.
-        if (this.startFailures.get(p.staff_id) !== error.message) {
-          this.startFailures.set(p.staff_id, error.message);
-          this.opts.log(`[host] cannot start @${this.h.staff(p.staff_id).handle}: ${error.message}`);
-        }
+        this.reportStartFailure(p.staff_id, error.message);
       }
     }
     this.routeBroadcasts();
@@ -1030,6 +1040,7 @@ export class Host {
         // Account selection fails before inserting a successor. The failed row retains its prepared input.
         if (!(error instanceof RoleAccountUnavailableError)) throw error;
         this.opts.log(`${tag} could not queue a successor: ${error.message}`);
+        this.reportStartFailure(me.id, error.message);
       }
     };
     try {

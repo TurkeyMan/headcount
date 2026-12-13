@@ -1,5 +1,6 @@
 // T-221: a direct message or @mention starts an agent with no live session, whatever its seat kind.
-// T-222: an agent's own model setting is honoured even outside its role list, and a start failure is logged.
+// T-222: an agent's own model setting is honoured even outside its role list, and a start failure is logged, recorded on the
+// staff row (written only when the reason changes) and shown by the web API the agent page reads, until a session starts.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,6 +12,7 @@ process.env.HARNESS_HOME = dir;
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
+const { startWeb } = await import('../src/web.ts');
 
 const h = new Harness(new DB(join(dir, 'harness.db')));
 seedModelCatalog(h, 'claude', 'claude-opus-5-5');
@@ -18,6 +20,7 @@ const logs: string[] = [];
 const host = new Host(h, { maxConcurrent: 0, debounceMs: 0, log: line => { logs.push(line); } });
 host['usageDue'] = Infinity;
 host['clockDue'] = Infinity;
+let app: ReturnType<typeof startWeb> | undefined;
 try {
   h.definePosition({ slug: 'lead', title: 'Lead' });
   h.definePosition({ slug: 'pool', title: 'Pool', kind: 'worker' });
@@ -163,8 +166,35 @@ try {
   assert.ok(logs.some(line => /cannot start @cid/.test(line)), 'an unstartable agent is reported in the host log');
   const pending = h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', cid.id)!.n;
   assert.ok(pending > 0, 'the message is kept for a later start, not dropped');
-  console.log('PASS direct messages and mentions start any agent; failed agents revive; start failures are logged and keep the message');
+
+  // The reason is recorded on the staff row for the agent page, outside the rolled-back delivery transaction.
+  const recorded = h.staff('cid');
+  assert.match(recorded.start_error ?? '', /model-nobody-serves|no eligible|unavailable|no account/i, `start_error records the reason: ${recorded.start_error}`);
+  assert.ok(recorded.start_error_at, 'start_error_at records when');
+  // A stuck agent does not rewrite the row or the log every tick.
+  const loggedOnce = logs.filter(line => /cannot start @cid/.test(line)).length;
+  host.tick(); host.tick();
+  assert.equal(h.staff('cid').start_error_at, recorded.start_error_at, 'the same reason does not rewrite the row');
+  assert.equal(logs.filter(line => /cannot start @cid/.test(line)).length, loggedOnce, 'the same reason is logged once');
+
+  // The web API behind the agent page and the sidebar shows it.
+  await new Promise<void>(resolve => { app = startWeb(h, { me: 'human', port: 18941, onListening: resolve }); });
+  const page = await fetch('http://127.0.0.1:18941/api/staff/cid').then(r => r.json());
+  assert.equal(page.start_error?.reason, recorded.start_error, 'the agent page payload carries the start failure');
+  const state = await fetch('http://127.0.0.1:18941/api/state').then(r => r.json());
+  assert.equal(state.staff.find((x: { handle: string }) => x.handle === 'cid')?.start_error?.reason, recorded.start_error, 'the sidebar row carries it too');
+  assert.equal(state.staff.find((x: { handle: string }) => x.handle === 'ada')?.start_error, null, 'a startable agent shows none');
+
+  // Fixing the setting lets the pending message start a session, which clears the record.
+  h.setStaff('cid', { model: 'claude-opus-5-5' });
+  host.tick();
+  assert.ok(h.activeSession(cid.id), 'the kept message starts the agent once its setting is usable');
+  assert.equal(h.staff('cid').start_error, null, 'a successful start clears the recorded failure');
+  const cleared = await fetch('http://127.0.0.1:18941/api/staff/cid').then(r => r.json());
+  assert.equal(cleared.start_error, null, 'and the agent page no longer shows it');
+  console.log('PASS direct messages and mentions start any agent; failed agents revive; start failures are logged, recorded once, shown to the agent page, kept and cleared on the next start');
 } finally {
+  app?.close();
   h.db.raw.close();
   rmSync(dir, { recursive: true, force: true });
 }

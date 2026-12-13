@@ -113,6 +113,7 @@ nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } n
 .decision .opt { display: flex; gap: 6px; align-items: baseline; } .decision .refs { margin-top: 6px; font-size: 12px; color: var(--muted); }
 .decision .side { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 14px; } .side-msgs { max-height: 260px; overflow: auto; } .side-msgs .msg { margin: 6px 0; }
 .askbar a { display: block; padding: 8px 24px; background: var(--warn); color: #fff; } .askbar a:hover { text-decoration: none; }
+.askbar.startbar { padding: 8px 24px; background: #b3261e; color: #fff; } .askbar.startbar .muted { color: #fff; opacity: .8; } .askbar.startbar[hidden] { display: none; }
 .decision .head { margin-bottom: 4px; } .decision .part { margin: 10px 0; }
 .decision .part .lab { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; margin-bottom: 1px; }
 .decision .opts { display: grid; gap: 6px; margin-bottom: 10px; }
@@ -648,6 +649,30 @@ const shell = createShell({ root: document.body, onNavigate: ({destination}) => 
 let messageWorkspace,companyBinding,managementApplication,managementOutcomeHost;
 let memberPresentation;
 let workerActivityFraction=.44;
+/** T-222: the open agent page's "cannot start" banner. Always mounted (hidden when there is no failure) so each state poll can
+ *  show, change or clear the reason in place, without rebuilding the page, its chat draft or focus. */
+let memberStartbar = null;
+function paintStartbar(bar, name, e) {
+  const signature = JSON.stringify(e ? [e.reason, e.at] : null);
+  if (bar.dataset.sig === signature) return;
+  bar.dataset.sig = signature;
+  bar.hidden = !e;
+  bar.replaceChildren(...(e ? [el('strong', {}, `The host cannot start ${name}: `), e.reason, e.at ? el('span', { class: 'muted', title: new Date(e.at).toLocaleString() }, ' · ' + ago(e.at)) : null].filter(Boolean) : []));
+}
+function mountStartbar(handle, name, e, isCurrent) {
+  const node = el('div', { class: 'askbar startbar', role: 'status', 'data-startbar': handle });
+  paintStartbar(node, name, e);
+  memberStartbar = { handle, name, node, isCurrent };
+  return node;
+}
+/** After each state poll: update the banner of the agent page still on screen; a page navigated away from is dropped. */
+function syncStartbar() {
+  const m = memberStartbar;
+  if (!m) return;
+  if (!m.node.isConnected || !m.isCurrent()) { memberStartbar = null; return; }
+  const p = S.staff.find(x => x.handle === m.handle);
+  if (p) paintStartbar(m.node, m.name, p.start_error || null);
+}
 let injectedContext, contextEpoch=0, routeEpoch=0, contextReadAbort=new AbortController();
 let personalIndexHost, attentionIndex, attentionHost;
 let ticketView, ticketSidebar, ticketDetail;
@@ -1037,14 +1062,15 @@ function personDetailContent(p) {
     pair('State',(STATE_LABEL[p.state] || p.state) + ' · ' + (STATE_HELP[p.state] || 'Status not reported')),
     pair('Model',p.model?.name ? p.model.name + (p.model.source === 'default' ? ' (default for next session)' : '') : 'Not reported'),
     pair('Task',p.ticket ? el('a',{href:'#/tickets/'+p.ticket},[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')) : 'No current task'),
-    pair('Last active',p.since ? ago(p.since) : 'Unknown'),pair('Waiting',waitSummary(p) || 'No recorded wait'));
+    pair('Last active',p.since ? ago(p.since) : 'Unknown'),pair('Waiting',waitSummary(p) || 'No recorded wait'),
+    p.start_error ? pair('Cannot start',startLine(p.start_error)) : []);
 }
 function refreshPersonDetails() {
   if (!personDetails) return;
   const p = S.staff.find(p=>p.handle === personDetails.handle);
   if (!p) { personDetails.dialog.close(); return; }
   // Content only: polling never replaces the focused Close button.
-  const signature=JSON.stringify([p.name,p.display,p.positions,p.state,p.model,p.ticket,p.ticket_label,p.ticket_title,ago(p.since),p.waiting,p.rest]);
+  const signature=JSON.stringify([p.name,p.display,p.positions,p.state,p.model,p.ticket,p.ticket_label,p.ticket_title,ago(p.since),p.waiting,p.rest,p.start_error]);
   if (personDetails.signature===signature) return;
   personDetails.signature=signature;
   const active=personDetails.content.contains(document.activeElement) ? document.activeElement : null;
@@ -1187,9 +1213,11 @@ function modelIcon(model, state) {
  *  hovering it (or clicking, on touch) opens a card on <body>, like the ⋯ menu, so the sidebar's re-render does not drop it. */
 const WAIT_WHY = { decision: 'to decide', assistance: 'to help with', review: 'reviewing', signoff: 'to sign off', worker: 'working on', question: 'to reply in' };
 /** T-56: the agent's own rest note (`staff[].rest`, only while fresh) also earns the icon; derived waits stay the source of truth. */
-const waits = p => (p.waiting || []).length > 0 || !!p.rest;
+const waits = p => (p.waiting || []).length > 0 || !!p.rest || !!p.start_error;
+/** T-222: the host could not start this agent (staff[].start_error): the reason, until a session starts. */
+const startLine = e => e.reason + (e.at ? ` (${ago(e.at)})` : '');
 const restLine = r => `${r.category}${r.on ? ' on ' + r.on : ''}${r.reason ? ': ' + r.reason : ''}`;
-const waitSummary = p => [(p.waiting || []).length ? 'Waiting on ' + p.waiting.map(w => `${w.who} ${WAIT_WHY[w.why]} ${w.ref}`).join('; ') : '', p.rest ? 'Says: ' + restLine(p.rest) : ''].filter(Boolean).join(' · ');
+const waitSummary = p => [(p.waiting || []).length ? 'Waiting on ' + p.waiting.map(w => `${w.who} ${WAIT_WHY[w.why]} ${w.ref}`).join('; ') : '', p.rest ? 'Says: ' + restLine(p.rest) : '', p.start_error ? 'Cannot start: ' + startLine(p.start_error) : ''].filter(Boolean).join(' · ');
 let waitFor = null, waitHide = 0;
 function waitIcon(p, left) {
   const open = e => { e.preventDefault(); e.stopPropagation(); openWait(p.handle, e.currentTarget); };
@@ -1202,6 +1230,8 @@ function waitCard(p) {
   const href = w => w.why === 'decision' || w.why === 'assistance' ? (w.chat ? hrefFor(w.chat) : '#/decisions') : hrefFor(w.ref);
   const r = p.rest, waiting = p.waiting || [];
   return [el('div', { class: 'head' }, waiting.length ? `@${p.handle} is waiting on` : `@${p.handle} stopped`),
+    p.start_error ? el('div', { class: 'rest blocked', title: 'Recorded by the host' + (p.start_error.at ? ' ' + new Date(p.start_error.at).toLocaleString() : '') },
+      el('span', { class: 'cat' }, 'Cannot start'), el('div', { class: 'muted' }, p.start_error.reason)) : null,
     r ? el('div', { class: 'rest' + (r.category === 'blocked' ? ' blocked' : ''), title: 'Their own note, recorded ' + new Date(r.at).toLocaleString() },
       el('span', { class: 'muted' }, 'Says: '), el('span', { class: 'cat' }, r.category), r.on ? [' on ', el('a', { href: hrefFor(r.on) }, r.on)] : null,
       r.reason ? el('div', { class: 'muted' }, r.reason) : null) : null,
@@ -1280,7 +1310,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && menuFor) c
 addEventListener('hashchange', closeMenu);
 addEventListener('resize', closeMenu);
 document.getElementById('side')?.addEventListener('scroll', closeMenu);
-async function refresh() { if(injectedContext===null)return;const state=await api('state');S=state;renderSide(); }
+async function refresh() { if(injectedContext===null)return;const state=await api('state');S=state;renderSide();syncStartbar(); }
 
 async function route() {
   const epoch=contextEpoch,sequence=++routeEpoch;
@@ -1565,7 +1595,9 @@ async function viewStaff(handle, tab) {
     return viewEpoch===contextEpoch&&body.isConnected&&(origin===location.hash||['activity','chat'].includes(tab)&&section==='team'&&member===handle&&['activity','chat'].includes(mode));
   };
   const asking = (d.asking || []).filter(r => r.status === 'open');
-  main.replaceChildren(...[top, asking.length ? el('div', { class: 'askbar' }, asking.map(r => el('a', { href: '#/decisions' }, el('strong', {}, `${d.display || d.name} is waiting on ${r.to === '@' + S.me ? 'your' : r.to + "'s"} decision: `), r.question, ' ', el('u', {}, 'Open ' + r.id)))) : null, body].filter(Boolean));
+  main.replaceChildren(...[top, asking.length ? el('div', { class: 'askbar' }, asking.map(r => el('a', { href: '#/decisions' }, el('strong', {}, `${d.display || d.name} is waiting on ${r.to === '@' + S.me ? 'your' : r.to + "'s"} decision: `), r.question, ' ', el('u', {}, 'Open ' + r.id)))) : null,
+    // T-222: the host could not start this agent; kept current from each state poll (syncStartbar) until a session starts
+    agent ? mountStartbar(handle, d.display || d.name, d.start_error, isCurrent) : null, body].filter(Boolean));
 
   if (tab === 'chat' || tab === 'activity') {
     body.className = 'body flush';
