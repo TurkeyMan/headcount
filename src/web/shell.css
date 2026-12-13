@@ -49,6 +49,18 @@ body { display: block; overflow: hidden; }
 .person .row-state.failed { color: var(--bad); }
 .person .row-info, .person .more { position: static; flex: 0 0 24px; min-width: 24px; height: 28px; line-height: 24px; padding: 0; opacity: 1; border: 0; background: transparent; color: var(--muted); text-align: center; }
 .person .wait { position: static; flex: 0 0 18px; width: 18px; height: 28px; }
+.person .row-info, .person .wait { display:inline-flex; align-items:center; justify-content:center; }
+.person .row-info svg, .person .wait svg { display:block; flex:none; pointer-events:none; }
+.person .row-pr { position:relative; display:inline-flex; align-items:center; justify-content:center; flex:0 0 24px; min-width:24px; height:28px; padding:0; border:0; background:transparent; color:var(--muted); border-radius:3px; }
+.row-pr svg { display:block; flex:none; pointer-events:none; }
+.row-pr:focus-visible,.pr-choice:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.pr-open { color:var(--good) !important; }.pr-failed { color:var(--bad) !important; }.pr-merged { color:#8250df !important; }
+.pr-failure { position:absolute; right:-2px; bottom:0; background:var(--bg); border-radius:50%; }.pr-failure svg { width:9px; height:9px; }
+.pr-count { position:absolute; right:-2px; bottom:0; font:9px system-ui; background:var(--panel); border-radius:3px; }
+.pr-chooser { width:min(460px,calc(100vw - 24px)); max-height:75vh; overflow:auto; border:1px solid var(--line); border-radius:6px; padding:16px; background:var(--panel); color:var(--ink); }
+.pr-chooser::backdrop { background:#0006; }.pr-chooser header { display:flex; align-items:center; justify-content:space-between; gap:12px; }.pr-chooser h2 { margin:0; }
+.pr-choices { display:grid; gap:8px; margin-top:12px; }.pr-choice { position:relative; display:flex; align-items:center; gap:8px; padding:8px; min-height:32px; overflow-wrap:anywhere; }
+@media(max-width:759px){.person .row-pr { min-width:30px; height:44px; }.pr-choice{min-height:44px;}}
 .person.on, .person:hover, .person:focus-within { background: var(--soft); }
 .orgpos { padding: 8px 6px 3px !important; font-size: 10px; }
 .orgpool { display: flex; align-items: flex-end; }
