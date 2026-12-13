@@ -11,10 +11,12 @@ const proof:string[]=[];
 try {
   browser=await chromium.launch({executablePath:process.env.WEB_BOOT_CHROMIUM});
   const page=await browser.newPage({viewport:{width:1280,height:900}}),issues:string[]=[],posts:string[]=[];
+  let primaryReadsFromCompanyPage=0;
   capture=async()=>{await page.screenshot({path:join(f.root,'browser.png'),fullPage:true});
     writeFileSync(join(f.root,'browser-proof.json'),JSON.stringify({completed,proof,issues,posts,url:page.url(),body:await page.locator('body').innerText()},null,2));};
   page.on('pageerror',error=>issues.push(error.message));
-  page.on('request',request=>{if(request.method()==='POST')posts.push(new URL(request.url()).pathname);});
+  page.on('request',request=>{const path=new URL(request.url()).pathname;if(request.method()==='POST')posts.push(path);
+    if(path==='/api/state'&&new URL(page.url()).pathname==='/companies')primaryReadsFromCompanyPage++;});
   await page.route('**/*',route=>new URL(route.request().url()).origin===web.url?route.continue():route.abort());
   await page.goto(web.url);
   await page.getByRole('heading',{name:'Local fixture operator',exact:true}).waitFor();
@@ -69,7 +71,11 @@ try {
   await page.getByRole('link',{name:'Back to ordinary app',exact:true}).click();
   await page.getByRole('link',{name:'Companies',exact:true}).waitFor();
   assert.equal(await page.getByRole('combobox',{name:'Company',exact:true}).count(),0);
-  assert.deepEqual(issues,[]);proof.push('return to ordinary app retains its legacy entry without duplicate binding');
+  proof.push('return to ordinary app retains its legacy entry without duplicate binding');
+  writeFileSync(f.configPath,'{}');await page.getByRole('link',{name:'Companies',exact:true}).click();
+  await page.getByText('Company management unavailable',{exact:true}).waitFor();f.save();
+  assert.equal(primaryReadsFromCompanyPage,0,'denied company boot never falls through to primary refresh');
+  assert.deepEqual(issues,[]);proof.push('denied company bootstrap stays unavailable with zero primary API refresh');
   for(const p of proof)console.log('PASS Chromium '+p);
   completed=true;
   console.log('Chromium '+browser.version()+'; retained fixture '+f.root);
