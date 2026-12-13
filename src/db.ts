@@ -280,6 +280,7 @@ export class DB {
         // columns added after the first release
         this.ensureColumn('positions', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('positions', 'worker_models', 'TEXT'); // optional suitable-model list; inside serialized initialization
+        this.ensureColumn('positions', 'worker_model_pairs', 'TEXT'); // exact account/model choices for worker pools
         this.ensureColumn('staff', 'model', 'TEXT');
         this.ensureColumn('staff', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('sessions', 'model', 'TEXT');

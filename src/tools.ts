@@ -105,6 +105,8 @@ tool('position_define', 'Create or update a position (role). Requires management
   slug: z.string(), title: z.string().optional(), description: z.string().optional().describe('What the role is responsible for'),
   role_prompt: z.string().optional().describe('Standing instructions given to any agent occupying this position'),
   worker_models: z.array(z.string()).max(50).optional().describe('Optional suitable model IDs for automatic worker credit balancing. Clear fixed role account/model to enable; [] disables it. Explicit account overrides bypass selection; explicit model constrains the list.'),
+  worker_model_pairs: z.array(z.object({ account_id: z.number().int().positive(), model: z.string().min(1).max(200) })).max(50).optional()
+    .describe('Exact account/model pairs for worker credit balancing. Use the account ID and a model listed by account_list. [] clears the pairs; fixed role settings apply when both lists are empty. Explicit account overrides bypass selection.'),
   reports_to: z.string().optional().describe('Slug of the position this one reports to'), kind: z.enum(['standing', 'worker']).optional(),
   model: z.string().optional().describe('Default model for agents in this position, e.g. claude-opus-5-5. "" clears it.'),
   account: z.string().optional().describe('Default account for agents in this position (see account_list). "" clears it.'), can_manage: z.boolean().optional(),
@@ -132,7 +134,7 @@ tool('staff_pause', 'Pause or resume an agent. Paused, nothing of theirs runs: n
   handle: z.string(), paused: z.boolean().default(true).describe('false resumes'), now: z.boolean().optional().describe('Stop a turn in progress at once instead of letting it finish'),
 }, (c, a) => c.h.setPaused(c.staffId, a.handle, a.paused, { now: a.now }));
 tool('account_list', 'The accounts agent sessions can run under, each with its provider (claude or codex), the models it offers and its current usage limits. An account is a named sign-in; secrets are never stored or shown.', {},
-  c => c.h.accounts().map(a => { const v = c.h.accountView(a); return { name: v.name, provider: v.provider, kind: v.kind, note: v.note, signed_in: v.usage?.ok ?? null,
+  c => c.h.accounts().map(a => { const v = c.h.accountView(a); return { id: v.id, name: v.name, provider: v.provider, kind: v.kind, note: v.note, signed_in: v.usage?.ok ?? null,
     limits: v.usage?.windows.map(w => `${w.label} ${w.used_pct ?? '?'}% used`) ?? [], models: v.usage?.models.map(m => m.id) ?? [] }; }));
 tool('account_define', 'Register or update an account. provider "claude" or "codex" decides which agent runtime its sessions use. kind "default": the sign-in this machine already has for that provider. kind "config_dir": a separate profile directory (left empty, the harness creates one) that a person signs in to once. kind "api_key_env" (claude only): value is the NAME of an environment variable, set where the host runs, that holds an API key. Never put a key itself here. Requires management rights.', {
   name: z.string(), provider: z.enum(['claude', 'codex']).optional(), kind: z.enum(['default', 'config_dir', 'api_key_env']).optional(), value: z.string().optional(), note: z.string().optional(),
