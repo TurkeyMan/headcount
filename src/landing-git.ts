@@ -1,8 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, readdirSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Landing, LandingTuple } from './landing-queue.ts';
+import { directNpmTests } from './landing-test-plan.ts';
 import { MASTER, TAIL, cleanTarget, gitArgs, gitEnv, localGit,
   matchesCheckedOutTree, protectUntracked, requireFullCheckout, tail, targetHead } from './landing-worktree.ts';
 
@@ -156,29 +158,84 @@ const manualFixtures = new Set([
   'browser-restart.ts', 'codex-cost-browser.ts', 'draft-fixture.ts',
   'live-shutdown.ts', 'migrate-live-copy.ts', 'shutdown-child.ts',
 ]);
-export async function checkCandidate(cwd: string, scratch: string, log: (line: string) => void) {
-  const home = join(scratch, 'test-home');
+// These fixtures choose loopback ports outside the runner, some from overlapping ranges.
+const listenerSuites = new Set([
+  'broadcast.ts', 'knowledge-fixture-lifecycle.ts', 'knowledge-http.ts', 'landing-startup.ts',
+  'model-picker.ts', 'session-api-integration.ts', 'smoke.ts', 'structured-review.ts', 'usage.ts', 'worker-selection.ts',
+]);
+function checkEnv(home: string): NodeJS.ProcessEnv {
   mkdirSync(home);
   // Start checks with ambient process essentials only, plus disposable harness/provider paths.
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(PATH|PATHEXT|SystemRoot|WINDIR|ComSpec|SYSTEMDRIVE|OS|LANG|LC_ALL|NUMBER_OF_PROCESSORS)$/i.test(key)));
-  Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TMP: home, TEMP: home, TMPDIR: home,
+  return Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TMP: home, TEMP: home, TMPDIR: home,
     HARNESS_HOME: join(home, 'data'), CODEX_HOME: join(home, 'codex'), CLAUDE_CONFIG_DIR: join(home, 'claude'),
     npm_config_cache: join(home, 'npm-cache'), npm_config_userconfig: join(home, 'npmrc'), npm_config_globalconfig: join(home, 'global-npmrc') });
-  const run = async (file: string, args: string[], label: string) => {
+}
+
+export async function checkCandidate(cwd: string, scratch: string, log: (line: string) => void) {
+  const env = checkEnv(join(scratch, 'test-home'));
+  const run = async (file: string, args: string[], label: string, checkEnvironment = env) => {
+    const start = performance.now();
     log(`Running ${label}`);
-    await command(file, args, cwd, env, CHECK_TIMEOUT, label);
+    try {
+      await command(file, args, cwd, checkEnvironment, CHECK_TIMEOUT, label);
+      log(`Passed ${label} in ${Math.round(performance.now() - start)}ms`);
+    } catch (error) {
+      log(`Failed ${label} after ${Math.round(performance.now() - start)}ms`);
+      throw error;
+    }
   };
   const npm = (args: string[], label: string) => process.platform === 'win32'
     ? run(env.ComSpec ?? process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', 'npm.cmd', ...args], label)
     : run('npm', args, label);
   await npm(['ci', '--ignore-scripts', '--no-audit', '--no-fund'], 'npm ci');
   await run(process.execPath, [join('node_modules', 'typescript', 'bin', 'tsc'), '--noEmit'], 'tsc --noEmit');
-  await npm(['test'], 'npm test');
-  for (const file of readdirSync(join(cwd, 'test')).sort()) {
-    if (!file.endsWith('.ts') || file === 'smoke.ts' || manualFixtures.has(file)) continue;
-    await run(process.execPath, ['--disable-warning=ExperimentalWarning', join('test', file)], `test/${file}`);
+  const discovered = () => readdirSync(join(cwd, 'test')).sort().filter(file =>
+    file.endsWith('.ts') && file !== 'smoke.ts' && !manualFixtures.has(file));
+  const runTest = (file: string, checkEnvironment = env) =>
+    run(process.execPath, ['--disable-warning=ExperimentalWarning', join('test', file)], `test/${file}`, checkEnvironment);
+  const manifest = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8').replace(/^\uFEFF/, ''));
+  const npmFiles = manifest.config || existsSync(join(cwd, '.npmrc')) ? undefined : directNpmTests(manifest.scripts);
+  if (!npmFiles) {
+    // Candidate-defined hooks and custom commands retain their original behavior.
+    await npm(['test'], 'npm test');
+    for (const file of discovered()) await runTest(file);
+    return;
   }
+
+  const pending = new Set([...npmFiles, ...discovered()]);
+  const isolatedTest = (file: string, slot: string) => runTest(file, checkEnv(join(scratch, slot)));
+  // Exercise the intentional SQLite contention without unrelated suite load.
+  if (pending.delete('db-startup.ts')) await isolatedTest('db-startup.ts', 'db-test');
+  // Start the lengthy Git/Serve fixtures early so shorter suites can overlap them.
+  const priority = ['landings.ts', 'landing-startup.ts'].filter(file => pending.delete(file));
+  const files = [...priority, ...pending];
+  const concurrency = Math.min(4, availableParallelism());
+  let failed = false;
+  let slot = 0;
+  const runQueue = async (queue: Iterable<string>) => {
+    for (const file of queue) {
+      if (failed) return;
+      try {
+        await isolatedTest(file, `suite-${slot++}`);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  const workers = [];
+  if (concurrency === 1) workers.push(runQueue(files));
+  else {
+    workers.push(runQueue(files.filter(file => listenerSuites.has(file))));
+    const queue = files.filter(file => !listenerSuites.has(file)).values();
+    for (let i = 1; i < concurrency; i++) workers.push(runQueue(queue));
+  }
+  // Wait for every in-flight child before the landing removes the checkout.
+  const results = await Promise.allSettled(workers);
+  const failure = results.find(result => result.status === 'rejected');
+  if (failure) throw failure.reason;
 }
 
 export async function importCandidate(target: string, candidateDir: string, candidate: string) {
