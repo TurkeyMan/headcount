@@ -2044,8 +2044,15 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
         if (!current()) return '';
         const r = await tool('account_define', { name: nameIn.value, provider: provider.value, kind: kind.value, value: value.value, default_model: defaultModel.value, note: note.value });
         if (!current()) return '';
-        api('accounts/refresh', { name: r.name }).then(() => { if (!current()) return; refresh(); if (location.hash === '#/accounts/' + r.name) route(); }).catch(() => {});
-        if (isNew) location.hash = '#/accounts/' + r.name; else route(); return 'Saved';
+        const destination = '#/accounts/' + r.name, successor = routeEpoch + 1;
+        // Save deliberately replaces this form. Its refresh belongs to that one
+        // successor route, never a later visit or a different company.
+        api('accounts/refresh', { name: r.name }).then(() => {
+          if (epoch !== contextEpoch || injectedContext === null || location.hash !== destination ||
+              !(routeEpoch === successor || isNew && routeEpoch === successor - 1)) return;
+          refresh(); route();
+        }).catch(() => {});
+        if (isNew) location.hash = destination; else route(); return 'Saved';
       }),
       isNew ? null : act('Remove', async () => { if (!current()) return ''; if (!confirm('Remove this account? Role model lists keep unavailable pairs until you remove them. The profile directory and its sign-in stay on disk.')) return ''; await tool('account_delete', { name: a.name }); if (!current()) return ''; location.hash = '#/accounts'; refresh(); return ''; }, ''))));
 }

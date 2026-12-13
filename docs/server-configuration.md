@@ -9,7 +9,9 @@ remain outside the category content and are not removed by category navigation.
 
 Category links use normal hash navigation and route epochs. Accounts checks the
 captured route/company lifetime after list and history reads and before callbacks
-can navigate following a write. Settings retains its original read-only renderer,
+can navigate following a write. Save's background status refresh may repaint its
+one intentional successor account route; a later visit, different route or company
+cannot accept that completion. Settings retains its original read-only renderer,
 permissions, provenance and post-await guard. Context clearing removes account
 data while retaining only static category links. No backend authorization changes.
 
@@ -23,3 +25,7 @@ Settings/Accounts responses, Roles/People navigation and mobile focus. Synthetic
 account data is not production authorization evidence. Existing Settings HTTP/VM
 checks cover company invalidation and observation provenance; Accounts VM checks
 cover delayed list/history responses after route/company/null/ABA changes.
+Deferred Save regressions cover both create/edit successor repaint and departure,
+company, null and ABA invalidation. The served browser check holds status refresh
+until the immediate post-Save read paints old data, then verifies fresh identity
+arrives without manual navigation, using intercepted transport only.

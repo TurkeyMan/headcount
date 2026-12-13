@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {Script} from 'node:vm';
-const html=readFileSync(new URL('../src/web/index.html',import.meta.url),'utf8');
+const html=readFileSync(process.argv[2]||new URL('../src/web/index.html',import.meta.url),'utf8');
 const start=html.indexOf('async function viewAccounts('),end=html.indexOf('// ── stoppages',start);
 assert.ok(start>0&&end>start);const source=html.slice(start,end);
 assert.match(html,/viewAccounts\(id, epoch, sequence\)/);
@@ -26,3 +26,26 @@ for(const stage of ['accounts','history'])for(const change of ['route','company'
  assert.equal(nodes,before+(stage==='history'?1:0),'no stale sign-in/editor construction: '+stage+'/'+change);
 }
 console.log('PASS actual Accounts renderer: delayed reads/history reject route/company/null/ABA changes (8 cases)');
+for(const create of [false,true])for(const change of ['success','route','company','null','ABA']){
+ let finishRefresh,refreshes=0,routes=0;const actions=new Map();
+ const node=(_tag,attrs={})=>({...attrs,style:{},firstChild:{},append(){},replaceChildren(){},addEventListener(){}});
+ const payload={accounts:[{name:'alpha',provider:'claude',kind:'default',value:'',note:'',usage:null}],default:'alpha'};
+ const location={hash:create?'#/accounts/new':'#/accounts/alpha'};
+ const context={contextEpoch:1,routeEpoch:1,injectedContext:undefined,location,
+  api:path=>path==='accounts/refresh'?new Promise(ok=>{finishRefresh=ok;}):Promise.resolve(payload),
+  usagePanel:()=>Promise.resolve(node()),el:node,field:()=>node(),meter:()=>node(),
+  act:(label,run)=>{actions.set(label,run);return node();},tool:()=>Promise.resolve({name:'alpha'}),
+  main:{replaceChildren(){}},shell:{setConfigurationAccounts(){}},
+  route(){routes++;context.routeEpoch++;},refresh(){refreshes++;}};
+ const render=new Script(source+'\nviewAccounts').runInNewContext(context);await render(create?'new':'alpha');
+ await actions.get('Save')();assert.equal(typeof finishRefresh,'function');
+ if(create)context.routeEpoch++; // normal hash navigation to the saved account
+ if(change==='route'){context.routeEpoch++;location.hash='#/settings';}
+ if(change==='company')context.contextEpoch++;
+ if(change==='null')context.injectedContext=null;
+ if(change==='ABA')context.routeEpoch+=2;
+ const before=routes;finishRefresh({});await new Promise(setImmediate);
+ assert.equal(refreshes,change==='success'?1:0,(create?'create':'edit')+'/'+change+' status refresh');
+ assert.equal(routes,before+(change==='success'?1:0),(create?'create':'edit')+'/'+change+' repaint');
+}
+console.log('PASS deferred Save refresh: edit/create successor repaint; unrelated route/company/null/ABA rejected (10 cases)');

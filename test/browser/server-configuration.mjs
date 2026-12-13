@@ -37,6 +37,20 @@ try{
    assert.deepEqual(actions[0],{kind:'refresh',args:{name:'alpha'}});
    assert.deepEqual(actions[1],{kind:'save',args:{name:'alpha',provider:'claude',kind:'default',value:'',default_model:'',note:'Fixture alpha note'}});
    pass(width,'actual Check now and Save handlers retain request payloads through intercepted provider-safe transport');
+   let refreshed=false;
+   await page.route('**/api/accounts',async route=>{
+    const response=await route.fetch(),json=await response.json();
+    if(refreshed)json.accounts.find(a=>a.name==='alpha').usage={ok:true,identity:'Refreshed fixture identity',plan:'Fixture plan',windows:[],models:[]};
+    await route.fulfill({json});
+   });
+   let finishRefresh,refreshArrived;const deferredRefresh=new Promise(ok=>{refreshArrived=ok;});
+   await page.route('**/api/accounts/refresh',async route=>{refreshArrived();await new Promise(ok=>{finishRefresh=ok;});refreshed=true;await route.fulfill({json:{}});},{times:1});
+   const successorRead=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/accounts');
+   await page.getByRole('button',{name:'Save',exact:true}).click();await deferredRefresh;await successorRead;
+   await page.getByRole('button',{name:'Save',exact:true}).waitFor();
+   assert.equal(await page.locator('#main').getByText('Refreshed fixture identity',{exact:true}).count(),0);
+   finishRefresh();await page.locator('#main').getByText('Refreshed fixture identity',{exact:true}).waitFor();
+   pass(width,'deferred post-Save refresh repaints the successor with fresh sign-in status without manual navigation');
    await drawer();
    assert.equal(await page.locator('.configuration-category[aria-current]').textContent(),'Accounts');
    assert.ok(await page.locator('.configuration-accounts a[href="#/accounts/beta"]').isVisible());
