@@ -1,0 +1,45 @@
+name: Full test suite
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  full-suite:
+    name: Linux landing suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.11.0'
+          package-manager-cache: false
+      - name: Run the landing checks
+        shell: bash
+        run: |
+          node --disable-warning=ExperimentalWarning --input-type=module - <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { mkdtempSync, rmSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { checkCandidate } from './src/landing-git.ts';
+
+          const commit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+          if (commit !== process.env.GITHUB_SHA) throw new Error('Unexpected CI checkout commit');
+          console.log(`Checking commit ${commit}`);
+
+          const scratch = mkdtempSync(join(process.env.RUNNER_TEMP, 'harness-ci-'));
+          try {
+            await checkCandidate(process.cwd(), scratch, console.log);
+          } finally {
+            rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+          }
+          NODE
