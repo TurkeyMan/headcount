@@ -36,6 +36,7 @@ export type Staff = {
   manager_id: number | null; status: 'active' | 'paused' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
   broadcast_wake: number;
   admin_retired_at: string | null;
+  start_error: string | null; start_error_at: string | null;
 };
 export const BROADCAST_TYPE = 'notice.broadcast';
 export const BROADCAST_DELIVERIES = ['next_turn', 'wake_related_idle', 'wake_all_idle'] as const;
@@ -2137,6 +2138,8 @@ export class Harness {
       const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`,
         staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null,
         this.snapshotRoleWorkdirs(pos?.id ?? null), now(), now());
+      // T-222: a session was queued, so any earlier start failure no longer applies (rolls back with the caller's transaction).
+      if (s.start_error !== null) this.db.run('UPDATE staff SET start_error=NULL, start_error_at=NULL WHERE id=?', staffId);
       if (selection?.choice) {
         const c = selection.choice;
         this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, c.account.provider, id);
@@ -2150,6 +2153,11 @@ export class Harness {
       }
       return id;
     });
+  }
+
+  /** T-222: record why the host could not start an agent, for the agent page. Cleared by queuePrompt's next new session. */
+  recordStartFailure(staffId: number, reason: string) {
+    this.db.run('UPDATE staff SET start_error=?, start_error_at=? WHERE id=? AND start_error IS NOT ?', reason, now(), staffId, reason);
   }
 
   private snapshotRoleWorkdirs(positionId: number | null): string {
