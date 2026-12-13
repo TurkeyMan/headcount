@@ -2,8 +2,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { Script } from 'node:vm';
-const html = readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
-new Script(html.match(/<script>([\s\S]*)<\/script>/)![1]);
+const html = readFileSync(process.argv[2] || new URL('../src/web/index.html', import.meta.url), 'utf8');
+const script = html.match(/<script(?: type="module")?>([\s\S]*)<\/script>/);
+assert.ok(script, 'Expected an inline classic or module application script');
+// Imports are not executed by this extracted-body harness; full module syntax is checked separately.
+new Script(script[1].replace(/^import .*;\r?$/gm, ''));
 const begin = html.indexOf('    let loads = 0;'), end = html.indexOf('    // T-7: move a live session', begin);
 assert.ok(begin >= 0 && end > begin);
 const source = html.slice(begin, end);

@@ -5,16 +5,16 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DATA_DIR } from './db.ts';
 import { BROADCAST_TYPE, Harness, HarnessError, shortLabel } from './harness.ts';
 import type { EntityRef, Session, Staff, Ticket } from './harness.ts';
 import { hostState } from './host-control.ts';
 import { buildSystemPrompt } from './host.ts';
 import { callTool } from './tools.ts';
 import { refreshAccounts } from './accounts.ts';
-import { recordView, recordSize } from './records.ts';
+import { recordsFor } from './records.ts';
 import { restOf, waitInputs, waitingOn } from './waiting.ts';
 import { modelOptions } from './model-options.ts';
+import { webDm, webConversation, parseWebSessionLog } from './web-message-resources.ts';
 import type { WaitInputs } from './waiting.ts';
 import { codexSandbox } from './codex-sandbox.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
@@ -49,7 +49,30 @@ export const resumability = (s: Pick<Session, 'status' | 'sdk_session_id'>) =>
 /** A route's reply that is a file rather than JSON. */
 class FileReply { mime: string; data: Buffer; constructor(mime: string, data: Buffer) { this.mime = mime; this.data = data; } }
 
+/** Page-local metadata, using the same Harness/database as the ticket route. No cross-company cache.
+ *  The current single-company human web API has no additional ticket read ACL. Retain that
+ *  route's visibility checks when integrating company-scoped authorization (T-92). */
+export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
+  const ids = new Set<number>();
+  let budget = 1_000_000;
+  for (const { body } of messages) {
+    const text = body.slice(0, budget); budget -= text.length;
+    for (const m of text.matchAll(/\bT-([1-9]\d*)\b/g)) {
+      if (text.length < body.length && m.index! + m[0].length === text.length) continue;
+      const id = Number(m[1]);
+      if (Number.isSafeInteger(id)) ids.add(id);
+      if (ids.size === 256) break;
+    }
+    if (!budget || ids.size === 256) break;
+  }
+  if (!ids.size) return {};
+  const rows = h.db.all<{ id: number; title: string; label: string | null }>(
+    `SELECT id,title,label FROM tickets WHERE id IN (${[...ids].map(() => '?').join(',')}) ORDER BY id`, ...ids);
+  return Object.fromEntries(rows.map(t => [`T-${t.id}`, { short: shortLabel(t), title: t.title }]));
+}
+
 export function startWeb(h: Harness, opts: { me: string; port?: number; onListening?: () => void }) {
+  const { recordView, recordSize } = recordsFor(h.context);
   const port = opts.port ?? 4780, meId = h.staff(opts.me).id;
   const sharedWorkdirs = workerWorkdirsFromEnv();
   const codexMode = codexSandbox();
@@ -92,18 +115,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       : (r => ({ name: r.model, runtime: r.provider, source: 'default' }))(h.explainRuntime(s));
     return { handle: s.handle, name: s.name, display: displayName(s), kind: s.kind, status: s.status, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, model, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w) };
   };
-  const dmWith = (other: number) => h.db.get<{ id: number }>(
-    `SELECT c.id FROM conversations c WHERE c.kind='chat'
-       AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)
-       AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)
-       AND (SELECT COUNT(*) FROM conversation_members WHERE conversation_id=c.id)=2 ORDER BY c.updated_at DESC LIMIT 1`, meId, other)?.id
-    // T-28: others may have joined a chat since (an @mention adds them), so fall back to the latest chat one of the two opened that both are still in.
-    // Only untitled chats (auto-named "@a ↔ @b" by openConversation) count: a titled one is a topic, not their 1:1 (agreed with @riley, C-11).
-    ?? h.db.get<{ id: number }>(
-    `SELECT c.id FROM conversations c WHERE c.kind='chat' AND c.title IN (?,?) AND c.created_by IN (?,?)
-       AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)
-       AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)
-       ORDER BY c.updated_at DESC LIMIT 1`, `@${h.staff(meId).handle} ↔ @${h.staff(other).handle}`, `@${h.staff(other).handle} ↔ @${h.staff(meId).handle}`, meId, other, meId, other)?.id;
+  const dmWith = (other: number) => webDm(h, meId, other);
 
   // T-38: tickets as records for the UI to draw (the text from renderTicket stays the agents' view).
   const handleOf = (id: number | null) => id ? '@' + h.staff(id).handle : null;
@@ -141,19 +153,14 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
   };
 
   /** Whether a host process is running the agents right now: it leaves a heartbeat every few seconds. */
-  const hostAlive = () => { return !!hostState(); };
+  const hostAlive = () => { return !!hostState(h.context); };
 
   /** Parse a session's audit log into entries. */
   function sessionLog(id: number, tail: number) {
-    const file = join(DATA_DIR, 'logs', `S-${id}.log`);
+    const file = join(h.context.logsDir, `S-${id}.log`);
     if (!existsSync(file)) return [];
-    const entries: { at: string; kind: string; text: string }[] = [];
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      const m = /^\[(\d{4}-\d\d-\d\dT[\d:.]+Z)\] (PROMPT|STEER|TOOL|USES|THINKS) ?(.*)$/.exec(line);
-      if (m) entries.push({ at: m[1], kind: m[2], text: m[3] });
-      else if (entries.length && line) entries[entries.length - 1].text += '\n' + line;
-    }
-    return h.canViewBroadcastRecord(meId, h.session(id)) ? entries.slice(-tail) : [];
+    const entries = parseWebSessionLog(readFileSync(file, 'utf8'), tail);
+    return h.canViewBroadcastRecord(meId, h.session(id)) ? entries : [];
   }
 
   /** One session as the Session tab shows it; also served alone so the tab can keep it current while open (T-78). */
@@ -230,8 +237,16 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       return { total: all.length, entries: all.slice(-tail).map((t, i) => ({ n: all.length - Math.min(tail, all.length) + i + 1, kind: t.kind, role: t.role,
         name: t.kind === 'text' ? null : t.name, text: t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output })) };
     }],
+    ['GET', /^\/api\/conversation-page$/, (_m, _b, url) => h.conversationPage({
+      member: meId, mode: url.searchParams.get('mode') ?? 'mine', query: url.searchParams.get('query') ?? '',
+      status: url.searchParams.get('status') || undefined, cursor: url.searchParams.get('cursor') || undefined,
+      limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 40,
+    })],
     ['GET', /^\/api\/conversations$/, (_m, _b, url) => h.listConversations({ member: url.searchParams.get('mine') === '1' ? meId : undefined, limit: 100 })],
-    ['GET', /^\/api\/conversation\/C?-?(\d+)$/, m => ({ ...h.readConversation(Number(m[1]), meId, { limit: 200 }), spend: h.spendOf('conversation', Number(m[1])) })],
+    ['GET', /^\/api\/conversation\/C?-?(\d+)$/, m => {
+      const c = webConversation(h, meId, Number(m[1]));
+      return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
+    }],
     ['GET', /^\/api\/positions$/, () => h.positions().map(p => ({
       slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage,
       worker_model_pairs: h.workerModelPairs(p), role_model_choices: h.roleModelChoices(p),
@@ -288,6 +303,36 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     try {
       if (req.method === 'GET' && url.pathname === '/knowledge-base.mjs')
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'knowledge-base.mjs'), 'utf8'), 'text/javascript');
+      // Explicit no-build asset allowlist; never use a request path as a filesystem path.
+      const assets: Record<string, [string, string]> = {
+        '/assets/management-application.js': ['management-application.js', 'text/javascript; charset=utf-8'],
+        '/assets/management-recovery.js': ['management-recovery.js', 'text/javascript; charset=utf-8'],
+        '/assets/role-access.js': ['role-access.js', 'text/javascript; charset=utf-8'],
+        '/assets/role-create.js': ['role-create.js', 'text/javascript; charset=utf-8'],
+        '/assets/projects.js': ['projects.js', 'text/javascript; charset=utf-8'],
+        '/assets/projects.css': ['projects.css', 'text/css; charset=utf-8'],
+        '/assets/company-binding.js': ['company-binding.js', 'text/javascript; charset=utf-8'],
+        '/assets/company-message-transport.js': ['company-message-transport.js', 'text/javascript; charset=utf-8'],
+        '/assets/tickets.js': ['tickets.js', 'text/javascript; charset=utf-8'],
+        '/assets/tickets.css': ['tickets.css', 'text/css; charset=utf-8'],
+        '/assets/shell.js': ['shell.js', 'text/javascript'],
+        '/assets/attention-binding.js': ['attention-binding.js', 'text/javascript; charset=utf-8'],
+        '/assets/attention.js': ['attention.js', 'text/javascript; charset=utf-8'],
+        '/assets/attention.css': ['attention.css', 'text/css; charset=utf-8'],
+        '/assets/shell.css': ['shell.css', 'text/css'],
+        '/assets/personal-conversations.js': ['personal-conversations.js', 'text/javascript; charset=utf-8'],
+        '/assets/personal-conversations.css': ['personal-conversations.css', 'text/css; charset=utf-8'],
+        '/assets/message-state.js': ['message-state.js', 'text/javascript'],
+        '/assets/message-renderer.js': ['message-renderer.js', 'text/javascript'],
+        '/assets/message-panes.js': ['message-panes.js', 'text/javascript'],
+        '/assets/message-workspace.js': ['message-workspace.js', 'text/javascript'],
+        '/assets/message-panes.css': ['message-panes.css', 'text/css'],
+      };
+      if (req.method === 'GET' && url.pathname.startsWith('/assets/')) {
+        const asset = assets[url.pathname];
+        if (!asset) return send(res, 404, { error: 'Unknown asset' });
+        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', asset[0]), 'utf8'), asset[1]);
+      }
       if (req.method === 'GET' && !url.pathname.startsWith('/api/'))
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8'), 'text/html');
       // This server acts with a human's authority: only accept same-origin JSON requests.

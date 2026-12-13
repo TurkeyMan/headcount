@@ -309,12 +309,13 @@ console.log('PASS one Roles list, add/remove, deduplication and editable legacy 
 
 // Drive the actual Roles view and its Save action against the HTTP API through DOM stand-ins.
 const roleSource = js.slice(js.indexOf('function roleRuntimeEditor('), js.indexOf('// ── inbox ──', js.indexOf('async function viewRoles(')));
+const managementSource = js.slice(js.indexOf('function managementCalls('), js.indexOf('// D36: only an explicitly injected identity'));
 const formHelpers = js.slice(js.indexOf('function act('), js.indexOf('// ── state, sidebar, routing ──'));
 const main = node('main', {});
 const read = async (path: string) => (await fetch(base + '/' + path)).json();
 let spawned: any;
 const viewRoles = new Function('api', 'tool', 'el', 'main', 'refresh', 'route', 'list', 'location',
-  pickerSource + formHelpers + roleSource + '; return viewRoles;')(
+  'const companyBinding = undefined, routeEpoch = 0;\n' + managementSource + pickerSource + formHelpers + roleSource + '; return viewRoles;')(
     read, async (name: string, args: object) => {
       const result = await callTool(name, args);
       if (!result.ok) throw Error(result.error);

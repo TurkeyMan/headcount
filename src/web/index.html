@@ -246,18 +246,26 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
   main { height: auto; min-height: 60vh; } .split { grid-template-columns: 1fr; } .split > .list { border-right: none; border-bottom: 1px solid var(--line); max-height: 34vh; } .grid2 { grid-template-columns: 1fr; }
 }
 </style>
+<link rel="stylesheet" href="/assets/shell.css">
+<link rel="stylesheet" href="/assets/attention.css">
+<link rel="stylesheet" href="/assets/personal-conversations.css">
+<link rel="stylesheet" href="/assets/message-panes.css">
+<link rel="stylesheet" href="/assets/tickets.css">
 </head>
 <body>
-<aside id="side">
-  <header>Harness<small id="whoami"></small></header>
-  <div id="hoststate"></div>
-  <nav id="nav"></nav>
-  <h2>Team</h2>
-  <div id="team"></div>
-  <div id="limits"></div>
-</aside>
 <main id="main"></main>
-<script>
+<link rel="stylesheet" href="/assets/projects.css">
+<script type="module">
+import { createManagementApplication } from "/assets/management-application.js";
+import { loadRoleAccess, renderRoleUnavailable, scopedRoleRuntimePicker } from "/assets/role-access.js";
+import { mountRoleCreate } from "/assets/role-create.js";
+import { mountProjects } from "/assets/projects.js";
+import { createCompanyBinding } from "/assets/company-binding.js";
+import { createTicketsView } from "/assets/tickets.js";
+import { createShell } from "/assets/shell.js";
+import { createAttentionBinding } from "/assets/attention-binding.js";
+import { installPersonalConversations } from "/assets/personal-conversations.js";
+import { installMessageWorkspace } from "/assets/message-workspace.js";
 'use strict';
 // ── helpers ──
 function el(tag, attrs, ...kids) {
@@ -270,10 +278,15 @@ function el(tag, attrs, ...kids) {
   return e;
 }
 async function api(path, body) {
-  const r = await fetch('/api/' + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : undefined); const j = await r.json();
+  if(companyBinding){if(body)throw Error('Scoped projections are read-only');return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).read(path,contextReadAbort.signal);}
+  const epoch=contextEpoch;
+  if(injectedContext===null)throw new Error('Company context unavailable');
+  const r = await fetch('/api/' + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {signal:contextReadAbort.signal}); const j = await r.json();
+  if(epoch!==contextEpoch)throw new Error('Obsolete company read');
   if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
 async function tool(name, args) {
+  if(companyBinding)return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).tool(name,args);
   const r = await fetch('/api/tool/' + name, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args || {}) });
   const j = await r.json(); if (!j.ok) throw new Error(j.error || r.statusText); return j.result;
 }
@@ -332,10 +345,11 @@ function cacheLine(s) {
 }
 const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : /^D-\d+$/.test(ref) ? '#/decisions' : ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref : '#/kb/' + ref.slice(3);
 /** Text with T-12, C-5, kb:slug and @handle turned into links. */
-function linkify(text) {
+function linkify(text, ticketRefs) {
   const frag = document.createDocumentFragment(); let last = 0;
   for (const m of String(text).matchAll(/\b(T-\d+|C-\d+|kb:[a-z0-9-]+)|(?<![\w.])@[a-z0-9][a-z0-9_-]*/g)) {
-    frag.append(text.slice(last, m.index), el('a', { href: hrefFor(m[0]) }, m[0])); last = m.index + m[0].length;
+    const ref = m[0], t = ticketRefs && !/\w/.test(text[m.index + ref.length] || '') && Object.hasOwn(ticketRefs, ref) ? ticketRefs[ref] : null;
+    frag.append(text.slice(last, m.index), el('a', { href: hrefFor(ref), title: t ? `${ref} ${t.title}` : null }, t && t.short ? `${ref} ${t.short}` : ref)); last = m.index + ref.length;
   }
   frag.append(text.slice(last)); return frag;
 }
@@ -354,13 +368,13 @@ function tickRefsIn(text) {
   frag.append(text.slice(last)); return frag;
 }
 /** Message text: markers "[image A-n: name]" become the image (T-22), the rest is linkified. */
-function richText(text) {
+function richText(text, ticketRefs) {
   const frag = document.createDocumentFragment(); let last = 0; text = String(text);
   for (const m of text.matchAll(/\[image A-(\d+): ([^\]\n]*)\]\n?/g)) {
-    frag.append(linkify(text.slice(last, m.index)), el('a', { href: '/api/attachment/' + m[1], target: '_blank', title: `A-${m[1]}: ${m[2]}` }, el('img', { class: 'att', src: '/api/attachment/' + m[1], alt: m[2], loading: 'lazy' })));
+    frag.append(linkify(text.slice(last, m.index), ticketRefs), el('a', { href: '/api/attachment/' + m[1], target: '_blank', title: `A-${m[1]}: ${m[2]}` }, el('img', { class: 'att', src: '/api/attachment/' + m[1], alt: m[2], loading: 'lazy' })));
     last = m.index + m[0].length;
   }
-  frag.append(linkify(text.slice(last))); return frag;
+  frag.append(linkify(text.slice(last), ticketRefs)); return frag;
 }
 /** Pending files live only for this page, under the same destination key as text drafts. */
 const chatDrafts = new Map(), draftViews = new Set();
@@ -425,11 +439,11 @@ function imageTray(box, key, dropOn) {
   };
 }
 /** Run an action from a form, showing the outcome beside its button. */
-function act(label, fn, cls = 'primary') {
+function act(label, fn, cls = 'primary', enabled = () => true) {
   const note = el('span'), btn = el('button', { class: cls, type: 'button', onclick: async () => {
     btn.disabled = true; note.className = 'muted'; note.textContent = '';
     try { const msg = await fn(); note.className = 'okmsg'; note.textContent = typeof msg === 'string' ? msg : 'Saved'; }
-    catch (e) { note.className = 'err'; note.textContent = e.message; } finally { btn.disabled = false; }
+    catch (e) { note.className = 'err'; note.textContent = e.message; } finally { btn.disabled = !enabled(); }
   } }, label);
   return [btn, note];
 }
@@ -438,6 +452,179 @@ const field = (label, control) => el('div', {}, el('label', {}, label), control)
 // ── state, sidebar, routing ──
 let S = { me: '', staff: [], unread: 0, retired: 0, decisions: [], accounts: [] }, viewTimer = null;
 const main = document.getElementById('main');
+const shell = createShell({ root: document.body, onNavigate: ({destination}) => {
+  if (messageWorkspace && location.hash===destination) route(); else location.hash=destination;
+} });
+let messageWorkspace,companyBinding,managementApplication,managementOutcomeHost;
+let injectedContext, contextEpoch=0, routeEpoch=0, contextReadAbort=new AbortController();
+let personalIndexHost, attentionIndex, attentionHost;
+let ticketView, ticketSidebar, ticketDetail;
+let attentionCounts={requests:null,unreadAlerts:null};
+// Separate released company follow-on; uncalled at ordinary startup.
+function configureCompanyManagement(options) {
+  if(options.application&&managementApplication&&options.application!==managementApplication)throw Error('Cannot replace the app-owned outcome ledger');
+  managementApplication ||= options.application || createManagementApplication({request:options.request,state:options.state});
+  if(options.request&&!managementApplication.acceptsRequest(options.request))throw Error('Cannot replace the trusted credential request');
+  if(options.state&&options.state!==managementApplication.state)throw Error('App-owned state must survive binding replacement');
+  companyBinding?.roleCreate?.setContext(null);companyBinding?.roleCreate?.setVisible(false);
+  companyBinding?.dispose();companyBinding?.projects?.dispose();companyBinding?.projectsHost?.remove();companyBinding?.projectsSidebar?.remove();
+  shell.setViewAvailable('projects',false);
+  let binding;
+  binding=managementApplication.bind({...options,selectorHost:shell.companyHost,
+    onContext:company=>{
+      setInjectedContext(null);
+      if(!company)return;
+      const scope=binding.scope({kind:'management',id:'state'});
+      void scope.read('state',contextReadAbort.signal).then(state=>{
+        if(companyBinding!==binding||!binding.isCurrent(scope.origin))return;
+        S=state;setInjectedContext(company);binding.attachSelector();
+      }).catch(error=>{if(companyBinding===binding&&binding.isCurrent(scope.origin))options.onError?.(error);});
+    }});
+  companyBinding=binding;binding.application=managementApplication;
+  binding.createRoleHint=options.createRoleHint===true;
+  if(binding.createRoleHint){
+    managementApplication.roleCreateHost ||= el('section',{hidden:true,class:'role-create-view'});
+    managementApplication.roleCreate ||= mountRoleCreate({host:managementApplication.roleCreateHost,
+      scope:(destination,options)=>companyBinding.scope(destination,options),
+      recoverySource:managementApplication.recovery,observations:managementApplication.tools.observations,
+      canShow:()=>companyBinding?.createRoleHint===true});
+    binding.roleCreate=managementApplication.roleCreate;binding.roleCreateHost=managementApplication.roleCreateHost;
+  }
+
+  if(!managementOutcomeHost){managementOutcomeHost=el('section',{class:'management-outcomes'});shell.viewHost.parentElement.append(managementOutcomeHost);}
+  managementApplication.mountOutcomes(managementOutcomeHost);
+  if(options.readPaths.includes('projects')) {
+    binding.projectsHost=el('section',{hidden:true});binding.projectsSidebar=el('section');
+    binding.projects=mountProjects({host:binding.projectsHost,sidebarHost:binding.projectsSidebar,
+      scope:(destination,options)=>binding.scope(destination,options),recoverySource:managementApplication.recovery,observations:managementApplication.tools.observations});
+    shell.setViewAvailable('projects',true);
+  }
+  return binding;
+}
+function managementCalls(destination) {
+  if(!companyBinding)return {api,tool};
+  const scope=companyBinding.scope(destination);
+  return {api:path=>scope.read(path,contextReadAbort.signal),tool:scope.tool,origin:scope.origin};
+}
+
+// D36: only an explicitly injected identity/transport may use these hooks.
+function configureAttentionIndex(options) {
+  if(injectedContext&&options.context?.id!==injectedContext.id)throw new Error('Attention context must match injected company');
+  attentionIndex?.dispose();attentionHost?.remove();attentionCounts={requests:null,unreadAlerts:null};
+  attentionHost=el('section',{hidden:true});shell.viewHost.append(attentionHost);
+  let binding;
+  binding=createAttentionBinding({...options,host:attentionHost,context:{...options.context,activationEpoch:contextEpoch},
+    onCounts:counts=>{if(binding&&attentionIndex===binding){attentionCounts=counts;renderSide();options.onCounts?.(counts);}},
+    isCurrent:origin=>attentionIndex===binding&&injectedContext?.id===origin?.id&&origin.activationEpoch===contextEpoch
+  });
+  const dispose=binding.dispose;
+  binding.dispose=()=>{dispose();if(attentionIndex===binding){attentionIndex=null;attentionCounts={requests:null,unreadAlerts:null};renderSide();}};
+  attentionIndex=binding;
+  if(injectedContext?.id===options.context?.id)void binding.resumeCounts();
+  renderSide();return binding;
+}
+/** Synchronous presentation invalidation. Origin draft/outcome stores are never cleared. */
+function setInjectedContext(next) {
+  if(next!=null&&(typeof next.id!=='string'||!next.id))throw new Error('Valid explicit company required');
+  invalidateKb();
+  injectedContext=null;contextEpoch++;routeEpoch++;contextReadAbort.abort();contextReadAbort=new AbortController();clearInterval(viewTimer);
+  personalConversationIndex?.suspend();attentionIndex?.suspend();companyBinding?.projects?.setContext(null);companyBinding?.roleCreate?.setContext(null);
+  ticketView?.suspend();ticketSidebar?.replaceChildren();ticketDetail?.replaceChildren();
+  shell.viewHost.hidden=true;
+  messageWorkspace?.setContext(null);attentionIndex?.setContext(null);
+  // Epoch invalidation precedes native close: queued close handlers cannot restore old focus, including ABA.
+  personDetails?.dialog.close();modelDialog?.close();
+  for(const dialog of document.querySelectorAll('dialog.ticket-editor[open],dialog.code-ref-dialog[open]')){dialog.close();dialog.remove();}
+  closeWait();closeMenu();
+  shell.clearContext();main.replaceChildren();main.hidden=false;
+  attentionHost && (attentionHost.hidden=true);
+  const neutral=el('p',{class:'empty',tabindex:-1},'No company selected');
+  shell.viewHost.replaceChildren(neutral);
+  messageWorkspace?.setVisible(false);shell.viewHost.hidden=false;
+  neutral.focus();
+  if(next==null)return;
+  const company=Object.freeze({...next});
+  // Counts may emit synchronously; keep presentation unavailable until hosts are reattached.
+  personalConversationIndex?.setContext(company);companyBinding?.projects?.setContext(company);companyBinding?.roleCreate?.setContext(company);
+  attentionIndex?.setContext(Object.freeze({...company,activationEpoch:contextEpoch}));messageWorkspace?.setContext(company);
+  // Explicit injected company only; no ordinary-startup identity is inferred.
+  ticketView?.setContext(Object.freeze({...company,companyId:company.id}));
+  if(ticketView && parts()[0]==='tickets') {
+    const restored=ticketView.snapshot();
+    history.replaceState(null,'',`#/tickets/${restored.ticketId || ''}${restored.includeClosed?'/all':''}`);
+  }
+  shell.viewHost.replaceChildren(main,...(attentionHost?[attentionHost]:[]),...(companyBinding?.projectsHost?[companyBinding.projectsHost]:[]),...(companyBinding?.roleCreateHost?[companyBinding.roleCreateHost]:[]));
+  shell.setSidebar('team',teamContext);
+  if(personalIndexHost)shell.setSidebar('conversations',personalIndexHost);
+  if(companyBinding?.projectsSidebar)shell.setSidebar('projects',companyBinding.projectsSidebar);
+  injectedContext=company;
+  void attentionIndex?.resumeCounts();
+  return route();
+}
+// Explicit caller injection only (D-36). Ordinary single-home startup is unchanged.
+function renderTranscriptMessage(item, destination, response = {}) {
+  return el('div', { class: 'msg' }, el('div', { class: 'who' }, item.author || item.kind),
+    el('div', { class: 'text' }, destination.view === 'session' ? linkify(item.text ?? '') : richText(item.body ?? '', response.ticket_refs)));
+}
+// Optional explicit adapter installation only (D36); never called at ordinary startup.
+function configureTickets({context,api,tool,reportOutcome}) {
+  if(typeof context?.companyId!=='string'||!context.companyId ||
+      [api,tool,reportOutcome].some(value=>typeof value!=='function'))throw new Error('Explicit ticket context and bound adapters required');
+  if(injectedContext && injectedContext.id!==context.companyId)throw new Error('Ticket context must match injected company');
+  ticketView?.dispose();
+  ticketSidebar=el('div',{});ticketDetail=el('div',{class:'detail'});
+  const view=createTicketsView({sidebarHost:ticketSidebar,detailHost:ticketDetail,context,api,tool,reportOutcome,
+    onNavigate:({ticketId,includeClosed},origin)=>{
+      if(ticketView!==view || injectedContext===null || (injectedContext && injectedContext.id!==origin.companyId))return;
+      const hash=`#/tickets/${ticketId || ''}${includeClosed?'/all':''}`;
+      if(location.hash!==hash)location.hash=hash;
+      shell.closeDrawer();
+    }});
+  ticketView=view;view.suspend();
+  if(injectedContext!==null && parts()[0]==='tickets')void route();
+  return view;
+}
+function configureMessageWorkspace(options) {
+  if(typeof options.company?.id!=='string'||!options.company.id)throw new Error('Valid initial company required; defer installation');
+  messageWorkspace?.dispose();
+  messageWorkspace = installMessageWorkspace({shell,renderMessage:renderTranscriptMessage,...options});
+  return messageWorkspace;
+}
+let personalConversationIndex;
+function configurePersonalConversationIndex({ context, adapter, openConversation }) {
+  personalConversationIndex?.dispose();
+  personalConversationIndex = installPersonalConversations({ shell, context, adapter,
+    openConversation: (destination,origin) => {
+      const result=openConversation(destination,origin);
+      if (result!==false) shell.closeDrawer();
+      return result;
+    } });
+  personalIndexHost=shell.sidebarHost.querySelector('.personal-conversations').parentElement;
+  if (parts()[0] !== 'conversations') personalConversationIndex.suspend();
+  return personalConversationIndex;
+}
+
+shell.viewHost.append(main);
+const teamContext = el('div', {class:'team-context'});
+const peopleSearch = el('input', {class:'team-search', type:'search', placeholder:'Find a person…', 'aria-label':'Find a person', oninput: filterPeople});
+const team = el('div', {id:'team'});
+team.addEventListener('click',e=>{
+  const link=e.target.closest('.person-name');
+  // A closed pane must reopen even when the selected person's URL did not change.
+  if (messageWorkspace && link?.hash===location.hash) { e.preventDefault(); route(); }
+});
+const limits = el('div', {id:'limits'});
+const hoststate = el('div', {id:'hoststate'});
+teamContext.append(peopleSearch, hoststate, team, limits);
+shell.setSidebar('team',teamContext);
+// Company registry/project ownership is not inferred by this current-home renderer.
+// The approved T-88/T-92 adapter mounts into shell.companyHost/projectHost.
+let personDetails = null;
+function filterPeople() {
+  const query = peopleSearch.value.trim().toLowerCase();
+  for (const row of team.querySelectorAll('.person')) row.hidden = !!query && !row.dataset.search.includes(query);
+}
+
 const STATE_LABEL = { retired: 'finished', held: 'waiting for limit', working: 'working', queued: 'starting', needs_input: 'needs input', stopped: 'stopped', sleeping: 'asleep', failed: 'failed', human: 'human', paused: 'paused', pausing: 'pausing' };
 const STATE_HELP = { retired: 'Retired worker: a direct message, human or manager mention, or follow-up assignment starts a fresh session', paused: 'Paused by a person: nothing of theirs runs and notices wait until they are resumed', pausing: 'Paused: finishing the turn in progress, then waits until resumed', held: 'Paused: its account reached a usage limit. Resumes by itself when the limit resets', working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
 function ago(at) { if (!at) return ''; const m = Math.round((Date.now() - Date.parse(at)) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; }
@@ -459,9 +646,9 @@ function sideChat(r) {
     if (asked !== request || route !== location.hash || !msgs.isConnected) return;
     // The request itself is first only while the bounded window still includes it.
     const rest = c.total_messages > c.messages.length ? c.messages : c.messages.slice(1);
-    const next = JSON.stringify(rest);
+    const next = JSON.stringify([rest, c.ticket_refs || {}]);
     if (next === snapshot) return; snapshot = next;
-    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, richText(m.body)))));
+    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, richText(m.body, c.ticket_refs)))));
     if (!rest.length) msgs.append(el('div', { class: 'muted' }, 'No questions yet.'));
   };
   const draftKey = 'conv:' + r.side_chat;
@@ -520,43 +707,66 @@ const sendsOnEnter = e => e.key === 'Enter' && !e.shiftKey && !e.isComposing && 
 
 function renderSide() {
   const [section, id] = parts();
-  document.getElementById('whoami').textContent = 'signed in as @' + S.me;
-  document.getElementById('hoststate').replaceChildren(S.host === false ? el('div', { class: 'offline', title: 'This page only shows and records. Agents run when the host process is running: start the harness with `harness serve`.' },
-    el('strong', {}, 'Agents are not running. '), `Messages are recorded${S.waiting_on_host ? `; ${S.waiting_on_host} waiting to be delivered` : ''}. Start the harness with `, el('code', {}, 'harness serve'), '.') : '');
-  if (S.host && S.can_restart) document.getElementById('hoststate').append(el('button', { onclick: async () => {
-    try {
-      const plan = await tool('host_restart', { dry_run: true });
-      const list = plan.interrupted.map(s => 'S-' + s.id + ' @' + s.handle).join(', ') || 'none';
-      if (!confirm('Restart the host? Active turns: ' + list + '. Queued sessions: ' + plan.queued.length + '. Active work will resume.')) return;
-      await tool('host_restart', { dry_run: false });
-    } catch (e) { alert(e.message); }
-  } }, 'Restart host'));
-  const link = (hash, label, extra) => el('a', { href: '#/' + hash, class: section === hash ? 'on' : '' }, label, extra);
-  document.getElementById('nav').replaceChildren(...[
-    link('inbox', 'Inbox', S.unread ? el('span', { class: 'badge' }, S.unread) : null), link('conversations', 'Conversations'),
-    S.decisions.length ? link('decisions', el('span', { class: 'ask' }, S.decisions.some(d => d.kind === 'assistance') ? 'Needs you' : 'Decisions needed'), el('span', { class: 'badge', style: 'background:var(--warn);color:#fff' }, S.decisions.length)) : null,
-    link('tickets', 'Tickets'), link('kb', 'Knowledge base'), link('roles', 'Roles'), link('accounts', 'Accounts'),
-    link('stoppages', 'Stoppages', S.stopped ? el('span', { class: 'badge', style: 'background:var(--warn);color:#fff', title: 'Blocked tickets and agents silent after a nudge' }, S.stopped) : null)].filter(Boolean));
+  if (injectedContext===null) {
+    shell.identity.textContent = '';
+    shell.update({view:'none',title:'Select company',attentionCount:null,unreadCount:null,unreadAlerts:null});
+    return;
+  }
+  shell.identity.textContent = '@' + S.me;
+  shell.update({ view: section==='create-role'?'roles':section || 'team', title: {team:'Messages',conversations:'Messages',kb:'Find',decisions:'Attention',projects:'Projects','create-role':'Create role'}[section] || section,
+    destination: location.hash, attentionCount: injectedContext!==undefined ? attentionCounts.requests : S.decisions.length, unreadCount: injectedContext!==undefined ? null : S.unread, unreadAlerts: injectedContext!==undefined ? attentionCounts.unreadAlerts : S.unread });
+  hoststate.replaceChildren(S.host==null?el('div',{class:'muted'},'Host state unavailable.'):S.host === false ? el('div', {class:'offline'}, el('strong',{},'Agents are not running. '),'Messages are recorded; waiting for the host.') : '');
+  if (injectedContext===undefined && S.host && S.can_restart) {
+    const restartEpoch=contextEpoch;
+    const currentRestart=()=>injectedContext===undefined && contextEpoch===restartEpoch;
+    hoststate.append(el('button', {onclick:async()=>{
+      if(!currentRestart())return;
+      try {
+        const plan=await tool('host_restart',{dry_run:true});
+        if(!currentRestart())return;
+        const list=plan.interrupted.map(s=>'S-'+s.id+' @'+s.handle).join(', ')||'none';
+        if(!confirm('Restart the host? Active turns: '+list+'. Queued sessions: '+plan.queued.length+'. Active work will resume.'))return;
+        if(!currentRestart())return;
+        await tool('host_restart',{dry_run:false});
+      } catch(error) {if(currentRestart())alert(error.message);}
+    }},'Restart host'));
+  }
   document.getElementById('limits').replaceChildren(el('a', { href: '#/accounts' }, el('h2', { style: 'margin:4px 0 0' }, 'Usage limits'),
-    S.accounts.map(a => [el('div', { class: 'acct' }, el('span', {}, a.name), el('span', { class: 'muted', style: 'font-weight:400' }, a.provider)),
+    Array.isArray(S.accounts)?S.accounts.map(a => [el('div', { class: 'acct' }, el('span', {}, a.name), el('span', { class: 'muted', style: 'font-weight:400' }, a.provider)),
       a.paused_until ? el('div', { class: 'err', style: 'font-size:12px;margin:2px 0', title: a.paused_reason || '' }, `Paused until ${new Date(a.paused_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}: ${a.paused_reason || 'usage limit reached'}`) : null,
-      a.ok === null ? el('div', { class: 'muted', style: 'font-size:12px' }, 'not checked yet') : a.ok ? (a.windows.length ? a.windows.map(meter) : el('div', { class: 'muted', style: 'font-size:12px' }, 'no plan limits')) : el('div', { class: 'err', style: 'font-size:12px;margin:0' }, a.error || 'unavailable')])));
-  document.getElementById('team').replaceChildren(...teamTree(section === 'team' ? id : null));
+      a.ok === null ? el('div', { class: 'muted', style: 'font-size:12px' }, 'not checked yet') : a.ok ? (a.windows.length ? a.windows.map(meter) : el('div', { class: 'muted', style: 'font-size:12px' }, 'no plan limits')) : el('div', { class: 'err', style: 'font-size:12px;margin:0' }, a.error || 'unavailable')]):el('div',{class:'muted'},'Account usage unavailable.')));
+  const focused = team.contains(document.activeElement) ? document.activeElement : null;
+  const focusedHandle = focused?.closest('.person')?.dataset.handle;
+  const focusedClass = ['person-name','row-info','row-ref','more','wait'].find(c=>focused?.classList.contains(c));
+  const scroll = team.scrollTop;
+  team.replaceChildren(...teamTree(section === 'team' ? id : null));
+  team.scrollTop = scroll;
+  filterPeople();
+  if (focusedHandle && focusedClass) [...team.querySelectorAll('.person')].find(n=>n.dataset.handle===focusedHandle)?.querySelector('.'+focusedClass)?.focus({preventScroll:true});
   refreshWait();
+  refreshPersonDetails();
 }
 /** The team list as the position tree (same walk as org_chart): each person under the position above theirs.
  *  Worker pools get a heading with their live workers beneath; someone in several positions appears in each;
  *  people without a seat are grouped at the end. */
 function teamTree(selected) {
-  const pad = depth => `padding-left:${16 + depth * 16}px`;
-  const person = (p, depth, label) => el('a', { class: 'person' + (p.kind === 'agent' ? ' agent' : '') + (selected === p.handle ? ' on' : ''), href: '#/team/' + p.handle, style: pad(depth), title: STATE_HELP[p.state] + (p.kind === 'agent' && p.since ? ' · last active ' + ago(p.since) : '') + (waits(p) ? ' · ' + waitSummary(p) : '') },
-    waits(p) ? waitIcon(p, 16 + depth * 16 - 15) : null,
-    p.kind === 'agent' ? modelIcon(p.model, p.state) : el('span', { class: 'dot ' + p.state }),
-    el('span', {}, tickRefsIn((p.display || p.name) + (p.handle === S.me ? ' (you)' : '')),
-      el('div', { class: 'sub' }, p.state === 'needs_input' ? el('span', { class: 'ask' }, 'needs input · ') : null,
-        p.status === 'paused' ? el('span', { class: 'pausedtag' }, STATE_LABEL[p.state] + ' · ') : null,
-        p.status === 'retired' ? ['last active ', p.since ? ago(p.since) : 'unknown', ' · '] : null, label || (p.ticket ? null : 'worker'), label && p.ticket ? ' · ' : null, p.ticket ? ticketRef(p.ticket, p.ticket_label, p.ticket_title, true) : null)),
-    p.kind === 'agent' && p.handle !== S.me && p.status !== 'retired' ? moreButton(p) : null);
+  const pad = depth => `--depth:${Math.min(depth, 3)}`;
+  const person = (p, depth, label) => {
+    const fullName = p.display || p.name || p.handle;
+    // Legacy generated worker labels repeat their ticket reference; custom names stay literal.
+    const generated = !p.name_custom && /^.+? · T-\d+ (.+?)( \(#\d+\))?$/.exec(fullName);
+    const name = generated ? generated[1] + (generated[2] || '') : fullName;
+    const status = ['needs_input','failed','paused','pausing','held'].includes(p.state) ? STATE_LABEL[p.state] : '';
+    return el('div', {class:'person' + (p.kind === 'agent' ? ' agent' : '') + (selected === p.handle ? ' on' : ''), style:pad(depth),
+      'data-handle':p.handle, 'data-search':[name,p.display,p.handle,label,p.ticket,p.ticket_label].filter(Boolean).join(' ').toLowerCase()},
+      p.kind === 'agent' ? modelIcon(p.model,p.state) : el('span',{class:'dot '+p.state, role:'img','aria-label':STATE_LABEL[p.state] || p.state}),
+      el('a', {class:'person-name', href:'#/team/'+p.handle, title:name+' · @'+p.handle},name,p.handle === S.me ? ' (you)' : ''),
+      status ? el('span',{class:'row-state '+p.state},status) : null,
+      p.ticket ? el('a',{class:'row-ref',href:'#/tickets/'+p.ticket,title:[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')},p.ticket) : null,
+      waits(p) ? waitIcon(p,0) : null,
+      el('button',{class:'row-info',type:'button','aria-label':'Details for @'+p.handle, onclick:e=>openPersonDetails(p.handle,e.currentTarget)},'ⓘ'),
+      p.kind === 'agent' && p.handle !== S.me && p.status !== 'retired' ? moreButton(p) : null);
+  };
   const heading = (pos, depth, vacant) => el('a', { class: 'orgpos' + (vacant ? ' vacant' : ''), href: '#/roles/' + pos.slug, style: pad(depth), title: pos.kind === 'worker' ? 'Worker pool: temporary workers are spawned into it per ticket' : 'Vacant position' },
     pos.title + (pos.kind === 'worker' ? ' pool' : '') + (vacant ? ' · vacant' : ''));
   const active = S.staff.filter(s => s.status !== 'retired');
@@ -583,6 +793,56 @@ function teamTree(selected) {
   }
   return out;
 }
+function personDetailContent(p) {
+  const pair = (name,value) => [el('dt',{},name),el('dd',{},value || 'Unknown')];
+  return el('dl',{},pair('Handle','@'+p.handle),pair('Name',p.name || p.display),
+    pair('Position',(p.positions || []).map(x=>x.title).join(', ')),
+    pair('State',(STATE_LABEL[p.state] || p.state) + ' · ' + (STATE_HELP[p.state] || 'Status not reported')),
+    pair('Model',p.model?.name ? p.model.name + (p.model.source === 'default' ? ' (default for next session)' : '') : 'Not reported'),
+    pair('Task',p.ticket ? el('a',{href:'#/tickets/'+p.ticket},[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')) : 'No current task'),
+    pair('Last active',p.since ? ago(p.since) : 'Unknown'),pair('Waiting',waitSummary(p) || 'No recorded wait'));
+}
+function refreshPersonDetails() {
+  if (!personDetails) return;
+  const p = S.staff.find(p=>p.handle === personDetails.handle);
+  if (!p) { personDetails.dialog.close(); return; }
+  // Content only: polling never replaces the focused Close button.
+  const signature=JSON.stringify([p.name,p.display,p.positions,p.state,p.model,p.ticket,p.ticket_label,p.ticket_title,ago(p.since),p.waiting,p.rest]);
+  if (personDetails.signature===signature) return;
+  personDetails.signature=signature;
+  const active=personDetails.content.contains(document.activeElement) ? document.activeElement : null;
+  const href=active?.getAttribute('href');
+  personDetails.content.replaceChildren(personDetailContent(p));
+  if (active) ([...personDetails.content.querySelectorAll('a[href]')].find(a=>a.getAttribute('href')===href) || personDetails.dialog.querySelector('button'))?.focus();
+}
+function openPersonDetails(handle,trigger) {
+  personDetails?.dialog.close();
+  const epochAtOpen=contextEpoch;
+  const content=el('div'), dialog=el('dialog',{class:'person-details','aria-labelledby':'person-detail-title',tabindex:-1});
+  const close=el('button',{type:'button',onclick:()=>dialog.close()},'Close');
+  dialog.append(el('header',{},el('strong',{id:'person-detail-title'},'Person details'),close),content);
+  const cycle = e => {
+    if (!dialog.open || e.key !== 'Tab') return;
+    const targets=[...dialog.querySelectorAll('a[href],button,input,select,textarea,[tabindex="0"]')]
+      .filter(n=>!n.disabled && !n.closest('[hidden]') && n.getClientRects().length);
+    const first=targets[0], last=targets.at(-1), active=document.activeElement;
+    if (!first) { e.preventDefault(); dialog.focus(); }
+    else if (!dialog.contains(active) || e.shiftKey && active===first) { e.preventDefault(); (e.shiftKey?last:first).focus(); }
+    else if (!e.shiftKey && active===last) { e.preventDefault(); first.focus(); }
+  };
+  document.addEventListener('keydown',cycle,true);
+  const closed=()=>{
+    document.removeEventListener('keydown',cycle,true);
+    dialog.remove(); if (personDetails?.dialog === dialog) personDetails=null;
+    if (epochAtOpen!==contextEpoch) return;
+    const row=[...team.querySelectorAll('.person')].find(n=>n.dataset.handle===handle);
+    (trigger.isConnected ? trigger : row?.querySelector('.row-info'))?.focus();
+  };
+  dialog.addEventListener('close',closed,{once:true}); document.body.append(dialog);
+  personDetails={handle,content,dialog}; refreshPersonDetails(); dialog.showModal(); close.focus();
+}
+addEventListener('hashchange',()=>personDetails?.dialog.close());
+
 // T-58: shared stroke weight and currentColor keep the model marks consistent with either theme.
 function modelIcon(model, state) {
   const name = model?.name, runtime = model?.runtime;
@@ -713,17 +973,44 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && menuFor) c
 addEventListener('hashchange', closeMenu);
 addEventListener('resize', closeMenu);
 document.getElementById('side')?.addEventListener('scroll', closeMenu);
-async function refresh() { S = await api('state'); renderSide(); }
+async function refresh() { if(injectedContext===null)return;const state=await api('state');S=state;renderSide(); }
 
 async function route() {
-  kbEpoch++;
-  kbActive?.dispose(); kbActive = null;
-  const kbRenderEpoch = kbEpoch;
+  const epoch=contextEpoch,sequence=++routeEpoch;
+  invalidateKb();
+  const kbRenderEpoch=kbEpoch;
+  if(injectedContext===null)return;
   if (modelDialog && location.hash !== modelDialogHash) modelDialog.close();
   clearInterval(viewTimer);
   const [section, id, tab] = parts();
+  if(section!=='tickets')ticketView?.suspend();
+  if (personalConversationIndex) {
+    if (section === 'conversations') personalConversationIndex.resume(); else personalConversationIndex.suspend();
+  }
   renderSide();
+  companyBinding?.projects?.setVisible(section==='projects');
+  companyBinding?.roleCreate?.setVisible(section==='create-role');
+  if(section==='projects'&&companyBinding?.projects)main.hidden=true;
+  else if(main.hidden)main.hidden=false;
+  if(attentionIndex){
+    const active=section==='decisions';attentionHost.hidden=!active;main.hidden=active;
+    if(active){personalConversationIndex?.suspend();messageWorkspace?.setVisible(false);attentionIndex.resume();return;}
+    attentionIndex.suspend();
+  }
   try {
+    if(section==='create-role'){
+      if(!companyBinding?.roleCreate||!companyBinding.createRoleHint)throw Error('Role creation unavailable');
+      messageWorkspace?.setVisible(false);main.hidden=true;return;
+    }
+    if(section==='projects'&&companyBinding?.projects){messageWorkspace?.setVisible(false);main.hidden=true;return;}
+    if (messageWorkspace) {
+      const messages = section === 'team' && (!tab || tab === 'chat') || section === 'conversations' && id !== 'new';
+      messageWorkspace.setVisible(messages);
+      if (messages) {
+        if (id) messageWorkspace.openDestination(section === 'team' ? {kind:'worker',id,view:'chat'} : {kind:'conversation',id});
+        return;
+      }
+    }
     if (section === 'team' && id) await viewStaff(id, tab);
     else if (section === 'conversations') await viewConversations(id);
     else if (section === 'tickets') await viewTickets(id);
@@ -736,7 +1023,7 @@ async function route() {
     else if (section === 'stoppages') await viewStoppages();
     // the landing view replaces the bare entry rather than adding one, so Back from it leaves the app instead of bouncing here again
     else location.replace('#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me));
-  } catch (e) { if (section === 'kb' && kbRenderEpoch !== kbEpoch) return; main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
+  } catch (e) { if(epoch===contextEpoch&&sequence===routeEpoch&&(section!=='kb'||kbRenderEpoch===kbEpoch))main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
 }
 
 // ── transcript pane shared by DMs and conversations ──
@@ -754,12 +1041,12 @@ function chatPane(convId, send, draftKey, onConv) {
     if (asked !== request || destination !== (draft.convId || convId) || route !== location.hash || !node.isConnected) return;
     if (onConv) onConv(c); // membership of the conversation actually shown and sent to
     // The API returns at most 200 messages: equal lengths can contain newer posts.
-    const next = JSON.stringify(c.messages);
+    const next = JSON.stringify([c.messages, c.ticket_refs || {}]);
     if (next === snapshot) return;
     const atBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 60 || !snapshot;
     snapshot = next;
     msgs.replaceChildren(...c.messages.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') },
-      el('div', { class: 'who' }, el('a', { href: hrefFor(m.author) }, m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, richText(m.body)))));
+      el('div', { class: 'who' }, el('a', { href: hrefFor(m.author) }, m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, richText(m.body, c.ticket_refs)))));
     if (atBottom) msgs.scrollTop = msgs.scrollHeight;
   }
   async function submit() {
@@ -780,12 +1067,14 @@ let modelDialog = null, modelDialogHash = '';
 const pendingModelCommits = new Set();
 async function openModelDialog(d) {
   if (modelDialog) return;
+  const epochAtOpen=contextEpoch;
   const origin = document.activeElement;
   let session = d.active, busy = false, committed = false;
   if (!session) return;
   const dialog = el('dialog', { class: 'model-dialog', 'aria-labelledby': 'model-dialog-title' });
   modelDialog = dialog; modelDialogHash = location.hash;
   const openedAt = location.hash;
+  const dialogCurrent = () => dialog.open && epochAtOpen === contextEpoch && location.hash === openedAt;
   const status = el('p', { role: 'status', 'aria-live': 'polite' }, 'Loading available models…');
   const content = el('div');
   const cancel = el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel');
@@ -794,12 +1083,12 @@ async function openModelDialog(d) {
   dialog.append(el('h1', { id: 'model-dialog-title' }, 'Change model for @' + d.handle),
     description, content, status, el('div', { class: 'actions' }, cancel, commit));
   dialog.addEventListener('cancel', e => { if (busy) e.preventDefault(); });
-  dialog.addEventListener('close', () => { dialog.remove(); if (modelDialog === dialog) modelDialog = null; if (origin?.isConnected) origin.focus(); });
+  dialog.addEventListener('close', () => { dialog.remove(); if (modelDialog === dialog) modelDialog = null; if (epochAtOpen === contextEpoch && origin?.isConnected) origin.focus(); });
   document.body.append(dialog); dialog.showModal();
   try {
     // The header's closure predates prior actions. Re-read lifecycle state each time the picker opens.
     const fresh = await api('staff/' + encodeURIComponent(d.handle));
-    if (!dialog.open) return;
+    if (!dialogCurrent()) return;
     session = fresh.active;
     if (!session) { status.textContent = 'This agent no longer has a live session. Close and refresh its details.'; cancel.textContent = 'Close'; return; }
     description.textContent = `Current session ${session.session}: ${session.model || 'model unreported'} (${session.provider}${session.account ? ', ' + session.account : ''}). Agent identity is retained. Settings control future session defaults.`;
@@ -814,7 +1103,7 @@ async function openModelDialog(d) {
       cancel.textContent = 'Close'; return;
     }
     const data = await api('model-options');
-    if (!dialog.open) return;
+    if (!dialogCurrent()) return;
     let selected = null;
     const account = el('select', { id: 'switch-account', 'aria-label': 'Target account' });
     const chosen = el('p');
@@ -826,7 +1115,7 @@ async function openModelDialog(d) {
     const edited = () => { if (busy || committed) return; status.className = ''; status.textContent = 'Selection is not applied until you choose Commit.'; ready(); };
     account.addEventListener('change', edited); swap.addEventListener('change', edited); handover.addEventListener('change', edited);
     commit.onclick = async () => {
-      if (!dialog.open || location.hash !== openedAt || busy || committed || pendingModelCommits.has(commitKey) || !selected || !account.value) return;
+      if (!dialogCurrent() || busy || committed || pendingModelCommits.has(commitKey) || !selected || !account.value) return;
       // Capture the complete draft before any asynchronous validation or request.
       const name = handover.checked ? 'session_handover' : 'session_switch';
       const target = { session: session.session, model: selected.id, account: account.value };
@@ -836,7 +1125,7 @@ async function openModelDialog(d) {
       try {
         status.className = ''; status.textContent = 'Submitting…';
         const [current, catalogue] = await Promise.all([api('staff/' + encodeURIComponent(d.handle)), api('model-options')]);
-        if (!dialog.open || location.hash !== openedAt) return;
+        if (!dialogCurrent()) return;
         const pending = current.sessions.find(s => s.id === target.session)?.switching;
         if (current.active?.session !== target.session || pending?.pending || pending?.handover)
           throw Error('This session changed or already has a pending request. Close and reopen the dialog.');
@@ -844,10 +1133,10 @@ async function openModelDialog(d) {
           throw Error('This model/account choice is no longer reported as available. Choose another target or reopen the dialog.');
         const result = await tool(name, target);
         committed = true;
-        if (dialog.open) { status.textContent = String(result); cancel.textContent = 'Close'; }
+        if (dialogCurrent()) { status.textContent = String(result); cancel.textContent = 'Close'; }
         // Acknowledgement means queued, not activated. Polling never replays a request.
       } catch (e) {
-        if (dialog.open) { status.className = 'err'; status.textContent = e.message; }
+        if (dialogCurrent()) { status.className = 'err'; status.textContent = e.message; }
       } finally {
         busy = false; pendingModelCommits.delete(commitKey); cancel.disabled = false;
         if (!committed) content.querySelectorAll('button, input, select').forEach(e => e.disabled = false);
@@ -870,7 +1159,7 @@ async function openModelDialog(d) {
       el('p', {}, 'Direct swap: keeps this session and applies at the next turn, after any turn in progress. Same runtime resumes its context; across runtimes, visible history is translated and reasoning stays behind. The new model may incur a full context read.'),
       el('p', {}, 'Hand over: asks this agent to write a brief, then starts a fresh session of the same agent and home. The brief and waiting prompt carry over; the earlier record remains available for detail. Full context is not replayed.'), actions);
     status.textContent = data.models.length ? 'Select a model and action, then choose Commit.' : 'No model catalogues are available. Check Accounts for model availability.';
-  } catch (e) { if (dialog.open) { status.className = 'err'; status.textContent = e.message; } }
+  } catch (e) { if (dialogCurrent()) { status.className = 'err'; status.textContent = e.message; } }
 }
 
 function workerProgressLine(withHistory = false) {
@@ -903,6 +1192,7 @@ function workerProgressLine(withHistory = false) {
 }
 
 async function viewStaff(handle, tab) {
+  const {api,tool}=managementCalls({kind:'management',id:'staff:'+handle});
   const asked = location.hash, d = await api('staff/' + handle), agent = d.kind === 'agent';
   if (location.hash !== asked) return;   // navigated elsewhere while this loaded: the newer view owns the page (and the URL)
   const tabs = [['chat', 'Chat'], ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
@@ -917,7 +1207,7 @@ async function viewStaff(handle, tab) {
   const origin = location.hash;
   const top = el('div', { class: 'top' }, el('h1', { title: d.name !== d.display ? d.name : null }, linkify(d.display || d.name)),
     el('div', { class: 'meta' }, '@' + d.handle + ' · ' + (d.positions.map(p => p.title).join(', ') || 'no seat') + ' · ',
-      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('button', { class: 'pill model-action', disabled: !d.active, onclick: () => openModelDialog(d), title: d.active ? 'Change the model for this live session' : 'No live session. Change next-session defaults in Settings.' }, d.active ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`, d.active ? ' ▾' : '') : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
+      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('button', { class: 'pill model-action', disabled: !d.active, onclick: () => openModelDialog(d), title: d.active ? 'Change the model for this live session' : 'No live session. Change next-session defaults in Settings.' }, d.active && (d.active.started || d.active.model) ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`, d.active ? ' ▾' : '') : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
     el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label))));
   const body = el('div', { class: 'body' });
   const isCurrent = () => origin === location.hash && body.isConnected;
@@ -1012,7 +1302,7 @@ async function viewStaff(handle, tab) {
       const s = d.sessions.find(x => x.id === current);
       moveBox.hidden = !['running', 'idle', 'queued'].includes(s.status);
       if (moveBox.hidden) return;
-      const rt = await runtimePicker('', '', { account: s.account, account_source: 'as now', model: s.model, model_source: 'as now' });
+      const rt = await runtimePicker('', '', { account: s.account, account_source: 'as now', model: s.model, model_source: 'as now' }, [], api);
       const msg = el('div', { class: 'muted', style: 'margin-top:6px' });
       const go = (toolName, extra = {}) => async () => {
         try { msg.className = 'muted'; msg.textContent = String(await tool(toolName, { session: s.id, ...(rt.account.value ? { account: rt.account.value } : {}), ...(rt.modelValue ? { model: rt.modelValue } : {}), ...extra })); setTimeout(route, 3000); }
@@ -1062,7 +1352,7 @@ async function viewStaff(handle, tab) {
       agent ? [el('h2', {}, 'Standing prompt for the next turn'), el('div', { class: 'card' }, el('pre', {}, d.system_prompt))] : null].flat(Infinity).filter(Boolean));
   } else if (tab === 'settings') {
     const name = el('input', { value: d.name });
-    const { account, model, says } = await runtimePicker(d.account, d.model, { ...d.fallback, by_account: d.by_account });
+    const { account, model, says } = await runtimePicker(d.account, d.model, { ...d.fallback, by_account: d.by_account }, [], api);
     const live = d.active && d.active.started ? d.active : null;
     const persona = el('textarea', { value: d.persona || '', style: 'min-height:120px' }), expertise = el('input', { value: d.expertise.join(', '), placeholder: 'repos, subsystems, domains (comma separated)' });
     body.append(live ? el('div', { class: 'card', style: 'border-left:4px solid var(--good)' }, el('strong', {}, `Running now: ${live.model || 'model not reported yet'}`),
@@ -1077,13 +1367,16 @@ async function viewStaff(handle, tab) {
 
 // ── conversations ──
 async function viewConversations(id) {
-  const all = await api('conversations');
-  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: '#/conversations/new' }, el('button', { class: 'primary' }, 'New conversation'))),
-    all.map(c => el('a', { class: 'row' + (c.id === id ? ' on' : ''), href: '#/conversations/' + c.id }, c.title,
-      el('div', { class: 'sub' }, `${c.id}${c.kind === 'chat' ? '' : ' · ' + c.kind} · ${c.status} · ${c.messages} msgs · ${c.members.join(' ')}${c.tags.length ? ' · #' + c.tags.join(' #') : ''}`))),
-    all.length ? null : el('div', { class: 'empty' }, 'No conversations yet.'));
   const detail = el('div', { class: 'detail' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Conversations'), el('div', { class: 'meta' }, 'Every exchange between staff, human or agent, is recorded here.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Conversations'), el('div', { class: 'meta' }, 'Every exchange between staff, human or agent, is recorded here.')), el('div', { class: 'body flush' }, el('div', { class: 'split contextual' }, detail)));
+  if (!personalConversationIndex) {
+    const all = await api('conversations');
+    const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: '#/conversations/new' }, el('button', { class: 'primary' }, 'New conversation'))),
+      all.map(c => el('a', { class: 'row' + (c.id === id ? ' on' : ''), href: '#/conversations/' + c.id }, c.title,
+        el('div', { class: 'sub' }, `${c.id}${c.kind === 'chat' ? '' : ' · ' + c.kind} · ${c.status} · ${c.messages} msgs · ${c.members.join(' ')}${c.tags.length ? ' · #' + c.tags.join(' #') : ''}`))),
+      all.length ? null : el('div', { class: 'empty' }, 'No conversations yet.'));
+    shell.setSidebar('conversations',listEl);
+  }
   if (id === 'new') {
     const title = el('input'), agenda = el('textarea'), tags = el('input', { placeholder: 'comma separated' }), message = el('textarea');
     const boxes = S.staff.filter(s => s.handle !== S.me).map(s => [s.handle, el('input', { type: 'checkbox' })]);
@@ -1198,7 +1491,7 @@ function editCodeRef(t, r) {
   const fields = {}, error = el('div', { class: 'err', role: 'alert' });
   const specs = [['repo_url', 'Repository URL (HTTPS)'], ['local_path', 'Local checkout path'], ['branch', 'Branch / full ref'],
     ['base_ref', 'Landing / base ref'], ['pr_url', 'PR URL (HTTPS)'], ['title', 'Title']];
-  const dialog = el('dialog', { style: 'width:min(560px,calc(100vw - 32px));max-height:90vh;overflow:auto' });
+  const dialog = el('dialog', { class:'code-ref-dialog', style: 'width:min(560px,calc(100vw - 32px));max-height:90vh;overflow:auto' });
   const close = () => { dialog.close(); dialog.remove(); };
   const form = el('form', {}, el('h2', {}, `${r ? 'Edit' : 'Add'} code reference · ${t.ref}`),
     specs.map(([key, label]) => { fields[key] = el('input', { value: r?.[key] || '', style: 'width:100%' }); return field(label, fields[key]); }),
@@ -1300,12 +1593,23 @@ function renderTicket(t) {
 }
 
 async function viewTickets(id) {
+  if(ticketView) {
+    shell.setSidebar('tickets',ticketSidebar);main.replaceChildren(ticketDetail);
+    const saved=ticketView.snapshot();
+    const ticketId=id || saved.ticketId;
+    const includeClosed=parts()[2]==='all' || (!id && saved.includeClosed);
+    if(ticketId!==saved.ticketId || includeClosed!==saved.includeClosed) {
+      ticketView.suspend();await ticketView.navigate({ticketId,includeClosed});
+    }
+    await ticketView.resume();return;
+  }
   const all = parts()[2] === 'all', rows = await api('tickets' + (all ? '?all=1' : ''));
   const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('button', { onclick: () => editTicket() }, 'New ticket'), el('a', { href: `#/tickets/${id || ''}/${all ? '' : 'all'}` }, all ? 'Hide closed' : 'Show closed'), el('span', { class: 'muted', style: 'margin-left:auto;font-size:12px' }, `${rows.length} ${all ? 'tickets' : 'open'}`)),
     rows.map(t => ticketRow(t, t.ref === id, `#/tickets/${t.ref}${all ? '/all' : ''}`)),
     rows.length ? null : el('div', { class: 'empty' }, 'No open tickets.'));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Tickets'), el('div', { class: 'meta' }, 'Tasks, epics and issues. Where each one is at, at a glance.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Tickets'), el('div', { class: 'meta' }, 'Tasks, epics and issues. Where each one is at, at a glance.')), el('div', { class: 'body flush' }, el('div', { class: 'split contextual' }, detail)));
+  shell.setSidebar('tickets',listEl);
   if (!id) return detail.append(el('div', { class: 'muted' }, 'Pick a ticket.'));
   let seen = '';
   const load = async () => { const t = await api('ticket/' + id), j = JSON.stringify(t); if (j !== seen) { seen = j; detail.replaceChildren(renderTicket(t)); } };
@@ -1315,45 +1619,61 @@ async function viewTickets(id) {
 // ── knowledge base ──
 const kbState = { query: '', tags: [], types: [] };
 let kbActive = null, kbEpoch = 0;
+function invalidateKb(){kbEpoch++;kbActive?.node?.replaceChildren();kbActive?.dispose();kbActive=null;}
 async function viewKb(slug) {
-  const epoch = kbEpoch;
+  if(injectedContext!==undefined||companyBinding){
+    shell.setSidebar('kb',el('div',{class:'empty'},'Knowledge base unavailable for this company context'));
+    main.replaceChildren(el('div',{class:'empty'},'Knowledge base unavailable for this company context'));
+    return;
+  }
+  const epoch=contextEpoch,sequence=routeEpoch,kbRenderEpoch=kbEpoch;
+  const current=()=>injectedContext===undefined&&!companyBinding&&epoch===contextEpoch&&sequence===routeEpoch&&kbRenderEpoch===kbEpoch;
+  const kbTool=async(name,args)=>{
+    if(!current())throw Error('Obsolete knowledge context');
+    const value=await tool(name,args);
+    if(!current())throw Error('Obsolete knowledge context');
+    return value;
+  };
   const { createKnowledgeList } = await import('/knowledge-base.mjs');
-  if (epoch !== kbEpoch) return;
-  kbActive = createKnowledgeList({ el, tool, state: kbState, onChange: route, articleSlug: slug });
-  const listEl = kbActive.node;
-  const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Knowledge base'), el('div', { class: 'meta' }, 'Short tagged articles holding company and project state, in place of private agent memory.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  if(!current())return;
+  kbActive=createKnowledgeList({el,tool:kbTool,state:kbState,onChange:()=>{if(current())void route();},articleSlug:slug});
+  const listEl=kbActive.node;
+  const detail=el('div',{class:'detail',style:'padding:18px 24px'});
+  main.replaceChildren(el('div',{class:'top'},el('h1',{},'Knowledge base'),el('div',{class:'meta'},'Short tagged articles holding company and project state, in place of private agent memory.')),el('div',{class:'body flush'},el('div',{class:'split contextual'},detail)));
+  shell.setSidebar('kb',listEl);
   kbActive.start();
   const editor = (a) => {
     const title = el('input', { value: a ? a.title : '' }), tags = el('input', { value: a ? a.tags.join(', ') : '', placeholder: 'comma separated' });
     const bodyBox = el('textarea', { value: a ? a.body : '', style: 'min-height:320px;font-family:var(--mono);font-size:13px' }), note = el('input', { placeholder: 'What changed and why (one line)' });
     return el('div', { class: 'card' }, el('div', { class: 'grid2' }, field('Title', title), field('Tags', tags)), field('Body (markdown, kept short)', bodyBox), a ? field('Change note', note) : null,
       el('div', { class: 'actions' }, act(a ? 'Save new version' : 'Publish', async () => {
-        const r = await tool('kb_write', { slug: a ? a.slug : undefined, title: title.value, body: bodyBox.value, tags: list(tags.value), note: note.value || undefined });
+        if(!current())return '';
+        const r = await kbTool('kb_write', { slug: a ? a.slug : undefined, title: title.value, body: bodyBox.value, tags: list(tags.value), note: note.value || undefined });
+        if(!current())return '';
         location.hash = '#/kb/' + r.slug.slice(3); if (a) route(); return 'Saved';
       }), a ? el('a', { href: '#/kb/' + slug }, 'Cancel') : null));
   };
   if (slug === 'new') detail.append(editor(null));
   else if (slug) {
-    const editing = parts()[2] === 'edit', a = await tool('kb_read', { slug });
-    if (epoch !== kbEpoch) return;
+    const editing = parts()[2] === 'edit', a = await kbTool('kb_read', { slug });
+    if (!current()) return;
     if (editing) return detail.append(editor(a));
-    const history = await tool('kb_history', { slug });
-    if (epoch !== kbEpoch) return;
+    const history = await kbTool('kb_history', { slug });
+    if (!current()) return;
     detail.append(el('div', { class: 'card' }, el('h1', {}, a.title),
       el('div', { class: 'muted', style: 'margin:4px 0 12px' }, linkify(`${a.slug} · v${a.version} · ${a.updated_by} · ${when(a.updated_at)} · ${a.tags.map(t => '#' + t).join(' ')}${a.archived ? ' · archived' : ''}`)),
       el('pre', { style: 'font:14px/1.6 system-ui,sans-serif' }, linkify(a.body)),
       a.related.length ? el('div', { class: 'muted', style: 'margin-top:12px' }, 'Related: ', linkify(a.related.join('; '))) : null,
       el('div', { class: 'actions' }, el('a', { href: `#/kb/${slug}/edit` }, el('button', {}, 'Edit')),
-        act('Archive', async () => { if (!confirm('Archive this article? It stops appearing in search.')) return ''; await tool('kb_archive', { slug }); location.hash = '#/kb'; return 'Archived'; }, ''))),
+        act('Archive', async () => { if (!current() || !confirm('Archive this article? It stops appearing in search.')) return ''; await kbTool('kb_archive', { slug }); if(!current())return ''; location.hash = '#/kb'; return 'Archived'; }, ''))),
       el('h2', {}, 'History'), el('div', { class: 'card' }, history.map(v => el('div', {}, linkify(`v${v.version} · ${v.author} · ${when(v.created_at)}${v.note ? ' · ' + v.note : ''}`)))));
   } else detail.append(el('div', { class: 'muted' }, 'Pick an article, search, or write a new one.'));
 }
 
 // ── account + model picker: the account decides the runtime, and offers the models to choose from ──
 /** `fallback` says what leaving both on default comes to: { account, model, account_source, model_source }. */
-async function runtimePicker(accountName, modelName, fallback, suitableModels = [], roleSelection = false) {
-  const { accounts } = await api('accounts');
+async function runtimePicker(accountName, modelName, fallback, suitableModels = [], read = api, roleSelection = false) {
+  const { accounts } = await read('accounts');
   const runs = a => a ? (a.provider === 'codex' ? 'Codex' : 'Claude Code') : '';
   const defaultAccountLabel = () => {
     if (roleSelection || suitableModels.length) return 'Automatic: selected at worker creation';
@@ -1694,10 +2014,17 @@ function roleWorkdirsView(workdirs, saveFolders) {
 }
 
 async function viewRoles(slug, sub) {
-  const positions = await api('positions');
+  const {api,tool,origin}=managementCalls({kind:'management',id:'role:'+(slug||'list')});
+  const boundCompany=companyBinding,openedRoute=routeEpoch;
+  const isCurrent=()=>!boundCompany||(companyBinding===boundCompany&&boundCompany.isCurrent(origin)&&routeEpoch===openedRoute);
+  const positions = await api('positions');if(!isCurrent())return;
+  let access;
+  if(boundCompany&&slug){access=await loadRoleAccess(api,slug);if(!isCurrent())return;
+    if(!access.allowed){renderRoleUnavailable({el,host:main,summary:positions.find(role=>role.slug===slug),access});return;}}
+
   const depth = p => { let d = 0; for (let x = p; x && x.reports_to && d < 20; x = positions.find(y => y.slug === x.reports_to)) d++; return d; };
-  const ordered = []; const walk = parent => positions.filter(p => p.reports_to === parent).forEach(p => { ordered.push(p); walk(p.slug); }); walk('');
-  const listEl = el('div', { class: 'list tree' }, el('div', { class: 'bar' }, el('a', { href: '#/roles/new' }, el('button', { class: 'primary' }, 'New role'))),
+  const ordered = []; const walk = parent => positions.filter(p => (p.reports_to??'') === parent).forEach(p => { ordered.push(p); walk(p.slug); }); walk('');
+  const listEl = el('div', { class: 'list tree' }, el('div', { class: 'bar' }, boundCompany?(boundCompany.createRoleHint?el('a',{href:'#/create-role'},el('button',{class:'primary'},'Create role')):el('span',{class:'muted'},'Role creation unavailable in this scoped checkpoint.')):el('a', { href: '#/roles/new' }, el('button', { class: 'primary' }, 'New role'))),
     ordered.map(p => el('a', { href: '#/roles/' + p.slug, class: slug === p.slug ? 'on' : '', style: `padding-left:${16 + depth(p) * 16}px` }, p.title,
       el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, (p.kind === 'worker' ? 'worker pool · ' : '') + (p.occupants.map(h => '@' + h).join(' ') || 'vacant')))));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
@@ -1705,11 +2032,15 @@ async function viewRoles(slug, sub) {
 
   if (!slug) return detail.append(el('div', { class: 'muted' }, 'Pick a role to edit it, add people to it, or spawn workers into it.'));
 
-  const isNew = slug === 'new', p = positions.find(x => x.slug === slug) || { slug: '', title: '', description: '', role_prompt: '', kind: 'standing', model: '', account: '', reports_to: '', can_manage: false, occupants: [], context: [], past: 0 };
+  const isNew = slug === 'new'&&(!boundCompany||!positions.some(role=>role.slug===slug)), p = positions.find(x => x.slug === slug) || { slug: '', title: '', description: '', role_prompt: '', kind: 'standing', model: '', account: '', reports_to: '', can_manage: false, occupants: [], context: [], past: 0 };
   if (!isNew && !p.slug) return detail.append(el('div', { class: 'err' }, 'No such role.'));
-  const [{ accounts }, { recentPairs }] = await Promise.all([
+  if (access) Object.assign(p, access.editor, access.runtime);
+  const ordinaryRuntime = !boundCompany ? await Promise.all([
     api('accounts'), api('model-options').catch(() => ({})),
-  ]);
+  ]) : null;
+  if (!isCurrent()) return;
+  const rt = access ? scopedRoleRuntimePicker({ el, slug, access, read: api, isCurrent }) : null;
+  if (boundCompany && !rt) return;
   const f = {
     slug: el('input', { value: p.slug, disabled: !isNew, placeholder: 'short-id' }), title: el('input', { value: p.title }),
     kind: el('select', {}, [['standing', 'Standing role (persistent)'], ['worker', 'Worker pool (temporary agents per task)']].map(([k, label]) => el('option', { value: k, selected: p.kind === k }, label))),
@@ -1718,18 +2049,28 @@ async function viewRoles(slug, sub) {
     can_manage: el('input', { type: 'checkbox', checked: p.can_manage }),
     expertise: el('input', { value: (p.expertise || []).join(', '), placeholder: 'repos, subsystems, domains (comma separated)' }),
   };
-  const runtime = roleRuntimeEditor(p, accounts, recentPairs);
+  if (rt) f.kind.disabled = true;
+  const runtime = ordinaryRuntime ? roleRuntimeEditor(p, ordinaryRuntime[0].accounts, ordinaryRuntime[1].recentPairs) : null;
+  const runtimeElement = rt ? el('div', {}, el('div', { class: 'grid2' }, field('Account', rt.account), field('Model', rt.model)), rt.says) : runtime.element;
+  const roleAct = (label, run) => {
+    const action = act(label, run, 'primary', () => !rt || rt.valid !== false);
+    rt?.bindSave(action[0]);
+    return action;
+  };
   const spawnModels = ({ pairs, models }) => [...new Set([
     ...models, ...pairs.map(pair => pair.model).filter(Boolean),
   ])];
   let spawnRuntime;
   detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New role' : p.title),
-    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to)), runtime.element,
+    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to)), runtimeElement,
     field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
     el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
-    el('div', { class: 'actions' }, act(isNew ? 'Create role' : 'Save', async () => {
-      const kind = f.kind.value, settings = runtime.settings();
+    el('div', { class: 'actions' }, roleAct(isNew ? 'Create role' : 'Save', async () => {
+      if (!isCurrent()) throw Error('Obsolete company action');
+      if (rt?.valid === false) throw Error('Role runtime selection unavailable');
+      const kind = f.kind.value, settings = rt ? { account: rt.account.value, model: rt.modelValue } : runtime.settings();
       await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, ...settings, can_manage: f.can_manage.checked, expertise: list(f.expertise.value) });
+      if (!isCurrent()) return 'Saved';
       if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
       else {
         if (spawnRuntime && kind === p.kind) {
@@ -1742,15 +2083,17 @@ async function viewRoles(slug, sub) {
     }))));
   if (isNew) return;
 
-  if (p.workdirs) detail.append(roleWorkdirsView(p.workdirs, (folders, version) =>
+  if (!boundCompany && p.workdirs) detail.append(roleWorkdirsView(p.workdirs, (folders, version) =>
     api('positions/' + p.slug + '/workdirs', { folders, version })));
 
   detail.append(el('h2', {}, p.kind === 'worker' ? `In this pool now (${p.past} spawned in total)` : 'Seated in this role'),
     el('p', { class: 'muted' }, 'Address this role in an announcement with ', el('code', {}, `@[${p.slug}]`), '.'),
     el('div', { class: 'card' }, p.occupants.length ? el('div', { class: 'chips' }, p.occupants.map(h => el('a', { class: 'chip', href: '#/team/' + h }, '@' + h))) : el('span', { class: 'muted' }, p.kind === 'worker' ? 'No workers running.' : 'Vacant.')));
   if (p.kind === 'worker') {
+    if(boundCompany)detail.append(el('p',{role:'status'},'Worker dispatch unavailable in this checkpoint.'));
+    else {
     const brief = el('textarea', { placeholder: 'What this worker should do. If you name a ticket, the ticket is its brief and this is extra instruction.' }), ticket = el('input', { placeholder: 'T-12 (optional)' });
-    const wr = await runtimePicker('', '', null, spawnModels(p.role_model_choices), true);
+    const wr = await runtimePicker('', '', null, spawnModels(p.role_model_choices), api, true);
     spawnRuntime = wr;
     detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, field('Brief', brief),
       el('div', { class: 'grid2' }, field('Account', wr.account), field('Model', wr.model), field('Ticket to hand over', ticket)), wr.says,
@@ -1758,6 +2101,7 @@ async function viewRoles(slug, sub) {
         const r = await tool('worker_spawn', { position: p.slug, brief: brief.value || undefined, ticket: ticket.value.trim() || undefined, model: wr.modelValue || undefined, account: wr.account.value || undefined });
         await refresh(); location.hash = '#/team/' + r.worker.slice(1) + '/session'; return 'Spawned ' + r.worker;
       }), el('span', { class: 'muted' }, 'The worker reports to you, runs in its own home directory, and leaves when it is done.'))));
+    }
   } else {
     const handle = el('input', { placeholder: 'handle' }), name = el('input', { placeholder: 'display name' }), persona = el('textarea', { placeholder: 'Optional: individual character and working style' });
     const kind = el('select', {}, el('option', { value: 'agent' }, 'Agent'), el('option', { value: 'human' }, 'Human'));

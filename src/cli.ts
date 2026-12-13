@@ -5,6 +5,7 @@ import { closeSync, existsSync, openSync, readFileSync, realpathSync, writeFileS
 import { userInfo } from 'node:os';
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
+
 const argv = process.argv.slice(2);
 const flag = (name: string): string | undefined => {
   const i = argv.indexOf(`--${name}`);
@@ -22,12 +23,12 @@ if (landingSource && landingBoot?.target !== realpathSync(resolve(import.meta.di
 if (followsGithub && (!landingSource || !landingBoot?.githubFollower || process.env.HARNESS_LAND_SYNC_GITHUB === '1'))
   throw new Error('GitHub follow requires the follower-aware pinned preload and a landing source, with outbound sync disabled.');
 
-const { DATA_DIR } = await import('./db.ts');
 const { Harness, HarnessError, parseId } = await import('./harness.ts');
 const { TOOLS, callTool } = await import('./tools.ts');
-const { captureSession, compressRecord, compressedPath, recordPath } = await import('./records.ts');
-const CONFIG = join(DATA_DIR, 'config.json');
+const { recordsFor } = await import('./records.ts');
 const h = new Harness();
+const { captureSession, compressRecord, compressedPath, recordPath } = recordsFor(h.context);
+const CONFIG = h.context.configPath;
 
 function me(): number {
   const handle = asFlag ?? process.env.HARNESS_USER ?? (existsSync(CONFIG) ? JSON.parse(readFileSync(CONFIG, 'utf8')).me : undefined);
@@ -87,7 +88,7 @@ function init() {
     { kind: 'check', text: 'Fix verified against the reproduction' }, { kind: 'check', text: 'Regression test added' },
     { kind: 'check', text: 'Root cause recorded in the KB if it could bite again' } ] });
   writeFileSync(CONFIG, JSON.stringify({ me: handle }, null, 2));
-  console.log(`Initialised in ${DATA_DIR}. You are @${handle}.\n\n${h.orgChart()}\n\nNext: start the host with \`harness daemon\`, then e.g. \`harness say @morgan "..."\`.`);
+  console.log(`Initialised in ${h.context.home}. You are @${handle}.\n\n${h.orgChart()}\n\nNext: start the host with \`harness daemon\`, then e.g. \`harness say @morgan "..."\`.`);
 }
 
 const HELP = `harness — agent cooperation harness
@@ -122,6 +123,8 @@ async function main() {
     case 'init': init(); break;
     case 'restart': call('host_restart', { dry_run: rest.includes('--dry-run') }); break;
     case 'daemon': case 'serve': case 'web': {
+      const { isProviderHome } = await import('./provider-entry.ts');
+      if (isProviderHome(h)) throw new HarnessError('Coordinated homes require a qualified entry; ordinary serve/daemon/web is unavailable');
       let host: import('./host.ts').Host | undefined;
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
@@ -137,10 +140,10 @@ async function main() {
           h.db.raw.close();
           if (restart) {
             // Old scheduler and listener have stopped before the replacement starts.
-            const fd = openSync(join(DATA_DIR, 'host.log'), 'a');
+            const fd = openSync(join(h.context.home, 'host.log'), 'a');
             try {
               const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {
-                env: { ...process.env, HARNESS_HOME: DATA_DIR }, cwd: process.cwd(),
+                env: h.context.childEnv(process.env), cwd: process.cwd(),
                 detached: true, windowsHide: true, stdio: ['ignore', fd, fd],
               });
               await new Promise<void>((ok, bad) => { child.once('spawn', ok); child.once('error', bad); });
@@ -173,7 +176,7 @@ async function main() {
           if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
           preparingLandingRestart = true;
           try {
-            await restartServe(() => prepareServeRestart(DATA_DIR), async () => {
+            await restartServe(() => prepareServeRestart(h.context.home), async () => {
               preparingLandingRestart = false;
               await shutdown();
             });
@@ -195,7 +198,7 @@ async function main() {
           restartAllowed: () => !preparingLandingRestart,
           landingTick: () => { if (!stopping) void landings?.tick(); } });
         host.start();
-        console.log(`[host] running; data in ${DATA_DIR}. Ctrl+C to stop.`);
+        console.log(`[host] running; data in ${h.context.home}. Ctrl+C to stop.`);
       }
       if (cmd !== 'daemon') {
         const { startWeb } = await import('./web.ts');
@@ -274,7 +277,7 @@ async function main() {
     }
     case 'log': {
       const sessionId = parseId(rest[0]);
-      const file = join(DATA_DIR, 'logs', `S-${sessionId}.log`);
+      const file = join(h.context.logsDir, `S-${sessionId}.log`);
       if (!existsSync(file)) throw new HarnessError('No transcript for that session yet.');
       const lines = readFileSync(file, 'utf8').trimEnd().split('\n').slice(-Number(rest[1] ?? 80));
       const session = h.session(sessionId);

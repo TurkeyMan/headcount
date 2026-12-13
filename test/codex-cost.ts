@@ -55,7 +55,9 @@ try {
   assert.equal(codexCostEstimate([{ model: 'toString', turns: 1, weight: 1, tokens_in: 10, tokens_out: 10, cache_read: 10, cache_write: 0 }]).usd, null);
   assert.equal(h.db.get<{n: number}>('SELECT COUNT(*) n FROM ledger WHERE session_id=? AND cost_usd IS NULL', sid)!.n, 7);
   assert.equal(h.session(sid).cost_usd, 0, 'derived estimate never persists to session cost');
-  const html = readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
-  new Script(html.match(/<script>([\s\S]*)<\/script>/)![1]);
+  const html = readFileSync(process.argv.find(arg => arg.startsWith('--html='))?.slice(7) || new URL('../src/web/index.html', import.meta.url), 'utf8');
+  const inline = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/);
+  assert.ok(inline, 'Expected inline classic or module application script');
+  new Script(inline[1].replace(/^import .*;\r?$/gm, '')); // Full module syntax checked separately.
   console.log('PASS: cached/uncached input, output, writes omitted, exact/missing models, null/zero/partial counts, mixed reported cost, model changes, conversation weights, unchanged persistence, UI syntax');
 } finally { h.db.raw.close(); rmSync(dir, { recursive: true, force: true }); }

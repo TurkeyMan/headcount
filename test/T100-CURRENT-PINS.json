@@ -1,0 +1,46 @@
+{
+  "base": "7a26b798baf796c54a7f99603f2a16caf0084c78",
+  "ticketConvergence": "d79ad82518ec0413a4f1ab4ce91c1d1c6d0f7367",
+  "chatProduct": "e4682373c1c24b806ae376fbb555510f98b7b77b",
+  "chatVerification": "c8dc345687f67c465c6a4b41b0b190d3731d6f54",
+  "paneModule": "7899a0f4fe32f54b8c1c82d2cd85721db266f100",
+  "personalModule": "4c41a105cd332125510fc605689360bec896c29f",
+  "attention": "V373/V419",
+  "moduleBytes": "canonical LF, identical Git blobs",
+  "modules": {
+    "message-state.js": {
+      "gitBlob": "8dea02a3cdd84aa2cf3f46b3c34574a7d241b6dd",
+      "sha256": "2c4efc16b3600fda2655cd9b88689e73199d0fe571a10657ee344ae99fae2a17"
+    },
+    "message-renderer.js": {
+      "gitBlob": "38b141cdee029f2650ec661f06c27e2d3cc65413",
+      "sha256": "130f545010b12529eb19afc71119f4b86d27374100970ce647173ff57ce55ba2"
+    },
+    "message-panes.js": {
+      "gitBlob": "6fd586118bc01b07b5abfc8ea8e3518c316f2e70",
+      "sha256": "70118a0e45d4e27df1273a54429c8e995800d017d33b870eab1f56882d0f3de2"
+    },
+    "message-panes.css": {
+      "gitBlob": "cb144cf41db06b71b8d0bf9379e603ea6e0eb8ee",
+      "sha256": "0559654a4f39deb4bff5e4219ddd198548a41ff15b014716ef6d7f1f88463015"
+    },
+    "message-workspace.js": {
+      "gitBlob": "93baaa55c3c9e2e0c7d3d360d2f9ab01b11a1af4",
+      "sha256": "06521b0b2d2f86f34beaedc59ae93983f45d25623854a2559e6a7a92e3deb951"
+    },
+    "personal-conversations.js": {
+      "gitBlob": "fc8183ff35dc376f6f6d657cdd931457c0516b35",
+      "sha256": "9dd1643025d1e0155af2c0101dd5cca7aebc6f6ee1e90c1394910697c15e9eec"
+    },
+    "personal-conversations.css": {
+      "gitBlob": "e1cd7b9732dc5cf58e2f93eb9090befe491e72c3",
+      "sha256": "3f3f0e3ba9993318a756a8411d9abe8171874a72b03fa79480c7285d131e5b3b"
+    },
+    "attention.js": {
+      "sha256": "00f92142ccfc2693ee4c8abb9e68758556ff322737b65f38a57313bf55916f20"
+    },
+    "attention.css": {
+      "sha256": "c196d1f8ebf4f051871627e14561384121bf30988aa3bf068a7254fe140f5fb1"
+    }
+  }
+}

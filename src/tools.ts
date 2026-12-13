@@ -8,13 +8,13 @@ import { BROADCAST_DELIVERIES, BROADCAST_TYPE, Harness, HarnessError, IMAGE_MAX_
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
-import { recordView, renderHistory } from './records.ts';
 import { requestRestart } from './host-control.ts';
 import { approveLanding, assertLandingRebase, requestLanding, landingStatus } from './landing-queue.ts';
 import { reviewPacketSchema, reviewVerdictSchema } from './reviews.ts';
 import { backfillSessionInstructions } from './home-bootstrap.ts';
 import { startupDocuments } from './startup-documents.ts';
 import type { Session } from './harness.ts';
+import { recordsFor } from './records.ts';
 
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
 export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean };
@@ -530,6 +530,7 @@ tool('record_read', 'Read a page of a session\'s full record (every message, too
     if (!c.h.mayReadRecord(c.staffId, session)) throw new HarnessError(`Only a human, @${c.h.staff(s.staff_id).handle} or their manager can read S-${s.id}'s record.`);
   };
   requireAccess(s);
+  const { recordView, renderHistory } = recordsFor(c.h.context);
   const entries = recordView(s.id, c.staffId === s.staff_id);
   requireAccess(c.h.session(s.id));
   const page = renderHistory(entries, a);

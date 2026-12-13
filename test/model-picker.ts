@@ -32,7 +32,9 @@ assert.equal(data.models[0].id, 'gpt-6-sol'); assert.equal(data.models[0].uses, 
 assert.deepEqual(data.models[0].accounts, ['codex', 'codex-alt']);
 assert.equal(data.models.find(m => m.id === 'claude-opus-5-5')?.uses, 1);
 assert.equal(data.models.find(m => m.id === 'gpt-6.1-terra')?.uses, 0);
-new Function(readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8').split('<script>')[1].split('</script>')[0]);
+const inline = readFileSync(process.argv.find(arg => arg.startsWith('--html='))?.slice(7) || new URL('../src/web/index.html', import.meta.url), 'utf8').match(/<script(?: type="module")?>([\s\S]*?)<\/script>/);
+assert.ok(inline, 'Expected inline classic or module application script');
+new Function(inline[1].replace(/^import .*;\r?$/gm, '')); // Full module syntax checked separately.
 if (process.argv.includes('--empty')) h.db.run('UPDATE accounts SET usage_json=NULL');
 const port = Number(process.argv.find(a => a.startsWith('--port='))?.split('=')[1] || (process.argv.includes('--serve') ? 18094 : 18095));
 const server = startWeb(h, { me: process.argv.includes('--observer') ? 'observer' : 'human', port });

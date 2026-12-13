@@ -116,8 +116,8 @@ try {
   call('owner', 'code_ref_remove', { reference: pr.id, version: 1 });
   assert.equal(h.codeRefs(tid).some(r => r.id === pr.id), false);
   const html = await (await fetch(web.url)).text();
-  const js = html.match(/<script>([\s\S]*?)<\/script>/)![1];
-  new Function(js); // syntax check the actual served browser script
+  const js = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/)![1];
+  new Function(js.replace(/^import .*;\r?$/gm, '')); // body syntax; full ES module is separately checked by node --check
   console.log('PASS: add/update/remove, versions, permissions, URL validation, events, idempotent migration, handoff, HTTP and browser script syntax');
   if (process.argv.includes('--serve')) {
     console.log(`BROWSER_FIXTURE=${web.url}/#/tickets/T-${tid} HOME=${home}`);
