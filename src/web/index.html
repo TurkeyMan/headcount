@@ -2399,8 +2399,20 @@ async function viewInbox() {
 }
 
 window.addEventListener('hashchange', route);
-refresh().then(route);
-setInterval(() => refresh().catch(() => {}), 3000);
+if(document.body.hasAttribute('data-company-management')) {
+  setInjectedContext(null);
+  if(!location.hash)history.replaceState(null,'','#/projects');
+  shell.identity.parentElement.append(el('a',{href:'/'},'Back to ordinary app'));
+  let localCompanies;
+  void import('/assets/local-company-entry.js').then(({installLocalCompanyEntry})=>installLocalCompanyEntry({
+    configure:configureCompanyManagement,
+    onError:error=>{setInjectedContext(null);localCompanies?.attachSelector();shell.viewHost.replaceChildren(el('p',{class:'empty err'},error.message));},
+  })).then(binding=>{localCompanies=binding;}).catch(()=>{setInjectedContext(null);shell.viewHost.replaceChildren(el('p',{class:'empty err'},'Company management unavailable'));});
+} else {
+  if(document.body.hasAttribute('data-local-companies'))shell.identity.parentElement.append(el('a',{href:'/companies'},'Companies'));
+  refresh().then(route);
+  setInterval(() => refresh().catch(() => {}), 3000);
+}
 </script>
 </body>
 </html>
