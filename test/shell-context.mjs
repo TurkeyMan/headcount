@@ -3,13 +3,21 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
 const source=readFileSync(new URL('../src/web/index.html',import.meta.url),'utf8');
-const take=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)));
+const take=(a,b)=>{
+  const start=source.indexOf(a);
+  assert.ok(start>=0, `Missing source start: ${a}`);
+  const end=source.indexOf(b,start+a.length);
+  assert.ok(end>=0, `Missing source end after ${a}: ${b}`);
+  return source.slice(start,end);
+};
 let log=[],installed=0,fetches=[],delayedClose;
 const surface=(name)=>({children:['OLD '+name],_hidden:false,replaceChildren(...n){this.children=n;log.push(name+':clear');},set hidden(v){this._hidden=v;log.push(name+':hidden:'+v);if(!v&&this.children.some(x=>typeof x==='string'&&x.startsWith('OLD')))throw Error('revealed stale detail');},get hidden(){return this._hidden;}});
 const main=surface('main'),view=surface('view'),project=surface('project');
 const shell={viewHost:view,projectHost:project,clearContext(){log.push('chrome:clear');project.replaceChildren();},setSidebar(){log.push('sidebar:attach');}};
 const noop=()=>{};
-const sandbox={assert,invalidateKb(){log.push('kb:invalidate');},document:{querySelectorAll:()=>[]},shell,main,log,clearInterval:noop,viewTimer:0,teamContext:{},personalIndexHost:{},attentionHost:null,ticketView:null,ticketSidebar:null,ticketDetail:null,modelDialog:null,
+const sandbox={assert,invalidateKb(){log.push('kb:invalidate');},
+ document:{body:{classList:{remove:noop}},querySelectorAll:()=>[]},memberPresentation:null,
+ shell,main,log,clearInterval:noop,viewTimer:0,teamContext:{},personalIndexHost:{},attentionHost:null,ticketView:null,ticketSidebar:null,ticketDetail:null,modelDialog:null,
  personalConversationIndex:{suspend(){log.push('list:suspend');},setContext(){log.push('list:context');},resume:noop},
  attentionIndex:{suspend(){log.push('attention:suspend');},resumeCounts(){log.push('counts:resume');},setContext(c){if(c)assert.equal(sandbox.entry.context(),null,'synchronous count callbacks cannot expose detached surfaces');log.push('attention:context');}},
  messageWorkspace:{setContext(c){log.push(c?'workspace:valid':'workspace:null');},setVisible(){view.hidden=false;log.push('workspace:visible');},dispose(){installed--;}},
@@ -17,7 +25,7 @@ const sandbox={assert,invalidateKb(){log.push('kb:invalidate');},document:{query
  installMessageWorkspace(){installed++;return {};},personDetails:{dialog:{close(){log.push('dialog:close');}}},
  AbortController,fetch(){return new Promise((resolve,reject)=>fetches.push({resolve,reject}));},Error,Object};
 vm.createContext(sandbox);
-vm.runInContext('let companyBinding,injectedContext,contextEpoch=0,routeEpoch=0,contextReadAbort=new AbortController();'+take('function setInjectedContext(next)', '// Explicit caller injection only')+take('function configureMessageWorkspace(options)', 'let personalConversationIndex;')+take('async function api(path, body)', 'async function tool(')+';globalThis.entry={setInjectedContext,configureMessageWorkspace,api,epoch:()=>contextEpoch,context:()=>injectedContext};',sandbox);
+vm.runInContext('let companyBinding,injectedContext,contextEpoch=0,routeEpoch=0,contextReadAbort=new AbortController();'+take('function setInjectedContext(next)', '// Explicit caller injection only')+take('function configureMessageWorkspace(options)', 'let personalConversationIndex;')+take('async function api(', 'async function tool(')+';globalThis.entry={setInjectedContext,configureMessageWorkspace,api,epoch:()=>contextEpoch,context:()=>injectedContext};',sandbox);
 const e=sandbox.entry;
 for(const company of [null,undefined,{}, {id:''},{id:7}])assert.throws(()=>e.configureMessageWorkspace({company}),/Valid initial/);
 assert.equal(installed,0,'invalid configure must not dispose/install');
@@ -37,7 +45,9 @@ await assert.rejects(failure,/held old error/);
 // route's guarded catch must not paint either old-company success or error over neutral/new context.
 const route=take('async function route()', '// ── transcript pane');
 let rejectRoute;const oldError=new Promise((_,reject)=>rejectRoute=reject);
-const routeEnv={invalidateKb:noop,kbEpoch:0,companyBinding:null,contextEpoch:1,routeEpoch:0,injectedContext:{id:'alpha'},clearInterval:noop,viewTimer:0,parts:()=>['team','morgan','session'],personalConversationIndex:null,attentionIndex:null,messageWorkspace:null,ticketView:null,modelDialog:null,renderSide:noop,viewStaff:()=>oldError,main:surface('route-main'),el:sandbox.el};
+const routeEnv={invalidateKb:noop,kbEpoch:0,companyBinding:null,contextEpoch:1,routeEpoch:0,injectedContext:{id:'alpha'},clearInterval:noop,viewTimer:0,parts:()=>['team','morgan','session'],
+ S:{staff:[{handle:'morgan',kind:'agent'}]},local:{set:noop},memberPresentation:null,document:sandbox.document,
+ personalConversationIndex:null,attentionIndex:null,messageWorkspace:null,ticketView:null,modelDialog:null,renderSide:noop,viewStaff:()=>oldError,main:surface('route-main'),el:sandbox.el};
 vm.createContext(routeEnv);vm.runInContext(route+';globalThis.runRoute=route;',routeEnv);
 const pendingRoute=routeEnv.runRoute();routeEnv.contextEpoch++;routeEnv.routeEpoch++;
 routeEnv.main.replaceChildren('neutral');rejectRoute(Error('held old route failure'));await pendingRoute;
