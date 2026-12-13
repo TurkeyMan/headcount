@@ -536,7 +536,7 @@ tool('handover_give', 'Hand your work over to a fresh session of yourself, with 
   const r = c.h.handOver(c.sessionId, a.brief);
   return `Handed over to S-${r.to}. This session closes when the turn ends: stop here.`;
 });
-tool('record_read', 'Read a page of a session\'s full record (every message, tool call and result, across runtimes), newest last. Use it after a handover to look up detail your brief left out, or to see what a session did. Records containing private notices or startup notes are private to the agent. Other records are also available to its managers and humans.', {
+tool('record_read', 'Read a page of a session\'s full record (every message, tool call and result, across runtimes), newest last. Use it after a handover to look up detail your brief left out, or to see what a session did. A record is available to its agent, the agent\'s managers and humans.', {
   session: id('e.g. S-12'), offset: z.number().int().min(0).optional().describe('Entry to start from (0-based); default: the last page'),
   limit: z.number().int().min(1).max(200).optional().describe('Entries per page (default 40)'), find: z.string().optional().describe('Only entries containing this text'),
 }, (c, a) => {

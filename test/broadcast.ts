@@ -154,7 +154,8 @@ try {
   assert.equal(h.activeSession(absent.id), undefined);
   assert.equal(steered, '', 'all-idle delivery still cannot steer a running agent');
 
-  const author = h.hire({ handle: 'author', kind: 'agent', manager: human.handle });
+  const lead = h.hire({ handle: 'lead', kind: 'agent', manager: human.handle });
+  const author = h.hire({ handle: 'author', kind: 'agent', manager: lead.handle });
   const authorSession = setSession(author.id, 'running');
   const privateMessage = 'Broadcast text from a managed agent';
   const args = { recipients: ['@running'], message: privateMessage };
@@ -166,6 +167,8 @@ try {
   callTool({ h, staffId: author.id, sessionId: authorSession }, 'broadcast_notice', args);
   assert.match(record(human.id, authorSession), /Broadcast text from a managed agent/);
   assert.match(record(author.id, authorSession), /Broadcast text from a managed agent/);
+  assert.match(record(lead.id, authorSession), /Broadcast text from a managed agent/, 'an agent manager reads it too');
+  assert.throws(() => record(queued.id, authorSession), /Only a human, @author or their manager/, 'ordinary access rules still apply');
 
   appendClaude(idleId, 'receiver-native', [{ type: 'user', uuid: 'delivered-notice', message: { content: 'Linked update' } }]);
   assert.ok(compressRecord(idleId));
