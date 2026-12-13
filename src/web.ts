@@ -360,7 +360,15 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     }
   });
   server.listen(port, '127.0.0.1', opts.onListening);   // loopback only: there is no sign-in
-  return { port, url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((ok, bad) => { server.close(e => e ? bad(e) : ok()); server.closeIdleConnections(); }) };
+  const boundPort = () => {
+    const address = server.address();
+    return port === 0 && address && typeof address !== 'string' ? address.port : port;
+  };
+  return {
+    get port() { return boundPort(); },
+    get url() { return `http://127.0.0.1:${boundPort()}`; },
+    close: () => new Promise<void>((ok, bad) => { server.close(e => e ? bad(e) : ok()); server.closeIdleConnections(); }),
+  };
 }
 
 
