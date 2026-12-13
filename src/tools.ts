@@ -3,11 +3,11 @@
 import { cpSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
+import { BROADCAST_DELIVERIES, BROADCAST_TYPE, Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
-import { fullHistory, renderHistory } from './records.ts';
+import { recordView, renderHistory } from './records.ts';
 import { requestRestart } from './host-control.ts';
 import { approveLanding, assertLandingRebase, requestLanding, landingStatus } from './landing-queue.ts';
 import { reviewPacketSchema, reviewVerdictSchema } from './reviews.ts';
@@ -104,7 +104,7 @@ tool('whoami', 'Your identity, seats, managers, reports, side-context, assigned 
 });
 tool('staff_list', 'Everyone in the organisation: handle, kind (agent/human), positions, who they report to, and what they are working on.', { include_retired: z.boolean().optional() },
   (c, a) => c.h.staffList(a.include_retired).map(s => c.h.describeStaff(s)));
-tool('org_chart', 'The position hierarchy with current occupants.', {}, c => c.h.orgChart());
+tool('org_chart', 'The position hierarchy with current occupants. Use @[role-slug] to address a role in an announcement.', {}, c => c.h.orgChart());
 tool('position_define', 'Create or update a position (role). Requires management rights. kind "worker" makes it a pool that worker_spawn draws temporary staff from.', {
   slug: z.string(), title: z.string().optional(), description: z.string().optional().describe('What the role is responsible for'),
   role_prompt: z.string().optional().describe('Standing instructions given to any agent occupying this position'),
@@ -362,9 +362,30 @@ tool('subscribe', 'Get notices automatically when something happens. target_type
 }, (c, a) => c.h.subscribe(c.staffId, a.target_type, a.target));
 tool('unsubscribe', 'Remove a subscription by its id (see subscriptions).', { id: z.number() }, (c, a) => { c.h.unsubscribe(c.staffId, a.id); return 'Unsubscribed'; });
 tool('subscriptions', 'Your current subscriptions.', {}, c => c.h.subscriptions(c.staffId));
-tool('inbox', 'Your notices. Agents receive new notices automatically when they arrive; use this to look back.', {
+const broadcastTicket = z.union([z.string().trim().regex(/^(?:T-)?[0-9]+$/i), z.number().int().positive()]);
+tool('broadcast_notice', 'Send one short announcement to staff. Combine named handles, positions, and explicit watchers of a ticket. Each recipient gets one copy. Creates no conversation and expects no reply. Choose delivery based on who needs to see it now; announcements never interrupt or start sessions.', {
+  message: z.string().trim().min(1).max(500),
+  recipients: z.array(z.string()).min(1).describe('Mix @handle, #T-123 (ticket watchers), and @[role-slug], e.g. ["@riley", "#T-158", "@[coder]"]'),
+  ticket: broadcastTicket.optional().describe('Optional related ticket. Does not add its watchers to the audience.'),
+  delivery: z.enum(BROADCAST_DELIVERIES).optional().describe('next_turn (default): Inbox reminder, no wake. wake_related_idle: wake idle agents working on the linked ticket or who opted in. wake_all_idle: wake every addressed agent with an active idle session.'),
+}, (c, a) => ({
+  recipients: c.h.broadcast({ ...a, by: c.staffId,
+    ticket: a.ticket === undefined ? undefined : parseId(a.ticket),
+  }),
+}));
+tool('broadcast_wake', 'Read or change your own persistent opt-in to wake your current idle session for announcements sent with wake_related_idle even if you are on another ticket. Default is off.', {
+  enabled: z.boolean().optional().describe('Omit to read the current setting'),
+}, (c, a) => ({ enabled: a.enabled === undefined ? !!c.h.staff(c.staffId).broadcast_wake : c.h.setBroadcastWake(c.staffId, a.enabled) }));
+tool('inbox', 'Your notices. Broadcast notices are awareness only and need no acknowledgement or reply.', {
   include_read: z.boolean().optional(), limit: z.number().optional(), mark_read: z.boolean().optional(),
-}, (c, a) => { const rows = c.h.inbox(c.staffId, a); if (a.mark_read) c.h.markRead(c.staffId); return rows; });
+  broadcasts_only: z.boolean().optional().describe('Only announcements. With mark_read, mark only the returned announcements read.'),
+}, (c, a) => {
+  const rows = c.h.inbox(c.staffId, a);
+  if (c.sessionId !== undefined && rows.some(row => row.type === BROADCAST_TYPE))
+    c.h.protectBroadcastRecord(c.sessionId, c.staffId);
+  if (a.mark_read) c.h.markRead(c.staffId, a.broadcasts_only ? rows.map(row => row.id) : undefined);
+  return rows;
+});
 tool('events_recent', 'The organisation-wide activity feed, newest first. Filter by type, e.g. "ticket.*".', { type: z.string().optional(), limit: z.number().optional() },
   (c, a) => c.h.recentEvents(a.limit, a.type));
 
@@ -419,13 +440,19 @@ tool('handover_give', 'Hand your work over to a fresh session of yourself, with 
   const r = c.h.handOver(c.sessionId, a.brief);
   return `Handed over to S-${r.to}. This session closes when the turn ends: stop here.`;
 });
-tool('record_read', 'Read a page of a session\'s full record (every message, tool call and result, across runtimes), newest last. Use it after a handover to look up detail your brief left out, or to see what a session did. For humans, the agent itself and its managers.', {
+tool('record_read', 'Read a page of a session\'s full record (every message, tool call and result, across runtimes), newest last. Use it after a handover to look up detail your brief left out, or to see what a session did. Records containing broadcasts are private to the agent. Other records are also available to its managers and humans.', {
   session: id('e.g. S-12'), offset: z.number().int().min(0).optional().describe('Entry to start from (0-based); default: the last page'),
   limit: z.number().int().min(1).max(200).optional().describe('Entries per page (default 40)'), find: z.string().optional().describe('Only entries containing this text'),
 }, (c, a) => {
   const s = c.h.session(parseId(a.session));
-  if (!c.h.mayReadRecord(c.staffId, s)) throw new HarnessError(`Only a human, @${c.h.staff(s.staff_id).handle} or their manager can read S-${s.id}'s record.`);
-  const page = renderHistory(fullHistory(s.id), a);
+  const requireAccess = (session: typeof s) => {
+    if (!c.h.canViewBroadcastRecord(c.staffId, session)) throw new HarnessError(`S-${s.id}'s record is private to its agent.`);
+    if (!c.h.mayReadRecord(c.staffId, session)) throw new HarnessError(`Only a human, @${c.h.staff(s.staff_id).handle} or their manager can read S-${s.id}'s record.`);
+  };
+  requireAccess(s);
+  const entries = recordView(s.id, c.staffId === s.staff_id);
+  requireAccess(c.h.session(s.id));
+  const page = renderHistory(entries, a);
   if (!page.total) return `S-${s.id} has no record yet${a.find ? ' matching that' : ''}.`;
   return [`S-${s.id}: ${page.total} entries${a.find ? ` matching "${a.find}"` : ''}. Page with offset; entries are numbered.`, ...page.lines].join('\n\n');
 });
@@ -451,10 +478,17 @@ export function callToolContent(ctx: Ctx, name: string, args: unknown): ToolCont
   return [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 1) }];
 }
 
+/** Broadcast arguments and errors can include message text. Keep them out of the separate diagnostic log. */
+export function toolLog(name: string, args: unknown, error?: unknown): string {
+  if (name === 'broadcast_notice') return `TOOL ${name}${error === undefined ? '' : ' → ERROR'}`;
+  return `TOOL ${name} ${JSON.stringify(args)}${error === undefined ? '' : ` → ERROR ${(error as Error).message}`}`;
+}
+
 function runTool(ctx: Ctx, name: string, args: unknown): unknown {
   const def = TOOLS.find(t => t.name === name);
   if (!def) throw new HarnessError(`No such tool: ${name}`);
   if (def.humanOnly && ctx.h.staff(ctx.staffId).kind !== 'human') throw new HarnessError(`${name} is for humans only. Talk to the agent in a conversation instead.`);
+  if (name === 'broadcast_notice' && ctx.sessionId !== undefined) ctx.h.protectBroadcastRecord(ctx.sessionId, ctx.staffId);
   const parsed = z.object(def.shape).safeParse(args ?? {});
   if (!parsed.success) throw new HarnessError(`Bad arguments for ${name}: ${parsed.error.issues.map(i => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
   return def.run(ctx, parsed.data);

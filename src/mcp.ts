@@ -6,7 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { DATA_DIR, now } from './db.ts';
 import { Harness, HarnessError } from './harness.ts';
-import { callToolContent, toolsFor } from './tools.ts';
+import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 
 /**
@@ -35,10 +35,10 @@ export async function serveStdio(ctx: Ctx) {
     server.registerTool(t.name, { description: t.description, inputSchema: t.shape }, async (args: unknown) => {
       try {
         const content = callToolContent(ctx, t.name, args);   // attachment_view returns an image block (T-22)
-        record(`TOOL ${t.name} ${JSON.stringify(args)}`);
+        record(toolLog(t.name, args));
         return { content };
       } catch (e) {
-        record(`TOOL ${t.name} ${JSON.stringify(args)} → ERROR ${(e as Error).message}`);
+        record(toolLog(t.name, args, e));
         return { content: [{ type: 'text' as const, text: (e as Error).message }], isError: true };
       }
     });
