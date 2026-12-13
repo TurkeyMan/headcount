@@ -36,13 +36,37 @@ export function createShell({ root, onNavigate = () => {} }) {
   const entries = [
     ['team', 'People', 'Messages'], ['conversations', 'Chats', 'Conversations'],
     ['decisions', 'Attention', 'Attention'], ['tickets', 'Tickets', 'Tickets'], ['kb', 'Find', 'Find'],
-    ['inbox', 'Inbox', 'Inbox'], ['roles', 'Roles', 'Roles'], ['accounts', 'Accounts', 'Accounts'], ['settings', 'Settings', 'Settings'],
+    ['inbox', 'Inbox', 'Inbox'], ['roles', 'Roles', 'Roles'], ['settings', 'Server', 'Server configuration'],
     ['stoppages', 'Stopped', 'Stoppages'], ['projects','Projects','Projects'],
   ];
   const links = new Map(), sidebars = new Map(), routes = new Map();
+  const sidebarKey = view => view === 'accounts' ? 'settings' : view;
+  const configuration = make('div', 'server-configuration');
+  const categories = make('nav', 'configuration-categories'); categories.setAttribute('aria-label', 'Server configuration');
+  const categoryLinks = new Map();
+  for (const [view, label] of [['settings', 'Settings'], ['accounts', 'Accounts']]) {
+    const link = make('a', 'configuration-category', label); link.href = '#/' + view;
+    categories.append(link); categoryLinks.set(view, link);
+  }
+  const accountList = make('div', 'configuration-accounts'); accountList.hidden = true;
+  configuration.append(categories, accountList); sidebarHost.append(configuration); sidebars.set('settings', configuration);
   for (const [view, label, title] of entries) {
     const link = make('a', 'rail-entry'); link.href = '#/' + view; link.title = title;
     link.hidden=view==='projects'; // Only explicit management binding exposes this entry.
+    if (view === 'settings') {
+      // Original cog geometry, kept as SVG rather than a platform-dependent glyph.
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('width', '22'); svg.setAttribute('height', '22');
+      svg.setAttribute('aria-hidden', 'true'); svg.setAttribute('focusable', 'false');
+      for (let n = 0; n < 8; n++) {
+        const tooth = document.createElementNS(svg.namespaceURI, 'rect');
+        for (const [key, value] of Object.entries({x:10,y:1,width:4,height:5,rx:1,fill:'currentColor',transform:`rotate(${n*45} 12 12)`})) tooth.setAttribute(key, String(value));
+        svg.append(tooth);
+      }
+      const ring = document.createElementNS(svg.namespaceURI, 'circle');
+      for (const [key, value] of Object.entries({cx:12,cy:12,r:6,fill:'none',stroke:'currentColor','stroke-width':3})) ring.setAttribute(key, String(value));
+      svg.append(ring); link.append(svg);
+    }
     link.append(make('span', '', label));
     const count = make('span', 'badge'); count.hidden = true; link.append(count);
     link.addEventListener('click', e => {
@@ -105,23 +129,31 @@ export function createShell({ root, onNavigate = () => {} }) {
   return {
     sidebarHost, companyHost, projectHost, paneHost, viewHost, identity,
     setViewAvailable(view,available){const entry=links.get(view);if(entry)entry.link.hidden=!available;},
+    setConfigurationAccounts(node) {
+      if (!disposed) accountList.replaceChildren(node);
+    },
     setSidebar(view, node) {
       if (disposed) return;
       const old = sidebars.get(view);
       if (old !== node) { old?.remove(); sidebars.set(view, node); sidebarHost.append(node); }
-      for (const [key, item] of sidebars) item.hidden = key !== current;
+      for (const [key, item] of sidebars) item.hidden = key !== sidebarKey(current);
       syncSidebar();
     },
     update({ view = current, title, attentionCount = 0, unreadCount = 0, unreadAlerts = 0, destination }) {
       if (disposed) return;
       current = view;
-      if (destination) routes.set(view, destination);
-      const heading = { team: 'Team', conversations: 'Conversations', tickets: 'Tickets', kb: 'Find' }[view] || title || view;
-      sideTitle.textContent = heading; toggle.textContent = heading;
-      titleNode.textContent = title || heading;
-      for (const [key, item] of sidebars) item.hidden = key !== view;
-      for (const [key, { link, count }] of links) {
+      const group = sidebarKey(view);
+      if (destination) routes.set(group, destination);
+      accountList.hidden = view !== 'accounts';
+      for (const [key, link] of categoryLinks) {
         if (key === view) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+      }
+      const heading = { team: 'Team', conversations: 'Conversations', tickets: 'Tickets', kb: 'Find' }[view] || title || view;
+      sideTitle.textContent = group === 'settings' ? 'Server configuration' : heading; toggle.textContent = sideTitle.textContent;
+      titleNode.textContent = title || heading;
+      for (const [key, item] of sidebars) item.hidden = key !== group;
+      for (const [key, { link, count }] of links) {
+        if (key === group) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
         const value = key === 'decisions' ? attentionCount : key === 'inbox' ? unreadCount : 0;
         const label=n=>Number.isInteger(n)&&n>=0?(n>=50?'50+':String(n)):'Unknown';
         count.textContent = label(value); count.hidden = key==='decisions' ? false : value===0;
@@ -134,6 +166,7 @@ export function createShell({ root, onNavigate = () => {} }) {
     clearContext() {
       for (const node of sidebars.values()) node.remove();
       sidebars.clear(); routes.clear(); closeDrawer(false);
+      accountList.replaceChildren(); sidebarHost.append(configuration); sidebars.set('settings', configuration);
       companyHost.replaceChildren();projectHost.replaceChildren();identity.textContent='';
       this.update({view:'none',title:'Select company',attentionCount:null,unreadCount:null,unreadAlerts:null});
     },

@@ -1207,7 +1207,7 @@ async function route() {
     else if (section === 'kb') await viewKb(id);
     else if (section === 'roles') await viewRoles(id, tab);
     else if (section === 'inbox') await viewInbox();
-    else if (section === 'accounts') await viewAccounts(id);
+    else if (section === 'accounts') await viewAccounts(id, epoch, sequence);
     else if (section === 'settings') await viewSettings(epoch, sequence);
     else if (section === 'decisions') await viewDecisions();
     else if (section === 'graveyard') { location.hash = id ? '#/team/' + id : '#/team'; }
@@ -1980,19 +1980,24 @@ async function usagePanel(name, archived) {
         pct(r.previous_used_pct), pct(r.unused_pct), r.resets_at ? new Date(r.resets_at).toLocaleString() : 'unknown', archived ? 'Unavailable' : spend(r.spend)])) : el('p', { class: 'muted' }, 'No resets observed yet.'))));
 }
 
-async function viewAccounts(name) {
+async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
+  const current = () => epoch === contextEpoch && sequence === routeEpoch && injectedContext !== null;
   const { accounts, default: dflt } = await api('accounts');
+  if (!current()) return;
   const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: '#/accounts/new' }, el('button', { class: 'primary' }, 'Register account')),
-      act('Check all now', async () => { await api('accounts/refresh', {}); route(); return ''; }, '')),
+      act('Check all now', async () => { if (!current()) return ''; await api('accounts/refresh', {}); if (current()) route(); return ''; }, '')),
     accounts.map(a => el('a', { class: 'row' + (a.name === name ? ' on' : ''), href: '#/accounts/' + a.name }, a.name + (a.name === dflt ? ' (default)' : ''),
       el('div', { class: 'sub' }, `${a.provider === 'codex' ? 'Codex' : 'Claude Code'} · ${a.usage ? (a.usage.ok ? [a.usage.plan, a.usage.identity].filter(Boolean).join(' · ') || 'signed in' : a.usage.error || 'unavailable') : 'not checked yet'}`),
       a.usage && a.usage.ok ? a.usage.windows.map(meter) : null)));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px;overflow:auto' });
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Accounts'), el('div', { class: 'meta' }, 'The sign-ins agent sessions run under. Each account belongs to Claude Code or Codex, which decides the runtime; several can be signed in at once. Pick account and model per role, per person, or per spawned worker.')),
-    el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+    el('div', { class: 'body flush configuration-detail' }, detail));
+  shell.setConfigurationAccounts(listEl);
   if (!name) {
     detail.append(el('div', { class: 'muted' }, 'Pick an account to see its limits and how to sign it in, or register another.'));
-    for (const archive of await api('usage-history')) detail.append(await usagePanel(archive.account, archive));
+    const archives = await api('usage-history');
+    if (!current()) return;
+    for (const archive of archives) detail.append(await usagePanel(archive.account, archive));
     return;
   }
 
@@ -2006,8 +2011,10 @@ async function viewAccounts(name) {
         u.windows.length ? el('div', { style: 'max-width:420px' }, u.windows.map(meter)) : el('p', { class: 'muted' }, u.note || 'No plan limits reported.'),
         u.note && u.windows.length ? el('p', { class: 'muted' }, u.note) : null,
         u.models.length ? el('p', { class: 'muted' }, 'Models: ' + u.models.map(m => m.id + (m.default ? ' (default)' : '')).join(', ')) : null],
-      el('div', { class: 'actions' }, act('Check now', async () => { await api('accounts/refresh', { name: a.name }); route(); return ''; }, ''))));
-    detail.append(await usagePanel(a.name));
+      el('div', { class: 'actions' }, act('Check now', async () => { if (!current()) return ''; await api('accounts/refresh', { name: a.name }); if (current()) route(); return ''; }, ''))));
+    const history = await usagePanel(a.name);
+    if (!current()) return;
+    detail.append(history);
     if (a.kind !== 'api_key_env') detail.append(el('h2', {}, u && u.ok ? 'To sign in as someone else' : 'Sign in'), el('div', { class: 'card' },
       el('p', { class: 'muted', style: 'margin-top:0' }, a.kind === 'config_dir' ? `This account keeps its own sign-in in ${a.value}, apart from every other account. Run this once in a terminal${a.provider === 'claude' ? ', then type /login' : ''}; the harness never sees the password.` : `This account uses whatever ${a.provider === 'codex' ? 'Codex' : 'Claude Code'} is signed in to on this machine.${a.provider === 'claude' ? ' Run it and type /login to change that.' : ''}`),
       el('code', { class: 'cmd' }, a.sign_in)));
@@ -2034,11 +2041,20 @@ async function viewAccounts(name) {
   detail.append(el('h2', {}, isNew ? 'Register an account' : 'Settings'), el('div', { class: 'card' },
     el('div', { class: 'grid2' }, field('Account name', nameIn), field('Runs in', provider), field('Sign-in', kind), valueField), hint, field('Default model', defaultModel), defaultModels, field('Note', note),
     el('div', { class: 'actions' }, act('Save', async () => {
+        if (!current()) return '';
         const r = await tool('account_define', { name: nameIn.value, provider: provider.value, kind: kind.value, value: value.value, default_model: defaultModel.value, note: note.value });
-        api('accounts/refresh', { name: r.name }).then(() => { refresh(); if (location.hash === '#/accounts/' + r.name) route(); }).catch(() => {});
-        if (isNew) location.hash = '#/accounts/' + r.name; else route(); return 'Saved';
+        if (!current()) return '';
+        const destination = '#/accounts/' + r.name, successor = routeEpoch + 1;
+        // Save deliberately replaces this form. Its refresh belongs to that one
+        // successor route, never a later visit or a different company.
+        api('accounts/refresh', { name: r.name }).then(() => {
+          if (epoch !== contextEpoch || injectedContext === null || location.hash !== destination ||
+              !(routeEpoch === successor || isNew && routeEpoch === successor - 1)) return;
+          refresh(); route();
+        }).catch(() => {});
+        if (isNew) location.hash = destination; else route(); return 'Saved';
       }),
-      isNew ? null : act('Remove', async () => { if (!confirm('Remove this account? Role model lists keep unavailable pairs until you remove them. The profile directory and its sign-in stay on disk.')) return ''; await tool('account_delete', { name: a.name }); location.hash = '#/accounts'; refresh(); return ''; }, ''))));
+      isNew ? null : act('Remove', async () => { if (!current()) return ''; if (!confirm('Remove this account? Role model lists keep unavailable pairs until you remove them. The profile directory and its sign-in stay on disk.')) return ''; await tool('account_delete', { name: a.name }); if (!current()) return ''; location.hash = '#/accounts'; refresh(); return ''; }, ''))));
 }
 
 // ── stoppages (T-56): where work is stopped, for managers ──
