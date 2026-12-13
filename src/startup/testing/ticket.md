@@ -1,0 +1,1 @@
+For code changes, run focused checks in your clone and use GitHub Actions for the full suite where it is configured. Include the CI result for the submitted source and any verification gaps in your review handoff.
