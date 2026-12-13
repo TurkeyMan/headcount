@@ -11,6 +11,7 @@ import type { AccountUsage } from './accounts.ts';
 import { selectWorker } from './worker-selection.ts';
 import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink } from './reviews.ts';
 import type { ReviewPacket, ReviewRound, ReviewVerdict } from './reviews.ts';
+import { renderEntry } from './startup-documents.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
@@ -34,6 +35,7 @@ export type Session = {
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
   usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
+  first_prompt_state?: 0 | 1 | 2;
 };
 /** T-7: a session's pending model/account change or handover, and its lineage. Stored as sessions.switch_json. */
 export type SwitchState = {
@@ -58,7 +60,7 @@ export type Item = {
   outcome: string | null; sub_ticket_id: number | null; reviewer_id: number | null;
 };
 type Conversation = { id: number; title: string; agenda: string; kind: string; status: string; created_by: number; summary: string | null; created_at: string; updated_at: string };
-type Project = { id: number; slug: string; name: string; description: string; lead_id: number | null; status: string; now: string; health: string };
+type Project = { id: number; slug: string; name: string; description: string; lead_id: number | null; status: string; now: string; health: string; startup_guidance: string };
 export type EntityRef = [type: string, id: number];
 
 export class HarnessError extends Error {}
@@ -861,14 +863,33 @@ export class Harness {
   ctxSet(by: Staff, scope: string, key: string, value: string) {
     if (value.length > CTX_MAX) fail(`Side-context values are capped at ${CTX_MAX} characters. Put longer material in the knowledge base and keep a pointer here.`);
     const [type, id] = this.ctxOwner(by, scope);
-    this.db.run(`INSERT INTO context (owner_type,owner_id,key,value,updated_by,updated_at) VALUES (?,?,?,?,?,?)
+    const contextKey = terse(key, 60, 'Context key');
+    this.db.tx(() => {
+      const previous = type === 'position'
+        ? this.db.get<{ value: string }>('SELECT value FROM context WHERE owner_type=? AND owner_id=? AND key=?', type, id, contextKey)
+        : undefined;
+      this.db.run(`INSERT INTO context (owner_type,owner_id,key,value,updated_by,updated_at) VALUES (?,?,?,?,?,?)
                  ON CONFLICT (owner_type,owner_id,key) DO UPDATE SET value=excluded.value, updated_by=excluded.updated_by, updated_at=excluded.updated_at`,
-      type, id, terse(key, 60, 'Context key'), value, by.id, now());
+        type, id, contextKey, value, by.id, now());
+      if (type === 'position' && previous?.value !== value) this.notifyRoleContext(by, id, previous ? 'updated' : 'added');
+    });
   }
 
   ctxDelete(by: Staff, scope: string, key: string) {
     const [type, id] = this.ctxOwner(by, scope);
-    this.db.run('DELETE FROM context WHERE owner_type=? AND owner_id=? AND key=?', type, id, key);
+    this.db.tx(() => {
+      const { changes } = this.db.run('DELETE FROM context WHERE owner_type=? AND owner_id=? AND key=?', type, id, key);
+      if (type === 'position' && changes) this.notifyRoleContext(by, id, 'removed');
+    });
+  }
+
+  private notifyRoleContext(by: Staff, positionId: number, action: 'added' | 'updated' | 'removed') {
+    const { slug } = this.position(positionId);
+    this.emit({
+      type: 'position.context_changed', entity: ['position', positionId], actor: by.id,
+      summary: `@${by.handle} ${action} shared side-context for [${slug}]. Read whoami for the current notes.`,
+      notify: this.occupants(positionId).map(({ id }) => id), explicitOnly: true,
+    });
   }
 
   ctxList(ownerType: 'staff' | 'position', ownerId: number) {
@@ -1193,6 +1214,38 @@ export class Harness {
       slug: `kb:${a.slug}`, title: rev.title, version: version ?? a.version, latest_version: a.version, tags: this.tagsOf('kb_article', a.id),
       updated_at: a.updated_at, updated_by: '@' + this.staff(a.updated_by).handle, archived: !!a.archived, related: this.linksOf('kb_article', a.id), body: rev.body,
     };
+  }
+
+  startupArticle(slug: string): { slug: string; version: number; body: string } | undefined {
+    const article = this.db.get<{ version: number; body: string }>(
+      'SELECT version,body FROM kb_articles WHERE slug=? AND archived=0', slug.slice(3));
+    if (article) return { slug, ...article };
+  }
+
+  startupGuidance() {
+    return this.db.get<{ company_name: string; company_text: string }>(
+      'SELECT company_name,company_text FROM startup_guidance WHERE singleton=1');
+  }
+
+  setStartupGuidance(by: number, settings: {
+    company?: { name: string; text: string };
+    projects?: { slug: string; text: string }[];
+    roles?: { slug: string; text: string }[];
+  }) {
+    if (!this.canManage(this.staff(by))) fail('Only a manager can configure startup guidance');
+    this.db.tx(() => {
+      for (const { slug, text } of settings.projects ?? []) {
+        this.db.run('UPDATE projects SET startup_guidance=?,updated_at=? WHERE id=?', text, now(), this.project(slug).id);
+      }
+      for (const { slug, text } of settings.roles ?? []) {
+        this.db.run('UPDATE positions SET role_prompt=? WHERE id=?', text, this.position(slug).id);
+      }
+      if (settings.company) this.db.run(`INSERT INTO startup_guidance (singleton,company_name,company_text) VALUES (1,?,?)
+        ON CONFLICT (singleton) DO UPDATE SET company_name=excluded.company_name, company_text=excluded.company_text`,
+        settings.company.name, settings.company.text);
+      this.emit({ type: 'startup.guidance_updated', entity: ['staff', by], actor: by,
+        summary: `@${this.staff(by).handle} updated startup guidance.`, explicitOnly: true });
+    });
   }
 
   kbHistory(slug: string) {
@@ -1958,10 +2011,15 @@ export class Harness {
         return { error: rejected(reason) };
       }
       const next: SwitchState = { from_session: s.id, backend_default: st.backend_default, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), by: ho.by, at: now() } } : {}) };
-      const prompt = `${HANDOVER_INTRO.replaceAll('S-0', `S-${s.id}`)}\n\n${brief.trim()}${s.prompt ? `\n\n[Waiting for you when the handover happened]\n${s.prompt}` : ''}`;
+      const prompt = this.startupGuidance() ? renderEntry('handover', {
+        'task.previousSession': `S-${s.id}`, 'task.brief': brief.trim(),
+        'task.waitinginput': s.prompt ? `\n\n## Pending input\n\n${s.prompt}` : '',
+      }) : `${HANDOVER_INTRO.replaceAll('S-0', `S-${s.id}`)}\n\n${brief.trim()}${s.prompt ? `\n\n[Waiting for you when the handover happened]\n${s.prompt}` : ''}`;
       // A fresh native session inherits the source's fixed execution settings, not today's staff/role defaults.
-      const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, now(), now());
+      // An already prepared first prompt still waiting in the source queue travels as literal text.
+      const carriedFirstPrompt = s.status !== 'running' && s.first_prompt_state === 1 && !!s.prompt;
+      const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,first_prompt_state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, carriedFirstPrompt ? 1 : 0, now(), now());
       if (s.private_broadcast) this.protectBroadcastRecord(to, me.id);
       this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
       // a session that is not mid-turn has no turn end to close it: close it now
@@ -2080,7 +2138,11 @@ export class Harness {
       let prompt = p.brief ?? '';
       if (p.ticket_id) {
         this.updateTicket(p.ticket_id, p.by, { assignee: worker.handle });
-        prompt = `You have been assigned ticket T-${p.ticket_id}. Read it with ticket_get and assess the underlying issue before choosing an approach.\n\n${prompt}`.trim();
+        prompt = this.startupGuidance() ? renderEntry('assignment', {
+          'task.ticket': `T-${p.ticket_id}`, 'task.additionalbrief': prompt ? `\n\n${prompt}` : '',
+        }) : `You have been assigned ticket T-${p.ticket_id}. Read it with ticket_get and assess the underlying issue before choosing an approach.\n\n${prompt}`.trim();
+      } else if (prompt && this.startupGuidance()) {
+        prompt = renderEntry('brief', { 'task.brief': prompt });
       }
       if (!prompt) fail('Give the worker a ticket_id, a brief, or both');
       const sessionId = this.queuePrompt(worker.id, prompt, { ticket_id: p.ticket_id });
@@ -2184,7 +2246,10 @@ export class Harness {
       const round = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=?`, t.id)!.n + 1;
       if (t.status !== 'review') this.updateTicket(t.id, by, { status: 'review' });
       if (source) {
-        const ask = `Review round ${round} of T-${t.id}, requested by @${me.handle}. Source ${source.id}.\n\n${source.json}\n\n`
+        const ask = this.startupGuidance() ? renderEntry('review', {
+          'task.round': String(round), 'task.ticket': `T-${t.id}`, 'task.requester': me.handle,
+          'task.sourceid': source.id, 'task.packet': source.json,
+        }) : `Review round ${round} of T-${t.id}, requested by @${me.handle}. Source ${source.id}.\n\n${source.json}\n\n`
           + `Read ticket_get and review_get(ticket=T-${t.id}, round=${round}), verify this exact source independently, then use review_submit with this round and source_id. `
           + `Return one overall verdict, every actionable finding grouped P1/P2/P3 with location and requested change, and the full supporting report. `
           + `Use direct clarification only for missing facts that block review. Do not post routine progress/verdict chat or use item_set. Do not edit files, change status or assignee. This generic verdict does not grant Git publication approval.`;
@@ -2212,7 +2277,13 @@ export class Harness {
           (SELECT id FROM events WHERE type<>? AND ((entity_type='conversation' AND entity_id=?) OR (entity_type='ticket' AND entity_id=?)))`,
           now(), now(), reviewer.id, BROADCAST_TYPE, convId, t.id);
         const earlier = revived ? `You reviewed T-${t.id} before, in an earlier session that has since ended. Your earlier findings are in C-${convId}: read them first.\n\n` : '';
-        this.queuePrompt(reviewer.id, `${earlier}You have been asked to review T-${t.id} (C-${convId}).\n\n${ask}`, { ticket_id: t.id, position: REVIEW_POOL, conversations: [convId] });
+        const queued = this.startupGuidance() ? renderEntry('review-legacy', {
+          'task.earlierreview': earlier, 'task.ticket': `T-${t.id}`, 'task.conversation': `C-${convId}`,
+          'task.round': String(round), 'task.title': t.title, 'task.requester': me.handle,
+          'task.reviewnote': note?.trim() ? `\n\n${note.trim()}` : '', 'task.reviewer': reviewer.handle,
+          'task.revisioncue': round > 1 ? ' and what changed since your last round' : '', 'task.check': String(item.id),
+        }) : `${earlier}You have been asked to review T-${t.id} (C-${convId}).\n\n${ask}`;
+        this.queuePrompt(reviewer.id, queued, { ticket_id: t.id, position: REVIEW_POOL, conversations: [convId] });
       }
       this.emit({ type: 'review.requested', entity: ['ticket', t.id], actor: by, project_id: t.project_id, payload: { reviewer: reviewer.id, round, conversation: convId, reason: how, revived: !!revived, skipped: [...new Set(skipped)] },
         summary: `T-${t.id} review round ${round} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}), C-${convId}` });
@@ -2360,10 +2431,15 @@ export class Harness {
     const last = this.db.get<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 1', s.id);
     this.db.run(`UPDATE staff SET status='active' WHERE id=?`, s.id);
     this.seat(s.id, role.slug);
-    if (queue) this.queuePrompt(s.id, `You have been revived for ${reason}. Your role is ${role.title}. `
-      + (last ? `Earlier session: S-${last.id}. Read its record if needed; its home and native session have ended. ` : '')
-      + (ticketId ? `Read T-${ticketId} with ticket_get and reassess the issue in light of the follow-up assignment.` : `Read ${conversations.map(id => `C-${id}`).join(', ')} with conv_read and answer the new message.`),
-      { ticket_id: ticketId, position: role.slug, conversations });
+    if (queue) {
+      const earlier = last ? `Earlier session: S-${last.id}. Read its record if needed; its home and native session have ended. ` : '';
+      const followup = ticketId ? `Read T-${ticketId} with ticket_get and reassess the issue in light of the follow-up assignment.`
+        : `Read ${conversations.map(id => `C-${id}`).join(', ')} with conv_read and answer the new message.`;
+      const prompt = this.startupGuidance() ? renderEntry('revival', {
+        'task.reason': reason, 'role.title': role.title, 'task.earlierSession': earlier, 'task.followup': followup,
+      }) : `You have been revived for ${reason}. Your role is ${role.title}. ${earlier}${followup}`;
+      this.queuePrompt(s.id, prompt, { ticket_id: ticketId, position: role.slug, conversations });
+    }
     this.emit({ type: 'staff.revived', entity: ['staff', s.id], summary: `@${s.handle} is back for ${reason}` });
   }
 

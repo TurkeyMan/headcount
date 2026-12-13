@@ -7,6 +7,10 @@ export const DATA_DIR = resolve(process.env.HARNESS_HOME ?? join(import.meta.dir
 
 const SCHEMA = `
 -- ── org ──
+CREATE TABLE IF NOT EXISTS startup_guidance (
+  singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+  company_name TEXT NOT NULL, company_text TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS positions (
   id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '', role_prompt TEXT NOT NULL DEFAULT '',
@@ -303,6 +307,8 @@ export class DB {
         this.ensureColumn('sessions', 'pause_now', 'INTEGER NOT NULL DEFAULT 0');   // T-43: a "Pause now" the host has yet to carry out (stop the running turn)
         this.ensureColumn('sessions', 'active_prompt', 'TEXT');   // T-66: JSON { text, convs } retained until the turn outcome commits
         this.ensureColumn('sessions', 'private_broadcast', 'INTEGER NOT NULL DEFAULT 0');
+        this.ensureColumn('sessions', 'first_prompt_state', 'INTEGER NOT NULL DEFAULT 0'); // 0 unprepared, 1 prepared in flight/queued, 2 settled
+        this.ensureColumn('projects', 'startup_guidance', "TEXT NOT NULL DEFAULT ''");
         this.ensureColumn('notices', 'claimed_session', 'INTEGER');   // delivery ownership, not the addressee (D-1)
         this.ensureColumn('notices', 'broadcast_pending', 'INTEGER NOT NULL DEFAULT 0');
         this.raw.exec('CREATE INDEX IF NOT EXISTS notices_broadcast_pending ON notices(staff_id) WHERE broadcast_pending=1');

@@ -2,7 +2,7 @@
 // its identity, confines it to a home directory, and wakes it when notices arrive.
 import { randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { DATA_DIR, now } from './db.ts';
@@ -14,6 +14,8 @@ import { RECORD_DORMANT_MS, appendClaude, captureSession, claudeStore, codexItem
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
+import { prepareSessionHome } from './home-bootstrap.ts';
+import { startupDocuments } from './startup-documents.ts';
 import { restartFile } from './host-control.ts';
 import { sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
 import { codexSandbox, codexSandboxNotice } from './codex-sandbox.ts';
@@ -122,7 +124,7 @@ export type HostOptions = {
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
 type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
-type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string };
+type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; workspaceInstructions?: string };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
 type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
@@ -223,7 +225,7 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
 /** Event types that are for awareness only: delivered with the next wake-up, never a reason for one. */
 export const QUIET_TYPES = ['ticket.landed'];
 /** Event types that never wake anyone, not even as a batch: they only ride along with a wake-up that happens anyway (T-43 pause notices). */
-export const LAZY_TYPES = ['staff.paused', 'staff.resumed', 'rest.noted'];   // rest.noted (T-56): a record for counts and the waiting card, never news
+export const LAZY_TYPES = ['staff.paused', 'staff.resumed', 'rest.noted', 'position.context_changed'];
 const AWARENESS_TYPES = [...QUIET_TYPES, ...LAZY_TYPES, BROADCAST_TYPE];
 
 /** The prompt a session resumes on after a "Pause now" stopped it mid-turn (T-43, C-26). */
@@ -657,25 +659,53 @@ export class Host {
     this.running.set(sessionId, { abort: () => { aborted = true; } });
     let s = h.session(sessionId);
     const me: Staff = h.staff(s.staff_id), tag = `[S-${sessionId} @${me.handle}]`;
-    const given = s.prompt;   // as queued, before the starting points below are added (they are added again on a fresh start)
-    let prompt = given ?? 'Continue.';
+    const given = s.prompt;
+    const taskMessage = given ?? 'Continue.';
+    let startingPoints = '';
     // A new ticket session starts with what the organisation already knows about the subject, so the first move is to read and ask, not to explore.
     // never run before (a session gets its token on its first turn); a session switched to Codex has no thread yet but has run
     const firstRun = !h.db.get<{ token: string | null }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
-    if (firstRun && s.ticket_id) {
+    const prepareFirstPrompt = firstRun && !s.first_prompt_state;
+    if (prepareFirstPrompt && s.ticket_id) {
       const t = h.ticket(s.ticket_id), known = h.whoKnows(`${t.title} ${h.tagsOf('ticket', t.id).join(' ')}`, me.id, 3);
       const lines = [
         known.already_written.length ? `Articles: ${known.already_written.join('; ')}` : '',
         known.past_work.length ? `Finished work on similar ground: ${known.past_work.join('; ')}` : '',
         known.people.length ? `People with context: ${known.people.map(p => `${p.who} (${p.because.slice(0, 2).join(', ')})`).join('; ')}` : '',
       ].filter(Boolean);
-      if (lines.length) prompt += `\n\n[Starting points the harness found for this ticket. Read and ask before exploring from scratch.]\n${lines.join('\n')}`;
+      if (lines.length) startingPoints = `\n\n[Starting points the harness found for this ticket. Read and ask before exploring from scratch.]\n${lines.join('\n')}`;
     }
-    const home = s.home_dir ?? join(DATA_DIR, 'homes', `S-${sessionId}-${me.handle}`);
-    mkdirSync(home, { recursive: true });
+    let home = s.home_dir ?? join(DATA_DIR, 'homes', `S-${sessionId}-${me.handle}`);
+    let workspaceInstructions: string | undefined;
+    let renderedTask: string | undefined;
+    let privateStartup = false;
+    try {
+      const role = s.position_id ? h.position(s.position_id) : h.seatsOf(me.id)[0];
+      const task = prepareFirstPrompt ? { message: taskMessage, startingPoints } : undefined;
+      const repository = startupDocuments(h, s, me, role, task);
+      if (repository) {
+        const companyDatabase = h.db.get<{ file: string }>("SELECT file FROM pragma_database_list WHERE name='main'")?.file;
+        if (!companyDatabase) throw new Error('Home bootstrap requires an owning company database');
+        if (!s.home_dir) home = join(dirname(companyDatabase), 'homes', `S-${sessionId}-${me.handle}`);
+      }
+      for (const diagnostic of repository?.diagnostics ?? []) this.opts.log(`${tag} ${diagnostic}`);
+      const prepared = prepareSessionHome(home, repository);
+      workspaceInstructions = prepared.snapshot;
+      renderedTask = prepared.taskPrompt;
+      privateStartup = !!repository?.hasPersonalNotes;
+    } catch (e) {
+      this.running.delete(sessionId);   // preparation precedes active_prompt UPDATE; leave the queued work untouched
+      throw e;
+    }
+    let prompt = renderedTask ?? taskMessage + startingPoints;
+    const dispatch = renderedTask ?? given;
+    const firstPromptState = renderedTask === undefined ? s.first_prompt_state ?? 0 : 1;
     const startConvs: number[] = JSON.parse(s.prompt_convs || '[]');   // read before the UPDATE below clears it (s is re-read after)
     this.turnConvs.set(sessionId, new Set(startConvs));
-    h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', pause_now=0, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: given, convs: startConvs }), home, now(), sessionId);
+    h.db.tx(() => {
+      if (privateStartup) h.protectBroadcastRecord(sessionId, me.id);
+      h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', first_prompt_state=?, pause_now=0, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: dispatch, convs: startConvs }), firstPromptState, home, now(), sessionId);
+    });
     // Account, runtime and model are fixed when a session first runs: its transcript lives with that sign-in, so a resume must use the same one.
     if (firstRun) {
       if (h.switchState(s).from_session !== undefined && s.runtime) {
@@ -735,7 +765,7 @@ export class Host {
       out = { error: invalidExecution, retryable: false, unanswered: [prompt], unansweredConvs: startConvs };
       initialCarried = true;
     } else try {
-      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag };
+      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, workspaceInstructions };
       out = aborted ? { error: 'aborted by host' } : await (s.runtime === 'codex' ? this.runCodex(turn) : this.runClaude(turn));
     } catch (e) {
       out = { error: (e as Error).message };
@@ -751,8 +781,8 @@ export class Host {
     if (this.pausing.delete(sessionId) && out.error === 'aborted by host') out.paused = true;
     // T-43 review: a host abort (Pause now, host stop) before the runtime established a resumable session would lose what the
     // turn was given, since the prompt was cleared when it started: carry it into the requeue, as the limit branch below does.
-    if (!initialCarried && out.error === 'aborted by host' && given && (interruptedDuringStop || !h.session(sessionId).sdk_session_id)) {
-      out.unanswered = [given, ...(out.unanswered ?? [])]; out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])];
+    if (!initialCarried && out.error === 'aborted by host' && dispatch && (interruptedDuringStop || !h.session(sessionId).sdk_session_id)) {
+      out.unanswered = [dispatch, ...(out.unanswered ?? [])]; out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])];
       initialCarried = true;
     }
     const allConvs = [...this.turnConvs.get(sessionId) ?? []];
@@ -765,6 +795,12 @@ export class Host {
         if (!initialCarried && !h.session(sessionId).sdk_session_id) { out.unanswered = [prompt, ...(out.unanswered ?? [])]; out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])]; initialCarried = true; }
       } catch (e) { this.opts.log(`${tag} could not pause the account: ${(e as Error).message}`); }
     }
+    if (firstPromptState === 1 && !initialCarried && out.error && !h.session(sessionId).sdk_session_id) {
+      out.unanswered = [prompt, ...(out.unanswered ?? [])];
+      out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])];
+      initialCarried = true;
+    }
+    const nextFirstPromptState = firstPromptState === 1 && !initialCarried ? 2 : firstPromptState;
     // T-41: steers the turn never answered are requeued as text (afterTurn), so their conversations go with them to the next turn
     // and are not charged to this one, unless this turn also handled something else from them (its own prompt, or a steer it answered).
     const carried = [...new Set(out.unansweredConvs ?? [])];
@@ -797,8 +833,8 @@ export class Host {
       const publicError = s.private_broadcast ? 'See the private session record for details.' : error;
       const nextConvs = convsFor(decision, s);
       h.db.tx(() => {
-        h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
-          kind === 'finish' ? 'running' : status, next, JSON.stringify(nextConvs), error, now(), status, now(), sessionId);   // finish() itself closes the session
+        h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, first_prompt_state=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
+          kind === 'finish' ? 'running' : status, next, JSON.stringify(nextConvs), nextFirstPromptState, error, now(), status, now(), sessionId);   // finish() itself closes the session
         this.h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
       });
       if (unanswered.length) this.transcript(sessionId, `REQUEUED ${unanswered.length} steered message(s) the turn never answered`);
@@ -837,8 +873,8 @@ export class Host {
         if (cur.status === 'running') {
           const d = decision ?? afterTurn({ ...out, error: out.error ?? 'bookkeeping after the turn failed', retryable: false }, cur);
           h.db.tx(() => {
-            h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, error=?, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
-              d.status, d.prompt, JSON.stringify(convsFor(d, cur)), d.error, d.status, now(), sessionId);
+            h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, first_prompt_state=?, error=?, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
+              d.status, d.prompt, JSON.stringify(convsFor(d, cur)), nextFirstPromptState, d.error, d.status, now(), sessionId);
             h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
           });
         }
@@ -847,7 +883,7 @@ export class Host {
   }
 
   /** A turn in Claude Code, through the Agent SDK. The harness tools are served in-process. */
-  private async runClaude({ s, me, prompt, home, account, tag }: Turn): Promise<Outcome> {
+  private async runClaude({ s, me, prompt, home, account, tag, workspaceInstructions }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, ac = new AbortController();
     const ctx: Ctx = { h, staffId: me.id, sessionId, home };
     const server = createSdkMcpServer({
@@ -873,11 +909,11 @@ export class Host {
     let wake: (() => void) | undefined, closed = false, unread = 0;
     let rejected: SDKRateLimitInfo | undefined;   // a usage limit the runtime reported refusing this turn
     const sent = new Map<string, { urgent: boolean; asPrompt?: string; convs?: number[] }>(), replayed = new Set<string>(), answered = new Set<string>();
-    const push = (text: string, priority?: 'now' | 'next', asPrompt?: string, convs?: number[]) => {
+    const push = (text: string, priority?: 'now' | 'next', asPrompt?: string, convs?: number[], composed = false) => {
       unread++;
       const uuid = randomUUID();
       sent.set(uuid, { urgent: priority === 'now', asPrompt, convs });
-      queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, ...(priority ? { priority } : {}) } as SDKUserMessage);
+      queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, ...(priority ? { priority } : {}), ...(composed ? { client_composed: true } : {}) } as SDKUserMessage);
       wake?.();
     };
     const close = () => { closed = true; wake?.(); };
@@ -888,7 +924,9 @@ export class Host {
         await new Promise<void>(r => { wake = r; });
       }
     }
-    push(prompt);
+    // settingSources stays empty: supply only verified generated bytes as workspace context, without loading settings/hooks/imports.
+    push(workspaceInstructions ? `[Verified session-home workspace guidance; runtime and tool policy remain authoritative]\n${workspaceInstructions}\n\n${prompt}` : prompt,
+      undefined, undefined, undefined, !!workspaceInstructions);
     this.running.set(sessionId, {
       abort: () => { ac.abort(); close(); },
       steer: async (text, urgent, asPrompt, convs) => { if (closed) return false; push(text, urgent ? 'now' : 'next', asPrompt, convs); return true; },
