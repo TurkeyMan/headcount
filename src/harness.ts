@@ -2013,7 +2013,7 @@ export class Harness {
           payload: { account: c.account.name, account_id: c.account.id, model: c.model, runtime: c.account.provider,
             reason: selection.reason, quota: c.quota, used_pct: c.used_pct, resets_at: c.resets_at,
             pace: c.pace, reserve: c.reserve, weekly: c.weekly,
-            checked_at: c.checked_at, compatibility: c.compatibility, excluded: selection.excluded } });
+            checked_at: c.checked_at, compatibility: c.compatibility, excluded: selection.excluded, considered: selection.considered } });
       }
       return id;
     });

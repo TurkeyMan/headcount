@@ -8,6 +8,9 @@ type Reading = { account: Account; model: string | null; order: number; compatib
   quota: 'known' | 'unknown'; note: string; used_pct: number | null; resets_at: string | null;
   checked_at: string | null; active: number; pace: number | null; reserve: boolean;
   weekly: { key: string; used_pct: number; resets_at: string; elapsed: number; pace: number; reserve: boolean }[] };
+export const SAME_RESET_MS = 60_000;
+// Windows the provider reports without a duration: Claude model buckets and extra usage.
+const undated = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && (key.startsWith('claude:model:') || key === 'claude:extra_usage');
 const fits = (provider: string, model: string) => (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
 const object = (s: string | null): any => { try { const o = JSON.parse(s ?? 'null'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
 
@@ -38,7 +41,7 @@ export function selectWorker(models: (string | { account_id: number; model: stri
     if (!fresh) {
       known = false; note = 'usage missing, failed or stale';
     } else if (!windows.length || windows.some(w => !w || typeof w.used_pct !== 'number' || !Number.isFinite(w.used_pct)
-      || w.used_pct < 0 || w.used_pct > 100 || typeof w.duration_ms !== 'number' || !Number.isFinite(w.duration_ms) || w.duration_ms <= 0
+      || w.used_pct < 0 || w.used_pct > 100 || (w.duration_ms == null ? !undated(account.provider, w.key) : typeof w.duration_ms !== 'number' || !Number.isFinite(w.duration_ms) || w.duration_ms <= 0)
       || (w.resets_at != null && (!Number.isFinite(Date.parse(w.resets_at)) || Date.parse(w.resets_at) <= at)))) {
       known = false; note = 'quota windows missing, invalid or expired';
     }
@@ -55,6 +58,18 @@ export function selectWorker(models: (string | { account_id: number; model: stri
         else if (model === null || !['claude:seven_day_opus', 'claude:seven_day_sonnet'].includes(w.key)) {
           known = false; note = 'weekly model applicability is ambiguous';
         }
+      }
+      // Model-scoped buckets (e.g. claude:model:Fable) report no duration. They constrain only
+      // models in that bucket; one sharing the overall weekly reset is read as part of that cycle.
+      for (const w of windows) {
+        const bucket = typeof w?.key === 'string' && w.key.startsWith('claude:model:') ? w.key.slice(13).trim().toLowerCase() : null;
+        if (!bucket || w.duration_ms === WEEK_MS) continue;
+        if (model === null) { known = false; note = 'weekly model applicability is ambiguous'; continue; }
+        if (!model.toLowerCase().split(/[^a-z0-9]+/).includes(bucket)) continue;
+        const cycle = Date.parse(w.resets_at), overall = applicable.find(o => o.key === 'claude:seven_day');
+        if (w.duration_ms == null && overall && Math.abs(Date.parse(overall.resets_at) - cycle) <= SAME_RESET_MS) {
+          applicable.push({ ...w, duration_ms: WEEK_MS });
+        } else { known = false; note = `model-scoped quota ${w.key} has no identifiable weekly cycle`; }
       }
     } else if (weekly.length === 1 && /^codex:codex:(primary|secondary):10080$/.test(weekly[0].key ?? '')) {
       applicable = weekly;
@@ -84,8 +99,12 @@ export function selectWorker(models: (string | { account_id: number; model: stri
     || (a.resets_at ? Date.parse(a.resets_at) : Infinity) - (b.resets_at ? Date.parse(b.resets_at) : Infinity) : 0)
     || a.active - b.active || a.account.id - b.account.id || a.order - b.order);
   const choice = pool[0];
+  // Unknown-quota candidates lose to any known one; say so rather than dropping them silently.
+  if (known.length) for (const c of candidates) if (c.quota === 'unknown')
+    excluded.push({ account: c.account.name, model: c.model, reason: `quota unknown (${c.note}); ranked behind known-quota candidates` });
+  const considered = pool.map(c => ({ account: c.account.name, model: c.model, quota: c.quota, pace: c.pace, reserve: c.reserve, note: c.note }));
   const reason = !choice ? 'No eligible account/model pair' : choice.quota === 'known'
     ? `Weekly cycle pace ${choice.pace!.toFixed(4)} (lower is preferred); ${choice.weekly.map(w => `${w.key}: ${w.used_pct}% used / ${(w.elapsed * 100).toFixed(2)}% cycle elapsed, reset ${w.resets_at}`).join('; ')}. ${choice.reserve ? '90% soft reserve used because no unreserved known-quota candidate remains' : 'No reserve penalty (below 90% or within final 6 hours)'}. One-hour elapsed floor; earlier weekly reset, live sessions and stable order break ties. Percentages are not comparable absolute credits`
     : `Usage unknown: ${choice.note}; deterministic fallback by live sessions and stable order`;
-  return { choice, reason, excluded };
+  return { choice, reason, excluded, considered };
 }
