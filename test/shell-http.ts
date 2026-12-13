@@ -18,14 +18,14 @@ try {
   assert.equal(page.status,200);
   assert.match(source, /<script type="module">/);
   assert.doesNotMatch(source, /\son(?:click|change|input|load)\s*=|javascript:|\beval\(/i);
-  for (const name of ['management-application.js','management-recovery.js','role-access.js','projects.js','projects.css','company-binding.js','company-message-transport.js','shell.js','shell.css','attention.js','attention.css','attention-binding.js','tickets.js','tickets.css','personal-conversations.js','personal-conversations.css','message-state.js','message-renderer.js','message-panes.js','message-workspace.js','message-panes.css']) {
+  for (const name of ['management-application.js','management-recovery.js','role-access.js','projects.js','projects.css','company-binding.js','company-context.js','company-selector.js','company-message-transport.js','shell.js','shell.css','attention.js','attention.css','attention-binding.js','tickets.js','tickets.css','personal-conversations.js','personal-conversations.css','message-state.js','message-renderer.js','message-panes.js','message-workspace.js','message-panes.css']) {
     const mime=name.endsWith('.js')?'text/javascript':'text/css';
     const reply=await fetch(web.url+'/assets/'+name);
     assert.equal(reply.status,200);
     assert.match(reply.headers.get('content-type') || '',new RegExp(mime));
     assert.equal(await reply.text(),readFileSync(new URL('../src/web/'+name,import.meta.url),'utf8'));
   }
-  for (const path of ['/assets/unknown.js','/assets/%2e%2e%2fsrc%2fdb.ts','/assets/company-context.js']) {
+  for (const path of ['/assets/unknown.js','/assets/%2e%2e%2fsrc%2fdb.ts','/assets/company-registry.js']) {
     assert.equal((await fetch(web.url+path)).status,404,path);
   }
   console.log('PASS no-build module startup source, exact allowlisted assets/MIME, unknown/traversal rejection, inline-handler/global audit');
