@@ -53,18 +53,35 @@ export function createShell({ root, onNavigate = () => {} }) {
     rail.append(link); links.set(view, { link, count });
   }
   const media = matchMedia('(max-width: 760px)');
-  let current = 'team', disposed = false;
+  let current = 'team', disposed = false, contextVisible = true;
+  const hasContent = node => {
+    if (!node || node.isConnected === false || node.hidden || node.inert || node.getAttribute?.('aria-hidden') === 'true') return false;
+    if (node.nodeType === 3) return Boolean(node.textContent.trim());
+    if (node.matches?.('a[href],button,input,select,textarea,summary,[role="button"]')) return true;
+    return [...(node.childNodes || node.children || [])].some(hasContent);
+  };
+  function syncSidebar() {
+    if (disposed) return;
+    const visible = current !== 'roles' || hasContent(companyHost) || hasContent(projectHost) || hasContent(sidebars.get(current));
+    const moveFocus = !visible && (sidebar.contains(document.activeElement) || document.activeElement === toggle);
+    contextVisible = visible;
+    app.classList.toggle('no-context-sidebar', !visible); sidebar.hidden = !visible; toggle.hidden = !visible;
+    if (!visible) closeDrawer(false);
+    sidebar.inert = !visible || (media.matches && !app.classList.contains('drawer-open'));
+    if (moveFocus) { titleNode.tabIndex = -1; titleNode.focus({ preventScroll: true }); }
+  }
   function closeDrawer(returnFocus = true) {
     const wasOpen = app.classList.contains('drawer-open');
     app.classList.remove('drawer-open'); toggle.setAttribute('aria-expanded', 'false');
     if (media.matches) sidebar.inert = true;
-    if (wasOpen && returnFocus) toggle.focus();
+    if (wasOpen && returnFocus && contextVisible) toggle.focus();
   }
   function openDrawer() {
+    if (!contextVisible) return;
     sidebar.inert = false; app.classList.add('drawer-open');
     toggle.setAttribute('aria-expanded', 'true'); close.focus();
   }
-  function syncMedia() { closeDrawer(false); sidebar.inert = media.matches; }
+  function syncMedia() { closeDrawer(false); syncSidebar(); }
   function keydown(e) {
     if (!app.classList.contains('drawer-open')) return;
     // A body-mounted native dialog owns its own Escape/Tab and focus return.
@@ -82,6 +99,9 @@ export function createShell({ root, onNavigate = () => {} }) {
   close.addEventListener('click', () => closeDrawer()); backdrop.addEventListener('click', () => closeDrawer());
   sidebar.addEventListener('click', e => { if (e.target.closest('a[href]')) closeDrawer(); });
   document.addEventListener('keydown', keydown); media.addEventListener('change', syncMedia); syncMedia();
+  const contentObserver = typeof MutationObserver === 'function' ? new MutationObserver(syncSidebar) : null;
+  for (const host of [companyHost, projectHost, sidebarHost]) contentObserver?.observe(host,
+    { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'inert', 'aria-hidden'] });
   return {
     sidebarHost, companyHost, projectHost, paneHost, viewHost, identity,
     setViewAvailable(view,available){const entry=links.get(view);if(entry)entry.link.hidden=!available;},
@@ -90,6 +110,7 @@ export function createShell({ root, onNavigate = () => {} }) {
       const old = sidebars.get(view);
       if (old !== node) { old?.remove(); sidebars.set(view, node); sidebarHost.append(node); }
       for (const [key, item] of sidebars) item.hidden = key !== current;
+      syncSidebar();
     },
     update({ view = current, title, attentionCount = 0, unreadCount = 0, unreadAlerts = 0, destination }) {
       if (disposed) return;
@@ -106,6 +127,7 @@ export function createShell({ root, onNavigate = () => {} }) {
         count.textContent = label(value); count.hidden = key==='decisions' ? false : value===0;
         link.setAttribute('aria-label', key === 'decisions' ? `Attention: ${label(attentionCount)} open requests, ${label(unreadAlerts)} unread alerts` : link.title + (value===null ? ', Unknown' : value ? `, ${label(value)}` : ''));
       }
+      syncSidebar();
     },
     closeDrawer,
     /** Called by approved context adapter before exposing a different company. */
@@ -117,6 +139,7 @@ export function createShell({ root, onNavigate = () => {} }) {
     },
     dispose() {
       disposed = true; document.removeEventListener('keydown', keydown);
+      contentObserver?.disconnect();
       media.removeEventListener('change', syncMedia); app.remove();
     },
   };
