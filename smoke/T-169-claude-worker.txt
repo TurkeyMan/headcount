@@ -1,0 +1,1 @@
+T-169 Claude-pool worker smoke test (T-174). Safe to close; not for merge.
