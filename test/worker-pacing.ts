@@ -73,4 +73,54 @@ assert.equal(selectWorker([model], [a, { ...a, id: 2 }], new Map([[1, 1]]), at).
 assert.match(pick(a).reason, /40% used \/ 80.00% cycle elapsed/);
 assert.match(pick(a).reason, /not comparable absolute credits/);
 assert.equal(pick(account(1, [])).choice?.pace, null);
+
+// T-184: live shape where Claude reports an undated model bucket (claude:model:Fable) beside its
+// weekly window. Claude 29.4% at ~30% elapsed must beat Codex 32% at ~11% elapsed.
+{
+  const now = Date.parse('2026-12-13T11:31:00Z'), checked_at = iso(now - 60_000);
+  const fableReset = '2026-12-18T06:00:00.031056+00:00';
+  const live = account(1, [
+    { key: 'claude:five_hour', duration_ms: 5 * hour, label: '5-hour', used_pct: 24, resets_at: '2026-12-13T11:40:00.030860+00:00' },
+    { key: 'claude:seven_day', duration_ms: WEEK_MS, label: 'Weekly', used_pct: 29.4, resets_at: '2026-12-18T06:00:00.030886+00:00' },
+    { key: 'claude:model:Fable', label: 'Fable', used_pct: 12.6, resets_at: fableReset }],
+  { checked_at, models: [{ id: opus }, { id: 'claude-fable-5-2' }] }, 'claude');
+  const codex = account(2, [{ key: 'codex:codex:primary:10080', duration_ms: WEEK_MS, label: 'Weekly', used_pct: 32, resets_at: '2026-12-19T16:33:09.000Z' }],
+    { checked_at, models: [{ id: 'gpt-6.2-sol' }] });
+  const spawn = selectWorker([opus, 'gpt-6.2-sol'], [live, codex], new Map(), now, true);
+  assert.equal(spawn.choice?.account.id, 1, 'Claude with lower weekly pace is selected');
+  assert.equal(spawn.choice?.quota, 'known');
+  assert.deepEqual(spawn.choice?.weekly.map(w => w.key), ['claude:seven_day'], 'Fable bucket does not apply to Opus');
+  assert.deepEqual(spawn.considered.map(c => [c.account, c.quota]), [['account-1', 'known'], ['account-2', 'known']]);
+  const fable = selectWorker(['claude-fable-5-2'], [live], new Map(), now, true).choice!;
+  assert.equal(fable.quota, 'known');
+  assert.deepEqual(fable.weekly.map(w => w.key), ['claude:seven_day', 'claude:model:Fable'], 'bucket sharing the weekly reset joins that cycle');
+  const heavyFable = account(1, [JSON.parse(live.usage_json!).windows[1], { key: 'claude:model:Fable', label: 'Fable', used_pct: 95, resets_at: fableReset }],
+    { checked_at, models: [{ id: 'claude-fable-5-2' }] }, 'claude');
+  assert.equal(selectWorker(['claude-fable-5-2'], [heavyFable], new Map(), now).choice?.reserve, true, 'bucket pressure counts for its own models');
+  const offCycle = account(1, [JSON.parse(live.usage_json!).windows[1], { key: 'claude:model:Fable', label: 'Fable', used_pct: 5, resets_at: iso(now + 3600_000) }],
+    { checked_at, models: [{ id: opus }, { id: 'claude-fable-5-2' }] }, 'claude');
+  assert.equal(selectWorker(['claude-fable-5-2'], [offCycle], new Map(), now).choice?.quota, 'unknown', 'bucket with its own reset has no known cycle');
+  assert.equal(selectWorker([opus], [offCycle], new Map(), now).choice?.quota, 'known', 'other buckets never block unrelated models');
+  // An exhausted bucket blocks its own models and the provider default (which may use it), never unrelated models.
+  const spentFable = account(1, [JSON.parse(live.usage_json!).windows[1], { key: 'claude:model:Fable', label: 'Fable', used_pct: 100, resets_at: fableReset }],
+    { checked_at, models: [{ id: opus }, { id: 'claude-fable-5-2' }] }, 'claude');
+  const spentOpus = selectWorker([opus, 'gpt-6.2-sol'], [spentFable, codex], new Map(), now, true);
+  assert.equal(spentOpus.choice?.account.id, 1, 'exhausted Fable bucket does not exclude Opus');
+  assert.equal(spentOpus.choice?.quota, 'known');
+  assert.deepEqual(spentOpus.excluded, []);
+  const spentFableOnly = selectWorker(['claude-fable-5-2'], [spentFable], new Map(), now, true);
+  assert.equal(spentFableOnly.choice, undefined, 'exhausted Fable bucket excludes Fable');
+  assert.match(spentFableOnly.excluded[0].reason, /exhausted quota \(claude:model:Fable\)/);
+  const spentDefault = selectWorker([{ account_id: 1, model: null }], [spentFable], new Map(), now, true);
+  assert.equal(spentDefault.choice, undefined, 'provider default may resolve into the exhausted bucket');
+  assert.match(spentDefault.excluded[0].reason, /claude:model:Fable may apply to the provider default/);
+  // Undated windows remain invalid outside the recognised Claude buckets.
+  const undatedCodex = account(2, [JSON.parse(codex.usage_json!).windows[0], { key: 'codex:codex:secondary:unknown', label: 'x', used_pct: 1, resets_at: null }],
+    { checked_at, models: [{ id: 'gpt-6.2-sol' }] });
+  assert.equal(selectWorker(['gpt-6.2-sol'], [undatedCodex], new Map(), now).choice?.quota, 'unknown');
+  // An unknown candidate outranked by known quota is reported, not dropped silently.
+  const mixed = selectWorker(['gpt-6.2-sol', opus], [undatedCodex, live], new Map(), now, true);
+  assert.equal(mixed.choice?.account.id, 1);
+  assert.ok(mixed.excluded.some(x => x.account === 'account-2' && /quota unknown \(quota windows missing, invalid or expired\); ranked behind known-quota candidates/.test(x.reason)));
+}
 console.log('PASS weekly relative pace, soft reserve, six-hour boundary, cycle/sample validity, model applicability, holds, unknown fallback and stable alias ties');
