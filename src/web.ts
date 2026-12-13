@@ -14,6 +14,9 @@ import { refreshAccounts } from './accounts.ts';
 import { recordsFor } from './records.ts';
 import { restOf, waitInputs, waitingOn } from './waiting.ts';
 import { modelOptions } from './model-options.ts';
+import { settingsView } from './settings.ts';
+import type { HostObservation } from './settings.ts';
+export type HostObservationCallback = () => HostObservation;
 import { webDm, webConversation, parseWebSessionLog } from './web-message-resources.ts';
 import type { WaitInputs } from './waiting.ts';
 import { codexSandbox } from './codex-sandbox.ts';
@@ -71,7 +74,7 @@ export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
   return Object.fromEntries(rows.map(t => [`T-${t.id}`, { short: shortLabel(t), title: t.title }]));
 }
 
-export function startWeb(h: Harness, opts: { me: string; port?: number; onListening?: () => void }) {
+export function startWeb(h: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback }) {
   const { recordView, recordSize } = recordsFor(h.context);
   const port = opts.port ?? 4780, meId = h.staff(opts.me).id;
   const sharedWorkdirs = workerWorkdirsFromEnv();
@@ -235,6 +238,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
 
   const routes: [method: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET', /^\/api\/staff\/([\w-]+)\/activity$/, (m, _b, url) => activityPage(m[1], url.searchParams.get('before'))],
+    ['GET', /^\/api\/settings$/, () => settingsView({ home: h.context.home, host: opts.hostSettings?.(), port: boundPort(),
+      portSource: opts.portSource ?? (opts.port === undefined ? 'startWeb default' : 'startWeb port argument'), me: h.staff(meId).handle })],
     ['GET', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET', /^\/api\/state$/, () => ({
       host: hostAlive(), can_restart: h.canManage(h.staff(meId)), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,

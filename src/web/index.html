@@ -817,7 +817,7 @@ function renderSide() {
     return;
   }
   shell.identity.textContent = '@' + S.me;
-  shell.update({ view: section==='create-role'?'roles':section || 'team', title: {team:'Messages',conversations:'Messages',kb:'Find',decisions:'Attention',projects:'Projects','create-role':'Create role'}[section] || section,
+  shell.update({ view: section==='create-role'?'roles':section || 'team', title: {team:'Messages',conversations:'Messages',kb:'Find',decisions:'Attention',settings:'Settings',projects:'Projects','create-role':'Create role'}[section] || section,
     destination: location.hash, attentionCount: injectedContext!==undefined ? attentionCounts.requests : S.decisions.length, unreadCount: injectedContext!==undefined ? null : S.unread, unreadAlerts: injectedContext!==undefined ? attentionCounts.unreadAlerts : S.unread });
   hoststate.replaceChildren(S.host==null?el('div',{class:'muted'},'Host state unavailable.'):S.host === false ? el('div', {class:'offline'}, el('strong',{},'Agents are not running. '),'Messages are recorded; waiting for the host.') : '');
   if (injectedContext===undefined && S.host && S.can_restart) {
@@ -1130,12 +1130,36 @@ async function route() {
     else if (section === 'roles') await viewRoles(id, tab);
     else if (section === 'inbox') await viewInbox();
     else if (section === 'accounts') await viewAccounts(id);
+    else if (section === 'settings') await viewSettings(epoch, sequence);
     else if (section === 'decisions') await viewDecisions();
     else if (section === 'graveyard') { location.hash = id ? '#/team/' + id : '#/team'; }
     else if (section === 'stoppages') await viewStoppages();
     // the landing view replaces the bare entry rather than adding one, so Back from it leaves the app instead of bouncing here again
     else location.replace('#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me));
   } catch (e) { if(epoch===contextEpoch&&sequence===routeEpoch&&(section!=='kb'||kbRenderEpoch===kbEpoch))main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
+}
+
+async function viewSettings(epoch = contextEpoch, sequence = routeEpoch) {
+  const d = await api('settings');
+  if (epoch !== contextEpoch || sequence !== routeEpoch || injectedContext === null) return;
+  const format = v => v === null ? 'Unknown' : String(v);
+  const body = el('div', { class: 'body' }, el('p', {}, d.notice),
+    el('p', { class: 'muted', style: 'overflow-wrap:anywhere' }, 'Current home: ', el('code', {}, d.home),
+      ' · Web identity: ' + d.web_identity),
+    el('p', { class: 'muted' }, d.host_observed_at ? 'Host options observed in this process at ' + new Date(d.host_observed_at).toLocaleString()
+      : 'Running host options unavailable. A heartbeat alone does not report settings. Source defaults below are not live effective values.'));
+  for (const group of [...new Set(d.rows.map(r => r.group))]) {
+    body.append(el('h2', {}, group), ...d.rows.filter(r => r.group === group).map(r =>
+      el('div', { class: 'card', style: 'overflow-wrap:anywhere' }, el('h3', { style: 'margin:0 0 6px' }, r.key),
+        el('p', {}, r.description),
+        el('div', {}, el('strong', {}, 'Observed: '), format(r.observed)),
+        el('div', {}, el('strong', {}, 'Source default / policy: '), format(r.default)),
+        el('div', { class: 'muted' }, 'Value source: ' + r.source),
+        el('div', { class: 'muted' }, 'Scope: ' + r.scope),
+        el('div', { class: 'muted' }, 'Applies: ' + r.applies),
+        el('div', { class: 'muted' }, r.reference))));
+  }
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Settings'), el('div', { class: 'meta' }, 'Read only · current home')), body);
 }
 
 // ── transcript pane shared by DMs and conversations ──

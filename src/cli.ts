@@ -191,7 +191,8 @@ async function main() {
       }
       if (cmd !== 'web') {
         const { Host } = await import('./host.ts');
-        host = new Host(h, { maxConcurrent: Number(flag('max') ?? 4), onRestart: () => {
+        const maxFlag = flag('max');
+        host = new Host(h, { ...(maxFlag === undefined ? {} : { maxConcurrent: Number(maxFlag) }), onRestart: () => {
           if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
           else void shutdown(true);
         },
@@ -202,8 +203,15 @@ async function main() {
       }
       if (cmd !== 'daemon') {
         const { startWeb } = await import('./web.ts');
-        const port = Number(flag('port') ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
-        web = startWeb(h, { me: who, port, onListening: () => landings?.markServeReady() });
+        const portFlag = flag('port');
+        const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
+        web = startWeb(h, { me: who, port, onListening: () => landings?.markServeReady(),
+          portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',
+          hostSettings: host ? () => {
+            const snapshot = host!.settings();
+            if (snapshot.sources.maxConcurrent === 'HostOptions.maxConcurrent constructor argument') snapshot.sources.maxConcurrent = 'CLI --max → HostOptions.maxConcurrent';
+            return snapshot;
+          } : undefined });
         console.log(`[web] ${web.url} (acting as @${who}, loopback only)`);
       }
       process.on('SIGINT', () => { void shutdown(); });

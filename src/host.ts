@@ -18,6 +18,8 @@ import { prepareSessionHome } from './home-bootstrap.ts';
 import { startupDocuments } from './startup-documents.ts';
 import { availableRoleWorkdirs, canonicalIfAvailable, sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
 import { codexSandbox, codexSandboxNotice } from './codex-sandbox.ts';
+import { HOST_DEFAULTS, observeHostEnvironment } from './settings.ts';
+import type { HostObservation, HostValues } from './settings.ts';
 import type { CodexSandbox } from './codex-sandbox.ts';
 import { hasProviderEntry, hasUnprovenProviderEntry, isProviderHome, installProviderEntry, enterProviderTurn } from './provider-entry.ts';
 import type { CoordinatedProviderEntry, EntryResult } from './provider-entry.ts';
@@ -268,6 +270,7 @@ export class Host {
   private timer?: ReturnType<typeof setInterval>;
   private opts: Required<Omit<HostOptions, 'onRestart' | 'coordinated' | 'backends'>> & Pick<HostOptions, 'onRestart' | 'coordinated'>;
   private backends: WorkerBackends;
+  private optionSources: Record<keyof HostValues, string>;
   private usageDue = 0;
   private clockDue = 0;
   /** Per running session: the conversations whose notices the turn in progress handles (its prompt plus what was steered in). */
@@ -304,15 +307,25 @@ export class Host {
     if (opts.coordinated) installProviderEntry(h, opts.coordinated);
     else if (hasProviderEntry(h) || isProviderHome(h)) throw Error('Bound Harness requires its coordinated Host; no legacy fallback');
     this.backends = opts.backends ?? {};
-    this.opts = { maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, usageEveryMs: 10 * 60_000, idleSweepMs: IDLE_SWEEP_MS, nudgeIdleMs: NUDGE_IDLE_MS, nudgeEveryMs: 60_000, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, ...opts,
+    this.opts = { ...HOST_DEFAULTS, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, ...opts,
       sharedWorkdirs: opts.sharedWorkdirs === undefined ? workerWorkdirsFromEnv() : sharedWorkerWorkdirs(opts.sharedWorkdirs),
       codexSandbox: codexSandbox(opts.codexSandbox ?? process.env.HARNESS_CODEX_SANDBOX) };
+    this.optionSources = Object.fromEntries(Object.keys(HOST_DEFAULTS).map(k => [k,
+      Object.hasOwn(opts, k) ? `HostOptions.${k} constructor argument` : 'Host constructor default (HOST_DEFAULTS)'])) as Record<keyof HostValues, string>;
     // logging is diagnostics: a failing logger must never leave a session half-handled (T-33 review)
     const log = this.opts.log;
     this.opts.log = line => { try { log(line); } catch { /* not fatal */ } };
   }
 
   get busy() { return this.running.size; }
+
+  /** Read-only resolved options for this exact home; never infer them from a heartbeat. */
+  settings(): HostObservation {
+    return { home: this.h.context.home,
+      values: Object.fromEntries(Object.keys(HOST_DEFAULTS).map(k => [k, this.opts[k as keyof HostValues]])) as HostValues,
+      sources: { ...this.optionSources }, environment: observeHostEnvironment(), observed_at: new Date().toISOString(),
+      sandbox: this.opts.codexSandbox, sharedWorkdirCount: this.opts.sharedWorkdirs.length, coordinated: !!this.opts.coordinated };
+  }
 
   start() {
     if (this.timer || this.tasks.size) throw new Error('Host already started or still draining');
