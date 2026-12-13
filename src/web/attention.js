@@ -108,7 +108,7 @@ export function mountAttention({ host, context, adapter, openOrigin, onCounts, o
         const element = node('article', '', 'attention-row'), label = node('p'), detail = node('p'), links = node('div');
         element.append(label, detail, links); item = { element, label, detail, links, signature: null }; cache.set(key, item); container.append(element);
       }
-      item.label.textContent = kind === 'request' ? `${row.kind === 'assistance' ? 'Help' : 'Decision'} · ${row.id} · ${row.question}` : `${row.type} · ${row.created_at || ''}${row.urgent ? ' · urgent' : ''}${row.read ? ' · read' : ' · unread'}`;
+      item.label.textContent = kind === 'request' ? `${row.kind === 'assistance' ? 'Help' : 'Decision'} · ${row.id} · ${row.question}` : [row.type, row.created_at, row.urgent ? 'urgent' : null, row.read ? 'read' : 'unread'].filter(Boolean).join(' · ');
       item.detail.textContent = kind === 'request' ? [row.asker, row.working_on, row.context].filter(Boolean).join(' · ') : row.body;
       const refs = kind === 'request' ? [row.side_chat, row.ticket, row.id].filter(Boolean) : (row.origins || []);
       const signature = JSON.stringify([ctx, refs]);
