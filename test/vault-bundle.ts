@@ -1,11 +1,11 @@
 // T-244: command-result vault bundles are company-bound and never delete a destination they did not create.
+import { disposableHome } from './fixtures/disposable-home.ts'; // first: refuses non-temporary company homes (T-229)
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 // The process imports with one home (stands in for the live default home); the Harness under test is bound to another.
-const processHome = mkdtempSync(join(tmpdir(), 'vault-process-home-'));
-const scratch = mkdtempSync(join(tmpdir(), 'vault-company-'));
+const processHome = disposableHome('vault-process-home-');
+const scratch = disposableHome('vault-company-');
 process.env.HARNESS_HOME = processHome;
 const { CompanyContext } = await import('../src/company.ts');
 const { DB } = await import('../src/db.ts');
