@@ -360,7 +360,7 @@ async function sendWrite(url, body, what, accept) {
   let settled; inFlightWrites.set(id, new Promise(ok => { settled = ok; }));
   const unknown = () => {
     journal.tryWrite(rows => rows.map(row => row.id === id ? { ...row, state: 'unknown' } : row));
-    return new Error(`Outcome unknown: ${what}. It was not resent; check before trying again.`);
+    return Object.assign(new Error(`Outcome unknown: ${what}. It was not resent; check before trying again.`),{code:'OUTCOME_UNKNOWN'});
   };
   try {
     let r, j;
@@ -672,6 +672,24 @@ async function viewCompany() {
   companySettingsView=mountCompanySettings({host,company:Object.freeze({id:COMPANY,name:companyNames.get(COMPANY)}),
     read:()=>api('company-guidance'),write:args=>tool('startup_guidance_set',args),isCurrent:current});
 }
+let normalProjects;
+function mountNormalProjects(company) {
+  if(!COMPANY||companyBinding||normalProjects)return;
+  const host=el('section',{hidden:true}),sidebar=el('section');
+  const epoch=contextEpoch;
+  const current=()=>epoch===contextEpoch&&injectedContext===undefined&&!companyBinding;
+  const view=mountProjects({host,sidebarHost:sidebar,scope:()=>({
+    read(path){if(!current()||path!=='projects')throw Error('Project read unavailable');return api('projects');},
+    async tool(name,args){
+      if(!current()||name!=='project_define')throw Error('Project action unavailable');
+      const result=await tool(name,args);
+      if(!current())throw Object.assign(Error('Origin write completed'),{code:'ORIGIN_WRITE_COMPLETED'});
+      return result;
+    }
+  })});
+  normalProjects={view,host,sidebar};view.setContext(company);
+  shell.viewHost.append(host);shell.setSidebar('projects',sidebar);shell.setViewAvailable('projects',true);
+}
 let memberPresentation;
 let workerActivityFraction=.44;
 /** T-222: the open agent page's "cannot start" banner. Always mounted (hidden when there is no failure) so each state poll can
@@ -770,6 +788,7 @@ function setInjectedContext(next) {
   if(next!=null&&(typeof next.id!=='string'||!next.id))throw new Error('Valid explicit company required');
   invalidateKb();invalidateTicketFilters();
   if(typeof companySettingsView!=='undefined'){companySettingsView?.dispose();companySettingsView=null;}
+  if(typeof normalProjects!=='undefined'&&normalProjects){normalProjects.view.dispose();normalProjects.host.remove();normalProjects=null;}
   memberPresentation?.dispose();memberPresentation=null;
   document.body.classList.remove('member-landing');
   injectedContext=null;contextEpoch++;routeEpoch++;contextReadAbort.abort();contextReadAbort=new AbortController();clearInterval(viewTimer);
@@ -1466,14 +1485,16 @@ async function route() {
   document.body.classList.remove('member-landing');
   clearInterval(viewTimer);
   const [section, id, tab] = parts();
+  const ordinaryProjects=typeof normalProjects==='undefined'?null:normalProjects;
   if(section!=='tickets')ticketView?.suspend();
   if (personalConversationIndex) {
     if (section === 'conversations') personalConversationIndex.resume(); else personalConversationIndex.suspend();
   }
   renderSide();
   companyBinding?.projects?.setVisible(section==='projects');
+  ordinaryProjects?.view.setVisible(section==='projects');
   companyBinding?.roleCreate?.setVisible(section==='create-role');
-  if(section==='projects'&&companyBinding?.projects)main.hidden=true;
+  if(section==='projects'&&(companyBinding?.projects||ordinaryProjects))main.hidden=true;
   else if(main.hidden)main.hidden=false;
   if(attentionIndex){
     const active=section==='decisions';attentionHost.hidden=!active;main.hidden=active;
@@ -1486,7 +1507,10 @@ async function route() {
       shell.setSidebar('roles',el('div',{class:'list'},el('a',{href:'#/roles'},'All roles')));
       messageWorkspace?.setVisible(false);main.hidden=true;return;
     }
-    if(section==='projects'&&companyBinding?.projects){messageWorkspace?.setVisible(false);main.hidden=true;return;}
+    if(section==='projects'&&(companyBinding?.projects||ordinaryProjects)){
+      if(ordinaryProjects&&id)ordinaryProjects.view.openProject(id);
+      messageWorkspace?.setVisible(false);main.hidden=true;return;
+    }
     if (messageWorkspace) {
       const messages = section === 'team' && (!tab || tab === 'chat' || tab === 'activity') || section === 'conversations' && id !== 'new';
       messageWorkspace.setVisible(messages);
@@ -2780,6 +2804,8 @@ async function startCompanies() {
   shell.companyHost.replaceChildren(el('label', {}, 'Company ', select));
   document.title = `${companyNames.get(COMPANY) || COMPANY} · Headcount`;
   if(registry.some(company=>company.id===COMPANY))shell.setViewAvailable('company',true);
+  const selected=registry.find(company=>company.id===COMPANY);
+  if(selected)mountNormalProjects({id:selected.id,name:selected.name});
   return true;
 }
 unknownHost = el('section', { class: 'write-unknowns', 'aria-live': 'polite' });

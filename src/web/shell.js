@@ -49,18 +49,19 @@ export function createShell({ root, onNavigate = () => {} }) {
     ['stoppages', 'Stopped', 'Stoppages'], ['projects','Projects','Projects'],
   ];
   const links = new Map(), sidebars = new Map(), routes = new Map();
-  const sidebarKey = view => ['accounts','roles','company'].includes(view) ? 'settings' : view;
+  const sidebarKey = view => ['accounts','roles','company','projects'].includes(view) ? 'settings' : view;
   const configuration = make('div', 'server-configuration');
   const categories = make('nav', 'configuration-categories'); categories.setAttribute('aria-label', 'Server configuration');
   const categoryLinks = new Map();
-  for (const [view, label] of [['settings', 'Settings'], ['accounts', 'Accounts'], ['roles','Roles'], ['company','Company']]) {
+  for (const [view, label] of [['settings', 'Settings'], ['accounts', 'Accounts'], ['roles','Roles'], ['company','Company'], ['projects','Projects']]) {
     const link = make('a', 'configuration-category', label); link.href = '#/' + view;
-    if(view==='company')link.hidden=true;
+    if(['company','projects'].includes(view))link.hidden=true;
     categories.append(link); categoryLinks.set(view, link);
   }
   const accountList = make('div', 'configuration-accounts'); accountList.hidden = true;
   const roleList = make('div', 'configuration-roles'); roleList.hidden = true;
-  configuration.append(categories, accountList, roleList); sidebarHost.append(configuration); sidebars.set('settings', configuration);
+  const projectsList = make('div', 'configuration-projects'); projectsList.hidden = true;
+  configuration.append(categories, accountList, roleList, projectsList); sidebarHost.append(configuration); sidebars.set('settings', configuration);
   for (const [view, label, title] of entries) {
     const link = make('a', 'rail-entry'); link.href = '#/' + view; link.title = title;
     link.hidden=view==='projects'; // Only explicit management binding exposes this entry.
@@ -141,13 +142,14 @@ export function createShell({ root, onNavigate = () => {} }) {
     { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'inert', 'aria-hidden'] });
   return {
     sidebarHost, companyHost, projectHost, paneHost, viewHost, identity,
-    setViewAvailable(view,available){const entry=links.get(view);if(entry)entry.link.hidden=!available;if(view==='company')categoryLinks.get(view).hidden=!available;},
+    setViewAvailable(view,available){const entry=links.get(view);if(entry)entry.link.hidden=view==='projects'||!available;if(['company','projects'].includes(view))categoryLinks.get(view).hidden=!available;},
     setConfigurationAccounts(node) {
       if (!disposed) accountList.replaceChildren(node);
     },
     setSidebar(view, node) {
       if (disposed) return;
       if (view === 'roles') { roleList.replaceChildren(node); syncSidebar(); return; }
+      if (view === 'projects') { projectsList.replaceChildren(node); syncSidebar(); return; }
       const old = sidebars.get(view);
       if (old !== node) { old?.remove(); sidebars.set(view, node); sidebarHost.append(node); }
       for (const [key, item] of sidebars) item.hidden = key !== sidebarKey(current);
@@ -161,6 +163,7 @@ export function createShell({ root, onNavigate = () => {} }) {
       if (view === 'roles' && destination) categoryLinks.get('roles').href = destination;
       accountList.hidden = view !== 'accounts';
       roleList.hidden = view !== 'roles';
+      projectsList.hidden = view !== 'projects';
       for (const [key, link] of categoryLinks) {
         if (key === view) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
       }
@@ -182,7 +185,7 @@ export function createShell({ root, onNavigate = () => {} }) {
     clearContext() {
       for (const node of sidebars.values()) node.remove();
       sidebars.clear(); routes.clear(); closeDrawer(false);
-      accountList.replaceChildren(); roleList.replaceChildren(); categoryLinks.get('roles').href = '#/roles';
+      accountList.replaceChildren(); roleList.replaceChildren(); projectsList.replaceChildren(); categoryLinks.get('roles').href = '#/roles';
       sidebarHost.append(configuration); sidebars.set('settings', configuration);
       companyHost.replaceChildren();projectHost.replaceChildren();identity.textContent='';
       this.update({view:'none',title:'Select company',attentionCount:null,unreadCount:null,unreadAlerts:null});

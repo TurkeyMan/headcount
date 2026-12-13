@@ -127,4 +127,5 @@ body { display: block; overflow: hidden; }
 .configuration-accounts > .list { width:auto; border:0; }
 .configuration-roles { flex:1; min-height:0; overflow:auto; }
 .configuration-roles > .list { width:auto; border:0; }
+.configuration-projects { flex:1; min-height:0; overflow:auto; }
 .configuration-detail > .detail { width:100%; min-width:0; height:100%; box-sizing:border-box; }
