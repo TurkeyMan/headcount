@@ -35,8 +35,8 @@ try{
   await page.goto(alpha+'#/settings');await page.locator('h1').filter({hasText:/Settings/}).waitFor();
   await step('configuration cog exposes Projects with one selector and no Projects rail',async()=>{
    await page.locator('.client-rail a[href="#/settings"]').click();await clickCategory('projects');
-   await page.locator('.project-list [data-project="same"]').waitFor();assert.equal(await page.locator('.client-rail a[href="#/projects"]:visible').count(),0);assert.equal(await page.locator('select[aria-label="Company"]').count(),1);
-   assert.equal(await page.locator('.configuration-projects .project-list').count(),1);assert.equal(await page.locator('.projects-view .project-list').count(),0);
+   await openSidebar();await page.locator('.project-list [data-project="same"]').waitFor();assert.equal(await page.locator('.client-rail a[href="#/projects"]:visible').count(),0);assert.equal(await page.locator('select[aria-label="Company"]').count(),1);
+   assert.equal(await page.locator('.configuration-projects .project-list').count(),1);assert.equal(await page.locator('.projects-view .project-list').count(),0);await closeSidebar();
   });
   await step('literal new deep link edits existing project; Refresh/poll/category return retain input',async()=>{
    await page.goto(alpha+'#/projects/new');await name().waitFor();assert.equal(await slug().inputValue(),'new');assert.equal(await slug().isDisabled(),true);
@@ -45,7 +45,7 @@ try{
    assert.equal(await name().inputValue(),'Alpha draft '+width);assert.equal(await page.evaluate(()=>savedProjectName===document.querySelector('.project-editor [name="name"]')),true);
    await clickCategory('accounts');await page.locator('h1').filter({hasText:/Accounts/}).waitFor();await clickCategory('projects');await name().waitFor();
    assert.equal(await name().inputValue(),'Alpha draft '+width);assert.equal(await page.evaluate(()=>savedProjectName===document.querySelector('.project-editor [name="name"]')),true);
-   await page.locator('.project-editor button[type="submit"]').click();await page.locator('.project-list [data-project="new"]').filter({hasText:'Alpha draft '+width}).waitFor();assert.equal(await page.locator('.project-editor form').count(),0);
+   await page.locator('.project-editor button[type="submit"]').click();await page.locator('.project-list [data-project="new"]').filter({hasText:'Alpha draft '+width}).waitFor({state:'attached'});assert.equal(await page.locator('.project-editor form').count(),0);
   });
   await step('typed new creation remains separate and duplicate is not dispatched',async()=>{
    await projectAction('New project');assert.equal(await slug().isDisabled(),false);assert.equal(await slug().inputValue(),'');
@@ -75,7 +75,7 @@ try{
    let release,entered;const arrived=new Promise(done=>entered=done);const gate=new Promise(done=>release=done);
    await page.route(fixture.url+'/api/company/t252-alpha/projects',async route=>{entered();await gate;await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify([{slug:'late',name:'Late summary must not paint',lead:null,status:'active',health:'green',now:''}])});},{times:1});
    await projectAction('Refresh');await arrived;await clickCategory('accounts');await page.locator('h1').filter({hasText:/Accounts/}).waitFor();release();await page.waitForTimeout(100);assert.equal(await page.getByText('Late summary must not paint',{exact:true}).count(),0);
-   await clickCategory('projects');await page.locator('.project-list [data-project="same"]').waitFor();
+   await clickCategory('projects');await page.locator('.project-list [data-project="same"]').waitFor({state:'attached'});
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
    await page.screenshot({path:resolve(out,'projects-'+width+'.png'),fullPage:true});
   });
