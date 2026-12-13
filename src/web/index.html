@@ -959,6 +959,7 @@ function handleFromName(name) {
 function openPoolAdd(pos, trigger) {
   document.querySelector('dialog.pool-add-dialog')?.close();
   const epochAtOpen = contextEpoch;
+  let busy = false;
   const name = el('input', { id: 'pool-add-name', autocomplete: 'off', maxlength: 80, placeholder: 'e.g. Ada', 'aria-describedby': 'pool-add-handle pool-add-error' });
   const handleLine = el('div', { id: 'pool-add-handle', class: 'muted' });
   const error = el('div', { id: 'pool-add-error', class: 'err', role: 'alert' });
@@ -977,25 +978,39 @@ function openPoolAdd(pos, trigger) {
     e.preventDefault();
     const c = check();
     if (c.problem) { error.textContent = c.problem; name.focus(); return; }
-    create.disabled = cancel.disabled = name.disabled = true; error.textContent = '';
+    create.disabled = cancel.disabled = name.disabled = busy = true; error.textContent = '';
+    // The dialog stays open (busy) until the hire and the sidebar refresh settle. A navigation or company switch meanwhile
+    // closes it; then the hire still completes, but nothing here redirects the user or writes into the removed dialog.
+    const current = () => epochAtOpen === contextEpoch && dialog.open;
     try {
       await tool('staff_hire', { handle: c.h, name: c.n, kind: 'agent', position: pos.slug });
-      if (epochAtOpen !== contextEpoch) return;
-      dialog.close();
-      await refresh();
-      location.hash = '#/team/' + c.h;
     } catch (err) {
+      if (!current()) return;
       const taken = /Handle @(\S+) is taken/.exec(err.message);
       error.textContent = taken ? `@${taken[1]} is already taken. Choose a different name.` : err.message;
-      create.disabled = cancel.disabled = name.disabled = false; name.focus();
+      create.disabled = cancel.disabled = name.disabled = busy = false; name.focus();
+      return;
     }
+    let refreshError = null;
+    if (epochAtOpen === contextEpoch) { try { await refresh(); } catch (err) { refreshError = err; } }
+    busy = false;
+    if (!current()) return;
+    if (!refreshError) { dialog.close(); location.hash = '#/team/' + c.h; return; }
+    // Created, but the team list could not be reloaded: say so plainly and offer a way on, never a "failed" state.
+    form.replaceChildren(
+      el('p', { class: 'okmsg', role: 'status' }, `Created @${c.h} in the ${pos.title} pool.`),
+      el('p', { class: 'muted' }, `The team list could not refresh (${refreshError.message}); it will catch up on its next update.`),
+      el('div', { class: 'actions' },
+        el('button', { class: 'primary', type: 'button', onclick: () => { dialog.close(); location.hash = '#/team/' + c.h; } }, `Open @${c.h}`),
+        el('button', { type: 'button', onclick: () => dialog.close() }, 'Close')));
+    form.querySelector('button')?.focus();
   } },
     el('label', { for: 'pool-add-name' }, 'Name'), name, handleLine, error,
     el('p', { class: 'muted' }, 'The agent joins the pool and waits until you message it or give it a ticket.'),
     el('div', { class: 'actions' }, create, cancel));
   const dialog = el('dialog', { class: 'pool-add-dialog', 'aria-labelledby': 'pool-add-title' },
     el('h2', { id: 'pool-add-title' }, `Add an agent to the ${pos.title} pool`), form);
-  dialog.addEventListener('cancel', e => { if (create.disabled) e.preventDefault(); });
+  dialog.addEventListener('cancel', e => { if (busy) e.preventDefault(); });
   dialog.addEventListener('close', () => {
     dialog.remove();
     if (epochAtOpen !== contextEpoch) return;
