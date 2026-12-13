@@ -7,10 +7,45 @@ export type Waiter = { arm(): Promise<void>; cancel(): void };
 
 // Runs independently of both versions of the application, with only Node built-ins.
 const bootstrap = `
-  const { spawn } = require('node:child_process');
+  const { spawn, spawnSync } = require('node:child_process');
   const oldPid = Number(process.argv[1]);
-  const executable = process.argv[2];
-  const args = process.argv.slice(3);
+  const checkout = process.argv[2];
+  const executable = process.argv[3];
+  const args = process.argv.slice(4);
+  let attempts = 0;
+  // Imports the checkout's runtime dependencies in a fresh process: true when they all load.
+  const dependenciesLoad = () => {
+    let specifiers;
+    try { specifiers = Object.keys(JSON.parse(require('node:fs').readFileSync(require('node:path').join(checkout, 'package.json'), 'utf8').replace(/^\\uFEFF/, '')).dependencies || {}); }
+    catch { return true; }
+    const probe = 'for (const s of JSON.parse(process.argv[1])) await import(s);';
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe, JSON.stringify(specifiers)],
+      { cwd: checkout, stdio: 'inherit', windowsHide: true, timeout: 60000 });
+    return result.status === 0;
+  };
+  // T-215: a replacement that dies at startup because its dependencies do not load gets one
+  // repair and a second start. Nothing else runs now, so npm cannot disturb a live Serve.
+  // Any other early exit (a deliberate kill, a preflight refusal) is left for the operator.
+  const start = () => {
+    attempts++;
+    const started = Date.now();
+    const serve = spawn(executable, args, { stdio: 'inherit', env: process.env, windowsHide: true });
+    serve.on('error', error => { console.error('[landing] Replacement could not start:', error); process.exitCode = 1; });
+    serve.on('exit', (code, signal) => {
+      console.error('[landing] Replacement serve exited:', signal || code);
+      if ((code || signal) && attempts === 1 && checkout && Date.now() - started < 60000 && !dependenciesLoad()) {
+        console.error('[landing] Replacement failed during startup and its dependencies do not load. Repairing dependencies in', checkout, 'and starting it again.');
+        const npm = ['install', '--ignore-scripts', '--no-save', '--no-audit', '--no-fund'];
+        const repair = process.platform === 'win32'
+          ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'npm.cmd', ...npm], { cwd: checkout, stdio: 'inherit', windowsHide: true, timeout: 300000 })
+          : spawnSync('npm', npm, { cwd: checkout, stdio: 'inherit', timeout: 300000 });
+        console.error('[landing] Dependency repair exited:', repair.error ? repair.error.message : repair.status);
+        start();
+        return;
+      }
+      process.exitCode = code || 1;
+    });
+  };
   let armed = false;
   process.on('disconnect', () => { if (!armed) process.exit(1); });
   process.on('message', message => {
@@ -24,12 +59,7 @@ const bootstrap = `
         if (error.code === 'ESRCH') {
           clearInterval(timer);
           console.log('[landing] Old PID exited. Starting replacement serve.');
-          const serve = spawn(executable, args, { stdio: 'inherit', env: process.env, windowsHide: true });
-          serve.on('error', error => { console.error('[landing] Replacement could not start:', error); process.exitCode = 1; });
-          serve.on('exit', (code, signal) => {
-            console.error('[landing] Replacement serve exited:', signal || code);
-            process.exitCode = code || 1;
-          });
+          start();
           return;
         }
         if (error.code !== 'EPERM') {
@@ -49,13 +79,13 @@ const bootstrap = `
 
 export async function prepareServeRestart(dataDir: string, invocation: Invocation = {
   execPath: process.execPath, execArgv: process.execArgv, argv: process.argv.slice(1), cwd: process.cwd(), env: process.env,
-}): Promise<Waiter> {
+}, repairCheckout = ''): Promise<Waiter> {
   const log = join(dataDir, 'logs', 'host-serve.out.log');
   mkdirSync(dirname(log), { recursive: true });
   const fd = openSync(log, 'a');
   let child;
   try {
-    child = spawn(invocation.execPath, ['-e', bootstrap, String(process.pid), invocation.execPath, ...invocation.execArgv, ...invocation.argv],
+    child = spawn(invocation.execPath, ['-e', bootstrap, String(process.pid), repairCheckout, invocation.execPath, ...invocation.execArgv, ...invocation.argv],
       { cwd: invocation.cwd, env: invocation.env, detached: true, windowsHide: true, stdio: ['ignore', fd, fd, 'ipc'] });
   } finally { closeSync(fd); }
   const cancel = () => { if (child.connected) child.disconnect(); child.kill(); };

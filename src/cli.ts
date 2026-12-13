@@ -157,6 +157,32 @@ async function main() {
           process.exit(0);
         } catch (e) { console.error('[host] shutdown failed:', e); process.exit(1); }
       };
+      // T-215: the replacement loads node_modules from disk; verify it before the old Serve stops.
+      const { ServeDependencyGate } = await import('./serve-dependencies.ts');
+      const checkoutDir = realpathSync(resolve(import.meta.dirname, '..'));
+      const dependencyGate = new ServeDependencyGate(checkoutDir, { log: console.error });
+      let dependencyHold: string | undefined;
+      const alertManagers = (type: string, summary: string, urgent: boolean) => {
+        try {
+          const notify = h.staffList().filter(s => s.status !== 'retired' && h.canManage(s)).map(s => s.id);
+          h.emit({ type, entity: ['host', process.pid], summary, notify, urgent });
+        } catch (error) { console.error('[deps] Could not record the dependency alert:', error); }
+      };
+      const checkRestartDependencies = async () => {
+        try { await dependencyGate.ensure(); }
+        catch (error) {
+          const problems = (error as { problems?: string[] }).problems ?? [];
+          const summary = `Serve restart held: ${(error as Error).message} ${problems.slice(0, 3).join('; ')}`.trim();
+          console.error(`[deps] ${summary}`);
+          // One alert per hold: later polls report "still broken" until the check passes again.
+          if (!dependencyHold) alertManagers('host.restart_held', `${summary} Repair node_modules in the live checkout ` +
+            '(npm install --no-audit --no-fund, not npm ci while Serve runs), then request host_restart.', true);
+          dependencyHold = summary;
+          throw error;
+        }
+        if (dependencyHold) alertManagers('host.restart_unheld', 'Serve dependencies verified again. The held restart is proceeding.', false);
+        dependencyHold = undefined;
+      };
       let landings: import('./landings.ts').Landings | undefined;
       let replaceConfiguredServe: (() => Promise<void>) | undefined;
       const source = followsGithub ? 'https://github.com/TurkeyMan/headcount.git' : landingSource;
@@ -178,9 +204,12 @@ async function main() {
         }
         replaceConfiguredServe = async () => {
           if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
+          // Before any waiter or shutdown: on failure the current Serve keeps running and the caller retries later.
+          await checkRestartDependencies();
+          if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
           preparingLandingRestart = true;
           try {
-            await restartServe(() => prepareServeRestart(h.context.home), async () => {
+            await restartServe(() => prepareServeRestart(h.context.home, undefined, checkoutDir), async () => {
               preparingLandingRestart = false;
               await shutdown();
             });
@@ -198,7 +227,7 @@ async function main() {
         const maxFlag = flag('max');
         host = new Host(h, { ...(maxFlag === undefined ? {} : { maxConcurrent: Number(maxFlag) }), onRestart: () => {
           if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
-          else void shutdown(true);
+          else void checkRestartDependencies().then(() => shutdown(true), error => console.error('[host] restart held:', error.message));
         },
           restartAllowed: () => !preparingLandingRestart,
           landingTick: () => { if (!stopping) void landings?.tick(); } });
