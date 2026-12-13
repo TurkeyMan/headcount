@@ -262,6 +262,7 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 <link rel="stylesheet" href="/assets/personal-conversations.css">
 <link rel="stylesheet" href="/assets/message-panes.css">
 <link rel="stylesheet" href="/assets/tickets.css">
+<link rel="stylesheet" href="/assets/ticket-filters.css">
 <link rel="stylesheet" href="/assets/member-activity.css">
 </head>
 <body>
@@ -717,7 +718,7 @@ function configureAttentionIndex(options) {
 /** Synchronous presentation invalidation. Origin draft/outcome stores are never cleared. */
 function setInjectedContext(next) {
   if(next!=null&&(typeof next.id!=='string'||!next.id))throw new Error('Valid explicit company required');
-  invalidateKb();
+  invalidateKb();invalidateTicketFilters();
   memberPresentation?.dispose();memberPresentation=null;
   document.body.classList.remove('member-landing');
   injectedContext=null;contextEpoch++;routeEpoch++;contextReadAbort.abort();contextReadAbort=new AbortController();clearInterval(viewTimer);
@@ -1284,7 +1285,7 @@ async function refresh() { if(injectedContext===null)return;const state=await ap
 async function route() {
   const epoch=contextEpoch,sequence=++routeEpoch;
   for(const dialog of document.querySelectorAll('dialog.pr-chooser[open]'))dialog.close();
-  invalidateKb();
+  invalidateKb();invalidateTicketFilters();
   const kbRenderEpoch=kbEpoch;
   if(injectedContext===null)return;
   if (modelDialog && location.hash !== modelDialogHash) modelDialog.close();
@@ -1960,6 +1961,9 @@ function renderTicket(t) {
     t.log.total ? log : null);
 }
 
+const ticketFilterStates=new Map();
+let cleanupTicketFilters=()=>{};
+function invalidateTicketFilters(){cleanupTicketFilters();cleanupTicketFilters=()=>{};}
 async function viewTickets(id) {
   if(ticketView) {
     shell.setSidebar('tickets',ticketSidebar);main.replaceChildren(ticketDetail);
@@ -1971,17 +1975,52 @@ async function viewTickets(id) {
     }
     await ticketView.resume();return;
   }
-  const all = parts()[2] === 'all', rows = await api('tickets' + (all ? '?all=1' : ''));
-  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('button', { onclick: () => editTicket() }, 'New ticket'), el('a', { href: `#/tickets/${id || ''}/${all ? '' : 'all'}` }, all ? 'Hide closed' : 'Show closed'), el('span', { class: 'muted', style: 'margin-left:auto;font-size:12px' }, `${rows.length} ${all ? 'tickets' : 'open'}`)),
-    rows.map(t => ticketRow(t, t.ref === id, `#/tickets/${t.ref}${all ? '/all' : ''}`)),
-    rows.length ? null : el('div', { class: 'empty' }, 'No open tickets.'));
-  const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Tickets'), el('div', { class: 'meta' }, 'Tasks, epics and issues. Where each one is at, at a glance.')), el('div', { class: 'body flush' }, el('div', { class: 'split contextual' }, detail)));
+  const epoch=contextEpoch,sequence=routeEpoch,abort=new AbortController();
+  let disposed=false,filters,listRequest=0,detailRequest=0,seenDetail='',hasPage=false,nextCursor=null;
+  const scope=COMPANY||'legacy',loaded=new Map();
+  const current=()=>!disposed&&epoch===contextEpoch&&sequence===routeEpoch&&injectedContext!==null;
+  cleanupTicketFilters=()=>{disposed=true;abort.abort();filters?.dispose();};
+  const {createTicketFilters,ticketFilterParams}=await import('/assets/ticket-filters.js');
+  if(!current())return;
+  const filterHost=el('div',{}),rowsHost=el('div',{}),listError=el('div',{role:'alert',class:'err'});
+  const selectionNote=el('p',{class:'muted',style:'padding:0 12px'}),detailError=el('div',{role:'alert',class:'err'}),detailBody=el('div',{});
+  const detail=el('div',{class:'detail',style:'padding:18px 24px'},selectionNote,detailError,detailBody);
+  const listEl=el('div',{class:'list'},el('div',{class:'bar'},el('button',{onclick:()=>editTicket()},'New ticket')),filterHost,listError,rowsHost);
+  main.replaceChildren(el('div',{class:'top'},el('h1',{},'Tickets'),el('div',{class:'meta'},'Tasks, epics and issues. Where each one is at, at a glance.')),el('div',{class:'body flush'},el('div',{class:'split contextual'},detail)));
   shell.setSidebar('tickets',listEl);
-  if (!id) return detail.append(el('div', { class: 'muted' }, 'Pick a ticket.'));
-  let seen = '';
-  const load = async () => { const t = await api('ticket/' + id), j = JSON.stringify(t); if (j !== seen) { seen = j; detail.replaceChildren(renderTicket(t)); } };
-  await load(); every(load, 4000);
+  filters=createTicketFilters({host:filterHost,initialState:ticketFilterStates.get(scope)||{},
+    onRequest:state=>{ticketFilterStates.set(scope,state);void loadList();},onRefresh:()=>void loadList(),onLoadMore:()=>void loadList(true),
+    onChange:result=>{
+      if(!current())return;ticketFilterStates.set(scope,result.state);
+      const focused=rowsHost.contains(document.activeElement)?document.activeElement?.getAttribute('data-ticket-ref'):null;
+      rowsHost.replaceChildren(...result.visible.map(ticket=>{
+        const row=ticketRow(ticket,ticket.ref===id,`#/tickets/${ticket.ref}`);row.setAttribute('data-ticket-ref',ticket.ref);return row;
+      }),...(result.visible.length?[]:[el('div',{class:'empty'},'No tickets match these filters.')]));
+      selectionNote.textContent=hasPage&&id&&!result.visible.some(ticket=>ticket.ref===id)?'Selected ticket is outside these filters; its detail remains open.':'';
+      if(focused)[...rowsHost.querySelectorAll('[data-ticket-ref]')].find(row=>row.getAttribute('data-ticket-ref')===focused)?.focus({preventScroll:true});
+    }});
+  if(!id)detailBody.append(el('div',{class:'muted'},'Pick a ticket.'));
+  async function loadList(append=false){
+    if(!current()||append&&!nextCursor)return;
+    const request=++listRequest,cursor=append?nextCursor:null;if(!append)nextCursor=null;
+    filters.setPending();
+    try{
+      const page=await api('tickets?'+ticketFilterParams(filters.snapshot(),cursor),undefined,abort.signal);
+      if(!current()||request!==listRequest)return;
+      if(!append)loaded.clear();for(const ticket of page.tickets)loaded.set(ticket.ref,ticket);
+      nextCursor=page.next_cursor;hasPage=true;listError.textContent='';filters.update({...page,tickets:[...loaded.values()]});
+    }catch(error){if(current()&&request===listRequest){listError.textContent=String(error.message||error);filters.fail();}}
+  }
+  async function loadDetail(){
+    if(!id||!current())return;const request=++detailRequest;
+    try{
+      const ticket=await api('ticket/'+id,undefined,abort.signal);if(!current()||request!==detailRequest)return;
+      detailError.textContent='';const json=JSON.stringify(ticket);
+      if(json!==seenDetail){seenDetail=json;detailBody.replaceChildren(renderTicket(ticket));}
+    }catch(error){if(current()&&request===detailRequest)detailError.textContent=String(error.message||error);}
+  }
+  await Promise.all([loadList(),loadDetail()]);if(current())every(loadDetail,4000);
+
 }
 
 // ── knowledge base ──

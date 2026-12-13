@@ -1,3 +1,4 @@
+import {createTicketPageQuery} from './ticket-page.ts';
 import { commandFile, commandOutput, commandResults } from './command-results.ts';
 // Local web UI server. The browser acts as one human staff member; every change goes through the same
 // tools agents use (POST /api/tool/<name>) or a dedicated local settings endpoint.
@@ -148,8 +149,9 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     const items = h.itemsOf('ticket', t.id).filter(i => i.state !== 'struck');
     return { ref: `T-${t.id}`, kind: t.kind, title: t.title, label: t.label, short: shortLabel(t), status: t.status, priority: t.priority,
       assignee: handleOf(t.assignee_id), assignee_paused: !!t.assignee_id && h.staff(t.assignee_id).status === 'paused', owner: handleOf(t.owner_id), due_at: t.due_at, now: t.now, updated_at: t.updated_at,
-      done: items.filter(i => i.state === 'done').length, total: items.length };
+      done: items.filter(i => i.state === 'done').length, total: items.length, tags:h.tagsOf('ticket',t.id) };
   };
+  const ticketPage=createTicketPageQuery(h,meId,ticketSummary);
   const refTitle = (type: string, id: number) => {
     const table = ({ ticket: 'tickets', conversation: 'conversations', kb_article: 'kb_articles', vault: 'vault' } as Record<string, string>)[type];
     return table ? h.db.get<{ title: string }>(`SELECT title FROM ${table} WHERE id=?`, id)?.title ?? null : null;
@@ -345,7 +347,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       if (!review.result) throw new HarnessError('This review report is still pending.');
       return new FileReply('text/plain; charset=utf-8', Buffer.from(`${review.superseded ? 'Historical/superseded round.\n\n' : ''}${review.outcome}\n\n${review.result.report}`));
     }],
-    ['GET /api/tickets', /^\/api\/tickets$/, (_m, _b, url) => h.findTickets({ open_only: url.searchParams.get('all') !== '1', limit: 200 }).map(ticketSummary)],
+    ['GET /api/tickets', /^\/api\/tickets$/, (_m, _b, url) => url.searchParams.get('filters')==='1'?ticketPage(url.searchParams):h.findTickets({ open_only: url.searchParams.get('all') !== '1', limit: 200 }).map(ticketSummary)],
     ['GET /api/accounts', /^\/api\/accounts$/, () => ({ default: h.defaultAccount()?.name ?? null, accounts: h.accounts().map(a => ({ ...h.accountView(a), checked_at: a.usage_at })) })],
     // T-57: bounded reset detail, all-time/monthly waste summaries and account ledger spend.
     ['GET /api/usage-history', /^\/api\/usage-history$/, () => h.archivedUsage()],
@@ -427,6 +429,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         '/assets/company-selector.js': ['company-selector.js', 'text/javascript; charset=utf-8'],
         '/assets/company-message-transport.js': ['company-message-transport.js', 'text/javascript; charset=utf-8'],
         '/assets/tickets.js': ['tickets.js', 'text/javascript; charset=utf-8'],
+        '/assets/ticket-filters.js': ['ticket-filters.js','text/javascript; charset=utf-8'],
+        '/assets/ticket-filters.css': ['ticket-filters.css','text/css; charset=utf-8'],
         '/assets/tickets.css': ['tickets.css', 'text/css; charset=utf-8'],
         '/assets/shell.js': ['shell.js', 'text/javascript'],
         '/assets/panel-resizer.js': ['panel-resizer.js', 'text/javascript'],
