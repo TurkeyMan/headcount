@@ -23,9 +23,30 @@ if (landingSource && landingBoot?.target !== realpathSync(resolve(import.meta.di
 if (followsGithub && (!landingSource || !landingBoot?.githubFollower || process.env.HARNESS_LAND_SYNC_GITHUB === '1'))
   throw new Error('GitHub follow requires the follower-aware pinned preload and a landing source, with outbound sync disabled.');
 
+// These commands must not construct Harness/DB: check is read-only; registration requires an existing DB.
+if (cmd === 'company-register' || cmd === 'company-check') {
+  try {
+    const { DEFAULT_COMPANY } = await import('./company.ts');
+    const { checkCompany, registerExistingCompany } = await import('./company-registration.ts');
+    let record;
+    if (cmd === 'company-check') {
+      if (rest.length || asFlag) throw Error('Usage: harness company-check (using the same home/company environment as Serve)');
+      record = checkCompany(DEFAULT_COMPANY);
+      if (!record) throw Error('Company is not registered; explicit company-register is required');
+    } else {
+      const name = flag('name'), owner = flag('owner');
+      if (!name || !owner || argv.length !== 1 || asFlag) throw Error('Usage: harness company-register --name <display name> --owner <existing human handle>');
+      record = await registerExistingCompany(DEFAULT_COMPANY,{name,owner});
+    }
+    console.log(JSON.stringify(record,null,2));
+    process.exit(0);
+  } catch (error) {console.error(`error: ${(error as Error).message}`);process.exit(1);}
+}
+
 const { Harness, HarnessError, parseId } = await import('./harness.ts');
 const { TOOLS, callTool } = await import('./tools.ts');
 const { recordsFor } = await import('./records.ts');
+const { companyName, registerCompany } = await import('./company-registration.ts');
 const h = new Harness();
 const { captureSession, compressRecord, compressedPath, recordPath } = recordsFor(h.context);
 const CONFIG = h.context.configPath;
@@ -50,6 +71,10 @@ function kv(pairs: string[]): Record<string, unknown> {
 
 function init() {
   if (h.positions().length) throw new HarnessError('Already initialised.');
+  const hasCompanyName = argv.includes('--company-name');
+  const companyDisplayName = flag('company-name');
+  if (hasCompanyName && companyDisplayName === undefined) throw new HarnessError('--company-name requires a display name');
+  if (companyDisplayName !== undefined) companyName(companyDisplayName);
   const handle = (flag('me') ?? userInfo().username).toLowerCase().replace(/[^a-z0-9_-]/g, '');
   h.definePosition({ slug: 'principal', title: 'Principal', description: 'Owns the organisation and its direction. Final authority and point of escalation.', can_manage: true });
   h.definePosition({
@@ -75,6 +100,7 @@ function init() {
     role_prompt: `Assess whether the deliverable solves the underlying problem for the user and fits the wider system and agreed constraints. Check claims independently and report actionable findings without editing the work.`,
   });
   h.hire({ handle, name: flag('name') ?? userInfo().username, kind: 'human', position: 'principal' });
+  if (companyDisplayName !== undefined) registerCompany(h.db,{name:companyDisplayName,owner:handle});
   h.hire({ handle: 'morgan', name: 'Morgan', kind: 'agent', position: 'eng-manager' });
   h.hire({ handle: 'pat', name: 'Pat', kind: 'agent', position: 'project-manager' });
   h.defineTemplate({ slug: 'code-change', name: 'Code change', brief: 'Problem:\nConstraints:\nDone looks like:', tags: ['code'], items: [
@@ -93,8 +119,10 @@ function init() {
 
 const HELP = `harness — agent cooperation harness
 
-  init [--me handle] [--name "Your Name"]   create the database with a starter org
-  serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional local company management
+  init [--me handle] [--name "Your Name"] [--company-name "Company"]  starter org; optional explicit company record
+  company-register --name "Company" --owner handle  register the existing owning DB; never rename runtime ID
+  company-check                            read-only existing DB company identity check
+  serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional extra company databases in the selector
   restart [--dry-run]                       gracefully restart the running host (manager only)
   daemon [--max N]                          host agent sessions only
   web [--port 4780]                         web UI only (when a daemon is already running elsewhere)
@@ -126,9 +154,11 @@ async function main() {
       const { isProviderHome } = await import('./provider-entry.ts');
       if (isProviderHome(h)) throw new HarnessError('Coordinated homes require a qualified entry; ordinary serve/daemon/web is unavailable');
       const companyConfig = flag('companies');
-      if (companyConfig && cmd === 'daemon') throw new HarnessError('Company management needs a web listener');
-      const companyManagement = companyConfig ? (await import('./local-company-management.ts')).openLocalCompanyManagement(
-        h, h.staff(me()).handle, () => JSON.parse(readFileSync(resolve(companyConfig), 'utf8'))) : undefined;
+      if (companyConfig && cmd === 'daemon') throw new HarnessError('Company databases need a web listener');
+      // T-219: Headcount (this database) plus any registered company databases, each verified against its own company record.
+      // Without --companies, Headcount alone once it has a record; before registration the legacy app is unchanged.
+      const companies = cmd === 'daemon' ? undefined : (await import('./web-companies.ts')).openWebCompanies(
+        h, h.staff(me()).handle, companyConfig ? JSON.parse(readFileSync(resolve(companyConfig), 'utf8')) : undefined);
       let host: import('./host.ts').Host | undefined;
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
@@ -209,14 +239,14 @@ async function main() {
         const { startWeb } = await import('./web.ts');
         const portFlag = flag('port');
         const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
-        try { web = startWeb(h, { me: who, port, companyManagement, onListening: () => landings?.markServeReady(),
+        try { web = startWeb(h, { me: who, port, companies, onListening: () => landings?.markServeReady(),
           portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',
           hostSettings: host ? () => {
             const snapshot = host!.settings();
             if (snapshot.sources.maxConcurrent === 'HostOptions.maxConcurrent constructor argument') snapshot.sources.maxConcurrent = 'CLI --max → HostOptions.maxConcurrent';
             return snapshot;
           } : undefined }); }
-        catch (error) { companyManagement?.close(); throw error; }
+        catch (error) { companies?.close(); throw error; }
         console.log(`[web] ${web.url} (acting as @${who}, loopback only)`);
       }
       process.on('SIGINT', () => { void shutdown(); });

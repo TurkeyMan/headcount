@@ -25,3 +25,4 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm exec -- playwright install --with-deps chromium
       - run: node --disable-warning=ExperimentalWarning test/browser/web-boot.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/web-companies.ts
