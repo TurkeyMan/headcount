@@ -283,6 +283,7 @@ export class DB {
         this.ensureColumn('positions', 'worker_model_pairs', 'TEXT'); // exact account/model choices for worker pools
         this.ensureColumn('staff', 'model', 'TEXT');
         this.ensureColumn('staff', 'account_id', 'INTEGER REFERENCES accounts(id)');
+        this.ensureColumn('staff', 'broadcast_wake', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('sessions', 'model', 'TEXT');
         this.ensureColumn('sessions', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('accounts', 'usage_json', 'TEXT');   // last reading of identity, limits and models
@@ -300,6 +301,8 @@ export class DB {
         this.ensureColumn('sessions', 'pause_now', 'INTEGER NOT NULL DEFAULT 0');   // T-43: a "Pause now" the host has yet to carry out (stop the running turn)
         this.ensureColumn('sessions', 'active_prompt', 'TEXT');   // T-66: JSON { text, convs } retained until the turn outcome commits
         this.ensureColumn('notices', 'claimed_session', 'INTEGER');   // delivery ownership, not the addressee (D-1)
+        this.ensureColumn('notices', 'broadcast_pending', 'INTEGER NOT NULL DEFAULT 0');
+        this.raw.exec('CREATE INDEX IF NOT EXISTS notices_broadcast_pending ON notices(staff_id) WHERE broadcast_pending=1');
         this.ensureColumn('items', 'reviewer_id', 'INTEGER REFERENCES staff(id)');   // T-36 / D-4: set on a ticket's review check: who reviews it (review_request routes rounds back to them)
         this.ensureColumn('items', 'landing_approval_id', 'INTEGER REFERENCES events(id)');
         this.ensureColumn('landings', 'approval_event_id', 'INTEGER REFERENCES events(id)');

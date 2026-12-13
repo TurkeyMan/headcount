@@ -6,7 +6,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { DATA_DIR, now } from './db.ts';
-import { Harness, HarnessError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
+import { BROADCAST_TYPE, Harness, HarnessError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
 import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import type { Account, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
@@ -90,6 +90,7 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
     + (seats.length > 1 ? ` You also hold: ${seats.filter(p => p.id !== acting?.id).map(p => p.title).join(', ')}.` : '')
     + ` Use \`org_chart\` and \`staff_list\` to see everyone else.`);
   out.push(HOUSE_RULES);
+  out.push('Broadcast notices are for awareness only. Do not acknowledge, reply, or open a conversation in response. Use broadcast_notice for short updates that need no reply.');
   if (session.runtime === 'codex') out.push(`## Shell access\n${codexSandboxNotice(sandbox)}`);
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
   if (acting?.kind === 'worker') out.push(session.ticket_id && h.isReviewer(me.id)
@@ -222,6 +223,7 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
 export const QUIET_TYPES = ['ticket.landed'];
 /** Event types that never wake anyone, not even as a batch: they only ride along with a wake-up that happens anyway (T-43 pause notices). */
 export const LAZY_TYPES = ['staff.paused', 'staff.resumed', 'rest.noted'];   // rest.noted (T-56): a record for counts and the waiting card, never news
+const AWARENESS_TYPES = [...QUIET_TYPES, ...LAZY_TYPES, BROADCAST_TYPE];
 
 /** The prompt a session resumes on after a "Pause now" stopped it mid-turn (T-43, C-26). */
 export const PAUSE_RESUME = 'You were paused mid-turn and have now been resumed. Your last turn was stopped part-way, possibly in the middle of a tool call: check the state of anything you were changing, then carry on.';
@@ -357,7 +359,7 @@ export class Host {
     const pending = this.h.db.all<{ staff_id: number; newest: string; urgent: number; loud: number; batch: number }>(
       `SELECT n.staff_id, MAX(n.created_at) AS newest, MAX(n.urgent) AS urgent, SUM(e.type NOT IN (${quiet},${lazy})) AS loud, SUM(e.type IN (${quiet})) AS batch
          FROM notices n JOIN staff s ON s.id=n.staff_id JOIN events e ON e.id=n.event_id
-        WHERE n.delivered_at IS NULL AND n.claimed_session IS NULL AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`);
+        WHERE n.delivered_at IS NULL AND n.claimed_session IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`, BROADCAST_TYPE);
     for (const p of pending) {
       if (!p.loud && p.batch < QUIET_BATCH) continue;
       if (p.newest > cutoff && !p.urgent) continue;              // let a burst settle so it arrives as one batch
@@ -391,6 +393,7 @@ export class Host {
         if (text) this.h.queuePrompt(p.staff_id, text + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
       });
     }
+    this.routeBroadcasts();
     // T-43 "Pause now": stop the running turn; afterTurn requeues it (a host abort, not an error) to carry on when resumed
     for (const { id } of this.h.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status='running' AND pause_now=1`)) {
       const live = this.running.get(id);
@@ -424,6 +427,33 @@ export class Host {
     if (Date.now() >= this.usageDue) {
       this.usageDue = Date.now() + this.opts.usageEveryMs;
       this.track(refreshAccounts(this.h).catch(e => this.opts.log(`[host] usage check failed: ${e}`)));
+    }
+  }
+
+  private routeBroadcasts() {
+    const { db } = this.h;
+    for (const { staff_id } of db.all<{ staff_id: number }>('SELECT DISTINCT staff_id FROM notices WHERE broadcast_pending=1')) {
+      db.tx(() => {
+        const recipient = this.h.staff(staff_id);
+        const live = recipient.kind === 'agent' && recipient.status === 'active' ? this.h.activeSession(staff_id) : undefined;
+        if (live?.status === 'idle' && !live.end_requested) {
+          const notices = db.all<{ id: number; body: string }>(`
+            SELECT n.id, n.body FROM notices n JOIN events e ON e.id=n.event_id
+            WHERE n.staff_id=? AND n.broadcast_pending=1
+              AND (?=1 OR (e.entity_type='ticket' AND e.entity_id=? AND EXISTS (
+                SELECT 1 FROM tickets t WHERE t.id=e.entity_id AND t.status NOT IN ('done','cancelled')
+                  AND (t.assignee_id=? OR t.owner_id=?))))
+            ORDER BY n.id`, staff_id, recipient.broadcast_wake, live.ticket_id, staff_id, staff_id);
+          if (notices.length) {
+            const text = '[Broadcast notices for awareness only. Do not acknowledge or reply.]\n'
+              + notices.map(n => `- ${n.body}`).join('\n');
+            this.h.queuePrompt(staff_id, text + this.unreadLine(staff_id));
+            this.acknowledge(notices.map(n => n.id));
+          }
+        }
+        // Resolve once. An inbox-only notice stays unread and cannot wake a later, unrelated turn.
+        db.run('UPDATE notices SET broadcast_pending=0 WHERE staff_id=? AND broadcast_pending=1', staff_id);
+      });
     }
   }
 
@@ -1060,9 +1090,9 @@ export class Host {
   nudge(force = false) {
     if (!force && Date.now() < this.nudgeDue) return;
     this.nudgeDue = Date.now() + this.opts.nudgeEveryMs;
-    const candidates = this.h.nudgeCandidates(this.opts.nudgeIdleMs, [...QUIET_TYPES, ...LAZY_TYPES]);   // a cheap pre-filter; nudgeStep re-checks
+    const candidates = this.h.nudgeCandidates(this.opts.nudgeIdleMs, AWARENESS_TYPES);   // a cheap pre-filter; nudgeStep re-checks
     if (!candidates.length) return;
-    const w = waitInputs(this.h), awarenessTypes = [...QUIET_TYPES, ...LAZY_TYPES];
+    const w = waitInputs(this.h), awarenessTypes = AWARENESS_TYPES;
     // waiting is checked again inside nudgeStep's transaction, against fresh records: anything written meanwhile holds the nudge off
     const waiting = (me: Staff) => waitingOn(me, 'stopped', waitInputs(this.h)).length > 0;
     for (const x of candidates) {
@@ -1098,7 +1128,7 @@ export class Host {
   private sweep() {
     if (Date.now() < this.sweepDue) return;
     this.sweepDue = Date.now() + 10 * 60_000;
-    for (const s of this.h.sweepable(this.opts.idleSweepMs, [...QUIET_TYPES, ...LAZY_TYPES])) {
+    for (const s of this.h.sweepable(this.opts.idleSweepMs, AWARENESS_TYPES)) {
       if (this.running.has(s.id)) continue;
       const hours = Math.round(this.opts.idleSweepMs / 3_600_000);
       this.finish(s, `${SWEEP_SUMMARY} ${hours}h without work${s.summary ? `. Last summary: ${s.summary}` : ''}`);

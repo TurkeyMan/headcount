@@ -1443,10 +1443,47 @@ async function viewRoles(slug, sub) {
 }
 
 // ── inbox ──
+function broadcastComposer() {
+  const audience = el('select', {}, el('option', { value: 'handles' }, 'Staff handles'),
+    el('option', { value: 'position' }, 'Position'), el('option', { value: 'watchers' }, 'Ticket watchers'));
+  const handles = el('input', { id: 'broadcast-handles', placeholder: '@riley, @morgan' });
+  const position = el('select', { id: 'broadcast-position' }, el('option', { value: '' }, 'Choose a position'),
+    S.org.map(p => el('option', { value: p.slug }, p.title)));
+  const ticket = el('input', { id: 'broadcast-ticket', placeholder: 'T-158' });
+  const message = el('textarea', { id: 'broadcast-message', maxlength: 500, rows: 3 });
+  const handleField = el('div', {}, el('label', { for: handles.id }, 'Staff handles, separated by commas'), handles);
+  const positionField = el('div', { hidden: true }, el('label', { for: position.id }, 'Position'), position);
+  const ticketLabel = el('label', { for: ticket.id }, 'Related ticket (optional)');
+  audience.id = 'broadcast-audience';
+  audience.addEventListener('change', () => {
+    handleField.hidden = audience.value !== 'handles';
+    positionField.hidden = audience.value !== 'position';
+    ticketLabel.textContent = audience.value === 'watchers' ? 'Ticket to notify watchers of' : 'Related ticket (optional)';
+  });
+  return el('details', { class: 'card' }, el('summary', {}, 'Send a broadcast'),
+    el('p', { class: 'muted' }, 'Broadcasts are for awareness only. No reply is expected.'),
+    el('label', { for: audience.id }, 'Audience'), audience, handleField, positionField, ticketLabel, ticket,
+    el('label', { for: message.id }, 'Message'), message,
+    el('div', { class: 'actions' }, act('Send broadcast', async () => {
+      const ref = ticket.value.trim();
+      const args = { message: message.value };
+      if (audience.value === 'watchers') args.watchers = ref;
+      else {
+        if (audience.value === 'handles') args.handles = list(handles.value);
+        else args.position = position.value;
+        if (ref) args.ticket = ref;
+      }
+      const { recipients } = await tool('broadcast_notice', args);
+      message.value = '';
+      return `Sent to ${recipients} ${recipients === 1 ? 'recipient' : 'recipients'}.`;
+    })));
+}
 async function viewInbox() {
   const rows = await api('inbox');
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Inbox'), el('div', { class: 'meta' }, 'Notices addressed to you: messages, ticket changes, escalations, and anything you subscribed to.')),
-    el('div', { class: 'body' }, rows.length ? rows.map(n => el('div', { class: 'card', style: n.read ? 'opacity:.6' : '' }, el('div', { class: 'muted' }, when(n.created_at) + ' · ' + n.type + (n.urgent ? ' · urgent' : '')), el('div', {}, linkify(n.body)))) : el('div', { class: 'empty' }, 'Nothing yet.')));
+    el('div', { class: 'body' }, broadcastComposer(), rows.length ? rows.map(n => el('div', { class: 'card', style: n.read ? 'opacity:.6' : '' },
+      el('div', { class: 'muted' }, when(n.created_at) + ' · ' + (n.type === 'notice.broadcast' ? 'Broadcast · no reply needed' : n.type) + (n.urgent ? ' · urgent' : '')),
+      el('div', {}, linkify(n.body)))) : el('div', { class: 'empty' }, 'Nothing yet.')));
   await fetch('/api/inbox/read', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); refresh();
 }
 

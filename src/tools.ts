@@ -358,7 +358,23 @@ tool('subscribe', 'Get notices automatically when something happens. target_type
 }, (c, a) => c.h.subscribe(c.staffId, a.target_type, a.target));
 tool('unsubscribe', 'Remove a subscription by its id (see subscriptions).', { id: z.number() }, (c, a) => { c.h.unsubscribe(c.staffId, a.id); return 'Unsubscribed'; });
 tool('subscriptions', 'Your current subscriptions.', {}, c => c.h.subscriptions(c.staffId));
-tool('inbox', 'Your notices. Agents receive new notices automatically when they arrive; use this to look back.', {
+const broadcastTicket = z.union([z.string().trim().regex(/^(?:T-)?[0-9]+$/i), z.number().int().positive()]);
+tool('broadcast_notice', 'Send one short awareness-only notice to staff. Choose exactly one audience: handles, a position, or explicit ticket watchers. No conversation, acknowledgement, or reply. By default, agents see it in their Inbox; an eligible idle session may wake when linked to their ticket or when the recipient has opted in.', {
+  message: z.string().trim().min(1).max(500),
+  handles: handles('Staff handles, e.g. ["@riley", "@morgan"]').min(1).optional(),
+  position: z.string().optional().describe('Position slug, targeting its current occupants'),
+  watchers: broadcastTicket.optional().describe('Target the explicit watchers of this ticket, e.g. T-158'),
+  ticket: broadcastTicket.optional().describe('Optional related ticket for a handle or position audience'),
+}, (c, a) => ({
+  recipients: c.h.broadcast({ ...a, by: c.staffId,
+    watchers: a.watchers === undefined ? undefined : parseId(a.watchers),
+    ticket: a.ticket === undefined ? undefined : parseId(a.ticket),
+  }),
+}));
+tool('broadcast_wake', 'Read or change your own persistent opt-in to wake your current idle session for broadcast notices. Default is off. Broadcasts never steer a running session or create a new session.', {
+  enabled: z.boolean().optional().describe('Omit to read the current setting'),
+}, (c, a) => ({ enabled: a.enabled === undefined ? !!c.h.staff(c.staffId).broadcast_wake : c.h.setBroadcastWake(c.staffId, a.enabled) }));
+tool('inbox', 'Your notices. Broadcast notices are awareness only and need no acknowledgement or reply.', {
   include_read: z.boolean().optional(), limit: z.number().optional(), mark_read: z.boolean().optional(),
 }, (c, a) => { const rows = c.h.inbox(c.staffId, a); if (a.mark_read) c.h.markRead(c.staffId); return rows; });
 tool('events_recent', 'The organisation-wide activity feed, newest first. Filter by type, e.g. "ticket.*".', { type: z.string().optional(), limit: z.number().optional() },

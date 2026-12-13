@@ -24,7 +24,9 @@ export const modelFits = (provider: string, model: string | null | undefined) =>
 export type Staff = {
   id: number; handle: string; name: string; kind: 'agent' | 'human';
   manager_id: number | null; status: 'active' | 'paused' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
+  broadcast_wake: number;
 };
+export const BROADCAST_TYPE = 'notice.broadcast';
 export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
@@ -674,6 +676,7 @@ export class Harness {
   emit(e: {
     type: string; entity: EntityRef; actor?: number; summary: string; notify?: (number | null | undefined)[];
     urgent?: boolean; tags?: string[]; project_id?: number | null; payload?: Record<string, unknown>; explicitOnly?: boolean;
+    noticeBody?: string;
   }): number {
     const [etype, eid] = e.entity;
     const eventId = this.db.insert('INSERT INTO events (type,entity_type,entity_id,actor_id,summary,payload,created_at) VALUES (?,?,?,?,?,?,?)',
@@ -689,9 +692,46 @@ export class Harness {
     if (e.actor) recipients.delete(e.actor);
     for (const sid of recipients) {
       if (this.db.get<Staff>('SELECT status FROM staff WHERE id=?', sid)?.status === 'retired') continue;   // a paused agent's notices wait for them (T-43)
-      this.db.run('INSERT INTO notices (staff_id,event_id,urgent,body,created_at) VALUES (?,?,?,?,?)', sid, eventId, e.urgent ? 1 : 0, e.summary, now());
+      this.db.run('INSERT INTO notices (staff_id,event_id,urgent,body,created_at,broadcast_pending) VALUES (?,?,?,?,?,?)',
+        sid, eventId, e.urgent ? 1 : 0, e.noticeBody ?? e.summary, now(), e.type === BROADCAST_TYPE ? 1 : 0);
     }
     return eventId;
+  }
+
+  broadcast(p: { by: number; message: string; handles?: string[]; position?: string; watchers?: number; ticket?: number }) {
+    const message = p.message.trim();
+    if (!message || message.length > 500) fail('Broadcast messages must contain 1–500 characters.');
+    if ([p.handles, p.position, p.watchers].filter(audience => audience !== undefined).length !== 1)
+      fail('Choose one broadcast audience: handles, a position, or ticket watchers.');
+    if (p.watchers !== undefined && p.ticket !== undefined && p.ticket !== p.watchers)
+      fail('A broadcast to ticket watchers can only be linked to that same ticket.');
+    return this.db.tx(() => {
+      const sender = this.staff(p.by);
+      if (sender.status !== 'active') fail('Only active staff can send broadcasts.');
+      const ticketId = p.watchers ?? p.ticket;
+      const ticket = ticketId === undefined ? undefined : this.ticket(ticketId);
+      let audience: Staff[];
+      if (p.handles !== undefined) audience = p.handles.map(handle => this.staff(handle));
+      else if (p.position !== undefined) audience = this.occupants(this.position(p.position).id);
+      else audience = this.db.all<Staff>(`SELECT s.* FROM subscriptions sub JOIN staff s ON s.id=sub.staff_id
+        WHERE sub.target_type='ticket' AND sub.target=?`, String(ticket!.id));
+      const recipients = [...new Set(audience.filter(s => s.id !== sender.id && s.status !== 'retired').map(s => s.id))];
+      if (!recipients.length) fail('No eligible recipients for this broadcast.');
+      this.emit({
+        type: BROADCAST_TYPE, entity: ticket ? ['ticket', ticket.id] : ['staff', sender.id],
+        actor: sender.id, summary: `@${sender.handle} sent a broadcast notice`,
+        noticeBody: `@${sender.handle}${ticket ? ` · T-${ticket.id}` : ''}: ${message}`,
+        notify: recipients, explicitOnly: true,
+      });
+      return recipients.length;
+    });
+  }
+
+  setBroadcastWake(staffId: number, enabled: boolean) {
+    const recipient = this.staff(staffId);
+    if (recipient.kind !== 'agent' || recipient.status === 'retired') fail('Only agents can opt in to broadcast wakes.');
+    this.db.run('UPDATE staff SET broadcast_wake=? WHERE id=?', enabled ? 1 : 0, staffId);
+    return enabled;
   }
 
   subscribe(staffId: number, targetType: string, target: string): string {
@@ -738,11 +778,13 @@ export class Harness {
   /** Host side: collect a staff member's undelivered notices and mark them delivered and read. */
   takeNotices(staffId: number, claimSession?: number): { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number }[] {
     return this.db.tx(() => {
+      const pending = 'n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL';
+      const ordinary = 'NOT EXISTS (SELECT 1 FROM events e WHERE e.id=n.event_id AND e.type=?)';
       const rows = this.db.all<any>(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id FROM notices n JOIN events e ON e.id=n.event_id
-        WHERE n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL ORDER BY n.urgent DESC, n.id`, staffId);
+        WHERE ${pending} AND e.type<>? ORDER BY n.urgent DESC, n.id`, staffId, BROADCAST_TYPE);
       if (claimSession != null)
-        this.db.run('UPDATE notices SET claimed_session=? WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', claimSession, staffId);
-      else this.db.run('UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', now(), now(), staffId);
+        this.db.run(`UPDATE notices AS n SET claimed_session=? WHERE ${pending} AND ${ordinary}`, claimSession, staffId, BROADCAST_TYPE);
+      else this.db.run(`UPDATE notices AS n SET delivered_at=?, read_at=? WHERE ${pending} AND ${ordinary}`, now(), now(), staffId, BROADCAST_TYPE);
       return rows;
     });
   }

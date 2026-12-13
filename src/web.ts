@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR } from './db.ts';
-import { Harness, HarnessError, shortLabel } from './harness.ts';
+import { BROADCAST_TYPE, Harness, HarnessError, shortLabel } from './harness.ts';
 import type { EntityRef, Session, Staff, Ticket } from './harness.ts';
 import { hostState } from './host-control.ts';
 import { buildSystemPrompt } from './host.ts';
@@ -153,7 +153,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
   const routes: [method: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET', /^\/api\/state$/, () => ({
-      host: hostAlive(), can_restart: h.canManage(h.staff(meId)), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`)!.n,
+      host: hostAlive(), can_restart: h.canManage(h.staff(meId)), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
       staff: (w => h.staffList(true).map(s => staffRow(s, w)))(waitInputs(h)),
