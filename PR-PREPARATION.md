@@ -1,0 +1,9 @@
+# T101 GitHub publication
+
+Reviewed core:4c41a105cd332125510fc605689360bec896c29f, independent PASS C362. Rebased without conflicts onto GitHub masterf3dc3acbc54d7e2ad4d682e19eddb648773d9606 asd346437. The query method and renderer/CSS are unchanged; all existing master Harness content is preserved outside the additive method. Earlier rebase reports in this branch describe historical7a26b798 validation, not this GitHub base.
+
+The only additional adaptation moves the manual, entry-patch-only HTTP check from test/conversation-http.ts to test/fixtures/conversation-http.ts and updates its two relative imports. The current landing runner discovers all top-level TypeScript tests. This core branch deliberately does not install the T100-owned endpoint, so that manual composed-entry fixture must remain outside automatic core test discovery. The DB query test remains top-level and is discovered by the landing suite. No test is skipped within the automatic suite.
+
+On the current GitHub base, focused DB125/cursor/FTS/activity, current-home adapter, actual ordinary-entry source checks and typecheck pass. The relocated HTTP fixture passes against a separate temporary copy with only entry-web-main7a.patch's endpoint/asset additions applied to current web.ts. Actual GitHub PR CI is the authoritative full Linux landing-suite result. No browser was launched or retried. Historical V292 standalone browser evidence does not establish current combined shell browser behavior.
+
+The PR adds the reusable list/query core and tests. T100 retains index.html/web.ts activation and company/bootstrap composition ownership. D36 ordinary single-home startup remains unchanged. The separate entry patch is a handoff artifact, not applied production routing. Combined shell activation and T92 company binding remain separate work. Morgan owns merging the PR after green CI; no local shared checkout, master publication, restart or deployment is performed here.
