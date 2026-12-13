@@ -134,7 +134,7 @@ type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: str
 type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; workspaceInstructions?: string };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
-type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
+type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
 
 /** A runtime's running totals for a whole session (T-41). Token fields are absent when the runtime gave none. */
 export type Totals = { cost: number; in?: number; out?: number; cache_read?: number; cache_write?: number };
@@ -201,16 +201,16 @@ export const deliveryText = (notices: Pending[], midTurn: boolean, sessionId: nu
 };
 
 /** What a finished turn does to its session. */
-export type Decision = { kind: 'requeue' | 'limited' | 'retry' | 'fail' | 'finish' | 'idle'; status: 'queued' | 'failed' | 'done' | 'idle'; prompt: string | null; error: string | null };
+export type Decision = { kind: 'requeue' | 'limited' | 'hold' | 'retry' | 'fail' | 'finish' | 'idle'; status: 'queued' | 'failed' | 'done' | 'idle'; prompt: string | null; error: string | null };
 
 /**
  * Decide, without side effects, what a finished turn does to its session (`s` as read after the turn: prompt holds what was queued meanwhile).
- * Order: host abort → requeue; runtime error on a resumable session not yet retried → one retry; other error → fail;
+ * Order: host abort → requeue; limits → account hold; transient outage → bounded backoff; other resumable error → one retry; else fail;
  * session_end asked → finish; else idle, or queued if something is waiting. There is no turn cap (C-14, T-54): a session runs
  * as long as its work does, and the runtime compacts its context when it grows.
  * Steered messages the turn never answered go ahead of anything queued since (they arrived earlier), unless already there (T-33).
  */
-export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 'sdk_session_id' | 'end_requested'>): Decision {
+export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 'sdk_session_id' | 'end_requested'>, attempts = 0): Decision {
   const { error } = out;
   // No de-duplication: nothing writes unanswered steers before this decision (one UPDATE applies it), and the catch re-applies
   // the same Decision, so equal text in s.prompt is a distinct input (e.g. a refused steer with the same notices), not this one.
@@ -221,6 +221,9 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
   // A usage limit is the account's state, not the session's: the session waits in the queue until the account's reset, then carries on.
   if (out.limited)
     return { kind: 'limited', status: 'queued', error: s.error, prompt: [LIMIT_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
+  if (error && out.transient && out.retryable !== false && !s.end_requested)
+    return { kind: attempts < OUTAGE_BACKOFF.length ? 'hold' : 'fail', status: attempts < OUTAGE_BACKOFF.length ? 'queued' : 'failed', error,
+      prompt: [OUTAGE_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
   if (error && out.retryable !== false && s.sdk_session_id && !s.error && !s.end_requested)
     // s.error stays set until a turn succeeds, so a second error in a row fails the session
     return { kind: 'retry', status: 'queued', error, prompt: `Your last turn ended with an error in the runtime (${error}). Your session was resumed. Check where your ticket and conversations stand, then carry on.` + (prompt ? `\n\n${prompt}` : '') };
@@ -230,7 +233,7 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
 }
 
 /** Event types that are for awareness only: delivered with the next wake-up, never a reason for one. */
-export const QUIET_TYPES = ['ticket.landed'];
+export const QUIET_TYPES = ['ticket.landed', 'session.recovered'];
 /** Event types that never wake anyone, not even as a batch: they only ride along with a wake-up that happens anyway (T-43 pause notices). */
 export const LAZY_TYPES = ['staff.paused', 'staff.resumed', 'rest.noted', 'position.context_changed'];
 const AWARENESS_TYPES = [...QUIET_TYPES, ...LAZY_TYPES, BROADCAST_TYPE];
@@ -247,6 +250,16 @@ export const LIMIT_RESUME = 'Your last turn was cut off when the account reached
 export const isLimitError = (error: string | undefined) => !!error && /hit your .{0,40}limit|usage limit|rate[ _-]?limit|limit reached|out of (extra )?usage|usageLimitExceeded|too many requests|\b429\b/i.test(error);
 
 export const RESTART_RESUME = 'The host restarted while you were mid-turn. Check where your ticket and conversations stand, then carry on.';
+
+/** Outages are separate from limits and tool-lifecycle errors (notably T-23's Stream closed). */
+export const isTransientError = (error: string | undefined) => !!error && !isLimitError(error)
+  && !/stream closed/i.test(error) && (/\b5\d\d\b|overloaded|overload_error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|connection (?:reset|closed)|socket hang up|fetch failed/i.test(error)
+    // Observed from real Codex after a healthy baseline followed by CONNECT resets (V-70/V-71).
+    || /^workspace routing discovery failed$/i.test(error.trim()));
+export const OUTAGE_BACKOFF = [60_000, 5 * 60_000, 15 * 60_000];
+export const OUTAGE_RESUME = 'Your last turn was interrupted by a temporary runtime outage, possibly part-way through a tool call. Check where your ticket, conversations and any changes stand, then carry on.';
+/** Stable jitter (0–10s): restart does not change an already scheduled deadline. */
+export const outageDelay = (sessionId: number, attempts: number) => OUTAGE_BACKOFF[Math.min(Math.max(attempts - 1, 0), OUTAGE_BACKOFF.length - 1)] + (sessionId * 7919 % 10_001);
 
 export class Host {
   h: Harness;
@@ -424,6 +437,10 @@ export class Host {
     for (const s of this.h.db.all<Session>(`SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at`)) {
       if (this.running.size >= this.opts.maxConcurrent) break;
       if (this.running.has(s.id)) continue;
+      if (s.error) {
+        const outage = this.outageState(s.id);
+        if (outage.heldAt && Date.now() < Date.parse(outage.heldAt) + outageDelay(s.id, outage.attempts)) continue;
+      }
       const a = this.accountOf(s);
       if (a) {
         if (!held.has(a.id)) held.set(a.id, this.isHeld(a));
@@ -472,6 +489,16 @@ export class Host {
         db.run('UPDATE notices SET broadcast_pending=0 WHERE staff_id=? AND broadcast_pending=1', staff_id);
       });
     }
+  }
+
+  /** Durable consecutive attempts; success resets the series. Incoming prompts never move a hold's deadline. */
+  private outageState(sessionId: number): { attempts: number; heldAt?: string } {
+    const events = this.h.db.all<{ type: string; created_at: string }>(
+      `SELECT type, created_at FROM events WHERE entity_type='session' AND entity_id=?
+       AND type IN ('session.held','session.retried','session.recovered') ORDER BY id DESC`, sessionId);
+    const end = events.findIndex(e => e.type === 'session.recovered');
+    const series = end < 0 ? events : events.slice(0, end);
+    return { attempts: series.length, heldAt: series.find(e => e.type === 'session.held')?.created_at };
   }
 
   /** Ask for a fresh usage reading soon (a session just reported a limit moving), at most once a minute. */
@@ -789,7 +816,7 @@ export class Host {
       const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, workspaceInstructions };
       out = aborted ? { error: 'aborted by host' } : await (s.runtime === 'codex' ? this.runCodex(turn) : this.runClaude(turn));
     } catch (e) {
-      out = { error: (e as Error).message };
+      out = { error: (e as Error).message, ...(isTransientError((e as Error).message) ? { transient: true as const } : {}) };
     }
     // Complete claim-to-queue transfers before committing this turn's acknowledgements.
     await Promise.all(this.deliveries.get(sessionId) ?? []);
@@ -821,6 +848,12 @@ export class Host {
       out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])];
       initialCarried = true;
     }
+    // A saved native id does not prove the model consumed its input. Prefer duplicate delivery over loss.
+    if (!initialCarried && out.transient && out.error !== 'aborted by host' && !out.limited) {
+      out.unanswered = [...(out.unanswered ?? []), dispatch || 'Continue.'];
+      out.unansweredConvs = [...(out.unansweredConvs ?? []), ...startConvs];
+      initialCarried = true;
+    }
     const nextFirstPromptState = firstPromptState === 1 && !initialCarried ? 2 : firstPromptState;
     // T-41: steers the turn never answered are requeued as text (afterTurn), so their conversations go with them to the next turn
     // and are not charged to this one, unless this turn also handled something else from them (its own prompt, or a steer it answered).
@@ -844,6 +877,16 @@ export class Host {
     // What happens to the session is decided once, before anything is written, by afterTurn(). The normal path applies it with
     // its events and logs; if that throws part-way, the catch re-applies the same decision's status/prompt/error (T-33 review).
     let decision: Decision | undefined;
+    const decide = (outcome: Outcome, row: Session) => afterTurn(outcome, row, row.error ? this.outageState(sessionId).attempts : 0);
+    // Retry history joins upstream's state/input/claim/successor transaction, including recovery.
+    const recordRetry = (d: Decision, row: Session) => {
+      if ((d.kind === 'hold' || d.kind === 'retry') && !row.error && this.outageState(sessionId).attempts)
+        h.emit({ type: 'session.recovered', entity: ['session', sessionId], actor: me.id, summary: `S-${sessionId} previous runtime error had recovered before this turn` });
+      const type = d.kind === 'hold' ? 'session.held' : d.kind === 'retry' ? 'session.retried' : !out.error && row.error ? 'session.recovered' : null;
+      const publicError = row.private_broadcast ? 'See the private session record for details.' : d.error;
+      if (type) h.emit({ type, entity: ['session', sessionId], actor: me.id,
+        summary: `S-${sessionId} (@${me.handle}) ${d.kind === 'hold' ? 'held after runtime outage' : d.kind === 'retry' ? 'retrying runtime error' : 'recovered'}${publicError ? `: ${publicError}` : ''}` });
+    };
     // T-41: conversations travel with whatever prompt the decision leaves queued: those queued meanwhile plus the unanswered steers'
     const convsFor = (d: Decision, row: Session) => d.prompt ? [...new Set([...JSON.parse(row.prompt_convs || '[]') as number[], ...carried])] : [];
     const carryToStandingSuccessor = (d: Decision, row: Session, conversations: number[]) => {
@@ -863,13 +906,14 @@ export class Host {
       const { unanswered = [] } = out;
       const { kind, status, error } = h.db.tx(() => {
         s = h.session(sessionId);
-        const d = afterTurn(out, s);
+        const d = decide(out, s);
         decision = d;
         const nextConvs = convsFor(d, s);
         h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, first_prompt_state=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
           d.kind === 'finish' ? 'running' : d.status, d.prompt, JSON.stringify(nextConvs), nextFirstPromptState, d.error, now(), d.status, now(), sessionId);   // finish() itself closes the session
         this.h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
         carryToStandingSuccessor(d, s, nextConvs);
+        recordRetry(d, s);
         return d;
       });
       const publicError = s.private_broadcast ? 'See the private session record for details.' : error;
@@ -879,10 +923,11 @@ export class Host {
         this.transcript(sessionId, 'PAUSED mid-turn; requeued to carry on when resumed');
         this.opts.log(`${tag} paused mid-turn; waits for resume`);
       } else if (kind === 'retry') {
-        h.emit({ type: 'session.retried', entity: ['session', sessionId], actor: me.id,
-          summary: `S-${sessionId} (@${me.handle}${s.ticket_id ? `, T-${s.ticket_id}` : ''}) hit an error and is being resumed: ${publicError}` });
         this.transcript(sessionId, `RETRY after error: ${error}`);
         this.opts.log(`${tag} error, resuming once: ${publicError}`);
+      } else if (kind === 'hold') {
+        this.transcript(sessionId, `HELD after runtime outage: ${error}`);
+        this.opts.log(`${tag} held after outage; retry in ${outageDelay(sessionId, this.outageState(sessionId).attempts)}ms: ${publicError}`);
       } else if (kind === 'limited') {
         this.transcript(sessionId, `HELD the account reached its usage limit: ${out.limited?.reason ?? ''}`);
         this.opts.log(`${tag} held: account at its usage limit`);
@@ -902,13 +947,14 @@ export class Host {
       try {
         const cur = h.session(sessionId);
         if (cur.status === 'running') {
-          const d = decision ?? afterTurn({ ...out, error: out.error ?? 'bookkeeping after the turn failed', retryable: false }, cur);
+          const d = decision ?? decide({ ...out, error: out.error ?? 'bookkeeping after the turn failed', retryable: false }, cur);
           const nextConvs = convsFor(d, cur);
           h.db.tx(() => {
             h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, first_prompt_state=?, error=?, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
               d.status, d.prompt, JSON.stringify(nextConvs), nextFirstPromptState, d.error, d.status, now(), sessionId);
             h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
             carryToStandingSuccessor(d, cur, nextConvs);
+            recordRetry(d, cur);
           });
         }
       } catch { /* nothing more to do */ }
@@ -1026,7 +1072,8 @@ export class Host {
       }
       if (ac.signal.aborted) error = 'aborted by host';   // whatever the stopped run reported last
     } catch (e) {
-      error = ac.signal.aborted ? 'aborted by host' : (e as Error).message;
+      // The CLI may emit a useful API result before throwing a generic nonzero-exit exception.
+      error = ac.signal.aborted ? 'aborted by host' : error ?? (e as Error).message;
     } finally {
       close();
     }
@@ -1037,7 +1084,7 @@ export class Host {
       until: rejected?.resetsAt ? new Date(rejected.resetsAt < 1e12 ? rejected.resetsAt * 1000 : rejected.resetsAt).toISOString() : undefined,
       reason: rejected?.rateLimitType ? `${LIMIT_NAMES[rejected.rateLimitType] ?? rejected.rateLimitType} limit` : error.replace(/^.*?(you'?ve hit|usage limit|rate limit)/i, '$1').slice(0, 160),
     } : undefined;
-    return { error, totals, unanswered, unansweredConvs, answeredConvs, ...(envError ? { retryable: false as const } : {}), ...(limited ? { limited } : {}) };
+    return { error, ...(isTransientError(error) ? { transient: true as const } : {}), totals, unanswered, unansweredConvs, answeredConvs, ...(envError ? { retryable: false as const } : {}), ...(limited ? { limited } : {}) };
   }
 
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
@@ -1059,7 +1106,7 @@ export class Host {
       // network for shell commands (package installs, docs, browsers); HARNESS_CODEX_NETWORK=off turns it off
       ...(this.opts.codexSandbox === 'confined' ? [`sandbox_workspace_write.network_access=${CODEX_NETWORK}`] : []),
     ] });
-    let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false, limited: Outcome['limited'];
+    let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false, transient = false, limited: Outcome['limited'];
     let aborted = false, completed = false, succeeded = false;
     // Codex acknowledges acceptance, not an answer to each input. Keep accepted steers until this turn succeeds (T-46).
     // Entries are allocated before the RPC so concurrent replies cannot reorder distinct, even identical, inputs.
@@ -1083,6 +1130,7 @@ export class Host {
         if (p.turn.status === 'failed') {
           error = codexError(p.turn.error?.message);
           const info = JSON.stringify(p.turn.error?.codexErrorInfo ?? '');
+          transient = isTransientError(info) || isTransientError(error);
           if (/usageLimit|rateLimit/i.test(info) || isLimitError(error)) limited = { reason: error.slice(0, 160) };
         }
         else if (p.turn.status === 'interrupted' && !aborted) error = 'turn interrupted';
@@ -1171,10 +1219,10 @@ export class Host {
       await Promise.all(pending);   // an acceptance racing completion/abort must be accounted for before returning
       if (threadId) this.captureRecord(h.session(sessionId));   // T-7: the turn's rollout lines into the record
     }
-    if (aborted) { error = 'aborted by host'; limited = undefined; }   // a late failed completion must not replace the host stop
+    if (aborted) { error = 'aborted by host'; limited = undefined; transient = false; }   // a late failed completion must not replace the host stop
     const accepted = steers.filter(x => x.accepted), answered = succeeded && !error;
     void tag;
-    return { error, spend: codexTurnSpend(usageFirst, usageLatest),
+    return { error, ...((transient || isTransientError(error)) ? { transient: true as const } : {}), spend: codexTurnSpend(usageFirst, usageLatest),
       unanswered: answered ? [] : accepted.map(x => x.asPrompt), unansweredConvs: answered ? [] : accepted.flatMap(x => x.convs),
       answeredConvs: answered ? accepted.flatMap(x => x.convs) : [], ...(limited ? { limited } : {}) };
   }
