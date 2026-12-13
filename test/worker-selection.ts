@@ -327,16 +327,18 @@ const roleSource = js.slice(js.indexOf('function roleRuntimeEditor('), js.indexO
 const managementSource = js.slice(js.indexOf('function managementCalls('), js.indexOf('// D36: only an explicitly injected identity'));
 const formHelpers = js.slice(js.indexOf('function act('), js.indexOf('// ── state, sidebar, routing ──'));
 const main = node('main', {});
+const roleSidebar = node('aside', {});
+const shell = { setSidebar(view: string, host: any) { assert.equal(view, 'roles'); roleSidebar.replaceChildren(host); } };
 const read = async (path: string) => (await fetch(base + '/' + path)).json();
 let spawned: any;
-const viewRoles = new Function('api', 'tool', 'el', 'main', 'refresh', 'route', 'list', 'location',
-  'const companyBinding = undefined, routeEpoch = 0;\n' + managementSource + pickerSource + formHelpers + roleSource + '; return viewRoles;')(
+const viewRoles = new Function('api', 'tool', 'el', 'main', 'refresh', 'route', 'list', 'location', 'shell',
+  'const companyBinding = undefined, routeEpoch = 0, contextEpoch = 0, injectedContext = undefined;\n' + managementSource + pickerSource + formHelpers + roleSource + '; return viewRoles;')(
     read, async (name: string, args: object) => {
       const result = await callTool(name, args);
       if (!result.ok) throw Error(result.error);
       if (name === 'worker_spawn') spawned = result.result;
       return result.result;
-    }, node, main, () => {}, () => {}, () => [], {});
+    }, node, main, () => {}, () => {}, () => [], {}, shell);
 function findNode(root: any, matches: (candidate: any) => boolean): any {
   if (matches(root)) return root;
   for (const child of root.children ?? []) {
@@ -376,6 +378,8 @@ async function spawnFromOpenForm(expectedAccount: string, expectedModel: string)
 }
 verify.definePosition({ slug: 'exact', account: 'c', model: opus });
 await viewRoles('exact');
+assert.ok(findNode(roleSidebar, n => n.href === '#/roles/exact'), 'actual role list mounts in the configuration sidebar');
+assert.equal(findNode(main, n => n.class === 'list tree'), undefined, 'main has only the editor, without a duplicate list');
 const form = currentForm();
 assert.deepEqual(form.entries(), [`c - ${opus}`]);
 form.add(`a - ${model}`);
