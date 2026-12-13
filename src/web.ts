@@ -243,8 +243,10 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 40,
     })],
     ['GET', /^\/api\/conversations$/, (_m, _b, url) => h.listConversations({ member: url.searchParams.get('mine') === '1' ? meId : undefined, limit: 100 })],
-    ['GET', /^\/api\/conversation\/C?-?(\d+)$/, m => {
-      const c = webConversation(h, meId, Number(m[1]));
+    ['GET', /^\/api\/conversation\/C?-?(\d+)$/, (m, _b, url) => {
+      const raw = url.searchParams.get('before_id');
+      if (raw !== null && (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw)))) throw new HarnessError('Invalid before_id');
+      const c = webConversation(h, meId, Number(m[1]), raw === null ? undefined : Number(raw));
       return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
     }],
     ['GET', /^\/api\/positions$/, () => h.positions().map(p => ({

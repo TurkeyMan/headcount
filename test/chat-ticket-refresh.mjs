@@ -13,7 +13,7 @@ class Node {
   get textContent() { return this.valueText+this.children.map(n=>n.textContent).join(''); }
 }
 const requests=[],timers=[];
-const context=vm.createContext({document:{createElement:t=>new Node(t),createTextNode:t=>new Node('#text',t),createDocumentFragment:()=>new Node()},
+const context=vm.createContext({contextReadAbort:new AbortController(),document:{createElement:t=>new Node(t),createTextNode:t=>new Node('#text',t),createDocumentFragment:()=>new Node()},
  api:path=>new Promise(resolve=>requests.push({path,resolve})),location:{hash:'#/conversations/C-1'},S:{me:'tester'},when:()=>'',
  keepDraft(){},chatDraft:()=>({}),watchDraft(){},imageTray:()=>({strip:new Node()}),postDraft:async()=>({}),refresh(){},
  sendsOnEnter:()=>false,setInterval:fn=>{timers.push(fn);return timers.length;},clearInterval(){}});

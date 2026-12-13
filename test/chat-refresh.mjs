@@ -12,6 +12,7 @@ class Node {
 }
 const requests = [], drafts = new Map();
 const context = vm.createContext({
+  contextReadAbort: new AbortController(),
   el: (tag, props, ...children) => new Node(tag, props, children.flat()),
   api: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })),
   location: { hash: '#/team/alice/chat' }, S: { me: 'tester' },

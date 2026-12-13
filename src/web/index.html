@@ -174,6 +174,17 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
 .composer { border-top: 1px solid var(--line); padding: 12px 24px; display: flex; gap: 8px; background: var(--panel); } .composer textarea { min-height: 44px; height: 44px; }
 /* T-22: images in messages and the strip of images waiting to be sent */
 .msg img.att { display: block; max-width: min(100%, 420px); max-height: 320px; margin: 6px 0; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.att-open { display: block; max-width: 100%; padding: 0; border: 0; background: transparent; cursor: zoom-in; }
+.att-open:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+dialog.image-viewer { width: min(1100px, 96vw); max-width: 96vw; height: min(850px, 94dvh); max-height: 94dvh; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--ink); }
+dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
+.image-viewer::backdrop { background: #000b; }
+.image-viewer .iv-head, .image-viewer .iv-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.image-viewer .iv-title { flex: 1; min-width: 0; overflow-wrap: anywhere; margin: 0; font-size: 16px; }
+.image-viewer button { min-height: 44px; min-width: 44px; }
+.image-viewer .iv-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: auto; background: var(--bg); border-radius: 6px; }
+.image-viewer .iv-stage img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+.image-viewer .iv-status { min-height: 1.5em; overflow-wrap: anywhere; }
 .attbar { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 24px 0; background: var(--panel); border-top: 1px solid var(--line); } .attbar[hidden] { display: none; }
 .attbar + .composer { border-top: 0; } .attbar .err { margin: 0; align-self: center; }
 .attbar .thumb { position: relative; } .attbar .thumb img { display: block; height: 64px; max-width: 120px; object-fit: cover; border: 1px solid var(--line); border-radius: 6px; }
@@ -277,11 +288,11 @@ function el(tag, attrs, ...kids) {
   for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k.nodeType ? k : document.createTextNode(String(k)));
   return e;
 }
-async function api(path, body) {
-  if(companyBinding){if(body)throw Error('Scoped projections are read-only');return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).read(path,contextReadAbort.signal);}
+async function api(path, body, signal) {
+  if(companyBinding){if(body)throw Error('Scoped projections are read-only');return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).read(path,signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal);}
   const epoch=contextEpoch;
   if(injectedContext===null)throw new Error('Company context unavailable');
-  const r = await fetch('/api/' + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {signal:contextReadAbort.signal}); const j = await r.json();
+  const r = await fetch('/api/' + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {signal:signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal}); const j = await r.json();
   if(epoch!==contextEpoch)throw new Error('Obsolete company read');
   if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
@@ -368,13 +379,100 @@ function tickRefsIn(text) {
   frag.append(text.slice(last)); return frag;
 }
 /** Message text: markers "[image A-n: name]" become the image (T-22), the rest is linkified. */
-function richText(text, ticketRefs) {
+function richText(text, ticketRefs, imageContext, messageId) {
   const frag = document.createDocumentFragment(); let last = 0; text = String(text);
+  let occurrence = 0;
   for (const m of text.matchAll(/\[image A-(\d+): ([^\]\n]*)\]\n?/g)) {
-    frag.append(linkify(text.slice(last, m.index), ticketRefs), el('a', { href: '/api/attachment/' + m[1], target: '_blank', title: `A-${m[1]}: ${m[2]}` }, el('img', { class: 'att', src: '/api/attachment/' + m[1], alt: m[2], loading: 'lazy' })));
+    const key = `${messageId}:${occurrence++}`;
+    const button = el('button', { type: 'button', class: 'att-open', 'data-image-key': key, title: `View A-${m[1]}: ${m[2]}`, 'aria-label': `View image: ${m[2] || 'A-' + m[1]}`,
+      onclick: () => openChatImage(imageContext || { messages: [{ id: messageId, body: text }] }, key, button) }, el('img', { class: 'att', src: '/api/attachment/' + m[1], alt: m[2], loading: 'lazy' }));
+    frag.append(linkify(text.slice(last, m.index), ticketRefs), button);
     last = m.index + m[0].length;
   }
   frag.append(linkify(text.slice(last), ticketRefs)); return frag;
+}
+// Viewer state is independent of transcript polling, composers and draft ownership.
+function chatImages(messages) {
+  return messages.flatMap(message => [...String(message.body).matchAll(/\[image A-(\d+): ([^\]\n]*)\]\n?/g)].map((m, i) => ({ key: `${message.id}:${i}`, id: m[1], name: m[2] })));
+}
+let activeImageViewer = null;
+function openChatImage(context, selectedKey, opener) {
+  activeImageViewer?.();
+  if (context.signal?.aborted) return;
+  const scope = context.scope || opener.parentElement;
+  let images = chatImages(context.messages), index = images.findIndex(x => x.key === selectedKey);
+  if (index < 0) return;
+  const conversation = context.conversation, routeAtOpen = location.hash;
+  let cursor = context.messages[0]?.id, older = !!conversation && context.messages.length < context.total,
+    closed = false, busy = false, revision = 0;
+  const controller = new AbortController();
+  const title = el('h2', { class: 'iv-title', id: 'image-viewer-title' }), count = el('span', { 'aria-live': 'polite' }),
+    status = el('div', { class: 'iv-status', role: 'status', 'aria-live': 'polite' }), stage = el('div', { class: 'iv-stage' });
+  const closeButton = el('button', { type: 'button', onclick: () => dialog.close(), 'aria-label': 'Close image viewer' }, 'Close');
+  const previous = el('button', { type: 'button', onclick: () => move(-1) }, 'Previous'), next = el('button', { type: 'button', onclick: () => move(1) }, 'Next'),
+    retry = el('button', { type: 'button', hidden: true, onclick: () => show() }, 'Retry image');
+  const dialog = el('dialog', { class: 'image-viewer', 'aria-labelledby': 'image-viewer-title' },
+    el('div', { class: 'iv-head' }, title, closeButton), stage, status,
+    el('div', { class: 'iv-controls' }, previous, count, next, retry));
+  const validOrigin = () => scope.isConnected && location.hash === routeAtOpen && !context.signal?.aborted && (!context.isCurrent || context.isCurrent()) && !scope.closest('[hidden], [inert]');
+  const current = () => !closed && validOrigin();
+  function finish() {
+    if (closed) return; closed = true; revision++; controller.abort();
+    observer.disconnect(); window.removeEventListener('hashchange', close); context.signal?.removeEventListener('abort', close);
+    dialog.remove(); if (activeImageViewer === close) activeImageViewer = null;
+    if (validOrigin()) {
+      const replacement = [...scope.querySelectorAll('[data-image-key]')].find(x => x.dataset.imageKey === selectedKey);
+      const target = opener.isConnected ? opener : replacement || context.focusFallback;
+      if (target?.getClientRects().length) target.focus({ preventScroll: true });
+    }
+  }
+  function close() { if (dialog.open) dialog.close(); finish(); }
+  function controls() { previous.disabled = busy || (!index && !older); next.disabled = busy || index === images.length - 1; }
+  function show() {
+    const item = images[index], version = ++revision;
+    title.textContent = item.name || `Image A-${item.id}`;
+    count.textContent = `${index + 1} of ${images.length}${older ? ' loaded · older messages available' : ''}`;
+    status.textContent = 'Loading image…'; retry.hidden = true; controls();
+    const img = el('img', { alt: item.name || `Image A-${item.id}` });
+    img.onload = () => { if (current() && !busy && version === revision) status.textContent = ''; };
+    img.onerror = () => { if (current() && version === revision) { status.textContent = 'Image unavailable. Retry or choose another image.'; retry.hidden = false; } };
+    stage.replaceChildren(img); img.src = '/api/attachment/' + item.id;
+  }
+  async function move(direction) {
+    if (!current()) return close();
+    if (busy) return;
+    if (index + direction >= 0 && index + direction < images.length) { index += direction; show(); return; }
+    if (direction !== -1 || !older) return;
+    busy = true; revision++; controls(); status.textContent = 'Searching older messages…';
+    try {
+      // One bounded page per action, including text-only pages. Never update the live transcript.
+      const page = context.readOlder ? await context.readOlder(cursor, controller.signal) : await api('conversation/' + conversation + '?before_id=' + cursor, undefined, controller.signal);
+      if (!current()) return close();
+      const messages = page.messages.filter(m => m.id < cursor);
+      const additions = chatImages(messages); images = [...additions, ...images]; index += additions.length;
+      if (messages.length) cursor = messages[0].id;
+      older = messages.length === 200;
+      if (additions.length) { index--; show(); }
+      else { count.textContent = `${index + 1} of ${images.length}${older ? ' loaded · older messages available' : ''}`; status.textContent = older ? 'No images in that page. Choose Previous to search earlier messages.' : 'No earlier images.'; }
+    } catch (e) { if (current()) status.textContent = 'Could not load older messages. Choose Previous to retry.'; }
+    finally { busy = false; if (!closed) controls(); }
+  }
+  dialog.addEventListener('close', finish);
+  dialog.addEventListener('cancel', e => { e.preventDefault(); close(); });
+  dialog.addEventListener('keydown', e => {
+    if (['Escape', 'Tab', 'ArrowLeft', 'ArrowRight'].includes(e.key)) e.stopPropagation();
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); move(e.key === 'ArrowLeft' ? -1 : 1); }
+    if (e.key === 'Tab') {
+      const buttons = [...dialog.querySelectorAll('button')].filter(x => !x.disabled && !x.hidden), i = buttons.indexOf(document.activeElement);
+      e.preventDefault(); buttons[(i + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length].focus();
+    }
+  });
+  // Native labelled buttons provide touch navigation without taking over image gestures.
+  const observer = new MutationObserver(() => { if (!current()) close(); });
+  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'inert'] });
+  window.addEventListener('hashchange', close); context.signal?.addEventListener('abort', close, { once: true });
+  activeImageViewer = close; document.body.append(dialog); dialog.showModal(); show(); closeButton.focus();
+  return close;
 }
 /** Pending files live only for this page, under the same destination key as text drafts. */
 const chatDrafts = new Map(), draftViews = new Set();
@@ -648,7 +746,8 @@ function sideChat(r) {
     const rest = c.total_messages > c.messages.length ? c.messages : c.messages.slice(1);
     const next = JSON.stringify([rest, c.ticket_refs || {}]);
     if (next === snapshot) return; snapshot = next;
-    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, richText(m.body, c.ticket_refs)))));
+    const imageContext = { conversation: c.id, messages: c.messages, total: c.total_messages, scope: msgs, focusFallback: box, signal: contextReadAbort.signal };
+    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, richText(m.body, c.ticket_refs, imageContext, m.id)))));
     if (!rest.length) msgs.append(el('div', { class: 'muted' }, 'No questions yet.'));
   };
   const draftKey = 'conv:' + r.side_chat;
@@ -1045,8 +1144,9 @@ function chatPane(convId, send, draftKey, onConv) {
     if (next === snapshot) return;
     const atBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 60 || !snapshot;
     snapshot = next;
+    const imageContext = { conversation: c.id, messages: c.messages, total: c.total_messages, scope: msgs, focusFallback: box, signal: contextReadAbort.signal };
     msgs.replaceChildren(...c.messages.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') },
-      el('div', { class: 'who' }, el('a', { href: hrefFor(m.author) }, m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, richText(m.body, c.ticket_refs)))));
+      el('div', { class: 'who' }, el('a', { href: hrefFor(m.author) }, m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, richText(m.body, c.ticket_refs, imageContext, m.id)))));
     if (atBottom) msgs.scrollTop = msgs.scrollHeight;
   }
   async function submit() {
