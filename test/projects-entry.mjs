@@ -6,7 +6,7 @@ const setContext=/^function setInjectedContext\(next\) \{[\s\S]*?^\}/m.exec(html
 const calls=[],host=()=>({hidden:false,replaceChildren(){calls.push('replace');},focus(){calls.push('focus');}});
 const project={setVisible:value=>calls.push('visible:'+value),setContext:value=>calls.push('project-context:'+String(value?.id||null))};
 let path=['projects'];
-const env={companyBinding:{projects:project,projectsHost:host(),projectsSidebar:host()},injectedContext:{id:'openwatt'},contextEpoch:0,routeEpoch:0,
+const env={invalidateKb(){},kbEpoch:0,companyBinding:{projects:project,projectsHost:host(),projectsSidebar:host()},injectedContext:{id:'openwatt'},contextEpoch:0,routeEpoch:0,
  contextReadAbort:new AbortController(),AbortController,clearInterval(){},viewTimer:null,parts:()=>path,renderSide(){},modelDialog:null,location:{hash:'#/projects',replace(){calls.push('legacy-redirect');}},
  personalConversationIndex:null,attentionIndex:null,messageWorkspace:{setVisible:v=>calls.push('panes:'+v),setContext:c=>calls.push('pane-context:'+String(c?.id||null))},ticketView:null,
  main:host(),viewRoles:async()=>calls.push('roles'),personDetails:null,ticketSidebar:null,ticketDetail:null,

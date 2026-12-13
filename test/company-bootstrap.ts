@@ -8,6 +8,7 @@ import { Harness } from '../src/harness.ts';
 import { planBootstrap, renderBootstrapPlan } from '../src/company-bootstrap.ts';
 import type { Manifest, Origins, Plan, Snapshot } from '../src/company-bootstrap.ts';
 import { bootstrapSnapshot } from '../src/company-bootstrap-snapshot.ts';
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 
 const root = realpathSync.native(mkdtempSync(join(process.cwd(), '..', '.t113-fixture-')));
 const harnesses = new Map<string, Harness>();
@@ -143,6 +144,7 @@ try {
     const granted = h.grantedDirs(h.staff('worker').id);
     assert.deepEqual(granted, [join(root, `repo-${h.context.id}`, 'src')]);
     assert.ok(!granted.includes(join(root, `repo-${other.context.id}`, 'src')));
+    seedModelCatalog(h, 'claude', 'claude-opus-5-5');
     const session = h.queuePrompt(h.staff('worker').id, 'Synthetic unused prompt', { ticket_id: after[0].tickets[0].id });
     assert.ok(!h.writableDirs(session).includes(join(root, `repo-${other.context.id}`, 'src')));
   }

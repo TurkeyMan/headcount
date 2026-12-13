@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'harness-company-'));
 process.env.HARNESS_HOME = join(root, 'legacy');
@@ -30,6 +31,7 @@ try {
   if (process.platform === 'win32') assert.equal(new CompanyContext(root.toUpperCase()).id, new CompanyContext(root.toLowerCase()).id);
   const sessions: number[] = [];
   for (const [i, h] of companies.entries()) {
+    seedModelCatalog(h, 'claude', 'claude-opus-5-5');
     h.definePosition({ slug: 'principal', title: 'Principal', can_manage: true });
     h.definePosition({ slug: 'worker', title: 'Worker', kind: 'worker', reports_to: 'principal' });
     h.hire({ handle: 'human', kind: 'human', position: 'principal' });

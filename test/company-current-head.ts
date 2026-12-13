@@ -43,7 +43,9 @@ try {
     try {
       const get = async (path: string) => { const response = await fetch(web.url + '/api/' + path); assert.equal(response.status, 200); return response.json(); };
       const staff = await get('staff/' + worker), row = await get('session/S-' + session);
-      assert.deepEqual(row, staff.sessions.find((s: any) => s.id === row.id));
+      const { progress, ...summary } = row;
+      assert.equal(progress, null, 'queued session has no live progress');
+      assert.deepEqual(summary, staff.sessions.find((s: any) => s.id === row.id));
       assert.equal(row.selection.account_id, h.session(session).account_id);
       assert.equal(row.selection.model, 'gpt-6.1-sol'); assert.equal(row.model, row.selection.model);
       assert.equal(row.cache.cache_read, 2000000); assert.equal(row.cache.scope, 'turn aggregate');

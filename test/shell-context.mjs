@@ -9,7 +9,7 @@ const surface=(name)=>({children:['OLD '+name],_hidden:false,replaceChildren(...
 const main=surface('main'),view=surface('view'),project=surface('project');
 const shell={viewHost:view,projectHost:project,clearContext(){log.push('chrome:clear');project.replaceChildren();},setSidebar(){log.push('sidebar:attach');}};
 const noop=()=>{};
-const sandbox={assert,document:{querySelectorAll:()=>[]},shell,main,log,clearInterval:noop,viewTimer:0,teamContext:{},personalIndexHost:{},attentionHost:null,ticketView:null,ticketSidebar:null,ticketDetail:null,modelDialog:null,
+const sandbox={assert,invalidateKb(){log.push('kb:invalidate');},document:{querySelectorAll:()=>[]},shell,main,log,clearInterval:noop,viewTimer:0,teamContext:{},personalIndexHost:{},attentionHost:null,ticketView:null,ticketSidebar:null,ticketDetail:null,modelDialog:null,
  personalConversationIndex:{suspend(){log.push('list:suspend');},setContext(){log.push('list:context');},resume:noop},
  attentionIndex:{suspend(){log.push('attention:suspend');},resumeCounts(){log.push('counts:resume');},setContext(c){if(c)assert.equal(sandbox.entry.context(),null,'synchronous count callbacks cannot expose detached surfaces');log.push('attention:context');}},
  messageWorkspace:{setContext(c){log.push(c?'workspace:valid':'workspace:null');},setVisible(){view.hidden=false;log.push('workspace:visible');},dispose(){installed--;}},
@@ -22,6 +22,7 @@ const e=sandbox.entry;
 for(const company of [null,undefined,{}, {id:''},{id:7}])assert.throws(()=>e.configureMessageWorkspace({company}),/Valid initial/);
 assert.equal(installed,0,'invalid configure must not dispose/install');
 e.setInjectedContext(null);assert.equal(installed,0,'initial absent context never installs');
+assert.ok(log.indexOf('kb:invalidate')<log.indexOf('workspace:null'));
 assert.ok(log.indexOf('workspace:null')<log.indexOf('dialog:close'));
 assert.ok(log.indexOf('dialog:close')<log.indexOf('neutral:focus'));
 assert.ok(log.indexOf('view:clear')<log.indexOf('view:hidden:false'));
@@ -36,7 +37,7 @@ await assert.rejects(failure,/held old error/);
 // route's guarded catch must not paint either old-company success or error over neutral/new context.
 const route=take('async function route()', '// ── transcript pane');
 let rejectRoute;const oldError=new Promise((_,reject)=>rejectRoute=reject);
-const routeEnv={companyBinding:null,contextEpoch:1,routeEpoch:0,injectedContext:{id:'alpha'},clearInterval:noop,viewTimer:0,parts:()=>['team','morgan','session'],personalConversationIndex:null,attentionIndex:null,messageWorkspace:null,ticketView:null,modelDialog:null,renderSide:noop,viewStaff:()=>oldError,main:surface('route-main'),el:sandbox.el};
+const routeEnv={invalidateKb:noop,kbEpoch:0,companyBinding:null,contextEpoch:1,routeEpoch:0,injectedContext:{id:'alpha'},clearInterval:noop,viewTimer:0,parts:()=>['team','morgan','session'],personalConversationIndex:null,attentionIndex:null,messageWorkspace:null,ticketView:null,modelDialog:null,renderSide:noop,viewStaff:()=>oldError,main:surface('route-main'),el:sandbox.el};
 vm.createContext(routeEnv);vm.runInContext(route+';globalThis.runRoute=route;',routeEnv);
 const pendingRoute=routeEnv.runRoute();routeEnv.contextEpoch++;routeEnv.routeEpoch++;
 routeEnv.main.replaceChildren('neutral');rejectRoute(Error('held old route failure'));await pendingRoute;

@@ -8,14 +8,18 @@ import { Harness } from '../src/harness.ts';
 import { Host } from '../src/host.ts';
 import { recordsFor } from '../src/records.ts';
 import { callTool } from '../src/tools.ts';
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 
 const root = mkdtempSync(join(process.cwd(), '..', '.t92-records-'));
 const fixtures: { h: Harness; host: Host; session: number; ticket: number; grant: string; profile: string }[] = [];
 try {
   for (const id of ['alpha', 'beta']) {
     const h = new Harness(new DB(new CompanyContext(join(root, id), id)));
+    const profile = join(h.context.home, 'synthetic-profile'); mkdirSync(profile);
+    h.defineAccount({ name: 'synthetic-profile', provider: 'claude', kind: 'config_dir', value: profile });
+    seedModelCatalog(h, 'synthetic-profile', 'claude-opus-5-5');
     h.definePosition({ slug: 'principal', title: `Principal ${id}`, can_manage: true });
-    h.definePosition({ slug: 'worker', title: `Worker ${id}`, reports_to: 'principal' });
+    h.definePosition({ slug: 'worker', title: `Worker ${id}`, reports_to: 'principal', account: 'synthetic-profile' });
     h.hire({ handle: 'operator', kind: 'human', position: 'principal' });
     h.hire({ handle: 'worker', kind: 'agent', position: 'worker' });
     const by = h.staff('operator').id;
@@ -23,9 +27,6 @@ try {
     const grant = join(root, `repo-${id}`); mkdirSync(grant);
     const ticket = h.createTicket({ by, title: `Ticket ${id}`, project: 'same-project', assignee: 'worker', workdirs: [grant] });
     const session = h.queuePrompt(h.staff('worker').id, `Synthetic ${id}`, { ticket_id: ticket });
-    const profile = join(h.context.home, 'synthetic-profile'); mkdirSync(profile);
-    const account = h.defineAccount({ name: 'synthetic-profile', provider: 'claude', kind: 'config_dir', value: profile });
-    h.db.run('UPDATE sessions SET account_id=?,runtime=? WHERE id=?', account.id, 'claude', session);
     const host = new Host(h, { log: () => {} });
     (host as any).runClaude = async () => ({});
     (host as any).runCodex = async () => ({});

@@ -10,7 +10,7 @@ new vm.Script(script.replace(/^import .*;\s*$/gm,''));
 const fn=name=>{const match=new RegExp('^(?:async )?function '+name+'\\b[\\s\\S]*?^\\}', 'm').exec(script);assert.ok(match,name+' exists');return match[0];};
 const events=[],controllers=[],calls=[];
 const host=()=>({children:[],hidden:false,replaceChildren(...children){this.children=children;},append(...children){this.children.push(...children);},focus(){events.push('neutral-focus');}});
-const sandbox={companyBinding:null,ticketView:undefined,ticketSidebar:undefined,ticketDetail:undefined,injectedContext:undefined,contextEpoch:0,routeEpoch:0,contextReadAbort:new AbortController(),viewTimer:null,
+const sandbox={invalidateKb(){},kbEpoch:0,companyBinding:null,ticketView:undefined,ticketSidebar:undefined,ticketDetail:undefined,injectedContext:undefined,contextEpoch:0,routeEpoch:0,contextReadAbort:new AbortController(),viewTimer:null,
   modelDialog:null,personalConversationIndex:null,attentionIndex:null,attentionHost:null,messageWorkspace:null,personDetails:null,personalIndexHost:null,
   main:host(),teamContext:host(),AbortController,clearInterval:()=>events.push('clear-poll'),closeWait:()=>{},closeMenu:()=>{},
   document:{querySelectorAll:()=>[]},el:()=>host(),location:{hash:'#/team/alice'},
