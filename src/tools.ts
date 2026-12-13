@@ -15,17 +15,31 @@ import { backfillSessionInstructions } from './home-bootstrap.ts';
 import { startupDocuments } from './startup-documents.ts';
 import type { Session } from './harness.ts';
 import { recordsFor } from './records.ts';
+import { artifactInputSchema, planInputSchema, stepInputSchema } from './finalisation-metadata-format.ts';
+import { recordFinalisationArtifact, recordFinalisationPlan, recordFinalisationObservation, readFinalisationMetadata } from './finalisation-metadata.ts';
 
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
-export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean };
+export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean; strict?: boolean };
 
 const id = (what: string) => z.union([z.string(), z.number()]).describe(what);
 const tags = z.array(z.string()).optional().describe('Relevance tags, lowercase (shared vocabulary across KB, conversations, tickets; see tags_list)');
 const handles = (what: string) => z.array(z.string()).describe(what);
 const defs: ToolDef[] = [];
-const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (ctx: Ctx, a: z.infer<z.ZodObject<S>>) => unknown) =>
-  defs.push({ name, description, shape, run: run as ToolDef['run'] });
+const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (ctx: Ctx, a: z.infer<z.ZodObject<S>>) => unknown, strict = false) =>
+  defs.push({ name, description, shape, run: run as ToolDef['run'], strict });
 const requireManager = (c: Ctx) => { if (!c.h.canManage(c.h.staff(c.staffId))) throw new HarnessError('Your position does not carry management rights for this. Ask your manager.'); };
+tool('finalisation_artifact_record', 'Append a D-103 artifact metadata declaration/version. Operator attestation requires management. No ownership verification, grant or filesystem action.', {
+  ticket: id('T-12'), input: artifactInputSchema,
+}, (c, a) => recordFinalisationArtifact(c.h, c.staffId, parseId(a.ticket), a.input), true);
+tool('finalisation_plan_record', 'Append an immutable metadata-only proposal with exact expected review/artifact/reference tokens. Supersession is CAS. Never grants execution or completion.', {
+  ticket: id('T-12'), input: planInputSchema,
+}, (c, a) => recordFinalisationPlan(c.h, c.staffId, parseId(a.ticket), a.input), true);
+tool('finalisation_observation_record', 'Append a simulated, blocked or informational metadata observation. Requires exact current plan/artifact and previous attempt. No actual intent/success or Finalised.', {
+  ticket: id('T-12'), input: stepInputSchema,
+}, (c, a) => recordFinalisationObservation(c.h, c.staffId, parseId(a.ticket), a.input), true);
+tool('finalisation_metadata_get', 'Read metadata-only finalisation history and derived drift. All-staff ticket read policy. Records do not imply execution authority.', {
+  ticket: id('T-12'), kind: z.enum(['artifact','plan','step','all']).default('all'), record: z.number().int().positive().optional(),
+}, (c, a) => readFinalisationMetadata(c.h, parseId(a.ticket), a.kind, a.record), true);
 const startupText = z.string().max(8000);
 const startupRecord = z.object({ slug: z.string(), text: startupText }).strict();
 tool('startup_guidance_set', 'Configure company, project and role startup guidance in this company. Saving the company record enables repository templates for new sessions. Omitted fields stay as they are.', {
@@ -574,7 +588,8 @@ function runTool(ctx: Ctx, name: string, args: unknown): unknown {
   if (!def) throw new HarnessError(`No such tool: ${name}`);
   if (def.humanOnly && ctx.h.staff(ctx.staffId).kind !== 'human') throw new HarnessError(`${name} is for humans only. Talk to the agent in a conversation instead.`);
   if (name === 'broadcast_notice' && ctx.sessionId !== undefined) ctx.h.protectBroadcastRecord(ctx.sessionId, ctx.staffId);
-  const parsed = z.object(def.shape).safeParse(args ?? {});
+  const schema = z.object(def.shape);
+  const parsed = (def.strict ? schema.strict() : schema).safeParse(args ?? {});
   if (!parsed.success) throw new HarnessError(`Bad arguments for ${name}: ${parsed.error.issues.map(i => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
   return def.run(ctx, parsed.data);
 }

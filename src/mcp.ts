@@ -9,6 +9,7 @@ import { companyRootKey } from './company.ts';
 import { Harness, HarnessError } from './harness.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
+import { z } from 'zod';
 
 /**
  * Work out who the caller is. A hosted session presents the id and one-time token the host issued for it;
@@ -36,7 +37,7 @@ export async function serveStdio(ctx: Ctx) {
     appendFileSync(join(ctx.h.context.logsDir, `S-${ctx.sessionId}.log`), `[${now()}] ${line}\n`);
   };
   for (const t of toolsFor(ctx.h, ctx.staffId)) {
-    server.registerTool(t.name, { description: t.description, inputSchema: t.shape }, async (args: unknown) => {
+    server.registerTool(t.name, { description: t.description, inputSchema: t.strict ? z.object(t.shape).strict() : t.shape }, async (args: unknown) => {
       try {
         const content = callToolContent(ctx, t.name, args);   // attachment_view returns an image block (T-22)
         record(toolLog(t.name, args));
