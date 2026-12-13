@@ -149,7 +149,7 @@ const day = (iso: string | null) => (iso ? iso.slice(0, 10) : '');
 function terse(s: string, max: number, what: string): string {
   const t = s.replace(/\s+/g, ' ').trim();
   if (!t) fail(`${what} cannot be empty`);
-  if (t.length > max) fail(`${what} must be one terse line (max ${max} chars, got ${t.length}). Put detail in a conversation or KB article and link it.`);
+  if (t.length > max) fail(`${what} must be one terse line (max ${max} chars, got ${t.length}). Put detail on the ticket, in a conversation or in the vault, and link it.`);
   return t;
 }
 const closed = (status: string) => status === 'done' || status === 'cancelled';
@@ -585,7 +585,7 @@ export class Harness {
       const options = p.options.map(o => terse(o, 300, 'Option')).filter(Boolean);
       const context = p.situation.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
       if (!context) fail('Context cannot be empty');
-      if (context.length > 2500) fail(`Context is too long (max 2500 chars, got ${context.length}). Put the detail in a KB article or the ticket and list it under refs.`);
+      if (context.length > 2500) fail(`Context is too long (max 2500 chars, got ${context.length}). Put the detail on the ticket, in a conversation or in the vault, and list it under refs.`);
       const refs = (p.refs ?? []).map(r => this.refString(this.resolveRef(r)));
       if (options.length < 2 || options.length > 4) fail('Give two to four options. "Something else" is always offered, so do not add it.');
       const ticketId = p.ticket_id ?? (p.session_id ? this.session(p.session_id).ticket_id : null) ?? undefined;
@@ -620,7 +620,7 @@ export class Harness {
       if (outcomes.length > 4) fail('Give at most four outcomes. They can always answer in their own words instead.');
       const steps = p.instructions.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
       if (!steps) fail('Instructions cannot be empty');
-      if (steps.length > 2500) fail(`Instructions are too long (max 2500 chars, got ${steps.length}). Put the detail in a KB article or the ticket and list it under refs.`);
+      if (steps.length > 2500) fail(`Instructions are too long (max 2500 chars, got ${steps.length}). Put the detail on the ticket, in a conversation or in the vault, and list it under refs.`);
       const refs = (p.refs ?? []).map(r => this.refString(this.resolveRef(r)));
       const ticketId = p.ticket_id ?? (p.session_id ? this.session(p.session_id).ticket_id : null) ?? undefined;
       const workingOn = terse(p.working_on, 300, 'working_on');
@@ -983,7 +983,7 @@ export class Harness {
   }
 
   ctxSet(by: Staff, scope: string, key: string, value: string) {
-    if (value.length > CTX_MAX) fail(`Side-context values are capped at ${CTX_MAX} characters. Put longer material in the knowledge base and keep a pointer here.`);
+    if (value.length > CTX_MAX) fail(`Side-context values are capped at ${CTX_MAX} characters. Put longer work material on the ticket or in the vault (reusable knowledge in the knowledge base) and keep a pointer here.`);
     const [type, id] = this.ctxOwner(by, scope);
     const contextKey = terse(key, 60, 'Context key');
     this.db.tx(() => {

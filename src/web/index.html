@@ -1871,7 +1871,7 @@ async function viewKb(slug) {
   kbActive=createKnowledgeList({el,tool:kbTool,state:kbState,onChange:()=>{if(current())void route();},articleSlug:slug});
   const listEl=kbActive.node;
   const detail=el('div',{class:'detail',style:'padding:18px 24px'});
-  main.replaceChildren(el('div',{class:'top'},el('h1',{},'Knowledge base'),el('div',{class:'meta'},'Short tagged articles holding company and project state, in place of private agent memory.')),el('div',{class:'body flush'},el('div',{class:'split contextual'},detail)));
+  main.replaceChildren(el('div',{class:'top'},el('h1',{},'Knowledge base'),el('div',{class:'meta'},'Short tagged articles of reusable knowledge: how things work, conventions and decisions.')),el('div',{class:'body flush'},el('div',{class:'split contextual'},detail)));
   shell.setSidebar('kb',listEl);
   kbActive.start();
   const editor = (a) => {
