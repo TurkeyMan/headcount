@@ -11,7 +11,10 @@ type Reading = { account: Account; model: string | null; order: number; compatib
 export const SAME_RESET_MS = 60_000;
 // Windows the provider reports without a duration: Claude model buckets and extra usage.
 const undated = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && (key.startsWith('claude:model:') || key === 'claude:extra_usage');
-const fits = (provider: string, model: string) => (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
+// Claude model bucket name from a claude:model:<Name> key (lowercase), else null.
+const bucketOf = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && key.startsWith('claude:model:') ? key.slice(13).trim().toLowerCase() || null : null;
+const inBucket = (model: string, bucket: string) => model.toLowerCase().split(/[^a-z0-9]+/).includes(bucket);
+const fits =(provider: string, model: string) => (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
 const object = (s: string | null): any => { try { const o = JSON.parse(s ?? 'null'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
 
 export function selectWorker(models: (string | { account_id: number; model: string | null })[], accounts: Account[], active: Map<number, number>, at = Date.now(), requireAvailable = false) {
@@ -23,8 +26,12 @@ export function selectWorker(models: (string | { account_id: number; model: stri
     const u = object(account.usage_json), windows: any[] = Array.isArray(u.windows) ? u.windows : [];
     const reject = (reason: string) => excluded.push({ account: account.name, model, reason });
     if (Date.parse(u.paused_until) > at) { reject('account held until ' + u.paused_until); continue; }
-    if (windows.some(w => typeof w?.used_pct === 'number' && Number.isFinite(w.used_pct) && w.used_pct >= 100)) {
-      reject('observed exhausted quota; refresh usage before automatic selection'); continue;
+    // A Claude model bucket guards only its own models; with the provider default it may apply, so it still guards.
+    const exhausted = windows.find(w => typeof w?.used_pct === 'number' && Number.isFinite(w.used_pct) && w.used_pct >= 100
+      && (bucketOf(account.provider, w.key) === null || model === null || inBucket(model, bucketOf(account.provider, w.key)!)));
+    if (exhausted) {
+      reject('observed exhausted quota' + (bucketOf(account.provider, exhausted.key) !== null ? ` (${exhausted.key}${model === null ? ' may apply to the provider default' : ''})` : '')
+        + '; refresh usage before automatic selection'); continue;
     }
     const reported = Array.isArray(u.models) && u.models.length > 0;
 
@@ -62,10 +69,10 @@ export function selectWorker(models: (string | { account_id: number; model: stri
       // Model-scoped buckets (e.g. claude:model:Fable) report no duration. They constrain only
       // models in that bucket; one sharing the overall weekly reset is read as part of that cycle.
       for (const w of windows) {
-        const bucket = typeof w?.key === 'string' && w.key.startsWith('claude:model:') ? w.key.slice(13).trim().toLowerCase() : null;
+        const bucket = bucketOf(account.provider, w?.key);
         if (!bucket || w.duration_ms === WEEK_MS) continue;
         if (model === null) { known = false; note = 'weekly model applicability is ambiguous'; continue; }
-        if (!model.toLowerCase().split(/[^a-z0-9]+/).includes(bucket)) continue;
+        if (!inBucket(model, bucket)) continue;
         const cycle = Date.parse(w.resets_at), overall = applicable.find(o => o.key === 'claude:seven_day');
         if (w.duration_ms == null && overall && Math.abs(Date.parse(overall.resets_at) - cycle) <= SAME_RESET_MS) {
           applicable.push({ ...w, duration_ms: WEEK_MS });

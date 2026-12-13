@@ -101,6 +101,19 @@ assert.equal(pick(account(1, [])).choice?.pace, null);
     { checked_at, models: [{ id: opus }, { id: 'claude-fable-5-2' }] }, 'claude');
   assert.equal(selectWorker(['claude-fable-5-2'], [offCycle], new Map(), now).choice?.quota, 'unknown', 'bucket with its own reset has no known cycle');
   assert.equal(selectWorker([opus], [offCycle], new Map(), now).choice?.quota, 'known', 'other buckets never block unrelated models');
+  // An exhausted bucket blocks its own models and the provider default (which may use it), never unrelated models.
+  const spentFable = account(1, [JSON.parse(live.usage_json!).windows[1], { key: 'claude:model:Fable', label: 'Fable', used_pct: 100, resets_at: fableReset }],
+    { checked_at, models: [{ id: opus }, { id: 'claude-fable-5-2' }] }, 'claude');
+  const spentOpus = selectWorker([opus, 'gpt-6.2-sol'], [spentFable, codex], new Map(), now, true);
+  assert.equal(spentOpus.choice?.account.id, 1, 'exhausted Fable bucket does not exclude Opus');
+  assert.equal(spentOpus.choice?.quota, 'known');
+  assert.deepEqual(spentOpus.excluded, []);
+  const spentFableOnly = selectWorker(['claude-fable-5-2'], [spentFable], new Map(), now, true);
+  assert.equal(spentFableOnly.choice, undefined, 'exhausted Fable bucket excludes Fable');
+  assert.match(spentFableOnly.excluded[0].reason, /exhausted quota \(claude:model:Fable\)/);
+  const spentDefault = selectWorker([{ account_id: 1, model: null }], [spentFable], new Map(), now, true);
+  assert.equal(spentDefault.choice, undefined, 'provider default may resolve into the exhausted bucket');
+  assert.match(spentDefault.excluded[0].reason, /claude:model:Fable may apply to the provider default/);
   // Undated windows remain invalid outside the recognised Claude buckets.
   const undatedCodex = account(2, [JSON.parse(codex.usage_json!).windows[0], { key: 'codex:codex:secondary:unknown', label: 'x', used_pct: 1, resets_at: null }],
     { checked_at, models: [{ id: 'gpt-6.2-sol' }] });
