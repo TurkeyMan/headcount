@@ -20,6 +20,7 @@ import type { CodeRef, CodeRefFields } from './code-refs.ts';
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
   reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null; worker_model_pairs: string | null;
+  deleted_at: string | null;
 };
 type WorkerModelPair = { account_id: number; account: string; model: string };
 type RoleWorkdir = { id: number; path: string };
@@ -31,6 +32,7 @@ export type Staff = {
   id: number; handle: string; name: string; kind: 'agent' | 'human';
   manager_id: number | null; status: 'active' | 'paused' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
   broadcast_wake: number;
+  admin_retired_at: string | null;
 };
 export const BROADCAST_TYPE = 'notice.broadcast';
 export const BROADCAST_DELIVERIES = ['next_turn', 'wake_related_idle', 'wake_all_idle'] as const;
@@ -213,11 +215,78 @@ export class Harness {
   position(ref: string | number): Position {
     const p = typeof ref === 'number'
       ? this.db.get<Position>('SELECT * FROM positions WHERE id=?', ref)
-      : this.db.get<Position>('SELECT * FROM positions WHERE slug=?', ref);
+      : this.db.get<Position>('SELECT * FROM positions WHERE slug=? AND deleted_at IS NULL', ref);
     return p ?? fail(`No such position: ${ref}`);
   }
 
-  positions(): Position[] { return this.db.all<Position>('SELECT * FROM positions ORDER BY id'); }
+  positions(): Position[] { return this.db.all<Position>('SELECT * FROM positions WHERE deleted_at IS NULL ORDER BY id'); }
+
+  /** Remove an inactive role and, for a worker pool, retire its confirmed occupants in the same transaction. */
+  deletePosition(by: number, slug: string, expectedOccupants: string[]) {
+    return this.db.tx(() => {
+      if (!this.canManage(this.staff(by))) fail('Your position does not carry management rights for this. Ask your manager.');
+      const position = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', slug);
+      if (!position) return fail(`No such position: ${slug}`);
+      if (position.deleted_at) return { position: slug, already_deleted: true, retired: [], closed_sessions: [] };
+
+      const at = now();
+      const occupants = this.db.all<Staff>(`SELECT DISTINCT st.* FROM staff st JOIN seats s ON s.staff_id=st.id
+        WHERE s.position_id=? AND (s.until IS NULL OR s.until>?) ORDER BY st.id`, position.id, at);
+      const handles = occupants.map(s => s.handle);
+      const expected = expectedOccupants.map(handle => handle.replace(/^@/, '').toLowerCase());
+      if (handles.length !== expected.length || handles.some(handle => !expected.includes(handle)))
+        fail(`Current occupants of ${slug} differ from the expected list: ${handles.map(handle => '@' + handle).join(', ') || '(none)'}.`);
+      if (position.kind !== 'worker' && occupants.length) fail('End all standing role seats before removing the role.');
+      const child = this.db.get<{ slug: string }>('SELECT slug FROM positions WHERE reports_to=? AND deleted_at IS NULL', position.id);
+      if (child) fail(`Reassign the reporting line of ${child.slug} before removing ${slug}.`);
+
+      const sessions: Session[] = [];
+      for (const worker of occupants) {
+        if (worker.kind !== 'agent' || worker.id === by ||
+            this.seatsOf(worker.id).some(seat => seat.id !== position.id))
+          fail(`@${worker.handle} cannot be retired as an exclusive agent occupant of ${slug}.`);
+        const ticket = this.db.get<{ id: number }>(`SELECT t.id FROM tickets t WHERE t.status NOT IN ('done','cancelled')
+          AND (t.assignee_id=? OR t.owner_id=? OR EXISTS (SELECT 1 FROM items i
+            WHERE i.owner_type='ticket' AND i.owner_id=t.id AND i.reviewer_id=? AND i.state='open'))`, worker.id, worker.id, worker.id);
+        if (ticket) fail(`Resolve @${worker.handle}'s work on T-${ticket.id} before retirement.`);
+        if (this.db.get("SELECT 1 FROM requests WHERE status='open' AND (asker_id=? OR to_id=?)", worker.id, worker.id) ||
+            this.db.get('SELECT 1 FROM notices WHERE staff_id=? AND delivered_at IS NULL', worker.id) ||
+            this.db.get("SELECT 1 FROM projects WHERE lead_id=?", worker.id) ||
+            this.db.get("SELECT 1 FROM staff WHERE manager_id=? AND status<>'retired'", worker.id))
+          fail(`Resolve @${worker.handle}'s pending work or responsibilities before retirement.`);
+        for (const session of this.db.all<Session>("SELECT * FROM sessions WHERE staff_id=? AND status IN ('idle','queued','running')", worker.id)) {
+          const change = this.switchState(session);
+          if (session.status !== 'idle' || session.prompt !== null || session.active_prompt !== null ||
+              session.prompt_convs !== '[]' || session.end_requested || session.pause_now ||
+              change.pending || change.handover || change.seed ||
+              this.db.get('SELECT 1 FROM notices WHERE claimed_session=? AND delivered_at IS NULL', session.id) ||
+              (session.ticket_id && this.db.get("SELECT 1 FROM tickets WHERE id=? AND status NOT IN ('done','cancelled')", session.ticket_id)))
+            fail(`S-${session.id} is not quiescent. Resolve its pending work before retiring @${worker.handle}.`);
+          sessions.push(session);
+        }
+      }
+      const roleSessions = this.db.all<{ id: number }>("SELECT id FROM sessions WHERE position_id=? AND status IN ('idle','queued','running')", position.id);
+      if (roleSessions.some(session => !sessions.some(ending => ending.id === session.id)))
+        fail(`End the sessions still using ${slug} before removing it.`);
+
+      for (const session of sessions) {
+        this.db.run('UPDATE sessions SET keep_home=1 WHERE id=?', session.id);
+        this.closeSession(session.id, undefined, by);
+      }
+      for (const worker of occupants) {
+        this.retire(worker.id);
+        this.db.run('UPDATE staff SET admin_retired_at=? WHERE id=?', at, worker.id);
+        this.emit({ type: 'staff.retired', entity: ['staff', worker.id], actor: by,
+          summary: `@${worker.handle} retired during removal of ${slug}.` });
+      }
+      this.db.run('DELETE FROM position_workdirs WHERE position_id=?', position.id);
+      this.db.run(`UPDATE positions SET deleted_at=?, reports_to=NULL, can_manage=0, model=NULL, account_id=NULL,
+        worker_models=NULL, worker_model_pairs=NULL WHERE id=?`, at, position.id);
+      this.emit({ type: 'position.deleted', entity: ['position', position.id], actor: by, summary: `Removed position ${slug}.` });
+      return { position: slug, already_deleted: false, retired: handles.map(handle => '@' + handle),
+        closed_sessions: sessions.map(session => `S-${session.id}`) };
+    });
+  }
 
   positionWorkdirs(positionId: number | null): RoleWorkdir[] {
     return this.db.all('SELECT id,path FROM position_workdirs WHERE position_id=? ORDER BY sort_order,id', positionId);
@@ -256,6 +325,12 @@ export class Harness {
     kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[]; worker_models?: string[];
     worker_model_pairs?: Pick<WorkerModelPair, 'account_id' | 'model'>[];
   }): Position {
+    return this.db.tx(() => this.savePosition(p));
+  }
+
+  private savePosition(p: Parameters<Harness['definePosition']>[0]): Position {
+    if (this.db.get('SELECT 1 FROM positions WHERE slug=? AND deleted_at IS NOT NULL', slugify(p.slug)))
+      fail(`Position ${p.slug} was removed and its slug is reserved for history.`);
     const existing = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', p.slug);
     const accountId = p.account === undefined ? existing?.account_id ?? null : p.account ? this.account(p.account).id : null;
     const parent = p.reports_to === undefined ? existing?.reports_to ?? null : p.reports_to ? this.position(p.reports_to).id : null;
@@ -637,12 +712,16 @@ export class Harness {
 
   /** Put a staff member in a position, optionally until a given time (e.g. a human covering for a day). */
   seat(staffId: number, position: string, opts: { until?: string; note?: string } = {}) {
-    const pos = this.position(position);
-    if (!this.seatsOf(staffId).some(p => p.id === pos.id))
-      this.db.run('INSERT INTO seats (staff_id,position_id,since,until,note) VALUES (?,?,?,?,?)', staffId, pos.id, now(), opts.until ?? null, opts.note ?? null);
-    else if (opts.until !== undefined)
-      this.db.run('UPDATE seats SET until=? WHERE staff_id=? AND position_id=? AND (until IS NULL OR until>?)', opts.until || null, staffId, pos.id, now());
-    return pos;
+    return this.db.tx(() => {
+      const pos = this.position(position);
+      const staff = this.staff(staffId);
+      if (staff.admin_retired_at) fail(`@${staff.handle} was administratively retired and cannot take a seat.`);
+      if (!this.seatsOf(staffId).some(p => p.id === pos.id))
+        this.db.run('INSERT INTO seats (staff_id,position_id,since,until,note) VALUES (?,?,?,?,?)', staffId, pos.id, now(), opts.until ?? null, opts.note ?? null);
+      else if (opts.until !== undefined)
+        this.db.run('UPDATE seats SET until=? WHERE staff_id=? AND position_id=? AND (until IS NULL OR until>?)', opts.until || null, staffId, pos.id, now());
+      return pos;
+    });
   }
 
   unseat(staffId: number, position: string) {
@@ -1507,6 +1586,12 @@ export class Harness {
     return this.db.all<{ r: number }>(`SELECT DISTINCT reviewer_id r FROM items WHERE owner_type='ticket' AND owner_id=? AND reviewer_id IS NOT NULL AND state<>'struck'`, ticketId).map(x => x.r);
   }
   private handleOf(id: number | null) { return id ? '@' + this.staff(id).handle : null; }
+
+  private checkTicketRecipient(staff: Staff, field: 'owner' | 'assignee') {
+    if (staff.admin_retired_at || (staff.status === 'retired' && this.lastWorkerPosition(staff.id)?.deleted_at))
+      fail(`@${staff.handle} cannot take new work after retirement. Choose another ticket ${field}.`);
+  }
+
   private logTicket(id: number, by: number, kind: 'note' | 'change', body: string) {
     this.db.run('INSERT INTO ticket_log (ticket_id,author_id,kind,body,created_at) VALUES (?,?,?,?,?)', id, by, kind, excerpt(body, LOG_LINE), now());
     this.db.run('UPDATE tickets SET updated_at=? WHERE id=?', now(), id);
@@ -1523,12 +1608,15 @@ export class Harness {
       const parent = p.parent ? this.ticket(p.parent) : undefined;
       const projectId = p.project ? this.project(p.project).id : parent?.project_id ?? (p.origin_ticket ? this.ticket(p.origin_ticket).project_id : null);
       // issues land in the backlog unowned, waiting for triage; everything else is owned by its creator unless told otherwise
-      const owner = p.owner ? this.staff(p.owner).id : kind === 'issue' ? null : p.by;
+      const owner = p.owner ? this.staff(p.owner) : kind === 'issue' ? null : this.staff(p.by);
+      const assignee = p.assignee ? this.staff(p.assignee) : null;
+      if (owner) this.checkTicketRecipient(owner, 'owner');
+      if (assignee) this.checkTicketRecipient(assignee, 'assignee');
       const id = this.db.insert(
         `INSERT INTO tickets (kind,project_id,milestone_id,parent_id,template_id,title,label,brief,status,priority,created_by,owner_id,assignee_id,
                               origin_ticket_id,origin_session_id,due_at,workdirs,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         kind, projectId, p.milestone ?? parent?.milestone_id ?? null, p.parent ?? null, tpl?.id ?? null, terse(p.title, LINE, 'Ticket title'), ticketLabel(p.label ?? ''), p.brief ?? tpl?.brief ?? '',
-        kind === 'issue' && !p.assignee ? 'backlog' : 'open', p.priority ?? 'normal', p.by, owner, p.assignee ? this.staff(p.assignee).id : null,
+        kind === 'issue' && !assignee ? 'backlog' : 'open', p.priority ?? 'normal', p.by, owner?.id ?? null, assignee?.id ?? null,
         p.origin_ticket ?? null, p.origin_session ?? null, p.due_at ?? null, JSON.stringify(p.workdirs ?? (parent ? JSON.parse(parent.workdirs) : [])), now(), now());
       for (const d of p.depends_on ?? []) this.db.run('INSERT OR IGNORE INTO ticket_deps VALUES (?,?)', id, this.ticket(d).id);
       const tags = [...(tpl ? JSON.parse(tpl.tags) as string[] : []), ...(p.tags ?? [])];
@@ -1536,7 +1624,7 @@ export class Harness {
       for (const it of [...(tpl ? JSON.parse(tpl.items) as { kind: string; text: string }[] : []), ...(p.items ?? [])])
         this.db.run('INSERT INTO items (owner_type,owner_id,kind,text,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?)', 'ticket', id, it.kind, terse(it.text, LINE, 'Item'), p.by, now(), now());
       const t = this.ticket(id);
-      if (t.assignee_id) this.reviveWorker(this.staff(t.assignee_id), `assignment to T-${id}`, id);
+      if (assignee) this.reviveWorker(assignee, `assignment to T-${id}`, id);
       // a sub-ticket shows up on its parent as a scope item whose state follows it
       if (parent && !this.db.get(`SELECT 1 FROM items WHERE owner_type='ticket' AND owner_id=? AND sub_ticket_id=?`, parent.id, id))
         this.db.run(`INSERT INTO items (owner_type,owner_id,kind,text,sub_ticket_id,created_by,created_at,updated_at) VALUES ('ticket',?,?,?,?,?,?,?)`, parent.id, 'scope', t.title, id, p.by, now(), now());
@@ -1631,10 +1719,28 @@ export class Harness {
       if (patch.tags) { this.setTags('ticket', id, patch.tags); changes.push(`tags: ${patch.tags.join(', ')}`); }
       for (const d of patch.add_depends_on ?? []) { this.db.run('INSERT OR IGNORE INTO ticket_deps VALUES (?,?)', id, this.ticket(d).id); changes.push(`depends on T-${d}`); }
       if (patch.result !== undefined && patch.result !== before.result) { set('result', patch.result); changes.push(`result: ${excerpt(patch.result, 200)}`); loud = true; type = 'ticket.updated'; }
-      if (patch.owner) { const o = this.staff(patch.owner); if (o.id !== before.owner_id) { set('owner_id', o.id); changes.push(`owner → @${o.handle}`); loud = true; type = 'ticket.assigned'; } }
+      if (patch.owner) {
+        const owner = this.staff(patch.owner);
+        if (owner.id !== before.owner_id) {
+          this.checkTicketRecipient(owner, 'owner');
+          set('owner_id', owner.id);
+          changes.push(`owner → @${owner.handle}`);
+          loud = true;
+          type = 'ticket.assigned';
+        }
+      }
       if (patch.assignee !== undefined) {
-        const a = patch.assignee ? this.staff(patch.assignee) : null;
-        if ((a?.id ?? null) !== before.assignee_id) { if (a) this.reviveWorker(a, `assignment to T-${id}`, id); set('assignee_id', a?.id ?? null); changes.push(a ? `assigned to @${a.handle}` : 'unassigned'); loud = true; type = 'ticket.assigned'; }
+        const assignee = patch.assignee ? this.staff(patch.assignee) : null;
+        if ((assignee?.id ?? null) !== before.assignee_id) {
+          if (assignee) {
+            this.checkTicketRecipient(assignee, 'assignee');
+            this.reviveWorker(assignee, `assignment to T-${id}`, id);
+          }
+          set('assignee_id', assignee?.id ?? null);
+          changes.push(assignee ? `assigned to @${assignee.handle}` : 'unassigned');
+          loud = true;
+          type = 'ticket.assigned';
+        }
       }
       // A signed-off ticket stays signed off: a late status from the assignee (who cannot know it was closed) is dropped, the rest of the update applies.
       let dropped = '';
@@ -1910,15 +2016,17 @@ export class Harness {
 
   /** A human types into an agent's live session. Recorded as an event; delivered by the host as the person speaking, not as a notice. */
   sessionInput(by: number, sessionId: number, text: string): string {
-    const me = this.staff(by);
-    if (me.kind !== 'human') fail('Only humans can type into a session. Talk to the agent in a conversation instead.');
-    const s = this.session(sessionId), agent = this.staff(s.staff_id);
-    // live = the agent's current running, idle or queued session; a finished one is refused rather than revived
-    if (this.activeSession(agent.id)?.id !== s.id)
-      fail(`S-${s.id} is ${s.status}, not live, so nothing would read this. Message @${agent.handle} in a conversation instead.`);
-    const body = `[@${me.handle}, typing in this session]\n${text.trim()}`;
-    this.emit({ type: 'session.input', entity: ['session', s.id], actor: by, urgent: true, notify: [agent.id], summary: body, payload: { text } });
-    return agent.status === 'paused' ? `Queued for S-${s.id}: @${agent.handle} is paused, so it is delivered when they are resumed.` : `Sent to S-${s.id} (@${agent.handle}).`;
+    return this.db.tx(() => {
+      const me = this.staff(by);
+      if (me.kind !== 'human') fail('Only humans can type into a session. Talk to the agent in a conversation instead.');
+      const s = this.session(sessionId), agent = this.staff(s.staff_id);
+      // live = the agent's current running, idle or queued session; a finished one is refused rather than revived
+      if (this.activeSession(agent.id)?.id !== s.id)
+        fail(`S-${s.id} is ${s.status}, not live, so nothing would read this. Message @${agent.handle} in a conversation instead.`);
+      const body = `[@${me.handle}, typing in this session]\n${text.trim()}`;
+      this.emit({ type: 'session.input', entity: ['session', s.id], actor: by, urgent: true, notify: [agent.id], summary: body, payload: { text } });
+      return agent.status === 'paused' ? `Queued for S-${s.id}: @${agent.handle} is paused, so it is delivered when they are resumed.` : `Sent to S-${s.id} (@${agent.handle}).`;
+    });
   }
 
   /**
@@ -1928,49 +2036,50 @@ export class Harness {
    * Allowed for humans and for the agent's own managers. Their managers get a quiet (non-waking) notice.
    */
   setPaused(by: number, handle: string, paused: boolean, opts: { now?: boolean } = {}): string {
-    const me = this.staff(by), who = this.staff(handle);
-    if (who.kind !== 'agent') fail(`@${who.handle} is a human; only agents can be paused.`);
-    if (who.status === 'retired') fail(`@${who.handle} has left; there is nothing to pause.`);
-    const managers = this.managersOf(who);
-    if (me.kind !== 'human' && !managers.some(m => m.id === me.id)) fail(`Only a human or @${who.handle}'s manager can pause or resume them.`);
-    if (who.id === me.id) fail('You cannot pause yourself. Use session_end, or ask your manager.');
-    const live = this.activeSession(who.id);
-    if (paused) {
-      const already = who.status === 'paused';
-      if (!already) this.db.run(`UPDATE staff SET status='paused' WHERE id=?`, who.id);
-      const stopNow = !!opts.now && live?.status === 'running';
-      if (stopNow) this.db.run('UPDATE sessions SET pause_now=1 WHERE id=?', live.id);
-      if (already && !stopNow) return `@${who.handle} is already paused.`;
-      if (!already) this.emit({ type: 'staff.paused', entity: ['staff', who.id], actor: by, notify: managers.map(m => m.id),
-        summary: `@${me.handle} paused @${who.handle}${live ? ` (S-${live.id})` : ''}. Nothing of theirs runs until they are resumed; notices to them wait.` });
-      return `Paused @${who.handle}. ` + (stopNow ? `S-${live!.id} is being stopped now and will carry on from there when resumed.`
-        : live?.status === 'running' ? `S-${live.id} finishes the turn in progress, then waits.` : 'No session of theirs will start until they are resumed.');
-    }
-    if (who.status !== 'paused') return `@${who.handle} is not paused.`;
-    this.db.run(`UPDATE staff SET status='active' WHERE id=?`, who.id);
-    if (live) this.db.run('UPDATE sessions SET pause_now=0 WHERE id=?', live.id);   // a stop asked for but not yet carried out is dropped
-    this.emit({ type: 'staff.resumed', entity: ['staff', who.id], actor: by, notify: managers.map(m => m.id),
-      summary: `@${me.handle} resumed @${who.handle}${live ? ` (S-${live.id})` : ''}.` });
-    return `Resumed @${who.handle}.` + (live ? ` S-${live.id} carries on${live.status === 'queued' ? ' with what was waiting for it' : ''}.` : '');
+    return this.db.tx(() => {
+      const me = this.staff(by), who = this.staff(handle);
+      if (who.kind !== 'agent') fail(`@${who.handle} is a human; only agents can be paused.`);
+      if (who.status === 'retired') fail(`@${who.handle} has left; there is nothing to pause.`);
+      const managers = this.managersOf(who);
+      if (me.kind !== 'human' && !managers.some(m => m.id === me.id)) fail(`Only a human or @${who.handle}'s manager can pause or resume them.`);
+      if (who.id === me.id) fail('You cannot pause yourself. Use session_end, or ask your manager.');
+      const live = this.activeSession(who.id);
+      if (paused) {
+        const already = who.status === 'paused';
+        if (!already) this.db.run(`UPDATE staff SET status='paused' WHERE id=?`, who.id);
+        const stopNow = !!opts.now && live?.status === 'running';
+        if (stopNow) this.db.run('UPDATE sessions SET pause_now=1 WHERE id=?', live.id);
+        if (already && !stopNow) return `@${who.handle} is already paused.`;
+        if (!already) this.emit({ type: 'staff.paused', entity: ['staff', who.id], actor: by, notify: managers.map(m => m.id),
+          summary: `@${me.handle} paused @${who.handle}${live ? ` (S-${live.id})` : ''}. Nothing of theirs runs until they are resumed; notices to them wait.` });
+        return `Paused @${who.handle}. ` + (stopNow ? `S-${live!.id} is being stopped now and will carry on from there when resumed.`
+          : live?.status === 'running' ? `S-${live.id} finishes the turn in progress, then waits.` : 'No session of theirs will start until they are resumed.');
+      }
+      if (who.status !== 'paused') return `@${who.handle} is not paused.`;
+      this.db.run(`UPDATE staff SET status='active' WHERE id=?`, who.id);
+      if (live) this.db.run('UPDATE sessions SET pause_now=0 WHERE id=?', live.id);   // a stop asked for but not yet carried out is dropped
+      this.emit({ type: 'staff.resumed', entity: ['staff', who.id], actor: by, notify: managers.map(m => m.id),
+        summary: `@${me.handle} resumed @${who.handle}${live ? ` (S-${live.id})` : ''}.` });
+      return `Resumed @${who.handle}.` + (live ? ` S-${live.id} carries on${live.status === 'queued' ? ' with what was waiting for it' : ''}.` : '');
+    });
   }
 
   /** Queue a prompt for an agent: continues their live session if there is one, else starts a new one. */
   /** conversations: those whose notices are in this prompt, so the turn that answers it is charged to them (T-41). */
   queuePrompt(staffId: number, prompt: string, opts: { ticket_id?: number; position?: string; conversations?: number[] } = {}): number {
-    const s = this.staff(staffId);
-    if (s.kind !== 'agent') fail(`@${s.handle} is a human; message them in a conversation instead.`);
-    const live = this.activeSession(staffId);
-    if (live) {
-      // a running session keeps running: the prompt waits on it and is delivered as its next turn
-      const convs = [...new Set([...JSON.parse(live.prompt_convs || '[]') as number[], ...(opts.conversations ?? [])])];
-      this.db.run(`UPDATE sessions SET status=CASE WHEN status='running' THEN 'running' ELSE 'queued' END, prompt=?, prompt_convs=?, updated_at=? WHERE id=?`,
-        live.prompt ? `${live.prompt}\n\n${prompt}` : prompt, JSON.stringify(convs), now(), live.id);
-      return live.id;
-    }
-    const pos = opts.position ? this.position(opts.position) : this.seatsOf(staffId)[0];
     return this.db.tx(() => {
-      // Serialize the live-session check as well as the account choice across tool processes.
-      if (this.activeSession(staffId)) return this.queuePrompt(staffId, prompt, opts);
+      const s = this.staff(staffId);
+      if (s.kind !== 'agent') fail(`@${s.handle} is a human; message them in a conversation instead.`);
+      if (s.status === 'retired') fail(`@${s.handle} is retired and cannot queue a session.`);
+      const live = this.activeSession(staffId);
+      if (live) {
+        // a running session keeps running: the prompt waits on it and is delivered as its next turn
+        const convs = [...new Set([...JSON.parse(live.prompt_convs || '[]') as number[], ...(opts.conversations ?? [])])];
+        this.db.run(`UPDATE sessions SET status=CASE WHEN status='running' THEN 'running' ELSE 'queued' END, prompt=?, prompt_convs=?, updated_at=? WHERE id=?`,
+          live.prompt ? `${live.prompt}\n\n${prompt}` : prompt, JSON.stringify(convs), now(), live.id);
+        return live.id;
+      }
+      const pos = opts.position ? this.position(opts.position) : this.seatsOf(staffId)[0];
       let selection: ReturnType<typeof selectWorker> | undefined;
       if (pos) {
         const { pairs, models } = this.roleModelChoices(pos);
@@ -2511,9 +2620,11 @@ export class Harness {
   private reviewIneligible(s: Staff, t: Ticket, by: number, sameTicket = false): string | undefined {
     if (s.id === t.assignee_id || s.id === t.owner_id || s.id === by) return 'reviewer is the assignee, owner or requester';
     if (s.kind !== 'agent') return 'reviewer is not a reviewer agent';
+    if (s.admin_retired_at) return 'reviewer was administratively retired';
     if (s.status !== 'active' && !(sameTicket && s.status === 'retired')) return `reviewer is ${s.status}`;
+    const earlierRole = s.status === 'retired' ? this.lastWorkerPosition(s.id) : undefined;
     const role = s.status === 'retired'
-      ? this.db.get<{ slug: string }>(`SELECT p.slug FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=? AND p.kind='worker' ORDER BY st.id DESC LIMIT 1`, s.id)?.slug === REVIEW_POOL
+      ? earlierRole?.slug === REVIEW_POOL && !earlierRole.deleted_at
       : this.seatsOf(s.id).some(p => p.slug === REVIEW_POOL && p.kind === 'worker');
     if (!role) return 'reviewer pool seat is unavailable';
     const open = this.db.get<{ n: number }>(`SELECT COUNT(DISTINCT i.owner_id) n FROM items i JOIN tickets x ON x.id=i.owner_id WHERE i.owner_type='ticket' AND i.reviewer_id=? AND i.state='open' AND x.status NOT IN ('done','cancelled')`, s.id)!.n;
@@ -2576,7 +2687,7 @@ export class Harness {
 
   /** Step (d): a fresh reviewer from the pool. Not through spawnWorker: the one asking is usually a coder, and the ticket's assignee must not change. */
   private hireReviewer(t: Ticket, asker: Staff): Staff {
-    const pos = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', REVIEW_POOL);
+    const pos = this.db.get<Position>('SELECT * FROM positions WHERE slug=? AND deleted_at IS NULL', REVIEW_POOL);
     if (!pos || pos.kind !== 'worker') fail(`There is no "${REVIEW_POOL}" worker pool to take a review from. Ask a manager to define one (position_define kind "worker").`);
     const manager = t.owner_id ? this.staff(t.owner_id) : this.managersOf(asker)[0] ?? asker;
     const { handle, name } = this.workerName(pos!, t.id);
@@ -2585,9 +2696,9 @@ export class Harness {
 
   /** Retirement keeps identity and history; an intentional contact starts a fresh session, never an old native session. */
   private reviveWorker(s: Staff, reason: string, ticketId?: number, conversations: number[] = [], queue = true) {
-    if (s.status !== 'retired' || s.kind !== 'agent') return;
-    const role = this.db.get<Position>(`SELECT p.* FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=? AND p.kind='worker' ORDER BY st.id DESC LIMIT 1`, s.id);
-    if (!role) return;
+    if (s.status !== 'retired' || s.kind !== 'agent' || s.admin_retired_at) return;
+    const role = this.lastWorkerPosition(s.id);
+    if (!role || role.deleted_at) return;
     const last = this.db.get<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 1', s.id);
     this.db.run(`UPDATE staff SET status='active' WHERE id=?`, s.id);
     this.seat(s.id, role.slug);
@@ -2601,6 +2712,11 @@ export class Harness {
       this.queuePrompt(s.id, prompt, { ticket_id: ticketId, position: role.slug, conversations });
     }
     this.emit({ type: 'staff.revived', entity: ['staff', s.id], summary: `@${s.handle} is back for ${reason}` });
+  }
+
+  private lastWorkerPosition(staffId: number): Position | undefined {
+    return this.db.get<Position>(`SELECT p.* FROM seats st JOIN positions p ON p.id=st.position_id
+      WHERE st.staff_id=? AND p.kind='worker' ORDER BY st.id DESC LIMIT 1`, staffId);
   }
 
   /** A plain agent's mention is recorded but must not accidentally start a paid session. */
@@ -2637,16 +2753,17 @@ export class Harness {
   }
 
   /** Close a session for good (session_end at turn end, or the idle sweep): mark it done, tell the managers, retire a temporary worker. The host removes the home. */
-  closeSession(sessionId: number, summary?: string) {
+  closeSession(sessionId: number, summary?: string, retiredBy?: number) {
     const s = this.session(sessionId), me = this.staff(s.staff_id);
     if (summary) this.db.run('UPDATE sessions SET summary=? WHERE id=?', summary, s.id);
     this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
     const summarySuffix = s.private_broadcast ? '' : `: ${summary ?? s.summary ?? '(no summary)'}`;
-    this.emit({ type: 'session.ended', entity: ['session', s.id], actor: me.id, notify: this.managersOf(me).map(m => m.id),
-      summary: `@${me.handle} finished S-${s.id}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}${summarySuffix}` });
+    this.emit({ type: 'session.ended', entity: ['session', s.id], actor: retiredBy ?? me.id, notify: this.managersOf(me).map(m => m.id),
+      summary: retiredBy === undefined ? `@${me.handle} finished S-${s.id}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}${summarySuffix}`
+        : `Closed S-${s.id} for @${me.handle}'s administrative retirement.` });
     const seats = this.seatsOf(me.id);
     // a temporary worker leaves with its session, unless the session handed over to another of its own (T-7)
-    if (me.manager_id && seats.length && seats.every(p => p.kind === 'worker') && !this.activeSession(me.id)) this.retire(me.id);
+    if (retiredBy === undefined && me.manager_id && seats.length && seats.every(p => p.kind === 'worker') && !this.activeSession(me.id)) this.retire(me.id);
   }
 
   /**

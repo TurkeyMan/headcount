@@ -1347,6 +1347,86 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
 await (await import('./outage.ts')).outageChecks(join(dir, 'outage'));
 ok('runtime outages: durable backoff, preserved input, transactional history and adapter error preservation');
 
+{
+  const role = 'fixture-helper';
+  const args = { slug: role, expected_occupants: ['fixture-idle', '@fixture-unstarted'] };
+  morgan('position_define', { slug: role, title: 'Fixture Helper', kind: 'worker', reports_to: 'eng-manager' });
+  const position = h.position(role);
+  const older = h.hire({ handle: 'fixture-older', kind: 'agent', position: role, manager: 'morgan' });
+  h.retire(older.id);
+  const idle = h.hire({ handle: 'fixture-idle', kind: 'agent', position: role, manager: 'morgan' });
+  const unstarted = h.hire({ handle: 'fixture-unstarted', kind: 'agent', position: role, manager: 'morgan' });
+  const chat = h.openConversation({ by: h.staff('manu').id, members: [idle.handle, older.handle], message: 'Historical message' });
+  h.takeNotices(idle.id);
+  const sid = h.queuePrompt(idle.id, 'Prior assignment');
+  const home = join(dir, 'fixture-idle-home');
+  mkdirSync(home);
+  writeFileSync(join(home, 'retained.txt'), 'retained');
+  const records = await import('../src/records.ts');
+  records.appendClaude(sid, 'fixture-native', [{ type: 'assistant', uuid: 'fixture-history',
+    message: { role: 'assistant', content: [{ type: 'text', text: 'Retained session history' }] } }]);
+  h.db.run("UPDATE sessions SET home_dir=? WHERE id=?", home, sid);
+
+  throws(() => as(idle.handle)('position_delete', args), /management rights/);
+  throws(() => morgan('position_delete', { slug: role }), /differ from the expected list/);
+  throws(() => morgan('position_delete', args), /not quiescent/);
+  h.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", sid);
+  const ticket = h.createTicket({ by: h.staff('morgan').id, title: 'Pool removal must preserve open work', assignee: unstarted.handle });
+  throws(() => morgan('position_delete', args), /before retirement/);
+  morgan('ticket_update', { ticket, status: 'cancelled' });
+  h.takeNotices(unstarted.id);
+  h.sessionInput(h.staff('manu').id, sid, 'A pending turn');
+  throws(() => morgan('position_delete', args), /pending work/);
+  assert.equal(h.session(sid).status, 'idle');
+  assert.deepEqual(h.occupants(position.id).map(s => s.id), [idle.id, unstarted.id]);
+  h.takeNotices(idle.id);
+  morgan('position_define', { slug: 'fixture-child', title: 'Fixture Child', reports_to: role });
+  throws(() => morgan('position_delete', args), /reporting line/);
+  morgan('position_define', { slug: 'fixture-child', reports_to: 'eng-manager' });
+
+  const retired = JSON.parse(morgan('position_delete', args));
+  assert.deepEqual(retired.retired, ['@fixture-idle', '@fixture-unstarted']);
+  assert.deepEqual(retired.closed_sessions, [`S-${sid}`]);
+  assert.equal(h.session(sid).status, 'done');
+  assert.equal(h.session(sid).keep_home, 1);
+  assert.ok(h.session(sid).ended_at);
+  assert.equal(h.session(sid).position_id, position.id);
+  assert.ok(existsSync(join(home, 'retained.txt')));
+  assert.match(manu('record_read', { session: sid }), /Retained session history/);
+  assert.doesNotMatch(morgan('org_chart'), /fixture-helper/);
+  assert.doesNotMatch(morgan('staff_list'), /fixture-idle|fixture-unstarted/);
+  const roster: { handle: string; status: string }[] = JSON.parse(morgan('staff_list', { include_retired: true }));
+  assert.equal(roster.find(s => s.handle === '@fixture-idle')?.status, 'retired');
+  assert.match(manu('conv_read', { conversation: chat }), /Historical message/);
+  assert.equal(h.ticket(ticket).assignee_id, unstarted.id);
+  assert.deepEqual(h.db.all('PRAGMA foreign_key_check'), []);
+  assert.equal(JSON.parse(morgan('position_delete', args)).already_deleted, true);
+
+  throws(() => morgan('worker_spawn', { position: role, brief: 'No new sessions' }), /No such position/);
+  throws(() => morgan('seat_assign', { handle: 'morgan', position: role }), /No such position/);
+  throws(() => morgan('position_define', { slug: 'Fixture Helper', title: 'Cannot reuse the archived identity' }), /slug is reserved/);
+  throws(() => morgan('seat_assign', { handle: idle.handle, position: 'coder' }), /administratively retired/);
+  throws(() => h.queuePrompt(idle.id, 'Direct queue should fail'), /is retired/);
+  manu('conv_post', { conversation: chat, message: '@fixture-idle @fixture-older archived mentions' });
+  assert.equal(h.activeSession(idle.id), undefined);
+  assert.equal(h.activeSession(older.id), undefined);
+
+  const reassignment = h.createTicket({ by: h.staff('morgan').id, title: 'Verify assignment after pool removal', assignee: 'morgan' });
+  const before = h.ticket(reassignment);
+  const ticketCount = h.db.get<{ n: number }>('SELECT count(*) AS n FROM tickets')!.n;
+  for (const worker of [idle, older]) {
+    for (const field of ['owner', 'assignee']) {
+      const rejection = new RegExp(`Choose another ticket ${field}`);
+      throws(() => morgan('ticket_create', { title: 'Must not be created', [field]: worker.handle }), rejection);
+      throws(() => morgan('ticket_update', { ticket: reassignment, title: 'Must roll back', [field]: worker.handle }), rejection);
+      assert.deepEqual(h.ticket(reassignment), before);
+      assert.equal(h.db.get<{ n: number }>('SELECT count(*) AS n FROM tickets')!.n, ticketCount);
+      assert.equal(h.activeSession(worker.id), undefined);
+    }
+  }
+  ok('pool removal preserves history and rejects revival or new assignments to its retired workers');
+}
+
 assert.ok(TOOLS.length > 40);
 const { checkClock } = await import('./clock.ts');
 checkClock();
