@@ -28,7 +28,8 @@ try{
   await page.keyboard.press('ArrowDown');const afterArrow=Number(await divider.getAttribute('aria-valuenow'));assert.ok(afterArrow>Number(await divider.getAttribute('aria-valuemin')));
   await page.keyboard.press('End');assert.equal(await divider.getAttribute('aria-valuenow'),await divider.getAttribute('aria-valuemax'));
   await page.keyboard.press('Home');await page.keyboard.press('ArrowDown');pass(width,'Activity keyboard arrows/Home/End enforce bounds');
-  const feedBox=await page.locator('.member-activity-host').boundingBox(),olderBox=await page.locator('.member-activity-host button').first().boundingBox();
+  const older=page.getByRole('button',{name:'Older',exact:true});await older.waitFor({state:'visible'});
+  const feedBox=await page.locator('.member-activity-host').boundingBox(),olderBox=await older.boundingBox();
   assert.ok(olderBox.y+olderBox.height<=feedBox.y+feedBox.height+1,'feed controls remain inside minimum-sized panel');
   if(width===400)await page.locator('.drawer-toggle').click();
   const side=page.getByRole('separator',{name:'People sidebar width'});await side.waitFor({state:'visible'});
