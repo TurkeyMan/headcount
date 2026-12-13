@@ -268,6 +268,8 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 <main id="main"></main>
 <link rel="stylesheet" href="/assets/projects.css">
 <script type="module">
+import { octicon } from "/assets/octicons.js";
+import { prControl, prChoices, prLinks } from "/assets/pr-status.js";
 import { createManagementApplication } from "/assets/management-application.js";
 import { loadRoleAccess, renderRoleUnavailable, scopedRoleRuntimePicker } from "/assets/role-access.js";
 import { mountRoleCreate } from "/assets/role-create.js";
@@ -637,7 +639,7 @@ function setInjectedContext(next) {
   messageWorkspace?.setContext(null);attentionIndex?.setContext(null);
   // Epoch invalidation precedes native close: queued close handlers cannot restore old focus, including ABA.
   personDetails?.dialog.close();modelDialog?.close();
-  for(const dialog of document.querySelectorAll('dialog.ticket-editor[open],dialog.code-ref-dialog[open],dialog.pool-add-dialog[open]')){dialog.close();dialog.remove();}
+  for(const dialog of document.querySelectorAll('dialog.ticket-editor[open],dialog.code-ref-dialog[open],dialog.pool-add-dialog[open],dialog.pr-chooser[open]')){dialog.close();dialog.remove();}
   closeWait();closeMenu();
   shell.clearContext();main.replaceChildren();main.hidden=false;
   attentionHost && (attentionHost.hidden=true);
@@ -841,7 +843,7 @@ function renderSide() {
       a.ok === null ? el('div', { class: 'muted', style: 'font-size:12px' }, 'not checked yet') : a.ok ? (a.windows.length ? a.windows.map(meter) : el('div', { class: 'muted', style: 'font-size:12px' }, 'no plan limits')) : el('div', { class: 'err', style: 'font-size:12px;margin:0' }, a.error || 'unavailable')]):el('div',{class:'muted'},'Account usage unavailable.')));
   const focused = team.contains(document.activeElement) ? document.activeElement : null;
   const focusedHandle = focused?.closest('.person')?.dataset.handle;
-  const focusedClass = ['person-name','row-info','row-ref','more','wait'].find(c=>focused?.classList.contains(c));
+  const focusedClass = ['person-name','row-info','row-ref','row-pr','more','wait'].find(c=>focused?.classList.contains(c));
   const scroll = team.scrollTop;
   team.replaceChildren(...teamTree(section === 'team' ? id : null));
   team.scrollTop = scroll;
@@ -849,13 +851,47 @@ function renderSide() {
   if (focusedHandle && focusedClass) [...team.querySelectorAll('.person')].find(n=>n.dataset.handle===focusedHandle)?.querySelector('.'+focusedClass)?.focus({preventScroll:true});
   refreshWait();
   refreshPersonDetails();
+  refreshPrChoices();
 }
 /** The team list as the position tree (same walk as org_chart): each person under the position above theirs.
  *  Worker pools get a heading with their live workers beneath; someone in several positions appears in each;
  *  people without a seat are grouped at the end. */
+let prChooser=null;
+function closePrChoices(){prChooser?.dialog.close();}
+function openPrChoices(handle,ticket,trigger) {
+  closePrChoices();
+  const epoch=contextEpoch,sequence=routeEpoch;
+  const dialog=el('dialog',{class:'pr-chooser','aria-labelledby':'pr-chooser-title'}),body=el('div');
+  const current=()=>prChooser?.dialog===dialog&&epoch===contextEpoch&&sequence===routeEpoch&&injectedContext!==null&&S.staff.some(p=>p.handle===handle&&p.ticket===ticket);
+  const close=el('button',{type:'button',onclick:()=>dialog.close()},'Close');
+  dialog.append(el('header',{},el('h2',{id:'pr-chooser-title'},'Pull requests for '+ticket),close),
+    el('p',{},'Several references are declared. Choose the pull request to open in a new tab.'),body);
+  prChooser={dialog,body,handle,ticket,current,signature:null};
+  dialog.addEventListener('close',()=>{
+    dialog.remove();if(prChooser?.dialog===dialog)prChooser=null;
+    if(epoch!==contextEpoch||sequence!==routeEpoch||!S.staff.some(p=>p.handle===handle&&p.ticket===ticket))return;
+    const row=[...team.querySelectorAll('.person')].find(n=>n.dataset.handle===handle);
+    (trigger.isConnected?trigger:row?.querySelector('.row-pr'))?.focus();
+  });
+  document.body.append(dialog);refreshPrChoices();dialog.showModal();
+  dialog.querySelector('a')?.focus();
+}
+function refreshPrChoices() {
+  if(!prChooser)return;
+  if(!prChooser.current()){closePrChoices();return;}
+  const p=S.staff.find(p=>p.handle===prChooser.handle),links=prLinks(p?.pr_links);
+  if(!links.length){closePrChoices();return;}
+  const signature=JSON.stringify(links);if(signature===prChooser.signature)return;
+  const focused=prChooser.body.contains(document.activeElement)?document.activeElement.getAttribute('href'):null;
+  prChooser.signature=signature;
+  prChooser.body.replaceChildren(prChoices(p.pr_links,{current:prChooser.current}));
+  if(focused)[...prChooser.body.querySelectorAll('a')].find(a=>a.getAttribute('href')===focused)?.focus({preventScroll:true});
+}
 function teamTree(selected) {
   const pad = depth => `--depth:${Math.min(depth, 3)}`;
   const person = (p, depth, label) => {
+    const rowEpoch=contextEpoch,rowRoute=routeEpoch;
+    const current=()=>rowEpoch===contextEpoch&&rowRoute===routeEpoch&&injectedContext!==null&&S.staff.some(s=>s.handle===p.handle&&s.ticket===p.ticket);
     const fullName = p.display || p.name || p.handle;
     // Legacy generated worker labels repeat their ticket reference; custom names stay literal.
     const generated = !p.name_custom && /^.+? · T-\d+ (.+?)( \(#\d+\))?$/.exec(fullName);
@@ -867,8 +903,9 @@ function teamTree(selected) {
       el('a', {class:'person-name', href:'#/team/'+p.handle, title:name+' · @'+p.handle},name,p.handle === S.me ? ' (you)' : ''),
       status ? el('span',{class:'row-state '+p.state},status) : null,
       p.ticket ? el('a',{class:'row-ref',href:'#/tickets/'+p.ticket,title:[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')},p.ticket) : null,
+      p.ticket ? prControl(p.pr_links,{current,choose:trigger=>openPrChoices(p.handle,p.ticket,trigger)}) : null,
       waits(p) ? waitIcon(p,0) : null,
-      el('button',{class:'row-info',type:'button','aria-label':'Details for @'+p.handle, onclick:e=>openPersonDetails(p.handle,e.currentTarget)},'ⓘ'),
+      el('button',{class:'row-info',type:'button','aria-label':'Details for @'+p.handle, title:'Details for @'+p.handle, onclick:e=>openPersonDetails(p.handle,e.currentTarget)},octicon('info')),
       p.kind === 'agent' && p.handle !== S.me && p.status !== 'retired' ? moreButton(p) : null);
   };
   const heading = (pos, depth, vacant) => {
@@ -1064,13 +1101,12 @@ const WAIT_WHY = { decision: 'to decide', assistance: 'to help with', review: 'r
 const waits = p => (p.waiting || []).length > 0 || !!p.rest;
 const restLine = r => `${r.category}${r.on ? ' on ' + r.on : ''}${r.reason ? ': ' + r.reason : ''}`;
 const waitSummary = p => [(p.waiting || []).length ? 'Waiting on ' + p.waiting.map(w => `${w.who} ${WAIT_WHY[w.why]} ${w.ref}`).join('; ') : '', p.rest ? 'Says: ' + restLine(p.rest) : ''].filter(Boolean).join(' · ');
-const WAIT_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4 1.5h8M4 14.5h8M5 1.5c0 3.5 6 3.5 6 6.5s-6 3-6 6.5M11 1.5c0 3.5-6 3.5-6 6.5s6 3 6 6.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
 let waitFor = null, waitHide = 0;
 function waitIcon(p, left) {
   const open = e => { e.preventDefault(); e.stopPropagation(); openWait(p.handle, e.currentTarget); };
   const icon = el('span', { class: 'wait' + (waitFor === p.handle ? ' open' : ''), 'data-h': p.handle, style: `left:${Math.max(1, left)}px`, role: 'button', tabindex: 0,
     'aria-label': waitSummary(p), onclick: open, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') open(e); } });
-  icon.innerHTML = WAIT_SVG;
+  icon.append(octicon('hourglass'));
   return icon;
 }
 function waitCard(p) {
@@ -1159,6 +1195,7 @@ async function refresh() { if(injectedContext===null)return;const state=await ap
 
 async function route() {
   const epoch=contextEpoch,sequence=++routeEpoch;
+  for(const dialog of document.querySelectorAll('dialog.pr-chooser[open]'))dialog.close();
   invalidateKb();
   const kbRenderEpoch=kbEpoch;
   if(injectedContext===null)return;

@@ -17,6 +17,7 @@ import { modelOptions } from './model-options.ts';
 import { settingsView } from './settings.ts';
 import type { HostObservation } from './settings.ts';
 export type HostObservationCallback = () => HostObservation;
+import { ticketPrLinks, type PrLink, type PrStatusCache } from './pr-status.ts';
 import { webDm, webConversation, parseWebSessionLog } from './web-message-resources.ts';
 import type { WaitInputs } from './waiting.ts';
 import { codexSandbox } from './codex-sandbox.ts';
@@ -75,7 +76,7 @@ export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
 }
 
 export function startWeb(h: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
-  companyManagement?: import('./local-company-management.ts').LocalCompanyManagement }) {
+  companyManagement?: import('./local-company-management.ts').LocalCompanyManagement; prStatuses?: PrStatusCache }) {
   const { recordView, recordSize } = recordsFor(h.context);
   const port = opts.port ?? 4780, meId = h.staff(opts.me).id;
   const sharedWorkdirs = workerWorkdirsFromEnv();
@@ -120,6 +121,20 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     return { handle: s.handle, name: s.name, display: displayName(s), kind: s.kind, status: s.status, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, model, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w) };
   };
   const dmWith = (other: number) => webDm(h, meId, other);
+  const stateRows = () => {
+    const waits = waitInputs(h), rows = h.staffList(true).map(s => staffRow(s, waits));
+    const tickets = new Map<string, PrLink[]>();
+    for (const row of rows) {
+      if (row.kind !== 'agent' || row.status === 'retired' || !row.ticket || tickets.has(row.ticket)) continue;
+      tickets.set(row.ticket, ticketPrLinks(h.codeRefs(Number(row.ticket.slice(2)))));
+    }
+    const unique = new Map<string, PrLink>();
+    for (const links of tickets.values()) for (const link of links) unique.set(link.url.toLowerCase(), link);
+    // One host-owned cache batch; no remote fetch or refresh from individual row rendering.
+    opts.prStatuses?.refresh(h.context.id, [...unique.values()]);
+    return rows.map(row => ({ ...row, pr_links: (row.ticket && tickets.get(row.ticket) || []).map(link =>
+      opts.prStatuses?.project(h.context.id, link) ?? { url: link.url, number: link.number, state: 'unknown', age_seconds: null, stale: true }) }));
+  };
 
   // T-38: tickets as records for the UI to draw (the text from renderTicket stays the agents' view).
   const handleOf = (id: number | null) => id ? '@' + h.staff(id).handle : null;
@@ -246,7 +261,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       host: hostAlive(), can_restart: h.canManage(h.staff(meId)), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
-      staff: (w => h.staffList(true).map(s => staffRow(s, w)))(waitInputs(h)),
+      staff: stateRows(),
       // The position tree org_chart walks; occupants come from each staff row's `positions`. Sidebar team list (T-19).
       org: (ps => ps.map(p => ({ slug: p.slug, title: p.title, kind: p.kind, reports_to: ps.find(x => x.id === p.reports_to)?.slug ?? null })))(h.positions()),
       retired: h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM staff WHERE status='retired'`)!.n,
@@ -385,6 +400,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       const assets: Record<string, [string, string]> = {
         '/assets/member-activity.js': ['member-activity.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],
+        '/assets/octicons.js': ['octicons.js', 'text/javascript; charset=utf-8'],
+        '/assets/pr-status.js': ['pr-status.js', 'text/javascript; charset=utf-8'],
         '/assets/management-application.js': ['management-application.js', 'text/javascript; charset=utf-8'],
         '/assets/local-company-entry.js': ['local-company-entry.js', 'text/javascript; charset=utf-8'],
         '/assets/management-recovery.js': ['management-recovery.js', 'text/javascript; charset=utf-8'],
