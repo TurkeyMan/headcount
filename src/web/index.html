@@ -2785,6 +2785,7 @@ async function startCompanies() {
   try { const r = await fetch('/api/company-registry'); if (r.ok) registry = (await r.json()).companies; } catch {}
   if (!registry.length) return true;   // No registered company yet: the legacy single-database app, unchanged.
   companyNames = new Map(registry.map(c => [c.id, c.name]));
+  renderUnknownWrites(); // Resolve retained origin labels after the registry read; never settle or replay them.
   if (!COMPANY) {
     // Unqualified deep links are Headcount links; a bare / resumes the last selection that is still registered.
     const primary = registry.find(c => c.primary) || registry[0];
