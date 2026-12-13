@@ -8,6 +8,8 @@ export type Landing = {
   review_stamp: string; reviewer_id: number; verdict: string; approval_event_id: number | null;
   rebase_assertion_id: number | null;
   commit_id: string; base_id: string; tree_id: string;
+  review_base_id: string | null;
+  sync_destination: string | null; sync_state: 'pending' | 'blocked' | 'succeeded' | null; sync_detail: string | null;
   state: LandingState; candidate_id: string | null; detail: string | null; created_at: string; updated_at: string;
 };
 
@@ -153,9 +155,9 @@ export function requestLanding(h: Harness, by: number, a: Request & { rebase_ass
       : carryReview(h, review, a, a.rebase_assertion, by);
     const time = now();
     const id = h.db.insert(`INSERT INTO landings
-      (requester_id,review_item_id,review_event_id,review_stamp,reviewer_id,verdict,approval_event_id,rebase_assertion_id,commit_id,base_id,tree_id,state,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)`, by, review.id, review.review_event_id, review.updated_at, review.reviewer_id!,
-      verdict, event.id, a.rebase_assertion ?? null, a.commit, a.base, a.tree, time, time);
+      (requester_id,review_item_id,review_event_id,review_stamp,reviewer_id,verdict,approval_event_id,rebase_assertion_id,commit_id,base_id,tree_id,review_base_id,state,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)`, by, review.id, review.review_event_id, review.updated_at, review.reviewer_id!,
+      verdict, event.id, a.rebase_assertion ?? null, a.commit, a.base, a.tree, a.base, time, time);
     const landing = landingStatus(h, by, id);
     h.emit({ type: 'landing.queued', entity: ['landing', id], actor: by, summary: `Landing ${id} queued for master`, payload: { ...landing } });
     return landing;
@@ -170,7 +172,7 @@ export function landingStatus(h: Harness, by: number, id: number): Landing {
 
 export function verifyLanding(h: Harness, row: Landing) {
   requireManager(h, row.requester_id);
-  const a = { commit: row.commit_id, base: row.base_id, tree: row.tree_id };
+  const a = { commit: row.commit_id, base: row.review_base_id ?? row.base_id, tree: row.tree_id };
   const review = assignedReview(h, row.review_item_id);
   const { event, verdict, tuple } = row.rebase_assertion_id === null
     ? approvedReview(h, review, a)
@@ -181,14 +183,41 @@ export function verifyLanding(h: Harness, row: Landing) {
   return row.rebase_assertion_id === null ? undefined : tuple;
 }
 
-export function recordLanding(h: Harness, row: Landing, state: LandingState, detail: string, candidate = row.candidate_id) {
+export function recordLanding(h: Harness, row: Landing, state: LandingState, detail: string, options: {
+  candidate?: string; publicationBase?: string; notifyAssignee?: boolean; syncDestination?: string;
+} = {}) {
   h.db.tx(() => {
-    const changed = h.db.run('UPDATE landings SET state=?,detail=?,candidate_id=?,updated_at=? WHERE id=? AND state=?',
-      state, detail, candidate, now(), row.id, row.state);
+    const candidate = options.candidate ?? row.candidate_id;
+    const publicationBase = options.publicationBase ?? row.base_id;
+    const reviewBase = row.review_base_id ?? row.base_id;
+    const notify = ['restart_pending', 'restart_failed', 'succeeded', 'failed', 'blocked'].includes(state) ? [row.requester_id] : [];
+    if (options.notifyAssignee) {
+      const ticket = h.db.get<{ id: number; assignee_id: number | null }>(`SELECT t.id,t.assignee_id FROM tickets t
+        JOIN items i ON i.owner_type='ticket' AND i.owner_id=t.id WHERE i.id=?`, row.review_item_id);
+      if (ticket?.assignee_id && !notify.includes(ticket.assignee_id)) notify.push(ticket.assignee_id);
+      if (ticket) detail = `T-${ticket.id}: ${detail}`;
+    }
+    // The pinned recovery preflight reads base_id as the publication CAS base.
+    const syncDestination = options.syncDestination ?? row.sync_destination;
+    const syncState = state === 'succeeded' && syncDestination ? 'pending' : row.sync_state;
+    const changed = h.db.run(`UPDATE landings SET state=?,detail=?,candidate_id=?,base_id=?,review_base_id=?,
+      sync_destination=?,sync_state=?,updated_at=? WHERE id=? AND state=?`,
+      state, detail, candidate, publicationBase, reviewBase, syncDestination, syncState, now(), row.id, row.state);
     if (changed.changes !== 1) throw new Error(`Landing ${row.id} changed while the host was processing it.`);
-    const notify = ['restart_pending', 'restart_failed', 'succeeded', 'failed', 'blocked'].includes(state);
-    h.emit({ type: `landing.${state}`, entity: ['landing', row.id], notify: notify ? [row.requester_id] : [],
-      urgent: notify, summary: `Landing ${row.id} — ${detail.split(/\r?\n/, 1)[0]}`,
-      payload: { commit: row.commit_id, base: row.base_id, tree: row.tree_id, candidate, detail } });
+    h.emit({ type: `landing.${state}`, entity: ['landing', row.id], notify,
+      urgent: notify.length > 0, summary: `Landing ${row.id} — ${detail.split(/\r?\n/, 1)[0]}`,
+      payload: { commit: row.commit_id, base: publicationBase, tree: row.tree_id, reviewBase, candidate, detail } });
+  });
+}
+
+export function recordLandingSync(h: Harness, row: Landing, state: 'succeeded' | 'blocked', detail: string) {
+  if (row.sync_state === state && row.sync_detail === detail) return;
+  h.db.tx(() => {
+    const changed = h.db.run(`UPDATE landings SET sync_state=?,sync_detail=?,updated_at=?
+      WHERE id=? AND state='succeeded' AND sync_state=?`, state, detail, now(), row.id, row.sync_state);
+    if (changed.changes !== 1) throw new Error(`Landing ${row.id} sync state changed while the host was processing it.`);
+    h.emit({ type: `landing.sync_${state}`, entity: ['landing', row.id], notify: [row.requester_id],
+      urgent: state === 'blocked', summary: `Landing ${row.id} — ${detail}`,
+      payload: { base: row.base_id, candidate: row.candidate_id, destination: row.sync_destination, detail } });
   });
 }
