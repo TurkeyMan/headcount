@@ -92,3 +92,13 @@ body { display: block; overflow: hidden; }
 
 .management-outcomes { flex:0 0 auto; min-height:0; max-height:120px; overflow:auto; background:var(--panel); border-top:1px solid var(--line); padding:6px; font-size:12px; overflow-wrap:anywhere; }
 .management-outcomes:empty { display:none; }
+
+/* Server categories share the real account list's existing sidebar track. */
+.server-configuration { display:flex; flex-direction:column; min-height:0; }
+.configuration-categories { flex:none; padding:8px; display:flex; flex-direction:column; gap:4px; border-bottom:1px solid var(--line); }
+.configuration-category { min-height:44px; display:flex; align-items:center; padding:6px 12px; border:1px solid transparent; border-radius:4px; color:var(--ink); }
+.configuration-category[aria-current] { color:var(--accent); border-color:var(--accent); background:var(--soft); font-weight:700; }
+.configuration-category:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.configuration-accounts { flex:1; min-height:0; overflow:auto; }
+.configuration-accounts > .list { width:auto; border:0; }
+.configuration-detail > .detail { width:100%; min-width:0; height:100%; box-sizing:border-box; }
