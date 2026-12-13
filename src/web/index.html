@@ -1352,6 +1352,9 @@ function openMenu(p, btn) {
       : [item('Pause', busy ? 'Lets the turn in progress finish, then nothing runs until resumed' : 'Nothing of theirs runs until resumed; notices wait', run({ paused: true })),
          busy ? item('Pause now', 'Stops the turn in progress at once; it may be cut off mid-step', run({ paused: true, now: true })) : null],
     // destructive actions last, each behind its own confirmation (T-235)
+    p.kind === 'agent' && p.status !== 'retired' ? [el('div', { class: 'sep', role: 'separator' }),
+      unavailable(item('Hand over to…', paused ? 'Resume them first: they write the brief' : !p.live ? 'They have no live session to hand over from'
+        : 'Another live agent takes over their tickets and reviews', () => openHandover(p)), paused || !p.live, '')] : null,
     worker ? [el('div', { class: 'sep', role: 'separator' }),
       unavailable(item('Retire…', busy ? 'Available once the turn in progress finishes' : 'Ends this worker for good; history is kept', () => openRetire(p)), busy, 'danger'), del] : null,
     note);
@@ -1414,6 +1417,32 @@ function openRename(p) {
       el('label', { for: 'rename-name' }, 'Display name'), name],
     onSubmit: () => tool('staff_set', { handle: p.handle, name: name.value }) });
   name.select();
+}
+
+/**
+ * T-238: hand an agent's work to another live agent (staff_handover). Lists active, unpaused agents with a live session; the server
+ * re-checks everything (paused, retired, self, review independence) and explains any refusal here.
+ */
+function openHandover(p) {
+  const who = p.display || p.name || p.handle;
+  const candidates = S.staff.filter(s => s.kind === 'agent' && s.handle !== p.handle && s.status === 'active' && s.live && !s.admin_retired)
+    .sort((a, b) => (a.display || a.name).localeCompare(b.display || b.name));
+  const target = el('select', { id: 'handover-target', required: true },
+    el('option', { value: '' }, candidates.length ? 'Choose an agent…' : 'No other agent is at work now'),
+    candidates.map(s => el('option', { value: s.handle }, `${s.display || s.name} (@${s.handle}) · ${STATE_LABEL[s.state] || s.state}`)));
+  const note = el('textarea', { id: 'handover-note', rows: 3, maxlength: 2000, placeholder: 'Optional: anything they should cover in the brief' });
+  menuDialog(p, { cls: 'handover', title: `Hand over ${who}'s work`, submit: 'Hand over', focus: target,
+    busy: on => { target.disabled = on; note.readOnly = on; },
+    body: [el('p', {}, `@${p.handle} writes a brief, and it reaches the agent you choose in their running session.`),
+      el('ul', {}, el('li', {}, `Once they have it, @${p.handle}'s open tickets and review checks move to them, and @${p.handle} is retired.`),
+        el('li', {}, `Until then, or if delivery fails, @${p.handle} keeps everything.`),
+        el('li', {}, 'Refused if the agent could not independently review a check they would take over.')),
+      el('label', { for: 'handover-target' }, 'Hand over to'), target,
+      el('label', { for: 'handover-note' }, 'Note for the brief'), note],
+    onSubmit: () => {
+      if (!target.value) throw new Error('Choose the agent who takes over.');
+      return tool('staff_handover', { handle: p.handle, to: target.value, ...(note.value.trim() ? { note: note.value.trim() } : {}) });
+    } });
 }
 
 /** T-236: sticky administrative retirement (staff_retire). Cancel has focus; the server re-checks everything and explains any blocker here. */

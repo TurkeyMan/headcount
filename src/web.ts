@@ -112,7 +112,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     const state = s.status === 'retired' ? 'retired' : s.status === 'paused' ? (live?.status === 'running' ? 'pausing' : 'paused')
       : live?.status === 'running' ? 'working' : pause ? 'held' : live?.status === 'queued' ? 'queued' : asking ? 'needs_input'
       : !live && last?.status === 'failed' ? 'failed' : live && Date.now() - Date.parse(live.updated_at) < DEEP_SLEEP_MS ? 'stopped' : 'sleeping';
-    return { state, held_until: pause?.until ?? null, since: (live ?? last)?.updated_at ?? null, finished_at: s.status === 'retired' ? last?.ended_at ?? last?.updated_at ?? null : null, session: last ? `S-${last.id}` : null, ticket: work ? `T-${work.id}` : null,
+    return { state, live: !!live, held_until: pause?.until ?? null, since: (live ?? last)?.updated_at ?? null, finished_at: s.status === 'retired' ? last?.ended_at ?? last?.updated_at ?? null : null, session: last ? `S-${last.id}` : null, ticket: work ? `T-${work.id}` : null,
       ticket_label: work ? shortLabel(work) : null, ticket_title: work?.title ?? null, now: work?.now ?? '' };
   };
   // Workers are named "Coder · T-37 <ticket title>" (older spawns) or "... <label>" (T-37 on): show the short form either way, without renaming anyone.

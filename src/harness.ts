@@ -62,9 +62,13 @@ export type SwitchState = {
   pending?: { model?: string | null; account_id?: number; by: number; at: string };   // applied by the host at the start of the next turn
   seed?: { from_nid: string; mode: 'raw' | 'translated' };                           // Codex: seed the new thread from this recorded segment
   handover?: { model?: string | null; account_id?: number; by: number; note?: string; failure?: string }; // a rejected target needs a fresh request
+  live_handover?: LiveHandover;                                                       // T-238: handing work over to another, live agent
   from_session?: number;                                                              // this session took over from that one
   to_session?: number;                                                                // this session handed over to that one
 };
+/** T-238: a live handover from this session to another agent's live session. The brief is the handover record; given_at/event_id
+ *  mark it sent as a loud notice to the target; completed_at marks the transfer. A failure keeps everything with the source. */
+export type LiveHandover = { to: number; by: number; at: string; note?: string; brief?: string; given_at?: string; event_id?: number; failure?: string; completed_at?: string };
 /** What one turn spent (T-41). null = the runtime did not report it. tokens_in excludes cache reads and writes. */
 export type Spend = { cost_usd: number | null; tokens_in: number | null; tokens_out: number | null; cache_read: number | null; cache_write: number | null };
 export type Ticket = {
@@ -150,6 +154,8 @@ export const MAX_AGENT_CHAT = 5, AGENT_BURST = 12, AGENT_BURST_MINUTES = 10;
 /** T-7: what an agent is asked for when handing over, and how its successor's first prompt opens. */
 export const HANDOVER_ASK = 'Write a brief for your successor and give it with handover_give, then stop. Your successor is you, starting fresh: it knows the harness, the org and your role, but nothing of this session. Cover: where the work stands; decisions made and why; what you tried that failed; the next steps, in order; the files, tickets, chats and articles involved; promises you made to people and anything you are waiting on. Be specific (paths, ids, names); leave out what the ticket and its chats already say plainly. Do not end your session yourself: handover_give does that.';
 export const HANDOVER_INTRO = '[Handover] You are taking over from your own previous session (S-0), which handed over to you with the brief below. Its full record can be read with record_read (session S-0) when you need detail the brief leaves out; page it rather than reading it all. Carry on from where it stands.';
+/** T-238: what the source of a live handover is asked for. Its successor is another agent, already at work. */
+export const LIVE_HANDOVER_ASK = 'Write a brief for the agent taking over your work and give it with handover_give, then stop and end your turn. They are already at work on their own tasks and know the harness and the org, but nothing of this session. Cover: where each of your tickets and reviews stands; decisions made and why; what you tried that failed; the next steps, in order; the files, branches, worktrees, chats and articles involved; promises you made to people and anything you are waiting on. Be specific (paths, ids, names). Your tickets and review checks move to them, and this session closes, once they have received the brief. Until then keep everything as it is and start nothing new.';
 /** An agent mentioned from outside a conversation sees this many messages before the mention, within this many characters. */
 export const MENTION_CONTEXT = 5, MENTION_CONTEXT_CHARS = 1500;
 
@@ -269,7 +275,7 @@ export class Harness {
           const change = this.switchState(session);
           if (session.status !== 'idle' || session.prompt !== null || session.active_prompt !== null ||
               session.prompt_convs !== '[]' || session.end_requested || session.pause_now ||
-              change.pending || change.handover || change.seed ||
+              change.pending || change.handover || (change.live_handover && !change.live_handover.failure && !change.live_handover.completed_at) || change.seed ||
               this.db.get('SELECT 1 FROM notices WHERE claimed_session=? AND delivered_at IS NULL', session.id) ||
               (session.ticket_id && this.db.get("SELECT 1 FROM tickets WHERE id=? AND status NOT IN ('done','cancelled')", session.ticket_id)))
             fail(`S-${session.id} is not quiescent. Resolve its pending work before retiring @${worker.handle}.`);
@@ -2133,7 +2139,7 @@ export class Harness {
         if (session.status === 'running') fail(`@${who.handle} is working in S-${session.id}. Wait for the turn to finish, or pause them, then retire.`);
         const change = this.switchState(session);
         if (session.status !== 'idle' || session.prompt !== null || session.active_prompt !== null || session.prompt_convs !== '[]' ||
-            session.end_requested || session.pause_now || change.pending || change.handover || change.seed)
+            session.end_requested || session.pause_now || change.pending || change.handover || (change.live_handover && !change.live_handover.failure && !change.live_handover.completed_at) || change.seed)
           fail(`S-${session.id} has a queued turn for @${who.handle}. Let it run, then retire them.`);
       }
       if (this.db.get('SELECT 1 FROM notices WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NOT NULL', who.id))
@@ -2510,10 +2516,11 @@ export class Harness {
    * still waiting for the old one); the old session closes when its turn ends. The home directory carries over. Without a
    * requested handover this is a fresh start on the same model: a way to shed a long context.
    */
-  handOver(sessionId: number, brief: string): { from: number; to: number } {
-    const result = this.db.tx((): { from: number; to: number } | { error: string } => {
+  handOver(sessionId: number, brief: string): { from: number; to: number; target?: string } {
+    const result = this.db.tx((): { from: number; to: number; target?: string } | { error: string } => {
       const s = this.session(sessionId), me = this.staff(s.staff_id), st = this.switchState(s);
       if (st.to_session) fail(`S-${s.id} already handed over to S-${st.to_session}.`);
+      if (st.live_handover) return this.giveLiveHandover(s, st, brief);
       if (brief.trim().length < 80) fail('The brief is too short to work from. Cover where things stand, decisions and why, next steps, and the files and chats involved.');
       const ho = st.handover, execution = this.sourceExecution(s);
       const rejected = (reason: string) => `Handover target rejected: ${reason} Request a fresh compatible target with session_handover before trying again; S-${s.id} stays active.`;
@@ -2552,10 +2559,203 @@ export class Harness {
     return result;
   }
 
+  // ───────────────────────────── live handover (T-238, contract C-743 #6391, C-757) ─────────────────────────────
+
+  /** The source's open tickets (assigned or owned) and open review checks on open tickets: what a live handover moves. */
+  private handoverWork(sourceId: number) {
+    const tickets = this.db.all<Ticket>(`SELECT * FROM tickets WHERE status NOT IN ('done','cancelled') AND (assignee_id=? OR owner_id=?) ORDER BY id`, sourceId, sourceId);
+    const reviews = this.db.all<Item>(`SELECT i.* FROM items i JOIN tickets t ON t.id=i.owner_id WHERE i.owner_type='ticket' AND i.reviewer_id=? AND i.state='open'
+      AND t.status NOT IN ('done','cancelled') ORDER BY i.id`, sourceId);
+    return { tickets, reviews };
+  }
+
+  /**
+   * Why `target` cannot take over `source`'s work now, or undefined. Checked when the handover is asked for, when the brief is given
+   * and again inside the transfer. needLive: the target must have a live session to receive the brief (not required once received).
+   */
+  private liveHandoverBlocker(source: Staff, target: Staff, needLive: boolean): string | undefined {
+    if (target.id === source.id) return 'An agent cannot hand over to itself.';
+    if (target.kind !== 'agent') return `@${target.handle} is a human; hand work to a human by reassigning the tickets.`;
+    if (target.admin_retired_at || target.status === 'retired') return `@${target.handle} is retired.`;
+    if (target.status === 'paused') return `@${target.handle} is paused. Resume them first, or pick someone else.`;
+    const live = this.activeSession(target.id);
+    if (needLive && !live) return `@${target.handle} has no live session. Pick an agent who is at work now.`;
+    const theirs = live ? this.switchState(live).live_handover : undefined;
+    if (theirs && !theirs.failure) return `@${target.handle} is handing over their own work. Pick someone else.`;
+    const standing = this.seatsOf(source.id).find(p => p.kind !== 'worker');
+    if (standing) return `@${source.handle} holds the standing role ${standing.slug}; hand that over through its seat, not here.`;
+    const request = this.db.get<{ id: number }>("SELECT id FROM requests WHERE status='open' AND (asker_id=? OR to_id=?) ORDER BY id", source.id, source.id);
+    if (request) return `@${source.handle} has open request D-${request.id}. Answer or withdraw it first.`;
+    const project = this.db.get<{ slug: string }>('SELECT slug FROM projects WHERE lead_id=?', source.id);
+    if (project) return `@${source.handle} leads project P:${project.slug}. Give it a new lead first.`;
+    // As staff_retire (T-236): the full management graph, explicit manager_id or the positions above.
+    const report = this.reportsOf(source)[0];
+    if (report) return `@${report.handle} reports to @${source.handle}. Give them another manager${report.manager_id ? '' : ' or reporting line'} first.`;
+    const { tickets, reviews } = this.handoverWork(source.id);
+    // T-36 independence both ways: the target must not end up reviewing work it is given, nor be handed work it reviews.
+    for (const t of tickets)
+      if (this.db.get(`SELECT 1 FROM items WHERE owner_type='ticket' AND owner_id=? AND reviewer_id=? AND state<>'struck'`, t.id, target.id))
+        return `@${target.handle} reviews T-${t.id}, so it cannot also take it over. Pick someone else or reroute that review first.`;
+    for (const item of reviews) {
+      const t = this.ticket(item.owner_id);
+      const round = this.db.get<{ requester_id: number }>('SELECT requester_id FROM review_rounds WHERE item_id=? ORDER BY round DESC LIMIT 1', item.id);
+      // After the move, tickets the source owned or was assigned belong to the target too.
+      const after = { ...t, assignee_id: t.assignee_id === source.id ? target.id : t.assignee_id, owner_id: t.owner_id === source.id ? target.id : t.owner_id };
+      const reason = this.reviewIneligible(target, after, round?.requester_id ?? item.reviewer_id!, true);
+      if (reason) return `@${target.handle} cannot take over the review of T-${t.id}: ${reason}.`;
+    }
+    return undefined;
+  }
+
+  /**
+   * Ask an agent to hand its work over to another, live agent (T-238). The source is asked to write a brief and give it with
+   * handover_give; that sends it to the target as a loud notice. Once the target has received it, the source's tickets and review
+   * checks move to the target and the source is retired administratively (completeLiveHandovers). For humans and the source's managers.
+   */
+  requestLiveHandover(by: number, sourceHandle: string, targetHandle: string, note?: string): string {
+    return this.db.tx(() => {
+      const me = this.staff(by), source = this.staff(sourceHandle.replace(/^@/, '')), target = this.staff(targetHandle.replace(/^@/, ''));
+      if (source.kind !== 'agent') fail(`@${source.handle} is a human; only agents hand over here.`);
+      if (me.kind !== 'human' && !this.managersOf(source).some(m => m.id === me.id)) fail(`Only a human or @${source.handle}'s manager can hand their work over.`);
+      if (source.status !== 'active') fail(`@${source.handle} is ${source.status}; only an active agent can hand over.`);
+      const s = this.activeSession(source.id) ?? fail(`@${source.handle} has no live session to hand over from.`);
+      const st = this.switchState(s);
+      if (st.handover || st.pending || st.seed) fail(`S-${s.id} already has a model change or handover waiting. Let it finish first.`);
+      if (st.live_handover && !st.live_handover.failure)
+        fail(`@${source.handle} is already handing over to @${this.staff(st.live_handover.to).handle}.`);
+      const blocker = this.liveHandoverBlocker(source, target, true);
+      if (blocker) fail(blocker);
+      const text = note?.trim() ? note.trim().slice(0, 2000) : undefined;
+      this.setSwitchState(s.id, { ...st, live_handover: { to: target.id, by, at: now(), ...(text ? { note: text } : {}) } });
+      this.queuePrompt(source.id, `[Handover requested by @${me.handle}] Hand all your work over to @${target.handle} (${target.name}). ${text ? `Note: ${text}\n` : ''}${LIVE_HANDOVER_ASK}`);
+      this.emit({ type: 'session.live_handover_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(source).map(m => m.id).filter(id => id !== by),
+        summary: `@${me.handle} asked @${source.handle} (S-${s.id}) to hand their work over to @${target.handle}` });
+      return `Asked @${source.handle} to write a brief for @${target.handle}. Their tickets and review checks move, and S-${s.id} closes, once @${target.handle} has received it.`;
+    });
+  }
+
+  /** Mark a live handover failed: the source keeps everything; the requester and managers (and the target, if it has the brief) are told. */
+  private failLiveHandover(s: Session, st: SwitchState, reason: string) {
+    const lh = st.live_handover!, source = this.staff(s.staff_id), target = this.staff(lh.to);
+    this.setSwitchState(s.id, { ...st, live_handover: { ...lh, failure: reason } });
+    this.emit({ type: 'session.live_handover_failed', entity: ['session', s.id], urgent: true, explicitOnly: true,
+      notify: [...new Set([lh.by, ...this.managersOf(source).map(m => m.id), ...(lh.given_at ? [target.id, source.id] : [])])],
+      summary: `@${source.handle} (S-${s.id}) could not hand over to @${target.handle}: ${reason} @${source.handle} keeps all their work${lh.given_at ? `; @${target.handle}, disregard that handover brief` : ''}.` });
+  }
+
+  /** handover_give on a session asked for a live handover: send the brief to the target as a loud notice. The source stays live. */
+  private giveLiveHandover(s: Session, st: SwitchState, brief: string): { from: number; to: number; target: string } | { error: string } {
+    const lh = st.live_handover!, source = this.staff(s.staff_id), target = this.staff(lh.to);
+    if (lh.failure) return { error: `The handover to @${target.handle} failed: ${lh.failure} Keep working; ask whoever requested it to choose again.` };
+    if (lh.given_at) fail(`Your brief already went to @${target.handle}. Stop here; the handover completes once they have received it.`);
+    if (brief.trim().length < 80) fail('The brief is too short to work from. Cover where things stand, decisions and why, next steps, and the files and chats involved.');
+    const blocker = this.liveHandoverBlocker(source, target, true);
+    if (blocker) { this.failLiveHandover(s, st, blocker); return { error: `Handover rejected: ${blocker} You keep your work; carry on.` }; }
+    const { tickets, reviews } = this.handoverWork(source.id), requester = this.staff(lh.by);
+    const work = [...tickets.map(t => `T-${t.id}${t.assignee_id === source.id ? '' : ' (as owner)'}`), ...reviews.map(i => `review check #${i.id} on T-${i.owner_id}`)];
+    const body = `[Handover to you from @${source.handle}, requested by @${requester.handle}] @${source.handle} is handing their work over to you. `
+      + `Once this reaches you, ${work.length ? `these move to you: ${work.join(', ')}` : 'their session closes (they hold no open tickets or reviews)'}, and @${source.handle} is retired. `
+      + `Fit it in alongside your current work. Ticket workdirs are granted from your next turn. To page their record, use record_read (session S-${s.id}).`
+      + `${lh.note ? `\nNote from @${requester.handle}: ${lh.note}` : ''}\n\n## Brief from @${source.handle}\n\n${brief.trim()}`;
+    const event = this.emit({ type: 'session.live_handover', entity: ['session', s.id], actor: source.id, explicitOnly: true, notify: [target.id],
+      summary: `@${source.handle} (S-${s.id}) gave @${target.handle} a handover brief`, noticeBody: body, payload: { from_session: s.id, to: target.id } });
+    if (!this.db.get('SELECT 1 FROM notices WHERE event_id=? AND staff_id=?', event, target.id)) {
+      this.failLiveHandover(s, st, `the brief could not be addressed to @${target.handle}.`);
+      return { error: `Handover rejected: the brief could not be addressed to @${target.handle}. You keep your work; carry on.` };
+    }
+    this.setSwitchState(s.id, { ...st, live_handover: { ...lh, brief: brief.trim(), given_at: now(), event_id: event } });
+    return { from: s.id, to: this.activeSession(target.id)!.id, target: '@' + target.handle };
+  }
+
+  /**
+   * Host side, every tick: finish each live handover whose brief the target has received (T-238). Received means the notice is
+   * delivered, or claimed by the target's live session: a claimed steer that fails is requeued as that session's next prompt in the
+   * same tx (T-33/T-46), so it cannot be lost. If the target's session ends or the target is retired first, the handover fails and
+   * the source keeps everything. A source mid-turn, or with a claimed delivery of its own, is left for a later tick.
+   */
+  completeLiveHandovers(): string[] {
+    const done: string[] = [];
+    for (const { id } of this.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status IN ('idle','queued','running')
+        AND json_extract(switch_json,'$.live_handover.event_id') IS NOT NULL AND json_extract(switch_json,'$.live_handover.failure') IS NULL
+        AND json_extract(switch_json,'$.live_handover.completed_at') IS NULL ORDER BY id`)) {
+      const r = this.db.tx(() => this.completeLiveHandover(id));
+      if (r) done.push(r);
+    }
+    return done;
+  }
+
+  private completeLiveHandover(sessionId: number): string | undefined {
+    const s = this.session(sessionId), st = this.switchState(s), lh = st.live_handover;
+    if (!lh?.event_id || lh.failure || lh.completed_at || !['idle', 'queued', 'running'].includes(s.status)) return;
+    const source = this.staff(s.staff_id), target = this.staff(lh.to);
+    const notice = this.db.get<{ delivered_at: string | null; claimed_session: number | null }>('SELECT delivered_at, claimed_session FROM notices WHERE event_id=? AND staff_id=?', lh.event_id, target.id);
+    const live = this.activeSession(target.id);
+    if (!notice) { this.failLiveHandover(s, st, 'the brief notice to the target is gone.'); return; }
+    if (target.status === 'retired' || target.admin_retired_at) { this.failLiveHandover(s, st, `@${target.handle} was retired before taking over.`); return; }
+    if (!live) {
+      if (notice.delivered_at || notice.claimed_session) this.failLiveHandover(s, st, `@${target.handle}'s session ended before the handover completed.`);
+      return;   // not delivered and no session yet: it waits
+    }
+    if (!notice.delivered_at && notice.claimed_session !== live.id) return;   // not received yet
+    if (s.status === 'running' || this.db.get('SELECT 1 FROM notices WHERE staff_id=? AND claimed_session IS NOT NULL AND delivered_at IS NULL', source.id)) return;
+    const blocker = this.liveHandoverBlocker(source, target, false);
+    if (blocker) { this.failLiveHandover(s, st, blocker); return; }
+
+    const at = now(), { tickets, reviews } = this.handoverWork(source.id);
+    for (const t of tickets) {
+      const moved = [t.assignee_id === source.id ? 'assignee' : '', t.owner_id === source.id ? 'owner' : ''].filter(Boolean).join(' and ');
+      // C-757: the owner moves only where the source owns it. Workdirs follow the assignee at the target's next dispatch (T-18).
+      this.db.run('UPDATE tickets SET assignee_id=CASE WHEN assignee_id=? THEN ? ELSE assignee_id END, owner_id=CASE WHEN owner_id=? THEN ? ELSE owner_id END WHERE id=?',
+        source.id, target.id, source.id, target.id, t.id);
+      this.logTicket(t.id, lh.by, 'change', `${moved}: @${source.handle} → @${target.handle} (live handover from S-${s.id})`);
+    }
+    for (const item of reviews) {
+      this.db.run('UPDATE items SET reviewer_id=?, text=?, updated_by=?, updated_at=? WHERE id=?', target.id,
+        item.text.replace(new RegExp(`@${source.handle}(?![a-z0-9_-])`, 'g'), '@' + target.handle), lh.by, at, item.id);
+      // Only the open round is rerouted. Submitted or superseded rounds stay as review evidence.
+      this.db.run('UPDATE review_rounds SET reviewer_id=? WHERE item_id=? AND reviewer_id=? AND result_json IS NULL AND superseded_at IS NULL', target.id, item.id, source.id);
+      this.logTicket(item.owner_id, lh.by, 'change', `review check #${item.id}: @${source.handle} → @${target.handle} (live handover from S-${s.id})`);
+    }
+    // C-757: pass on only what the target could read itself. Undelivered notices, and those delivered since the brief that still wait in the
+    // source's queue, go to the target for moved tickets and for conversations the target is in. Typed session input stays (T-17).
+    const movedTickets = new Set([...tickets.map(t => t.id), ...reviews.map(i => i.owner_id)]);
+    const leftover = new Set<number>();
+    const notices = this.db.all<{ event_id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number }>(
+      `SELECT n.event_id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id FROM notices n JOIN events e ON e.id=n.event_id
+        WHERE n.staff_id=? AND e.type<>? AND (n.delivered_at IS NULL OR (?=1 AND n.delivered_at>=?)) AND NOT ${awarenessNoticeSql(QUIET_TYPES)} ORDER BY n.id`,
+      source.id, BROADCAST_TYPE, s.prompt ? 1 : 0, lh.given_at ?? at);
+    for (const n of notices) {
+      const readable = n.type !== 'session.input' && (n.entity_type === 'ticket' && movedTickets.has(n.entity_id)
+        || n.entity_type === 'conversation' && !!this.db.get('SELECT 1 FROM conversation_members WHERE conversation_id=? AND staff_id=?', n.entity_id, target.id));
+      if (readable) {
+        if (!this.db.get('SELECT 1 FROM notices WHERE event_id=? AND staff_id=?', n.event_id, target.id))
+          this.db.run('INSERT INTO notices (staff_id,event_id,urgent,body,created_at,broadcast_pending) VALUES (?,?,?,?,?,0)', target.id, n.event_id, n.urgent, n.body, n.created_at);
+      } else if (n.entity_type === 'conversation') leftover.add(n.entity_id);
+    }
+    this.db.run('UPDATE notices SET delivered_at=?, read_at=COALESCE(read_at,?), broadcast_pending=0 WHERE staff_id=? AND delivered_at IS NULL', at, at, source.id);
+
+    this.db.run(`UPDATE sessions SET keep_home=1, prompt=NULL, prompt_convs='[]', updated_at=? WHERE id=?`, at, s.id);
+    this.setSwitchState(s.id, { ...st, live_handover: { ...lh, completed_at: at } });
+    this.closeSession(s.id, `Handed over to @${target.handle} (S-${live.id}).`, lh.by);
+    this.retire(source.id);
+    this.db.run('UPDATE staff SET admin_retired_at=? WHERE id=?', at, source.id);
+    this.db.run('DELETE FROM subscriptions WHERE staff_id=?', source.id);
+    const list = [...tickets.map(t => `T-${t.id}`), ...reviews.map(i => `review #${i.id} (T-${i.owner_id})`)];
+    const summary = `@${source.handle} handed over to @${target.handle}: ${list.length ? list.join(', ') : 'no open tickets or reviews'}. S-${s.id} closed and @${source.handle} retired.`;
+    this.emit({ type: 'session.live_handover_completed', entity: ['session', s.id], actor: lh.by, explicitOnly: true,
+      notify: [...new Set([target.id, lh.by, ...this.managersOf(source).map(m => m.id), ...this.managersOf(target).map(m => m.id)])],
+      summary, noticeBody: summary + (leftover.size ? ` Unread for @${source.handle} in ${[...leftover].map(c => `C-${c}`).join(', ')}; ask the owner to add you if you need them.` : '')
+        + (tickets.some(t => t.assignee_id === source.id) ? ' Workdirs of the moved tickets are granted from your next turn.' : '') });
+    return summary;
+  }
+
   /** Humans, the agent and its managers can read a session's record. Receiving an announcement changes nothing (T-223). */
   mayReadRecord(by: number, s: Session): boolean {
     const me = this.staff(by), who = this.staff(s.staff_id);
-    return me.kind === 'human' || me.id === who.id || this.managersOf(who).some(m => m.id === me.id);
+    if (me.kind === 'human' || me.id === who.id || this.managersOf(who).some(m => m.id === me.id)) return true;
+    // T-238: the agent a live handover brief was given to may page the source's record for detail the brief leaves out.
+    const lh = this.switchState(s).live_handover;
+    return !!lh?.given_at && !lh.failure && lh.to === me.id;
   }
 
   // ───────────────────────────── spend (T-41) ─────────────────────────────

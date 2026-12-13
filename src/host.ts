@@ -434,6 +434,9 @@ export class Host {
     if (!this.opts.coordinated) this.opts.landingTick();
     // a heartbeat, so the web UI can tell people whether anything is actually running the agents
     if (Date.now() - this.beatAt > 4000) { this.beatAt = Date.now(); try { this.marker(false); } catch { /* not fatal */ } }
+    // T-238: finish live handovers whose brief has reached its target, before this tick delivers what they pass on
+    try { for (const line of this.h.completeLiveHandovers()) this.opts.log(`[host] ${line}`); }
+    catch (e) { this.opts.log(`[host] live handover completion failed: ${(e as Error).message}`); }
     const cutoff = new Date(Date.now() - this.opts.debounceMs).toISOString();
     // Quiet notices (QUIET_TYPES) never wake anyone on their own: they ride along with the next wake-up, or go as one batch once QUIET_BATCH pile up.
     // Lazy event types and recipient-specific lazyFor records never wake or count towards a quiet batch.
