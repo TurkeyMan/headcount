@@ -93,6 +93,9 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
     + (seats.length > 1 ? ` You also hold: ${seats.filter(p => p.id !== acting?.id).map(p => p.title).join(', ')}.` : '')
     + ` Use \`org_chart\` and \`staff_list\` to see everyone else.`);
   out.push(HOUSE_RULES);
+  if (acting?.kind === 'worker' && session.ticket_id && !h.isReviewer(me.id)) {
+    out.push('For authorized GitHub publication, use `git push` for your ticket branch and `gh pr create` for the pull request. Record the PR URL on the ticket.');
+  }
   out.push('Announcements need no acknowledgement, reply, or follow-up conversation. If an announcement asks you to act, act only within the scope you are authorized to carry out. Use broadcast_notice for short updates that need no reply.');
   if (session.runtime === 'codex') out.push(`## Shell access\n${codexSandboxNotice(sandbox)}`);
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);

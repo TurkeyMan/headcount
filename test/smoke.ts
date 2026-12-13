@@ -87,6 +87,7 @@ for (const runtime of ['claude', 'codex'] as const) {
   const workerPrompt = buildSystemPrompt(h, { ...session, runtime });
   assert.match(workerPrompt, /Tickets are starting points.*user’s needs.*wider system/);
   assert.match(workerPrompt, /project maintainer or a human director one-on-one\. Otherwise proceed and record your approach/);
+  assert.match(workerPrompt, /use `git push` for your ticket branch and `gh pr create`/);
 }
 assert.match(buildSystemPrompt(h, { ...session, staff_id: h.staff('morgan').id, position_id: h.position('eng-manager').id }), /release-freeze: none until Jan/);
 notices('coder-t1');
