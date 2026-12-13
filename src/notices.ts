@@ -1,6 +1,8 @@
 // Delivery policy shared by host scheduling and idle-session guards. Notices are retained;
 // lazy ones ride along with the next actionable wake, regardless of how many accumulate.
 export const LAZY_TYPES = ['staff.paused', 'staff.resumed', 'rest.noted', 'position.context_changed'];
+/** Event types that are for awareness only: delivered with the next wake-up, never a reason for one. */
+export const QUIET_TYPES = ['ticket.landed', 'session.recovered'];
 
 /** SQL over a notice `n` joined to its event `e`. Urgency always wins. */
 export function awarenessNoticeSql(types: string[] = []) {

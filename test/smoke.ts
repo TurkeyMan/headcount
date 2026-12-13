@@ -1530,6 +1530,82 @@ ok('runtime outages: durable backoff, preserved input, transactional history and
   ok('pool removal preserves history and rejects revival or new assignments to its retired workers');
 }
 
+{
+  // T-236: Retire from the worker menu (staff_retire). Sticky administrative retirement of one worker (C-743 #6391).
+  const w = h.hire({ handle: 'menu-retiree', kind: 'agent', position: 'coder', manager: 'morgan' });
+  const retire = (by: string) => as(by)('staff_retire', { handle: w.handle });
+  const chat = h.openConversation({ by: h.staff('manu').id, members: [w.handle], message: 'Kept as history' });
+  h.takeNotices(w.id);
+  as(w.handle)('subscribe', { target_type: 'event_type', target: 'kb.*' });
+  const sid = h.queuePrompt(w.id, 'Earlier work');
+  const home = join(dir, 'menu-retiree-home');
+  mkdirSync(home);
+  writeFileSync(join(home, 'kept.txt'), 'kept');
+  h.db.run("UPDATE sessions SET status='running', home_dir=? WHERE id=?", home, sid);
+  const unchanged = () => {
+    assert.equal(h.staff(w.id).status, 'active');
+    assert.equal(h.staff(w.id).admin_retired_at, null);
+    assert.equal(h.session(sid).status === 'done', false);
+  };
+
+  throws(() => retire('sam'), /Only a human or @menu-retiree's manager/);
+  throws(() => as(w.handle)('staff_retire', { handle: w.handle }), /cannot retire yourself/);
+  throws(() => manu('staff_retire', { handle: 'manu' }), /is a human/);
+  throws(() => manu('staff_retire', { handle: 'sam' }), /standing role eng-manager/);
+  throws(() => retire('morgan'), /is working in S-\d+/);
+  h.db.run("UPDATE sessions SET status='queued' WHERE id=?", sid);
+  throws(() => retire('morgan'), /queued turn/);
+  h.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", sid);
+  const ticket = h.createTicket({ by: h.staff('morgan').id, title: 'Retire must wait for open work', assignee: w.handle });
+  throws(() => retire('morgan'), new RegExp(`assigned to open ticket T-${ticket}\\. Reassign it`));
+  morgan('ticket_update', { ticket, status: 'cancelled' });
+  h.emit({ type: 'ticket.updated', entity: ['ticket', ticket], summary: 'claimed', notify: [w.id] });
+  h.takeNotices(w.id, sid);
+  throws(() => retire('morgan'), /delivery to @menu-retiree is in progress/);
+  h.db.run('UPDATE notices SET delivered_at=? WHERE staff_id=? AND claimed_session=?', new Date().toISOString(), w.id, sid);
+  h.emit({ type: 'ticket.updated', entity: ['ticket', ticket], summary: 'actionable', notify: [w.id] });
+  throws(() => retire('morgan'), /notices waiting to be delivered/);
+  unchanged();
+  h.takeNotices(w.id);
+  // Awareness-only notices never wake anyone: retirement clears them instead of letting them wait forever.
+  h.emit({ type: 'staff.paused', entity: ['staff', w.id], summary: 'lazy', notify: [w.id] });
+  h.emit({ type: 'ticket.landed', entity: ['ticket', ticket], summary: 'quiet', notify: [w.id] });
+
+  const result = JSON.parse(retire('morgan'));
+  assert.deepEqual(result, { retired: '@menu-retiree', closed_session: `S-${sid}` });
+  const after = h.staff(w.id);
+  assert.equal(after.status, 'retired');
+  assert.ok(after.admin_retired_at);
+  assert.equal(h.session(sid).status, 'done');
+  assert.equal(h.session(sid).keep_home, 1);
+  assert.ok(existsSync(join(home, 'kept.txt')));
+  assert.deepEqual(h.seatsOf(w.id), []);
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM subscriptions WHERE staff_id=?', w.id)!.n, 0);
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', w.id)!.n, 0);
+  assert.ok(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=?', w.id)!.n >= 4, 'notices are kept as history');
+  assert.match(h.db.get<{ summary: string }>("SELECT summary FROM events WHERE type='staff.retired' AND entity_id=? ORDER BY id DESC", w.id)!.summary,
+    /@morgan retired @menu-retiree and closed S-\d+\. They will not be revived/);
+  assert.deepEqual(JSON.parse(retire('manu')), { retired: '@menu-retiree', closed_session: null, already_retired: true });
+
+  // Sticky: none of the T-64/T-221 contact paths bring them back, and they receive nothing new.
+  manu('conv_post', { conversation: chat, message: 'Are you there?' });
+  manu('conv_post', { conversation: chat, message: '@menu-retiree a direct mention' });
+  morgan('conv_open', { members: [w.handle], message: '@menu-retiree a manager 1:1' });
+  throws(() => morgan('ticket_create', { title: 'No reassignment', assignee: w.handle }), /Choose another ticket assignee/);
+  throws(() => morgan('seat_assign', { handle: w.handle, position: 'coder' }), /administratively retired/);
+  throws(() => h.queuePrompt(w.id, 'Direct queue should fail'), /is retired/);
+  assert.equal(h.activeSession(w.id), undefined);
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', w.id)!.n, 0);
+  assert.match(manu('conv_read', { conversation: chat }), /Kept as history/);
+  assert.equal(h.ticket(ticket).assignee_id, w.id);
+  assert.deepEqual(h.db.all('PRAGMA foreign_key_check'), []);
+
+  // A worker with no session and nothing pending retires without any session change.
+  const quiet = h.hire({ handle: 'menu-quiet', kind: 'agent', position: 'coder', manager: 'morgan' });
+  assert.deepEqual(JSON.parse(manu('staff_retire', { handle: quiet.handle })), { retired: '@menu-quiet', closed_session: null });
+  ok('staff_retire: sticky single-worker retirement, blocked while working, queued, delivering or holding open work');
+}
+
 assert.ok(TOOLS.length > 40);
 const { checkClock } = await import('./clock.ts');
 checkClock();

@@ -16,7 +16,7 @@ import { renderEntry } from './startup-documents.ts';
 import { sharedWorkerWorkdirs } from './worker-workdirs.ts';
 import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
 import type { CodeRef, CodeRefFields } from './code-refs.ts';
-import { awarenessNoticeSql } from './notices.ts';
+import { awarenessNoticeSql, QUIET_TYPES } from './notices.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
@@ -2079,6 +2079,69 @@ export class Harness {
       this.emit({ type: 'staff.resumed', entity: ['staff', who.id], actor: by, notify: managers.map(m => m.id),
         summary: `@${me.handle} resumed @${who.handle}${live ? ` (S-${live.id})` : ''}.` });
       return `Resumed @${who.handle}.` + (live ? ` S-${live.id} carries on${live.status === 'queued' ? ' with what was waiting for it' : ''}.` : '');
+    });
+  }
+
+  /**
+   * Administrative retirement of one worker from the team menu (T-236, contract C-743 #6391; same semantics as position_delete, C-670).
+   * Sticky: admin_retired_at blocks every revival path (mentions, 1:1 posts, reassignment, review affinity) and new seats.
+   * Serialized in one transaction with queueing and seat changes. Refused, before any write, while the worker is working, has a queued
+   * prompt or a claimed or actionable notice, or still holds open work, so nothing addressed to them is silently dropped. A quiescent
+   * idle session is closed with its home kept. Their subscriptions are removed and leftover awareness-only notices are marked delivered.
+   * Staff id, handle, seats, sessions, tickets and conversation membership are kept as history.
+   */
+  retireWorker(by: number, handle: string): { retired: string; closed_session: string | null; already_retired?: boolean } {
+    return this.db.tx(() => {
+      const me = this.staff(by), who = this.staff(handle);
+      if (who.kind !== 'agent') fail(`@${who.handle} is a human; only agents can be retired here.`);
+      if (who.id === me.id) fail('You cannot retire yourself. Use session_end, or ask your manager.');
+      if (me.kind !== 'human' && !this.managersOf(who).some(m => m.id === me.id)) fail(`Only a human or @${who.handle}'s manager can retire them.`);
+      if (who.admin_retired_at) return { retired: '@' + who.handle, closed_session: null, already_retired: true };
+      const standing = this.seatsOf(who.id).find(p => p.kind !== 'worker');
+      if (standing) fail(`@${who.handle} holds the standing role ${standing.slug}. End that seat first; Retire is for temporary workers.`);
+
+      const ticket = this.db.get<{ id: number; how: string }>(`SELECT t.id, CASE WHEN t.assignee_id=? THEN 'assigned to' WHEN t.owner_id=? THEN 'the owner of'
+          ELSE 'the reviewer on' END how FROM tickets t WHERE t.status NOT IN ('done','cancelled')
+          AND (t.assignee_id=? OR t.owner_id=? OR EXISTS (SELECT 1 FROM items i
+            WHERE i.owner_type='ticket' AND i.owner_id=t.id AND i.reviewer_id=? AND i.state='open')) ORDER BY t.id`,
+        who.id, who.id, who.id, who.id, who.id);
+      if (ticket) fail(`@${who.handle} is ${ticket.how} open ticket T-${ticket.id}. Reassign it or close it before retiring them.`);
+      const request = this.db.get<{ id: number }>("SELECT id FROM requests WHERE status='open' AND (asker_id=? OR to_id=?) ORDER BY id", who.id, who.id);
+      if (request) fail(`@${who.handle} has open request D-${request.id}. Answer or withdraw it before retiring them.`);
+      const project = this.db.get<{ slug: string }>('SELECT slug FROM projects WHERE lead_id=?', who.id);
+      if (project) fail(`@${who.handle} leads project P:${project.slug}. Give it a new lead before retiring them.`);
+      const report = this.db.get<{ handle: string }>("SELECT handle FROM staff WHERE manager_id=? AND status<>'retired'", who.id);
+      if (report) fail(`@${report.handle} reports to @${who.handle}. Give them another manager before retiring @${who.handle}.`);
+
+      const sessions = this.db.all<Session>("SELECT * FROM sessions WHERE staff_id=? AND status IN ('idle','queued','running')", who.id);
+      for (const session of sessions) {
+        if (session.status === 'running') fail(`@${who.handle} is working in S-${session.id}. Wait for the turn to finish, or pause them, then retire.`);
+        const change = this.switchState(session);
+        if (session.status !== 'idle' || session.prompt !== null || session.active_prompt !== null || session.prompt_convs !== '[]' ||
+            session.end_requested || session.pause_now || change.pending || change.handover || change.seed)
+          fail(`S-${session.id} has a queued turn for @${who.handle}. Let it run, then retire them.`);
+      }
+      if (this.db.get('SELECT 1 FROM notices WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NOT NULL', who.id))
+        fail(`A delivery to @${who.handle} is in progress. Try again once it has been delivered.`);
+      // Anything that would wake them is input someone expects them to act on: let it be delivered (or handled) first.
+      if (this.db.get(`SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.delivered_at IS NULL
+          AND e.type<>? AND NOT ${awarenessNoticeSql(QUIET_TYPES)}`, who.id, BROADCAST_TYPE))
+        fail(who.status === 'paused' ? `@${who.handle} is paused with notices waiting for them. Resume them so the notices are delivered, then retire.`
+          : `@${who.handle} has notices waiting to be delivered. Try again once they have been delivered.`);
+
+      const at = now();
+      for (const session of sessions) {
+        this.db.run('UPDATE sessions SET keep_home=1 WHERE id=?', session.id);
+        this.closeSession(session.id, undefined, by);
+      }
+      this.retire(who.id);
+      this.db.run('UPDATE staff SET admin_retired_at=? WHERE id=?', at, who.id);
+      // T-221 never silently acknowledges: undelivered awareness notices would otherwise wait forever for someone who cannot return.
+      this.db.run('UPDATE notices SET delivered_at=?, read_at=COALESCE(read_at,?), broadcast_pending=0 WHERE staff_id=? AND delivered_at IS NULL', at, at, who.id);
+      this.db.run('DELETE FROM subscriptions WHERE staff_id=?', who.id);
+      this.emit({ type: 'staff.retired', entity: ['staff', who.id], actor: by, notify: this.managersOf(who).map(m => m.id),
+        summary: `@${me.handle} retired @${who.handle}${sessions.length ? ` and closed S-${sessions[0].id}` : ''}. They will not be revived automatically.` });
+      return { retired: '@' + who.handle, closed_session: sessions.length ? `S-${sessions[0].id}` : null };
     });
   }
 

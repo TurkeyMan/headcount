@@ -147,6 +147,7 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
     ['/api/company/openwatt/tool/broadcast_notice', { recipients: ['@operator'], message: 'x', delivery: 'wake_all_idle' }],
     ['/api/company/openwatt/tool/position_delete', { slug: 'manager', expected_occupants: ['operator'] }],
     ['/api/company/openwatt/tool/staff_pause', { handle: 'busy', now: true }], ['/api/company/openwatt/tool/staff_pause', { handle: 'busy', paused: false }],
+    ['/api/company/openwatt/tool/staff_retire', { handle: 'busy' }],
     ['/api/company/openwatt/tool/staff_hire', { handle: 'bot', kind: 'agent', position: 'manager' }],
     ['/api/company/openwatt/accounts/refresh', {}],
   ];
