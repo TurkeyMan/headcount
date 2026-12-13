@@ -79,20 +79,48 @@ try {
   writeFileSync(env.HARNESS_CODEX_BIN, 'process.exit(0);\n');
   const daemon = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'daemon', '--max', '0'], { env, windowsHide: true, stdio: 'ignore' });
   active.add(daemon); daemon.once('exit', () => active.delete(daemon));
-  const marker = () => { try { return JSON.parse(readFileSync(join(home, 'host.alive'), 'utf8')); } catch { return null; } };
-  const until = async (predicate: () => boolean) => { const end = Date.now() + 20_000; while (!predicate()) { if (Date.now() > end) throw new Error('CLI restart timed out'); await delay(50); } };
-  await until(() => marker()?.pid === daemon.pid);
+  type Marker = { pid: number; clean: boolean };
+  let markerReads = 0;
+  let incompleteRead = 0;
+  const marker = (): Marker | null => {
+    try {
+      const contents = ++markerReads === incompleteRead ? '{"pid":' : readFileSync(join(home, 'host.alive'), 'utf8');
+      return JSON.parse(contents);
+    } catch { return null; }
+  };
+  const waitForMarker = async (matches: (state: Marker) => boolean): Promise<Marker> => {
+    const end = Date.now() + 20_000;
+    while (true) {
+      const state = marker();
+      if (state && matches(state)) return state;
+      if (Date.now() > end) throw new Error('CLI restart timed out');
+      await delay(50);
+    }
+  };
+  await waitForMarker(state => state.pid === daemon.pid);
   const dry = JSON.parse(await command(['restart', '--dry-run', '--as', 'boss']));
   assert.equal(dry.dry_run, true);
   await command(['restart', '--as', 'boss']);
-  await until(() => marker()?.pid && marker()?.pid !== daemon.pid && !marker()?.clean);
-  const replacement = marker().pid;
+  // Simulate a read during a heartbeat rewrite on the first replacement poll.
+  incompleteRead = markerReads + 1;
+  let matchedRead = 0;
+  let matchedPid: number | undefined;
+  const replacement = await waitForMarker(state => {
+    if (!state.pid || state.pid === daemon.pid || state.clean) return false;
+    matchedRead = markerReads;
+    matchedPid = state.pid;
+    return true;
+  });
+  const cleanupPid = replacement.pid;
   try {
     assert.equal(daemon.exitCode, 0);
     const db = new DatabaseSync(join(home, 'harness.db'), { readOnly: true });
     assert.equal((db.prepare('PRAGMA integrity_check').get() as any).integrity_check, 'ok'); db.close();
-    console.log(`PASS CLI restart dry-run + process replacement; data=${root}`);
-  } finally { process.kill(replacement, 'SIGKILL'); }
+  } finally { process.kill(cleanupPid, 'SIGKILL'); }
+  assert.ok(matchedRead > incompleteRead, 'replacement wait retries the incomplete heartbeat');
+  assert.equal(cleanupPid, matchedPid, 'cleanup uses the matching heartbeat PID');
+  assert.equal(markerReads, matchedRead, 'no heartbeat read after the replacement matches');
+  console.log(`PASS CLI restart dry-run + process replacement, including incomplete heartbeat retry; data=${root}`);
 } finally {
   for (const p of active) p.kill('SIGKILL');
 }
