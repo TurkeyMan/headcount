@@ -2090,7 +2090,8 @@ export class Harness {
       // An account|model chosen for this person is one atomic, explicit choice (C-694): it is used exactly as chosen, outside
       // the role's selection set and without availability or quota checks. If that account is held or out of credit, the
       // session waits on it like any other session there. The role's set only decides sessions with no explicit choice.
-      const pinned = s.account_id && s.model ? this.account(s.account_id) : null;
+      // With no seat there is no selection to bypass: the session keeps resolving the person's settings when it runs.
+      const pinned = pos && s.account_id && s.model ? this.account(s.account_id) : null;
       let selection: ReturnType<typeof selectWorker> | undefined;
       if (pos && !pinned) {
         const { pairs, models } = this.roleModelChoices(pos);
