@@ -105,6 +105,7 @@ const staffView = new Script(`${script[1].slice(staffBegin, staffEnd)}\nviewStaf
     document: { body: { classList: { toggle() {} } } },
     local: { set() {} }, parts: () => location.hash.slice(2).split('/'),
     STATE_HELP: {}, STATE_LABEL: {}, linkify: (text: string) => text,
+    mountStartbar: () => null,   // T-222: the start-failure banner is not under test here
     main: {
       replaceChildren(...children: Element[]) {
         for (const child of mounted) child.isConnected = false;
