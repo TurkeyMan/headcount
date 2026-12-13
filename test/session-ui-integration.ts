@@ -1,6 +1,7 @@
-// Integration-only regression checks for T-7 + T-78 asynchronous Session loader.
+// Integration regression checks for the asynchronous Session and Context views.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { setImmediate } from 'node:timers/promises';
 import { Script } from 'node:vm';
 const html = readFileSync(process.argv[2] || new URL('../src/web/index.html', import.meta.url), 'utf8');
 const script = html.match(/<script(?: type="module")?>([\s\S]*)<\/script>/);
@@ -68,3 +69,84 @@ const setup = () => {
 }
 
 console.log('PASS integration UI: Session selection and route races, overlapping polls, unchanged transcript metadata, wrong response ID and inline syntax');
+
+const staffBegin = script[1].indexOf('async function viewStaff(');
+const staffEnd = script[1].indexOf('// ── conversations ──', staffBegin);
+assert.ok(staffBegin >= 0 && staffEnd > staffBegin);
+const staffView = new Script(`${script[1].slice(staffBegin, staffEnd)}\nviewStaff`);
+{
+  const location = { hash: '' }, sessionRequests: { path: string; resolve: (value: unknown) => void }[] = [];
+  const homes: string[] = [];
+  const staffData = {
+    active: { active: { session: 'S-1' }, sessions: [{ id: 'S-2' }, { id: 'S-1' }] },
+    finished: { active: null, sessions: [{ id: 'S-4' }, { id: 'S-3' }] },
+  };
+  class Element {
+    isConnected = false;
+    tag: string;
+    children: unknown[];
+    constructor(tag: string, children: unknown[]) {
+      this.tag = tag;
+      this.children = children.flat(Infinity);
+    }
+    append(...children: unknown[]) {
+      this.children.push(...children);
+      const readHomes = (child: unknown): string[] => {
+        if (!(child instanceof Element)) return [];
+        return child.tag === 'code' ? [String(child.children[0])] : child.children.flatMap(readHomes);
+      };
+      homes.push(...children.flatMap(readHomes));
+    }
+  }
+  let mounted: Element[] = [];
+  const harness = {
+    location, routeEpoch: 0, companyBinding: null, local: { set() {} }, parts: () => location.hash.slice(2).split('/'),
+    STATE_HELP: {}, STATE_LABEL: {}, linkify: (text: string) => text,
+    main: {
+      replaceChildren(...children: Element[]) {
+        for (const child of mounted) child.isConnected = false;
+        for (const child of children) child.isConnected = true;
+        mounted = children;
+      },
+    },
+    el: (tag: string, _attrs: unknown, ...children: unknown[]) => new Element(tag, children),
+    managementCalls: () => ({ api: async (path: string) => {
+      if (path.startsWith('session/')) return new Promise(resolve => sessionRequests.push({ path, resolve }));
+      const handle = path.slice('staff/'.length) as keyof typeof staffData;
+      assert.equal(path, `staff/${handle}`);
+      assert.ok(staffData[handle]);
+      return {
+        handle, kind: 'agent', name: handle, positions: [], state: 'idle', resolved: {}, runtime: {},
+        reports_to: [], reports: [], tickets: [], owned: [], context: { personal: [], positions: [] },
+        ...staffData[handle],
+      };
+    } }),
+  };
+  const viewStaff = staffView.runInNewContext(harness) as (handle: string, tab: string) => Promise<void>;
+  async function navigate(handle: keyof typeof staffData) {
+    location.hash = `#/team/${handle}/context`;
+    harness.routeEpoch++;
+    const rendered = viewStaff(handle, 'context');
+    await setImmediate(); // Let the staff read resume and start its session detail request.
+    return { rendered };
+  }
+  const active = await navigate('active');
+  assert.equal(sessionRequests[0]?.path, 'session/S-1');
+  sessionRequests[0].resolve({ id: 'S-1', home: '/fixture/active-home' });
+  await active.rendered;
+  assert.deepEqual(homes, ['/fixture/active-home']);
+
+  const slow = await navigate('active');
+  assert.equal(sessionRequests[1]?.path, 'session/S-1');
+  const finished = await navigate('finished');
+  assert.equal(sessionRequests[2]?.path, 'session/S-4');
+  sessionRequests[2].resolve({ id: 'S-4', home: '/fixture/latest-home' });
+  await finished.rendered;
+  assert.deepEqual(homes, ['/fixture/active-home', '/fixture/latest-home']);
+
+  sessionRequests[1].resolve({ id: 'S-1', home: '/fixture/stale-home' });
+  await slow.rendered;
+  assert.deepEqual(homes, ['/fixture/active-home', '/fixture/latest-home']);
+}
+
+console.log('PASS integration UI: Context requests the active session, falls back to the latest, and discards a stale home after navigation');

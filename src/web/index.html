@@ -1338,11 +1338,16 @@ async function viewStaff(handle, tab) {
     catch (e) { if (isCurrent()) throw e; }
     if (isCurrent()) { body.scrollTop = body.scrollHeight; every(load); }
   } else if (tab === 'context') {
+    const sessionId = agent && !companyBinding ? d.active?.session ?? d.sessions[0]?.id : null;
+    const contextRoute = routeEpoch;
+    const session = sessionId ? await api(`session/${sessionId}`) : null;
+    if (!isCurrent() || routeEpoch !== contextRoute) return;
     const notes = rows => rows.length ? el('dl', {}, rows.map(n => [el('dt', {}, n.key), el('dd', {}, linkify(n.value), el('span', { class: 'muted' }, `  (${n.updated_by}, ${when(n.updated_at)})`))])) : el('div', { class: 'muted' }, 'Nothing pinned.');
     body.append(...[
       el('div', { class: 'card' }, el('dl', {}, el('dt', {}, 'Reports to'), el('dd', {}, linkify(d.reports_to.map(x => '@' + x).join(', ') || 'nobody')),
         el('dt', {}, 'Reports'), el('dd', {}, linkify(d.reports.map(x => '@' + x).join(', ') || 'none')),
-        agent ? [el('dt', {}, 'Runs on'), el('dd', {}, `${d.runtime.provider === 'codex' ? 'Codex' : 'Claude Code'}, ${d.runtime.account || 'default'} account, ${d.runtime.model || 'that account\'s default model'}`)] : null)),
+        agent ? [el('dt', {}, 'Runs on'), el('dd', {}, `${d.runtime.provider === 'codex' ? 'Codex' : 'Claude Code'}, ${d.runtime.account || 'default'} account, ${d.runtime.model || 'that account\'s default model'}`)] : null,
+        session?.id === sessionId && session?.home ? [el('dt', {}, 'Home directory'), el('dd', {}, el('code', {}, session.home))] : null)),
       el('h2', {}, 'Personal side-context'), el('div', { class: 'card' }, notes(d.context.personal)),
       d.context.positions.map(p => [el('h2', {}, 'Side-context of ', el('a', { href: '#/roles/' + p.slug }, p.title)), el('div', { class: 'card' }, notes(p.notes))]),
       el('h2', {}, 'Open work'), d.tickets.length || d.owned.length ? el('div', { class: 'card flushrows' },

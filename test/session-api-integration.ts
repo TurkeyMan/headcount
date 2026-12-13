@@ -29,7 +29,8 @@ try {
   const get=async(path:string)=>{const r=await fetch(web.url+'/api/'+path);assert.equal(r.status,200);return r.json();};
   const staff=await get('staff/agent'),session=await get(`session/S-${sid}`);
   assert.ok(!Object.hasOwn(staff.sessions[0], 'progress'));
-  assert.deepEqual(session,{...staff.sessions[0],progress:null});
+  assert.ok(!Object.hasOwn(staff.sessions[0], 'home'));
+  assert.deepEqual(session,{...staff.sessions[0],home:null,progress:null});
   assert.deepEqual(session.switching,{pending:{model:'gpt-6-sol',account:null},handover:{model:'gpt-6-astra',account:null},from:'S-42',to:'S-43'});
   assert.ok(session.record_bytes>0);
   assert.equal(session.cache.cache_read,2000000);assert.equal(session.cache.scope,'turn aggregate');
@@ -39,13 +40,20 @@ try {
   const agentId=h.staff('agent').id;
   const {event}=h.statusUpdate({by:agentId,session_id:sid,text:'Checking the session API'});
   const {created_at:at}=h.db.get<{created_at:string}>('SELECT created_at FROM events WHERE id=?',event)!;
+  const recordedHome=join(home,'homes','S-42-agent');
+  h.db.run('UPDATE sessions SET home_dir=? WHERE id=?',recordedHome,sid);
   assert.deepEqual(await get(`session/S-${sid}`),{
-    ...staff.sessions[0],progress:{summary:'@agent: Checking the session API',at},
+    ...staff.sessions[0],home:recordedHome,progress:{summary:'@agent: Checking the session API',at},
   });
   assert.deepEqual((await get('staff/agent')).sessions,staff.sessions);
   h.protectBroadcastRecord(sid,agentId);
   const privateSession=await get(`session/S-${sid}`);
   assert.equal(privateSession.private_record,true);
   assert.equal(privateSession.progress,null);
-  console.log('PASS combined real HTTP: shared session fields, detail-only authorized progress, switching, records, cache, resumability and cost');
+  assert.equal(privateSession.home,null);
+  h.db.run("UPDATE sessions SET private_broadcast=0,status='done',keep_home=0 WHERE id=?",sid);
+  assert.equal((await get(`session/S-${sid}`)).home,null);
+  h.db.run('UPDATE sessions SET keep_home=1 WHERE id=?',sid);
+  assert.equal((await get(`session/S-${sid}`)).home,recordedHome);
+  console.log('PASS combined real HTTP: shared session fields, detail-only authorized progress and home, switching, records, cache, resumability and cost');
 } finally {web.close();await new Promise(resolve=>setTimeout(resolve,100));h.db.raw.close();rmSync(home,{recursive:true,force:true});}
