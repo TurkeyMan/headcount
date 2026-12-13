@@ -11,7 +11,7 @@ const { startWeb } = await import('../src/web.ts');
 const h = new Harness();
 h.definePosition({ slug: 'principal', title: 'Principal', can_manage: true });
 h.hire({ handle: 'human', name: 'Isolated browser fixture', kind: 'human', position: 'principal' });
-for (const name of ['swap', 'handover', 'unknown', 'no-session', 'observer']) h.hire({ handle: name, name: 'Fixture ' + name, kind: 'agent' });
+for (const name of ['swap', 'handover', 'unknown', 'no-session', 'observer', 'stale', 'unavailable']) h.hire({ handle: name, name: 'Fixture ' + name, kind: 'agent' });
 const at = Date.now(), iso = (days = 0) => new Date(at - days * 86400_000).toISOString();
 for (const [name, provider, ids] of [['claude', 'claude', ['claude-opus-5-5', 'claude-sonnet-5-5']],
   ['codex', 'codex', ['gpt-6-sol', 'gpt-6.1-terra']], ['codex-alt', 'codex', ['gpt-6-sol']]] as const) {
@@ -20,7 +20,7 @@ for (const [name, provider, ids] of [['claude', 'claude', ['claude-opus-5-5', 'c
 }
 const sid = (name: string) => h.db.insert('INSERT INTO sessions(staff_id,status,sdk_session_id,runtime,account_id,model,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
   h.staff(name).id, 'idle', 'fixture-native-' + name, 'claude', h.account('claude').id, name === 'unknown' ? null : 'claude-opus-5-5', iso(), iso());
-const swap = sid('swap'), handover = sid('handover'); sid('unknown');
+const swap = sid('swap'), handover = sid('handover'); sid('unknown'); sid('stale'); sid('unavailable');
 function ledger(model: string, runtime: string, days: number) {
   h.db.run('INSERT INTO ledger(session_id,staff_id,runtime,model,at) VALUES (?,?,?,?,?)', swap, h.staff('swap').id, runtime, model, iso(days));
 }
@@ -42,7 +42,19 @@ if (process.argv.includes('--serve')) {
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, close);
   if (process.argv.includes('--controlled')) {
     process.stdin.setEncoding('utf8');
-    process.stdin.on('data', data => { if (String(data).trim() === 'close') close(); });
+    let buffered = '';
+    process.stdin.on('data', data => {
+      buffered += String(data);
+      for (;;) {
+        const end = buffered.indexOf('\n'); if (end < 0) break;
+        const command = buffered.slice(0, end).trim(); buffered = buffered.slice(end + 1);
+        if (command === 'close') close();
+        // Fixture-only lifecycle/catalogue changes, never an agent Host/provider.
+        if (command === 'end-stale') h.db.run("UPDATE sessions SET status='done' WHERE staff_id=?", h.staff('stale').id);
+        if (command === 'drop-alt') h.db.run('UPDATE accounts SET usage_json=NULL WHERE name=?', 'codex-alt');
+        console.log('CONTROL ' + command);
+      }
+    });
   }
 } else {
   const post = async (name: string, args: object) => (await fetch(`${server.url}/api/tool/${name}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args) })).json() as Promise<any>;
