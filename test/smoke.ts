@@ -361,7 +361,11 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   throws(() => morgan('conv_invite', { conversation: `C-${c}`, members: crowd.slice(0, 2) }), /more than 5 members/);
   const before = h.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages WHERE conversation_id=?', c)!.n;
   manu('conv_post', { conversation: `C-${c}`, message: 'over to you two' });
+  const reset = h.db.get<{ id: number; created_at: string }>(
+    'SELECT id,created_at FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 1', c)!;
   for (let i = 0; i < AGENT_BURST; i++) (i % 2 ? as('sam') : morgan)('conv_post', { conversation: `C-${c}`, message: `round ${i}` });
+  // Agents can post in the same millisecond as the human who reset the limit.
+  h.db.run('UPDATE messages SET created_at=? WHERE conversation_id=? AND id>?', reset.created_at, c, reset.id);
   throws(() => morgan('conv_post', { conversation: `C-${c}`, message: 'one more' }), /agents are paused there/);
   manu('conv_post', { conversation: `C-${c}`, message: 'carry on' });
   morgan('conv_post', { conversation: `C-${c}`, message: 'thanks, carrying on' });

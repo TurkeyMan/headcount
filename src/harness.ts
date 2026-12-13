@@ -1077,8 +1077,8 @@ export class Harness {
     // AGENT_BURST_MINUTES with no human message among them, agents are refused there until a human posts or the window passes.
     if (author.kind === 'agent') {
       const since = new Date(Date.now() - AGENT_BURST_MINUTES * 60_000).toISOString();
-      const lastHuman = this.db.get<{ at: string }>(`SELECT MAX(x.created_at) AS at FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND s.kind='human'`, convId)?.at ?? '';
-      const burst = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND s.kind='agent' AND x.created_at>? AND x.created_at>?`, convId, since, lastHuman)!.n;
+      const lastHuman = this.db.get<{ id: number | null }>(`SELECT MAX(x.id) AS id FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND s.kind='human'`, convId)?.id ?? 0;
+      const burst = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND s.kind='agent' AND x.created_at>? AND x.id>?`, convId, since, lastHuman)!.n;
       if (burst >= AGENT_BURST)
         throw new HarnessError(`C-${convId} has had ${burst} agent messages in ${AGENT_BURST_MINUTES} minutes with no human in between, so agents are paused there. Put the outcome or the open question on the ticket, or ask a human (ask_decision) if you are stuck. Do not move the discussion to another chat.`);
     }
