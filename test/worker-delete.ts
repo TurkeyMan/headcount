@@ -1,0 +1,221 @@
+// T-237 / D-118: deleting a retired worker's records (staff_delete). Disposable home only; no runtime runs.
+import assert from 'node:assert/strict';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const dir = mkdtempSync(join(tmpdir(), 'harness-delete-'));
+process.env.HARNESS_HOME = dir;
+for (const k of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[k];
+const outside = mkdtempSync(join(tmpdir(), 'harness-delete-outside-'));   // stands in for the live checkout a junction may point at
+writeFileSync(join(outside, 'live-package.js'), 'must survive');
+const codexHome = join(dir, 'codex-home');
+process.env.CODEX_HOME = codexHome;                                         // the machine default for Codex in this test
+process.env.CLAUDE_CONFIG_DIR = join(dir, 'claude-default');                // never touched: sessions below use a config_dir account
+const { Harness } = await import('../src/harness.ts');
+const { callTool } = await import('../src/tools.ts');
+const { recordsFor } = await import('../src/records.ts');
+const { startWeb } = await import('../src/web.ts');
+const { secondaryAllows } = await import('../src/web-companies.ts');
+
+const h = new Harness();
+const records = recordsFor(h.context);
+let step = 0;
+const ok = (what: string) => console.log(`ok ${++step} - ${what}`);
+const call = (by: string, tool: string, args: Record<string, unknown>) => callTool({ h, staffId: h.staff(by).id }, tool, args);
+const del = (by: string, handle: string, confirm = handle) => JSON.parse(call(by, 'staff_delete', { handle, confirm }) as string);
+
+h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
+h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'manager' });
+h.hire({ handle: 'manu', kind: 'human', position: 'manager' });
+h.hire({ handle: 'morgan', kind: 'agent', position: 'manager' });
+const manu = h.staff('manu').id;
+const profile = join(dir, 'claude-profile');
+h.db.run(`INSERT INTO accounts (name,provider,kind,value,created_at) VALUES ('profile','claude','config_dir',?,?)`, profile, new Date().toISOString());
+const accountId = h.db.get<{ id: number }>("SELECT id FROM accounts WHERE name='profile'")!.id;
+
+const at = () => new Date().toISOString();
+const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+let seq = 0;
+/** A finished session with every file a real one leaves: home (with a junction out), record, log and the runtime's own transcript. */
+function session(staffId: number, handle: string, runtime: 'claude' | 'codex', ticket: number | null) {
+  const nid = uuid(++seq);
+  const id = h.db.insert(`INSERT INTO sessions (staff_id,status,sdk_session_id,runtime,account_id,ticket_id,turns,cost_usd,created_at,updated_at,ended_at,token)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, staffId, 'done', nid, runtime, runtime === 'claude' ? accountId : null, ticket, 2, 1.5, at(), at(), at(), 'secret-token');
+  const home = join(h.context.homesDir, `S-${id}-${handle}`);
+  h.db.run('UPDATE sessions SET home_dir=? WHERE id=?', home, id);
+  mkdirSync(join(home, 'wt'), { recursive: true });
+  writeFileSync(join(home, 'wt', 'file.txt'), 'work');
+  symlinkSync(outside, join(home, 'wt', 'node_modules'), 'junction');      // must be unlinked, never followed
+  assert.ok(lstatSync(join(home, 'wt', 'node_modules')).isSymbolicLink() && existsSync(join(home, 'wt', 'node_modules', 'live-package.js')), 'fixture junction reaches outside');
+  mkdirSync(h.context.recordsDir, { recursive: true }); mkdirSync(h.context.logsDir, { recursive: true });
+  writeFileSync(records.recordPath(id), '{"seq":1}\n');
+  writeFileSync(records.compressedPath(id), 'zst');
+  writeFileSync(join(h.context.logsDir, `S-${id}.log`), 'log');
+  if (runtime === 'claude') {
+    const project = join(profile, 'projects', home.replace(/[^a-zA-Z0-9]/g, '-'));
+    mkdirSync(join(project, nid, 'subagents'), { recursive: true });
+    writeFileSync(join(project, `${nid}.jsonl`), '{}'); writeFileSync(join(project, nid, 'subagents', 'a.jsonl'), '{}');
+    writeFileSync(join(project, `${uuid(999)}.jsonl`), 'someone else');      // a neighbour: must survive
+  } else {
+    mkdirSync(join(codexHome, 'sessions', '2026', '12', '14'), { recursive: true });
+    writeFileSync(join(codexHome, 'sessions', '2026', '12', '14', `rollout-2026-12-14T00-00-00-${nid}.jsonl`), '{}');
+    writeFileSync(join(codexHome, 'sessions', '2026', '12', '14', `rollout-2026-12-14T00-00-00-${uuid(998)}.jsonl`), 'someone else');
+  }
+  return { id, nid, home };
+}
+
+// ── a worker with a lasting footprint: tickets, messages, cost, review and landing evidence ──
+const t1 = h.createTicket({ by: manu, title: 'Done work' });
+const w1 = h.hire({ handle: 'coder-t1', kind: 'agent', position: 'coder', manager: 'morgan' });
+const w2 = h.hire({ handle: 'coder-t1-2', kind: 'agent', position: 'coder', manager: 'morgan' });
+h.db.run('UPDATE tickets SET assignee_id=?, owner_id=? WHERE id=?', w1.id, manu, t1);   // direct: assignment would queue a session
+const conv = h.openConversation({ by: manu, members: [w1.handle], message: `Hello @${w1.handle}` });
+h.post(conv, w1.id, 'Reply from the worker');
+const s1 = session(w1.id, w1.handle, 'claude', t1), s2 = session(w1.id, w1.handle, 'codex', t1), s3 = session(w2.id, w2.handle, 'claude', t1);
+for (const s of [s1, s2, s3]) {
+  const row = h.session(s.id);
+  h.recordTurn(row, { cost_usd: 1.25, tokens_in: 100, tokens_out: 50, cache_read: 10, cache_write: 5 }, [conv]);
+}
+// session events: one typed input (private), one ordinary
+h.emit({ type: 'session.input', entity: ['session', s1.id], actor: manu, notify: [w1.id], summary: 'private typed text', payload: { text: 'private typed text' } });
+h.emit({ type: 'session.failed', entity: ['session', s2.id], summary: 'failed while quoting a prompt: secret prompt', payload: { prompt: 'secret prompt' } });
+h.db.run('UPDATE tickets SET origin_session_id=? WHERE id=?', s1.id, t1);
+// review and landing evidence where w2 asked and w1 reviewed (both closed)
+const item = h.db.insert(`INSERT INTO items (owner_type,owner_id,kind,text,state,created_by,created_at,updated_at,reviewer_id) VALUES ('ticket',?,'check','review','done',?,?,?,?)`, t1, manu, at(), at(), w1.id);
+const ev = h.emit({ type: 'review.requested', entity: ['ticket', t1], actor: w2.id, summary: 'review' });
+h.db.run(`INSERT INTO review_rounds (request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,created_at,submitted_at) VALUES (?,?,1,?,?,?,'x','{}',?,?)`, ev, t1, w2.id, w1.id, item, at(), at());
+h.db.run(`INSERT INTO landings (requester_id,review_item_id,review_event_id,review_stamp,reviewer_id,verdict,commit_id,base_id,tree_id,state,created_at,updated_at) VALUES (?,?,?,'s',?,'approve','c','b','t','succeeded',?,?)`, w2.id, item, ev, w1.id, at(), at());
+h.subscribe(w1.id, 'ticket', String(t1));
+h.db.run(`INSERT INTO context (owner_type,owner_id,key,value,updated_by,updated_at) VALUES ('staff',?,'note','mine',?,?)`, w1.id, w1.id, at());
+h.db.run(`INSERT INTO rest_notes (staff_id,session_id,category,reason,created_at) VALUES (?,?,'done','',?)`, w1.id, s1.id, at());
+h.db.run("UPDATE tickets SET status='done' WHERE id=?", t1);   // closed; assignee stays w1
+const spendBefore = { ticket: h.spendOf('ticket', t1), conv: h.spendOf('conversation', conv) };
+ok('fixture: two workers with sessions, files, cost, messages, review and landing evidence');
+
+// ── guards: each refusal writes nothing ──
+const snapshot = () => JSON.stringify(['staff', 'sessions', 'ledger', 'notices', 'events', 'seats', 'reserved_handles', 'subscriptions', 'context', 'rest_notes']
+  .map(t => h.db.all(`SELECT * FROM ${t} ORDER BY rowid`)));
+const files = () => JSON.stringify([readdirSync(h.context.homesDir).sort(), readdirSync(h.context.recordsDir).sort(), readdirSync(h.context.logsDir).sort()]);
+const refuse = (fn: () => unknown, re: RegExp) => { const db = snapshot(), fs = files(); assert.throws(fn, re); assert.equal(snapshot(), db); assert.equal(files(), fs); };
+refuse(() => del('manu', w1.handle), /Retire @coder-t1 first/);
+h.takeNotices(w1.id); h.takeNotices(w2.id);   // delivered, as T-236's retire requires
+call('manu', 'staff_retire', { handle: w1.handle });
+call('manu', 'staff_retire', { handle: w2.handle });
+refuse(() => del('morgan', w1.handle), /Only a human/);
+refuse(() => del('manu', 'manu'), /only agents/);
+refuse(() => del('manu', w1.handle, 'coder-t'), /type the handle exactly: coder-t1/);
+// open work blocks: an open ticket, a pending review round, a landing in flight, an unfinished session
+const t2 = h.createTicket({ by: manu, title: 'Still open' });
+h.db.run('UPDATE tickets SET assignee_id=? WHERE id=?', w1.id, t2);
+refuse(() => del('manu', w1.handle), new RegExp(`open ticket T-${t2}`));
+h.db.run("UPDATE tickets SET status='cancelled' WHERE id=?", t2);
+const ev2 = h.emit({ type: 'review.requested', entity: ['ticket', t2], actor: w1.id, summary: 'review 2' });
+h.db.run(`INSERT INTO review_rounds (request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,created_at) VALUES (?,?,1,?,?,?,'x','{}',?)`, ev2, t2, w1.id, h.staff('morgan').id, item, at());
+refuse(() => del('manu', w1.handle), /review round T-\d+ round 1, which is still pending/);
+h.db.run('UPDATE review_rounds SET superseded_at=? WHERE request_event_id=?', at(), ev2);
+const landing = h.db.insert(`INSERT INTO landings (requester_id,review_item_id,review_event_id,review_stamp,reviewer_id,verdict,commit_id,base_id,tree_id,state,created_at,updated_at) VALUES (?,?,?,'s',?,'approve','c','b','t','queued',?,?)`, w1.id, item, ev2, h.staff('morgan').id, at(), at());
+refuse(() => del('manu', w1.handle), new RegExp(`landing #${landing}, which has not finished`));
+h.db.run("UPDATE landings SET state='withdrawn' WHERE id=?", landing);
+h.db.run("UPDATE sessions SET status='idle' WHERE id=?", s2.id);
+refuse(() => del('manu', w1.handle), new RegExp(`S-${s2.id} of @coder-t1 has not finished`));
+h.db.run("UPDATE sessions SET status='done' WHERE id=?", s2.id);
+assert.equal(secondaryAllows('POST /api/tool/:name', 'staff_delete', { handle: 'x', confirm: 'x' }), false, 'runtime class: refused on secondary companies');
+ok('guards: not retired, not human caller, human target, bad confirmation, open ticket, pending review round, landing in flight, live session; none write anything');
+
+// ── the purge ──
+const r1 = del('manu', w1.handle, '@coder-t1');
+const r2 = del('manu', w2.handle);
+const tomb1 = h.staff(w1.id), tomb2 = h.staff(w2.id);
+assert.equal(r1.tombstone, `@deleted-worker-${w1.id}`);
+assert.equal(tomb1.handle, `deleted-worker-${w1.id}`); assert.equal(tomb1.name, 'Deleted worker');
+assert.ok(tomb1.deleted_at); assert.equal(tomb1.persona, null); assert.equal(tomb1.manager_id, null);
+assert.notEqual(tomb1.id, tomb2.id, 'one tombstone per worker');
+assert.equal(r1.sessions_deleted, 2); assert.equal(r2.sessions_deleted, 1);
+assert.equal(r1.native_unresolved, undefined); assert.equal(r1.files_failed, undefined);
+// foreign keys clean, evidence kept on distinct ids
+assert.deepEqual(h.db.all('PRAGMA foreign_key_check'), []);
+const lr = h.db.get<{ requester_id: number; reviewer_id: number }>("SELECT requester_id,reviewer_id FROM landings WHERE state='succeeded'")!;
+assert.deepEqual([lr.requester_id, lr.reviewer_id], [w2.id, w1.id], 'closed landing still reads as two different actors');
+assert.equal(h.ticket(t1).assignee_id, w1.id);
+assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages WHERE author_id=?', w1.id)!.n, 1);
+// cost rollups unchanged; the stub carries the ledger
+assert.deepEqual({ ticket: h.spendOf('ticket', t1), conv: h.spendOf('conversation', conv) }, spendBefore);
+const stub = h.db.get<any>('SELECT * FROM sessions WHERE staff_id=?', w1.id)!;
+assert.equal(`S-${stub.id}`, r1.stub_session);
+assert.equal(stub.status, 'done'); assert.equal(stub.runtime, null); assert.equal(stub.token, null); assert.equal(stub.home_dir, null); assert.equal(stub.sdk_session_id, null);
+assert.equal(stub.cost_usd, 3); assert.equal(stub.turns, 4);
+assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM ledger WHERE session_id=?', stub.id)!.n, 2);
+assert.equal(h.ticket(t1).origin_session_id, stub.id);
+for (const s of [s1, s2, s3]) assert.equal(h.db.get('SELECT 1 FROM sessions WHERE id=?', s.id), undefined);
+// personal rows gone
+for (const [t, col] of [['notices', 'staff_id'], ['subscriptions', 'staff_id'], ['rest_notes', 'staff_id'], ['seats', 'staff_id']] as const)
+  assert.equal(h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM ${t} WHERE ${col}=?`, w1.id)!.n, 0, t);
+assert.equal(h.db.get<{ n: number }>("SELECT COUNT(*) n FROM context WHERE owner_type='staff' AND owner_id=?", w1.id)!.n, 0);
+// session events: the typed input is gone; the rest moved to the stub with no quoted content
+assert.equal(h.db.get("SELECT 1 FROM events WHERE type='session.input' AND summary LIKE '%private%'"), undefined);
+const failed = h.db.get<any>("SELECT * FROM events WHERE type='session.failed'")!;
+assert.equal(failed.entity_id, stub.id); assert.equal(failed.payload, '{}'); assert.doesNotMatch(failed.summary, /secret/);
+const audit = h.db.get<any>("SELECT * FROM events WHERE type='staff.deleted' AND entity_id=?", w1.id)!;
+assert.equal(audit.actor_id, manu); assert.equal(JSON.parse(audit.payload).sessions, 2);
+ok('purge: tombstones per worker, foreign_key_check clean, cost rollups intact, evidence kept, personal rows and private session content gone');
+
+// ── files: homes (junction unlinked, never followed), records, logs, native transcripts; neighbours untouched ──
+for (const s of [s1, s2, s3]) {
+  assert.equal(existsSync(s.home), false, 'home removed');
+  for (const f of [records.recordPath(s.id), records.compressedPath(s.id), join(h.context.logsDir, `S-${s.id}.log`)]) assert.equal(existsSync(f), false, f);
+}
+assert.equal(existsSync(join(outside, 'live-package.js')), true, 'the junction target survives');
+const project = join(profile, 'projects', s1.home.replace(/[^a-zA-Z0-9]/g, '-'));
+assert.equal(existsSync(join(project, `${s1.nid}.jsonl`)), false); assert.equal(existsSync(join(project, s1.nid)), false);
+assert.equal(existsSync(join(project, `${uuid(999)}.jsonl`)), true, 'another session file survives');
+const day = join(codexHome, 'sessions', '2026', '12', '14');
+assert.deepEqual(readdirSync(day), [`rollout-2026-12-14T00-00-00-${uuid(998)}.jsonl`], 'only the deleted thread rollout went');
+ok('files: homes, records, logs and exact native transcripts removed; junction target and neighbouring transcripts untouched');
+
+// ── the old handle resolves to nobody and is never reissued ──
+assert.throws(() => h.staff('coder-t1'), /No such staff member/);
+assert.throws(() => h.staff(`deleted-worker-${w1.id}`), /No such staff member/);
+assert.throws(() => del('manu', w1.handle), /No such staff member/, 'a second delete finds nobody');
+assert.throws(() => h.hire({ handle: 'coder-t1', kind: 'agent' }), /taken/);
+assert.throws(() => call('manu', 'staff_hire', { handle: 'coder-t1-2', kind: 'human', position: 'manager' }), /taken/);
+assert.throws(() => h.hire({ handle: 'deleted-worker-77', kind: 'agent' }), /reserved for deleted workers/);
+assert.equal(h.handleTaken('coder-t1'), true);
+assert.ok(!h.staffList(true).some(s => s.deleted_at), 'staff_list hides tombstones');
+assert.ok(!h.graveyard().some((s: any) => s.handle?.startsWith('deleted-worker-')), 'the graveyard hides tombstones');
+assert.doesNotMatch(String(call('manu', 'org_chart', {})), /deleted-worker|coder-t1\b/);
+const before = h.db.get<{ n: number }>('SELECT COUNT(*) n FROM sessions')!.n;
+h.post(conv, manu, `Are you there @coder-t1 and @deleted-worker-${w1.id}?`);
+assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM sessions')!.n, before, 'mentions start nothing');
+assert.equal(h.retiredMentionWarning(`@deleted-worker-${w1.id}`), '');
+// pool naming skips a reserved handle (workerName goes through handleTaken)
+const t3 = h.createTicket({ by: manu, title: 'Next' });
+h.db.run("INSERT INTO reserved_handles (handle,staff_id,reserved_at) VALUES (?,?,?)", `coder-t${t3}`, w1.id, at());
+assert.equal((h as any).workerName(h.position('coder'), t3).handle, `coder-t${t3}-2`);
+ok('handles: deleted handles resolve to nobody, are never reissued (hire, staff_hire, pool naming), tombstones hidden and never revived');
+
+// ── the UI keeps working around the tombstone and its missing sessions ──
+let listening!: () => void;
+const ready = new Promise<void>(go => { listening = go; });
+const server = startWeb(h, { me: 'manu', port: 0, onListening: () => listening() });
+await ready;
+try {
+  const get = async (path: string) => { const res = await fetch(server.url + path); return { status: res.status, body: await res.json() as any }; };
+  const state = await get('/api/state');
+  assert.equal(state.status, 200);
+  assert.ok(!state.body.staff.some((s: any) => s.handle.startsWith('deleted-worker-') || s.handle === 'coder-t1'));
+  const ticket = await get(`/api/ticket/T-${t1}`);
+  assert.equal(ticket.status, 200);
+  assert.match(JSON.stringify(ticket.body), new RegExp(`deleted-worker-${w1.id}`));
+  assert.equal((await get(`/api/conversation/C-${conv}`)).status, 200);
+  assert.equal((await get(`/api/session/${stub.id}`)).status, 200);
+  const gone = await get(`/api/session/${s1.id}`);
+  assert.ok(gone.status >= 400 && gone.status < 500, `a deleted session is a clean not-found, got ${gone.status}`);
+  const staff = await get('/api/staff/coder-t1');
+  assert.ok(staff.status >= 400 && staff.status < 500);
+} finally { server.close(); }
+ok('web: state, ticket, conversation and stub session render; deleted sessions and handles are clean not-founds');
+
+h.db.raw.close();
+rmSync(dir, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true });
+console.log('worker-delete: all passed');

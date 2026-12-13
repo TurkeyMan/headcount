@@ -83,6 +83,7 @@ nav a:hover, .person:hover { background: var(--soft); text-decoration: none; } n
 .menu .err { padding: 4px 10px; margin: 0; font-size: 12px; }
 .menu .sep { border-top: 1px solid var(--line); margin: 4px 0; }
 .menu button.danger, .menu button.danger .muted { color: var(--bad); }
+.menu button:disabled { opacity: .55; cursor: default; }   /* T-237: an unavailable action (Delete before Retire) reads as unavailable */
 /* Dialogs opened from the "..." menu (T-83 rename, T-236 retire): body-mounted, so the sidebar's re-render keeps their state */
 dialog.menu-dialog { width: min(420px, calc(100vw - 32px)); box-sizing: border-box; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
 dialog.menu-dialog::backdrop { background: #0006; }
@@ -456,12 +457,16 @@ function cacheLine(s) {
     el('span', { class: 'chip spend', title: tip }, el('b', {}, 'last turn cache'), what + counts + ` · observed ${when(c.at)}`), unknown);
 }
 const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : /^D-\d+$/.test(ref) ? '#/decisions' : ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref : '#/kb/' + ref.slice(3);
+/** T-237: a deleted worker's tombstone (@deleted-worker-<id>) is shown as "Deleted worker", never as a person or a link. */
+const isDeletedRef = ref => /^@deleted-worker-\d+$/.test(ref || '');
+const deletedWorker = () => el('span', { class: 'muted', title: 'This worker and their records were deleted' }, 'Deleted worker');
+const personLink = ref => isDeletedRef(ref) ? deletedWorker() : el('a', { href: hrefFor(ref) }, ref);
 /** Text with T-12, C-5, kb:slug and @handle turned into links. */
 function linkify(text, ticketRefs) {
   const frag = document.createDocumentFragment(); let last = 0;
   for (const m of String(text).matchAll(/\b(T-\d+|C-\d+|kb:[a-z0-9-]+)|(?<![\w.])@[a-z0-9][a-z0-9_-]*/g)) {
     const ref = m[0], t = ticketRefs && !/\w/.test(text[m.index + ref.length] || '') && Object.hasOwn(ticketRefs, ref) ? ticketRefs[ref] : null;
-    frag.append(text.slice(last, m.index), el('a', { href: hrefFor(ref), title: t ? `${ref} ${t.title}` : null }, t && t.short ? `${ref} ${t.short}` : ref)); last = m.index + ref.length;
+    frag.append(text.slice(last, m.index), isDeletedRef(ref) ? deletedWorker() : el('a', { href: hrefFor(ref), title: t ? `${ref} ${t.title}` : null }, t && t.short ? `${ref} ${t.short}` : ref)); last = m.index + ref.length;
   }
   frag.append(text.slice(last)); return frag;
 }
@@ -790,7 +795,7 @@ function setInjectedContext(next) {
 }
 // Explicit caller injection only (D-36). Ordinary single-home startup is unchanged.
 function renderTranscriptMessage(item, destination, response = {}) {
-  return el('div', { class: 'msg' }, el('div', { class: 'who' }, item.author || item.kind),
+  return el('div', { class: 'msg' }, el('div', { class: 'who' }, isDeletedRef(item.author) ? deletedWorker() : item.author || item.kind),
     el('div', { class: 'text' }, destination.view === 'session' ? linkify(item.text ?? '') : richText(item.body ?? '', response.ticket_refs)));
 }
 // Optional explicit adapter installation only (D36); never called at ordinary startup.
@@ -876,7 +881,7 @@ function sideChat(r) {
     const next = JSON.stringify([rest, c.ticket_refs || {}]);
     if (next === snapshot) return; snapshot = next;
     const imageContext = { conversation: c.id, messages: c.messages, total: c.total_messages, scope: msgs, focusFallback: box, signal: contextReadAbort.signal };
-    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, m.author + ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, richText(m.body, c.ticket_refs, imageContext, m.id)))));
+    msgs.replaceChildren(...rest.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') }, el('span', { class: 'who' }, isDeletedRef(m.author) ? deletedWorker() : m.author, ' '), el('span', { class: 'when' }, when(m.at)), el('div', { class: 'text' }, richText(m.body, c.ticket_refs, imageContext, m.id)))));
     if (!rest.length) msgs.append(el('div', { class: 'muted' }, 'No questions yet.'));
   };
   const draftKey = 'conv:' + r.side_chat;
@@ -1028,7 +1033,7 @@ function teamTree(selected) {
       p.ticket ? prControl(p.pr_links,{current,choose:trigger=>openPrChoices(p.handle,p.ticket,trigger)}) : null,
       waits(p) ? waitIcon(p,0) : null,
       el('button',{class:'row-info',type:'button','aria-label':'Details for @'+p.handle, title:'Details for @'+p.handle, onclick:e=>openPersonDetails(p.handle,e.currentTarget)},octicon('info')),
-      p.kind === 'agent' && p.handle !== S.me && p.status !== 'retired' ? moreButton(p) : null);
+      p.kind === 'agent' && p.handle !== S.me && (p.status !== 'retired' || p.admin_retired) ? moreButton(p) : null);
   };
   const heading = (pos, depth, vacant) => {
     const link = el('a', { class: 'orgpos' + (vacant ? ' vacant' : ''), href: '#/roles/' + pos.slug, style: pad(depth), title: pos.kind === 'worker' ? 'Worker pool: temporary workers are spawned into it per ticket' : 'Vacant position' },
@@ -1302,7 +1307,12 @@ function openMenu(p, btn) {
   const unavailable = (button, off, cls) => { button.className = cls; button.disabled = off; button.dataset.unavailable = off ? '1' : ''; return button; };
   const paused = p.status === 'paused', busy = p.state === 'working' || p.state === 'pausing';
   const worker = (p.positions || []).every(x => x.kind === 'worker');   // standing roles end through their seats, not Retire
-  const menu = el('div', { class: 'menu', role: 'menu', onclick: e => e.stopPropagation() },
+  // T-237: a worker retired from this menu keeps one action, Delete; it is last for everyone else and needs Retire first.
+  const del = unavailable(item('Delete…', p.admin_retired ? 'Removes their sessions and records for good; cannot be undone' : 'Available once they are retired',
+    () => openDelete(p)), !p.admin_retired, 'danger');
+  const menu = p.admin_retired ? el('div', { class: 'menu', role: 'menu', onclick: e => e.stopPropagation() },
+    el('div', { class: 'head' }, `@${p.handle} · retired`), del, note)
+  : el('div', { class: 'menu', role: 'menu', onclick: e => e.stopPropagation() },
     el('div', { class: 'head' }, `@${p.handle} · ${STATE_LABEL[p.state] || p.state}`),
     item('Rename', 'Change the display name; keep the same @handle', () => openRename(p)),
     paused ? [item('Resume', 'Carries on where they left off; what queued while paused is delivered', run({ paused: false })),
@@ -1311,7 +1321,7 @@ function openMenu(p, btn) {
          busy ? item('Pause now', 'Stops the turn in progress at once; it may be cut off mid-step', run({ paused: true, now: true })) : null],
     // destructive actions last, each behind its own confirmation (T-235)
     worker ? [el('div', { class: 'sep', role: 'separator' }),
-      unavailable(item('Retire…', busy ? 'Available once the turn in progress finishes' : 'Ends this worker for good; history is kept', () => openRetire(p)), busy, 'danger')] : null,
+      unavailable(item('Retire…', busy ? 'Available once the turn in progress finishes' : 'Ends this worker for good; history is kept', () => openRetire(p)), busy, 'danger'), del] : null,
     note);
   document.body.append(menu);
   const r = btn.getBoundingClientRect(), w = menu.offsetWidth, hgt = menu.offsetHeight;
@@ -1375,6 +1385,26 @@ function openRetire(p) {
         el('li', {}, 'An idle session is closed; its home folder is kept.'),
         el('li', {}, 'This is refused while they are working or have open tickets, review checks, decisions or undelivered notices. Reassign or finish those first.'))],
     onSubmit: () => tool('staff_retire', { handle: p.handle }) });
+}
+
+/**
+ * T-237 / D-118: delete a retired worker's records (staff_delete). The person types the handle; Delete stays disabled until it
+ * matches, and the server checks it again with every other guard. Cancel has focus.
+ */
+function openDelete(p) {
+  const who = p.display || p.name || p.handle;
+  const typed = el('input', { id: 'delete-confirm', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'delete-hint' });
+  let check = () => {};
+  const dialog = menuDialog(p, { cls: 'delete', title: `Delete ${who}?`, submit: 'Delete for good', danger: true, busy: on => { typed.readOnly = on; if (!on) check(); },
+    body: [el('p', {}, `This removes @${p.handle}'s records and cannot be undone.`),
+      el('ul', {}, el('li', {}, 'Deleted: their sessions and transcripts, session folders, seats, notices, subscriptions and notes.'),
+        el('li', {}, 'Kept: their messages, tickets, reviews, landings and cost, shown as "Deleted worker".'),
+        el('li', {}, `@${p.handle} is never given to anyone else. Text that mentions it is not changed.`)),
+      el('label', { for: 'delete-confirm', id: 'delete-hint' }, `Type ${p.handle} to confirm`), typed],
+    onSubmit: () => tool('staff_delete', { handle: p.handle, confirm: typed.value }) });
+  const go = dialog.querySelector('button[type=submit]');
+  check = () => { go.disabled = typed.value.trim().replace(/^@/, '').toLowerCase() !== p.handle; };
+  typed.addEventListener('input', check); check();
 }
 document.addEventListener('click', () => { if (menuFor) closeMenu(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && menuFor) closeMenu(); });
@@ -1492,7 +1522,7 @@ function chatPane(convId, send, draftKey, onConv) {
     snapshot = next;
     const imageContext = { conversation: c.id, messages: c.messages, total: c.total_messages, scope: msgs, focusFallback: box, signal: contextReadAbort.signal };
     msgs.replaceChildren(...c.messages.map(m => el('div', { class: 'msg' + (m.author === '@' + S.me ? ' mine' : '') },
-      el('div', { class: 'who' }, el('a', { href: hrefFor(m.author) }, m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, richText(m.body, c.ticket_refs, imageContext, m.id)))));
+      el('div', { class: 'who' }, personLink(m.author), el('span', { class: 'when' }, when(m.at))), el('div', { class: 'text' }, richText(m.body, c.ticket_refs, imageContext, m.id)))));
     if (atBottom) msgs.scrollTop = msgs.scrollHeight;
   }
   async function submit() {

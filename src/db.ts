@@ -285,6 +285,10 @@ CREATE TABLE IF NOT EXISTS vault (
   bytes INTEGER NOT NULL DEFAULT 0, staff_id INTEGER NOT NULL, session_id INTEGER, ticket_id INTEGER, created_at TEXT NOT NULL
 );
 -- T-141 / D-66: optional structured rounds. Legacy events/chats remain untouched.
+-- T-237 / D-118: handles of deleted workers. Never reissued, so old "@handle" text never points at someone new.
+CREATE TABLE IF NOT EXISTS reserved_handles (
+  handle TEXT PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), reserved_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS review_rounds (
   request_event_id INTEGER PRIMARY KEY REFERENCES events(id),
   ticket_id INTEGER NOT NULL REFERENCES tickets(id), round INTEGER NOT NULL,
@@ -352,6 +356,7 @@ export class DB {
         this.ensureColumn('staff', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('staff', 'broadcast_wake', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('staff', 'admin_retired_at', 'TEXT'); // explicit retirement never revives automatically
+        this.ensureColumn('staff', 'deleted_at', 'TEXT'); // T-237: the row is the worker's tombstone ("Deleted worker"); its old handle is in reserved_handles
         this.ensureColumn('staff', 'start_error', 'TEXT');      // T-222: why the host last failed to start this agent; cleared by the next start
         this.ensureColumn('staff', 'start_error_at', 'TEXT');
         this.ensureColumn('sessions', 'model', 'TEXT');
