@@ -954,11 +954,11 @@ export class Harness {
   }
 
   /** Host side: collect a staff member's undelivered notices and mark them delivered and read. */
-  takeNotices(staffId: number, claimSession?: number): { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number }[] {
+  takeNotices(staffId: number, claimSession?: number): { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number; actor_id: number | null }[] {
     return this.db.tx(() => {
       const pending = 'n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL';
       const ordinary = 'NOT EXISTS (SELECT 1 FROM events e WHERE e.id=n.event_id AND e.type=?)';
-      const rows = this.db.all<any>(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id FROM notices n JOIN events e ON e.id=n.event_id
+      const rows = this.db.all<any>(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id, e.actor_id FROM notices n JOIN events e ON e.id=n.event_id
         WHERE ${pending} AND e.type<>? ORDER BY n.urgent DESC, n.id`, staffId, BROADCAST_TYPE);
       if (claimSession != null)
         this.db.run(`UPDATE notices AS n SET claimed_session=? WHERE ${pending} AND ${ordinary}`, claimSession, staffId, BROADCAST_TYPE);

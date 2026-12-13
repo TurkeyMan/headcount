@@ -284,6 +284,20 @@ export class Host {
   private deliveries = new Map<number, Set<Promise<void>>>();
   private entryAttempts = new Map<number, symbol>();
   private background = new Set<Promise<unknown>>();
+  private startFailures = new Map<number, string>();
+  /** A notice someone aimed at this agent (T-221): a post in a two-person chat it is in, or an @mention by a human
+   *  or manager (as Harness.post revives retired workers: a plain agent's mention must not start a paid session). */
+  private addressed(staffId: number, n: { type: string; entity_type: string; entity_id: number; body: string; actor_id: number | null }) {
+    if (!['message.posted', 'message.mentioned', 'conversation.opened'].includes(n.type) || n.entity_type !== 'conversation') return false;
+    const members = this.h.db.all<{ staff_id: number }>('SELECT staff_id FROM conversation_members WHERE conversation_id=?', n.entity_id);
+    if (n.type !== 'message.mentioned' && members.length === 2 && members.some(m => m.staff_id === staffId)) return true;
+    const author = n.actor_id ? this.h.staff(n.actor_id) : undefined;
+    if (!author || !this.h.canManage(author)) return false;
+    if (n.type === 'message.mentioned') return true;
+    // A post's notice reads `@author in C-n "title": text`: look for the mention in the text only.
+    const text = n.type === 'message.posted' ? n.body.slice(n.body.indexOf('": ') + 3) : '';
+    return new RegExp(`@${this.h.staff(staffId).handle}(?![a-z0-9_-])`).test(text);
+  }
   private get records() { return recordsFor(this.h.context); }
   private claudeQuery = query;   // SDK boundary, replaceable by model-free event-stream fixtures
 
@@ -437,13 +451,21 @@ export class Host {
       try {
         this.h.db.tx(() => {
           const notices = this.h.takeNotices(p.staff_id);
-          if (!live && !standing) return;
+          // T-221: a direct message or @mention starts any agent, worker-pool agents and agents whose last session
+          // failed included. Other notices (ticket and group traffic) still do not revive a worker with no session.
+          if (!live && !standing && !notices.some(n => this.addressed(p.staff_id, n))) return;
           const text = deliveryText(notices, false, live?.id);
           if (text) this.h.queuePrompt(p.staff_id, text + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
         });
+        this.startFailures.delete(p.staff_id);
       } catch (error) {
         // The transaction rolls back notice delivery. Other agents and usage refresh keep running.
         if (!(error instanceof RoleAccountUnavailableError)) throw error;
+        // T-221/T-222: never silent. Log once per distinct reason; the notices stay pending for the next try.
+        if (this.startFailures.get(p.staff_id) !== error.message) {
+          this.startFailures.set(p.staff_id, error.message);
+          this.opts.log(`[host] cannot start @${this.h.staff(p.staff_id).handle}: ${error.message}`);
+        }
       }
     }
     this.routeBroadcasts();
