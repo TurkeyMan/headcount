@@ -8,7 +8,7 @@ import {createHash} from 'node:crypto';
 assert.ok(process.argv.includes('--permitted-browser-run'));
 const out=resolve(process.argv.find(arg=>arg.startsWith('--output='))?.slice(9)||'../t252-browser-proof');await mkdir(out,{recursive:true});
 const report={source:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),hashes:{},checks:[],errors:[],scope:'T252 ordinary /c/id app, owned synthetic homes, existing record-only project actions. No Host, provider, live companies, registry changes or V787.'};
-for(const file of ['src/web/index.html','src/web/shell.js','src/web/shell.css','src/web/projects.js','src/web.ts','src/project-summary.ts','test/fixtures/projects-normal.ts','test/browser/projects-normal.mjs'])report.hashes[file]=createHash('sha256').update(await readFile(file)).digest('hex');
+for(const file of ['src/web/index.html','src/web/shell.js','src/web/shell.css','src/web/projects.js','src/web/projects.css','src/web.ts','src/project-summary.ts','test/fixtures/projects-normal.ts','test/browser/projects-normal.mjs'])report.hashes[file]=createHash('sha256').update(await readFile(file)).digest('hex');
 const save=()=>writeFile(resolve(out,'report.json'),JSON.stringify(report,null,2));
 const absent=pid=>{try{process.kill(pid,0);return false;}catch{return true;}};
 let fixture,server,browser,page,width,stdout='',stderr='',child,childExit;
