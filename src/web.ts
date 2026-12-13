@@ -263,6 +263,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
 
   // Each key ("METHOD /api/path/:param") names the route in the secondary action table (web-companies.ts).
   const routes: [key: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
+    ['GET /api/company-guidance', /^\/api\/company-guidance$/, () => {
+      if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can read company startup guidance');
+      const guidance = h.startupGuidance();
+      return { exists: !!guidance, company: guidance ? { name: guidance.company_name, text: guidance.company_text } : null, can_edit: true };
+    }],
     ['GET /api/staff/:handle/activity', /^\/api\/staff\/([\w-]+)\/activity$/, (m, _b, url) => activityPage(m[1], url.searchParams.get('before'))],
     ['GET /api/settings', /^\/api\/settings$/, () => settingsView({ home: h.context.home, host: hostSettings?.(), port: boundPort(),
       portSource: opts.portSource ?? (opts.port === undefined ? 'startWeb default' : 'startWeb port argument'), me: h.staff(meId).handle })],
@@ -416,6 +421,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'knowledge-base.mjs'), 'utf8'), 'text/javascript');
       // Explicit no-build asset allowlist; never use a request path as a filesystem path.
       const assets: Record<string, [string, string]> = {
+        '/assets/company-guidance.js': ['company-guidance.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.js': ['member-activity.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],
         '/assets/octicons.js': ['octicons.js', 'text/javascript; charset=utf-8'],
