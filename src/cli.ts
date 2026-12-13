@@ -70,6 +70,8 @@ function kv(pairs: string[]): Record<string, unknown> {
 
 function init() {
   if (h.positions().length) throw new HarnessError('Already initialised.');
+  const currentConfig: unknown = existsSync(CONFIG) ? JSON.parse(readFileSync(CONFIG, 'utf8')) : {};
+  if (!currentConfig || typeof currentConfig !== 'object' || Array.isArray(currentConfig)) throw new HarnessError('config.json must contain an object');
   const hasCompanyName = argv.includes('--company-name');
   const companyDisplayName = flag('company-name');
   if (hasCompanyName && companyDisplayName === undefined) throw new HarnessError('--company-name requires a display name');
@@ -112,7 +114,7 @@ function init() {
     { kind: 'scope', text: 'Reproduce the failure' }, { kind: 'scope', text: 'Identify root cause' },
     { kind: 'check', text: 'Fix verified against the reproduction' }, { kind: 'check', text: 'Regression test added' },
     { kind: 'check', text: 'Root cause stated in the result; a reusable lesson added to the KB if it could bite again' } ] });
-  writeFileSync(CONFIG, JSON.stringify({ me: handle }, null, 2));
+  writeFileSync(CONFIG, JSON.stringify({ ...currentConfig, me: handle }, null, 2));
   console.log(`Initialised in ${h.context.home}. You are @${handle}.\n\n${h.orgChart()}\n\nNext: start the host with \`harness daemon\`, then e.g. \`harness say @morgan "..."\`.`);
 }
 
@@ -155,9 +157,8 @@ async function main() {
       const companyConfig = flag('companies');
       if (companyConfig && cmd === 'daemon') throw new HarnessError('Company databases need a web listener');
       // T-219: Headcount (this database) plus any registered company databases, each verified against its own company record.
-      // Without --companies, Headcount alone once it has a record; before registration the legacy app is unchanged.
-      const companies = cmd === 'daemon' ? undefined : (await import('./web-companies.ts')).openWebCompanies(
-        h, h.staff(me()).handle, companyConfig ? JSON.parse(readFileSync(resolve(companyConfig), 'utf8')) : undefined);
+      const companies = cmd === 'daemon' ? undefined : (await import('./web-companies.ts')).openStartupWebCompanies(
+        h, h.staff(me()).handle, companyConfig);
       let host: import('./host.ts').Host | undefined;
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;

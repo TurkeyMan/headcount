@@ -244,6 +244,8 @@ const AWARENESS_TYPES = [...QUIET_TYPES, ...LAZY_TYPES, BROADCAST_TYPE];
 /** The prompt a session resumes on after a "Pause now" stopped it mid-turn (T-43, C-26). */
 export const PAUSE_RESUME = 'You were paused mid-turn and have now been resumed. Your last turn was stopped part-way, possibly in the middle of a tool call: check the state of anything you were changing, then carry on.';
 export const QUIET_BATCH = 8;
+/** T-221: at most this many notices not addressed to a reviving worker go in its first prompt; older ones wait unread in its inbox. */
+export const REVIVAL_TAIL = 20;
 /** D-4: temporary workers and reviewers idle this long are ended by the host (T-36). */
 export const IDLE_SWEEP_MS = 24 * 3_600_000;
 
@@ -285,9 +287,18 @@ export class Host {
   private entryAttempts = new Map<number, symbol>();
   private background = new Set<Promise<unknown>>();
   private startFailures = new Map<number, string>();
-  /** A notice someone aimed at this agent (T-221): a post in a two-person chat it is in, or an @mention by a human
-   *  or manager (as Harness.post revives retired workers: a plain agent's mention must not start a paid session). */
+  /** T-221: per agent with no live session, the newest pending notice already found not to start it. Its backlog stays
+   *  pending (never acknowledged without a session) and is not re-examined until a newer notice arrives. */
+  private parked = new Map<number, number>();
+  /** A notice someone aimed at this agent (T-221): a post in a two-person chat it is in, an @mention by a human or
+   *  manager (as Harness.post revives retired workers: a plain agent's mention must not start a paid session), a decision
+   *  it is asked to make, or the answer to a decision or assistance request it asked. */
   private addressed(staffId: number, n: { type: string; entity_type: string; entity_id: number; body: string; actor_id: number | null }) {
+    // Subscribers to the actor or the event type get these notices too: only the decider / asker is addressed.
+    if (/^(decision|assistance)\.(requested|answered)$/.test(n.type)) {
+      const r = n.entity_type === 'request' ? this.h.db.get<{ asker_id: number; to_id: number }>('SELECT asker_id, to_id FROM requests WHERE id=?', n.entity_id) : undefined;
+      return !!r && (n.type.endsWith('.requested') ? r.to_id : r.asker_id) === staffId;
+    }
     if (!['message.posted', 'message.mentioned', 'conversation.opened'].includes(n.type) || n.entity_type !== 'conversation') return false;
     const members = this.h.db.all<{ staff_id: number }>('SELECT staff_id FROM conversation_members WHERE conversation_id=?', n.entity_id);
     if (n.type !== 'message.mentioned' && members.length === 2 && members.some(m => m.staff_id === staffId)) return true;
@@ -397,6 +408,19 @@ export class Host {
     return this.stopTask;
   }
 
+  /** T-221/T-222: an agent the host cannot start is never silent. Logged once per distinct reason, and recorded on the staff
+   *  row for the agent page; the row is written only when the reason differs from the recorded one (a stuck agent does not
+   *  rewrite it every tick). Called after the failed transaction rolled back, so a failed write here cannot undo the rollback
+   *  that keeps the notices pending. queuePrompt clears the record on the next start, from whichever path. */
+  private reportStartFailure(staffId: number, reason: string) {
+    if (this.startFailures.get(staffId) !== reason) {
+      this.startFailures.set(staffId, reason);
+      this.opts.log(`[host] cannot start @${this.h.staff(staffId).handle}: ${reason}`);
+    }
+    try { this.h.recordStartFailure(staffId, reason); }
+    catch (e) { this.opts.log(`[host] could not record why @${this.h.staff(staffId).handle} cannot start: ${e}`); }
+  }
+
   /** One scheduling pass: launch queued sessions, turn pending notices into wake-ups or mid-turn messages, keep usage readings fresh. */
   tick() {
     if (this.stopping) return;
@@ -417,8 +441,8 @@ export class Host {
     // Lazy event types and recipient-specific lazyFor records never wake or count towards a quiet batch.
     const sqlList = (ts: string[]) => ts.map(t => `'${t}'`).join(',');
     const quiet = sqlList(QUIET_TYPES), lazy = awarenessNoticeSql(), awareness = awarenessNoticeSql(QUIET_TYPES);
-    const pending = this.h.db.all<{ staff_id: number; newest: string | null; urgent: number; loud: number; batch: number }>(
-      `SELECT n.staff_id, MAX(CASE WHEN NOT ${lazy} THEN n.created_at END) AS newest, MAX(n.urgent) AS urgent,
+    const pending = this.h.db.all<{ staff_id: number; last: number; newest: string | null; urgent: number; loud: number; batch: number }>(
+      `SELECT n.staff_id, MAX(n.id) AS last, MAX(CASE WHEN NOT ${lazy} THEN n.created_at END) AS newest, MAX(n.urgent) AS urgent,
               SUM(NOT ${awareness}) AS loud, SUM(e.type IN (${quiet}) AND NOT ${lazy}) AS batch
          FROM notices n JOIN staff s ON s.id=n.staff_id JOIN events e ON e.id=n.event_id
         WHERE n.delivered_at IS NULL AND n.claimed_session IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`, BROADCAST_TYPE);
@@ -446,26 +470,40 @@ export class Host {
         void delivery.catch(e => this.opts.log(`[host] delivery failed: ${e}`));
         continue;
       }
-      const standing = this.h.seatsOf(p.staff_id).some(x => x.kind === 'standing');
+      // T-221: a direct message, an @mention or a decision starts any agent, worker-pool agents and agents whose last
+      // session failed included. Other notices (ticket and group traffic) do not revive a worker with no session; they
+      // stay pending, unacknowledged, and go out with its next start. Decided before anything is taken.
+      const reviving = !live && !this.h.seatsOf(p.staff_id).some(x => x.kind === 'standing');
+      if (reviving) {
+        if (this.parked.get(p.staff_id) === p.last) continue;
+        if (!this.h.peekNotices(p.staff_id).some(n => this.addressed(p.staff_id, n))) { this.parked.set(p.staff_id, p.last); continue; }
+        this.parked.delete(p.staff_id);
+      }
       // Atomic idle wake-up: notice acknowledgement cannot outlive its queued prompt.
       try {
         this.h.db.tx(() => {
-          const notices = this.h.takeNotices(p.staff_id);
-          // T-221: a direct message or @mention starts any agent, worker-pool agents and agents whose last session
-          // failed included. Other notices (ticket and group traffic) still do not revive a worker with no session.
-          if (!live && !standing && !notices.some(n => this.addressed(p.staff_id, n))) return;
+          let notices = this.h.takeNotices(p.staff_id);   // may include rows that arrived since the peek: harmless, not re-decided
+          let more = '';
+          if (reviving) {
+            // A worker parked for days must not wake on a huge prompt: what is addressed to it in full, plus the newest
+            // REVIVAL_TAIL others. The rest are taken by this start but left unread in its inbox, and the prompt says so.
+            const others = notices.filter(n => !this.addressed(p.staff_id, n));
+            const older = new Set(others.sort((a, b) => a.id - b.id).slice(0, Math.max(0, others.length - REVIVAL_TAIL)).map(n => n.id));
+            if (older.size) {
+              notices = notices.filter(n => !older.has(n.id));
+              for (const id of older) this.h.db.run('UPDATE notices SET read_at=NULL WHERE id=?', id);
+              more = `\n\n[${older.size} older notice${older.size === 1 ? '' : 's'} from while you had no session are unread in your inbox; read them with inbox only if they bear on your work.]`;
+            }
+          }
           const text = deliveryText(notices, false, live?.id);
-          if (text) this.h.queuePrompt(p.staff_id, text + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
+          if (text) this.h.queuePrompt(p.staff_id, text + more + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
         });
         this.startFailures.delete(p.staff_id);
       } catch (error) {
         // The transaction rolls back notice delivery. Other agents and usage refresh keep running.
         if (!(error instanceof RoleAccountUnavailableError)) throw error;
         // T-221/T-222: never silent. Log once per distinct reason; the notices stay pending for the next try.
-        if (this.startFailures.get(p.staff_id) !== error.message) {
-          this.startFailures.set(p.staff_id, error.message);
-          this.opts.log(`[host] cannot start @${this.h.staff(p.staff_id).handle}: ${error.message}`);
-        }
+        this.reportStartFailure(p.staff_id, error.message);
       }
     }
     this.routeBroadcasts();
@@ -1002,6 +1040,7 @@ export class Host {
         // Account selection fails before inserting a successor. The failed row retains its prepared input.
         if (!(error instanceof RoleAccountUnavailableError)) throw error;
         this.opts.log(`${tag} could not queue a successor: ${error.message}`);
+        this.reportStartFailure(me.id, error.message);
       }
     };
     try {

@@ -1,3 +1,4 @@
+import {mountPanelResizer} from './panel-resizer.js';
 /** Presentation only. Renderers own requests, drafts and company authorization. */
 export function createShell({ root, onNavigate = () => {} }) {
   const make = (tag, className, text) => {
@@ -33,6 +34,14 @@ export function createShell({ root, onNavigate = () => {} }) {
   const backdrop = make('button', 'drawer-backdrop'); backdrop.type = 'button';
   backdrop.tabIndex = -1; backdrop.setAttribute('aria-label', 'Close sidebar');
   app.append(rail, sidebar, work, backdrop); root.append(app);
+  const media = matchMedia('(max-width: 760px)');
+  const widthHandle=make('div','panel-resizer sidebar-resizer');
+  widthHandle.setAttribute('aria-label','People sidebar width');widthHandle.setAttribute('aria-controls','side');sidebar.append(widthHandle);
+  let peopleWidth=null;
+  const sidebarResize=mountPanelResizer({handle:widthHandle,container:app,
+    bounds:()=>{const max=Math.max(0,Math.min(560,app.clientWidth-(media.matches?56:420)));return {min:Math.min(240,max),max};},
+    read:()=>peopleWidth??(app.clientWidth<=1024?280:320),
+    write:value=>{peopleWidth=value;app.style.setProperty('--people-sidebar-width',value+'px');}});
   const entries = [
     ['team', 'People', 'Messages'], ['conversations', 'Chats', 'Conversations'],
     ['decisions', 'Attention', 'Attention'], ['tickets', 'Tickets', 'Tickets'], ['kb', 'Find', 'Find'],
@@ -76,7 +85,6 @@ export function createShell({ root, onNavigate = () => {} }) {
     });
     rail.append(link); links.set(view, { link, count });
   }
-  const media = matchMedia('(max-width: 760px)');
   let current = 'team', disposed = false, contextVisible = true;
   const hasContent = node => {
     if (!node || node.isConnected === false || node.hidden || node.inert || node.getAttribute?.('aria-hidden') === 'true') return false;
@@ -89,6 +97,9 @@ export function createShell({ root, onNavigate = () => {} }) {
     const visible = current !== 'roles' || hasContent(companyHost) || hasContent(projectHost) || hasContent(sidebars.get(current));
     const moveFocus = !visible && (sidebar.contains(document.activeElement) || document.activeElement === toggle);
     contextVisible = visible;
+    app.classList.toggle('people-sidebar',current==='team');
+    if(current!=='team'&&document.activeElement===widthHandle){titleNode.tabIndex=-1;titleNode.focus({preventScroll:true});}
+    sidebarResize.setEnabled(visible&&current==='team');
     app.classList.toggle('no-context-sidebar', !visible); sidebar.hidden = !visible; toggle.hidden = !visible;
     if (!visible) closeDrawer(false);
     sidebar.inert = !visible || (media.matches && !app.classList.contains('drawer-open'));
@@ -172,6 +183,7 @@ export function createShell({ root, onNavigate = () => {} }) {
     },
     dispose() {
       disposed = true; document.removeEventListener('keydown', keydown);
+      sidebarResize.dispose();
       contentObserver?.disconnect();
       media.removeEventListener('change', syncMedia); app.remove();
     },

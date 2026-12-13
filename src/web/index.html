@@ -116,6 +116,7 @@ dialog.rename h2 { margin-top: 0; }
 .decision .opt { display: flex; gap: 6px; align-items: baseline; } .decision .refs { margin-top: 6px; font-size: 12px; color: var(--muted); }
 .decision .side { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 14px; } .side-msgs { max-height: 260px; overflow: auto; } .side-msgs .msg { margin: 6px 0; }
 .askbar a { display: block; padding: 8px 24px; background: var(--warn); color: #fff; } .askbar a:hover { text-decoration: none; }
+.askbar.startbar { padding: 8px 24px; background: #b3261e; color: #fff; } .askbar.startbar .muted { color: #fff; opacity: .8; } .askbar.startbar[hidden] { display: none; }
 .decision .head { margin-bottom: 4px; } .decision .part { margin: 10px 0; }
 .decision .part .lab { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; margin-bottom: 1px; }
 .decision .opts { display: grid; gap: 6px; margin-bottom: 10px; }
@@ -265,6 +266,7 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 <link rel="stylesheet" href="/assets/personal-conversations.css">
 <link rel="stylesheet" href="/assets/message-panes.css">
 <link rel="stylesheet" href="/assets/tickets.css">
+<link rel="stylesheet" href="/assets/ticket-filters.css">
 <link rel="stylesheet" href="/assets/member-activity.css">
 </head>
 <body>
@@ -280,6 +282,7 @@ import { mountProjects } from "/assets/projects.js";
 import { createCompanyBinding } from "/assets/company-binding.js";
 import { createTicketsView } from "/assets/tickets.js";
 import { createShell } from "/assets/shell.js";
+import { mountPanelResizer } from "/assets/panel-resizer.js";
 import { createAttentionBinding } from "/assets/attention-binding.js";
 import { installPersonalConversations } from "/assets/personal-conversations.js";
 import { installMessageWorkspace } from "/assets/message-workspace.js";
@@ -648,6 +651,31 @@ const shell = createShell({ root: document.body, onNavigate: ({destination}) => 
 } });
 let messageWorkspace,companyBinding,managementApplication,managementOutcomeHost;
 let memberPresentation;
+let workerActivityFraction=.44;
+/** T-222: the open agent page's "cannot start" banner. Always mounted (hidden when there is no failure) so each state poll can
+ *  show, change or clear the reason in place, without rebuilding the page, its chat draft or focus. */
+let memberStartbar = null;
+function paintStartbar(bar, name, e) {
+  const signature = JSON.stringify(e ? [e.reason, e.at] : null);
+  if (bar.dataset.sig === signature) return;
+  bar.dataset.sig = signature;
+  bar.hidden = !e;
+  bar.replaceChildren(...(e ? [el('strong', {}, `The host cannot start ${name}: `), e.reason, e.at ? el('span', { class: 'muted', title: new Date(e.at).toLocaleString() }, ' · ' + ago(e.at)) : null].filter(Boolean) : []));
+}
+function mountStartbar(handle, name, e, isCurrent) {
+  const node = el('div', { class: 'askbar startbar', role: 'status', 'data-startbar': handle });
+  paintStartbar(node, name, e);
+  memberStartbar = { handle, name, node, isCurrent };
+  return node;
+}
+/** After each state poll: update the banner of the agent page still on screen; a page navigated away from is dropped. */
+function syncStartbar() {
+  const m = memberStartbar;
+  if (!m) return;
+  if (!m.node.isConnected || !m.isCurrent()) { memberStartbar = null; return; }
+  const p = S.staff.find(x => x.handle === m.handle);
+  if (p) paintStartbar(m.node, m.name, p.start_error || null);
+}
 let injectedContext, contextEpoch=0, routeEpoch=0, contextReadAbort=new AbortController();
 let personalIndexHost, attentionIndex, attentionHost;
 let ticketView, ticketSidebar, ticketDetail;
@@ -718,7 +746,7 @@ function configureAttentionIndex(options) {
 /** Synchronous presentation invalidation. Origin draft/outcome stores are never cleared. */
 function setInjectedContext(next) {
   if(next!=null&&(typeof next.id!=='string'||!next.id))throw new Error('Valid explicit company required');
-  invalidateKb();
+  invalidateKb();invalidateTicketFilters();
   memberPresentation?.dispose();memberPresentation=null;
   document.body.classList.remove('member-landing');
   injectedContext=null;contextEpoch++;routeEpoch++;contextReadAbort.abort();contextReadAbort=new AbortController();clearInterval(viewTimer);
@@ -1037,14 +1065,15 @@ function personDetailContent(p) {
     pair('State',(STATE_LABEL[p.state] || p.state) + ' · ' + (STATE_HELP[p.state] || 'Status not reported')),
     pair('Model',p.model?.name ? p.model.name + (p.model.source === 'default' ? ' (default for next session)' : '') : 'Not reported'),
     pair('Task',p.ticket ? el('a',{href:'#/tickets/'+p.ticket},[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')) : 'No current task'),
-    pair('Last active',p.since ? ago(p.since) : 'Unknown'),pair('Waiting',waitSummary(p) || 'No recorded wait'));
+    pair('Last active',p.since ? ago(p.since) : 'Unknown'),pair('Waiting',waitSummary(p) || 'No recorded wait'),
+    p.start_error ? pair('Cannot start',startLine(p.start_error)) : []);
 }
 function refreshPersonDetails() {
   if (!personDetails) return;
   const p = S.staff.find(p=>p.handle === personDetails.handle);
   if (!p) { personDetails.dialog.close(); return; }
   // Content only: polling never replaces the focused Close button.
-  const signature=JSON.stringify([p.name,p.display,p.positions,p.state,p.model,p.ticket,p.ticket_label,p.ticket_title,ago(p.since),p.waiting,p.rest]);
+  const signature=JSON.stringify([p.name,p.display,p.positions,p.state,p.model,p.ticket,p.ticket_label,p.ticket_title,ago(p.since),p.waiting,p.rest,p.start_error]);
   if (personDetails.signature===signature) return;
   personDetails.signature=signature;
   const active=personDetails.content.contains(document.activeElement) ? document.activeElement : null;
@@ -1187,9 +1216,11 @@ function modelIcon(model, state) {
  *  hovering it (or clicking, on touch) opens a card on <body>, like the ⋯ menu, so the sidebar's re-render does not drop it. */
 const WAIT_WHY = { decision: 'to decide', assistance: 'to help with', review: 'reviewing', signoff: 'to sign off', worker: 'working on', question: 'to reply in' };
 /** T-56: the agent's own rest note (`staff[].rest`, only while fresh) also earns the icon; derived waits stay the source of truth. */
-const waits = p => (p.waiting || []).length > 0 || !!p.rest;
+const waits = p => (p.waiting || []).length > 0 || !!p.rest || !!p.start_error;
+/** T-222: the host could not start this agent (staff[].start_error): the reason, until a session starts. */
+const startLine = e => e.reason + (e.at ? ` (${ago(e.at)})` : '');
 const restLine = r => `${r.category}${r.on ? ' on ' + r.on : ''}${r.reason ? ': ' + r.reason : ''}`;
-const waitSummary = p => [(p.waiting || []).length ? 'Waiting on ' + p.waiting.map(w => `${w.who} ${WAIT_WHY[w.why]} ${w.ref}`).join('; ') : '', p.rest ? 'Says: ' + restLine(p.rest) : ''].filter(Boolean).join(' · ');
+const waitSummary = p => [(p.waiting || []).length ? 'Waiting on ' + p.waiting.map(w => `${w.who} ${WAIT_WHY[w.why]} ${w.ref}`).join('; ') : '', p.rest ? 'Says: ' + restLine(p.rest) : '', p.start_error ? 'Cannot start: ' + startLine(p.start_error) : ''].filter(Boolean).join(' · ');
 let waitFor = null, waitHide = 0;
 function waitIcon(p, left) {
   const open = e => { e.preventDefault(); e.stopPropagation(); openWait(p.handle, e.currentTarget); };
@@ -1202,6 +1233,8 @@ function waitCard(p) {
   const href = w => w.why === 'decision' || w.why === 'assistance' ? (w.chat ? hrefFor(w.chat) : '#/decisions') : hrefFor(w.ref);
   const r = p.rest, waiting = p.waiting || [];
   return [el('div', { class: 'head' }, waiting.length ? `@${p.handle} is waiting on` : `@${p.handle} stopped`),
+    p.start_error ? el('div', { class: 'rest blocked', title: 'Recorded by the host' + (p.start_error.at ? ' ' + new Date(p.start_error.at).toLocaleString() : '') },
+      el('span', { class: 'cat' }, 'Cannot start'), el('div', { class: 'muted' }, p.start_error.reason)) : null,
     r ? el('div', { class: 'rest' + (r.category === 'blocked' ? ' blocked' : ''), title: 'Their own note, recorded ' + new Date(r.at).toLocaleString() },
       el('span', { class: 'muted' }, 'Says: '), el('span', { class: 'cat' }, r.category), r.on ? [' on ', el('a', { href: hrefFor(r.on) }, r.on)] : null,
       r.reason ? el('div', { class: 'muted' }, r.reason) : null) : null,
@@ -1315,17 +1348,20 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && menuFor) c
 addEventListener('hashchange', closeMenu);
 addEventListener('resize', closeMenu);
 document.getElementById('side')?.addEventListener('scroll', closeMenu);
-async function refresh() { if(injectedContext===null)return;const state=await api('state');S=state;renderSide(); }
+async function refresh() { if(injectedContext===null)return;const state=await api('state');S=state;renderSide();syncStartbar(); }
 
 async function route() {
   const epoch=contextEpoch,sequence=++routeEpoch;
   for(const dialog of document.querySelectorAll('dialog.pr-chooser[open]'))dialog.close();
-  invalidateKb();
+  invalidateKb();invalidateTicketFilters();
   const kbRenderEpoch=kbEpoch;
   if(injectedContext===null)return;
   if (modelDialog && location.hash !== modelDialogHash) modelDialog.close();
-  const [nextSection,nextHandle,nextTab]=parts();
+  let [nextSection,nextHandle,nextTab]=parts();
   const nextMember=S.staff.find(s=>s.handle===nextHandle);
+  if(nextSection==='team'&&nextMember?.kind==='agent'&&nextTab==='chat'){
+    nextTab='activity';history.replaceState(history.state,'',`#/team/${encodeURIComponent(nextHandle)}/activity`);
+  }
   if(nextSection==='team'&&(['activity','chat','context'].includes(nextTab)||nextMember?.kind==='agent'&&['session','settings'].includes(nextTab)))local.set('member-tab',nextTab);
   if(!messageWorkspace&&memberPresentation?.handle===nextHandle&&nextSection==='team'&&['activity','chat'].includes(nextTab)&&memberPresentation.isCurrent()){
     renderSide();memberPresentation.show(nextTab);return;
@@ -1572,10 +1608,14 @@ async function viewStaff(handle, tab) {
   const viewEpoch=contextEpoch,contextSignal=contextReadAbort.signal;
   const asked = location.hash, d = await api('staff/' + handle), agent = d.kind === 'agent';
   if (location.hash !== asked || viewEpoch!==contextEpoch) return;
-  const tabs = [...(messageWorkspace?[]:[['activity','Activity']]),['chat', 'Chat'], ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
+  if(agent&&tab==='chat'){
+    tab='activity';history.replaceState(history.state,'',`#/team/${encodeURIComponent(handle)}/activity`);
+  }
+  const tabs = [...(messageWorkspace?[]:[['activity','Activity']]),...(agent?[]:[['chat', 'Chat']]), ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
   // A tab picked explicitly is remembered; opening a member without one shows the remembered tab if this member has it.
   const has = k => tabs.some(([t]) => t === k);
   if (tab && has(tab)) local.set('member-tab', tab); else if (!tab) tab = local.get('member-tab');
+  if(agent&&tab==='chat'){tab='activity';local.set('member-tab',tab);}
   if (!has(tab)) tab = messageWorkspace?'chat':'activity';
   document.body.classList.toggle('member-landing',tab==='activity'||tab==='chat');
   // T-37: the URL names the tab shown, so reload and Back/Forward come back to it (replaces the entry: no extra Back step)
@@ -1593,17 +1633,28 @@ async function viewStaff(handle, tab) {
     return viewEpoch===contextEpoch&&body.isConnected&&(origin===location.hash||['activity','chat'].includes(tab)&&section==='team'&&member===handle&&['activity','chat'].includes(mode));
   };
   const asking = (d.asking || []).filter(r => r.status === 'open');
-  main.replaceChildren(...[top, asking.length ? el('div', { class: 'askbar' }, asking.map(r => el('a', { href: '#/decisions' }, el('strong', {}, `${d.display || d.name} is waiting on ${r.to === '@' + S.me ? 'your' : r.to + "'s"} decision: `), r.question, ' ', el('u', {}, 'Open ' + r.id)))) : null, body].filter(Boolean));
+  main.replaceChildren(...[top, asking.length ? el('div', { class: 'askbar' }, asking.map(r => el('a', { href: '#/decisions' }, el('strong', {}, `${d.display || d.name} is waiting on ${r.to === '@' + S.me ? 'your' : r.to + "'s"} decision: `), r.question, ' ', el('u', {}, 'Open ' + r.id)))) : null,
+    // T-222: the host could not start this agent; kept current from each state poll (syncStartbar) until a session starts
+    agent ? mountStartbar(handle, d.display || d.name, d.start_error, isCurrent) : null, body].filter(Boolean));
 
   if (tab === 'chat' || tab === 'activity') {
     body.className = 'body flush';
     const activityHost=el('div',{class:'member-activity-host'}),chatHost=el('div',{class:'member-chat-host'});
-    body.append(activityHost,chatHost);
+    const divider=el('div',{class:'panel-resizer activity-resizer','aria-label':'Activity height','aria-controls':'worker-activity-panel'});
+    let splitResize;
+    if(agent){
+      body.classList.add('resizable-worker');activityHost.id='worker-activity-panel';
+      body.append(activityHost,divider,chatHost);
+      splitResize=mountPanelResizer({handle:divider,container:body,orientation:'horizontal',
+        bounds:()=>{const available=Math.max(0,body.clientHeight-divider.offsetHeight);return {min:Math.min(180,available*.4),max:Math.max(0,available-Math.min(220,available*.6))};},
+        read:()=>Math.max(0,body.clientHeight-divider.offsetHeight)*workerActivityFraction,
+        write:value=>{const available=Math.max(0,body.clientHeight-divider.offsetHeight);activityHost.style.flexBasis=value+'px';if(available)workerActivityFraction=value/available;}});
+    }else body.append(activityHost,chatHost);
     const controller=new AbortController();
     const feed=mountMemberActivity({host:activityHost,handle,origin:calls.origin??null,signal:controller.signal,isCurrent,
       read:(_origin,path,signal)=>api(path,undefined,AbortSignal.any([signal,contextSignal]))});
-    const show=mode=>{feed.setVisible(mode==='activity');for(const a of top.querySelectorAll('.tabs a'))a.classList.toggle('on',a.getAttribute('href').endsWith('/'+mode));};
-    memberPresentation={handle,isCurrent,show,dispose:()=>{controller.abort();feed.dispose();}};show(tab);
+    const show=mode=>{if(agent)mode='activity';feed.setVisible(mode==='activity');for(const a of top.querySelectorAll('.tabs a'))a.classList.toggle('on',a.getAttribute('href').endsWith('/'+mode));splitResize?.refresh();};
+    memberPresentation={handle,isCurrent,show,dispose:()=>{splitResize?.dispose();controller.abort();feed.dispose();}};show(tab);
     const progress = workerProgressLine(true);
     if (agent) chatHost.append(progress.node);
     let progressRequest = 0;
@@ -1985,6 +2036,9 @@ function renderTicket(t) {
     t.log.total ? log : null);
 }
 
+const ticketFilterStates=new Map();
+let cleanupTicketFilters=()=>{};
+function invalidateTicketFilters(){cleanupTicketFilters();cleanupTicketFilters=()=>{};}
 async function viewTickets(id) {
   if(ticketView) {
     shell.setSidebar('tickets',ticketSidebar);main.replaceChildren(ticketDetail);
@@ -1996,17 +2050,52 @@ async function viewTickets(id) {
     }
     await ticketView.resume();return;
   }
-  const all = parts()[2] === 'all', rows = await api('tickets' + (all ? '?all=1' : ''));
-  const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('button', { onclick: () => editTicket() }, 'New ticket'), el('a', { href: `#/tickets/${id || ''}/${all ? '' : 'all'}` }, all ? 'Hide closed' : 'Show closed'), el('span', { class: 'muted', style: 'margin-left:auto;font-size:12px' }, `${rows.length} ${all ? 'tickets' : 'open'}`)),
-    rows.map(t => ticketRow(t, t.ref === id, `#/tickets/${t.ref}${all ? '/all' : ''}`)),
-    rows.length ? null : el('div', { class: 'empty' }, 'No open tickets.'));
-  const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Tickets'), el('div', { class: 'meta' }, 'Tasks, epics and issues. Where each one is at, at a glance.')), el('div', { class: 'body flush' }, el('div', { class: 'split contextual' }, detail)));
+  const epoch=contextEpoch,sequence=routeEpoch,abort=new AbortController();
+  let disposed=false,filters,listRequest=0,detailRequest=0,seenDetail='',hasPage=false,nextCursor=null;
+  const scope=COMPANY||'legacy',loaded=new Map();
+  const current=()=>!disposed&&epoch===contextEpoch&&sequence===routeEpoch&&injectedContext!==null;
+  cleanupTicketFilters=()=>{disposed=true;abort.abort();filters?.dispose();};
+  const {createTicketFilters,ticketFilterParams}=await import('/assets/ticket-filters.js');
+  if(!current())return;
+  const filterHost=el('div',{}),rowsHost=el('div',{}),listError=el('div',{role:'alert',class:'err'});
+  const selectionNote=el('p',{class:'muted',style:'padding:0 12px'}),detailError=el('div',{role:'alert',class:'err'}),detailBody=el('div',{});
+  const detail=el('div',{class:'detail',style:'padding:18px 24px'},selectionNote,detailError,detailBody);
+  const listEl=el('div',{class:'list'},el('div',{class:'bar'},el('button',{onclick:()=>editTicket()},'New ticket')),filterHost,listError,rowsHost);
+  main.replaceChildren(el('div',{class:'top'},el('h1',{},'Tickets'),el('div',{class:'meta'},'Tasks, epics and issues. Where each one is at, at a glance.')),el('div',{class:'body flush'},el('div',{class:'split contextual'},detail)));
   shell.setSidebar('tickets',listEl);
-  if (!id) return detail.append(el('div', { class: 'muted' }, 'Pick a ticket.'));
-  let seen = '';
-  const load = async () => { const t = await api('ticket/' + id), j = JSON.stringify(t); if (j !== seen) { seen = j; detail.replaceChildren(renderTicket(t)); } };
-  await load(); every(load, 4000);
+  filters=createTicketFilters({host:filterHost,initialState:ticketFilterStates.get(scope)||{},
+    onRequest:state=>{ticketFilterStates.set(scope,state);void loadList();},onRefresh:()=>void loadList(),onLoadMore:()=>void loadList(true),
+    onChange:result=>{
+      if(!current())return;ticketFilterStates.set(scope,result.state);
+      const focused=rowsHost.contains(document.activeElement)?document.activeElement?.getAttribute('data-ticket-ref'):null;
+      rowsHost.replaceChildren(...result.visible.map(ticket=>{
+        const row=ticketRow(ticket,ticket.ref===id,`#/tickets/${ticket.ref}`);row.setAttribute('data-ticket-ref',ticket.ref);return row;
+      }),...(result.visible.length?[]:[el('div',{class:'empty'},'No tickets match these filters.')]));
+      selectionNote.textContent=hasPage&&id&&!result.visible.some(ticket=>ticket.ref===id)?'Selected ticket is outside these filters; its detail remains open.':'';
+      if(focused)[...rowsHost.querySelectorAll('[data-ticket-ref]')].find(row=>row.getAttribute('data-ticket-ref')===focused)?.focus({preventScroll:true});
+    }});
+  if(!id)detailBody.append(el('div',{class:'muted'},'Pick a ticket.'));
+  async function loadList(append=false){
+    if(!current()||append&&!nextCursor)return;
+    const request=++listRequest,cursor=append?nextCursor:null;if(!append)nextCursor=null;
+    filters.setPending();
+    try{
+      const page=await api('tickets?'+ticketFilterParams(filters.snapshot(),cursor),undefined,abort.signal);
+      if(!current()||request!==listRequest)return;
+      if(!append)loaded.clear();for(const ticket of page.tickets)loaded.set(ticket.ref,ticket);
+      nextCursor=page.next_cursor;hasPage=true;listError.textContent='';filters.update({...page,tickets:[...loaded.values()]});
+    }catch(error){if(current()&&request===listRequest){listError.textContent=String(error.message||error);filters.fail();}}
+  }
+  async function loadDetail(){
+    if(!id||!current())return;const request=++detailRequest;
+    try{
+      const ticket=await api('ticket/'+id,undefined,abort.signal);if(!current()||request!==detailRequest)return;
+      detailError.textContent='';const json=JSON.stringify(ticket);
+      if(json!==seenDetail){seenDetail=json;detailBody.replaceChildren(renderTicket(ticket));}
+    }catch(error){if(current()&&request===detailRequest)detailError.textContent=String(error.message||error);}
+  }
+  await Promise.all([loadList(),loadDetail()]);if(current())every(loadDetail,4000);
+
 }
 
 // ── knowledge base ──

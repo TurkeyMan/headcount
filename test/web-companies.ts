@@ -10,7 +10,7 @@ import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
 import { startWeb } from '../src/web.ts';
 import { registerCompany } from '../src/company-registration.ts';
-import { FencedHarness, openWebCompanies, secondaryAllows, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
+import { FencedHarness, openStartupWebCompanies, openWebCompanies, secondaryAllows, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
 import { TOOLS } from '../src/tools.ts';
 const TOOL_NAMES = TOOLS.map(t => t.name);
 
@@ -28,7 +28,7 @@ function company(id: string, register = true) {
   h.hire({ handle: 'peer', name: 'Peer', kind: 'human', position: 'manager' });
   const by = h.staff('operator').id;
   h.defineProject({ slug: 'same', name: `${NAMES[id]} project`, by });
-  h.createTicket({ by, title: `${NAMES[id]} ticket`, project: 'same' });
+  h.createTicket({ by, title: `${NAMES[id]} ticket`, project: 'same', tags: ['company-fixture'] });
   if (register) registerCompany(h.db, { name: NAMES[id], owner: 'operator' });
   return { context, h };
 }
@@ -258,6 +258,66 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   closedAfter(config([{ id: 'headcount', home: headcount.context.home }, { id: 'openwatt', home: openwatt.context.home }, { id: 'unregistered', home: unregistered.context.home }]), /no company record/);
   assert.throws(() => openWebCompanies(headcount.h, 'operator', { ...three, version: 1 }));
   pass('mismatched ID, operator, overlap, missing record or wrong first company refuse startup and close every owned handle');
+}
+
+// 7. The existing Serve invocation reads a fresh registry path from its home at startup.
+{
+  const primaryConfig = headcount.context.configPath;
+  const registryPath = join(headcount.context.home, 'registry.json');
+  const flagPath = join(root, 'flag-registry.json');
+  const setPath = (companyRegistryPath?: string | number) =>
+    writeFileSync(primaryConfig, JSON.stringify({ me: 'operator', companyRegistryPath }));
+  const filteredTickets = 'tickets?filters=1&project=same&tag=company-fixture';
+  const check = async (ids: string[], flag?: string) => {
+    const { web, call } = await listen(headcount.h, openStartupWebCompanies(headcount.h, 'operator', flag));
+    try {
+      assert.deepEqual((await call('/api/company-registry')).json.companies.map((c: { id: string }) => c.id), ids);
+      assert.equal((await call('/api/company/headcount/state')).json.me, 'operator');
+      for (const id of ids) {
+        const page = await call(`/api/company/${id}/${filteredTickets}`);
+        assert.equal(page.status, 200, id);
+        assert.equal(page.json.total, 1, id);
+        assert.deepEqual(page.json.tickets.map(({ ref, title }: { ref: string; title: string }) => [ref, title]),
+          [['T-1', `${NAMES[id]} ticket`]], id);
+      }
+      const primaryPage = await call(`/api/${filteredTickets}`);
+      assert.equal(primaryPage.status, 200);
+      assert.equal(primaryPage.json.total, 1);
+      assert.deepEqual(primaryPage.json.tickets.map(({ ref, title }: { ref: string; title: string }) => [ref, title]),
+        [['T-1', 'Headcount ticket']]);
+      assert.equal((await call(`/api/company/nope/${filteredTickets}`)).status, 404);
+      for (const secondary of ['openwatt', 'beautifulcode']) {
+        if (!ids.includes(secondary)) {
+          assert.equal((await call(`/api/company/${secondary}/state`)).status, 404);
+          assert.equal((await call(`/api/company/${secondary}/${filteredTickets}`)).status, 404);
+        }
+      }
+    } finally {
+      await web.close();
+    }
+  };
+  writeFileSync(registryPath, JSON.stringify(three));
+  writeFileSync(flagPath, JSON.stringify({ ...three, companies: three.companies.slice(0, 2) }));
+  setPath('registry.json');
+  await check(['headcount', 'openwatt', 'beautifulcode']);
+  setPath(3);
+  await check(['headcount', 'openwatt'], flagPath);
+  await check(['headcount']);
+  setPath('missing.json');
+  await check(['headcount']);
+  setPath('registry.json');
+  writeFileSync(registryPath, '{');
+  assert.throws(() => openStartupWebCompanies(headcount.h, 'operator', registryPath), SyntaxError);
+  await check(['headcount']);
+  writeFileSync(registryPath, JSON.stringify({ ...three, version: 1 }));
+  await check(['headcount']);
+  writeFileSync(registryPath, JSON.stringify(three));
+  await check(['headcount', 'openwatt'], flagPath);
+  // Dropping the flag alone activates the alternate config registry.
+  await check(['headcount', 'openwatt', 'beautifulcode']);
+  setPath();
+  await check(['headcount']);
+  pass('registry precedence and rollback preserve company-scoped ticket filters, including Headcount and 404s for absent companies');
 }
 
 legacy.h.db.raw.close(); headcount.h.db.raw.close();

@@ -26,6 +26,8 @@ export type Position = {
 type WorkerModelPair = { account_id: number; account: string; model: string };
 type RoleWorkdir = { id: number; path: string };
 export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null };
+/** An undelivered notice as the host sees it (peekNotices / takeNotices). */
+export type PendingNotice = { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number; actor_id: number | null };
 export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; kind: 'decision' | 'assistance'; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
 /** Whether a model name belongs to a provider. Claude models are named claude-*; anything else is taken to be Codex's. */
 export const modelFits = (provider: string, model: string | null | undefined) => !model || (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
@@ -34,6 +36,7 @@ export type Staff = {
   manager_id: number | null; status: 'active' | 'paused' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
   broadcast_wake: number;
   admin_retired_at: string | null;
+  start_error: string | null; start_error_at: string | null;
 };
 export const BROADCAST_TYPE = 'notice.broadcast';
 export const BROADCAST_DELIVERIES = ['next_turn', 'wake_related_idle', 'wake_all_idle'] as const;
@@ -956,13 +959,18 @@ export class Harness {
     else for (const id of ids) this.db.run('UPDATE notices SET read_at=? WHERE id=? AND staff_id=?', now(), id, staffId);
   }
 
+  /** Host side: a staff member's undelivered, unclaimed notices (broadcasts excluded), without marking anything. */
+  peekNotices(staffId: number): PendingNotice[] {
+    return this.db.all<PendingNotice>(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id, e.actor_id FROM notices n JOIN events e ON e.id=n.event_id
+      WHERE n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL AND e.type<>? ORDER BY n.urgent DESC, n.id`, staffId, BROADCAST_TYPE);
+  }
+
   /** Host side: collect a staff member's undelivered notices and mark them delivered and read. */
-  takeNotices(staffId: number, claimSession?: number): { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number; actor_id: number | null }[] {
+  takeNotices(staffId: number, claimSession?: number): PendingNotice[] {
     return this.db.tx(() => {
       const pending = 'n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL';
       const ordinary = 'NOT EXISTS (SELECT 1 FROM events e WHERE e.id=n.event_id AND e.type=?)';
-      const rows = this.db.all<any>(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id, e.actor_id FROM notices n JOIN events e ON e.id=n.event_id
-        WHERE ${pending} AND e.type<>? ORDER BY n.urgent DESC, n.id`, staffId, BROADCAST_TYPE);
+      const rows = this.peekNotices(staffId);
       if (claimSession != null)
         this.db.run(`UPDATE notices AS n SET claimed_session=? WHERE ${pending} AND ${ordinary}`, claimSession, staffId, BROADCAST_TYPE);
       else this.db.run(`UPDATE notices AS n SET delivered_at=?, read_at=? WHERE ${pending} AND ${ordinary}`, now(), now(), staffId, BROADCAST_TYPE);
@@ -2133,6 +2141,8 @@ export class Harness {
       const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`,
         staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null,
         this.snapshotRoleWorkdirs(pos?.id ?? null), now(), now());
+      // T-222: a session was queued, so any earlier start failure no longer applies (rolls back with the caller's transaction).
+      if (s.start_error !== null) this.db.run('UPDATE staff SET start_error=NULL, start_error_at=NULL WHERE id=?', staffId);
       if (selection?.choice) {
         const c = selection.choice;
         this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, c.account.provider, id);
@@ -2146,6 +2156,11 @@ export class Harness {
       }
       return id;
     });
+  }
+
+  /** T-222: record why the host could not start an agent, for the agent page. Cleared by queuePrompt's next new session. */
+  recordStartFailure(staffId: number, reason: string) {
+    this.db.run('UPDATE staff SET start_error=?, start_error_at=? WHERE id=? AND start_error IS NOT ?', reason, now(), staffId, reason);
   }
 
   private snapshotRoleWorkdirs(positionId: number | null): string {

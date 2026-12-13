@@ -352,6 +352,8 @@ export class DB {
         this.ensureColumn('staff', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('staff', 'broadcast_wake', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('staff', 'admin_retired_at', 'TEXT'); // explicit retirement never revives automatically
+        this.ensureColumn('staff', 'start_error', 'TEXT');      // T-222: why the host last failed to start this agent; cleared by the next start
+        this.ensureColumn('staff', 'start_error_at', 'TEXT');
         this.ensureColumn('sessions', 'model', 'TEXT');
         this.ensureColumn('sessions', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('accounts', 'usage_json', 'TEXT');   // last reading of identity, limits and models
