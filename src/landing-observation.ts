@@ -20,8 +20,8 @@ export interface LocalSourceRegistration {
 export interface Observation {
   requestId: string; unitId: string; reviewRoundId: string; reviewAttestationId: string; referenceId: number; referenceVersion: number;
   reviewedRevision: string; observedAt: string;
-  adapter: 'local-git-v1' | 'provider-unavailable-v1' | 'synthetic-pr-validator-v1';
-  evidenceClass: 'local-read-only' | 'unavailable' | 'synthetic-test-only';
+  adapter: 'local-git-v1' | 'provider-unavailable-v1' | 'synthetic-pr-validator-v1' | 'github-pr-v1';
+  evidenceClass: 'local-read-only' | 'unavailable' | 'synthetic-test-only' | 'github-api-read-only';
   outcome: 'confirmed-historical' | 'unconfirmed' | 'synthetic-would-confirm-historical';
   reasonCode: string; nextAction: string; gateAuthority: false; actions: never[];
   evidence: Record<string, unknown>;
@@ -55,7 +55,7 @@ function canonical(p: string): string {
   if (!isAbsolute(p)) throw new Error('absolute path required');
   return realpathSync.native(p);
 }
-function inspectIdentity(expected: RepositoryIdentity): RepositoryIdentity {
+export function inspectIdentity(expected: RepositoryIdentity): RepositoryIdentity {
   const root = canonical(expected.root);
   rejectPartialClone(root);
   const actual = { root: canonical(git(root, 'rev-parse', '--show-toplevel')),
