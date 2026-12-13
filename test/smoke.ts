@@ -53,6 +53,13 @@ throws(() => as('coder-t1')('worker_spawn', { position: 'coder', brief: 'x' }), 
 assert.deepEqual(h.managersOf(h.staff('coder-t1')).map(s => s.handle), ['morgan']);
 const prompt = buildSystemPrompt(h, session);
 assert.match(prompt, /temporary worker/); assert.match(prompt, /T-1/);
+assert.ok(session.prompt);
+assert.match(session.prompt, /assess the underlying issue before choosing an approach/);
+for (const runtime of ['claude', 'codex'] as const) {
+  const workerPrompt = buildSystemPrompt(h, { ...session, runtime });
+  assert.match(workerPrompt, /Tickets are starting points.*user’s needs.*wider system/);
+  assert.match(workerPrompt, /project maintainer or a human director one-on-one\. Otherwise proceed and record your approach/);
+}
 assert.match(buildSystemPrompt(h, { ...session, staff_id: h.staff('morgan').id, position_id: h.position('eng-manager').id }), /release-freeze: none until Jan/);
 notices('coder-t1');
 ok('template, items, worker spawn, session prompt carries role and side-context');

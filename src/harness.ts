@@ -1958,7 +1958,7 @@ export class Harness {
       let prompt = p.brief ?? '';
       if (p.ticket_id) {
         this.updateTicket(p.ticket_id, p.by, { assignee: worker.handle });
-        prompt = `You have been assigned ticket T-${p.ticket_id}. Read it with ticket_get, then work it to completion.\n\n${prompt}`.trim();
+        prompt = `You have been assigned ticket T-${p.ticket_id}. Read it with ticket_get and assess the underlying issue before choosing an approach.\n\n${prompt}`.trim();
       }
       if (!prompt) fail('Give the worker a ticket_id, a brief, or both');
       const sessionId = this.queuePrompt(worker.id, prompt, { ticket_id: p.ticket_id });
@@ -2237,7 +2237,7 @@ export class Harness {
     this.seat(s.id, role.slug);
     if (queue) this.queuePrompt(s.id, `You have been revived for ${reason}. Your role is ${role.title}. `
       + (last ? `Earlier session: S-${last.id}. Read its record if needed; its home and native session have ended. ` : '')
-      + (ticketId ? `Read T-${ticketId} with ticket_get and carry out the follow-up assignment.` : `Read ${conversations.map(id => `C-${id}`).join(', ')} with conv_read and answer the new message.`),
+      + (ticketId ? `Read T-${ticketId} with ticket_get and reassess the issue in light of the follow-up assignment.` : `Read ${conversations.map(id => `C-${id}`).join(', ')} with conv_read and answer the new message.`),
       { ticket_id: ticketId, position: role.slug, conversations });
     this.emit({ type: 'staff.revived', entity: ['staff', s.id], summary: `@${s.handle} is back for ${reason}` });
   }

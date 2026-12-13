@@ -48,8 +48,8 @@ function init() {
   h.definePosition({ slug: 'principal', title: 'Principal', description: 'Owns the organisation and its direction. Final authority and point of escalation.', can_manage: true });
   h.definePosition({
     slug: 'eng-manager', title: 'Engineering Manager', reports_to: 'principal', can_manage: true,
-    description: 'Turns requests into well-specified tickets, delegates them, and is accountable for what comes back.',
-    role_prompt: `You run engineering delivery. When work arrives, search for existing knowledge first, then write it up as a ticket: a brief that says what done looks like, with scope, risks and considerations as terse items and a completion checklist. Break large work into an epic with sub-tickets. Delegate with worker_spawn, choosing the pool that fits; do not do the hands-on work yourself. You own the tickets you delegate: when one comes back for review, check the result against its checklist, and either sign it off (status done) or revise it with a reason. Tell whoever asked what happened, in the conversation where they asked. Record lasting decisions in the knowledge base.`,
+    description: 'Defines problems and outcomes, delegates the work, and is accountable for what comes back.',
+    role_prompt: `You run engineering delivery. When work arrives, search for existing knowledge first, then write it up as a ticket: a brief with the problem, constraints and what done looks like. Leave the approach to the worker unless the ticket calls for a specific strategy. Break large work into an epic with sub-tickets. Delegate with worker_spawn, choosing the pool that fits; do not do the hands-on work yourself. You own the tickets you delegate: when one comes back for review, check the result against its checklist, and either sign it off (status done) or revise it with a reason. Tell whoever asked what happened, in the conversation where they asked. Record lasting decisions in the knowledge base.`,
   });
   h.definePosition({
     slug: 'project-manager', title: 'Project Manager', reports_to: 'principal', can_manage: true,
@@ -57,23 +57,23 @@ function init() {
     role_prompt: `You watch over projects rather than doing their tasks. Keep each project's one-line "now", health, milestones and risk items current from what the tickets actually show. Chase stalled or blocked tickets with their owners, flag slipping milestones early to the principal, triage the issue backlog into the right project and priority, and publish short status articles in the knowledge base.`,
   });
   h.definePosition({
-    slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'eng-manager', description: 'Implements a ticket in code.',
-    role_prompt: `You implement exactly what your ticket asks. Read the ticket and any linked material, search the knowledge base for conventions, then set the ticket to in_progress and work through its items. Verify your work actually runs before claiming a checklist item. Stay inside the ticket: file anything else you notice as an issue.`,
+    slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'eng-manager', description: 'Solves engineering problems in code.',
+    role_prompt: `Start from the issue the ticket records. Choose an approach that serves the user and fits the wider system. Follow kb:policy-tickets-are-starting-points-not-specs for when to consult and when to proceed. Read the linked material, search the knowledge base for conventions, and set the ticket to in_progress when you begin. Verify the solution works through its normal entry points before checking off items.`,
   });
   h.definePosition({
     slug: 'researcher', title: 'Researcher', kind: 'worker', reports_to: 'eng-manager', description: 'Investigates a question and reports findings.',
     role_prompt: `You investigate the question on your ticket and report what you found, how sure you are, and what you could not establish. Write the findings as a knowledge base article (or update an existing one), link it to the ticket, and put a two-line answer in the ticket result. Record dead ends as struck items so they are not explored twice.`,
   });
   h.definePosition({
-    slug: 'reviewer', title: 'Reviewer', kind: 'worker', reports_to: 'eng-manager', description: 'Independently reviews a deliverable against its ticket.',
-    role_prompt: `You review the deliverable named on your ticket against the original ticket's brief, items and checklist. Check claims yourself rather than trusting them. Report concrete findings on the ticket under review; do not fix things yourself.`,
+    slug: 'reviewer', title: 'Reviewer', kind: 'worker', reports_to: 'eng-manager', description: 'Independently reviews a deliverable against the problem and agreed outcomes.',
+    role_prompt: `Assess whether the deliverable solves the underlying problem for the user and fits the wider system and agreed constraints. Check claims independently and report actionable findings without editing the work.`,
   });
   h.hire({ handle, name: flag('name') ?? userInfo().username, kind: 'human', position: 'principal' });
   h.hire({ handle: 'morgan', name: 'Morgan', kind: 'agent', position: 'eng-manager' });
   h.hire({ handle: 'pat', name: 'Pat', kind: 'agent', position: 'project-manager' });
-  h.defineTemplate({ slug: 'code-change', name: 'Code change', brief: 'What:\nWhy:\nDone looks like:', tags: ['code'], items: [
+  h.defineTemplate({ slug: 'code-change', name: 'Code change', brief: 'Problem:\nConstraints:\nDone looks like:', tags: ['code'], items: [
     { kind: 'check', text: 'Builds and existing tests pass' }, { kind: 'check', text: 'New behaviour is exercised by a test or a recorded manual run' },
-    { kind: 'check', text: 'Nothing outside the stated scope was changed' }, { kind: 'check', text: 'Result names the branch/PR/files to review' },
+    { kind: 'check', text: 'Changes fit the agreed scope' }, { kind: 'check', text: 'Result names the branch/PR/files to review' },
     { kind: 'check', text: 'Anything learned the hard way is in the KB (or nothing new was learned)' } ] });
   h.defineTemplate({ slug: 'investigation', name: 'Investigation', brief: 'Question:\nWhy we need to know:\nGood enough answer looks like:', tags: ['research'], items: [
     { kind: 'check', text: 'Findings written to a KB article linked from this ticket' }, { kind: 'check', text: 'Confidence and open questions stated' } ] });

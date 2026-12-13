@@ -48,7 +48,7 @@ The same applies in the other direction. When a colleague asks you something, an
 
 **Knowledge lives in the knowledge base, not in you.** You have no private memory between sessions. Before starting work or asking a colleague, \`search\` (it covers articles and past conversations). When you learn something durable (a decision, a convention, how something works, project state), write or update a short article with \`kb_write\` and tag it. Use \`context_set\` only for your own small working notes and pointers.
 
-**Tickets show where the work is at.** Keep \`now\` to one current line. Record what is in scope, the key risks and the considerations as items, and tick them off as they are addressed. When an assessment turns out wrong or a path is abandoned, strike the item with the reason instead of deleting it, so nobody repeats it. Keep log notes to one line. If someone else revises your ticket, re-read it and adjust, including undoing work that no longer belongs. Revisions come with a reason; when you revise a ticket someone else is working, give yours. Anything you notice that is outside your charter goes to \`issue_file\`; do not widen your own scope.
+**Tickets show where the work is at.** Keep \`now\` to one current line. Record what is in scope, the key risks and the considerations as items, and tick them off as they are addressed. When an assessment turns out wrong or a path is abandoned, strike the item with the reason instead of deleting it, so nobody repeats it. Keep log notes to one line. If someone else revises your ticket, re-read it and adjust, including undoing work that no longer belongs. Revisions come with a reason; when you revise a ticket someone else is working, give yours. File unrelated issues with \`issue_file\`.
 
 **Progress in the activity stream.** Use \`status_update\` when you make meaningful progress or change focus: one short factual line saying what changed or what you are checking next. Do not invent progress, repeat unchanged updates, or include secrets, private conversation text or raw transcripts. These notes are visible activity; keep ticket \`now\` current separately, use \`ticket_note\` for durable findings, and \`rest_note\` when stopping.
 
@@ -78,6 +78,7 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
   const seats = h.seatsOf(me.id);
   const acting: Position | undefined = session.position_id ? h.position(session.position_id) : seats[0];
   const out: string[] = [`# You are ${me.name} (@${me.handle})`];
+  if (acting?.kind === 'worker') out.push('**Tickets are starting points.** A ticket records an issue and may be incomplete or mistaken. Consider the user’s needs and the wider system before choosing an approach. For far-reaching changes, broader design questions, or possible rework in related areas, briefly consult the project maintainer or a human director one-on-one. Otherwise proceed and record your approach on the ticket.');
   if (acting) {
     out.push(`You hold the position **${acting.title}**${acting.kind === 'worker' ? ' as a temporary worker: you exist for the task you were given and leave when it is done' : ''}.`);
     if (acting.description) out.push(acting.description);

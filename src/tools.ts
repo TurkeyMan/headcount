@@ -313,9 +313,9 @@ tool('status_update', 'Record a short factual progress or focus change in your a
 }, (c, a) => c.h.statusUpdate({ by: c.staffId, session_id: c.sessionId, ticket_id: a.ticket !== undefined ? parseId(a.ticket) : undefined, text: a.text }));
 
 // ── delegation ──
-tool('worker_spawn', 'Spawn a temporary worker agent from a worker-pool position to take a ticket and work it to completion in its own session. Put the full brief on the ticket (brief plus scope/risk/check items) first: the ticket is the worker\'s whole context. You stay the ticket owner and are notified when it is blocked, revised, or ready for review. Requires management rights, except that the owner or assignee of an epic may spawn workers for that epic\'s sub-tickets; the worker then reports to you.', {
+tool('worker_spawn', 'Spawn a temporary worker agent from a worker-pool position to take a ticket and work it to completion in its own session. Record the problem, constraints and desired outcome on the ticket. The worker owns the approach. You stay the ticket owner and are notified when it is blocked, revised, or ready for review. Requires management rights, except that the owner or assignee of an epic may spawn workers for that epic\'s sub-tickets; the worker then reports to you.', {
   position: z.string().describe('Worker-pool position slug (see org_chart)'), ticket: id('Ticket to hand over, e.g. T-12').optional(),
-  brief: z.string().optional().describe('Extra instructions beyond the ticket, or the whole task if there is no ticket'),
+  brief: z.string().optional().describe('Additional context for the ticket, or the task if there is no ticket'),
   model: z.string().optional().describe('Model for this worker, overriding the pool default (e.g. a stronger model for a hard ticket)'),
   account: z.string().optional().describe('Account for this worker (see account_list), overriding the pool default. The account decides the runtime, so pick a model that account offers'),
 }, (c, a) => c.h.spawnWorker({ by: c.staffId, position: a.position, ticket_id: a.ticket ? parseId(a.ticket) : undefined, brief: a.brief, model: a.model, account: a.account }));
