@@ -177,6 +177,9 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
 .st.done { color: var(--good); border-color: var(--good); background: none; } .st.cancelled { text-decoration: line-through; background: none; } .st.backlog { border-style: dashed; background: none; }
 .st.high { color: var(--warn); border-color: var(--warn); background: none; } .st.urgent { color: #fff; background: var(--bad); border-color: var(--bad); }
 .tk { max-width: 900px; }
+.tk .command-result { min-width: 0; overflow-wrap: anywhere; }
+.tk .command-result img { display: block; max-width: 100%; height: auto; }
+.tk .command-result code { white-space: normal; overflow-wrap: anywhere; }
 .tk .id { font: 600 13px var(--mono); color: var(--muted); margin-right: 8px; } .tk .lbl { font-weight: 600; color: var(--accent); }
 .tk h1 { font-size: 19px; line-height: 1.3; margin: 2px 0 8px; overflow-wrap: anywhere; }
 .tk .meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); }
@@ -1095,6 +1098,7 @@ function renderTicket(t) {
       el('b', {}, x.name), `${x.done}/${x.total}`, el('span', { class: 'pbar' }, el('i', { style: `width:${x.total ? Math.round(100 * x.done / x.total) : 100}%` }))))) : null);
   const itemRow = i => el('div', { class: 'item ' + i.state },
     el('span', { class: 'box', title: i.state }), el('div', {}, el('span', { class: 'num' }, '#' + i.id), el('span', { class: 'txt' }, linkify(i.text)),
+      (t.command_results || []).filter(r => r.item_id === i.id).map(r => el('a', { href: '#', class: 'chip', onclick: e => { e.preventDefault(); const row = document.getElementById(`command-result-${r.id}`); row.open = true; row.scrollIntoView({ block: 'nearest' }); } }, `R-${r.id}`)),
       i.sub ? [' → ', ticketRef(i.sub.ref, i.sub.short, i.sub.title), ' ', statusChip(i.sub.status), i.sub.assignee ? ` ${i.sub.assignee}` : ''] : null),
     i.outcome ? el('div', { class: 'out' }, linkify(i.outcome)) : null);
   const refs = [
@@ -1111,6 +1115,14 @@ function renderTicket(t) {
     items.map(x => [sections[x.k] = el('h2', {}, x.name, el('span', { class: 'n' }, `${x.done}/${x.total}${x.g.length > x.total ? ` · ${x.g.length - x.total} struck` : ''}`)),
       el('div', { class: 'card items', style: 'padding:0' }, x.g.map(itemRow))]),
     refs.length ? [el('h2', {}, 'References'), el('div', { class: 'card refs' }, refs.map(([cap, chips]) => [el('span', { class: 'cap' }, cap), el('div', { class: 'chips' }, chips)]))] : null,
+    (t.command_results || []).length ? [el('h2', {}, 'Command results'), t.command_results.map(r =>
+      el('details', { class: 'card command-result', id: `command-result-${r.id}` },
+        el('summary', {}, `R-${r.id} / exit ${r.exit_code} / ${r.command}`, r.item_id ? ` / proves #${r.item_id}` : ''),
+        el('div', { class: 'muted' }, `${r.by}${r.session_id ? ' / S-' + r.session_id : ''} / ${r.started_at} to ${r.ended_at}`),
+        el('div', {}, 'cwd: ', el('code', {}, r.cwd)), r.note ? el('p', {}, r.note) : null,
+        el('div', {}, `${r.retained_bytes} bytes retained of ${r.original_bytes}`, el('a', { href: `/api/command-result/${r.id}/log`, download: `R-${r.id}.txt`, style: 'margin-left:12px' }, 'Download log')),
+        el('pre', { style: 'max-height:300px;overflow:auto;white-space:pre-wrap' }, r.tail),
+        r.screenshot_mime ? el('a', { href: `/api/command-result/${r.id}/screenshot`, target: '_blank' }, el('img', { class: 'att', src: `/api/command-result/${r.id}/screenshot`, alt: `R-${r.id} screenshot`, loading: 'lazy' })) : null))] : null,
     t.log.total ? log : null);
 }
 

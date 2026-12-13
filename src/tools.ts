@@ -1,3 +1,4 @@
+import { commandFile, commandLogPath, commandOutput, commandResult, recordCommand } from './command-results.ts';
 // The harness tool set. Each tool is bound to a caller identity (ctx), so an agent can only ever act as itself.
 // The same definitions serve agent sessions (as MCP tools) and humans (through the CLI).
 import { cpSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -130,6 +131,27 @@ function readImages(c: Ctx, list: z.infer<typeof imagesArg>): ImageFile[] | unde
 }
 
 // ── identity & org ──
+// T-62: explicitly recorded evidence, usable by workers and local helpers.
+tool('record_command', 'Attach evidence of a command already run to a ticket (does not execute it). Retains at most 64 KiB UTF-8 output, keeping head and tail. Supply output or log_path in your granted workspace, an optional checklist item and at most one screenshot.', {
+  ticket: id('T-n'), item: id('Checklist item number').optional(), command: z.string().min(1), cwd: z.string().min(1),
+  exit_code: z.number().int(), started_at: z.string(), ended_at: z.string(), note: z.string().optional(),
+  output: z.string().optional(), log_path: z.string().optional(), screenshot: imagesArg,
+}, (c, a) => {
+  if ((a.output == null) === (a.log_path == null)) throw new HarnessError('Give exactly one of output or log_path.');
+  if ((a.screenshot?.length ?? 0) > 1) throw new HarnessError('At most one screenshot per command result.');
+  const file = a.log_path == null ? undefined : commandLogPath(c.h, c.sessionId, c.home, a.log_path);
+  return recordCommand(c.h, { by: c.staffId, sessionId: c.sessionId, ticket: parseId(a.ticket), item: a.item == null ? undefined : parseId(a.item),
+    command: a.command, cwd: a.cwd, exit_code: a.exit_code, started_at: a.started_at, ended_at: a.ended_at, note: a.note,
+    output: a.output, file, screenshot: readImages(c, a.screenshot)?.[0] });
+});
+tool('command_result_view', 'Read retained command output as text with metadata, without filesystem access. Set screenshot to view its optional image.', {
+  result: id('R-n'), screenshot: z.boolean().optional(),
+}, (c, a) => {
+  const r = commandResult(c.h, parseId(a.result));
+  if (a.screenshot) { const f = commandFile(c.h, r.id, true); return new ToolImage(`R-${r.id} screenshot`, f.mime, readFileSync(f.file)); }
+  return { ...r, output: commandOutput(c.h, r.id) };
+});
+
 tool('whoami', 'Your identity, seats, managers, reports, side-context, assigned tickets and unread notice count. Start here when you wake up unsure of your state.', {}, c => {
   const me = c.h.staff(c.staffId), seats = c.h.seatsOf(me.id);
   return {
