@@ -91,25 +91,27 @@ export function nativeTranscriptTargets(s: { id: number; runtime: string | null;
 export type NativeSegment = { runtime: string; nid: string; account: string | null };
 
 /**
- * Every native session a harness session ran as, with the account each ran under (T-237 review: earlier thread ids and
- * runtime/account switches, not only the current one). From the record's own provenance only:
- * - native ids: each content line's `nid`, and each `segment` marker's (runtime, nid);
- * - accounts: the record is cut into epochs by `switch` markers; an epoch's account is that switch's `from.account` (a name,
- *   null = the machine's own), and the last epoch's is the session's current account. A Claude resume keeps its id across a
- *   move, so one id can appear under two accounts: both are returned.
- * The current (runtime, sdk_session_id) is always included in the last epoch. Returns null when the record cannot be read.
+ * Every native session a harness session ran as, with the account it ran under (T-237 reviews 1 and 2): earlier thread ids and
+ * runtime/account switches, not only the current one. Attribution uses only the host's explicit provenance, whose ordering is:
+ * - `segment` markers are written when a runtime actually starts a native session (host: Claude init, Codex thread/start), so a
+ *   marker sits inside the run of the record (the epoch) whose account it ran under;
+ * - a `switch` marker closes an epoch: its `from.nid` ran under `from.account` (a name; null = the machine's own sign-in);
+ * - the current sdk id runs under the session's current account (the last epoch).
+ * Content lines are not proof of where a native file was written: a translated switch appends the new Claude segment's entries
+ * BEFORE writing the switch marker, and those entries exist only in the record until that id first runs. An id seen only in
+ * content lines is returned in `unproven`, to be reported, never deleted under a guessed account. A Claude resume keeps its id
+ * across an account move, so one id can be attributed to two accounts: both are returned.
  */
-export function nativeSegments(lines: { src: string; nid?: string; sub?: string; e: any }[] | null,
-  current: { runtime: string | null; nid: string | null; account: string | null }): NativeSegment[] | null {
-  if (!lines) return null;
-  const out = new Map<string, NativeSegment>();
+export function nativeSegments(lines: { src: string; nid?: string; sub?: string; e: any }[],
+  current: { runtime: string | null; nid: string | null; account: string | null }): { segments: NativeSegment[]; unproven: NativeSegment[] } {
+  const out = new Map<string, NativeSegment>(), seen = new Map<string, string>();   // seen: nid -> runtime, from content lines
   let epoch: { runtime: string; nid: string }[] = [];
   const close = (account: string | null) => {
     for (const s of epoch) out.set(`${s.runtime}\u0000${s.nid}\u0000${account ?? ''}`, { ...s, account });
     epoch = [];
   };
   for (const l of lines) {
-    if (l.src === 'claude' || l.src === 'codex') { if (l.nid) epoch.push({ runtime: l.src, nid: l.nid }); continue; }
+    if (l.src === 'claude' || l.src === 'codex') { if (l.nid && !seen.has(l.nid)) seen.set(l.nid, l.src); continue; }
     const e = l.e ?? {};
     if (e.type === 'segment' && e.nid) epoch.push({ runtime: e.runtime ?? 'claude', nid: e.nid });
     else if (e.type === 'switch') {
@@ -119,7 +121,9 @@ export function nativeSegments(lines: { src: string; nid?: string; sub?: string;
   }
   if (current.nid) epoch.push({ runtime: current.runtime ?? 'claude', nid: current.nid });
   close(current.account);
-  return [...out.values()];
+  const segments = [...out.values()], proven = new Set(segments.map(s => s.nid));
+  const unproven = [...seen].filter(([nid]) => !proven.has(nid)).map(([nid, runtime]) => ({ runtime, nid, account: null }));
+  return { segments, unproven };
 }
 
 /** Remove what nativeTranscriptTargets found. Subagent folders hold only transcripts; they are removed link-safely within their project folder. */

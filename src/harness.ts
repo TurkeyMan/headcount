@@ -2216,7 +2216,9 @@ export class Harness {
         const hasRecord = existsSync(records.recordPath(s.id)) || existsSync(records.compressedPath(s.id));
         if (!hasRecord && s.sdk_session_id) native.push({ session: s.id, runtime: s.runtime ?? 'claude', files: [], dirs: [],
           unresolved: `S-${s.id}: has no record, so only its current native transcript is known; earlier segments, if any, were not found` });
-        const segs = nativeSegments(lines ?? [], { runtime: s.runtime, nid: s.sdk_session_id, account: current?.name ?? null }) ?? [];
+        const { segments: segs, unproven } = nativeSegments(lines ?? [], { runtime: s.runtime, nid: s.sdk_session_id, account: current?.name ?? null });
+        for (const u of unproven) native.push({ session: s.id, runtime: u.runtime, files: [], dirs: [],
+          unresolved: `S-${s.id}: native session ${u.nid} (${u.runtime}) appears in the record without a marker saying which account it ran under; left alone` });
         for (const seg of segs) {
           if (this.db.get(`SELECT 1 FROM sessions WHERE sdk_session_id=? AND id NOT IN ${list}`, seg.nid)) {
             native.push({ session: s.id, runtime: seg.runtime, files: [], dirs: [], unresolved: `S-${s.id}: native session ${seg.nid} is also used by a session that is kept; left alone` });

@@ -81,14 +81,21 @@ const w2 = h.hire({ handle: 'coder-t1-2', kind: 'agent', position: 'coder', mana
 h.db.run('UPDATE tickets SET assignee_id=?, owner_id=? WHERE id=?', w1.id, manu, t1);   // direct: assignment would queue a session
 const conv = h.openConversation({ by: manu, members: [w1.handle], message: `Hello @${w1.handle}` });
 h.post(conv, w1.id, 'Reply from the worker');
-// S1 ran as three native sessions: Claude on the machine's own account, then Codex (machine default), then Claude on "profile".
+// S1 ran as three native sessions, recorded in the host's actual order (host.ts applySwitch and runtime start):
+// Claude on the machine's own sign-in, then Codex on the "codex-acct" profile, then Claude on "profile".
+// A `segment` marker is written when a runtime starts; on a translated switch to Claude the new id's entries are appended
+// BEFORE the switch marker (appendClaude), and Claude's init then reports that same id, so no segment marker follows.
 const OLD1 = uuid(501), OLD2 = uuid(502);
-const s1 = session(w1.id, w1.handle, 'claude', t1, { record: nid => [
-  { src: 'claude', nid: OLD1, e: {} },
-  { src: 'harness', e: { type: 'switch', mode: 'translated', from: { runtime: 'claude', account: null, nid: OLD1 }, to: { runtime: 'codex', account: null } } },
+const codexProfile = join(dir, 'codex-profile');
+h.db.run(`INSERT INTO accounts (name,provider,kind,value,created_at) VALUES ('codex-acct','codex','config_dir',?,?)`, codexProfile, at());
+let CURRENT = '';
+const s1 = session(w1.id, w1.handle, 'claude', t1, { record: nid => { CURRENT = nid; return [
+  { src: 'harness', e: { type: 'segment', runtime: 'claude', nid: OLD1 } }, { src: 'claude', nid: OLD1, e: {} },
+  { src: 'harness', e: { type: 'switch', mode: 'translated', from: { runtime: 'claude', account: null, nid: OLD1 }, to: { runtime: 'codex', account: 'codex-acct' } } },
   { src: 'harness', e: { type: 'segment', runtime: 'codex', nid: OLD2 } }, { src: 'codex', nid: OLD2, e: {} },
-  { src: 'harness', e: { type: 'switch', mode: 'translated', from: { runtime: 'codex', account: null, nid: OLD2 }, to: { runtime: 'claude', account: 'profile' } } },
-  { src: 'claude', nid, e: {} }] }), s2 = session(w1.id, w1.handle, 'codex', t1), s3 = session(w2.id, w2.handle, 'claude', t1);
+  { src: 'claude', nid, e: { translated: true } },   // appendClaude: before the marker, under no account yet
+  { src: 'harness', e: { type: 'switch', mode: 'translated', from: { runtime: 'codex', account: 'codex-acct', nid: OLD2 }, to: { runtime: 'claude', account: 'profile' } } },
+  { src: 'claude', nid, e: {} }]; } }), s2 = session(w1.id, w1.handle, 'codex', t1), s3 = session(w2.id, w2.handle, 'claude', t1);
 for (const s of [s1, s2, s3]) {
   const row = h.session(s.id);
   h.recordTurn(row, { cost_usd: 1.25, tokens_in: 100, tokens_out: 50, cache_read: 10, cache_write: 5 }, [conv]);
@@ -98,8 +105,21 @@ for (const s of [s1, s2, s3]) {
 const defaultProject = join(process.env.CLAUDE_CONFIG_DIR!, 'projects', s1.home.replace(/[^a-zA-Z0-9]/g, '-'));
 mkdirSync(defaultProject, { recursive: true });
 writeFileSync(join(defaultProject, `${OLD1}.jsonl`), '{}'); writeFileSync(join(defaultProject, `${uuid(997)}.jsonl`), 'someone else');
-const day0 = join(codexHome, 'sessions', '2026', '12', '13');
+const day0 = join(codexProfile, 'sessions', '2026', '12', '13');
 mkdirSync(day0, { recursive: true }); writeFileSync(join(day0, `rollout-2026-12-13T00-00-00-${OLD2}.jsonl`), '{}');
+// Decoy where a positional parser would look: the current Claude id under the Codex profile's root. It never ran there.
+const decoyProject = join(codexProfile, 'projects', s1.home.replace(/[^a-zA-Z0-9]/g, '-'));
+mkdirSync(decoyProject, { recursive: true }); writeFileSync(join(decoyProject, `${CURRENT}.jsonl`), 'not this worker\'s run');
+{ // the exact provenance read from that record, and an id with no marker at all
+  const { nativeSegments } = await import('../src/worker-delete.ts');
+  const key = (x: { runtime: string; nid: string; account: string | null }) => `${x.runtime} ${x.nid} ${x.account}`;
+  const got = nativeSegments(records.readRecord(s1.id), { runtime: 'claude', nid: CURRENT, account: 'profile' });
+  assert.deepEqual(got.segments.map(key).sort(), [`claude ${CURRENT} profile`, `claude ${OLD1} null`, `codex ${OLD2} codex-acct`].sort());
+  assert.deepEqual(got.unproven, []);
+  const bare = nativeSegments([{ src: 'claude', nid: uuid(700), e: {} }, { src: 'claude', nid: uuid(701), e: {} }], { runtime: 'claude', nid: uuid(701), account: null });
+  assert.deepEqual(bare.segments.map(key), [`claude ${uuid(701)} null`]);
+  assert.deepEqual(bare.unproven.map(x => x.nid), [uuid(700)], 'an id only seen in content lines is unproven, not guessed');
+}
 // someone who follows staff events: the purge's audit must reach them without waking them
 h.hire({ handle: 'watcher', kind: 'agent', position: 'manager' });
 h.subscribe(h.staff('watcher').id, 'event_type', 'staff.*');
@@ -199,7 +219,8 @@ assert.deepEqual(readdirSync(day), [`rollout-2026-12-14T00-00-00-${uuid(998)}.js
 // earlier segments of S1: the machine-default Claude transcript and the Codex thread from before its switches
 assert.equal(existsSync(join(defaultProject, `${OLD1}.jsonl`)), false, 'earlier Claude segment removed');
 assert.equal(existsSync(join(defaultProject, `${uuid(997)}.jsonl`)), true, 'unrelated Claude transcript survives');
-assert.deepEqual(readdirSync(day0), [], 'earlier Codex segment removed');
+assert.deepEqual(readdirSync(day0), [], 'earlier Codex segment removed from its own profile');
+assert.equal(existsSync(join(decoyProject, `${CURRENT}.jsonl`)), true, 'nothing removed under an account the id never ran under');
 ok('files: homes, records, logs and every native segment (incl. pre-switch Claude and Codex) removed; junction target and neighbours untouched');
 
 // ── containment: a home reached through a junction under the homes folder is refused; the tree outside stays byte-identical ──
