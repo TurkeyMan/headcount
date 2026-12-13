@@ -10,6 +10,7 @@ import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
 import { startWeb } from '../src/web.ts';
 import { checkCompany, readCompany, registerCompany, registerExistingCompany } from '../src/company-registration.ts';
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 
 const root = mkdtempSync(join(tmpdir(),'headcount-company-record-'));
 let groups = 0;
@@ -20,6 +21,8 @@ const fixture = (folder: string, id?: string) => {
   h.hire({handle:'owner',kind:'human',position:'principal'});
   h.hire({handle:'other',kind:'human',position:'principal'});
   h.hire({handle:'agent',kind:'agent',position:'principal'});
+  seedModelCatalog(h,'claude','claude-opus-5-5');
+  h.setStaff('agent',{account:'claude'});
   const by = h.staff('owner').id;
   h.defineProject({slug:'existing',name:'Retained project',by});
   const ticket=h.createTicket({by,title:'Retained ticket',project:'existing'});
