@@ -86,7 +86,7 @@ function init() {
   h.defineTemplate({ slug: 'bug', name: 'Bug fix', brief: 'Symptom:\nExpected:\nHow to reproduce:', tags: ['bug'], items: [
     { kind: 'scope', text: 'Reproduce the failure' }, { kind: 'scope', text: 'Identify root cause' },
     { kind: 'check', text: 'Fix verified against the reproduction' }, { kind: 'check', text: 'Regression test added' },
-    { kind: 'check', text: 'Root cause recorded in the KB if it could bite again' } ] });
+    { kind: 'check', text: 'Root cause stated in the result; a reusable lesson added to the KB if it could bite again' } ] });
   writeFileSync(CONFIG, JSON.stringify({ me: handle }, null, 2));
   console.log(`Initialised in ${h.context.home}. You are @${handle}.\n\n${h.orgChart()}\n\nNext: start the host with \`harness daemon\`, then e.g. \`harness say @morgan "..."\`.`);
 }

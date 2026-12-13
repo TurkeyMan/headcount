@@ -383,7 +383,7 @@ tool('template_define', 'Create or update a ticket template. Requires management
 tool('project_list', 'All projects with health and their one-line current state.', {}, c => c.h.listProjects());
 tool('project_status', 'At-a-glance view of a project: health, where it is at, milestones with progress, scope and risk items, open tickets by due date.', { project: z.string().describe('P:slug') },
   (c, a) => c.h.renderProject(a.project));
-tool('project_define', 'Create a project, or update its at-a-glance state. Project managers keep `now` (one line) and `health` current. Use item_add with on "P:slug" for project-level scope and risks, and KB articles (linked with link_add) for the charter and status reports.', {
+tool('project_define', 'Create a project, or update its at-a-glance state. Project managers keep `now` (one line) and `health` current. Use item_add with on "P:slug" for project-level scope and risks, and a KB article (linked with link_add) for a durable charter. Status lives in now, health and items, not in KB articles.', {
   slug: z.string(), name: z.string().optional(), description: z.string().optional(), lead: z.string().optional(), now: z.string().optional().describe('One line: where the project is at'),
   health: z.enum(['green', 'amber', 'red']).optional(), status: z.enum(['active', 'paused', 'complete']).optional(),
 }, (c, a) => c.h.renderProject(c.h.defineProject({ ...a, by: c.staffId }).slug));
