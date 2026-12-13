@@ -1,0 +1,9 @@
+# Worker panel sizing
+
+People has a focusable vertical separator at the sidebar edge. Pointer drag or Left/Right changes its width; Home/End selects the bounds. At narrow widths this resizes the open drawer, retaining its Close/Escape behavior. Other sidebar routes retain their existing widths and Roles collapse behavior.
+
+The ordinary worker Activity page has one horizontal separator above the existing chat. Up/Down changes Activity height; Home/End selects the bounds. Shift increases the keyboard step. Bounds reserve space for chat and its composer. The current-ticket block scrolls within its share so paging controls remain reachable at the minimum size. Dimensions are presentation-only in-memory preferences, retained through polling and navigation and clamped on container resize. They do not contain company or destination data.
+
+Worker Chat deep links and remembered Chat selection normalize to Activity. Same-worker alias navigation reuses the mounted composer, draft and attachments. Global Chats and C-n routes remain independent. Human profile tabs and the configured injected message workspace retain their existing controller identities; the latter delegates worker Activity/Chat URLs to its canonical chat pane and does not gain a second legacy composer or Activity feed from this change.
+
+`node test/panel-resizer.ts` verifies pointer capture, cancellation, bounds, keyboard, resize and disposal without a browser. `test/browser/worker-view-resize.mjs --permitted-browser-run` is an explicitly authorized disposable normal-entry check at 1440 and 400. It checks real pointer/keyboard input, old routes/memory, composer identity/focus/draft across polling and resizing, destination draft restoration, Chats/C-n, screenshots, errors and owned cleanup. It does not exercise real touch hardware, live data, injected-company activation, Host restart or V710.

@@ -429,6 +429,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         '/assets/tickets.js': ['tickets.js', 'text/javascript; charset=utf-8'],
         '/assets/tickets.css': ['tickets.css', 'text/css; charset=utf-8'],
         '/assets/shell.js': ['shell.js', 'text/javascript'],
+        '/assets/panel-resizer.js': ['panel-resizer.js', 'text/javascript'],
         '/assets/attention-binding.js': ['attention-binding.js', 'text/javascript; charset=utf-8'],
         '/assets/attention.js': ['attention.js', 'text/javascript; charset=utf-8'],
         '/assets/attention.css': ['attention.css', 'text/css; charset=utf-8'],
