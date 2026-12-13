@@ -144,19 +144,14 @@ export async function outageChecks(home: string) {
     assert.equal(h.session(first).first_prompt_state, 2);
     assert.equal(h.session(first).status, 'idle');
   }
-  // Broadcast-protected errors stay in the session record, never the public event/host log.
-  const privateId = make('outage-private');
-  h.protectBroadcastRecord(privateId, h.session(privateId).staff_id);
-  const publicLogs: string[] = [];
-  host['opts'].log = text => { publicLogs.push(text); };
-  host['runClaude'] = async () => ({ error: 'HTTP 503 private-error-marker', transient: true });
-  await host.runTurn(privateId);
-  assert.match(h.session(privateId).error!, /private-error-marker/);
-  const privateEvent = h.db.get<{ summary: string }>("SELECT summary FROM events WHERE entity_type='session' AND entity_id=? AND type='session.held'", privateId)!;
-  assert.ok(privateEvent);
-  assert.doesNotMatch(privateEvent.summary, /private-error-marker/);
-  assert.ok(publicLogs.length);
-  assert.doesNotMatch(publicLogs.join('\n'), /private-error-marker/);
+  // T-223: runtime errors are reported in the public event, whatever the session received.
+  const heldId = make('outage-reported');
+  host['runClaude'] = async () => ({ error: 'HTTP 503 reported-error-marker', transient: true });
+  await host.runTurn(heldId);
+  assert.match(h.session(heldId).error!, /reported-error-marker/);
+  const heldEvent = h.db.get<{ summary: string }>("SELECT summary FROM events WHERE entity_type='session' AND entity_id=? AND type='session.held'", heldId)!;
+  assert.ok(heldEvent);
+  assert.match(heldEvent.summary, /reported-error-marker/);
 
   // Execute the actual Claude adapter with a scripted SDK iterator (no child process).
   // The real CLI emits an API result and then throws its generic nonzero exit exception.

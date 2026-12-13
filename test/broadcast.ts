@@ -159,19 +159,17 @@ try {
   const privateMessage = 'Broadcast text from a managed agent';
   const args = { recipients: ['@running'], message: privateMessage };
   const record = (by: number, session: number) => callTool({ h, staffId: by }, 'record_read', { session });
-  // Native capture can see the tool call before the tool handler runs. Shared views must redact it even then.
+  // T-223: sending or receiving an announcement never hides a record. Humans and managers read it as any other.
   appendClaude(authorSession, 'author-native', [{ type: 'assistant', uuid: 'sender-call', message: { content: [
     { type: 'tool_use', id: 'broadcast-call', name: 'mcp__harness__broadcast_notice', input: args },
   ] } }]);
-  assert.doesNotMatch(record(human.id, authorSession), /Broadcast text from a managed agent/);
-  assert.match(record(human.id, authorSession), /Private broadcast/);
   callTool({ h, staffId: author.id, sessionId: authorSession }, 'broadcast_notice', args);
-  assert.throws(() => record(human.id, authorSession), /private to its agent/);
+  assert.match(record(human.id, authorSession), /Broadcast text from a managed agent/);
   assert.match(record(author.id, authorSession), /Broadcast text from a managed agent/);
 
   appendClaude(idleId, 'receiver-native', [{ type: 'user', uuid: 'delivered-notice', message: { content: 'Linked update' } }]);
   assert.ok(compressRecord(idleId));
-  assert.throws(() => record(human.id, idleId), /private to its agent/);
+  assert.match(record(human.id, idleId), /Linked update/);
   assert.match(record(idle.id, idleId), /Linked update/);
 
   const inboxReader = setSession(absent.id, 'running');
@@ -180,34 +178,32 @@ try {
   appendClaude(inboxReader, 'inbox-native', [{ type: 'user', uuid: 'inbox-result', message: { content: [
     { type: 'tool_result', tool_use_id: 'inbox-call', content: result },
   ] } }]);
-  assert.throws(() => record(human.id, inboxReader), /private to its agent/);
+  assert.match(record(human.id, inboxReader), /Awareness update/);
   assert.match(record(absent.id, inboxReader), /Awareness update/);
   writeFileSync(join(dir, 'logs', `S-${idleId}.log`), `[2026-12-13T00:00:00.000Z] PROMPT Linked update\n`);
   const cli = (handle: string) => spawnSync(process.execPath,
     ['--disable-warning=ExperimentalWarning', 'src/cli.ts', '--as', handle, 'log', `S-${idleId}`], { encoding: 'utf8' });
-  const deniedLog = cli(human.handle);
-  assert.notEqual(deniedLog.status, 0);
-  assert.match(deniedLog.stderr, /private to its agent/);
-  assert.doesNotMatch(deniedLog.stdout + deniedLog.stderr, /Linked update/);
+  const humanLog = cli(human.handle);
+  assert.equal(humanLog.status, 0);
+  assert.match(humanLog.stdout, /Linked update/);
   const ownLog = cli(idle.handle);
   assert.equal(ownLog.status, 0);
   assert.match(ownLog.stdout, /Linked update/);
-  h.db.run('UPDATE sessions SET summary=?, error=? WHERE id=?', 'Private announcement summary', 'Private announcement error', idleId);
+  h.db.run('UPDATE sessions SET summary=?, error=? WHERE id=?', 'Announcement recipient summary', 'Announcement recipient error', idleId);
   h.db.run('UPDATE sessions SET summary=?, error=? WHERE id=?', 'Ordinary summary', 'Ordinary error', queuedId);
   const listed = JSON.parse(callTool({ h, staffId: human.id }, 'sessions_list', {}));
   const listedSession = (id: number) => listed.find((s: { id: string }) => s.id === `S-${id}`);
-  assert.equal(listedSession(idleId).summary, null);
-  assert.equal(listedSession(idleId).error, null);
+  assert.equal(listedSession(idleId).summary, 'Announcement recipient summary');
+  assert.equal(listedSession(idleId).error, 'Announcement recipient error');
   assert.equal(listedSession(queuedId).summary, 'Ordinary summary');
   assert.equal(listedSession(queuedId).error, 'Ordinary error');
   const cliSessions = spawnSync(process.execPath,
     ['--disable-warning=ExperimentalWarning', 'src/cli.ts', '--as', human.handle, 'sessions'], { encoding: 'utf8' });
   assert.equal(cliSessions.status, 0);
-  assert.doesNotMatch(cliSessions.stdout + cliSessions.stderr, /Private announcement (?:summary|error)/);
+  assert.match(cliSessions.stdout, /Announcement recipient summary/);
   assert.match(cliSessions.stdout, /Ordinary summary/);
-  assert.match(cliSessions.stdout, /Ordinary error/);
   const handover = h.handOver(authorSession, `Continue the same work after reading the earlier notes from the agent. ${privateMessage}.`);
-  assert.throws(() => record(human.id, handover.to), /private to its agent/);
+  assert.doesNotThrow(() => record(human.id, handover.to));
 
   const app = startWeb(h, { me: human.handle, port: 18958 });
   try {
@@ -228,14 +224,13 @@ try {
     }).then(r => r.json());
     assert.deepEqual(sent, { ok: true, result: { recipients: 1 } });
     assert.equal(broadcasts(sender.id)[0].body, '@human: Sent from the Inbox API');
-    for (const id of [authorSession, idleId, inboxReader]) {
-      assert.deepEqual(await fetch(app.url + `/api/session/${id}/record`).then(r => r.json()), { entries: [], total: 0 });
-      assert.deepEqual(await fetch(app.url + `/api/session/${id}/log`).then(r => r.json()), []);
-    }
+    for (const id of [authorSession, idleId, inboxReader])
+      assert.ok((await fetch(app.url + `/api/session/${id}/record`).then(r => r.json())).total > 0, `S-${id} record is readable`);
+    assert.ok((await fetch(app.url + `/api/session/${idleId}/log`).then(r => r.json())).length > 0);
     const session = await fetch(app.url + `/api/session/${idleId}`).then(r => r.json());
-    assert.equal(session.private_record, true);
-    assert.equal(session.summary, null);
-    assert.equal(session.error, null);
+    assert.equal(session.private_record, undefined);
+    assert.equal(session.summary, 'Announcement recipient summary');
+    assert.equal(session.error, 'Announcement recipient error');
   } finally {
     await app.close();
   }
@@ -278,7 +273,6 @@ try {
   try {
     const recovered = new Harness(reopened);
     assert.equal(recovered.staff(running.id).broadcast_wake, 1);
-    assert.equal(recovered.session(idleId).private_broadcast, 1);
   } finally {
     reopened.raw.close();
   }

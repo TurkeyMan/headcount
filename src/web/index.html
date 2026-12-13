@@ -1625,11 +1625,6 @@ async function viewStaff(handle, tab) {
         sw.pending ? el('b', {}, `Switches to ${sw.pending.model || (sw.pending.model === null ? 'the default model' : s.model || 'the same model')}${sw.pending.account ? ' on ' + sw.pending.account : ''} at its next turn. `) : '',
         sw.handover ? el('b', {}, 'Handover asked for: waiting for the agent\'s brief. ') : '',
         s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '', cacheLine(s));
-      if (s.private_record) {
-        count = -1;
-        log.replaceChildren(el('div', { class: 'muted' }, 'This record is private to the agent because it contains announcement activity.'));
-        return;
-      }
       const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
       if (wantView === 'record') {
         const r = payload;

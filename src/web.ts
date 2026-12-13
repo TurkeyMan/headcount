@@ -185,7 +185,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     const file = join(h.context.logsDir, `S-${id}.log`);
     if (!existsSync(file)) return [];
     const entries = parseWebSessionLog(readFileSync(file, 'utf8'), tail);
-    return h.canViewBroadcastRecord(meId, h.session(id)) ? entries : [];
+    return entries;
   }
 
   /** One session as the Session tab shows it; also served alone so the tab can keep it current while open (T-78). */
@@ -193,8 +193,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
           selection: (r => r ? JSON.parse(r.payload) : null)(h.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, x.id)),
           cache: cacheView(h.db.get<LedgerTurn>('SELECT at, runtime, model, tokens_in, tokens_out, cache_read, cache_write FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', x.id)), resumable: resumability(x),
           ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null,
-          summary: h.canViewBroadcastRecord(meId, x) ? x.summary : null, error: h.canViewBroadcastRecord(meId, x) ? x.error : null,
-          private_record: !h.canViewBroadcastRecord(meId, x),
+          summary: x.summary, error: x.error,
           switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,
             handover: st.handover ? { model: st.handover.model, account: st.handover.account_id ? h.account(st.handover.account_id).name : null } : null,
             from: st.from_session ? `S-${st.from_session}` : null, to: st.to_session ? `S-${st.to_session}` : null }))(h.switchState(x)),
@@ -302,15 +301,13 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['GET /api/session/:id', /^\/api\/session\/S?-?(\d+)$/, m => {
       const session = h.session(Number(m[1])), row = sessionRow(session);
       const home = h.mayReadRecord(meId, session) && (session.status !== 'done' || session.keep_home) ? session.home_dir : null;
-      return { ...row, home, progress: row.private_record ? null : sessionProgress(session) };
+      return { ...row, home, progress: sessionProgress(session) };
     }],
     ['GET /api/session/:id/log', /^\/api\/session\/S?-?(\d+)\/log$/, (m, _b, url) => sessionLog(Number(m[1]), Number(url.searchParams.get('tail') ?? 300))],
     // T-7: the full record, as one history across runtimes: [{n, kind, role, name, text}], newest last
     ['GET /api/session/:id/record', /^\/api\/session\/S?-?(\d+)\/record$/, (m, _b, url) => {
       const session = h.session(Number(m[1]));
-      if (!h.canViewBroadcastRecord(meId, session)) return { total: 0, entries: [] };
-      const all = recordView(session.id, meId === session.staff_id), tail = Number(url.searchParams.get('tail') ?? 400);
-      if (!h.canViewBroadcastRecord(meId, h.session(session.id))) return { total: 0, entries: [] };
+      const all = recordView(session.id), tail = Number(url.searchParams.get('tail') ?? 400);
       return { total: all.length, entries: all.slice(-tail).map((t, i) => ({ n: all.length - Math.min(tail, all.length) + i + 1, kind: t.kind, role: t.role,
         name: t.kind === 'text' ? null : t.name, text: t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output })) };
     }],

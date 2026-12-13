@@ -75,8 +75,11 @@ assert.equal(typeof first.selection.pace, 'number'); assert.equal(first.selectio
 assert.equal(h.db.get<any>(`SELECT COUNT(*) n FROM events WHERE type='session.selected' AND entity_id=?`, sid).n, 1);
 h.definePosition({ slug: 'worker', worker_models: [opus] });
 assert.equal(h.queuePrompt(worker.id, 'More work'), sid); assert.equal(h.session(sid).model, model, 'existing session stays pinned');
-assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model }), /requested account or model/);
-assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Outside role list', model, account: 'b' }), /No eligible/);
+// T-222: an explicit model/account outside the role's default list is honoured, not refused.
+const outside = h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model });
+assert.equal(outside.selection.model, model, 'explicit model outside the role list is used');
+const outsidePair = h.spawnWorker({ by: boss, position: 'worker', brief: 'Outside role list', model, account: 'b' });
+assert.equal(outsidePair.selection.account_id, b.id, 'explicit account and model outside the role list are used');
 const explicit = h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model: opus, account: 'c' });
 assert.equal(h.staff(explicit.worker.slice(1)).account_id, c.id);
 assert.equal(explicit.selection.account_id, c.id, 'explicit account narrows selection without bypassing eligibility');
@@ -182,7 +185,8 @@ verify.setAccountUsage(a.id, usage(1)); verify.setAccountUsage(b.id, usage(70));
 const exactWorker = verify.spawnWorker({ by: boss, position: 'exact', brief: 'Exact account', model });
 assert.equal(exactWorker.selection.account_id, b.id, 'same model on an unlisted account is ineligible even at better pace');
 assert.equal(verify.spawnWorker({ by: boss, position: 'exact', brief: 'Legacy role model is an ordinary entry', model: opus }).selection.account_id, c.id);
-assert.throws(() => verify.spawnWorker({ by: boss, position: 'exact', brief: 'Unlisted account', account: 'a' }), /No eligible/);
+assert.equal(verify.spawnWorker({ by: boss, position: 'exact', brief: 'Unlisted account', account: 'a' }).selection.account_id, a.id,
+  'T-222: an explicit account outside the role list is used with its default model');
 verify.setAccountUsage(b.id, usage(100));
 assert.throws(() => verify.spawnWorker({ by: boss, position: 'exact', brief: 'Held exact choice', model }), /No eligible/);
 
@@ -222,6 +226,17 @@ verify.definePosition({ slug: 'standing-options', title: 'Standing options', wor
 const standingAgent = verify.hire({ handle: 'standing-agent', kind: 'agent', position: 'standing-options' });
 const standingSession = verify.session(verify.queuePrompt(standingAgent.id, 'Start on a standing role'));
 assert.equal(standingSession.account_id, a.id, 'standing roles exclude the exhausted account and pin the eligible pair');
+// T-222: an agent's own model/account setting is used even when its role lists only other models.
+const overridden = verify.hire({ handle: 'override-agent', kind: 'agent', position: 'standing-options' });
+verify.setStaff('override-agent', { account: 'c', model: opus });
+const overrideSession = verify.session(verify.queuePrompt(overridden.id, 'Start on my own model'));
+assert.equal(overrideSession.account_id, c.id, 'the agent account override is honoured outside the role list');
+assert.equal(overrideSession.model, opus, 'the agent model override is honoured outside the role list');
+const modelOnly = verify.hire({ handle: 'model-only-agent', kind: 'agent', position: 'standing-options' });
+verify.setStaff('model-only-agent', { model: opus });
+const modelOnlySession = verify.session(verify.queuePrompt(modelOnly.id, 'Start on my own model anywhere'));
+assert.equal(modelOnlySession.model, opus, 'a model-only override picks an account that serves it');
+assert.equal(modelOnlySession.account_id, c.id);
 verify.definePosition({ slug: 'legacy-account', title: 'Legacy account only', account: 'a', kind: 'worker' });
 const legacyAccount = verify.position('legacy-account');
 const accountOnly = verify.roleModelChoices(legacyAccount).pairs[0];
