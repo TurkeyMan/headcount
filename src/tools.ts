@@ -272,7 +272,7 @@ tool('search', 'Search company knowledge: knowledge base articles and conversati
   query: z.string().optional(), tags, in: z.array(z.enum(['kb', 'conversations'])).optional().describe('Default both'), limit: z.number().optional(),
 }, (c, a) => c.h.search(a));
 tool('kb_read', 'Read a knowledge base article.', { slug: z.string().describe('e.g. kb:deploy-process'), version: z.number().optional() }, (c, a) => c.h.kbRead(a.slug, a.version));
-tool('kb_write', 'Create or update a knowledge base article. The KB replaces private memory: record facts, decisions, conventions and project state others (or a future you) will need. Keep each article short and about one thing; update the existing article rather than adding a near-duplicate. Pass slug to update; omit it to create.', {
+tool('kb_write', 'Create or update a knowledge base article. The KB holds reusable knowledge: how something works, conventions and decisions others (or a future you) will need. It is not for work records: ticket progress, findings and evidence go on the ticket (ticket_note, items, result), review verdicts in review_submit, files in vault_store, handovers in handover_give. Keep each article short and about one thing; update the existing article rather than adding a near-duplicate. Pass slug to update; omit it to create.', {
   slug: z.string().optional(), title: z.string().optional(), body: z.string().optional().describe('Markdown. Short and factual.'), tags,
   note: z.string().optional().describe('One line on what changed and why'), about: z.array(z.string()).optional().describe('Related references, e.g. ["C-5","T-12"]'),
 }, (c, a) => c.h.kbWrite({ ...a, by: c.staffId }));

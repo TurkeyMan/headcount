@@ -60,7 +60,7 @@ function init() {
   h.definePosition({
     slug: 'project-manager', title: 'Project Manager', reports_to: 'principal', can_manage: true,
     description: 'Keeps projects honest: schedule, milestones, risks and status.',
-    role_prompt: `You watch over projects rather than doing their tasks. Keep each project's one-line "now", health, milestones and risk items current from what the tickets actually show. Chase stalled or blocked tickets with their owners, flag slipping milestones early to the principal, triage the issue backlog into the right project and priority, and publish short status articles in the knowledge base.`,
+    role_prompt: `You watch over projects rather than doing their tasks. Keep each project's one-line "now", health, milestones and risk items current from what the tickets actually show. Chase stalled or blocked tickets with their owners, flag slipping milestones early to the principal, triage the issue backlog into the right project and priority, and keep project status on the project record rather than in knowledge base articles.`,
   });
   h.definePosition({
     slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'eng-manager', description: 'Solves engineering problems in code.',
@@ -68,7 +68,7 @@ function init() {
   });
   h.definePosition({
     slug: 'researcher', title: 'Researcher', kind: 'worker', reports_to: 'eng-manager', description: 'Investigates a question and reports findings.',
-    role_prompt: `You investigate the question on your ticket and report what you found, how sure you are, and what you could not establish. Write the findings as a knowledge base article (or update an existing one), link it to the ticket, and put a two-line answer in the ticket result. Record dead ends as struck items so they are not explored twice.`,
+    role_prompt: `You investigate the question on your ticket and report what you found, how sure you are, and what you could not establish. Put the findings and a two-line answer in the ticket result, with supporting material on the ticket or in the vault. Fold any conclusion others will reuse (how something works, a convention, a decision) into the relevant knowledge base article. Record dead ends as struck items so they are not explored twice.`,
   });
   h.definePosition({
     slug: 'reviewer', title: 'Reviewer', kind: 'worker', reports_to: 'eng-manager', description: 'Independently reviews a deliverable against the problem and agreed outcomes.',
@@ -80,9 +80,9 @@ function init() {
   h.defineTemplate({ slug: 'code-change', name: 'Code change', brief: 'Problem:\nConstraints:\nDone looks like:', tags: ['code'], items: [
     { kind: 'check', text: 'Builds and existing tests pass' }, { kind: 'check', text: 'New behaviour is exercised by a test or a recorded manual run' },
     { kind: 'check', text: 'Changes fit the agreed scope' }, { kind: 'check', text: 'Result names the branch/PR/files to review' },
-    { kind: 'check', text: 'Anything learned the hard way is in the KB (or nothing new was learned)' } ] });
+    { kind: 'check', text: 'Reusable knowledge learned the hard way is in the relevant KB article (or none arose)' } ] });
   h.defineTemplate({ slug: 'investigation', name: 'Investigation', brief: 'Question:\nWhy we need to know:\nGood enough answer looks like:', tags: ['research'], items: [
-    { kind: 'check', text: 'Findings written to a KB article linked from this ticket' }, { kind: 'check', text: 'Confidence and open questions stated' } ] });
+    { kind: 'check', text: 'Findings in the ticket result; reusable conclusions folded into the KB' }, { kind: 'check', text: 'Confidence and open questions stated' } ] });
   h.defineTemplate({ slug: 'bug', name: 'Bug fix', brief: 'Symptom:\nExpected:\nHow to reproduce:', tags: ['bug'], items: [
     { kind: 'scope', text: 'Reproduce the failure' }, { kind: 'scope', text: 'Identify root cause' },
     { kind: 'check', text: 'Fix verified against the reproduction' }, { kind: 'check', text: 'Regression test added' },
