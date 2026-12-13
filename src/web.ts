@@ -125,7 +125,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     const model = s.kind === 'human' ? null : live
       ? { name: live.model, runtime: live.runtime, source: 'session' }
       : (r => ({ name: r.model, runtime: r.provider, source: 'default' }))(h.explainRuntime(s));
-    return { handle: s.handle, name: s.name, name_custom: !!s.name_custom, display: displayName(s), kind: s.kind, status: s.status, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, model, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w),
+    return { handle: s.handle, name: s.name, name_custom: !!s.name_custom, display: displayName(s), kind: s.kind, status: s.status, admin_retired: !!s.admin_retired_at, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, model, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w),
       // T-222: why the host last could not start this agent, until a session starts
       start_error: s.kind === 'agent' && s.start_error ? { reason: s.start_error, at: s.start_error_at } : null };
   };
