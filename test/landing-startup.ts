@@ -51,7 +51,8 @@ function dependencyFixture(target: string) {
   npm(target, 'install', '--ignore-scripts', '--no-audit', '--no-fund');
 }
 
-type Mode = 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery' | 'github-dependency' | 'github-deps-repair' | 'github-deps-hold';
+type Mode = 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery' | 'github-dependency' | 'github-deps-repair' | 'github-deps-hold'
+  | 'plain-deps';
 function createFixture(mode: Mode) {
   const target = join(root, mode, 'checkout'), home = join(root, mode, 'home');
   mkdirSync(target, { recursive: true });
@@ -82,8 +83,9 @@ function createFixture(mode: Mode) {
     writeFileSync(follower, readFileSync(follower, 'utf8').replace('Date.now() + 30_000', 'Date.now() + 100'));
   }
   const lock = join(target, 'package-lock.json');
-  if (mode === 'github-dependency') writeFileSync(lock, baselineLock);
-  if (mode.startsWith('github-deps')) dependencyFixture(target);
+  // Restarts fail closed without a lock. The application's packages resolve from the parent repository.
+  if (mode.includes('deps')) dependencyFixture(target);
+  else writeFileSync(lock, baselineLock);
   writeFileSync(join(target, 'tracked'), 'base');
   git(target, 'init', '-b', 'master');
   git(target, 'config', 'user.name', 'Fixture');
@@ -354,6 +356,66 @@ try {
           if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
         }
       }
+      if (p.exitCode === null && p.signalCode === null && !p.killed) p.kill('SIGKILL');
+      await exited;
+    }
+  }
+
+  // T-215: the plain restart path (no landing source) uses the dependency gate and the recovering waiter too.
+  {
+    const fixture = createFixture('plain-deps');
+    const port = await unusedPort();
+    const installed = join(fixture.target, 'node_modules', 'fixture-dep'), entry = join(installed, 'index.js');
+    const damageFlag = join(fixture.home, 'damage-after-gate'), hostLog = join(fixture.home, 'host.log');
+    // The application itself needs the package, and a test-only hook damages it after the gate has passed.
+    const cliSource = readFileSync(fixture.cli, 'utf8'), anchor = 'await checkRestartDependencies();';
+    assert.equal(cliSource.split(anchor).length, 2, 'one dependency gate call in replaceServe');
+    writeFileSync(fixture.cli, `import 'fixture-dep';\n` + cliSource.replace(anchor, `${anchor} { const fs = await import('node:fs');
+      const flag = ${JSON.stringify(damageFlag)}; if (fs.existsSync(flag)) { fs.rmSync(fs.readFileSync(flag, 'utf8')); fs.rmSync(flag); } }`));
+    const env: NodeJS.ProcessEnv = { ...process.env, HARNESS_HOME: fixture.home };
+    for (const key of ['HARNESS_LAND_SOURCE', 'HARNESS_LAND_PREFLIGHT_SHA256', 'HARNESS_FOLLOW_GITHUB', 'HARNESS_LAND_SYNC_GITHUB']) delete env[key];
+    const p = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fixture.cli, 'serve', '--as', 'boss', '--max', '0', '--port', String(port)],
+      { cwd: fixture.target, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env });
+    const exited = once(p, 'close');
+    let output = '';
+    p.stdout.on('data', chunk => { output += chunk; });
+    p.stderr.on('data', chunk => { output += chunk; });
+    const markerFile = join(fixture.home, 'host.alive');
+    const alivePid = () => { try { return (JSON.parse(readFileSync(markerFile, 'utf8')) as { pid: number }).pid; } catch { return undefined; } };
+    const serving = async () => {
+      try { const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) }); await response.text(); return response.ok; }
+      catch { return false; }
+    };
+    const replacedBy = async (old: number) => {
+      for (let tries = 0; tries < 600; tries++) {
+        const pid = alivePid();
+        if (pid && pid !== old && await serving()) return pid;
+        await delay(100);
+      }
+      assert.fail(`no replacement for ${old}\n${output}\n${existsSync(hostLog) ? readFileSync(hostLog, 'utf8') : ''}`);
+    };
+    try {
+      for (let tries = 0; tries < 150 && !(alivePid() === p.pid && await serving()); tries++) await delay(100);
+      assert.equal(alivePid(), p.pid, output);
+      // Partial damage before the restart: the gate in the running Serve reinstalls the package, then restarts.
+      rmSync(entry);
+      writeFileSync(join(fixture.home, 'host.restart'), JSON.stringify({ pid: p.pid }));
+      assert.equal((await exited)[0], 0, output);
+      const second = await replacedBy(p.pid!);
+      assert.match(output, /fixture-dep is missing index\.js[\s\S]*reinstalling damaged fixture-dep[\s\S]*repaired and verified/, output);
+      assert.ok(existsSync(entry));
+      assert.match(readFileSync(hostLog, 'utf8'), /Old PID exited\. Starting replacement serve\./);
+      // Damage after the gate passed: the replacement dies at startup, the waiter repairs, verifies and starts it again.
+      writeFileSync(damageFlag, entry);
+      writeFileSync(join(fixture.home, 'host.restart'), JSON.stringify({ pid: second }));
+      await replacedBy(second);
+      assert.equal(existsSync(damageFlag), false, 'the hook ran');
+      assert.match(readFileSync(hostLog, 'utf8'), /Replacement serve exited: 1[\s\S]*fixture-dep is missing index\.js[\s\S]*repaired and verified\. Starting the replacement again/);
+      assert.ok(existsSync(entry));
+      console.log('PASS actual Serve plain restart repairs partial damage before restarting and recovers a replacement that dies after the gate');
+    } finally {
+      const pid = alivePid();
+      if (pid) try { process.kill(pid, 'SIGKILL'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
       if (p.exitCode === null && p.signalCode === null && !p.killed) p.kill('SIGKILL');
       await exited;
     }
