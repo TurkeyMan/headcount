@@ -64,7 +64,7 @@ class Node {
 const document = {createElement:(tag:string)=>new Node(tag), createTextNode:(s:string)=>new Node('#text',s), createDocumentFragment:()=>new Node()};
 let payload:any = {messages:[{id:1,author:'@other',at:'now',body}],ticket_refs:structuredClone(refs)};
 const pending: (()=>void)[]=[];
-const context = vm.createContext({document, console, location:{hash:'#/conversations/C-1'}, S:{me:'manu'},
+const context = vm.createContext({contextReadAbort:new AbortController(),document, console, location:{hash:'#/conversations/C-1'}, S:{me:'manu'},
   api:async()=>structuredClone(payload), when:()=>'', keepDraft:()=>()=>{}, chatDraft:()=>({}), watchDraft:()=>{}, imageTray:()=>({strip:new Node(),count:()=>0}),
   setInterval:(fn:()=>void)=>{pending.push(fn);return 1;}, clearInterval:()=>{}, refresh:()=>{}, sendsOnEnter:()=>false });
 const script = inline;
