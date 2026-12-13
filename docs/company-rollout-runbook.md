@@ -83,6 +83,8 @@ Only after stage A is verified and Morgan has approved the secondary scope (see 
    - A runtime action in a secondary (for example spawning a worker) is refused with "Not available for company …".
    - Headcount still behaves exactly as in stage A.
 
+Secondaries have no Host, so messages and mentions there are stored as undelivered notices. Before any later step attaches a Host to a secondary (T-92), review those notices: under T-221 a human's direct message or mention starts the addressed agent.
+
 **Rollback for B:** restart Serve without `--companies`. The app returns to Headcount alone (stage A), and the secondary
 homes and records stay as they are. Removing a single company means removing its entry from the file and restarting. No
 data is deleted or moved in either case.

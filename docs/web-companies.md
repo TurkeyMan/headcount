@@ -63,7 +63,7 @@ before any DB access for that request.
 
 Classes:
 - **read:** no writes.
-- **record:** writes rows or files in that company's own DB/home only. Stored events and notices stay local records with no Host to deliver them.
+- **record:** writes rows or files in that company's own DB/home only. Stored events and notices stay local records with no Host to deliver them. Since T-221, a Host starts any agent with no live session when a human sends it a direct message or @mention. That logic is Host-only, so in a secondary the message and notice are only stored (tested). Those undelivered notices would start agents if a Host were ever attached to that database, which belongs to the T-92 dispatch decision.
 
 Two layers sit behind the table:
 

@@ -97,6 +97,7 @@ const openwatt = company('openwatt'), beautifulcode = company('beautifulcode');
   h.db.run("UPDATE staff SET status='retired' WHERE handle='oldworker'");
   // An active agent with running, queued and idle session rows (e.g. an imported database): pause/resume would touch them.
   h.hire({ handle: 'busy', kind: 'agent', position: 'coder' });
+  h.hire({ handle: 'idleagent', kind: 'agent', position: 'manager' });   // standing agent, no session (T-221 would start it under a Host)
   for (const status of ['running', 'queued', 'stopped'])
     h.db.run('INSERT INTO sessions (staff_id,status,prompt,created_at,updated_at) VALUES (?,?,?,?,?)', h.staff('busy').id, status, 'fixture', '2026-01-01', '2026-01-01');
 }
@@ -187,6 +188,13 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   }), /late failure/);
   assert.deepEqual(files(), [...filesBefore, 'foreign-upload.png'].sort());
   rmSync(foreign);
+  // T-221: a human's direct message or @mention starts an agent with no live session, but only in a Host. A secondary
+  // has none: the message and its notice are stored, nothing is queued or started.
+  const sessionsBeforeMention = sessionRows(ow);
+  const mention = await call('/api/company/openwatt/tool/conv_open', { members: ['idleagent'], title: 'direct', message: '@idleagent please look' });
+  assert.equal(mention.status, 200, JSON.stringify(mention.json).slice(0, 200));
+  assert.equal(sessionRows(ow), sessionsBeforeMention);
+  assert.ok(ow.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', ow.staff('idleagent').id)!.n > 0, 'notice stored, undelivered');
   // Every current tool is classified or refused by omission; a newly added tool is refused until classified.
   for (const name of TOOL_NAMES) assert.equal(secondaryAllows('POST /api/tool/:name', name, {}), Object.hasOwn(SECONDARY_TOOLS, name) && name !== 'staff_hire', name);
   assert.equal(secondaryAllows('POST /api/tool/:name', 'broadcast_notice', { delivery: 'next_turn' }), true);
