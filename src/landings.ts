@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Harness } from './harness.ts';
+import { GithubDeployment, type GithubDeploymentOptions } from './github-deployment.ts';
 import { checkCandidate, importCandidate, LandingConflict, prepareCandidate, publishCandidate, pushLandedMaster } from './landing-git.ts';
 import { cleanTarget, commonGitDir, publicationLocked, recoverPublication, targetHead } from './landing-worktree.ts';
 import { recordLanding, recordLandingSync, verifyLanding, type Landing } from './landing-queue.ts';
@@ -16,6 +17,7 @@ type Options = {
   log: (line: string) => void;
   stopping?: () => boolean;
   check?: typeof checkCandidate;
+  githubFollower?: Pick<GithubDeploymentOptions, 'verifyMasterCi' | 'bootDeployment'>;
 };
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -28,6 +30,7 @@ export class Landings {
   private readonly options: Options;
   private readonly bootHead: string;
   private readonly lockPath: string;
+  private readonly githubDeployment?: GithubDeployment;
 
   constructor(h: Harness, options: Options) {
     this.h = h;
@@ -35,6 +38,22 @@ export class Landings {
     this.bootHead = targetHead(options.target);
     if (options.expectedBootHead && options.expectedBootHead !== this.bootHead) throw new Error('Master changed after serve preflight.');
     this.lockPath = join(commonGitDir(options.target), 'harness-landing.sqlite');
+    if (options.githubFollower) {
+      if (options.syncDestination) throw new Error('GitHub follow and outbound sync cannot run together.');
+      this.h.db.tx(() => {
+        if (this.next()) throw new Error('Resolve pending local landings before enabling the GitHub follower.');
+        this.h.db.run('INSERT OR IGNORE INTO github_follower (singleton) VALUES (1)');
+      });
+      this.githubDeployment = new GithubDeployment(h, {
+        ...options, ...options.githubFollower, bootHead: this.bootHead, stopping: options.stopping ?? (() => false),
+      });
+    } else if (this.h.db.get('SELECT 1 FROM github_follower')) {
+      this.h.db.tx(() => {
+        if (this.h.db.get(`SELECT 1 FROM github_deployments WHERE state IN ('publishing','restart_pending','blocked')`))
+          throw new Error('Resolve the unfinished GitHub deployment before restoring local landings.');
+        this.h.db.run('DELETE FROM github_follower');
+      });
+    }
   }
 
   markServeReady() { this.ready = true; }
@@ -58,7 +77,8 @@ export class Landings {
   }
 
   private async run() {
-    if (!this.pendingSync() && !this.next()) return;
+    if (this.githubDeployment && !this.githubDeployment.due()) return;
+    if (!this.githubDeployment && !this.pendingSync() && !this.next()) return;
     // A second serve process or HARNESS_HOME pointing at the same Git common directory
     // shares the SQLite write lock. OS-held locks are released even on abrupt exit.
     const lock = new DatabaseSync(this.lockPath);
@@ -67,6 +87,10 @@ export class Landings {
       catch (error) {
         if ((error as { errcode?: number }).errcode === 5) return;
         throw error;
+      }
+      if (this.githubDeployment) {
+        await this.githubDeployment.tick();
+        return;
       }
       const sync = this.pendingSync();
       if (sync) {

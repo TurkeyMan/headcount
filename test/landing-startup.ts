@@ -32,7 +32,7 @@ async function unusedPort() {
   return address.port;
 }
 
-function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge') {
+function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery') {
   const target = join(root, mode, 'checkout'), home = join(root, mode, 'home');
   mkdirSync(target, { recursive: true });
   mkdirSync(home);
@@ -45,6 +45,22 @@ function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge')
   const refresh = /^export const refreshAccounts = .*;$/m;
   assert.match(accountSource, refresh);
   writeFileSync(accounts, accountSource.replace(refresh, 'export const refreshAccounts = async () => [];'));
+  const github = mode.startsWith('github');
+  const remote = join(root, mode, 'upstream.git');
+  if (github) {
+    const cli = join(target, 'src', 'cli.ts');
+    writeFileSync(cli, readFileSync(cli, 'utf8')
+      .replace("'https://github.com/TurkeyMan/headcount.git'", JSON.stringify(remote))
+      .replace('githubSyncDestination(landingSource!) !== source', 'landingSource !== source'));
+    writeFileSync(join(target, 'src', 'github-master-ci.ts'), `import { existsSync } from 'node:fs';
+    export function createGithubMasterCiVerifier() {
+      return async sha => existsSync(${JSON.stringify(join(home, 'ci-approved'))})
+        ? { status: 'passed', sha, runId: 123, attempt: 2 }
+        : { status: 'pending', reason: 'Fixture CI still running.' };
+    }`);
+    const follower = join(target, 'src', 'github-deployment.ts');
+    writeFileSync(follower, readFileSync(follower, 'utf8').replace('Date.now() + 30_000', 'Date.now() + 100'));
+  }
   writeFileSync(join(target, 'tracked'), 'base');
   git(target, 'init', '-b', 'master');
   git(target, 'config', 'user.name', 'Fixture');
@@ -72,6 +88,12 @@ function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge')
   writeFileSync(join(target, 'seed.log'), 'keep untracked');
   const dbPath = join(home, 'harness.db'), h = new Harness(new DB(dbPath));
   const boss = h.hire({ handle: 'boss', kind: 'human' }).id;
+  if (github) {
+    git(target, 'clone', '--bare', '.', remote);
+    git(remote, 'update-ref', 'refs/heads/master', candidate);
+    h.db.raw.close();
+    return { target, home, cli, marker, base, candidate, dbPath, remote };
+  }
   const ticket = h.createTicket({ by: boss, title: 'Fixture landing' });
   const item = h.addItem({ on: `T-${ticket}`, by: boss, kind: 'check', text: 'Fixture approval' });
   const event = h.emit({ type: 'review.requested', entity: ['ticket', ticket], summary: 'Fixture request' });
@@ -80,7 +102,7 @@ function createFixture(mode: 'staged' | 'mixed' | 'committed' | 'foreign-merge')
     commit_id,base_id,tree_id,review_base_id,state,candidate_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'publishing',?,?,?)`,
     boss, item, event, time, boss, 'Fixture', reviewed, base, tree, reviewBase, candidate, time, time);
   h.db.raw.close();
-  return { target, home, cli, marker, base, candidate, dbPath };
+  return { target, home, cli, marker, base, candidate, dbPath, remote };
 }
 
 function view(dbPath: string) {
@@ -175,6 +197,74 @@ try {
       console.log(`PASS actual serve entry with publication journal: ${mode}`);
     } finally {
       if (p.exitCode === null && p.signalCode === null) p.kill('SIGKILL');
+      await exited;
+    }
+  }
+  for (const mode of ['github', 'github-recovery'] as const) {
+    const fixture = createFixture(mode);
+    const port = await unusedPort();
+    if (mode === 'github-recovery') {
+      const db = new DB(fixture.dbPath);
+      db.run(`INSERT INTO github_deployments (base_id,candidate_id,run_id,run_attempt,state,detail)
+        VALUES (?,?,123,2,'publishing','Crash after ref update')`, fixture.base, fixture.candidate);
+      db.raw.close();
+      await stage(fixture, 'committed');
+    }
+    const args = ['--disable-warning=ExperimentalWarning', '--import', preload,
+      fixture.cli, 'serve', '--as', 'boss', '--max', '0', '--port', String(port)];
+    const p = spawn(process.execPath, args, { cwd: fixture.target, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: {
+      ...process.env, HARNESS_HOME: fixture.home, HARNESS_LAND_SOURCE: fixture.remote, HARNESS_LAND_PREFLIGHT_SHA256: pin,
+      HARNESS_FOLLOW_GITHUB: '1', HARNESS_GITHUB_CI_WORKFLOW_BLOB: '1'.repeat(40), HARNESS_LAND_SYNC_GITHUB: undefined,
+    } });
+    const exited = once(p, 'close');
+    let output = '';
+    p.stdout.on('data', chunk => { output += chunk; });
+    p.stderr.on('data', chunk => { output += chunk; });
+    const rows = () => {
+      const db = new DB(fixture.dbPath);
+      try { return db.all<{ state: string; candidate_id: string; run_id: number; run_attempt: number }>(
+        'SELECT state,candidate_id,run_id,run_attempt FROM github_deployments'); }
+      finally { db.raw.close(); }
+    };
+    const markerFile = join(fixture.home, 'host.alive');
+    try {
+      if (mode === 'github') {
+        for (let tries = 0; tries < 150 && !output.includes('Fixture CI still running'); tries++) await delay(100);
+        assert.match(output, /held by CI \(pending\): Fixture CI still running/);
+        assert.equal(git(fixture.target, 'rev-parse', 'HEAD'), fixture.base);
+        assert.equal(rows().length, 0);
+        assert.throws(() => execFileSync(process.execPath, [fixture.cli, '--as', 'boss', 'land_request',
+          'review_item=1', `commit=${fixture.candidate}`, `base=${fixture.base}`, `tree=${fixture.base}`],
+        { cwd: fixture.target, env: { ...process.env, HARNESS_HOME: fixture.home }, stdio: ['ignore', 'pipe', 'pipe'] }),
+        /GitHub master is the integration source/);
+        writeFileSync(join(fixture.home, 'ci-approved'), 'green');
+      }
+      for (let tries = 0; tries < 150 && rows()[0]?.state !== 'succeeded'; tries++) await delay(100);
+      const handoffLog = join(fixture.home, 'logs', 'host-serve.out.log');
+      assert.deepEqual(rows().map(row => ({ ...row })), [{ state: 'succeeded', candidate_id: fixture.candidate, run_id: 123, run_attempt: 2 }],
+        output + (existsSync(handoffLog) ? readFileSync(handoffLog, 'utf8') : ''));
+      const { pid } = JSON.parse(readFileSync(markerFile, 'utf8')) as { pid: number };
+      if (mode === 'github') {
+        assert.notEqual(pid, p.pid);
+        assert.equal((await exited)[0], 0);
+      } else assert.equal(pid, p.pid);
+      const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(3000) });
+      assert.ok(response.ok);
+      await response.text();
+      assert.equal(git(fixture.target, 'rev-parse', 'HEAD'), fixture.candidate);
+      assert.equal(readFileSync(fixture.marker, 'utf8'), 'candidate loaded');
+      assert.equal(readFileSync(join(fixture.target, 'seed.log'), 'utf8'), 'keep untracked');
+      await delay(1800);
+      assert.equal(rows().length, 1, 'same GitHub tip must not deploy twice');
+      console.log(`PASS actual serve entry with GitHub deployment: ${mode}`);
+    } finally {
+      if (existsSync(markerFile)) {
+        const { pid } = JSON.parse(readFileSync(markerFile, 'utf8')) as { pid: number };
+        try { process.kill(pid, 'SIGKILL'); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+        }
+      }
+      if (p.exitCode === null && p.signalCode === null && !p.killed) p.kill('SIGKILL');
       await exited;
     }
   }
