@@ -174,7 +174,7 @@ const r2 = del('manu', w2.handle);
 const tomb1 = h.staff(w1.id), tomb2 = h.staff(w2.id);
 assert.equal(r1.tombstone, `@deleted-worker-${w1.id}`);
 assert.equal(tomb1.handle, `deleted-worker-${w1.id}`); assert.equal(tomb1.name, 'Deleted worker');
-assert.ok(tomb1.deleted_at); assert.equal(tomb1.persona, null); assert.equal(tomb1.manager_id, null);
+assert.ok(tomb1.deleted_at); assert.equal(tomb1.start_error, null); assert.equal(tomb1.start_error_at, null); assert.equal(tomb1.persona, null); assert.equal(tomb1.manager_id, null);
 assert.notEqual(tomb1.id, tomb2.id, 'one tombstone per worker');
 assert.equal(r1.sessions_deleted, 2); assert.equal(r2.sessions_deleted, 1);
 assert.equal(r1.native_unresolved, undefined); assert.equal(r1.files_failed, undefined);

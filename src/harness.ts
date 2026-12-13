@@ -2266,7 +2266,7 @@ export class Harness {
       this.db.run(`DELETE FROM sessions WHERE id IN ${list}`);
       const tombstone = DELETED_HANDLE_PREFIX + id;
       this.db.run('INSERT INTO reserved_handles (handle,staff_id,reserved_at) VALUES (?,?,?)', who.handle, id, at);
-      this.db.run(`UPDATE staff SET handle=?, name=?, name_custom=1, persona=NULL, model=NULL, account_id=NULL, manager_id=NULL, broadcast_wake=0, deleted_at=? WHERE id=?`,
+      this.db.run(`UPDATE staff SET handle=?, name=?, name_custom=1, persona=NULL, model=NULL, account_id=NULL, manager_id=NULL, broadcast_wake=0, start_error=NULL, start_error_at=NULL, deleted_at=? WHERE id=?`,
         tombstone, DELETED_WORKER_NAME, at, id);
       // Quiet audit: who did it and how much went, no content (C-754 #6501).
       this.emit({ type: 'staff.deleted', entity: ['staff', id], actor: by,
