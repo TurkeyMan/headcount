@@ -45,7 +45,7 @@ try{
    assert.equal(await name().inputValue(),'Alpha draft '+width);assert.equal(await page.evaluate(()=>savedProjectName===document.querySelector('.project-editor [name="name"]')),true);
    await clickCategory('accounts');await page.locator('h1').filter({hasText:/Accounts/}).waitFor();await clickCategory('projects');await name().waitFor();
    assert.equal(await name().inputValue(),'Alpha draft '+width);assert.equal(await page.evaluate(()=>savedProjectName===document.querySelector('.project-editor [name="name"]')),true);
-   await page.locator('.project-editor button[type="submit"]').click();await page.getByText('Project saved.',{exact:true}).waitFor();
+   await page.locator('.project-editor button[type="submit"]').click();await page.locator('.project-list [data-project="new"]').filter({hasText:'Alpha draft '+width}).waitFor();assert.equal(await page.locator('.project-editor form').count(),0);
   });
   await step('typed new creation remains separate and duplicate is not dispatched',async()=>{
    await projectAction('New project');assert.equal(await slug().isDisabled(),false);assert.equal(await slug().inputValue(),'');
@@ -54,7 +54,7 @@ try{
   });
   await step('two-home empty/list create and same-slug records stay isolated',async()=>{
    await openSidebar();await page.locator('select[aria-label="Company"]').selectOption('t252-beta');await page.waitForURL(beta+'**');await page.locator('.client-rail a[href="#/settings"]').click();await clickCategory('projects');
-   if(width===1440){await page.getByText('No projects in this company.',{exact:true}).waitFor();await projectAction('New project');await slug().fill('same');await name().fill('Beta same');await page.locator('.project-editor button[type="submit"]').click();await page.getByText('Project saved.',{exact:true}).waitFor();}
+   if(width===1440){await page.getByText('No projects in this company.',{exact:true}).waitFor();await projectAction('New project');await slug().fill('same');await name().fill('Beta same');await page.locator('.project-editor button[type="submit"]').click();await page.locator('.project-list [data-project="same"]').filter({hasText:'Beta same'}).waitFor();}
    await selectProject('same');assert.equal(await name().inputValue(),'Beta same');
    const rows=await page.request.get(fixture.url+'/api/company/t252-alpha/projects').then(r=>r.json());assert.equal(rows.find(row=>row.slug==='same').name,'Alpha same');
   });

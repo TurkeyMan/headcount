@@ -788,7 +788,7 @@ function setInjectedContext(next) {
   if(next!=null&&(typeof next.id!=='string'||!next.id))throw new Error('Valid explicit company required');
   invalidateKb();invalidateTicketFilters();
   if(typeof companySettingsView!=='undefined'){companySettingsView?.dispose();companySettingsView=null;}
-  if(typeof normalProjects!=='undefined'&&normalProjects){normalProjects.view.dispose();normalProjects.host.remove();normalProjects=null;}
+  if(typeof normalProjects!=='undefined'&&normalProjects){normalProjects.view.dispose();normalProjects.host.remove();normalProjects=null;shell.setViewAvailable('projects',false);}
   memberPresentation?.dispose();memberPresentation=null;
   document.body.classList.remove('member-landing');
   injectedContext=null;contextEpoch++;routeEpoch++;contextReadAbort.abort();contextReadAbort=new AbortController();clearInterval(viewTimer);
