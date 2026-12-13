@@ -178,6 +178,7 @@ CREATE TABLE IF NOT EXISTS landings (
   review_item_id INTEGER NOT NULL REFERENCES items(id), review_event_id INTEGER NOT NULL REFERENCES events(id),
   review_stamp TEXT NOT NULL, reviewer_id INTEGER NOT NULL REFERENCES staff(id), verdict TEXT NOT NULL,
   approval_event_id INTEGER REFERENCES events(id),
+  rebase_assertion_id INTEGER REFERENCES events(id),
   commit_id TEXT NOT NULL, base_id TEXT NOT NULL, tree_id TEXT NOT NULL,
   state TEXT NOT NULL, candidate_id TEXT, detail TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
@@ -303,6 +304,7 @@ export class DB {
         this.ensureColumn('items', 'reviewer_id', 'INTEGER REFERENCES staff(id)');   // T-36 / D-4: set on a ticket's review check: who reviews it (review_request routes rounds back to them)
         this.ensureColumn('items', 'landing_approval_id', 'INTEGER REFERENCES events(id)');
         this.ensureColumn('landings', 'approval_event_id', 'INTEGER REFERENCES events(id)');
+        this.ensureColumn('landings', 'rebase_assertion_id', 'INTEGER REFERENCES events(id)');
         this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
         this.ensureColumn('sessions', 'switch_json', 'TEXT');   // T-7: a model/account change or handover waiting to be applied, and how the session came to be (JSON)
         // T-57: a database made by an earlier cut of the usage tables lacks these; the archive indexes need them, so they come after

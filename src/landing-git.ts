@@ -1,21 +1,22 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { Landing } from './landing-queue.ts';
+import type { Landing, LandingTuple } from './landing-queue.ts';
 import { MASTER, TAIL, cleanTarget, gitArgs, gitEnv, localGit,
   matchesCheckedOutTree, protectUntracked, requireFullCheckout, tail, targetHead } from './landing-worktree.ts';
 
 const GIT_TIMEOUT = 120_000;
 const CHECK_TIMEOUT = 180_000;
 
-function command(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeout: number, label: string): Promise<string> {
+function command(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeout: number, label: string, stdin: number | 'ignore' = 'ignore'): Promise<string> {
   return new Promise((done, fail) => {
-    const child = spawn(file, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(file, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: [stdin, 'pipe', 'pipe'] });
     let stdout = '', output = '', expired = false;
-    for (const stream of [child.stdout, child.stderr]) stream.on('data', data => {
+    const stdoutPipe = child.stdout!, stderrPipe = child.stderr!;
+    for (const stream of [stdoutPipe, stderrPipe]) stream.on('data', data => {
       output = (output + data.toString()).slice(-TAIL);
-      if (stream === child.stdout) stdout = (stdout + data.toString()).slice(-TAIL);
+      if (stream === stdoutPipe) stdout = (stdout + data.toString()).slice(-TAIL);
     });
     const timer = setTimeout(() => {
       expired = true;
@@ -28,8 +29,8 @@ function command(file: string, args: string[], cwd: string, env: NodeJS.ProcessE
         }
       }
       // An inherited pipe in a surviving subprocess must not keep the host waiting.
-      child.stdout.destroy();
-      child.stderr.destroy();
+      stdoutPipe.destroy();
+      stderrPipe.destroy();
     }, timeout);
     child.once('error', error => { clearTimeout(timer); fail(new Error(`${label}: ${error.message}`)); });
     child.once('close', (code, signal) => {
@@ -51,34 +52,104 @@ function trustedSource(source: string) {
   return url.href;
 }
 
-export async function prepareCandidate(source: string, scratch: string, row: Landing) {
-  const candidateDir = join(scratch, 'checkout');
-  mkdirSync(candidateDir);
-  await git(candidateDir, ['init', '--initial-branch=master']);
-  await git(candidateDir, ['fetch', '--no-tags', '--', trustedSource(source), row.commit_id]);
-  if (await git(candidateDir, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}']) !== row.commit_id)
+async function fetchCommit(cwd: string, source: string, commit: string) {
+  await git(cwd, ['fetch', '--no-tags', '--', source, commit]);
+  if (await git(cwd, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}']) !== commit)
     throw new Error('The trusted source did not return the reviewed commit.');
-  const parents = (await git(candidateDir, ['show', '-s', '--format=%P', row.commit_id])).split(' ');
-  const transitionMerge = parents.length === 2 && parents[0] === row.base_id;
+}
+
+async function verifyTuple(cwd: string, { commit, base, tree }: LandingTuple, allowTransitionMerge: boolean) {
+  const parents = (await git(cwd, ['show', '-s', '--format=%P', commit])).split(' ');
+  const transitionMerge = allowTransitionMerge && parents.length === 2 && parents[0] === base;
   if (!transitionMerge) {
-    if (parents.length !== 1 || row.commit_id === row.base_id)
+    if (parents.length !== 1 || commit === base)
       throw new Error('The reviewed linear head must be a strict descendant of the expected master.');
     try {
-      await git(candidateDir, ['merge-base', '--is-ancestor', row.base_id, row.commit_id]);
+      await git(cwd, ['merge-base', '--is-ancestor', base, commit]);
     } catch (error) {
       throw new Error(`The reviewed linear head must descend from the expected master.\n${(error as Error).message}`);
     }
-    if (await git(candidateDir, ['rev-list', '--count', '--merges', `${row.base_id}..${row.commit_id}`]) !== '0')
+    if (await git(cwd, ['rev-list', '--count', '--merges', `${base}..${commit}`]) !== '0')
       throw new Error('The reviewed linear range contains a merge commit.');
   }
-  if (await git(candidateDir, ['rev-parse', `${row.commit_id}^{tree}`]) !== row.tree_id)
+  if (await git(cwd, ['rev-parse', `${commit}^{tree}`]) !== tree)
     throw new Error('The resulting commit does not match the reviewed base and tree.');
+}
+
+async function patchId(cwd: string, path: string, base: string, commit: string) {
+  await git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--binary', '--full-index',
+    '--no-color', '--src-prefix=a/', '--dst-prefix=b/', '--unified=0', `--output=${path}`, base, commit, '--']);
+  const input = openSync(path, 'r');
+  try {
+    const output = await command('git', gitArgs(['patch-id', '--verbatim']), cwd, gitEnv(), GIT_TIMEOUT, 'git patch-id', input);
+    return /^([0-9a-f]{40}) [0-9a-f]{40}$/.exec(output)?.[1];
+  } finally { closeSync(input); }
+}
+
+async function verifyRebase(cwd: string, scratch: string, original: LandingTuple, rebased: LandingTuple) {
+  // Keep the commit list within the bounded command output and limit replay work.
+  const limit = 64;
+  const commits = async ({ base, commit }: LandingTuple) =>
+    (await git(cwd, ['rev-list', '--reverse', `--max-count=${limit + 1}`, `${base}..${commit}`])).split('\n');
+  const patch = join(scratch, 'rebase.patch');
+  const diff = (base: string, commit: string) => localGit(cwd, '-c', 'core.quotePath=true', 'diff',
+    '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', base, commit, '--');
+  try {
+    if (original.base === rebased.base) throw new Error('The master base must advance.');
+    await git(cwd, ['merge-base', '--is-ancestor', original.base, rebased.base]);
+    const before = await commits(original), after = await commits(rebased);
+    if (before.length > limit || before.length !== after.length)
+      throw new Error(`The linear stacks must have the same commit count (maximum ${limit}).`);
+    let oldParent = original.base, newParent = rebased.base;
+    let usedPatchId = false;
+    const noConfig = join(scratch, 'unused-git-config');
+    const replayEnv = { ...gitEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: noConfig, GIT_ATTR_NOSYSTEM: '1' };
+    for (const [i, oldCommit] of before.entries()) {
+      const newCommit = after[i];
+      const oldDelta = diff(oldParent, oldCommit), newDelta = diff(newParent, newCommit);
+      if (!oldDelta || !newDelta) throw new Error(`Commit ${i + 1} has an empty delta.`);
+      if (oldDelta !== newDelta) {
+        const oldPatch = await patchId(cwd, patch, oldParent, oldCommit);
+        if (!oldPatch || oldPatch !== await patchId(cwd, patch, newParent, newCommit))
+          throw new Error(`Commit ${i + 1} has a different patch.`);
+        usedPatchId = true;
+      }
+      // Use the old parent as the merge base, just as a cherry-pick would.
+      // No checkout or caller-provided merge driver can resolve a replay conflict.
+      const replayArgs = ['-c', `core.attributesFile=${noConfig}`, 'merge-tree', '--write-tree',
+        '--no-messages', `--merge-base=${oldParent}`, newParent, oldCommit];
+      const replayed = await command('git', gitArgs(replayArgs), cwd, replayEnv, GIT_TIMEOUT, 'git merge-tree');
+      if (replayed !== await git(cwd, ['rev-parse', `${newCommit}^{tree}`]))
+        throw new Error(`Commit ${i + 1} differs from the clean replay tree.`);
+      oldParent = oldCommit;
+      newParent = newCommit;
+    }
+    return usedPatchId ? 'patch-id-and-replay' : 'objects-and-replay';
+  } catch (error) {
+    throw new Error(`Carry-forward could not verify an equal, conflict-free rebase. Request review of the rebase delta.\n${(error as Error).message}`);
+  }
+}
+
+export async function prepareCandidate(source: string, scratch: string, row: Landing, original?: LandingTuple) {
+  const trusted = trustedSource(source);
+  const candidateDir = join(scratch, 'checkout');
+  mkdirSync(candidateDir);
+  await git(candidateDir, ['init', '--template=', '--initial-branch=master']);
+  const rebased = { commit: row.commit_id, base: row.base_id, tree: row.tree_id };
+  await fetchCommit(candidateDir, trusted, rebased.commit);
+  await verifyTuple(candidateDir, rebased, !original);
+  let rebaseMethod: Awaited<ReturnType<typeof verifyRebase>> | undefined;
+  if (original) {
+    await fetchCommit(candidateDir, trusted, original.commit);
+    await verifyTuple(candidateDir, original, false);
+    rebaseMethod = await verifyRebase(candidateDir, scratch, original, rebased);
+  }
   const candidate = row.commit_id;
   await git(candidateDir, ['checkout', '--detach', candidate]);
   // A source landing does not install or replace the live host's dependencies.
   if (await git(candidateDir, ['diff', '--name-only', row.base_id, candidate, '--', 'package-lock.json']))
     throw new Error('The dependency lock changed. Deploy dependencies separately before enabling a source-only landing.');
-  return { candidate, candidateDir };
+  return { candidate, candidateDir, rebaseMethod };
 }
 
 const manualFixtures = new Set([

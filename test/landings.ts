@@ -44,15 +44,21 @@ function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim();
 }
 const content = (path: string) => readFileSync(path, 'utf8').trim();
+const context = Array.from({ length: 10 }, (_, i) => `context ${i}\n`).join('');
 
-function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' | 'divergent' = 'merge') {
+function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' | 'divergent' = 'merge', structured = false) {
   const dir = join(home, label), target = join(dir, 'target'), source = join(dir, 'source');
   mkdirSync(target, { recursive: true });
   git(target, 'init', '-b', 'master');
   git(target, 'config', 'user.name', 'Fixture');
   git(target, 'config', 'user.email', 'fixture@harness.invalid');
   writeFileSync(join(target, '.gitignore'), 'ignored.dat\ndata/\n');
-  writeFileSync(join(target, 'tracked'), 'base\n');
+  const suffix = structured ? context : '';
+  writeFileSync(join(target, 'tracked'), 'base\n' + suffix);
+  if (structured) {
+    writeFileSync(join(target, 'original-name'), 'content to rename\n');
+    writeFileSync(join(target, 'binary'), Buffer.from([0, 1, 2]));
+  }
   git(target, 'add', '.');
   git(target, 'commit', '-m', 'base');
   const base = git(target, 'rev-parse', 'HEAD');
@@ -60,11 +66,16 @@ function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' |
   git(source, 'config', 'user.name', 'Fixture');
   git(source, 'config', 'user.email', 'fixture@harness.invalid');
   git(source, 'switch', '-c', 'topic');
-  writeFileSync(join(source, 'tracked'), 'reviewed\n');
+  writeFileSync(join(source, 'tracked'), 'reviewed\n' + suffix);
   writeFileSync(join(source, 'new-file'), 'reviewed addition\n');
   writeFileSync(join(source, 'ignored.dat'), 'reviewed addition\n');
   git(source, 'add', 'tracked', 'new-file');
   git(source, 'add', '-f', 'ignored.dat');
+  if (structured) {
+    git(source, 'mv', 'original-name', 'new-name');
+    writeFileSync(join(source, 'binary'), Buffer.from([0, 2, 3]));
+    git(source, 'add', 'binary');
+  }
   git(source, 'commit', '-m', 'topic change');
   git(source, 'switch', 'master');
   git(source, 'merge', '--no-ff', '-m', 'reviewed merge', 'topic');
@@ -74,8 +85,9 @@ function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' |
     git(source, 'commit', '--allow-empty', '-m', 'unrelated root');
   }
   if (history !== 'merge') {
-    writeFileSync(join(source, 'tracked'), 'second reviewed commit\n');
-    git(source, 'add', 'tracked');
+    const path = structured ? 'new-file' : 'tracked';
+    writeFileSync(join(source, path), 'second reviewed commit\n');
+    git(source, 'add', path);
     git(source, 'commit', '-m', 'second reviewed commit');
   }
   const commit = git(source, 'rev-parse', 'HEAD'), tree = git(source, 'rev-parse', 'HEAD^{tree}');
@@ -88,13 +100,24 @@ function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' |
   h.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker' });
   const manager = h.hire({ handle: 'manager', kind: 'human' }).id;
   const worker = h.hire({ handle: 'worker', kind: 'agent' }).id;
-  const reviewer = h.hire({ handle: 'reviewer', kind: 'agent', position: 'reviewer' }).id;
-  const ticket = h.createTicket({ by: manager, title: 'Reviewed source' });
-  h.updateTicket(ticket, manager, { status: 'review' });
-  const check = h.addItem({ on: `T-${ticket}`, by: manager, kind: 'check', text: 'Independent review' });
-  h.db.run('UPDATE items SET reviewer_id=? WHERE id=?', reviewer, check);
-  const round = () => h.reviewRequest(ticket, manager);
-  round();
+  let reviewer: number;
+  const ticket = h.createTicket({ by: manager, title: 'Reviewed source', assignee: structured ? 'worker' : undefined });
+  const round = () => h.reviewRequest(manager, ticket);
+  let check: number;
+  if (structured) {
+    callTool({ h, staffId: worker }, 'review_request', { ticket, packet: { commit, brief: 'Review this original head' } });
+    const packet = h.getReview(ticket);
+    reviewer = h.staff(packet.reviewer.slice(1)).id;
+    check = packet.check;
+    callTool({ h, staffId: reviewer }, 'review_submit', { ticket, round: packet.round, source_id: packet.source_id,
+      verdict: 'pass', summary: 'Original review passed', report: 'Original independent report', findings: [] });
+  } else {
+    reviewer = h.hire({ handle: 'reviewer', kind: 'agent', position: 'reviewer' }).id;
+    h.updateTicket(ticket, manager, { status: 'review' });
+    check = h.addItem({ on: `T-${ticket}`, by: manager, kind: 'check', text: 'Independent review' });
+    h.db.run('UPDATE items SET reviewer_id=? WHERE id=?', reviewer, check);
+    round();
+  }
   const verdict = `PASS land master ${commit} ${base} ${tree}`;
   const args = { review_item: check, commit, base, tree };
   const approve = (number: number, resultTree = tree) => callTool({ h, staffId: reviewer }, 'land_review', {
@@ -109,7 +132,7 @@ function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' |
     assert.equal(content(join(target, 'data', 'retained')), 'user data');
     assert.equal(content(join(target, 'seed.log')), 'untracked');
   };
-  return { target, source, base, commit, tree, h, dbPath: join(dir, 'test.db'), manager, worker, reviewer, check, args, queue, state, assertPreserved, verdict, round, approve };
+  return { target, source, base, commit, tree, h, dbPath: join(dir, 'test.db'), manager, worker, reviewer, ticket, check, args, queue, state, assertPreserved, verdict, round, approve };
 }
 type Fixture = ReturnType<typeof fixture>;
 function runner(f: Fixture, options: { check?: () => Promise<void>; restart?: () => Promise<void> } = {}) {
@@ -119,7 +142,109 @@ function runner(f: Fixture, options: { check?: () => Promise<void>; restart?: ()
   return host;
 }
 
+function rebaseFixture(label: string, upstream: 'disjoint' | 'same-file' | 'conflict') {
+  const f = fixture(label, 'linear', true);
+  switch (upstream) {
+    case 'disjoint':
+      writeFileSync(join(f.target, 'upstream'), 'independent change\n');
+      break;
+    case 'same-file':
+      writeFileSync(join(f.target, 'tracked'), 'base\n' + context + 'upstream tail\n');
+      break;
+    case 'conflict':
+      writeFileSync(join(f.target, 'tracked'), 'base\n' + context.replace('context 0', 'upstream adjacent edit'));
+      break;
+  }
+  git(f.target, 'add', 'tracked');
+  if (upstream === 'disjoint') git(f.target, 'add', 'upstream');
+  git(f.target, 'commit', '-m', 'upstream');
+  const base = git(f.target, 'rev-parse', 'HEAD');
+  git(f.source, 'fetch', f.target, base);
+  git(f.source, 'switch', '-c', 'rebased', f.commit);
+  const rebase = () => git(f.source, 'rebase', '--onto', base, f.base);
+  if (upstream === 'conflict') {
+    assert.throws(rebase);
+    writeFileSync(join(f.source, 'tracked'), 'reviewed\n' + context.replace('context 0', 'upstream adjacent edit'));
+    git(f.source, 'add', 'tracked');
+    git(f.source, '-c', 'core.editor=true', 'rebase', '--continue');
+  } else rebase();
+  const tuple = () => ({ review_item: f.check, commit: git(f.source, 'rev-parse', 'HEAD'),
+    base, tree: git(f.source, 'rev-parse', 'HEAD^{tree}') });
+  const tool = (staffId: number, name: string, args: Record<string, unknown>) => callTool({ h: f.h, staffId }, name, args);
+  const assertRebase = () => JSON.parse(tool(f.worker, 'land_assert_rebase', { ...tuple(), conflict_free: true })).assertion as number;
+  const queueRebase = (id: number) => JSON.parse(tool(f.manager, 'land_request', { ...tuple(), rebase_assertion: id })) as Landing;
+  return { ...f, tuple, tool, assertRebase, queueRebase, newBase: base };
+}
+
 try {
+  for (const upstream of ['disjoint', 'same-file'] as const) {
+    const f = rebaseFixture(`rebase-${upstream}`, upstream);
+    const original = f.h.getReview(f.ticket);
+    f.h.subscribe(f.reviewer, 'event_type', 'landing.*');
+    assert.throws(() => f.tool(f.manager, 'land_assert_rebase', { ...f.tuple(), conflict_free: true }), /active ticket assignee/);
+    assert.throws(() => f.tool(f.worker, 'land_assert_rebase', { ...f.tuple(), conflict_free: false }));
+    assert.throws(() => f.tool(f.manager, 'land_request', f.tuple()), /exact source/);
+    const id = f.assertRebase();
+    const ready = JSON.parse(f.tool(f.manager, 'events_recent', { type: 'landing.rebase_asserted' }));
+    assert.equal(ready[0].id, id);
+    const tuple = f.tuple();
+    for (const value of [`T-${f.ticket}`, `#${f.check}`, tuple.commit, tuple.base, tuple.tree])
+      assert.ok(ready[0].summary.includes(value));
+    assert.throws(() => f.tool(f.worker, 'land_request', { ...f.tuple(), rebase_assertion: id }), /manager/);
+    assert.throws(() => f.tool(f.manager, 'land_request', { ...f.tuple(), tree: f.tree, rebase_assertion: id }), /this exact conflict-free rebase/);
+    const row = f.queueRebase(id);
+    let checks = 0;
+    await runner(f, { check: async () => { checks++; } }).tick();
+    assert.equal(f.state(row).state, 'restart_pending', f.state(row).detail!);
+    assert.equal(checks, 1);
+    assert.equal(git(f.target, 'rev-parse', 'HEAD'), row.commit_id);
+    assert.equal(git(f.target, 'rev-parse', 'HEAD^{tree}'), row.tree_id);
+    assert.deepEqual(f.h.getReview(f.ticket), original);
+    const proof = f.h.db.get<{ payload: string }>(
+      "SELECT payload FROM events WHERE type='landing.rebase_verified' AND entity_type='landing' AND entity_id=?", row.id);
+    assert.deepEqual(JSON.parse(proof!.payload), {
+      assertion: id, approval: row.approval_event_id, review_event_id: row.review_event_id, reviewer_id: row.reviewer_id,
+      original: { commit: f.commit, base: f.base, tree: f.tree }, method: upstream === 'disjoint' ? 'objects-and-replay' : 'patch-id-and-replay',
+      ref: 'refs/heads/master', commit: row.commit_id, base: row.base_id, tree: row.tree_id, tags: [],
+    });
+    assert.ok(f.h.inbox(f.reviewer).every(notice => !notice.type.startsWith('landing.rebase_')));
+  }
+  for (const failure of ['patch', 'conflict', 'empty', 'target', 'round', 'approval', 'author', 'reviewer', 'check'] as const) {
+    const f = rebaseFixture(`rebase-${failure}`, failure === 'conflict' ? 'conflict' : 'disjoint');
+    if (failure === 'patch' || failure === 'empty') {
+      if (failure === 'patch') {
+        writeFileSync(join(f.source, 'binary'), Buffer.from([0, 2, 4]));
+        git(f.source, 'add', 'binary');
+      } else git(f.source, 'reset', '--hard', 'HEAD^');
+      git(f.source, 'commit', '--amend', '--allow-empty', '--no-edit');
+      if (failure === 'empty') git(f.source, 'commit', '--allow-empty', '-m', 'empty replacement');
+    }
+    const id = f.assertRebase();
+    const row = f.queueRebase(id);
+    if (failure === 'target') git(f.target, 'commit', '--allow-empty', '-m', 'master moved again');
+    if (failure === 'round') {
+      f.tool(f.worker, 'ticket_update', { ticket: f.ticket, status: 'in_progress' });
+      f.tool(f.worker, 'review_request', { ticket: f.ticket, packet: { commit: row.commit_id, brief: 'Review the new source' } });
+      assert.throws(() => f.queueRebase(id), /this exact conflict-free rebase/);
+    }
+    const head = git(f.target, 'rev-parse', 'HEAD');
+    const host = runner(f, { check: async () => {
+      assert.ok(['approval', 'author', 'reviewer', 'check'].includes(failure), 'a refused rebase must not reach the checks');
+      if (failure === 'approval') f.approve(1);
+      if (failure === 'author') f.h.setPaused(f.manager, 'worker', true);
+      if (failure === 'reviewer') f.h.unseat(f.reviewer, 'reviewer');
+      if (failure === 'check') throw new Error('landing check failed');
+    } });
+    await host.tick();
+    assert.equal(f.state(row).state, 'failed');
+    const errors = { patch: /different patch/, conflict: /merge-tree.*failed/s, empty: /empty delta/,
+      target: /moved from the expected HEAD/, round: /this exact conflict-free rebase/,
+      approval: /this exact conflict-free rebase/, author: /current assignee/,
+      reviewer: /active reviewer/, check: /landing check failed/ };
+    assert.match(f.state(row).detail!, errors[failure]);
+    assert.equal(git(f.target, 'rev-parse', 'HEAD'), head);
+    assert.equal(f.h.db.get("SELECT id FROM events WHERE type='landing.rebase_verified' AND entity_id=?", row.id), undefined);
+  }
   {
     const f = fixture('linear', 'linear'), row = f.queue();
     assert.equal(git(f.source, 'rev-list', '--count', `${f.base}..${f.commit}`), '2');

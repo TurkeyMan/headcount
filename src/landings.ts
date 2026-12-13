@@ -97,8 +97,9 @@ export class Landings {
 
   private async checkAndPublish(row: Landing) {
     const { target, source, log, check = checkCandidate } = this.options;
+    let original: ReturnType<typeof verifyLanding>;
     try {
-      verifyLanding(this.h, row);
+      original = verifyLanding(this.h, row);
       cleanTarget(target, row.base_id);
       if (this.bootHead !== row.base_id) throw new Error('Serve is running a different revision from the requested master base.');
     } catch (error) {
@@ -110,7 +111,7 @@ export class Landings {
     let scratch: string | undefined;
     try {
       scratch = mkdtempSync(join(tmpdir(), 'harness-landing-'));
-      const { candidate, candidateDir } = await prepareCandidate(source, scratch, row);
+      const { candidate, candidateDir, rebaseMethod } = await prepareCandidate(source, scratch, row, original);
       await check(candidateDir, scratch, line => log(`[landing ${row.id}] ${line}`));
       verifyLanding(this.h, row);
       cleanTarget(target, row.base_id);
@@ -121,6 +122,13 @@ export class Landings {
         if (this.options.stopping?.()) throw new Error('Serve is already stopping. Request the landing again after restart.');
         verifyLanding(this.h, row);
         cleanTarget(target, row.base_id);
+        if (original && rebaseMethod) this.h.emit({
+          type: 'landing.rebase_verified', entity: ['landing', row.id], explicitOnly: true,
+          summary: `Landing ${row.id} carries the original approval across a verified conflict-free rebase`,
+          payload: { assertion: row.rebase_assertion_id, approval: row.approval_event_id,
+            review_event_id: row.review_event_id, reviewer_id: row.reviewer_id, original, method: rebaseMethod,
+            ref: 'refs/heads/master', commit: row.commit_id, base: row.base_id, tree: row.tree_id },
+        });
         recordLanding(this.h, row, 'publishing', 'Checks passed. Publishing the reviewed commit.', candidate);
       });
       row = { ...row, state: 'publishing', candidate_id: candidate };

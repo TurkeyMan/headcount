@@ -9,7 +9,7 @@ import { now } from './db.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { fullHistory, renderHistory } from './records.ts';
 import { requestRestart } from './host-control.ts';
-import { approveLanding, requestLanding, landingStatus } from './landing-queue.ts';
+import { approveLanding, assertLandingRebase, requestLanding, landingStatus } from './landing-queue.ts';
 import { reviewPacketSchema, reviewVerdictSchema } from './reviews.ts';
 
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
@@ -33,10 +33,14 @@ tool('land_review', 'Record a PASS for an exact reviewed master landing, bound t
   round: z.number().int().positive().describe('Exact round number from the review request'),
   ...landingObjects,
 }, (c, a) => approveLanding(c.h, c.staffId, { ...a, review_item: parseId(a.review_item) }));
-tool('land_request', 'Queue an exact reviewed head for harness master. Use a linear descendant of the expected master for new landings. The assigned reviewer must first approve the current round with land_review. The source repository is configured on the host.', {
+tool('land_request', 'Queue an exact master landing as manager. Use land_review for a direct approval, or supply a land_assert_rebase ID and tuple from events_recent(type="landing.rebase_asserted") to carry the original approval. The host verifies carry-forward and runs the landing checks.', {
   review_item: id('Reviewer-owned check ID, e.g. 601'),
+  rebase_assertion: z.number().int().positive().optional().describe('Assertion ID returned by land_assert_rebase for this exact tuple'),
   ...landingObjects,
 }, (c, a) => requestLanding(c.h, c.staffId, { ...a, review_item: parseId(a.review_item) }));
+tool('land_assert_rebase', 'The active ticket assignee who performed a conflict-free linear rebase can assert the exact new commit, master base and tree. The assertion appears silently in the landing activity feed for managers. If the rebase needed conflict resolution, request review of that delta.', {
+  review_item: id('Reviewer-owned check ID'), conflict_free: z.literal(true), ...landingObjects,
+}, (c, a) => assertLandingRebase(c.h, c.staffId, { ...a, review_item: parseId(a.review_item) }));
 tool('land_status', 'Read the durable state and diagnostics of a landing you requested. Managers can inspect any landing.', {
   landing: id('Landing ID returned by land_request'),
 }, (c, a) => landingStatus(c.h, c.staffId, parseId(a.landing)));

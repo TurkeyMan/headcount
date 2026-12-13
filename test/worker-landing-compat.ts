@@ -45,7 +45,7 @@ try {
   assert.equal(landingStatus(h, manager, landing.id).state, 'queued');
   verifyLanding(h, landingStatus(h, manager, landing.id));
   for (const [table, column] of [['positions', 'worker_models'], ['sessions', 'active_prompt'], ['notices', 'claimed_session'],
-    ['sessions', 'switch_json'], ['items', 'landing_approval_id'], ['landings', 'approval_event_id']])
+    ['sessions', 'switch_json'], ['items', 'landing_approval_id'], ['landings', 'approval_event_id'], ['landings', 'rebase_assertion_id']])
     assert.ok(h.db.all<any>(`PRAGMA table_info(${table})`).some(c => c.name === column), `${table}.${column} retained`);
   assert.ok(h.db.get<any>('SELECT last_id FROM account_id_sequence WHERE singleton=1').last_id >= account.id);
   assert.equal(h.db.get<any>('PRAGMA integrity_check').integrity_check, 'ok');

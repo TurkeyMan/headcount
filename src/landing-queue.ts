@@ -6,16 +6,19 @@ export type LandingState = 'queued' | 'checking' | 'publishing' | 'restart_pendi
 export type Landing = {
   id: number; requester_id: number; review_item_id: number; review_event_id: number;
   review_stamp: string; reviewer_id: number; verdict: string; approval_event_id: number | null;
+  rebase_assertion_id: number | null;
   commit_id: string; base_id: string; tree_id: string;
   state: LandingState; candidate_id: string | null; detail: string | null; created_at: string; updated_at: string;
 };
 
-type Request = { review_item: number; commit: string; base: string; tree: string };
+export type LandingTuple = { commit: string; base: string; tree: string };
+type Request = LandingTuple & { review_item: number };
 type Review = Item & {
-  updated_at: string; ticket_status: string; review_event_id: number; round_reviewer: number; round: number;
+  updated_at: string; ticket_id: number; ticket_status: string; review_event_id: number; round_reviewer: number; round: number;
   owner_id: number; assignee_id: number | null; landing_approval_id: number | null;
 };
 type Approval = { id: number; actor_id: number; payload: string };
+type ApprovalTuple = LandingTuple & { review_event_id: number; round: number; ref: string };
 
 function requireManager(h: Harness, by: number) {
   const staff = h.staff(by);
@@ -24,7 +27,7 @@ function requireManager(h: Harness, by: number) {
 
 function assignedReview(h: Harness, itemId: number): Review {
   const review = h.db.get<Review>(`
-    SELECT i.*, t.status AS ticket_status, t.owner_id AS owner_id, t.assignee_id, e.id AS review_event_id,
+    SELECT i.*, t.id AS ticket_id, t.status AS ticket_status, t.owner_id AS owner_id, t.assignee_id, e.id AS review_event_id,
       json_extract(e.payload, '$.reviewer') AS round_reviewer, json_extract(e.payload, '$.round') AS round
     FROM items i JOIN tickets t ON i.owner_type='ticket' AND i.owner_id=t.id
     JOIN events e ON e.id=(SELECT MAX(id) FROM events
@@ -83,31 +86,76 @@ export function approveLanding(h: Harness, by: number, a: Request & { round: num
   });
 }
 
-function approvedReview(h: Harness, a: Request) {
-  const review = assignedReview(h, a.review_item);
-  structuredReview(h, review, a.commit);
+function approvedReview(h: Harness, review: Review, expected?: LandingTuple) {
   const event = h.db.get<Approval>(`SELECT id,actor_id,payload FROM events
     WHERE id=? AND type='landing.approved' AND entity_type='item' AND entity_id=?`,
     review.landing_approval_id, review.id);
-  const evidence = event && JSON.parse(event.payload);
-  const verdict = `PASS land master ${a.commit} ${a.base} ${a.tree}`;
-  if (!event || event.actor_id !== review.reviewer_id || review.state !== 'done' || review.outcome !== verdict ||
+  const evidence: ApprovalTuple | undefined = event && JSON.parse(event.payload);
+  if (expected) structuredReview(h, review, expected.commit);
+  const tuple = expected ?? evidence;
+  const verdict = tuple && `PASS land master ${tuple.commit} ${tuple.base} ${tuple.tree}`;
+  if (!event || !evidence || !tuple || !verdict || event.actor_id !== review.reviewer_id || review.state !== 'done' || review.outcome !== verdict ||
       evidence.review_event_id !== review.review_event_id || evidence.round !== review.round ||
-      evidence.ref !== 'refs/heads/master' || evidence.commit !== a.commit || evidence.base !== a.base || evidence.tree !== a.tree)
+      evidence.ref !== 'refs/heads/master' || evidence.commit !== tuple.commit || evidence.base !== tuple.base || evidence.tree !== tuple.tree)
     throw new HarnessError('The assigned reviewer must approve the exact commit and current round with land_review.');
-  return { review, event, verdict };
+  if (!expected) structuredReview(h, review, tuple.commit);
+  const { commit, base, tree } = tuple;
+  return { event, verdict, tuple: { commit, base, tree } };
 }
 
-export function requestLanding(h: Harness, by: number, a: Request): Landing {
+function requireCarryReviewer(h: Harness, review: Review) {
+  const reviewer = h.staff(review.reviewer_id!);
+  if (reviewer.status !== 'active' || reviewer.kind !== 'agent' ||
+      !h.seatsOf(reviewer.id).some(p => p.slug === 'reviewer' && p.kind === 'worker'))
+    throw new HarnessError('Carry-forward requires an active reviewer from the reviewer pool.');
+}
+
+/** Author explicitly attests no conflicts were resolved. The host still verifies
+ * the two immutable deltas from its configured source before publication. */
+export function assertLandingRebase(h: Harness, by: number, a: Request & { conflict_free: boolean }) {
+  validateObjects(a);
+  if (a.conflict_free !== true) throw new HarnessError('Conflict resolution requires review of the resolution delta.');
+  return h.db.tx(() => {
+    const review = assignedReview(h, a.review_item);
+    if (review.assignee_id !== by || h.staff(by).status !== 'active') throw new HarnessError('Only the active ticket assignee can assert a rebase.');
+    requireCarryReviewer(h, review);
+    const { event, tuple } = approvedReview(h, review);
+    if (a.base === tuple.base || a.commit === tuple.commit)
+      throw new HarnessError('A carried approval requires a new master base and rebased commit.');
+    const id = h.emit({ type: 'landing.rebase_asserted', entity: ['item', review.id], actor: by, explicitOnly: true,
+      summary: `T-${review.ticket_id} conflict-free rebase asserted for check #${review.id}, round ${review.round}. Commit ${a.commit}, base ${a.base}, tree ${a.tree}.`,
+      payload: { review_event_id: review.review_event_id, approval_event_id: event.id, ref: 'refs/heads/master',
+        commit: a.commit, base: a.base, tree: a.tree, conflict_free: true } });
+    return { assertion: id };
+  });
+}
+
+function carryReview(h: Harness, review: Review, a: LandingTuple, assertionId: number, requester: number) {
+  requireCarryReviewer(h, review);
+  if (review.reviewer_id === requester) throw new HarnessError('The reviewer cannot request their own carried landing.');
+  const event = h.db.get<Approval>(`SELECT id,actor_id,payload FROM events WHERE id=? AND type='landing.rebase_asserted' AND entity_type='item' AND entity_id=?`, assertionId, review.id);
+  const evidence = event && JSON.parse(event.payload);
+  if (!event || event.actor_id !== review.assignee_id || h.staff(event.actor_id).status !== 'active' ||
+      evidence.conflict_free !== true || evidence.ref !== 'refs/heads/master' ||
+      evidence.review_event_id !== review.review_event_id || evidence.approval_event_id !== review.landing_approval_id ||
+      evidence.commit !== a.commit || evidence.base !== a.base || evidence.tree !== a.tree)
+    throw new HarnessError('The current assignee must assert this exact conflict-free rebase.');
+  return approvedReview(h, review);
+}
+
+export function requestLanding(h: Harness, by: number, a: Request & { rebase_assertion?: number }): Landing {
   requireManager(h, by);
   validateObjects(a);
   return h.db.tx(() => {
-    const { review, event, verdict } = approvedReview(h, a);
+    const review = assignedReview(h, a.review_item);
+    const { event, verdict } = a.rebase_assertion === undefined
+      ? approvedReview(h, review, a)
+      : carryReview(h, review, a, a.rebase_assertion, by);
     const time = now();
     const id = h.db.insert(`INSERT INTO landings
-      (requester_id,review_item_id,review_event_id,review_stamp,reviewer_id,verdict,approval_event_id,commit_id,base_id,tree_id,state,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,'queued',?,?)`, by, review.id, review.review_event_id, review.updated_at, review.reviewer_id!,
-      verdict, event.id, a.commit, a.base, a.tree, time, time);
+      (requester_id,review_item_id,review_event_id,review_stamp,reviewer_id,verdict,approval_event_id,rebase_assertion_id,commit_id,base_id,tree_id,state,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)`, by, review.id, review.review_event_id, review.updated_at, review.reviewer_id!,
+      verdict, event.id, a.rebase_assertion ?? null, a.commit, a.base, a.tree, time, time);
     const landing = landingStatus(h, by, id);
     h.emit({ type: 'landing.queued', entity: ['landing', id], actor: by, summary: `Landing ${id} queued for master`, payload: { ...landing } });
     return landing;
@@ -122,10 +170,15 @@ export function landingStatus(h: Harness, by: number, id: number): Landing {
 
 export function verifyLanding(h: Harness, row: Landing) {
   requireManager(h, row.requester_id);
-  const { review, event, verdict } = approvedReview(h, { review_item: row.review_item_id, commit: row.commit_id, base: row.base_id, tree: row.tree_id });
+  const a = { commit: row.commit_id, base: row.base_id, tree: row.tree_id };
+  const review = assignedReview(h, row.review_item_id);
+  const { event, verdict, tuple } = row.rebase_assertion_id === null
+    ? approvedReview(h, review, a)
+    : carryReview(h, review, a, row.rebase_assertion_id, row.requester_id);
   if (event.id !== row.approval_event_id || review.review_event_id !== row.review_event_id ||
       review.reviewer_id !== row.reviewer_id || verdict !== row.verdict)
     throw new HarnessError('The review changed after this request. Submit a new request for the current verdict.');
+  return row.rebase_assertion_id === null ? undefined : tuple;
 }
 
 export function recordLanding(h: Harness, row: Landing, state: LandingState, detail: string, candidate = row.candidate_id) {
