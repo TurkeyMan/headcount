@@ -1,0 +1,9 @@
+# Roles in Server configuration
+
+Roles is a category beside Settings and Accounts under the existing Server cog. Its actual authorized list lives in the shared configuration sidebar; the existing editor occupies the main view. Roles URLs, including `#/roles`, detail paths, ordinary `#/roles/new`, and scoped `#/create-role`, keep their existing meaning.
+
+The category remembers the current Roles destination within the active context. Reselecting that destination, polling state and opening/closing the narrow drawer preserve the mounted form and unsaved input. Changing routes retains baseline form behavior; no new draft store is introduced. Context invalidation clears role list content and remembered Roles links. Scoped create-only form drafts retain their existing application-owned lifecycle.
+
+The configuration navigation grants no authority. Basic position summaries remain separate from editor/runtime/account grants; denial keeps only granted summaries and the existing unavailable view. Create hints remain presentation-only. Late list/editor/runtime reads are guarded by route and context identity. T244 storage repair, worker menus, Tickets layout/query changes and dormant renderer activation are separate.
+
+Focused checks: actual Roles async-boundary model, owned ordinary/scoped HTTP fixture and explicit browser driver `test/browser/roles-configuration.mjs --permitted-browser-run`. The fixture sets its own process home before product imports, creates only owned synthetic data and never seeds command-result/vault bundles. Browser coverage targets 1440/400 category navigation, single list/editor geometry, input retention, ordinary Save/New, scoped grant denial, literal `new` and specific deep links, create-only drafts/hints, late replies and null clearing. Physical touch/live-company activation are outside this fixture.

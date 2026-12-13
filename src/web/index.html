@@ -1387,6 +1387,7 @@ async function route() {
   try {
     if(section==='create-role'){
       if(!companyBinding?.roleCreate||!companyBinding.createRoleHint)throw Error('Role creation unavailable');
+      shell.setSidebar('roles',el('div',{class:'list'},el('a',{href:'#/roles'},'All roles')));
       messageWorkspace?.setVisible(false);main.hidden=true;return;
     }
     if(section==='projects'&&companyBinding?.projects){messageWorkspace?.setVisible(false);main.hidden=true;return;}
@@ -2514,11 +2515,13 @@ function roleWorkdirsView(workdirs, saveFolders) {
 async function viewRoles(slug, sub) {
   const {api,tool,origin}=managementCalls({kind:'management',id:'role:'+(slug||'list')});
   const boundCompany=companyBinding,openedRoute=routeEpoch;
-  const isCurrent=()=>!boundCompany||(companyBinding===boundCompany&&boundCompany.isCurrent(origin)&&routeEpoch===openedRoute);
-  const positions = await api('positions');if(!isCurrent())return;
-  let access;
-  if(boundCompany&&slug){access=await loadRoleAccess(api,slug);if(!isCurrent())return;
-    if(!access.allowed){renderRoleUnavailable({el,host:main,summary:positions.find(role=>role.slug===slug),access});return;}}
+  const openedContext=contextEpoch;
+  const isCurrent=()=>companyBinding===boundCompany&&contextEpoch===openedContext&&routeEpoch===openedRoute&&injectedContext!==null&&(!boundCompany||boundCompany.isCurrent(origin));
+  shell.setSidebar('roles',el('div',{class:'empty'},'Loading roles…'));
+  let positions;
+  try { positions=await api('positions'); }
+  catch(error){if(isCurrent())shell.setSidebar('roles',el('div',{class:'err'},'Roles unavailable.'));throw error;}
+  if(!isCurrent())return;
 
   const depth = p => { let d = 0; for (let x = p; x && x.reports_to && d < 20; x = positions.find(y => y.slug === x.reports_to)) d++; return d; };
   const ordered = []; const walk = parent => positions.filter(p => (p.reports_to??'') === parent).forEach(p => { ordered.push(p); walk(p.slug); }); walk('');
@@ -2526,7 +2529,12 @@ async function viewRoles(slug, sub) {
     ordered.map(p => el('a', { href: '#/roles/' + p.slug, class: slug === p.slug ? 'on' : '', style: `padding-left:${16 + depth(p) * 16}px` }, p.title,
       p.kind === 'worker' ? el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, 'worker pool') : null)));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Roles'), el('div', { class: 'meta' }, 'Positions define the role an agent assumes: its prompt, reporting line, and the account and model it runs on.')), el('div', { class: 'body flush' }, el('div', { class: 'split' }, listEl, detail)));
+  shell.setSidebar('roles',listEl);
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Roles'), el('div', { class: 'meta' }, 'Positions define the role an agent assumes: its prompt, reporting line, and the account and model it runs on.')), el('div', { class: 'body flush' },detail));
+
+  let access;
+  if(boundCompany&&slug){access=await loadRoleAccess(api,slug);if(!isCurrent())return;
+    if(!access.allowed){renderRoleUnavailable({el,host:main,summary:positions.find(role=>role.slug===slug),access});return;}}
 
   if (!slug) return detail.append(el('div', { class: 'muted' }, 'Pick a role to edit it, add people to it, or spawn workers into it.'));
 

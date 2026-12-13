@@ -125,4 +125,6 @@ body { display: block; overflow: hidden; }
 .configuration-category:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 .configuration-accounts { flex:1; min-height:0; overflow:auto; }
 .configuration-accounts > .list { width:auto; border:0; }
+.configuration-roles { flex:1; min-height:0; overflow:auto; }
+.configuration-roles > .list { width:auto; border:0; }
 .configuration-detail > .detail { width:100%; min-width:0; height:100%; box-sizing:border-box; }
