@@ -14,7 +14,7 @@ const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
 const { callTool } = await import('../src/tools.ts');
-const { startupDocuments } = await import('../src/startup-documents.ts');
+const { renderEntry, startupDocuments } = await import('../src/startup-documents.ts');
 let count = 0;
 const ok = (text: string) => console.log(`ok ${++count} - ${text}`);
 
@@ -118,6 +118,13 @@ for (const runtime of ['claude', 'codex'] as const) {
   const assemble = () => startupDocuments(f.h, f.h.session(f.sid), worker, f.h.position('coder'))!;
   const initial = assemble();
   assert.match(initial.homeText, /## Working a ticket/);
+  assert.match(initial.homeText, /run focused checks in your clone/);
+  const assignment = renderEntry('assignment', { 'task.ticket': `T-${ticket}`, 'task.additionalbrief': '' });
+  const assignmentPrompt = startupDocuments(f.h, f.h.session(f.sid), worker, f.h.position('coder'), {
+    message: assignment, startingPoints: '',
+  })!.taskPrompt;
+  assert.match(assignmentPrompt!, /run focused checks in your clone/);
+  assert.doesNotMatch(assignmentPrompt!, /read the diff and inspect the CI results/);
   assert.match(initial.homeText, /Project fixture/);
   assert.match(initial.homeText, /Child guidance v2/);
   assert.match(initial.homeText, /kb:child v2/);
@@ -131,6 +138,20 @@ for (const runtime of ['claude', 'codex'] as const) {
   const reviewHome = startupDocuments(f.h, f.h.session(f.sid), checker, f.h.position('coder'))!.homeText;
   assert.match(reviewHome, /## Complete a review/);
   assert.doesNotMatch(reviewHome, /## Working a ticket/);
+  assert.match(reviewHome, /read the diff and inspect the CI results/);
+  const reviewValues = {
+    'task.ticket': `T-${ticket}`, 'task.round': '1', 'task.requester': 'owner', 'task.sourceid': 'fixture-source',
+    'task.packet': 'Fixture packet', 'task.earlierreview': '', 'task.title': 'Review fixture',
+    'task.conversation': 'C-1', 'task.reviewnote': '', 'task.reviewer': 'checker',
+    'task.revisioncue': '', 'task.check': String(check),
+  };
+  for (const entry of ['review', 'review-legacy'] as const) {
+    const reviewPrompt = startupDocuments(f.h, f.h.session(f.sid), checker, f.h.position('coder'), {
+      message: renderEntry(entry, reviewValues), startingPoints: '',
+    })!.taskPrompt;
+    assert.match(reviewPrompt!, /Return missing or insufficient testing as a review finding/);
+    assert.doesNotMatch(reviewPrompt!, /run focused checks in your clone/);
+  }
   assert.ok(initial.diagnostics.has('Include limit or cycle: kb:parent'));
   assert.doesNotMatch(initial.homeText, /Personal fixture|Shared role fixture/);
   const projectRoot = join(f.base, 'homes'), home = join(projectRoot, `S-${f.sid}-worker`);
