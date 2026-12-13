@@ -32,7 +32,7 @@ const fixture = (folder: string, id?: string) => {
   return {h,context};
 };
 const snapshot = (db: DB) => db.all<{name:string}>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('company','sqlite_sequence') ORDER BY name")
-  .map(({name})=>[name,db.all(`SELECT * FROM "${name}" ORDER BY rowid`)]);
+  .map(({name})=>[name,db.all(`SELECT * FROM "${name}"`).map(row=>JSON.stringify(row)).sort()]);
 const hash = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
 const openWeb = async (h: Harness) => {
   let web!:ReturnType<typeof startWeb>;
