@@ -312,6 +312,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
         '/assets/projects.js': ['projects.js', 'text/javascript; charset=utf-8'],
         '/assets/projects.css': ['projects.css', 'text/css; charset=utf-8'],
         '/assets/company-binding.js': ['company-binding.js', 'text/javascript; charset=utf-8'],
+        '/assets/company-context.js': ['company-context.js', 'text/javascript; charset=utf-8'],
+        '/assets/company-selector.js': ['company-selector.js', 'text/javascript; charset=utf-8'],
         '/assets/company-message-transport.js': ['company-message-transport.js', 'text/javascript; charset=utf-8'],
         '/assets/tickets.js': ['tickets.js', 'text/javascript; charset=utf-8'],
         '/assets/tickets.css': ['tickets.css', 'text/css; charset=utf-8'],
