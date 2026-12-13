@@ -19,38 +19,43 @@ try{
  const deadline=Date.now()+15000;while(!stdout.includes('"stage":"ready"')&&Date.now()<deadline){if(child.exitCode!==null)throw Error(stderr);await new Promise(done=>setTimeout(done,25));}
  fixture=stdout.split(/\r?\n/).filter(Boolean).map(line=>{try{return JSON.parse(line);}catch{return null;}}).find(value=>value?.stage==='ready');
  assert.ok(fixture?.synthetic&&fixture.pid===child.pid&&/^http:\/\/127\.0\.0\.1:\d+$/.test(fixture.url));report.fixture=fixture;
- server=await chromium.launchServer({headless:true});const process=server.process();report.browser={pid:process.pid,args:process.spawnargs,profile:process.spawnargs.find(arg=>arg.startsWith('--user-data-dir='))?.slice(16)};
+ server=await chromium.launchServer({headless:true});const browserProcess=server.process();report.browser={pid:browserProcess.pid,args:browserProcess.spawnargs,profile:browserProcess.spawnargs.find(arg=>arg.startsWith('--user-data-dir='))?.slice(16)};
  browser=await chromium.connect(server.wsEndpoint());
  for(width of [1440,400]){
   const context=await browser.newContext({viewport:{width,height:900}});page=await context.newPage();page.on('pageerror',error=>report.errors.push(String(error)));
   const posts=[];page.on('request',request=>{if(request.method()==='POST')posts.push(request.url());});
   const alpha=fixture.url+'/c/t252-alpha/',beta=fixture.url+'/c/t252-beta/',alphaTool=fixture.url+'/api/company/t252-alpha/tool/project_define';
   const category=()=>page.locator('.configuration-category[href="#/projects"]');
+  const openSidebar=async()=>{if(width===400&&await page.locator('.drawer-toggle').getAttribute('aria-expanded')!=='true')await page.locator('.drawer-toggle').click();};
+  const closeSidebar=async()=>{if(width===400&&await page.locator('.drawer-toggle').getAttribute('aria-expanded')==='true')await page.locator('.drawer-toggle').click();};
+  const clickCategory=async view=>{await openSidebar();await page.locator('.configuration-category[href="#/'+view+'"]').click();};
+  const projectAction=async label=>{await openSidebar();await page.locator('.project-actions button').filter({hasText:new RegExp('^'+label+'$')}).click();await closeSidebar();};
+  const selectProject=async slug=>{await openSidebar();await page.locator('.project-list [data-project="'+slug+'"]').click();await closeSidebar();};
   const name=()=>page.locator('.project-editor [name="name"]'),slug=()=>page.locator('.project-editor [name="slug"]');
   await page.goto(alpha+'#/settings');await page.locator('h1').filter({hasText:/Settings/}).waitFor();
   await step('configuration cog exposes Projects with one selector and no Projects rail',async()=>{
-   await page.locator('.client-rail a[href="#/settings"]').click();await category().click();
+   await page.locator('.client-rail a[href="#/settings"]').click();await clickCategory('projects');
    await page.locator('.project-list [data-project="same"]').waitFor();assert.equal(await page.locator('.client-rail a[href="#/projects"]:visible').count(),0);assert.equal(await page.locator('select[aria-label="Company"]').count(),1);
    assert.equal(await page.locator('.configuration-projects .project-list').count(),1);assert.equal(await page.locator('.projects-view .project-list').count(),0);
   });
   await step('literal new deep link edits existing project; Refresh/poll/category return retain input',async()=>{
    await page.goto(alpha+'#/projects/new');await name().waitFor();assert.equal(await slug().inputValue(),'new');assert.equal(await slug().isDisabled(),true);
    await name().fill('Alpha draft '+width);await page.evaluate(()=>globalThis.savedProjectName=document.querySelector('.project-editor [name="name"]'));
-   await page.locator('.project-actions button').filter({hasText:/^Refresh$/}).click();await page.waitForTimeout(3300);
+   await projectAction('Refresh');await page.waitForTimeout(3300);
    assert.equal(await name().inputValue(),'Alpha draft '+width);assert.equal(await page.evaluate(()=>savedProjectName===document.querySelector('.project-editor [name="name"]')),true);
-   await page.locator('.configuration-category[href="#/accounts"]').click();await page.locator('h1').filter({hasText:/Accounts/}).waitFor();await category().click();await name().waitFor();
+   await clickCategory('accounts');await page.locator('h1').filter({hasText:/Accounts/}).waitFor();await clickCategory('projects');await name().waitFor();
    assert.equal(await name().inputValue(),'Alpha draft '+width);assert.equal(await page.evaluate(()=>savedProjectName===document.querySelector('.project-editor [name="name"]')),true);
    await page.locator('.project-editor button[type="submit"]').click();await page.getByText('Project saved.',{exact:true}).waitFor();
   });
   await step('typed new creation remains separate and duplicate is not dispatched',async()=>{
-   await page.locator('.project-actions button').filter({hasText:/^New project$/}).click();assert.equal(await slug().isDisabled(),false);assert.equal(await slug().inputValue(),'');
+   await projectAction('New project');assert.equal(await slug().isDisabled(),false);assert.equal(await slug().inputValue(),'');
    await slug().fill('new');await name().fill('Must not replace');const before=posts.length;await page.locator('.project-editor button[type="submit"]').click();
    await page.getByText('This project ID already exists. Select it from the list to edit.',{exact:true}).waitFor();assert.equal(posts.length,before);
   });
   await step('two-home empty/list create and same-slug records stay isolated',async()=>{
-   await page.locator('select[aria-label="Company"]').selectOption('t252-beta');await page.waitForURL(beta+'**');await page.locator('.client-rail a[href="#/settings"]').click();await category().click();
-   if(width===1440){await page.getByText('No projects in this company.',{exact:true}).waitFor();await page.locator('.project-actions button').filter({hasText:/^New project$/}).click();await slug().fill('same');await name().fill('Beta same');await page.locator('.project-editor button[type="submit"]').click();await page.getByText('Project saved.',{exact:true}).waitFor();}
-   await page.locator('.project-list [data-project="same"]').click();assert.equal(await name().inputValue(),'Beta same');
+   await openSidebar();await page.locator('select[aria-label="Company"]').selectOption('t252-beta');await page.waitForURL(beta+'**');await page.locator('.client-rail a[href="#/settings"]').click();await clickCategory('projects');
+   if(width===1440){await page.getByText('No projects in this company.',{exact:true}).waitFor();await projectAction('New project');await slug().fill('same');await name().fill('Beta same');await page.locator('.project-editor button[type="submit"]').click();await page.getByText('Project saved.',{exact:true}).waitFor();}
+   await selectProject('same');assert.equal(await name().inputValue(),'Beta same');
    const rows=await page.request.get(fixture.url+'/api/company/t252-alpha/projects').then(r=>r.json());assert.equal(rows.find(row=>row.slug==='same').name,'Alpha same');
   });
   await step('definite refusal preserves the canonical editor and entered draft',async()=>{
@@ -62,15 +67,15 @@ try{
    await name().fill('Committed unknown '+width);const before=posts.length;
    await page.route(alphaTool,async route=>{await route.fetch();await route.fulfill({status:502,contentType:'application/json',body:'not a definite acknowledgement'});},{times:1});
    await page.locator('.project-editor button[type="submit"]').click();await page.locator('.project-editor').getByText(/Outcome unknown/).waitFor();assert.equal(await page.locator('.project-editor button[type="submit"]').isDisabled(),true);assert.equal(posts.length,before+1);
-   await page.locator('select[aria-label="Company"]').selectOption('t252-beta');await page.waitForURL(beta+'**');
+   await openSidebar();await page.locator('select[aria-label="Company"]').selectOption('t252-beta');await page.waitForURL(beta+'**');
    const check=page.locator('.write-unknowns a').filter({hasText:'Check in Alpha company'});await check.waitFor();assert.match(await check.getAttribute('href'),/^\/c\/t252-alpha\/#\/projects/);const count=posts.length;await check.click();await name().waitFor();assert.equal(await name().inputValue(),'Committed unknown '+width);assert.equal(posts.length,count);
    await page.locator('.write-unknowns button').filter({hasText:'Dismiss'}).click();
   });
   await step('late project summary cannot replace Accounts after departure; narrow bounds hold',async()=>{
    let release,entered;const arrived=new Promise(done=>entered=done);const gate=new Promise(done=>release=done);
    await page.route(fixture.url+'/api/company/t252-alpha/projects',async route=>{entered();await gate;await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify([{slug:'late',name:'Late summary must not paint',lead:null,status:'active',health:'green',now:''}])});},{times:1});
-   await page.locator('.project-actions button').filter({hasText:/^Refresh$/}).click();await arrived;await page.locator('.configuration-category[href="#/accounts"]').click();await page.locator('h1').filter({hasText:/Accounts/}).waitFor();release();await page.waitForTimeout(100);assert.equal(await page.getByText('Late summary must not paint',{exact:true}).count(),0);
-   await category().click();await page.locator('.project-list [data-project="same"]').waitFor();
+   await projectAction('Refresh');await arrived;await clickCategory('accounts');await page.locator('h1').filter({hasText:/Accounts/}).waitFor();release();await page.waitForTimeout(100);assert.equal(await page.getByText('Late summary must not paint',{exact:true}).count(),0);
+   await clickCategory('projects');await page.locator('.project-list [data-project="same"]').waitFor();
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
    await page.screenshot({path:resolve(out,'projects-'+width+'.png'),fullPage:true});
   });
