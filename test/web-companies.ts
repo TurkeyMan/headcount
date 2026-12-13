@@ -1,7 +1,8 @@
 // T-219: one normal web app over every registered company database, through real ordinary HTTP.
 // Disposable homes only; no Host, provider, probe or child execution.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, renameSync } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CompanyContext } from '../src/company.ts';
@@ -88,6 +89,13 @@ const headcount = company('headcount');
 
 // 3. Three companies with colliding local IDs.
 const openwatt = company('openwatt'), beautifulcode = company('beautifulcode');
+// OpenWatt has a retired worker in a conversation: a human message to it would revive it (queue a session).
+{
+  const h = openwatt.h;
+  h.hire({ handle: 'oldworker', kind: 'agent', position: 'coder' });
+  h.openConversation({ by: h.staff('operator').id, members: ['peer', 'oldworker'], title: 'retired member' });
+  h.db.run("UPDATE staff SET status='retired' WHERE handle='oldworker'");
+}
 openwatt.h.db.raw.close(); beautifulcode.h.db.raw.close();
 const three = config([{ id: 'headcount', home: headcount.context.home }, { id: 'openwatt', home: openwatt.context.home },
   { id: 'beautifulcode', home: beautifulcode.context.home }]);
@@ -130,26 +138,52 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
     ['/api/company/openwatt/tool/review_request', { ticket: 'T-1' }], ['/api/company/openwatt/tool/host_restart', { dry_run: false }],
     ['/api/company/openwatt/tool/account_define', { name: 'x' }], ['/api/company/openwatt/tool/land_request', {}],
     ['/api/company/openwatt/tool/vault_store', {}], ['/api/company/openwatt/tool/future_tool', {}],
-    ['/api/company/openwatt/tool/broadcast_notice', { recipients: ['@operator'], message: 'x', wake_related_idle: true }],
+    ['/api/company/openwatt/tool/broadcast_notice', { recipients: ['@operator'], message: 'x', delivery: 'wake_related_idle' }],
+    ['/api/company/openwatt/tool/broadcast_notice', { recipients: ['@operator'], message: 'x', delivery: 'wake_all_idle' }],
+    ['/api/company/openwatt/tool/position_delete', { slug: 'manager', expected_occupants: ['operator'] }],
     ['/api/company/openwatt/tool/staff_hire', { handle: 'bot', kind: 'agent', position: 'manager' }],
     ['/api/company/openwatt/accounts/refresh', {}],
   ];
+  // A denied operation changes nothing at all in the company database (no notice, wake, session or row of any kind).
+  const snapshot = (h: Harness) => JSON.stringify(h.db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '%fts%' ORDER BY name").map(({ name }) => [name, h.db.get(`SELECT COUNT(*) n FROM "${name}"`)]));
+  const rows = snapshot(attach('openwatt'));
   for (const [path, body] of denied) assert.equal((await call(path, body)).status, 403, path);
+  assert.equal(snapshot(attach('openwatt')), rows);
   assert.equal(sessions(attach('openwatt')), before);
   assert.equal((await call('/api/company/openwatt/tool/staff_hire', { handle: 'person', kind: 'human', position: 'manager' })).status, 200);
   assert.equal((await call('/api/company/openwatt/tool/broadcast_notice', { recipients: ['@person'], message: 'hello' })).status, 200);
   // The fence behind the table: any indirect path that would create a session throws and the tool's transaction rolls back.
   assert.throws(() => attach('openwatt').queuePrompt(attach('openwatt').staff('operator').id, 'x'), /Runtime work is unavailable/);
   assert.equal(sessions(attach('openwatt')), before);
+  // Indirect revival through an allowed tool: posting an image to the retired worker's conversation reaches the fence.
+  // SQLite rolls back and the attachment file it placed is removed; nothing remains.
+  const ow = attach('openwatt'), dir = ow.context.attachmentsDir, files = () => existsSync(dir) ? readdirSync(dir).sort() : [];
+  const [rowsBefore, filesBefore] = [snapshot(ow), files()];
+  const conv = ow.db.get<{ id: number }>("SELECT id FROM conversations WHERE title='retired member'")!.id;
+  const revived = await call('/api/company/openwatt/tool/conv_post', { conversation: `C-${conv}`, message: '@oldworker hello', images: [{ data: png, name: 'x.png' }] });
+  assert.equal(revived.status, 400);
+  assert.match(revived.json.error, /Runtime work is unavailable/);
+  assert.equal(snapshot(ow), rowsBefore);
+  assert.deepEqual(files(), filesBefore);
+  assert.equal(ow.staff('oldworker').status, 'retired');
   // Every current tool is classified or refused by omission; a newly added tool is refused until classified.
   for (const name of TOOL_NAMES) assert.equal(secondaryAllows('POST /api/tool/:name', name, {}), Object.hasOwn(SECONDARY_TOOLS, name) && name !== 'staff_hire', name);
+  assert.equal(secondaryAllows('POST /api/tool/:name', 'broadcast_notice', { delivery: 'next_turn' }), true);
+  assert.equal(secondaryAllows('POST /api/tool/:name', 'inbox', { mark_read: true }), true);
   assert.ok(Object.keys(SECONDARY_TOOLS).every(name => TOOL_NAMES.includes(name)), 'table names only existing tools');
   assert.equal(Object.hasOwn(SECONDARY_ROUTES, 'POST /api/accounts/refresh'), false);
   pass('secondary runtime, probe, file and unclassified operations refused before handlers; session fence rolls back');
 
   // 5. Lifecycle: web close settles and closes owned secondaries only.
   const owned = ['openwatt', 'beautifulcode'].map(id => companies.get(id)!.h.db.raw);
-  await web.close();
+  // An admitted request whose client goes away mid-body: close still waits for it, then closes owned handles (T-203 case).
+  const socket = connect(Number(new URL(web.url).port), '127.0.0.1');
+  await new Promise(ok => socket.once('connect', ok));
+  socket.write('POST /api/company/openwatt/tool/ticket_note HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"ticket":');
+  await new Promise(ok => setTimeout(ok, 100));
+  const closing = web.close();
+  socket.destroy();
+  await Promise.race([closing, new Promise((_, bad) => setTimeout(() => bad(new Error('close hung on an aborted request')), 5000))]);
   assert.deepEqual(owned.map(raw => raw.isOpen), [false, false]);
   assert.equal(headcount.h.db.raw.isOpen, true);
   pass('web close closes owned secondary handles and leaves the borrowed Headcount handle to its CLI lifecycle');

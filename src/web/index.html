@@ -294,8 +294,22 @@ function el(tag, attrs, ...kids) {
 }
 // T-219: one company per page. /c/<id>/ binds every request, link and image this page makes to that company's database;
 // switching company loads the other company's page. The plain / page (no registered company record) is the legacy app.
-const COMPANY = (m => m ? decodeURIComponent(m[1]) : null)(/^\/c\/([^/]+)\//.exec(location.pathname));
+const COMPANY = (m => m ? decodeURIComponent(m[1]) : null)(/^\/c\/([^/]+)\//.exec(globalThis.location?.pathname ?? ''));
 const API = COMPANY ? `/api/company/${encodeURIComponent(COMPANY)}/` : '/api/';
+async function api(path, body, signal) {
+  if(companyBinding){if(body)throw Error('Scoped projections are read-only');return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).read(path,signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal);}
+  const epoch=contextEpoch;
+  if(injectedContext===null)throw new Error('Company context unavailable');
+  const request = fetch(API + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {signal:signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal});
+  const r = await (body ? trackWrite(request, path) : request); const j = await r.json();
+  if(epoch!==contextEpoch)throw new Error('Obsolete company read');
+  if (!r.ok) throw new Error(j.error || r.statusText); return j;
+}
+async function tool(name, args) {
+  if(companyBinding)return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).tool(name,args);
+  const r = await trackWrite(fetch(API + 'tool/' + name, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args || {}) }), `${name} ${writeRefs(args)}`.trim());
+  const j = await r.json(); if (!j.ok) throw new Error(j.error || r.statusText); return j.result;
+}
 // Write journal (localStorage, shared by every company page on this origin). Each write is journalled before it is sent
 // and removed only when its response arrives. A write whose response is lost (network error, or the page left by switch,
 // Back or Reload) stays as a genuine unknown bound to its origin company: shown with a Check link to that company, never
@@ -341,20 +355,7 @@ async function settleWrites(ms = 10_000) {
   if (!inFlightWrites.size) return;
   await Promise.race([Promise.allSettled([...inFlightWrites.values()]), new Promise(ok => setTimeout(ok, ms))]);
 }
-async function api(path, body, signal) {
-  if(companyBinding){if(body)throw Error('Scoped projections are read-only');return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).read(path,signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal);}
-  const epoch=contextEpoch;
-  if(injectedContext===null)throw new Error('Company context unavailable');
-  const request = fetch(API + path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {signal:signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal});
-  const r = await (body ? trackWrite(request, path) : request); const j = await r.json();
-  if(epoch!==contextEpoch)throw new Error('Obsolete company read');
-  if (!r.ok) throw new Error(j.error || r.statusText); return j;
-}
-async function tool(name, args) {
-  if(companyBinding)return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).tool(name,args);
-  const r = await trackWrite(fetch(API + 'tool/' + name, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args || {}) }), `${name} ${writeRefs(args)}`.trim());
-  const j = await r.json(); if (!j.ok) throw new Error(j.error || r.statusText); return j.result;
-}
+
 const when = iso => { const d = new Date(iso), today = new Date().toDateString() === d.toDateString();
   return (today ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ') + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); };
 const list = s => s.split(',').map(x => x.trim()).filter(Boolean);
