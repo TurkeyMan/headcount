@@ -277,6 +277,7 @@ import { mountProjects } from "/assets/projects.js";
 import { createCompanyBinding } from "/assets/company-binding.js";
 import { createTicketsView } from "/assets/tickets.js";
 import { createShell } from "/assets/shell.js";
+import { mountPanelResizer } from "/assets/panel-resizer.js";
 import { createAttentionBinding } from "/assets/attention-binding.js";
 import { installPersonalConversations } from "/assets/personal-conversations.js";
 import { installMessageWorkspace } from "/assets/message-workspace.js";
@@ -645,6 +646,7 @@ const shell = createShell({ root: document.body, onNavigate: ({destination}) => 
 } });
 let messageWorkspace,companyBinding,managementApplication,managementOutcomeHost;
 let memberPresentation;
+let workerActivityFraction=.44;
 let injectedContext, contextEpoch=0, routeEpoch=0, contextReadAbort=new AbortController();
 let personalIndexHost, attentionIndex, attentionHost;
 let ticketView, ticketSidebar, ticketDetail;
@@ -1286,8 +1288,11 @@ async function route() {
   const kbRenderEpoch=kbEpoch;
   if(injectedContext===null)return;
   if (modelDialog && location.hash !== modelDialogHash) modelDialog.close();
-  const [nextSection,nextHandle,nextTab]=parts();
+  let [nextSection,nextHandle,nextTab]=parts();
   const nextMember=S.staff.find(s=>s.handle===nextHandle);
+  if(nextSection==='team'&&nextMember?.kind==='agent'&&nextTab==='chat'){
+    nextTab='activity';history.replaceState(history.state,'',`#/team/${encodeURIComponent(nextHandle)}/activity`);
+  }
   if(nextSection==='team'&&(['activity','chat','context'].includes(nextTab)||nextMember?.kind==='agent'&&['session','settings'].includes(nextTab)))local.set('member-tab',nextTab);
   if(!messageWorkspace&&memberPresentation?.handle===nextHandle&&nextSection==='team'&&['activity','chat'].includes(nextTab)&&memberPresentation.isCurrent()){
     renderSide();memberPresentation.show(nextTab);return;
@@ -1534,10 +1539,14 @@ async function viewStaff(handle, tab) {
   const viewEpoch=contextEpoch,contextSignal=contextReadAbort.signal;
   const asked = location.hash, d = await api('staff/' + handle), agent = d.kind === 'agent';
   if (location.hash !== asked || viewEpoch!==contextEpoch) return;
-  const tabs = [...(messageWorkspace?[]:[['activity','Activity']]),['chat', 'Chat'], ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
+  if(agent&&tab==='chat'){
+    tab='activity';history.replaceState(history.state,'',`#/team/${encodeURIComponent(handle)}/activity`);
+  }
+  const tabs = [...(messageWorkspace?[]:[['activity','Activity']]),...(agent?[]:[['chat', 'Chat']]), ...(agent ? [['session', 'Session'], ['context', 'Context'], ['settings', 'Settings']] : [['context', 'Context']])];
   // A tab picked explicitly is remembered; opening a member without one shows the remembered tab if this member has it.
   const has = k => tabs.some(([t]) => t === k);
   if (tab && has(tab)) local.set('member-tab', tab); else if (!tab) tab = local.get('member-tab');
+  if(agent&&tab==='chat'){tab='activity';local.set('member-tab',tab);}
   if (!has(tab)) tab = messageWorkspace?'chat':'activity';
   document.body.classList.toggle('member-landing',tab==='activity'||tab==='chat');
   // T-37: the URL names the tab shown, so reload and Back/Forward come back to it (replaces the entry: no extra Back step)
@@ -1560,12 +1569,21 @@ async function viewStaff(handle, tab) {
   if (tab === 'chat' || tab === 'activity') {
     body.className = 'body flush';
     const activityHost=el('div',{class:'member-activity-host'}),chatHost=el('div',{class:'member-chat-host'});
-    body.append(activityHost,chatHost);
+    const divider=el('div',{class:'panel-resizer activity-resizer','aria-label':'Activity height','aria-controls':'worker-activity-panel'});
+    let splitResize;
+    if(agent){
+      body.classList.add('resizable-worker');activityHost.id='worker-activity-panel';
+      body.append(activityHost,divider,chatHost);
+      splitResize=mountPanelResizer({handle:divider,container:body,orientation:'horizontal',
+        bounds:()=>{const available=Math.max(0,body.clientHeight-divider.offsetHeight);return {min:Math.min(120,available*.4),max:Math.max(0,available-Math.min(220,available*.6))};},
+        read:()=>Math.max(0,body.clientHeight-divider.offsetHeight)*workerActivityFraction,
+        write:value=>{const available=Math.max(0,body.clientHeight-divider.offsetHeight);activityHost.style.flexBasis=value+'px';if(available)workerActivityFraction=value/available;}});
+    }else body.append(activityHost,chatHost);
     const controller=new AbortController();
     const feed=mountMemberActivity({host:activityHost,handle,origin:calls.origin??null,signal:controller.signal,isCurrent,
       read:(_origin,path,signal)=>api(path,undefined,AbortSignal.any([signal,contextSignal]))});
-    const show=mode=>{feed.setVisible(mode==='activity');for(const a of top.querySelectorAll('.tabs a'))a.classList.toggle('on',a.getAttribute('href').endsWith('/'+mode));};
-    memberPresentation={handle,isCurrent,show,dispose:()=>{controller.abort();feed.dispose();}};show(tab);
+    const show=mode=>{if(agent)mode='activity';feed.setVisible(mode==='activity');for(const a of top.querySelectorAll('.tabs a'))a.classList.toggle('on',a.getAttribute('href').endsWith('/'+mode));splitResize?.refresh();};
+    memberPresentation={handle,isCurrent,show,dispose:()=>{splitResize?.dispose();controller.abort();feed.dispose();}};show(tab);
     const progress = workerProgressLine(true);
     if (agent) chatHost.append(progress.node);
     let progressRequest = 0;
