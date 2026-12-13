@@ -74,7 +74,8 @@ export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
   return Object.fromEntries(rows.map(t => [`T-${t.id}`, { short: shortLabel(t), title: t.title }]));
 }
 
-export function startWeb(h: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback }) {
+export function startWeb(h: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
+  companyManagement?: import('./local-company-management.ts').LocalCompanyManagement }) {
   const { recordView, recordSize } = recordsFor(h.context);
   const port = opts.port ?? 4780, meId = h.staff(opts.me).id;
   const sharedWorkdirs = workerWorkdirsFromEnv();
@@ -354,9 +355,30 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     req.on('end', () => ok(data)); req.on('error', bad);
   });
 
+  const companyWork = new Set<Promise<unknown>>();
+  let closing: Promise<void> | undefined;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
     try {
+      const companyPath = url.pathname === '/api/company-management' || url.pathname === '/api/companies'
+        || url.pathname.startsWith('/api/companies/') || url.pathname === '/api/outcomes';
+      if (companyPath) {
+        if (!opts.companyManagement) return send(res, 404, { ok: false, error: 'Company management disabled' });
+        const address = server.address(), actualPort = address && typeof address !== 'string' ? address.port : port;
+        // Choose only from server-owned loopback authorities, never arbitrary Host/Forwarded input.
+        const origins = [`http://127.0.0.1:${actualPort}`, `http://localhost:${actualPort}`];
+        const origin = origins.find(origin => new URL(origin).host === req.headers.host?.toLowerCase());
+        if (!origin) return send(res, 403, { ok: false, error: 'Access denied' });
+        const work = opts.companyManagement.handle(req, res, origin);
+        companyWork.add(work);
+        let handled: boolean;
+        try { handled = await work; } finally { companyWork.delete(work); }
+        if (handled) return;
+        return send(res, 404, { ok: false, error: 'Unknown company route' });
+      }
+      if (url.pathname.startsWith('/companies/')) return send(res, 404, { ok: false, error: 'Not found' });
+      if (url.pathname === '/companies' && !opts.companyManagement)
+        return send(res, 404, { ok: false, error: 'Company management disabled' });
       if (req.method === 'GET' && url.pathname === '/knowledge-base.mjs')
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'knowledge-base.mjs'), 'utf8'), 'text/javascript');
       // Explicit no-build asset allowlist; never use a request path as a filesystem path.
@@ -364,6 +386,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
         '/assets/member-activity.js': ['member-activity.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],
         '/assets/management-application.js': ['management-application.js', 'text/javascript; charset=utf-8'],
+        '/assets/local-company-entry.js': ['local-company-entry.js', 'text/javascript; charset=utf-8'],
         '/assets/management-recovery.js': ['management-recovery.js', 'text/javascript; charset=utf-8'],
         '/assets/role-access.js': ['role-access.js', 'text/javascript; charset=utf-8'],
         '/assets/role-create.js': ['role-create.js', 'text/javascript; charset=utf-8'],
@@ -394,7 +417,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', asset[0]), 'utf8'), asset[1]);
       }
       if (req.method === 'GET' && !url.pathname.startsWith('/api/'))
-        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8'), 'text/html');
+        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8').replace(/^<body>/m,
+          url.pathname === '/companies' ? '<body data-company-management>' : opts.companyManagement ? '<body data-local-companies>' : '<body>'), 'text/html');
       // This server acts with a human's authority: only accept same-origin JSON requests.
       const origin = req.headers.origin;
       if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { ok: false, error: 'Cross-origin request refused' });
@@ -418,6 +442,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     }
   });
   server.listen(port, '127.0.0.1', opts.onListening);   // loopback only: there is no sign-in
+  server.once('error', error => { try { opts.companyManagement?.close(); } finally { throw error; } });
   const boundPort = () => {
     const address = server.address();
     return port === 0 && address && typeof address !== 'string' ? address.port : port;
@@ -425,7 +450,12 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
   return {
     get port() { return boundPort(); },
     get url() { return `http://127.0.0.1:${boundPort()}`; },
-    close: () => new Promise<void>((ok, bad) => { server.close(e => e ? bad(e) : ok()); server.closeIdleConnections(); }),
+    close: () => closing ||= (async () => {
+      await new Promise<void>((ok, bad) => { server.close(e => e ? bad(e) : ok()); server.closeIdleConnections(); });
+      // A disconnected socket does not settle an awaited application handler.
+      while (companyWork.size) await Promise.allSettled([...companyWork]);
+      opts.companyManagement?.close();
+    })(),
   };
 }
 

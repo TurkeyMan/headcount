@@ -94,7 +94,7 @@ function init() {
 const HELP = `harness — agent cooperation harness
 
   init [--me handle] [--name "Your Name"]   create the database with a starter org
-  serve [--port 4780] [--max N]             host agent sessions AND the web UI in one process (the usual way to run)
+  serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional local company management
   restart [--dry-run]                       gracefully restart the running host (manager only)
   daemon [--max N]                          host agent sessions only
   web [--port 4780]                         web UI only (when a daemon is already running elsewhere)
@@ -125,6 +125,10 @@ async function main() {
     case 'daemon': case 'serve': case 'web': {
       const { isProviderHome } = await import('./provider-entry.ts');
       if (isProviderHome(h)) throw new HarnessError('Coordinated homes require a qualified entry; ordinary serve/daemon/web is unavailable');
+      const companyConfig = flag('companies');
+      if (companyConfig && cmd === 'daemon') throw new HarnessError('Company management needs a web listener');
+      const companyManagement = companyConfig ? (await import('./local-company-management.ts')).openLocalCompanyManagement(
+        h, h.staff(me()).handle, () => JSON.parse(readFileSync(resolve(companyConfig), 'utf8'))) : undefined;
       let host: import('./host.ts').Host | undefined;
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
@@ -205,13 +209,14 @@ async function main() {
         const { startWeb } = await import('./web.ts');
         const portFlag = flag('port');
         const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
-        web = startWeb(h, { me: who, port, onListening: () => landings?.markServeReady(),
+        try { web = startWeb(h, { me: who, port, companyManagement, onListening: () => landings?.markServeReady(),
           portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',
           hostSettings: host ? () => {
             const snapshot = host!.settings();
             if (snapshot.sources.maxConcurrent === 'HostOptions.maxConcurrent constructor argument') snapshot.sources.maxConcurrent = 'CLI --max → HostOptions.maxConcurrent';
             return snapshot;
-          } : undefined });
+          } : undefined }); }
+        catch (error) { companyManagement?.close(); throw error; }
         console.log(`[web] ${web.url} (acting as @${who}, loopback only)`);
       }
       process.on('SIGINT', () => { void shutdown(); });
