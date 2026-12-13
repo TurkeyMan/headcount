@@ -9,6 +9,12 @@ import { validateMetadataHash } from './finalisation-metadata-format.ts';
 export const DATA_DIR = DEFAULT_COMPANY.home;
 
 const SCHEMA = `
+-- Empty until explicitly registered after the local owner exists. Not launch configuration or grants.
+CREATE TABLE IF NOT EXISTS company (
+  singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+  id TEXT NOT NULL, name TEXT NOT NULL, home TEXT NOT NULL,
+  owner_id INTEGER NOT NULL REFERENCES staff(id)
+);
 CREATE TABLE IF NOT EXISTS command_results (
   id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id), item_id INTEGER REFERENCES items(id),
   command TEXT NOT NULL, cwd TEXT NOT NULL, exit_code INTEGER NOT NULL,
