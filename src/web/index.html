@@ -127,7 +127,9 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; heigh
 .bar { padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; max-width: 900px; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
-.role-model-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.role-model-choices { display: grid; gap: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+.role-model-row > details > summary { padding: 6px 0; }
+.role-model-choices summary { padding: 4px 0; }
 .role-model-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; }
 .role-model-row + .role-model-row { margin-top: 8px; }
 .role-model-row button { min-width: 36px; }
@@ -862,7 +864,7 @@ async function viewStaff(handle, tab) {
       if (i < 0) return;
       const s = d.sessions[i] = fresh, sw = s.switching || {};
       info.replaceChildren(spendChip(s.spend, 'session'), ' A session is the agent\'s private working context; nobody else reads it. ',
-        `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.selection ? `Selected at creation: ${s.selection.model} on ${s.selection.account}. ${s.selection.reason}. ` : '', ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
+        `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.selection ? `Selected at creation: ${s.selection.model ?? 'the provider default'} on ${s.selection.account}. ${s.selection.reason}. ` : '', ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
         s.record_bytes ? `Record ${mb(s.record_bytes)}. ` : '', sw.from ? `Took over from ${sw.from}. ` : '', sw.to ? `Handed over to ${sw.to}. ` : '',
         sw.pending ? el('b', {}, `Switches to ${sw.pending.model || (sw.pending.model === null ? 'the default model' : s.model || 'the same model')}${sw.pending.account ? ' on ' + sw.pending.account : ''} at its next turn. `) : '',
         sw.handover ? el('b', {}, 'Handover asked for: waiting for the agent\'s brief. ') : '',
@@ -1099,11 +1101,11 @@ async function viewKb(slug) {
 
 // ── account + model picker: the account decides the runtime, and offers the models to choose from ──
 /** `fallback` says what leaving both on default comes to: { account, model, account_source, model_source }. */
-async function runtimePicker(accountName, modelName, fallback, suitableModels = []) {
+async function runtimePicker(accountName, modelName, fallback, suitableModels = [], roleSelection = false) {
   const { accounts } = await api('accounts');
   const runs = a => a ? (a.provider === 'codex' ? 'Codex' : 'Claude Code') : '';
   const defaultAccountLabel = () => {
-    if (suitableModels.length) return 'Automatic: selected at worker creation';
+    if (roleSelection || suitableModels.length) return 'Automatic: selected at worker creation';
     return fallback ? `Default: ${fallback.account || 'none'} (${fallback.account_source})` : 'Use saved role defaults';
   };
   const account = el('select', {}, el('option', { value: '' }, defaultAccountLabel()),
@@ -1112,6 +1114,14 @@ async function runtimePicker(accountName, modelName, fallback, suitableModels = 
   const says = el('div', { class: 'muted', style: 'font-size:12px;margin-top:3px' });
   const sync = () => {
     const chosen = accounts.find(x => x.name === account.value), a = chosen || accounts.find(x => x.name === fallback?.account);
+    if (roleSelection) {
+      const advertised = suitableModels.length ? suitableModels : (chosen ? [chosen] : accounts)
+        .map(a => a.default_model || a.usage?.default_model).filter(Boolean);
+      options.replaceChildren(...[...new Set(advertised)].map(m => el('option', { value: m }, m)));
+      model.placeholder = 'Automatic';
+      says.textContent = 'The worker uses an eligible account and model from the role. Optional account or model choices narrow the selection.';
+      return;
+    }
     if (suitableModels.length && !chosen) {
       options.replaceChildren(...suitableModels.map(m => el('option', { value: m }, m)));
       model.placeholder = 'Automatic: from suitable models';
@@ -1202,6 +1212,15 @@ async function viewAccounts(name) {
   const nameIn = el('input', { value: a.name, disabled: !isNew, placeholder: 'e.g. team-b' }), value = el('input', { value: a.kind === 'default' ? '' : a.value }), note = el('input', { value: a.note });
   const provider = el('select', {}, [['claude', 'Claude Code (Anthropic)'], ['codex', 'Codex (OpenAI)']].map(([k, label]) => el('option', { value: k, selected: a.provider === k }, label)));
   const kind = el('select', {}, [['config_dir', 'Its own sign-in, kept in a separate profile'], ['default', 'The sign-in this machine already has'], ['api_key_env', 'An API key held in an environment variable (Claude only)']].map(([k, label]) => el('option', { value: k, selected: a.kind === k }, label)));
+  const defaultModels = el('datalist', { id: 'account-default-models' });
+  const defaultModel = el('input', { value: a.default_model || '', list: defaultModels.id, 'aria-label': 'Default model', placeholder: 'Provider default' });
+  const updateModels = () => {
+    const source = a.provider === provider.value && a.usage?.models?.length
+      ? a.usage.models : accounts.filter(account => account.provider === provider.value).flatMap(account => account.usage?.models ?? []);
+    defaultModels.replaceChildren(...[...new Set(source.map(model => model.id))].map(id => el('option', { value: id })));
+  };
+  provider.addEventListener('change', () => { defaultModel.value = ''; updateModels(); });
+  updateModels();
   const hint = el('div', { class: 'muted', style: 'margin-top:4px' }), valueField = field('Value', value);
   const showHint = () => {
     valueField.style.display = kind.value === 'default' ? 'none' : '';
@@ -1210,13 +1229,13 @@ async function viewAccounts(name) {
   };
   kind.addEventListener('change', showHint); showHint();
   detail.append(el('h2', {}, isNew ? 'Register an account' : 'Settings'), el('div', { class: 'card' },
-    el('div', { class: 'grid2' }, field('Account name', nameIn), field('Runs in', provider), field('Sign-in', kind), valueField), hint, field('Note', note),
+    el('div', { class: 'grid2' }, field('Account name', nameIn), field('Runs in', provider), field('Sign-in', kind), valueField), hint, field('Default model', defaultModel), defaultModels, field('Note', note),
     el('div', { class: 'actions' }, act('Save', async () => {
-        const r = await tool('account_define', { name: nameIn.value, provider: provider.value, kind: kind.value, value: value.value, note: note.value });
+        const r = await tool('account_define', { name: nameIn.value, provider: provider.value, kind: kind.value, value: value.value, default_model: defaultModel.value, note: note.value });
         api('accounts/refresh', { name: r.name }).then(() => { refresh(); if (location.hash === '#/accounts/' + r.name) route(); }).catch(() => {});
         if (isNew) location.hash = '#/accounts/' + r.name; else route(); return 'Saved';
       }),
-      isNew ? null : act('Remove', async () => { if (!confirm('Remove this account? Fixed account settings fall back to defaults. Worker model lists keep the unavailable pairs until you remove them. The profile directory and its sign-in stay on disk.')) return ''; await tool('account_delete', { name: a.name }); location.hash = '#/accounts'; refresh(); return ''; }, ''))));
+      isNew ? null : act('Remove', async () => { if (!confirm('Remove this account? Role model lists keep unavailable pairs until you remove them. The profile directory and its sign-in stay on disk.')) return ''; await tool('account_delete', { name: a.name }); location.hash = '#/accounts'; refresh(); return ''; }, ''))));
 }
 
 // ── stoppages (T-56): where work is stopped, for managers ──
@@ -1255,108 +1274,113 @@ async function viewDecisions() {
 }
 
 // ── roles ──
-function roleRuntimeEditor(p, kind, accounts, defaultAccount) {
+function roleRuntimeEditor(p, accounts, recentPairs = []) {
   const catalogue = new Map();
   const key = pair => JSON.stringify([pair.account_id, pair.model]);
   for (const account of accounts) for (const model of account.usage?.models ?? []) {
     if (!model.id) continue;
-    const pair = { account_id: account.id, account: account.name, model: model.id };
+    const pair = { account_id: account.id, account: account.name, model: model.id,
+      firstSeen: account.usage.model_first_seen?.[model.id] };
     catalogue.set(key(pair), pair);
   }
-  const worker = [
-    ...(p.worker_model_pairs ?? []),
-    ...(p.worker_models ?? []).map(model => ({ model, legacy: true })),
+  const entries = [
+    ...(p.role_model_choices?.pairs ?? []),
+    ...(p.role_model_choices?.models ?? []).map(model => ({ model, legacy: true })),
   ];
-  const fixed = p.account || p.model ? [{ account: p.account, model: p.model }] : [];
-  const fixedCatalogue = new Map(catalogue);
-  for (const account of accounts) {
-    const pair = { account_id: account.id, account: account.name, model: '' };
-    fixedCatalogue.set(key(pair), pair);
-  }
-  for (const pair of catalogue.values()) if (pair.account === defaultAccount) {
-    const inherited = { account: '', model: pair.model };
-    fixedCatalogue.set(key(inherited), inherited);
-  }
-  const isWorker = () => kind.value === 'worker';
-  let editFixed = false;
-  const isPacing = () => isWorker() && !editFixed;
-  const entries = () => isPacing() ? worker : fixed;
   const pairLabel = entry => `${entry.account || 'Default account'} - ${entry.model || 'Default model'}`;
-  const label = el('label', { for: 'role-model-list' });
-  const switchEditor = el('button', { class: 'link', type: 'button' });
   const selected = el('select', { size: 4, id: 'role-model-list' });
-  const picker = el('select', { 'aria-label': 'Available account and model pairs' });
-  const add = el('button', { type: 'button', 'aria-label': 'Add account and model', title: 'Add account and model' }, '+');
   const remove = el('button', { type: 'button', 'aria-label': 'Remove selected account and model', title: 'Remove selected account and model' }, '−');
-  const hint = el('div', { class: 'muted', style: 'margin-top:5px', 'aria-live': 'polite' });
-  const element = el('div', {}, el('div', { class: 'role-model-heading' }, label, switchEditor),
+  const add = el('button', { type: 'button', 'aria-label': 'Add account and model', title: 'Add account and model', disabled: true }, '+');
+  const summary = el('summary', {}, 'Choose account and model');
+  const choices = el('div', { class: 'role-model-choices' });
+  const chooser = el('details', {}, summary, choices);
+  const hint = el('div', { class: 'muted', 'aria-live': 'polite' });
+  const element = el('div', {}, el('label', { for: 'role-model-list' }, 'Accounts and models'),
     el('div', { class: 'role-model-row' }, selected, remove),
-    el('div', { class: 'role-model-row' }, picker, add), hint);
-  const syncButtons = () => {
-    add.disabled = picker.disabled || !picker.value;
-    remove.disabled = selected.selectedIndex < 0;
-  };
+    el('div', { class: 'role-model-row' }, chooser, add), hint);
+
+  let choice;
+  const syncRemove = () => { remove.disabled = selected.selectedIndex < 0; };
   const draw = (index = -1) => {
-    const current = entries();
-    const pacing = isPacing();
-    const offered = pacing ? catalogue : fixedCatalogue;
-    switchEditor.hidden = !isWorker();
-    switchEditor.textContent = editFixed ? 'Edit pacing pool' : 'Edit fixed defaults';
-    label.textContent = pacing ? 'Pacing pool account and model' : 'Fixed default account and model';
-    selected.replaceChildren(...current.map((entry, i) => {
+    selected.replaceChildren(...entries.map((entry, i) => {
       const label = entry.legacy ? `Any compatible account - ${entry.model}` : pairLabel(entry);
-      const unavailable = pacing && entry.account_id && !offered.has(key(entry));
+      const unavailable = entry.account_id && (entry.model ? !catalogue.has(key(entry))
+        : !accounts.some(account => account.id === entry.account_id));
       return el('option', { value: i }, label + (unavailable ? ' (unlisted)' : ''));
     }));
     selected.selectedIndex = index;
-    const added = new Set(current.filter(entry => entry.account_id).map(key));
-    const legacy = new Set(worker.filter(entry => entry.legacy).map(entry => entry.model));
-    const available = [...offered].filter(([id, entry]) => !added.has(id) && (!pacing || !legacy.has(entry.model)));
-    const needsLegacyClear = isWorker() && !pacing && legacy.size > 0;
-    const atLimit = pacing ? current.filter(entry => !entry.legacy).length >= 50 : current.length > 0;
-    picker.replaceChildren(el('option', { value: '' }, available.length ? 'Choose an account - model' : 'No further known pairs'),
-      available.map(([id, entry]) => el('option', { value: id }, pairLabel(entry))));
-    picker.disabled = atLimit || needsLegacyClear || !available.length;
-    if (pacing && current.length) {
-      hint.textContent = legacy.size
-        ? 'New workers use quota pacing. Remove an “Any compatible account” entry to choose specific accounts for that model.'
-        : 'New workers use quota pacing to choose from this list.';
-    } else if (pacing) {
-      hint.textContent = `Uses fixed defaults (${pairLabel(fixed[0] ?? { account: defaultAccount })}).`;
-    } else if (needsLegacyClear) {
-      hint.textContent = 'Remove “Any compatible account” entries from the pacing pool to set a fixed default.';
-    } else if (!current.length) {
-      hint.textContent = 'Uses the host defaults.';
+    syncRemove();
+    choice = undefined;
+    add.disabled = true;
+    summary.textContent = 'Choose account and model';
+    const taken = new Set(entries.filter(entry => !entry.legacy).map(key));
+    const legacy = new Set(entries.filter(entry => entry.legacy).map(entry => entry.model));
+    const atLimit = taken.size >= 50;
+    const available = atLimit ? new Map() : new Map([...catalogue].filter(([id, pair]) =>
+      !taken.has(id) && !legacy.has(pair.model)));
+    chooser.hidden = add.hidden = atLimit;
+    if (!available.size) {
+      choices.replaceChildren(el('p', { class: 'muted' }, 'No further available pairs.'));
     } else {
-      hint.textContent = isWorker() ? 'Workers use this default when the pacing pool is empty.' : 'This pair is the fixed default for this role.';
+      const recent = [...new Set(recentPairs.map(key))].filter(id => available.has(id));
+      const since = new Date(Date.now() - 7 * 86400_000).toISOString();
+      const fresh = [...available].filter(([, pair]) => pair.firstSeen > since)
+        .sort(([, a], [, b]) => b.firstSeen.localeCompare(a.firstSeen)).map(([id]) => id);
+      const newShortlist = fresh.filter(id => !recent.slice(0, 5).includes(id));
+      const newlyAvailable = newShortlist.slice(0, Math.max(5, 10 - recent.length));
+      const recentlyUsed = recent.filter(id => !newlyAvailable.includes(id)).slice(0, 10 - newlyAvailable.length);
+      const controls = [];
+      const options = (label, ids) => {
+        const select = el('select', { 'aria-label': label }, el('option', { value: '' }, label),
+          ids.map(id => el('option', { value: id }, pairLabel(available.get(id)))));
+        controls.push(select);
+        select.addEventListener('change', () => {
+          choice = available.get(select.value);
+          for (const other of controls) if (other !== select) other.value = '';
+          summary.textContent = choice ? pairLabel(choice) : 'Choose account and model';
+          add.disabled = !choice;
+        });
+        return select;
+      };
+      const groups = new Map();
+      for (const [id, pair] of available) {
+        const account = pair.account || 'Default account';
+        if (!groups.has(account)) groups.set(account, []);
+        groups.get(account).push(id);
+      }
+      choices.replaceChildren(
+        ...(recentlyUsed.length ? [options('Recently used', recentlyUsed)] : []),
+        ...(newlyAvailable.length ? [options('Newly available', newlyAvailable)] : []),
+        ...[...groups].map(([account, ids]) => el('details', {}, el('summary', {}, account),
+          options('Models for ' + account, ids))),
+      );
     }
-    syncButtons();
+    hint.textContent = atLimit ? 'Up to 50 account and model pairs per role.'
+      : !entries.length ? 'Uses the default model from any eligible account.' : '';
   };
-  picker.addEventListener('change', syncButtons);
-  selected.addEventListener('change', syncButtons);
-  switchEditor.addEventListener('click', () => { editFixed = !editFixed; draw(); });
+  selected.addEventListener('change', syncRemove);
   add.addEventListener('click', () => {
-    if (add.disabled) return;
-    entries().push((isPacing() ? catalogue : fixedCatalogue).get(picker.value));
-    draw(entries().length - 1);
-    (picker.disabled ? selected : picker).focus();
+    if (!choice) return;
+    const index = entries.push(choice) - 1;
+    chooser.open = false;
+    draw(index);
+    selected.focus();
   });
   remove.addEventListener('click', () => {
     if (remove.disabled) return;
     const index = selected.selectedIndex;
-    entries().splice(index, 1);
-    draw(Math.min(index, entries().length - 1));
-    (entries().length ? selected : picker).focus();
+    entries.splice(index, 1);
+    draw(Math.min(index, entries.length - 1));
+    (entries.length ? selected : summary).focus();
   });
-  kind.addEventListener('change', () => { editFixed = false; draw(); });
   draw();
   return {
     element,
     settings() {
       return {
-        worker_models: isWorker() ? worker.filter(entry => entry.legacy).map(entry => entry.model) : [],
-        worker_model_pairs: isWorker() ? worker.filter(entry => !entry.legacy).map(({ account_id, model }) => ({ account_id, model })) : [],
-        account: fixed[0]?.account ?? '', model: fixed[0]?.model ?? '',
+        worker_models: entries.filter(entry => entry.legacy).map(entry => entry.model),
+        worker_model_pairs: entries.filter(entry => !entry.legacy).map(({ account_id, model }) => ({ account_id, model })),
+        account: '', model: '',
       };
     },
   };
@@ -1376,7 +1400,9 @@ async function viewRoles(slug, sub) {
 
   const isNew = slug === 'new', p = positions.find(x => x.slug === slug) || { slug: '', title: '', description: '', role_prompt: '', kind: 'standing', model: '', account: '', reports_to: '', can_manage: false, occupants: [], context: [], past: 0 };
   if (!isNew && !p.slug) return detail.append(el('div', { class: 'err' }, 'No such role.'));
-  const { accounts, default: defaultAccount } = await api('accounts');
+  const [{ accounts }, { recentPairs }] = await Promise.all([
+    api('accounts'), api('model-options').catch(() => ({})),
+  ]);
   const f = {
     slug: el('input', { value: p.slug, disabled: !isNew, placeholder: 'short-id' }), title: el('input', { value: p.title }),
     kind: el('select', {}, [['standing', 'Standing role (persistent)'], ['worker', 'Worker pool (temporary agents per task)']].map(([k, label]) => el('option', { value: k, selected: p.kind === k }, label))),
@@ -1385,15 +1411,10 @@ async function viewRoles(slug, sub) {
     can_manage: el('input', { type: 'checkbox', checked: p.can_manage }),
     expertise: el('input', { value: (p.expertise || []).join(', '), placeholder: 'repos, subsystems, domains (comma separated)' }),
   };
-  const runtime = roleRuntimeEditor(p, f.kind, accounts, defaultAccount);
-  const spawnModels = ({ worker_models, worker_model_pairs }) => [...new Set([
-    ...(worker_models ?? []), ...(worker_model_pairs ?? []).map(pair => pair.model),
+  const runtime = roleRuntimeEditor(p, accounts, recentPairs);
+  const spawnModels = ({ pairs, models }) => [...new Set([
+    ...models, ...pairs.map(pair => pair.model).filter(Boolean),
   ])];
-  const spawnFallback = position => ({
-    ...position.resolved,
-    account_source: position.account ? 'set on this pool' : 'the default account',
-    model_source: position.model ? 'set on this pool' : position.resolved.model_source,
-  });
   let spawnRuntime;
   detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New role' : p.title),
     el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to)), runtime.element,
@@ -1405,9 +1426,7 @@ async function viewRoles(slug, sub) {
       if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
       else {
         if (spawnRuntime && kind === p.kind) {
-          spawnRuntime.setConfiguration(spawnModels(settings), undefined);
-          const saved = await api('positions').then(items => items.find(role => role.slug === p.slug)).catch(() => undefined);
-          spawnRuntime.setConfiguration(spawnModels(saved ?? settings), saved ? spawnFallback(saved) : null);
+          spawnRuntime.setConfiguration(spawnModels({ pairs: settings.worker_model_pairs, models: settings.worker_models }));
         }
         refresh();
         if (kind !== p.kind && detail.isConnected) route();
@@ -1420,7 +1439,7 @@ async function viewRoles(slug, sub) {
     el('div', { class: 'card' }, p.occupants.length ? el('div', { class: 'chips' }, p.occupants.map(h => el('a', { class: 'chip', href: '#/team/' + h }, '@' + h))) : el('span', { class: 'muted' }, p.kind === 'worker' ? 'No workers running.' : 'Vacant.')));
   if (p.kind === 'worker') {
     const brief = el('textarea', { placeholder: 'What this worker should do. If you name a ticket, the ticket is its brief and this is extra instruction.' }), ticket = el('input', { placeholder: 'T-12 (optional)' });
-    const wr = await runtimePicker('', '', spawnFallback(p), spawnModels(p));
+    const wr = await runtimePicker('', '', null, spawnModels(p.role_model_choices), true);
     spawnRuntime = wr;
     detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, field('Brief', brief),
       el('div', { class: 'grid2' }, field('Account', wr.account), field('Model', wr.model), field('Ticket to hand over', ticket)), wr.says,

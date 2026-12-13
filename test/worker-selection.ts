@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, cpSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, cpSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker, parentPort } from 'node:worker_threads';
@@ -25,7 +25,7 @@ const boss = h.staff('boss').id;
 const model = 'gpt-6.1-sol', opus = 'claude-opus-5-5';
 const reset = new Date(Date.now() + 3600_000).toISOString();
 function usage(pct: number, id = model, extra: object = {}) {
-  return { ok: true, checked_at: new Date().toISOString(), models: [{ id }],
+  return { ok: true, checked_at: new Date().toISOString(), models: [{ id }], default_model: id,
     windows: [{ label: '5-hour', key: 'five-hour', used_pct: pct, duration_ms: 300 * 60_000, resets_at: reset },
       { label: 'Weekly', key: id === opus ? 'claude:seven_day' : 'codex:codex:secondary:10080', used_pct: pct, duration_ms: 7 * 86400_000, resets_at: reset }], ...extra };
 }
@@ -60,7 +60,7 @@ assert.equal(selectWorker([model], [a, { ...b, usage_json: a.usage_json }], new 
 console.log('PASS quota eligibility, compatibility, freshness, exhaustion, comparison and deterministic ties');
 
 h.definePosition({ slug: 'worker', title: 'Worker', kind: 'worker', worker_models: [model, opus] });
-assert.throws(() => h.definePosition({ slug: 'manager', worker_models: [model] }), /only for worker/);
+h.definePosition({ slug: 'manager', worker_model_pairs: [{ account_id: b.id, model }] });
 assert.throws(() => h.definePosition({ slug: 'worker', account: 'a' }), /Clear the fixed/);
 assert.throws(() => h.definePosition({ slug: 'worker', worker_models: ['  '] }), /nonempty/);
 assert.equal(h.position('worker').worker_models, JSON.stringify([model, opus]));
@@ -75,9 +75,11 @@ assert.equal(typeof first.selection.pace, 'number'); assert.equal(first.selectio
 assert.equal(h.db.get<any>(`SELECT COUNT(*) n FROM events WHERE type='session.selected' AND entity_id=?`, sid).n, 1);
 h.definePosition({ slug: 'worker', worker_models: [opus] });
 assert.equal(h.queuePrompt(worker.id, 'More work'), sid); assert.equal(h.session(sid).model, model, 'existing session stays pinned');
-assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model }), /Explicit model/);
-const explicit = h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model, account: 'b' });
-assert.equal(h.staff(explicit.worker.slice(1)).account_id, b.id); assert.equal(explicit.selection, undefined);
+assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model }), /requested account or model/);
+assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Outside role list', model, account: 'b' }), /No eligible/);
+const explicit = h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model: opus, account: 'c' });
+assert.equal(h.staff(explicit.worker.slice(1)).account_id, c.id);
+assert.equal(explicit.selection.account_id, c.id, 'explicit account narrows selection without bypassing eligibility');
 const constrained = h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model: opus });
 assert.equal(constrained.selection.model, opus); assert.equal(constrained.selection.runtime, 'claude');
 // New-session selection is shared by independently hired/revived reviewers as well as worker_spawn.
@@ -175,16 +177,14 @@ const pair = { account_id: b.id, model };
 assert.equal((await saveRole({ ...exact, worker_model_pairs: [pair, pair] })).ok, true);
 assert.match((await saveRole({ slug: 'exact', worker_model_pairs: [{ ...pair, model: 'gpt-invalid' }] })).error, /not listed/);
 assert.match((await saveRole({ slug: 'exact', worker_model_pairs: [{ ...pair, account_id: 999999 }] })).error, /No such account/);
-assert.match((await saveRole({ slug: 'manager', worker_model_pairs: [pair] })).error, /only for worker/);
+assert.equal((await saveRole({ slug: 'manager', worker_model_pairs: [pair] })).ok, true);
 verify.setAccountUsage(a.id, usage(1)); verify.setAccountUsage(b.id, usage(70));
 const exactWorker = verify.spawnWorker({ by: boss, position: 'exact', brief: 'Exact account', model });
 assert.equal(exactWorker.selection.account_id, b.id, 'same model on an unlisted account is ineligible even at better pace');
-assert.throws(() => verify.spawnWorker({ by: boss, position: 'exact', brief: 'Wrong model', model: opus }), /Explicit model/);
-const bypass = verify.spawnWorker({ by: boss, position: 'exact', brief: 'Explicit account', account: 'a' });
-assert.equal(bypass.selection, undefined);
-assert.equal(verify.staff(bypass.worker.slice(1)).account_id, a.id);
+assert.equal(verify.spawnWorker({ by: boss, position: 'exact', brief: 'Legacy role model is an ordinary entry', model: opus }).selection.account_id, c.id);
+assert.throws(() => verify.spawnWorker({ by: boss, position: 'exact', brief: 'Unlisted account', account: 'a' }), /No eligible/);
 verify.setAccountUsage(b.id, usage(100));
-assert.throws(() => verify.spawnWorker({ by: boss, position: 'exact', brief: 'Held exact choice' }), /No eligible/);
+assert.throws(() => verify.spawnWorker({ by: boss, position: 'exact', brief: 'Held exact choice', model }), /No eligible/);
 
 const removed = verify.defineAccount({ name: 'recreated', provider: 'codex' });
 verify.setAccountUsage(removed.id, usage(1));
@@ -192,7 +192,7 @@ const removedPair = { account_id: removed.id, model };
 verify.definePosition({ slug: 'stale', title: 'Stale choice', kind: 'worker', worker_model_pairs: [removedPair] });
 verify.deleteAccount(removed.name);
 const replacement = verify.defineAccount({ name: removed.name, provider: 'codex' });
-verify.setAccountUsage(replacement.id, usage(1));
+verify.setAccountUsage(replacement.id, usage(80));
 assert.notEqual(replacement.id, removed.id);
 assert.equal((await saveRole({ slug: 'stale', title: 'Unrelated edit', worker_model_pairs: [removedPair] })).ok, true);
 assert.throws(() => verify.spawnWorker({ by: boss, position: 'stale', brief: 'Deleted exact choice' }), /No eligible/);
@@ -200,14 +200,41 @@ assert.throws(() => verify.spawnWorker({ by: boss, position: 'stale', brief: 'De
 const positions: any[] = await (await fetch(base + '/positions')).json();
 assert.deepEqual(positions.find(p => p.slug === 'worker').worker_models, [model]);
 assert.deepEqual(positions.find(p => p.slug === 'exact').worker_model_pairs, [{ ...pair, account: 'b' }]);
-assert.equal((await saveRole({ slug: 'exact', worker_model_pairs: [] })).ok, true);
-const fixedWorker = verify.spawnWorker({ by: boss, position: 'exact', brief: 'Fixed defaults again' });
-assert.equal(fixedWorker.selection, undefined);
-const fixedRuntime = verify.runtimeFor(verify.staff(fixedWorker.worker.slice(1)));
-assert.equal(fixedRuntime.account?.id, c.id);
-assert.equal(fixedRuntime.model, opus);
+assert.equal((await saveRole({ slug: 'exact', worker_model_pairs: [], account: '', model: '' })).ok, true);
+assert.equal(verify.position('exact').worker_model_pairs, '[]');
+verify.defineAccount({ name: 'a', default_model: 'gpt-role-default' });
+verify.setAccountUsage(a.id, usage(1, model, { models: [{ id: model }, { id: 'gpt-role-default' }] }));
+const autoWorker = verify.spawnWorker({ by: boss, position: 'exact', brief: 'Use eligible account defaults' });
+assert.equal(autoWorker.selection.account_id, a.id);
+assert.equal(autoWorker.selection.model, 'gpt-role-default');
+verify.defineAccount({ name: 'a', note: 'Preserves registered model' });
+assert.equal(verify.account('a').default_model, 'gpt-role-default');
+verify.setAccountUsage(a.id, usage(0, model, { ok: false, error: 'Not signed in' }));
+const withoutA = verify.spawnWorker({ by: boss, position: 'exact', brief: 'Exclude signed-out and exhausted accounts' });
+assert.notEqual(withoutA.selection.account_id, a.id);
+assert.notEqual(withoutA.selection.account_id, b.id);
+assert.ok(withoutA.selection.excluded.some((item: any) => item.account === 'a' && /signed in/.test(item.reason)));
+assert.ok(withoutA.selection.excluded.some((item: any) => item.account === 'b' && /exhausted/.test(item.reason)));
+verify.defineAccount({ name: 'a', default_model: '' });
+assert.equal(verify.account('a').default_model, null);
+verify.setAccountUsage(a.id, usage(1));
+verify.definePosition({ slug: 'standing-options', title: 'Standing options', worker_model_pairs: [{ account_id: b.id, model }, { account_id: a.id, model }] });
+const standingAgent = verify.hire({ handle: 'standing-agent', kind: 'agent', position: 'standing-options' });
+const standingSession = verify.session(verify.queuePrompt(standingAgent.id, 'Start on a standing role'));
+assert.equal(standingSession.account_id, a.id, 'standing roles exclude the exhausted account and pin the eligible pair');
+verify.definePosition({ slug: 'legacy-account', title: 'Legacy account only', account: 'a', kind: 'worker' });
+const legacyAccount = verify.position('legacy-account');
+const accountOnly = verify.roleModelChoices(legacyAccount).pairs[0];
+assert.equal(accountOnly.account_id, a.id);
+assert.equal(accountOnly.model, '');
+assert.equal((await saveRole({ slug: 'legacy-account', account: '', model: '', worker_model_pairs: [accountOnly] })).ok, true);
+verify.defineAccount({ name: 'a', default_model: 'gpt-role-default' });
+verify.setAccountUsage(a.id, usage(1, model, { models: [{ id: model }, { id: 'gpt-role-default' }] }));
+assert.equal(verify.spawnWorker({ by: boss, position: 'legacy-account', brief: 'Use configured account default' }).selection.model, 'gpt-role-default');
+verify.defineAccount({ name: 'a', default_model: '' });
+verify.setAccountUsage(a.id, usage(1));
 assert.equal(verify.session(Number(exactWorker.session.slice(2))).account_id, b.id, 'existing session stays pinned after clearing');
-console.log('PASS exact pairs through the role tool and API, exclusions, override, deleted-account identity, and fixed fallback');
+console.log('PASS role API, standing options, empty list, account defaults, unavailable accounts and deleted account identity');
 const detail: any = await (await fetch(base + '/staff/' + worker.handle)).json();
 assert.equal(detail.sessions.find((s: any) => s.id === first.session).selection.model, model);
 assert.equal(detail.sessions.find((s: any) => s.id === first.session).account, 'a');
@@ -227,10 +254,10 @@ function node(tag: string, attrs: any = {}, ...children: any[]): any {
     addEventListener(k: string, fn: any) { this.listeners[k] = fn; },
     append(...items: any[]) { this.children.push(...items.flat()); },
     replaceChildren(...items: any[]) {
-      this.children = items.flat();
+      this.children = items.map(item => Array.isArray(item) ? String(item) : item);
       if (this.tag === 'select') this.value = this.children[0]?.value ?? '';
     },
-    get options() { return this.children; },
+    get options() { return this.children.filter((child: any) => child?.tag === 'option'); },
     focus() {} };
   if (tag === 'select') n.value = (n.children.find((x: any) => x.selected) ?? n.children[0])?.value ?? '';
   return n;
@@ -257,54 +284,38 @@ console.log('PASS actual picker automatic, model-only, explicit-account and unch
 
 const editorSource = js.slice(js.indexOf('function roleRuntimeEditor('), js.indexOf('async function viewRoles('));
 const editor = new Function('el', editorSource + '; return roleRuntimeEditor;')(node);
-const kind = { value: 'worker', addEventListener(_type: string, change: () => void) { this.change = change; }, change() {} };
-const { element, settings } = editor({ ...exact, resolved: { account: 'c', model: opus }, worker_models: [model] }, kind,
-  [verify.accountView(verify.account('a')), verify.accountView(verify.account('b')), verify.accountView(verify.account('c'))], 'claude');
-const [box, remove] = element.children[1].children, [choices, add] = element.children[2].children;
-const hint = element.children[3];
-assert.equal(box.options[0].children[0], `Any compatible account - ${model}`);
+const { element, settings } = editor({ role_model_choices: { pairs: [{ account_id: c.id, account: 'c', model: opus }], models: [model] } },
+  [verify.accountView(verify.account('a')), verify.accountView(verify.account('b')), verify.accountView(verify.account('c'))]);
+const [box, remove] = element.children[1].children, [chooser, add] = element.children[2].children;
+function modelPicker(panel: any, label: string) {
+  return findNode(panel, n => n.tag === 'select' && n.options.some((option: any) => option.children[0] === label));
+}
+function addModel(panel: any, button: any, label: string) {
+  const picker = modelPicker(panel, label);
+  picker.value = picker.options.find((option: any) => option.children[0] === label).value;
+  picker.listeners.change();
+  button.listeners.click();
+}
+assert.deepEqual(box.options.map((option: any) => option.children[0]), [`c - ${opus}`, `Any compatible account - ${model}`]);
 assert.equal(remove.disabled, true);
-assert.ok(!choices.options.some((option: any) => option.children[0] === `b - ${model}`));
-box.selectedIndex = 0; box.listeners.change(); remove.listeners.click();
-assert.match(hint.textContent, /Uses fixed defaults \(c - claude-opus-5-5\)/);
-choices.value = choices.options.find((option: any) => option.children[0] === `b - ${model}`).value;
-choices.listeners.change(); add.listeners.click();
-assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [pair], account: 'c', model: opus });
-assert.equal(box.options[0].children[0], `b - ${model}`);
-assert.ok(!choices.options.some((option: any) => option.children[0] === `b - ${model}`));
+assert.equal(modelPicker(chooser, `b - ${model}`), undefined);
+box.selectedIndex = 1; box.listeners.change(); remove.listeners.click();
+addModel(chooser, add, `b - ${model}`);
+assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [{ account_id: c.id, model: opus }, pair], account: '', model: '' });
+assert.equal(modelPicker(chooser, `b - ${model}`), undefined);
 remove.listeners.click();
-assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [], account: 'c', model: opus });
-kind.value = 'standing'; kind.change();
-assert.equal(choices.disabled, true);
-assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [], account: 'c', model: opus });
-box.selectedIndex = 0; box.listeners.change(); remove.listeners.click();
-choices.value = choices.options.find((option: any) => option.children[0] === `a - ${model}`).value;
-choices.listeners.change(); add.listeners.click();
-assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [], account: 'a', model });
-console.log('PASS Roles list add/remove, no duplicate, legacy conversion, empty fallback and fixed standing settings');
+assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [{ account_id: c.id, model: opus }], account: '', model: '' });
+console.log('PASS one Roles list, add/remove, deduplication and editable legacy choices');
 
 // Drive the actual Roles view and its Save action against the HTTP API through DOM stand-ins.
 const roleSource = js.slice(js.indexOf('function roleRuntimeEditor('), js.indexOf('// ── inbox ──', js.indexOf('async function viewRoles(')));
 const formHelpers = js.slice(js.indexOf('function act('), js.indexOf('// ── state, sidebar, routing ──'));
 const main = node('main', {});
 const read = async (path: string) => (await fetch(base + '/' + path)).json();
-let failPositionsRead = false, spawned: any;
-let heldPositionsRead: { started: () => void; release: Promise<void> } | undefined;
+let spawned: any;
 const viewRoles = new Function('api', 'tool', 'el', 'main', 'refresh', 'route', 'list', 'location',
   pickerSource + formHelpers + roleSource + '; return viewRoles;')(
-    async (path: string) => {
-      if (path === 'positions' && heldPositionsRead) {
-        const held = heldPositionsRead;
-        heldPositionsRead = undefined;
-        held.started();
-        await held.release;
-      }
-      if (path === 'positions' && failPositionsRead) {
-        failPositionsRead = false;
-        throw Error('Simulated positions read failure after Save');
-      }
-      return read(path);
-    }, async (name: string, args: object) => {
+    read, async (name: string, args: object) => {
       const result = await callTool(name, args);
       if (!result.ok) throw Error(result.error);
       if (name === 'worker_spawn') spawned = result.result;
@@ -319,25 +330,22 @@ function findNode(root: any, matches: (candidate: any) => boolean): any {
   }
 }
 function currentForm() {
-  const editorRoot = findNode(main, n => n.children?.[0]?.class === 'role-model-heading');
-  const toggle = editorRoot.children[0].children[1];
+  const editorRoot = findNode(main, n => n.children?.[0]?.for === 'role-model-list');
   const [list, minus] = editorRoot.children[1].children;
   const [picker, plus] = editorRoot.children[2].children;
   const save = findNode(main, n => n.tag === 'button' && n.children[0] === 'Save');
   return {
-    openOtherList: () => toggle.listeners.click(),
     entries: () => list.options.map((option: any) => option.children[0]),
-    add(label: string) {
-      picker.value = picker.options.find((option: any) => option.children[0] === label).value;
-      picker.listeners.change(); plus.listeners.click();
-    },
+    add: (label: string) => addModel(picker, plus, label),
     removeFirst() {
       list.selectedIndex = 0;
-      list.listeners.change(); minus.listeners.click();
+      list.listeners.change();
+      minus.listeners.click();
     },
     save: () => save.onclick(),
   };
 }
+
 const exactRole = async () => (await read('positions')).find((p: any) => p.slug === 'exact');
 async function spawnFromOpenForm(expectedAccount: string, expectedModel: string) {
   const brief = findNode(main, n => n.placeholder?.startsWith('What this worker should do'));
@@ -345,87 +353,130 @@ async function spawnFromOpenForm(expectedAccount: string, expectedModel: string)
   spawned = undefined;
   await findNode(main, n => n.tag === 'button' && n.children[0] === 'Spawn').onclick();
   assert.ok(spawned?.session, 'actual Spawn action queued a session');
-  const worker = verify.staff(spawned.worker.slice(1));
-  const runtime = verify.explainRuntime(worker);
-  assert.equal(runtime.account, expectedAccount);
-  assert.equal(runtime.model, expectedModel);
-}
-process.env.HARNESS_ACCOUNT = 'c';
-process.env.HARNESS_MODEL = opus;
-process.env.HARNESS_CODEX_MODEL = model;
-const sonnet = 'claude-sonnet-4-6';
-verify.setAccountUsage(c.id, usage(40, opus, { models: [{ id: opus }, { id: sonnet }] }));
-await viewRoles('exact');
-const initialForm = currentForm();
-initialForm.add(`b - ${model}`);
-initialForm.openOtherList();
-assert.deepEqual(initialForm.entries(), [`c - ${opus}`]);
-initialForm.removeFirst();
-initialForm.add(`a - ${model}`);
-await initialForm.save();
-assert.deepEqual((await exactRole()).worker_model_pairs, [{ ...pair, account: 'b' }], 'editing fixed fallback keeps the pacing list');
-assert.equal((await exactRole()).account, 'a');
-assert.equal((await exactRole()).model, model);
-initialForm.openOtherList();
-assert.deepEqual(initialForm.entries(), [`b - ${model}`]);
-initialForm.removeFirst();
-await initialForm.save();
-assert.deepEqual((await exactRole()).worker_model_pairs, []);
-assert.ok(findNode(main, n => n.textContent?.includes(`Will run in Codex on a, model ${model}`)));
-await spawnFromOpenForm('a', model);
 
+  const session = verify.session(Number(spawned.session.slice(2)));
+  assert.equal(verify.account(session.account_id!).name, expectedAccount);
+  assert.equal(session.model, expectedModel);
+}
+verify.definePosition({ slug: 'exact', account: 'c', model: opus });
 await viewRoles('exact');
-const reopened = currentForm();
-reopened.openOtherList();
-assert.deepEqual(reopened.entries(), [`a - ${model}`]);
-reopened.removeFirst();
-reopened.add('b - Default model');
-await reopened.save();
-assert.equal((await exactRole()).account, 'b');
-assert.equal((await exactRole()).model, '');
-assert.ok(findNode(main, n => n.textContent?.includes(`Will run in Codex on b, model ${model}`)));
-await spawnFromOpenForm('b', model);
-reopened.removeFirst();
-reopened.add(`Default account - ${sonnet}`);
-await reopened.save();
-assert.equal((await exactRole()).account, '');
-assert.equal((await exactRole()).model, sonnet);
-assert.ok(findNode(main, n => n.textContent?.includes(`Will run in Claude Code on c, model ${sonnet}`)));
-await spawnFromOpenForm('c', sonnet);
-reopened.removeFirst();
-await reopened.save();
+const form = currentForm();
+assert.deepEqual(form.entries(), [`c - ${opus}`]);
+form.add(`a - ${model}`);
+await form.save();
+assert.deepEqual((await exactRole()).worker_model_pairs, [{ account_id: c.id, account: 'c', model: opus }, { account_id: a.id, account: 'a', model }]);
 assert.equal((await exactRole()).account, '');
 assert.equal((await exactRole()).model, '');
-assert.ok(findNode(main, n => n.textContent?.includes(`Will run in Claude Code on c, model ${opus}`)));
-await spawnFromOpenForm('c', opus);
-
-reopened.add(`a - ${model}`);
-failPositionsRead = true;
-let markStarted!: () => void, finishRead!: () => void;
-const started = new Promise<void>(resolve => { markStarted = resolve; });
-const release = new Promise<void>(resolve => { finishRead = resolve; });
-heldPositionsRead = { started: markStarted, release };
-const saving = reopened.save();
-assert.equal(await Promise.race([started.then(() => true), saving.then(() => false)]), true, 'Save refreshes its runtime preview');
-try {
-  assert.ok(findNode(main, n => n.textContent?.includes('Loading saved defaults for the preview')));
-  assert.ok(!findNode(main, n => n.textContent?.includes('Will run in Claude Code on c')));
-} finally {
-  finishRead();
-}
-await saving;
-assert.equal((await exactRole()).account, 'a', 'Save succeeded even though its preview refresh failed');
-assert.ok(findNode(main, n => n.textContent?.includes('Saved defaults could not be loaded')));
-assert.ok(!findNode(main, n => n.textContent?.includes('Will run in Claude Code on c')));
+await spawnFromOpenForm('a', model);
+form.removeFirst();
+form.removeFirst();
+await form.save();
 await spawnFromOpenForm('a', model);
 await viewRoles('exact');
-const inherited = currentForm();
-assert.deepEqual(inherited.entries(), []);
-inherited.openOtherList();
-assert.deepEqual(inherited.entries(), [`a - ${model}`]);
-assert.ok(findNode(main, n => n.textContent?.includes(`Will run in Codex on a, model ${model}`)));
-console.log('PASS Roles same-form Save, preview and Spawn: clear pacing, account/model inheritance, clear defaults and failed preview refresh');
+assert.deepEqual(currentForm().entries(), []);
+console.log('PASS Roles same-form Save and Spawn with converted legacy choice, configured list and eligible defaults');
 
 console.log('PASS role API, selected-pair/reason API and browser module syntax');
+// A provider can advertise models without naming its default. The role still delegates to it.
+const unmarked = verify.defineAccount({ name: 'unmarked', provider: 'codex' });
+const resolvedModel = 'gpt-resolved-default';
+const unmarkedUsage = usage(0, model, { default_model: undefined, models: [{ id: model }, { id: resolvedModel }] });
+verify.setAccountUsage(unmarked.id, unmarkedUsage);
+verify.definePosition({ slug: 'default-model', title: 'Provider chooses', kind: 'worker', worker_model_pairs: [] });
+const delegated = verify.spawnWorker({ by: boss, position: 'default-model', brief: 'Use the provider default' });
+const delegatedId = Number(delegated.session.slice(2));
+const delegatedRow = verify.session(delegatedId);
+assert.equal(delegated.selection.account_id, unmarked.id, 'a default without a model ID competes in weekly balancing');
+assert.equal(delegated.selection.model, null);
+assert.equal(delegatedRow.model, null);
+assert.equal(delegatedRow.account_id, unmarked.id);
+assert.equal(delegatedRow.runtime, 'codex');
+assert.equal(verify.switchState(delegatedRow).backend_default, true);
+
+verify.definePosition({ slug: 'account-no-model', title: 'Legacy account chooses', kind: 'worker', account: unmarked.name });
+verify.setAccountUsage(unmarked.id, { ...unmarkedUsage, default_model: 'unresolved-provider-label' });
+const fromLegacy = verify.spawnWorker({ by: boss, position: 'account-no-model', brief: 'Keep the legacy account' });
+assert.equal(fromLegacy.selection.account_id, unmarked.id);
+assert.equal(fromLegacy.selection.model, null);
+verify.setAccountUsage(unmarked.id, { ...unmarkedUsage, ok: false, error: 'Not signed in' });
+assert.throws(() => verify.spawnWorker({ by: boss, position: 'account-no-model', brief: 'Unavailable default' }), /Not signed in/);
+verify.setAccountUsage(unmarked.id, usage(100, model, { default_model: undefined }));
+assert.throws(() => verify.spawnWorker({ by: boss, position: 'default-model', account: unmarked.name, brief: 'Exhausted default' }), /exhausted quota/);
+verify.setAccountUsage(unmarked.id, unmarkedUsage);
+
+const threadRequests: { method: string; model?: string }[] = [];
+const injected: unknown[][] = [];
+const transcriptItem = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Continue the existing thread.' }] };
+const rollout = join(dir, 'backend-default-fixture.jsonl');
+writeFileSync(rollout, JSON.stringify({ type: 'response_item', payload: transcriptItem }) + '\n');
+let backendModel = resolvedModel, nextThread = 0, loseThread = false;
+const defaultHost = new Host(verify, { log: () => {}, backends: { codex: () => {
+  let exit!: () => void;
+  const mock = {
+    onNotify: (_method: string, _params: object) => {}, stderr: '', async init() {},
+    exited: new Promise<void>(resolve => { exit = resolve; }), kill() { exit(); },
+    async request(method: string, params: { model?: string; threadId?: string; items?: unknown[] }) {
+      if (method === 'thread/start' || method === 'thread/resume') {
+        threadRequests.push({ method, model: params.model });
+        if (method === 'thread/resume' && loseThread) throw new Error('thread not found');
+        return { model: params.model ?? backendModel, thread: { id: params.threadId ?? `backend-default-${++nextThread}`, path: rollout } };
+      }
+      if (method === 'thread/inject_items') injected.push(params.items!);
+      if (method === 'turn/start') {
+        setTimeout(() => mock.onNotify('turn/completed', { threadId: params.threadId, turn: { id: 'fixture-turn', status: 'completed' } }), 0);
+        return { turn: { id: 'fixture-turn' } };
+      }
+      if (method === 'model/list') assert.fail('A delegated default does not need a model lookup');
+      return {};
+    },
+  };
+  return mock as unknown as import('../src/accounts.ts').CodexServer;
+} } });
+const previousHostModel = process.env.HARNESS_CODEX_MODEL;
+process.env.HARNESS_CODEX_MODEL = 'gpt-host-override';
+try {
+  await defaultHost.runTurn(delegatedId);
+  assert.equal(verify.session(delegatedId).error, null);
+  assert.equal(verify.session(delegatedId).model, resolvedModel);
+  assert.deepEqual(threadRequests, [{ method: 'thread/start', model: undefined }]);
+
+  backendModel = 'gpt-changed-default';
+  assert.equal(verify.queuePrompt(delegatedRow.staff_id, 'Resume after the provider changes its default'), delegatedId);
+  await defaultHost.runTurn(delegatedId);
+  assert.deepEqual(threadRequests.at(-1), { method: 'thread/resume', model: resolvedModel });
+  const oldThread = verify.session(delegatedId).sdk_session_id;
+  loseThread = true;
+  verify.queuePrompt(delegatedRow.staff_id, 'Recover the lost thread');
+  await defaultHost.runTurn(delegatedId);
+  assert.equal(verify.session(delegatedId).error, null);
+  assert.notEqual(verify.session(delegatedId).sdk_session_id, oldThread);
+  assert.deepEqual(threadRequests.slice(-2), [
+    { method: 'thread/resume', model: resolvedModel },
+    { method: 'thread/start', model: resolvedModel },
+  ]);
+  assert.deepEqual(injected, [[transcriptItem]]);
+  const turns = verify.db.all<{ model: string; account_id: number }>('SELECT model,account_id FROM ledger WHERE session_id=? ORDER BY id', delegatedId);
+  assert.deepEqual(turns.map(turn => [turn.model, turn.account_id]), Array.from({ length: 3 }, () => [resolvedModel, unmarked.id]));
+  const options = await read('model-options');
+  assert.ok(options.recentPairs.some((entry: any) => entry.account_id === unmarked.id && entry.model === resolvedModel));
+
+  const successor = verify.handOver(delegatedId, 'The fixture has pinned the model and restored the existing thread. Continue with the same account and model.').to;
+  assert.equal(verify.session(successor).account_id, unmarked.id);
+  assert.equal(verify.session(successor).model, resolvedModel);
+  await defaultHost.runTurn(successor);
+  assert.deepEqual(threadRequests.at(-1), { method: 'thread/start', model: resolvedModel });
+
+  loseThread = false;
+  verify.requestSwitch(boss, successor, { model });
+  verify.queuePrompt(delegatedRow.staff_id, 'Switch explicitly');
+  await defaultHost.runTurn(successor);
+  assert.equal(threadRequests.at(-1)?.model, model);
+  assert.equal(verify.switchState(verify.session(successor)).backend_default, undefined);
+} finally {
+  if (previousHostModel === undefined) delete process.env.HARNESS_CODEX_MODEL;
+  else process.env.HARNESS_CODEX_MODEL = previousHostModel;
+}
+console.log('PASS delegated default eligibility, native model pinning, resume, lost-thread restore, ledger, recent picker, handover and explicit switch');
+
 await server.close();
 verify.db.raw.close(); rmSync(dir, { recursive: true, force: true });

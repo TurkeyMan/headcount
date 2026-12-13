@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // Lifecycle integration checks: real runTurn/DB bookkeeping, scripted provider boundaries.
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -16,6 +17,7 @@ function fixture(hasSdk: boolean) {
   h.hire({ handle: 'boss', kind: 'human', position: 'manager' });
   const me = h.hire({ handle: 'agent', kind: 'agent', position: 'worker' });
   const account = h.defineAccount({ name: 'fixture', provider: 'claude', kind: 'default' });
+  seedModelCatalog(h, account.name, 'claude-opus-5-5');
   const sid = h.queuePrompt(me.id, 'initial task', { conversations: [12] });
   h.db.run("UPDATE sessions SET runtime='claude',account_id=?,token='fixture-token',sdk_session_id=? WHERE id=?", account.id, hasSdk ? 'saved-native' : null, sid);
   const host = new Host(h, { maxConcurrent: 0, log: () => {} });

@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // D-66 structured review contract through actual identity-bound tool dispatch, no model calls.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,6 +11,7 @@ const { callTool } = await import('../src/tools.ts');
 const { DB } = await import('../src/db.ts');
 const { startWeb } = await import('../src/web.ts');
 const h = new Harness();
+seedModelCatalog(h, 'claude', 'claude-opus-5-5');
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
 h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker' });
 h.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker' });

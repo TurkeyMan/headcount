@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // Model-free walk through the harness: no agent sessions are run, only the records and rules.
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readdirSync } from 'node:fs';
@@ -11,6 +12,8 @@ const { callTool, TOOLS } = await import('../src/tools.ts');
 const { buildSystemPrompt } = await import('../src/host.ts');
 
 const h = new Harness();
+seedModelCatalog(h, 'claude', 'claude-opus-5-5');
+seedModelCatalog(h, 'codex', 'gpt-6.1-sol');
 const as = (handle: string, sessionId?: number, home?: string) => (tool: string, args: Record<string, unknown> = {}) =>
   callTool({ h, staffId: h.staff(handle).id, sessionId, home }, tool, args);
 const notices = (handle: string) => h.takeNotices(h.staff(handle).id).map(n => n.body);
@@ -210,25 +213,32 @@ ok('who_knows ranks people by expertise, authorship and past work, and points at
 // ── accounts and models ──
 throws(() => manu('account_define', { name: 'team-b', kind: 'api_key_env', value: 'sk-ant-secret' }), /not the key itself/);
 manu('account_define', { name: 'team-b', kind: 'api_key_env', value: 'TEAM_B_KEY' });
+seedModelCatalog(h, 'team-b', 'claude-sonnet-5-5', 'claude-opus-5-5');
 manu('position_define', { slug: 'coder', model: 'claude-sonnet-5-5', account: 'team-b' });
+throws(() => morgan('worker_spawn', { position: 'coder', brief: 'outside the list', model: 'claude-opus-5-5' }), /No eligible/);
+manu('position_define', { slug: 'coder', worker_model_pairs: [{ account_id: h.account('team-b').id, model: 'claude-opus-5-5' }] });
 const w2 = JSON.parse(morgan('worker_spawn', { position: 'coder', brief: 'hard one', model: 'claude-opus-5-5' })).worker;
 const rt = h.runtimeFor(h.staff(w2));
 assert.deepEqual([rt.model, rt.account?.name], ['claude-opus-5-5', 'team-b']);
 manu('staff_set', { handle: 'sam', model: 'claude-haiku-5-5' });
 assert.equal(h.runtimeFor(h.staff('sam')).model, 'claude-haiku-5-5');
 assert.equal(h.runtimeFor(h.staff('morgan')).model, null);
-ok('accounts hold references only; model and account resolve spawn > person > position > host default');
+ok('accounts hold references only; explicit spawn choices narrow the role list');
 
 // ── accounts decide the runtime ──
 assert.deepEqual(h.accounts().filter(a => a.kind === 'default').map(a => a.provider).sort(), ['claude', 'codex']);
 throws(() => manu('account_define', { name: 'oai-b', provider: 'codex', kind: 'api_key_env', value: 'SOME_KEY' }), /sign-in/);
 const oai = JSON.parse(manu('account_define', { name: 'oai-b', provider: 'codex', kind: 'config_dir' }));
 assert.ok(/CODEX_HOME='.*oai-b'; codex login/.test(oai.sign_in));
+seedModelCatalog(h, 'oai-b', 'gpt-6.1-sol');
+manu('position_define', { slug: 'coder', worker_model_pairs: [{ account_id: h.account('oai-b').id, model: 'gpt-6.1-sol' }] });
 const w3 = JSON.parse(morgan('worker_spawn', { position: 'coder', brief: 'on codex', account: 'oai-b' })).worker;
 const rt3 = h.runtimeFor(h.staff(w3));
 assert.deepEqual([rt3.provider, rt3.account?.name, rt3.model], ['codex', 'oai-b', null], 'a Claude model set on the pool does not carry over to a Codex account');
 assert.equal(h.runtimeFor(h.staff('morgan')).provider, 'claude');
 ok('accounts belong to a provider, which decides the runtime; models of the other provider are not inherited');
+manu('position_define', { slug: 'coder', worker_model_pairs: [], account: '', model: '' });
+manu('staff_set', { handle: 'sam', model: '' });
 
 // ── worker names reflect their ticket ──
 assert.equal(h.staff('coder-t1').name, 'Coder · T-1 Fix flaky uploader');
@@ -415,6 +425,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   assert.equal(host.busy, 0, 'nothing starts on a paused account');
   assert.equal(h.session(waiting).status, 'queued');
   h.pauseAccount(acct.id, new Date(Date.now() - 1000).toISOString(), '5-hour limit');
+  seedModelCatalog(h, acct.name, acct.provider === 'claude' ? 'claude-opus-5-5' : 'gpt-6.1-sol');
   assert.equal(h.accountPause(h.account(acct.id)), null, 'a pause past its time is over');
   h.pauseAccount(acct.id, null);
   h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, waiting);

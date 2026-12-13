@@ -6,7 +6,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { DATA_DIR, now } from './db.ts';
-import { Harness, HarnessError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
+import { Harness, HarnessError, RoleAccountUnavailableError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
 import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import type { Account, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
@@ -384,12 +384,17 @@ export class Host {
       }
       const standing = this.h.seatsOf(p.staff_id).some(x => x.kind === 'standing');
       // Atomic idle wake-up: notice acknowledgement cannot outlive its queued prompt.
-      this.h.db.tx(() => {
-        const notices = this.h.takeNotices(p.staff_id);
-        if (!live && !standing) return;
-        const text = deliveryText(notices, false, live?.id);
-        if (text) this.h.queuePrompt(p.staff_id, text + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
-      });
+      try {
+        this.h.db.tx(() => {
+          const notices = this.h.takeNotices(p.staff_id);
+          if (!live && !standing) return;
+          const text = deliveryText(notices, false, live?.id);
+          if (text) this.h.queuePrompt(p.staff_id, text + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
+        });
+      } catch (error) {
+        // The transaction rolls back notice delivery. Other agents and usage refresh keep running.
+        if (!(error instanceof RoleAccountUnavailableError)) throw error;
+      }
     }
     // T-43 "Pause now": stop the running turn; afterTurn requeues it (a host abort, not an error) to carry on when resumed
     for (const { id } of this.h.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status='running' AND pause_now=1`)) {
@@ -497,7 +502,7 @@ export class Host {
     const set = (cols: Record<string, string | number | null>, extra: Partial<SwitchState> = {}) => {
       const keys = Object.keys(cols);
       h.db.run(`UPDATE sessions SET ${keys.map(k => `${k}=?`).join(', ')} WHERE id=?`, ...keys.map(k => cols[k]), s.id);
-      h.setSwitchState(s.id, { ...st, pending: undefined, ...extra });
+      h.setSwitchState(s.id, { ...st, pending: undefined, backend_default: p.model === undefined ? st.backend_default : undefined, ...extra });
     };
     if (!nid && !st.seed) {   // nothing has run natively yet: just run on the target from the start
       set({ model, account_id: acct?.id ?? null, runtime: toRt });
@@ -863,7 +868,7 @@ export class Host {
           hooks: { PreToolUse: [{ hooks: [async (i) => noBackground(i)] }] },
           permissionMode: 'default',
           settingSources: [],                    // isolated: no user/project settings, memory files or extra MCP servers leak in
-          model: s.model ?? process.env.HARNESS_MODEL ?? undefined,
+          model: s.model ?? (h.switchState(s).backend_default ? undefined : process.env.HARNESS_MODEL),
           env,
           resume: s.sdk_session_id ?? undefined,
           // T-7: the harness's record is the transcript's durable copy: every entry is mirrored into it, and a resume is served from it
@@ -987,11 +992,22 @@ export class Host {
     try {
       await srv.init();
       if (aborted) throw new Error('aborted by host');
-      const common = { cwd: home, approvalPolicy: 'never', sandbox: this.opts.codexSandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox), model: s.model ?? process.env.HARNESS_CODEX_MODEL ?? undefined };
+      const backendDefault = h.switchState(s).backend_default;
+      const common = { cwd: home, approvalPolicy: 'never', sandbox: this.opts.codexSandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox), model: s.model ?? (backendDefault ? undefined : process.env.HARNESS_CODEX_MODEL) };
+      type ThreadResult = { thread: { id: string; path?: string | null }; model?: string };
+      const openThread = async (method: 'thread/start' | 'thread/resume', params: object) => {
+        const result = await srv.request<ThreadResult>(method, params);
+        // App Server reports its effective model alongside the thread.
+        if (backendDefault && !common.model && typeof result.model === 'string' && result.model.trim()) {
+          common.model = result.model.trim();
+        }
+        return result.thread;
+      };
+
       const start = async () => {
         // without a model named, take the account's own default: the profile's configured model may not be one this sign-in can use
-        if (!common.model) common.model = ((await srv.request('model/list', {}).catch(() => ({ data: [] }))).data as { id: string; isDefault?: boolean }[]).find(m => m.isDefault)?.id;
-        const t = (await srv.request('thread/start', common)).thread;
+        if (!common.model && !backendDefault) common.model = ((await srv.request('model/list', {}).catch(() => ({ data: [] }))).data as { id: string; isDefault?: boolean }[]).find(m => m.isDefault)?.id;
+        const t = await openThread('thread/start', common);
         threadId = t.id;
         h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', threadId, common.model ?? null, sessionId);
         try { recordMark(sessionId, { type: 'segment', runtime: 'codex', nid: threadId, model: common.model ?? null }); } catch { /* bookkeeping */ }
@@ -1002,8 +1018,12 @@ export class Host {
       let thread: { path?: string | null };
       if (threadId) {
         this.captureRecord(s);
-        try { thread = (await srv.request('thread/resume', { threadId, excludeTurns: true, ...common })).thread; }
-        catch (e) {
+        try {
+          thread = await openThread('thread/resume', { threadId, excludeTurns: true, ...common });
+          if (backendDefault && !s.model && common.model) {
+            h.db.run('UPDATE sessions SET model=COALESCE(model, ?) WHERE id=?', common.model, sessionId);
+          }
+        } catch (e) {
           // Codex no longer has the thread: carry on in a new one holding the recorded history
           const lost = threadId, items = codexItems(sessionId, lost, { strip: true });
           if (!/not found|no rollout|unknown thread|does not exist|no such/i.test((e as Error).message) || !items.length) throw e;

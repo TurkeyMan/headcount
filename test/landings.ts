@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -97,6 +98,7 @@ function fixture(label: string, history: 'merge' | 'linear' | 'merge-in-range' |
   const storage = new DB(join(dir, 'test.db'));
   opened.add(storage);
   const h = new Harness(storage);
+  seedModelCatalog(h, 'claude', 'claude-opus-5-5');
   h.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker' });
   const manager = h.hire({ handle: 'manager', kind: 'human' }).id;
   const worker = h.hire({ handle: 'worker', kind: 'agent' }).id;

@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // T-141 composed with T-125: explicit landing authority remains distinct from a generic PASS.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,6 +11,7 @@ const { Harness } = await import('../src/harness.ts');
 const { callTool } = await import('../src/tools.ts');
 const { verifyLanding } = await import('../src/landing-queue.ts');
 const h = new Harness();
+seedModelCatalog(h, 'claude', 'claude-opus-5-5');
 h.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker' });
 const boss = h.hire({ handle: 'boss', kind: 'human' }).id;
 const coder = h.hire({ handle: 'coder', kind: 'agent' }).id;

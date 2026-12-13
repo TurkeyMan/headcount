@@ -17,7 +17,7 @@ export type Position = {
   reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null; worker_model_pairs: string | null;
 };
 type WorkerModelPair = { account_id: number; account: string; model: string };
-export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null };
+export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null };
 export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; kind: 'decision' | 'assistance'; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
 /** Whether a model name belongs to a provider. Claude models are named claude-*; anything else is taken to be Codex's. */
 export const modelFits = (provider: string, model: string | null | undefined) => !model || (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
@@ -33,6 +33,7 @@ export type Session = {
 };
 /** T-7: a session's pending model/account change or handover, and its lineage. Stored as sessions.switch_json. */
 export type SwitchState = {
+  backend_default?: true;                                                             // defer model selection to the pinned account's backend
   pending?: { model?: string | null; account_id?: number; by: number; at: string };   // applied by the host at the start of the next turn
   seed?: { from_nid: string; mode: 'raw' | 'translated' };                           // Codex: seed the new thread from this recorded segment
   handover?: { model?: string | null; account_id?: number; by: number; note?: string; failure?: string }; // a rejected target needs a fresh request
@@ -138,6 +139,8 @@ function terse(s: string, max: number, what: string): string {
 }
 const closed = (status: string) => status === 'done' || status === 'cancelled';
 
+export class RoleAccountUnavailableError extends HarnessError {}
+
 export class Harness {
   db: DB;
   constructor(db: DB = new DB()) { this.db = db; this.ensureDefaultAccounts(); }
@@ -214,12 +217,12 @@ export class Harness {
     const models = p.worker_models === undefined ? JSON.parse(existing?.worker_models ?? '[]') as string[] : p.worker_models;
     if (!Array.isArray(models) || models.length > 50 || models.some(m => typeof m !== 'string' || !m.trim() || m.length > 200)) fail('worker_models must contain up to 50 nonempty model IDs');
     const workerModels = [...new Set(models.map(m => m.trim()))];
-    const previousPairs = this.workerModelPairs(existing);
+    const previousPairs = p.worker_model_pairs === undefined ? this.workerModelPairs(existing) : this.roleModelChoices(existing).pairs;
     const pairs = p.worker_model_pairs === undefined ? previousPairs : this.validateWorkerModelPairs(p.worker_model_pairs, previousPairs);
-    if ((workerModels.length || pairs.length) && (p.kind ?? existing?.kind ?? 'standing') !== 'worker') fail('Suitable models are only for worker roles');
+
     if (workerModels.length && (accountId || (p.model === undefined ? existing?.model : p.model))) fail('Clear the fixed role account and model to use suitable models');
     const storedModels = workerModels.length ? JSON.stringify(workerModels) : null;
-    const storedPairs = pairs.length ? JSON.stringify(pairs) : null;
+    const storedPairs = p.worker_model_pairs === undefined ? existing?.worker_model_pairs ?? null : JSON.stringify(pairs);
     if (!existing) {
       if (!p.title) fail('A new position needs a title');
       this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -238,12 +241,34 @@ export class Harness {
     return JSON.parse(position?.worker_model_pairs ?? '[]');
   }
 
+  /** Read existing role settings as entries in the same candidate list. */
+  roleModelChoices(position?: Position) {
+    const pairs = this.workerModelPairs(position);
+    const models = JSON.parse(position?.worker_models ?? '[]') as string[];
+    if (position?.account_id) {
+      const { account_id, model } = position;
+      const legacy = { account_id, account: this.account(account_id).name, model: model ?? '' };
+      if (!pairs.some(pair => pair.account_id === account_id && pair.model === legacy.model)) pairs.push(legacy);
+    } else if (position?.model && !models.includes(position.model)) {
+      models.push(position.model);
+    }
+    return { pairs, models };
+  }
+
+  private roleAccountDefault(account: Account) {
+    if (account.default_model) return account.default_model;
+    const usage = this.accountView(account).usage;
+    const models = usage?.models ?? [];
+    return models.find(model => model.id === usage?.default_model)?.id
+      || models.find(model => model.default)?.id || null;
+  }
+
   private validateWorkerModelPairs(input: Pick<WorkerModelPair, 'account_id' | 'model'>[], previous: WorkerModelPair[]): WorkerModelPair[] {
-    if (!Array.isArray(input) || input.length > 50) fail('worker_model_pairs must contain up to 50 account/model pairs');
+    if (!Array.isArray(input) || input.length > Math.max(50, previous.length)) fail('worker_model_pairs must contain up to 50 account/model pairs');
     const pairs: WorkerModelPair[] = [];
     for (const pair of input) {
       if (!Number.isSafeInteger(pair?.account_id) || pair.account_id < 1 ||
-          typeof pair.model !== 'string' || !pair.model.trim() || pair.model.length > 200) {
+          typeof pair.model !== 'string' || pair.model.length > 200) {
         fail('Each worker_model_pairs entry needs an account ID and a nonempty model ID');
       }
       const { account_id, model } = pair;
@@ -252,6 +277,7 @@ export class Harness {
       if (saved) {
         pairs.push(saved); // Keep existing choices editable if a catalogue changes or an account is deleted.
       } else {
+        if (!model.trim()) fail('A new account/model pair needs a model ID');
         const account = this.account(account_id);
         if (!modelFits(account.provider, model) || !this.accountView(account).usage?.models?.some(m => m.id === model)) {
           fail(`Model ${model} is not listed for account ${account.name}`);
@@ -275,7 +301,7 @@ export class Harness {
    * Create or update an account. `value` is a profile directory (config_dir) or the name of an environment variable (api_key_env),
    * never a secret. A config_dir account with no directory gets one under the data directory, to be signed in to once by a person.
    */
-  defineAccount(p: { name: string; kind?: Account['kind']; value?: string; note?: string; provider?: string }): Account {
+  defineAccount(p: { name: string; kind?: Account['kind']; value?: string; note?: string; provider?: string; default_model?: string }): Account {
     const name = slugify(p.name), existing = this.db.get<Account>('SELECT * FROM accounts WHERE name=?', name);
     const provider = p.provider ?? existing?.provider ?? 'claude';
     if (provider !== 'claude' && provider !== 'codex') fail('provider is "claude" or "codex"');
@@ -287,10 +313,14 @@ export class Harness {
       if (provider === 'codex') fail('Codex accounts are a sign-in: use kind "default" or "config_dir". To use an API key, sign that profile in with it using the Codex CLI.');
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) fail('For api_key_env, give the NAME of an environment variable (e.g. ANTHROPIC_API_KEY_TEAM_B), not the key itself. Keys are never stored in the harness.');
     }
+    const defaultModel = p.default_model === undefined ? existing?.default_model ?? null : p.default_model.trim() || null;
+    if (defaultModel && (defaultModel.length > 200 || !modelFits(provider, defaultModel))) {
+      fail('Default model must belong to the selected runtime');
+    }
     if (kind === 'config_dir') mkdirSync(value, { recursive: true });
-    if (existing) this.db.run('UPDATE accounts SET kind=?, value=?, note=?, provider=?, usage_json=CASE WHEN kind=? AND value=? AND provider=? THEN usage_json ELSE NULL END WHERE id=?',
-      kind, value, p.note ?? existing.note, provider, kind, value, provider, existing.id);
-    else this.db.insertAccount(name, provider, kind, value, p.note ?? '', now());
+    if (existing) this.db.run('UPDATE accounts SET kind=?, value=?, note=?, provider=?, default_model=?, usage_json=CASE WHEN kind=? AND value=? AND provider=? THEN usage_json ELSE NULL END WHERE id=?',
+      kind, value, p.note ?? existing.note, provider, defaultModel, kind, value, provider, existing.id);
+    else this.db.insertAccount(name, provider, kind, value, p.note ?? '', now(), defaultModel);
     return this.account(name);
   }
 
@@ -315,8 +345,17 @@ export class Harness {
     // T-57: observation, inferred resets, notices and latest reading commit together.
     this.db.tx(() => {
       const account = this.account(id), held = this.accountPause(account);
-      recordUsage(this, account, usage as Partial<AccountUsage>);
-      this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...usage, ...(held ? { paused_until: held.until, paused_reason: held.reason } : {}) }), now(), id);
+      const reading = usage as Partial<AccountUsage>;
+      const previous = this.accountView(account).usage;
+      const baseline = previous?.model_first_seen ?? Object.fromEntries(
+        (previous?.ok ? previous.models ?? [] : []).map(model => [model.id, null]));
+      const firstSeen = new Map(Object.entries(baseline));
+      const seenAt = firstSeen.size ? now() : null;
+      if (reading.ok) for (const model of reading.models ?? []) {
+        if (model.id && !firstSeen.has(model.id)) firstSeen.set(model.id, seenAt);
+      }
+      recordUsage(this, account, reading);
+      this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...usage, model_first_seen: Object.fromEntries(firstSeen), ...(held ? { paused_until: held.until, paused_reason: held.reason } : {}) }), now(), id);
     });
   }
 
@@ -342,9 +381,9 @@ export class Harness {
   accountView(a: Account) {
     const cli = a.provider === 'codex' ? 'codex login' : 'claude', variable = a.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
     return {
-      id: a.id, name: a.name, provider: a.provider, kind: a.kind, value: a.value, note: a.note,
+      id: a.id, name: a.name, provider: a.provider, kind: a.kind, value: a.value, note: a.note, default_model: a.default_model ?? null,
       sign_in: a.kind === 'config_dir' ? `$env:${variable}='${a.value}'; ${cli}` : a.kind === 'default' ? cli : `set ${a.value} where the host runs`,
-      usage: a.usage_json ? JSON.parse(a.usage_json) as { ok: boolean; windows: { label: string; used_pct: number | null; resets_at: string | null }[]; models: { id: string; name?: string; default?: boolean }[]; [k: string]: unknown } : null,
+      usage: a.usage_json ? JSON.parse(a.usage_json) as AccountUsage & Record<string, unknown> : null,
     };
   }
 
@@ -354,7 +393,10 @@ export class Harness {
       // T-57: retain snapshot history without attaching it to a subsequently reused account id.
       this.db.run('UPDATE usage_samples SET account_id=NULL WHERE account_id=?', l.id);
       this.db.run('UPDATE usage_resets SET account_id=NULL WHERE account_id=?', l.id);
-      this.db.run('UPDATE positions SET account_id=NULL WHERE account_id=?', l.id);
+      for (const role of this.db.all<Position>('SELECT * FROM positions WHERE account_id=?', l.id)) {
+        const { pairs } = this.roleModelChoices(role);
+        this.db.run('UPDATE positions SET account_id=NULL, model=NULL, worker_model_pairs=? WHERE id=?', JSON.stringify(pairs), role.id);
+      }
       this.db.run('UPDATE staff SET account_id=NULL WHERE account_id=?', l.id);
       this.db.run('DELETE FROM accounts WHERE id=?', l.id);
     });
@@ -1678,29 +1720,44 @@ export class Harness {
     return this.db.tx(() => {
       // Serialize the live-session check as well as the account choice across tool processes.
       if (this.activeSession(staffId)) return this.queuePrompt(staffId, prompt, opts);
-      const configured = pos?.kind === 'worker' ? JSON.parse(pos.worker_models ?? '[]') as string[] : [];
-      const pairs = pos?.kind === 'worker' ? this.workerModelPairs(pos) : [];
-      const choices = [...configured, ...pairs.filter(pair => !configured.includes(pair.model))];
-      const models = s.model ? choices.filter(m => (typeof m === 'string' ? m : m.model) === s.model) : choices;
       let selection: ReturnType<typeof selectWorker> | undefined;
-      if (!s.account_id && (pairs.length || (configured.length && !pos?.account_id))) {
-        if (!models.length) fail(`Explicit model ${s.model} is not in the suitable-model list for ${pos!.slug}`);
+      if (pos) {
+        const { pairs, models } = this.roleModelChoices(pos);
+        const accounts = this.accounts().filter(account => !s.account_id || account.id === s.account_id);
+        const defaultPair = (account: Account) => ({ account_id: account.id, model: this.roleAccountDefault(account) });
+        const explicitPairs = pairs.flatMap<{ account_id: number; model: string | null }>(pair => {
+          if (pair.model) return [pair];
+          const account = accounts.find(account => account.id === pair.account_id);
+          return account ? [defaultPair(account)] : [];
+        });
+        const choices = pairs.length || models.length
+          ? [...explicitPairs, ...models]
+          : accounts.map(defaultPair);
+        const matching = s.model ? choices.filter(entry => (typeof entry === 'string' ? entry : entry.model) === s.model) : choices;
         const active = new Map<number, number>();
         for (const live of this.db.all<Session>(`SELECT * FROM sessions WHERE status IN ('queued','running','idle')`)) {
           const person = this.staff(live.staff_id);
           const account = live.account_id ?? this.runtimeFor(person, live.position_id ? this.position(live.position_id) : undefined).account?.id ?? this.defaultAccount()?.id;
           if (account) active.set(account, (active.get(account) ?? 0) + 1);
         }
-        selection = selectWorker(models, this.accounts(), active);
-        if (!selection.choice) fail(`${selection.reason}: ${selection.excluded.map(x => `${x.account}/${x.model}: ${x.reason}`).join('; ') || 'no accounts for the configured models'}`);
+        selection = selectWorker(matching, accounts, active, Date.now(), true);
+        if (!selection.choice) {
+          const exclusions = selection.excluded.map(x => `${x.account}/${x.model ?? 'provider default'}: ${x.reason}`).join('; ');
+          const detail = exclusions || (s.account_id || s.model
+            ? 'the requested account or model has no eligible match in this role'
+            : pairs.length || models.length ? 'no accounts for the configured models' : 'no account reports an available default model');
+          throw new RoleAccountUnavailableError(`${selection.reason} for ${pos.slug}: ${detail}`);
+        }
       }
+
       const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)`,
         staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null, now(), now());
       if (selection?.choice) {
         const c = selection.choice;
         this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, c.account.provider, id);
+        if (c.model === null) this.setSwitchState(id, { backend_default: true });
         this.emit({ type: 'session.selected', entity: ['session', id], actor: staffId,
-          summary: `S-${id}: selected ${c.model} on ${c.account.name}. ${selection.reason}`,
+          summary: `S-${id}: selected ${c.model ?? 'the provider default'} on ${c.account.name}. ${selection.reason}`,
           payload: { account: c.account.name, account_id: c.account.id, model: c.model, runtime: c.account.provider,
             reason: selection.reason, quota: c.quota, used_pct: c.used_pct, resets_at: c.resets_at,
             pace: c.pace, reserve: c.reserve, weekly: c.weekly,
@@ -1846,7 +1903,7 @@ export class Harness {
           summary: `S-${s.id} (@${me.handle}) could not hand over: ${reason} Request a fresh compatible target; the source and waiting work remain.` });
         return { error: rejected(reason) };
       }
-      const next: SwitchState = { from_session: s.id, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), by: ho.by, at: now() } } : {}) };
+      const next: SwitchState = { from_session: s.id, backend_default: st.backend_default, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), by: ho.by, at: now() } } : {}) };
       const prompt = `${HANDOVER_INTRO.replaceAll('S-0', `S-${s.id}`)}\n\n${brief.trim()}${s.prompt ? `\n\n[Waiting for you when the handover happened]\n${s.prompt}` : ''}`;
       // A fresh native session inherits the source's fixed execution settings, not today's staff/role defaults.
       const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,

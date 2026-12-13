@@ -288,6 +288,7 @@ export class DB {
         this.ensureColumn('sessions', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('accounts', 'usage_json', 'TEXT');   // last reading of identity, limits and models
         this.ensureColumn('accounts', 'usage_at', 'TEXT');
+        this.ensureColumn('accounts', 'default_model', 'TEXT');
         this.ensureColumn('requests', 'working_on', "TEXT NOT NULL DEFAULT ''");   // what the asker is in the middle of
         this.ensureColumn('requests', 'refs', "TEXT NOT NULL DEFAULT '[]'");   // tickets, conversations, articles the decider may need to open
         this.ensureColumn('requests', 'why_yours', "TEXT NOT NULL DEFAULT ''");   // why the asker cannot settle it themselves
@@ -365,12 +366,12 @@ export class DB {
   }
 
   /** Allocate and insert together under the SQLite write lock; failed inserts roll back the mark too. */
-  insertAccount(name: string, provider: string, kind: string, value: string, note: string, createdAt: string): number {
+  insertAccount(name: string, provider: string, kind: string, value: string, note: string, createdAt: string, defaultModel: string | null = null): number {
     return this.tx(() => {
       const id = this.get<{ last_id: number }>('SELECT last_id FROM account_id_sequence WHERE singleton=1')!.last_id + 1;
       if (!Number.isSafeInteger(id)) throw new Error('Account ID space exhausted');
       this.run('UPDATE account_id_sequence SET last_id=? WHERE singleton=1', id);
-      this.run('INSERT INTO accounts (id,name,provider,kind,value,note,created_at) VALUES (?,?,?,?,?,?,?)', id, name, provider, kind, value, note, createdAt);
+      this.run('INSERT INTO accounts (id,name,provider,kind,value,note,created_at,default_model) VALUES (?,?,?,?,?,?,?,?)', id, name, provider, kind, value, note, createdAt, defaultModel);
       return id;
     });
   }

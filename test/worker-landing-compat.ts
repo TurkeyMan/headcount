@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // T-1/T-125 compatibility: disposable queue records and approval only, never a runner/publication/restart.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -10,6 +11,7 @@ const { DB } = await import('../src/db.ts');
 const { approveLanding, requestLanding, landingStatus, verifyLanding } = await import('../src/landing-queue.ts');
 const dbPath = join(home, 'fixture.db');
 let h = new Harness(new DB(dbPath));
+seedModelCatalog(h, 'claude', 'claude-opus-5-5');
 try {
   h.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker' });
   const manager = h.hire({ handle: 'manager', kind: 'human' }).id;
