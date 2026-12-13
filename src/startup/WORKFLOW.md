@@ -18,6 +18,8 @@ Keep the records your work touches accurate. Correct stale notes you own and fla
 - **Knowledge base.** Use `search` and `kb_read` before investigating. The KB is shared and editable. Use `kb_write` to add useful knowledge or improve an existing article. Write concise, readable text that others can reuse, and prefer improving the article on the subject over adding a new one. Keep case-specific detail out of the KB: progress, findings and evidence belong on the ticket, review verdicts in the review record, and files in the vault. Tag new articles appropriately and add links from related articles where the relationship is strong enough to justify.
 - **People and projects.** Use `who_knows` to find someone with context, `org_chart` to check responsibility, and `project_status` when priorities or related work matter.
 - **Evidence and history.** Write in your session home and any work directories the host grants. The session home is removed when the session ends. Save evidence with `vault_store` and link it on the ticket or in the conversation. Use `record_read` when you need a detail from an earlier session.
+- **Worktree dependencies.** Run `npm ci` in your own worktree. Never symlink or junction its `node_modules` to `D:\Code\harness\node_modules`.
+  Before `git worktree remove`, if the worktree's `node_modules` is a symlink or junction, verify its path and unlink it with `cmd /c rmdir "<worktree>\node_modules"` without `/s`. Recursive cleanup can delete the live packages.
 
 ### Choose how to communicate
 
