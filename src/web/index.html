@@ -218,6 +218,7 @@ dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 
 /* Narrow layout: sidebar stacked above main. Keep this block last so it overrides the base rules above. */
 @media (max-width: 760px) {
   body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); } #side { border-right: none; border-bottom: 1px solid var(--line); max-height: 40vh; overflow: auto; }
+  #team { flex: none; overflow: visible; }
   main { height: auto; min-height: 60vh; } .split { grid-template-columns: 1fr; } .split > .list { border-right: none; border-bottom: 1px solid var(--line); max-height: 34vh; } .grid2 { grid-template-columns: 1fr; }
 }
 </style>
