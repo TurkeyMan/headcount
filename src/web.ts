@@ -172,7 +172,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
           cache: cacheView(h.db.get<LedgerTurn>('SELECT at, runtime, model, tokens_in, tokens_out, cache_read, cache_write FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', x.id)), resumable: resumability(x),
           ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null,
           summary: h.canViewBroadcastRecord(meId, x) ? x.summary : null, error: h.canViewBroadcastRecord(meId, x) ? x.error : null,
-          private_record: !h.canViewBroadcastRecord(meId, x), home: x.status === 'done' && !x.keep_home ? null : x.home_dir,
+          private_record: !h.canViewBroadcastRecord(meId, x),
           switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,
             handover: st.handover ? { model: st.handover.model, account: st.handover.account_id ? h.account(st.handover.account_id).name : null } : null,
             from: st.from_session ? `S-${st.from_session}` : null, to: st.to_session ? `S-${st.to_session}` : null }))(h.switchState(x)),
@@ -278,7 +278,8 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     }],
     ['GET', /^\/api\/session\/S?-?(\d+)$/, m => {
       const session = h.session(Number(m[1])), row = sessionRow(session);
-      return { ...row, progress: row.private_record ? null : sessionProgress(session) };
+      const home = h.mayReadRecord(meId, session) && (session.status !== 'done' || session.keep_home) ? session.home_dir : null;
+      return { ...row, home, progress: row.private_record ? null : sessionProgress(session) };
     }],
     ['GET', /^\/api\/session\/S?-?(\d+)\/log$/, (m, _b, url) => sessionLog(Number(m[1]), Number(url.searchParams.get('tail') ?? 300))],
     // T-7: the full record, as one history across runtimes: [{n, kind, role, name, text}], newest last

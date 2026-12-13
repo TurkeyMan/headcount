@@ -32,6 +32,7 @@ try {
     const ticket = h.createTicket({ by: operator.id, title: `Synthetic ${company}` });
     const worker = h.spawnWorker({ by: operator.id, position: 'worker', ticket_id: ticket });
     const session = h.activeSession(h.staff(worker.worker).id)!;
+    h.db.run('UPDATE sessions SET home_dir=? WHERE id=?', join(home, 'homes', `S-${session.id}`), session.id);
     recordsFor(h.context).appendClaude(session.id, `fixture-${company}`, [{ type: 'user', uuid: `fixture-${company}`,
       message: { role: 'user', content: `Record ${company}` } }]);
     h.recordTurn(session, { cost_usd: null, tokens_in: 1000000, cache_read: 2000000, tokens_out: 100000, cache_write: 0 }, []);
@@ -43,7 +44,8 @@ try {
     try {
       const get = async (path: string) => { const response = await fetch(web.url + '/api/' + path); assert.equal(response.status, 200); return response.json(); };
       const staff = await get('staff/' + worker), row = await get('session/S-' + session);
-      const { progress, ...summary } = row;
+      const { home, progress, ...summary } = row;
+      assert.equal(home, join(root, company, 'homes', `S-${session}`));
       assert.equal(progress, null, 'queued session has no live progress');
       assert.deepEqual(summary, staff.sessions.find((s: any) => s.id === row.id));
       assert.equal(row.selection.account_id, h.session(session).account_id);
