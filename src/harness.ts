@@ -67,8 +67,9 @@ export type SwitchState = {
   to_session?: number;                                                                // this session handed over to that one
 };
 /** T-238: a live handover from this session to another agent's live session. The brief is the handover record; given_at/event_id
- *  mark it sent as a loud notice to the target; completed_at marks the transfer. A failure keeps everything with the source. */
-export type LiveHandover = { to: number; by: number; at: string; note?: string; brief?: string; given_at?: string; event_id?: number; failure?: string; completed_at?: string };
+ *  mark it sent as a loud notice to the target, and to_session is the target session it was sent to: receipt counts only there.
+ *  completed_at marks the transfer. A failure keeps everything with the source. */
+export type LiveHandover = { to: number; by: number; at: string; note?: string; brief?: string; given_at?: string; event_id?: number; to_session?: number; failure?: string; completed_at?: string };
 /** What one turn spent (T-41). null = the runtime did not report it. tokens_in excludes cache reads and writes. */
 export type Spend = { cost_usd: number | null; tokens_in: number | null; tokens_out: number | null; cache_read: number | null; cache_write: number | null };
 export type Ticket = {
@@ -2580,6 +2581,7 @@ export class Harness {
     if (target.status === 'paused') return `@${target.handle} is paused. Resume them first, or pick someone else.`;
     const live = this.activeSession(target.id);
     if (needLive && !live) return `@${target.handle} has no live session. Pick an agent who is at work now.`;
+    if (needLive && live!.end_requested) return `@${target.handle}'s session S-${live!.id} is ending. Pick an agent who is at work now.`;
     const theirs = live ? this.switchState(live).live_handover : undefined;
     if (theirs && !theirs.failure) return `@${target.handle} is handing over their own work. Pick someone else.`;
     const standing = this.seatsOf(source.id).find(p => p.kind !== 'worker');
@@ -2663,8 +2665,10 @@ export class Harness {
       this.failLiveHandover(s, st, `the brief could not be addressed to @${target.handle}.`);
       return { error: `Handover rejected: the brief could not be addressed to @${target.handle}. You keep your work; carry on.` };
     }
-    this.setSwitchState(s.id, { ...st, live_handover: { ...lh, brief: brief.trim(), given_at: now(), event_id: event } });
-    return { from: s.id, to: this.activeSession(target.id)!.id, target: '@' + target.handle };
+    // T-238 r1: receipt is bound to the session that is live now; a later session of the target never authorises the transfer.
+    const receiving = this.activeSession(target.id)!.id;
+    this.setSwitchState(s.id, { ...st, live_handover: { ...lh, brief: brief.trim(), given_at: now(), event_id: event, to_session: receiving } });
+    return { from: s.id, to: receiving, target: '@' + target.handle };
   }
 
   /**
@@ -2689,14 +2693,17 @@ export class Harness {
     if (!lh?.event_id || lh.failure || lh.completed_at || !['idle', 'queued', 'running'].includes(s.status)) return;
     const source = this.staff(s.staff_id), target = this.staff(lh.to);
     const notice = this.db.get<{ delivered_at: string | null; claimed_session: number | null }>('SELECT delivered_at, claimed_session FROM notices WHERE event_id=? AND staff_id=?', lh.event_id, target.id);
-    const live = this.activeSession(target.id);
     if (!notice) { this.failLiveHandover(s, st, 'the brief notice to the target is gone.'); return; }
     if (target.status === 'retired' || target.admin_retired_at) { this.failLiveHandover(s, st, `@${target.handle} was retired before taking over.`); return; }
-    if (!live) {
-      if (notice.delivered_at || notice.claimed_session) this.failLiveHandover(s, st, `@${target.handle}'s session ended before the handover completed.`);
-      return;   // not delivered and no session yet: it waits
+    // Receipt counts only in the receiving session recorded when the brief was given. If that session has ended or is ending, or the
+    // target has any later session (a replacement could have taken the delivery), the handover fails: the source keeps everything.
+    const receiving = lh.to_session ? this.db.get<Session>('SELECT * FROM sessions WHERE id=? AND staff_id=?', lh.to_session, target.id) : undefined;
+    if (!receiving || !['idle', 'queued', 'running'].includes(receiving.status) || receiving.end_requested
+        || this.db.get('SELECT 1 FROM sessions WHERE staff_id=? AND id>?', target.id, receiving.id)) {
+      this.failLiveHandover(s, st, `@${target.handle}'s receiving session ${lh.to_session ? `S-${lh.to_session} ` : ''}ended before the handover completed.`);
+      return;
     }
-    if (!notice.delivered_at && notice.claimed_session !== live.id) return;   // not received yet
+    if (!notice.delivered_at && notice.claimed_session !== receiving.id) return;   // not received yet (a paused target waits here)
     if (s.status === 'running' || this.db.get('SELECT 1 FROM notices WHERE staff_id=? AND claimed_session IS NOT NULL AND delivered_at IS NULL', source.id)) return;
     const blocker = this.liveHandoverBlocker(source, target, false);
     if (blocker) { this.failLiveHandover(s, st, blocker); return; }
@@ -2736,7 +2743,7 @@ export class Harness {
 
     this.db.run(`UPDATE sessions SET keep_home=1, prompt=NULL, prompt_convs='[]', updated_at=? WHERE id=?`, at, s.id);
     this.setSwitchState(s.id, { ...st, live_handover: { ...lh, completed_at: at } });
-    this.closeSession(s.id, `Handed over to @${target.handle} (S-${live.id}).`, lh.by);
+    this.closeSession(s.id, `Handed over to @${target.handle} (S-${receiving.id}).`, lh.by);
     this.retire(source.id);
     this.db.run('UPDATE staff SET admin_retired_at=? WHERE id=?', at, source.id);
     this.db.run('DELETE FROM subscriptions WHERE staff_id=?', source.id);

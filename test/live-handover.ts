@@ -222,7 +222,7 @@ try {
   assert.equal(h.staff(keep.id).status, 'active');
   assert.equal(h.staff(keep.id).admin_retired_at, null);
   assert.notEqual(h.session(keepS).status, 'done', 'the source session stays live');
-  assert.match(lh(keepS)?.failure ?? '', /@fade's session ended before the handover completed/);
+  assert.match(lh(keepS)?.failure ?? '', new RegExp(`@fade's receiving session S-${fadeS} ended before the handover completed`));
   const told = (staffId: number) => h.db.all<{ body: string; urgent: number }>(`SELECT n.body, n.urgent FROM notices n JOIN events e ON e.id=n.event_id
     WHERE e.type='session.live_handover_failed' AND n.staff_id=?`, staffId);
   assert.equal(told(keep.id).length, 1);
@@ -231,13 +231,66 @@ try {
   assert.match(h.session(keepS).prompt ?? '', /could not hand over to @fade/, 'the source is woken to carry on');
   assert.equal(told(fade.id).length, 1);
   assert.equal(told(boss.id).length, 1);
-  assert.throws(() => call(keep.id, 'handover_give', { brief }, keepS), /failed: @fade's session ended.*Keep working/s);
+  assert.throws(() => call(keep.id, 'handover_give', { brief }, keepS), /failed: @fade's receiving session S-\d+ ended.*Keep working/s);
   host.tick();
   assert.equal(h.ticket(tk).assignee_id, keep.id, 'a failed handover never completes later');
   // and a fresh request is allowed after a failure
   const fresh = hire('fresh'); live(fresh.id);
   assert.match(String(handover('keep', 'fresh')), /Asked @keep/);
   ok('if the target session fails between claim and completion, the source keeps everything and both sides are told');
+
+  // ── review r1 P2: receipt is bound to the receiving session; a replacement session never completes an unreceived handover ──
+  const replaced = (how: 'delivered' | 'claimed') => {
+    const from = hire(`rs-${how}`), to = hire(`rt-${how}`);
+    const fromS = live(from.id), toS = live(to.id, how === 'claimed' ? 'running' : 'idle');
+    const tr2 = h.createTicket({ by: boss.id, title: `Stays with ${from.handle}`, assignee: from.handle });
+    for (const x of h.staffList()) h.takeNotices(x.id);
+    handover(from.handle, to.handle);
+    call(from.id, 'handover_give', { brief }, fromS);
+    turnEnds(fromS);
+    assert.equal(lh(fromS)?.to_session, toS, 'the receiving session is recorded when the brief is given');
+    if (how === 'delivered') {
+      h.takeNotices(to.id);   // delivered into the idle receiving session's queue, which then ends before completion
+      h.db.run("UPDATE sessions SET status='done', prompt=NULL, ended_at=? WHERE id=?", new Date().toISOString(), toS);
+    } else {
+      h.takeNotices(to.id, toS);   // claimed for a steer; the runTurn failure path marks it delivered and fails the session
+      h.db.run('UPDATE notices SET delivered_at=?, claimed_session=NULL WHERE claimed_session=?', new Date().toISOString(), toS);
+      h.db.run("UPDATE sessions SET status='failed', ended_at=? WHERE id=?", new Date().toISOString(), toS);
+    }
+    const replacement = h.queuePrompt(to.id, 'a replacement session starts');   // a new live session before the next tick
+    assert.notEqual(replacement, toS);
+    assert.equal(h.activeSession(to.id)?.id, replacement);
+    host.tick();
+    assert.equal(h.ticket(tr2).assignee_id, from.id, `${how}: nothing moves to a replacement session`);
+    assert.equal(h.staff(from.id).status, 'active');
+    assert.equal(h.staff(from.id).admin_retired_at, null);
+    assert.notEqual(h.session(fromS).status, 'done');
+    assert.match(lh(fromS)?.failure ?? '', new RegExp(`receiving session S-${toS} ended`));
+    assert.equal(told(from.id).length, 1, `${how}: the source is told`);
+    assert.equal(told(to.id).length, 1, `${how}: the target is told to disregard the brief`);
+    assert.match(told(to.id)[0].body, new RegExp(`@${to.handle}, disregard that handover brief`));
+    host.tick();
+    assert.equal(h.ticket(tr2).assignee_id, from.id, `${how}: a failed handover never completes later`);
+  };
+  replaced('delivered');
+  replaced('claimed');
+  // the same holds when the receiving session is still live but a later one exists (e.g. it is handing over to itself)
+  const ex = hire('ex'), ey = hire('ey');
+  const exS = live(ex.id), eyS = live(ey.id);
+  const te = h.createTicket({ by: boss.id, title: 'Stays with ex', assignee: 'ex' });
+  for (const x of h.staffList()) h.takeNotices(x.id);
+  handover('ex', 'ey'); call(ex.id, 'handover_give', { brief }, exS); turnEnds(exS);
+  h.takeNotices(ey.id);
+  h.db.run('UPDATE sessions SET end_requested=1 WHERE id=?', eyS);
+  host.tick();
+  assert.equal(h.ticket(te).assignee_id, ex.id);
+  assert.match(lh(exS)?.failure ?? '', new RegExp(`receiving session S-${eyS} ended`));
+  // and a target whose session is already ending is refused up front
+  const fy = hire('fy'), fz = hire('fz');
+  live(fy.id); const fzS = live(fz.id);
+  h.db.run('UPDATE sessions SET end_requested=1 WHERE id=?', fzS);
+  assert.throws(() => handover('fy', 'fz'), new RegExp(`@fz's session S-${fzS} is ending`));
+  ok('receipt is bound to the receiving session: delivered or claimed, then it ends and a replacement starts, fails with nothing moved');
 
   // ── blockers that do not move with the work, rechecked when the brief is given ──
   const lead = hire('lead'), lt = hire('lt');
