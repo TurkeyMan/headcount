@@ -27,7 +27,7 @@ try{
   const alpha=fixture.url+'/c/t252-alpha/',beta=fixture.url+'/c/t252-beta/',alphaTool=fixture.url+'/api/company/t252-alpha/tool/project_define';
   const category=()=>page.locator('.configuration-category[href="#/projects"]');
   const openSidebar=async()=>{if(width===400&&await page.locator('.drawer-toggle').getAttribute('aria-expanded')!=='true')await page.locator('.drawer-toggle').click();};
-  const closeSidebar=async()=>{if(width===400&&await page.locator('.drawer-toggle').getAttribute('aria-expanded')==='true')await page.locator('.drawer-toggle').click();};
+  const closeSidebar=async()=>{if(width===400&&await page.locator('.drawer-toggle').getAttribute('aria-expanded')==='true')await page.locator('.drawer-close').click();};
   const clickCategory=async view=>{await openSidebar();await page.locator('.configuration-category[href="#/'+view+'"]').click();};
   const projectAction=async label=>{await openSidebar();await page.locator('.project-actions button').filter({hasText:new RegExp('^'+label+'$')}).click();await closeSidebar();};
   const selectProject=async slug=>{await openSidebar();await page.locator('.project-list [data-project="'+slug+'"]').click();await closeSidebar();};
