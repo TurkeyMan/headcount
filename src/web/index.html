@@ -968,6 +968,47 @@ function openPoolAdd(pos, trigger) {
   const name = el('input', { id: 'pool-add-name', autocomplete: 'off', maxlength: 80, placeholder: 'e.g. Ada', 'aria-describedby': 'pool-add-handle pool-add-error' });
   const handleLine = el('div', { id: 'pool-add-handle', class: 'muted' });
   const error = el('div', { id: 'pool-add-error', class: 'err', role: 'alert' });
+  // C-694: Model. "Automatic" (the default) saves nothing, so each new session is chosen from the role's selection set. Anything
+  // else is one explicit account|model, saved on the agent with staff_set and used as chosen, even while unavailable.
+  const model = el('select', { id: 'pool-add-model', disabled: true, 'aria-describedby': 'pool-add-model-note' },
+    el('option', { value: '' }, 'Automatic: loading…'));
+  let autoNote = 'Automatic picks for each new session from the pool\'s selection list.';
+  const modelNote = el('div', { id: 'pool-add-model-note', class: 'muted' }, autoNote);
+  const fillModels = async () => {
+    const [sel, acc] = await Promise.allSettled([api(`positions/${encodeURIComponent(pos.slug)}/selection`), api('accounts')]);
+    if (!dialog.isConnected || epochAtOpen !== contextEpoch) return;
+    const accounts = acc.status === 'fulfilled' ? acc.value.accounts : [];
+    const known = (account, m) => m ?? accounts.find(a => a.name === account)?.usage?.default_model ?? null;
+    const pick = (account, m, label, extra = {}) => el('option', { value: JSON.stringify({ account, model: m }), ...extra }, label);
+    const say = (account, m) => `${m ?? 'provider default'} on ${account}`;
+    const items = [];
+    if (sel.status === 'rejected') items.push(el('option', { value: '' }, 'Automatic (preview unavailable)'));
+    else {
+      const { choice, considered = [], excluded = [] } = sel.value;
+      items.push(el('option', { value: '' }, choice ? `Automatic: ${say(choice.account, choice.model)}` : 'Automatic: nothing eligible right now'));
+      const seen = new Set(choice ? [JSON.stringify([choice.account, choice.model])] : []);
+      for (const [c, why] of [...considered.map(c => [c, '']), ...excluded.map(c => [c, c.reason])]) {
+        const k = JSON.stringify([c.account, c.model]);
+        if (seen.has(k)) continue; seen.add(k);
+        const m = known(c.account, c.model), label = say(c.account, m) + (why ? ` (${why.split(';')[0]})` : '');
+        items.push(m ? pick(c.account, m, label) : el('option', { disabled: true, title: 'The account has not reported its default model' }, label));
+      }
+      // The full ranking reason is long; it goes in the tooltip.
+      items[0].title = sel.value.reason;
+      autoNote = choice ? 'Automatic picks for each new session from the pool\'s selection list; this is what it would pick now.'
+        : 'No account in this pool\'s list is available now. Automatic sessions fail until one is; or choose a model below.';
+      if (!model.value) modelNote.textContent = autoNote;
+    }
+    const groups = accounts.filter(a => a.usage?.models?.length).map(a => el('optgroup', { label: `${a.name} · ${a.provider === 'codex' ? 'Codex' : 'Claude Code'}` },
+      a.usage.models.filter(m => m.id).map(m => pick(a.name, m.id, `${m.name || m.id}${m.default ? ' (default)' : ''}`))));
+    model.replaceChildren(...items, ...(groups.length ? [el('hr'), ...groups] : []));
+    model.disabled = busy;
+  };
+  model.addEventListener('change', () => {
+    if (!model.value) { modelNote.textContent = autoNote; return; }
+    const { account, model: m } = JSON.parse(model.value);
+    modelNote.textContent = `Every session of this agent runs ${m} on ${account}, even while that account is out of credit or offline; it waits until it is available.`;
+  });
   const create = el('button', { class: 'primary', type: 'submit' }, 'Create');
   const cancel = el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel');
   const check = () => {
@@ -983,7 +1024,8 @@ function openPoolAdd(pos, trigger) {
     e.preventDefault();
     const c = check();
     if (c.problem) { error.textContent = c.problem; name.focus(); return; }
-    create.disabled = cancel.disabled = name.disabled = busy = true; error.textContent = '';
+    const explicit = model.value ? JSON.parse(model.value) : null;
+    create.disabled = cancel.disabled = name.disabled = model.disabled = busy = true; error.textContent = '';
     // The dialog stays open (busy) until the hire and the sidebar refresh settle. A navigation or company switch meanwhile
     // closes it; then the hire still completes, but nothing here redirects the user or writes into the removed dialog.
     const current = () => epochAtOpen === contextEpoch && dialog.open;
@@ -993,24 +1035,29 @@ function openPoolAdd(pos, trigger) {
       if (!current()) return;
       const taken = /Handle @(\S+) is taken/.exec(err.message);
       error.textContent = taken ? `@${taken[1]} is already taken. Choose a different name.` : err.message;
-      create.disabled = cancel.disabled = name.disabled = busy = false; name.focus();
+      create.disabled = cancel.disabled = name.disabled = model.disabled = busy = false; name.focus();
       return;
     }
+    // The account|model is saved as one pair right after the hire; the agent has no session yet, so its first one uses it.
+    let modelError = null;
+    if (explicit) { try { await tool('staff_set', { handle: c.h, account: explicit.account, model: explicit.model }); } catch (err) { modelError = err; } }
     let refreshError = null;
     if (epochAtOpen === contextEpoch) { try { await refresh(); } catch (err) { refreshError = err; } }
     busy = false;
     if (!current()) return;
-    if (!refreshError) { dialog.close(); location.hash = '#/team/' + c.h; return; }
-    // Created, but the team list could not be reloaded: say so plainly and offer a way on, never a "failed" state.
+    if (!refreshError && !modelError) { dialog.close(); location.hash = '#/team/' + c.h; return; }
+    // Created, but the model was not saved or the team list could not be reloaded: say so plainly and offer a way on.
     form.replaceChildren(
       el('p', { class: 'okmsg', role: 'status' }, `Created @${c.h} in the ${pos.title} pool.`),
-      el('p', { class: 'muted' }, `The team list could not refresh (${refreshError.message}); it will catch up on its next update.`),
+      modelError ? el('p', { class: 'err' }, `Its model was not saved (${modelError.message}), so it uses automatic selection. Set the account and model on its page.`) : null,
+      refreshError ? el('p', { class: 'muted' }, `The team list could not refresh (${refreshError.message}); it will catch up on its next update.`) : null,
       el('div', { class: 'actions' },
         el('button', { class: 'primary', type: 'button', onclick: () => { dialog.close(); location.hash = '#/team/' + c.h; } }, `Open @${c.h}`),
         el('button', { type: 'button', onclick: () => dialog.close() }, 'Close')));
     form.querySelector('button')?.focus();
   } },
-    el('label', { for: 'pool-add-name' }, 'Name'), name, handleLine, error,
+    el('label', { for: 'pool-add-name' }, 'Name'), name, handleLine,
+    el('label', { for: 'pool-add-model' }, 'Model'), model, modelNote, error,
     el('p', { class: 'muted' }, 'The agent joins the pool and waits until you message it or give it a ticket.'),
     el('div', { class: 'actions' }, create, cancel));
   const dialog = el('dialog', { class: 'pool-add-dialog', 'aria-labelledby': 'pool-add-title' },
@@ -1022,6 +1069,7 @@ function openPoolAdd(pos, trigger) {
     (trigger.isConnected ? trigger : team.querySelector(`.orgpool[data-pool="${CSS.escape(pos.slug)}"] .pool-add`))?.focus();
   }, { once: true });
   document.body.append(dialog); preview(); dialog.showModal(); name.focus();
+  fillModels().catch(() => { model.replaceChildren(el('option', { value: '' }, 'Automatic (preview unavailable)')); model.disabled = busy; });
 }
 addEventListener('hashchange', () => document.querySelector('dialog.pool-add-dialog')?.close());
 

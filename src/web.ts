@@ -313,6 +313,12 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       context: h.ctxList('position', p.id), expertise: h.tagsOf('position', p.id), resolved: h.explainRuntime(undefined, p),
       by_account: Object.fromEntries(h.accounts().map(a => [a.name, h.explainRuntime(undefined, { ...p, account_id: a.id, model: null })])),
     }))],
+    // C-694: what a new agent's first session in this role would be given right now, and the rest of the role's set. Read-only.
+    ['GET', /^\/api\/positions\/([\w-]+)\/selection$/, m => {
+      const r = h.roleSelection(h.position(m[1]));
+      return { choice: r.choice ? { account: r.choice.account.name, model: r.choice.model } : null,
+        reason: r.reason, considered: r.considered, excluded: r.excluded };
+    }],
     // The same loopback trust as other Roles writes. Agent MCP tools do not expose this operation.
     ['POST', /^\/api\/positions\/([\w-]+)\/workdirs$/, (m, body) =>
       workdirs(h.savePositionWorkdirs(m[1], body?.folders, body?.version))],

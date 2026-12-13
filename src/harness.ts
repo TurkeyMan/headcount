@@ -2087,27 +2087,14 @@ export class Harness {
         return live.id;
       }
       const pos = opts.position ? this.position(opts.position) : this.seatsOf(staffId)[0];
+      // An account|model chosen for this person is one atomic, explicit choice (C-694): it is used exactly as chosen, outside
+      // the role's selection set and without availability or quota checks. If that account is held or out of credit, the
+      // session waits on it like any other session there. The role's set only decides sessions with no explicit choice.
+      const pinned = s.account_id && s.model ? this.account(s.account_id) : null;
       let selection: ReturnType<typeof selectWorker> | undefined;
-      if (pos) {
+      if (pos && !pinned) {
         const { pairs, models } = this.roleModelChoices(pos);
-        const accounts = this.accounts().filter(account => !s.account_id || account.id === s.account_id);
-        const defaultPair = (account: Account) => ({ account_id: account.id, model: this.roleAccountDefault(account) });
-        const explicitPairs = pairs.flatMap<{ account_id: number; model: string | null }>(pair => {
-          if (pair.model) return [pair];
-          const account = accounts.find(account => account.id === pair.account_id);
-          return account ? [defaultPair(account)] : [];
-        });
-        const choices = pairs.length || models.length
-          ? [...explicitPairs, ...models]
-          : accounts.map(defaultPair);
-        const matching = s.model ? choices.filter(entry => (typeof entry === 'string' ? entry : entry.model) === s.model) : choices;
-        const active = new Map<number, number>();
-        for (const live of this.db.all<Session>(`SELECT * FROM sessions WHERE status IN ('queued','running','idle')`)) {
-          const person = this.staff(live.staff_id);
-          const account = live.account_id ?? this.runtimeFor(person, live.position_id ? this.position(live.position_id) : undefined).account?.id ?? this.defaultAccount()?.id;
-          if (account) active.set(account, (active.get(account) ?? 0) + 1);
-        }
-        selection = selectWorker(matching, accounts, active, Date.now(), true);
+        selection = this.roleSelection(pos, s);
         if (!selection.choice) {
           const exclusions = selection.excluded.map(x => `${x.account}/${x.model ?? 'provider default'}: ${x.reason}`).join('; ');
           const detail = exclusions || (s.account_id || s.model
@@ -2130,9 +2117,41 @@ export class Harness {
             reason: selection.reason, quota: c.quota, used_pct: c.used_pct, resets_at: c.resets_at,
             pace: c.pace, reserve: c.reserve, weekly: c.weekly,
             checked_at: c.checked_at, compatibility: c.compatibility, excluded: selection.excluded, considered: selection.considered } });
+      } else if (pinned) {
+        this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', pinned.id, s.model, pinned.provider, id);
+        const reason = `Account and model chosen explicitly for @${s.handle}; used as chosen, without automatic selection`;
+        this.emit({ type: 'session.selected', entity: ['session', id], actor: staffId,
+          summary: `S-${id}: ${s.model} on ${pinned.name}. ${reason}`,
+          payload: { account: pinned.name, account_id: pinned.id, model: s.model, runtime: pinned.provider, reason, explicit: true } });
       }
       return id;
     });
+  }
+
+  /**
+   * What queue-time selection picks for a new session in `pos`: of `s` when given (their own account or model narrows the
+   * role's set), else of a fresh agent with no choice of its own. Read-only; the add-agent dialog previews it (C-694).
+   */
+  roleSelection(pos: Position, s?: Pick<Staff, 'account_id' | 'model'>) {
+    const { pairs, models } = this.roleModelChoices(pos);
+    const accounts = this.accounts().filter(account => !s?.account_id || account.id === s.account_id);
+    const defaultPair = (account: Account) => ({ account_id: account.id, model: this.roleAccountDefault(account) });
+    const explicitPairs = pairs.flatMap<{ account_id: number; model: string | null }>(pair => {
+      if (pair.model) return [pair];
+      const account = accounts.find(account => account.id === pair.account_id);
+      return account ? [defaultPair(account)] : [];
+    });
+    const choices = pairs.length || models.length
+      ? [...explicitPairs, ...models]
+      : accounts.map(defaultPair);
+    const matching = s?.model ? choices.filter(entry => (typeof entry === 'string' ? entry : entry.model) === s.model) : choices;
+    const active = new Map<number, number>();
+    for (const live of this.db.all<Session>(`SELECT * FROM sessions WHERE status IN ('queued','running','idle')`)) {
+      const person = this.staff(live.staff_id);
+      const account = live.account_id ?? this.runtimeFor(person, live.position_id ? this.position(live.position_id) : undefined).account?.id ?? this.defaultAccount()?.id;
+      if (account) active.set(account, (active.get(account) ?? 0) + 1);
+    }
+    return selectWorker(matching, accounts, active, Date.now(), true);
   }
 
   private snapshotRoleWorkdirs(positionId: number | null): string {

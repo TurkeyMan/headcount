@@ -76,10 +76,14 @@ assert.equal(h.db.get<any>(`SELECT COUNT(*) n FROM events WHERE type='session.se
 h.definePosition({ slug: 'worker', worker_models: [opus] });
 assert.equal(h.queuePrompt(worker.id, 'More work'), sid); assert.equal(h.session(sid).model, model, 'existing session stays pinned');
 assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model }), /requested account or model/);
-assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Outside role list', model, account: 'b' }), /No eligible/);
+// C-694: an explicit account|model is one atomic choice, used as chosen even outside the role's list.
+const outside = h.spawnWorker({ by: boss, position: 'worker', brief: 'Outside role list', model, account: 'b' });
+const outsideSession = h.session(Number(outside.session.slice(2)));
+assert.equal(outsideSession.account_id, b.id); assert.equal(outsideSession.model, model); assert.equal(outsideSession.runtime, b.provider);
+assert.equal(outside.selection.explicit, true); assert.match(outside.selection.reason, /chosen explicitly/);
 const explicit = h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model: opus, account: 'c' });
 assert.equal(h.staff(explicit.worker.slice(1)).account_id, c.id);
-assert.equal(explicit.selection.account_id, c.id, 'explicit account narrows selection without bypassing eligibility');
+assert.equal(explicit.selection.account_id, c.id, 'explicit account|model is pinned');
 const constrained = h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model: opus });
 assert.equal(constrained.selection.model, opus); assert.equal(constrained.selection.runtime, 'claude');
 // New-session selection is shared by independently hired/revived reviewers as well as worker_spawn.
@@ -100,6 +104,14 @@ h.setAccountUsage(h.account('codex').id, usage(20, 'gpt-other'));
 const before = h.db.get<any>('SELECT COUNT(*) n FROM staff').n;
 assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'No quota' }), /No eligible/);
 assert.equal(h.db.get<any>('SELECT COUNT(*) n FROM staff').n, before, 'allocation failure rolls back worker creation');
+// C-694: the read-only preview says the same, and an explicit pair is still used on an exhausted account (it waits there).
+assert.equal(h.roleSelection(h.position('worker')).choice, undefined);
+assert.equal(h.db.get<any>('SELECT COUNT(*) n FROM staff').n, before, 'preview creates nothing');
+const exhaustedPin = h.spawnWorker({ by: boss, position: 'worker', brief: 'Pinned on exhausted', model, account: 'a' });
+assert.equal(h.session(Number(exhaustedPin.session.slice(2))).account_id, a.id, 'explicit pair ignores exhaustion');
+h.hire({ handle: 'pinned-hire', kind: 'agent', position: 'worker' }); h.setStaff('pinned-hire', { account: 'b', model });
+const pinnedHire = h.session(h.queuePrompt(h.staff('pinned-hire').id, 'Work'));
+assert.equal(pinnedHire.account_id, b.id); assert.equal(pinnedHire.model, model);
 console.log('PASS role config, explicit overrides, session pinning, reviewer boundary, exhaustion rollback and actual host initialization');
 // T-7 composition: an explicit queued switch applies after T-1's creation choice,
 // and a later turn without an SDK thread uses its token rather than re-resolving defaults.
@@ -376,6 +388,17 @@ await spawnFromOpenForm('a', model);
 await viewRoles('exact');
 assert.deepEqual(currentForm().entries(), []);
 console.log('PASS Roles same-form Save and Spawn with converted legacy choice, configured list and eligible defaults');
+// C-694: the add-agent dialog's preview reports the same choice queue-time selection makes, plus the rest of the set.
+verify.definePosition({ slug: 'exact', worker_model_pairs: [{ account_id: c.id, model: opus }, { account_id: a.id, model }] });
+const staffBefore = verify.db.get<any>('SELECT COUNT(*) n FROM staff').n;
+const preview: any = await read('positions/exact/selection');
+const direct = verify.roleSelection(verify.position('exact'));
+assert.deepEqual(preview.choice, { account: direct.choice!.account.name, model: direct.choice!.model });
+assert.equal(preview.considered.length + preview.excluded.length >= 2, true, 'the rest of the set is listed');
+assert.equal(verify.db.get<any>('SELECT COUNT(*) n FROM staff').n, staffBefore, 'preview hires nothing');
+const queued = verify.session(Number(verify.spawnWorker({ by: boss, position: 'exact', brief: 'Preview check' }).session.slice(2)));
+assert.deepEqual([verify.account(queued.account_id!).name, queued.model], [preview.choice.account, preview.choice.model], 'preview matches the real pick');
+console.log('PASS add-agent selection preview API matches queue-time selection');
 
 console.log('PASS role API, selected-pair/reason API and browser module syntax');
 // A provider can advertise models without naming its default. The role still delegates to it.
