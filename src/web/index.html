@@ -127,6 +127,9 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; heigh
 .bar { padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; max-width: 900px; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.role-model-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; }
+.role-model-row + .role-model-row { margin-top: 8px; }
+.role-model-row button { min-width: 36px; }
 .muted { color: var(--muted); } .err { color: var(--bad); margin-top: 8px; } .okmsg { color: var(--good); margin-top: 8px; }
 .actions { margin-top: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; } dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
@@ -1119,7 +1122,12 @@ async function runtimePicker(accountName, modelName, fallback, suitableModels = 
     says.textContent = `Will run in ${runs(a) || 'Claude Code'} on ${a ? a.name : 'the default account'}, model ${model.value.trim() || dflt.model || 'chosen by the account when it starts'}.`;
   };
   account.addEventListener('change', () => { model.value = ''; sync(); }); model.addEventListener('input', sync); sync();
-  return { account, model: el('span', {}, model, options), says, get modelValue() { return model.value.trim(); } };
+  return { account, model: el('span', {}, model, options), says, get modelValue() { return model.value.trim(); },
+    setSuitableModels(models) {
+      suitableModels = models;
+      account.options[0].textContent = models.length ? 'Automatic: selected at worker creation' : `Default: ${fallback.account || 'none'} (${fallback.account_source})`;
+      sync();
+    } };
 }
 
 // ── accounts ──
@@ -1192,7 +1200,7 @@ async function viewAccounts(name) {
         api('accounts/refresh', { name: r.name }).then(() => { refresh(); if (location.hash === '#/accounts/' + r.name) route(); }).catch(() => {});
         if (isNew) location.hash = '#/accounts/' + r.name; else route(); return 'Saved';
       }),
-      isNew ? null : act('Remove', async () => { if (!confirm('Remove this account? Roles and people using it fall back to the default. The profile directory and its sign-in are left on disk.')) return ''; await tool('account_delete', { name: a.name }); location.hash = '#/accounts'; refresh(); return ''; }, ''))));
+      isNew ? null : act('Remove', async () => { if (!confirm('Remove this account? Fixed account settings fall back to defaults. Worker model lists keep the unavailable pairs until you remove them. The profile directory and its sign-in stay on disk.')) return ''; await tool('account_delete', { name: a.name }); location.hash = '#/accounts'; refresh(); return ''; }, ''))));
 }
 
 // ── stoppages (T-56): where work is stopped, for managers ──
@@ -1231,6 +1239,90 @@ async function viewDecisions() {
 }
 
 // ── roles ──
+function roleRuntimeEditor(p, kind, accounts, defaultAccount) {
+  const catalogue = new Map();
+  const key = pair => JSON.stringify([pair.account_id, pair.model]);
+  for (const account of accounts) for (const model of account.usage?.models ?? []) {
+    if (!model.id) continue;
+    const pair = { account_id: account.id, account: account.name, model: model.id };
+    catalogue.set(key(pair), pair);
+  }
+  const worker = [
+    ...(p.worker_model_pairs ?? []),
+    ...(p.worker_models ?? []).map(model => ({ model, legacy: true })),
+  ];
+  const standing = p.account || p.model ? [{ account: p.account, model: p.model }] : [];
+  const isWorker = () => kind.value === 'worker';
+  const entries = () => isWorker() ? worker : standing;
+  const pairLabel = entry => `${entry.account || 'Default account'} - ${entry.model || 'Default model'}`;
+  const selected = el('select', { size: 4, id: 'role-model-list' });
+  const picker = el('select', { 'aria-label': 'Available account and model pairs' });
+  const add = el('button', { type: 'button', 'aria-label': 'Add account and model', title: 'Add account and model' }, '+');
+  const remove = el('button', { type: 'button', 'aria-label': 'Remove selected account and model', title: 'Remove selected account and model' }, '−');
+  const hint = el('div', { class: 'muted', style: 'margin-top:5px', 'aria-live': 'polite' });
+  const element = el('div', {}, el('label', { for: 'role-model-list' }, 'Account and model'),
+    el('div', { class: 'role-model-row' }, selected, remove),
+    el('div', { class: 'role-model-row' }, picker, add), hint);
+  const syncButtons = () => {
+    add.disabled = picker.disabled || !picker.value;
+    remove.disabled = selected.selectedIndex < 0;
+  };
+  const draw = (index = -1) => {
+    const current = entries();
+    selected.replaceChildren(...current.map((entry, i) => {
+      const label = entry.legacy ? `Any compatible account - ${entry.model}` : pairLabel(entry);
+      const unavailable = entry.account_id && !catalogue.has(key(entry));
+      return el('option', { value: i }, label + (unavailable ? ' (unlisted)' : ''));
+    }));
+    selected.selectedIndex = index;
+    const added = new Set(current.filter(entry => entry.account_id).map(key));
+    const legacy = new Set(current.filter(entry => entry.legacy).map(entry => entry.model));
+    const available = [...catalogue].filter(([id, entry]) => !added.has(id) && !legacy.has(entry.model));
+    const atLimit = isWorker() ? current.filter(entry => !entry.legacy).length >= 50 : current.length > 0;
+    picker.replaceChildren(el('option', { value: '' }, available.length ? 'Choose an account - model' : 'No further known pairs'),
+      available.map(([id, entry]) => el('option', { value: id }, pairLabel(entry))));
+    picker.disabled = atLimit || !available.length;
+    if (isWorker() && current.length) {
+      hint.textContent = legacy.size
+        ? 'New workers use quota pacing. Remove an “Any compatible account” entry to choose specific accounts for that model.'
+        : 'New workers use quota pacing to choose from this list.';
+    } else if (!current.length) {
+      const fallback = isWorker() ? (p.resolved ?? { account: defaultAccount }) : { account: defaultAccount };
+      hint.textContent = `Uses fixed defaults (${pairLabel(fallback)}).`;
+    } else {
+      hint.textContent = 'This pair is the fixed default for this role.';
+    }
+    syncButtons();
+  };
+  picker.addEventListener('change', syncButtons);
+  selected.addEventListener('change', syncButtons);
+  add.addEventListener('click', () => {
+    if (add.disabled) return;
+    entries().push(catalogue.get(picker.value));
+    draw(entries().length - 1);
+    (picker.disabled ? selected : picker).focus();
+  });
+  remove.addEventListener('click', () => {
+    if (remove.disabled) return;
+    const index = selected.selectedIndex;
+    entries().splice(index, 1);
+    draw(Math.min(index, entries().length - 1));
+    (entries().length ? selected : picker).focus();
+  });
+  kind.addEventListener('change', () => draw());
+  draw();
+  return {
+    element,
+    settings() {
+      if (!isWorker()) return { worker_models: [], worker_model_pairs: [], account: standing[0]?.account ?? '', model: standing[0]?.model ?? '' };
+      return {
+        worker_models: worker.filter(entry => entry.legacy).map(entry => entry.model),
+        worker_model_pairs: worker.filter(entry => !entry.legacy).map(({ account_id, model }) => ({ account_id, model })),
+      };
+    },
+  };
+}
+
 async function viewRoles(slug, sub) {
   const positions = await api('positions');
   const depth = p => { let d = 0; for (let x = p; x && x.reports_to && d < 20; x = positions.find(y => y.slug === x.reports_to)) d++; return d; };
@@ -1245,27 +1337,34 @@ async function viewRoles(slug, sub) {
 
   const isNew = slug === 'new', p = positions.find(x => x.slug === slug) || { slug: '', title: '', description: '', role_prompt: '', kind: 'standing', model: '', account: '', reports_to: '', can_manage: false, occupants: [], context: [], past: 0 };
   if (!isNew && !p.slug) return detail.append(el('div', { class: 'err' }, 'No such role.'));
-  const rt = await runtimePicker(p.account, p.model, isNew ? { account: (await api('accounts')).default, account_source: 'the default account', model: null, model_source: "the account's own default" } : { ...p.resolved, by_account: p.by_account, ...(p.account ? { account: (await api('accounts')).default, account_source: 'the default account' } : {}), ...(p.model ? { model: null, model_source: "the account's own default" } : {}) });
+  const { accounts, default: defaultAccount } = await api('accounts');
   const f = {
     slug: el('input', { value: p.slug, disabled: !isNew, placeholder: 'short-id' }), title: el('input', { value: p.title }),
     kind: el('select', {}, [['standing', 'Standing role (persistent)'], ['worker', 'Worker pool (temporary agents per task)']].map(([k, label]) => el('option', { value: k, selected: p.kind === k }, label))),
     reports_to: el('select', {}, el('option', { value: '' }, 'nobody (top of the chart)'), positions.filter(x => x.slug !== p.slug).map(x => el('option', { value: x.slug, selected: x.slug === p.reports_to }, x.title))),
     description: el('textarea', { value: p.description }), role_prompt: el('textarea', { value: p.role_prompt, style: 'min-height:220px' }),
     can_manage: el('input', { type: 'checkbox', checked: p.can_manage }),
-    worker_models: el('textarea', { value: (p.worker_models || []).join('\n'), placeholder: 'One suitable model ID per line', style: 'min-height:80px' }),
     expertise: el('input', { value: (p.expertise || []).join(', '), placeholder: 'repos, subsystems, domains (comma separated)' }),
   };
-  const suitable = field('Suitable models (optional, worker roles)', f.worker_models);
-  const suitableNote = el('div', { class: 'muted' }, 'Automatic credit balancing chooses among these models. Clear the fixed Account and Model above to enable it. Leave empty to use the fixed defaults.');
-  const showSuitable = () => { suitable.hidden = suitableNote.hidden = f.kind.value !== 'worker'; };
-  f.kind.addEventListener('change', showSuitable); showSuitable();
+  const runtime = roleRuntimeEditor(p, f.kind, accounts, defaultAccount);
+  const spawnModels = ({ worker_models, worker_model_pairs }) => [...new Set([
+    ...(worker_models ?? []), ...(worker_model_pairs ?? []).map(pair => pair.model),
+  ])];
+  let spawnRuntime;
   detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New role' : p.title),
-    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to), field('Account', rt.account), field('Model', rt.model)), rt.says, suitable, suitableNote,
+    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to)), runtime.element,
     field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
     el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
     el('div', { class: 'actions' }, act(isNew ? 'Create role' : 'Save', async () => {
-      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind: f.kind.value, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, model: rt.modelValue, account: rt.account.value, can_manage: f.can_manage.checked, worker_models: f.kind.value === 'worker' ? f.worker_models.value.split(/[\n,]+/).map(x => x.trim()).filter(Boolean) : [], expertise: list(f.expertise.value) });
-      if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'); else refresh(); return 'Saved. Applies to each agent from its next turn.';
+      const kind = f.kind.value, settings = runtime.settings();
+      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, ...settings, can_manage: f.can_manage.checked, expertise: list(f.expertise.value) });
+      if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      else {
+        spawnRuntime?.setSuitableModels(spawnModels(settings));
+        refresh();
+        if (kind !== p.kind && detail.isConnected) route();
+      }
+      return 'Saved. Applies when a new session starts.';
     }))));
   if (isNew) return;
 
@@ -1273,8 +1372,9 @@ async function viewRoles(slug, sub) {
     el('div', { class: 'card' }, p.occupants.length ? el('div', { class: 'chips' }, p.occupants.map(h => el('a', { class: 'chip', href: '#/team/' + h }, '@' + h))) : el('span', { class: 'muted' }, p.kind === 'worker' ? 'No workers running.' : 'Vacant.')));
   if (p.kind === 'worker') {
     const brief = el('textarea', { placeholder: 'What this worker should do. If you name a ticket, the ticket is its brief and this is extra instruction.' }), ticket = el('input', { placeholder: 'T-12 (optional)' });
-    const wr = await runtimePicker('', '', { ...p.resolved, account_source: p.account ? 'set on this pool' : 'the default account', model_source: p.model ? 'set on this pool' : p.resolved.model_source }, p.worker_models || []);
-    detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, p.worker_models?.length ? el('div', { class: 'muted' }, 'Automatic choice from suitable models: ' + p.worker_models.join(', ') + '. Account overrides use that account; model overrides constrain the list.') : null, field('Brief', brief),
+    const wr = await runtimePicker('', '', { ...p.resolved, account_source: p.account ? 'set on this pool' : 'the default account', model_source: p.model ? 'set on this pool' : p.resolved.model_source }, spawnModels(p));
+    spawnRuntime = wr;
+    detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, field('Brief', brief),
       el('div', { class: 'grid2' }, field('Account', wr.account), field('Model', wr.model), field('Ticket to hand over', ticket)), wr.says,
       el('div', { class: 'actions' }, act('Spawn', async () => {
         const r = await tool('worker_spawn', { position: p.slug, brief: brief.value || undefined, ticket: ticket.value.trim() || undefined, model: wr.modelValue || undefined, account: wr.account.value || undefined });
