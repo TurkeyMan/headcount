@@ -6,13 +6,13 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { DATA_DIR, now } from './db.ts';
-import { Harness, HarnessError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
+import { BROADCAST_TYPE, Harness, HarnessError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
 import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import type { Account, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, appendClaude, captureSession, claudeStore, codexItems, compressRecord, dormantRecords, history, recordMark, toClaudeEntries, toCodexItems } from './records.ts';
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
-import { callToolContent, toolsFor } from './tools.ts';
+import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { restartFile } from './host-control.ts';
 import { sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
@@ -90,6 +90,7 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
     + (seats.length > 1 ? ` You also hold: ${seats.filter(p => p.id !== acting?.id).map(p => p.title).join(', ')}.` : '')
     + ` Use \`org_chart\` and \`staff_list\` to see everyone else.`);
   out.push(HOUSE_RULES);
+  out.push('Announcements need no acknowledgement, reply, or follow-up conversation. If an announcement asks you to act, act only within the scope you are authorized to carry out. Use broadcast_notice for short updates that need no reply.');
   if (session.runtime === 'codex') out.push(`## Shell access\n${codexSandboxNotice(sandbox)}`);
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
   if (acting?.kind === 'worker') out.push(session.ticket_id && h.isReviewer(me.id)
@@ -222,6 +223,7 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
 export const QUIET_TYPES = ['ticket.landed'];
 /** Event types that never wake anyone, not even as a batch: they only ride along with a wake-up that happens anyway (T-43 pause notices). */
 export const LAZY_TYPES = ['staff.paused', 'staff.resumed', 'rest.noted'];   // rest.noted (T-56): a record for counts and the waiting card, never news
+const AWARENESS_TYPES = [...QUIET_TYPES, ...LAZY_TYPES, BROADCAST_TYPE];
 
 /** The prompt a session resumes on after a "Pause now" stopped it mid-turn (T-43, C-26). */
 export const PAUSE_RESUME = 'You were paused mid-turn and have now been resumed. Your last turn was stopped part-way, possibly in the middle of a tool call: check the state of anything you were changing, then carry on.';
@@ -357,7 +359,7 @@ export class Host {
     const pending = this.h.db.all<{ staff_id: number; newest: string; urgent: number; loud: number; batch: number }>(
       `SELECT n.staff_id, MAX(n.created_at) AS newest, MAX(n.urgent) AS urgent, SUM(e.type NOT IN (${quiet},${lazy})) AS loud, SUM(e.type IN (${quiet})) AS batch
          FROM notices n JOIN staff s ON s.id=n.staff_id JOIN events e ON e.id=n.event_id
-        WHERE n.delivered_at IS NULL AND n.claimed_session IS NULL AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`);
+        WHERE n.delivered_at IS NULL AND n.claimed_session IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`, BROADCAST_TYPE);
     for (const p of pending) {
       if (!p.loud && p.batch < QUIET_BATCH) continue;
       if (p.newest > cutoff && !p.urgent) continue;              // let a burst settle so it arrives as one batch
@@ -391,6 +393,7 @@ export class Host {
         if (text) this.h.queuePrompt(p.staff_id, text + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
       });
     }
+    this.routeBroadcasts();
     // T-43 "Pause now": stop the running turn; afterTurn requeues it (a host abort, not an error) to carry on when resumed
     for (const { id } of this.h.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status='running' AND pause_now=1`)) {
       const live = this.running.get(id);
@@ -424,6 +427,35 @@ export class Host {
     if (Date.now() >= this.usageDue) {
       this.usageDue = Date.now() + this.opts.usageEveryMs;
       this.track(refreshAccounts(this.h).catch(e => this.opts.log(`[host] usage check failed: ${e}`)));
+    }
+  }
+
+  private routeBroadcasts() {
+    const { db } = this.h;
+    for (const { staff_id } of db.all<{ staff_id: number }>('SELECT DISTINCT staff_id FROM notices WHERE broadcast_pending=1')) {
+      db.tx(() => {
+        const recipient = this.h.staff(staff_id);
+        const live = recipient.kind === 'agent' && recipient.status === 'active' ? this.h.activeSession(staff_id) : undefined;
+        if (live?.status === 'idle' && !live.end_requested) {
+          const notices = db.all<{ id: number; body: string }>(`
+            SELECT n.id, n.body FROM notices n JOIN events e ON e.id=n.event_id
+            WHERE n.staff_id=? AND n.broadcast_pending=1
+              AND (json_extract(e.payload, '$.delivery')='wake_all_idle' OR ?=1 OR EXISTS (
+                SELECT 1 FROM tickets t WHERE t.id=? AND t.status NOT IN ('done','cancelled')
+                  AND (t.assignee_id=? OR t.owner_id=?)
+                  AND t.id IN (SELECT value FROM json_each(e.payload, '$.related_tickets'))))
+            ORDER BY n.id`, staff_id, recipient.broadcast_wake, live.ticket_id, staff_id, staff_id);
+          if (notices.length) {
+            const text = '[Announcements. Do not acknowledge or reply. Carry out requested actions within your authorized scope.]\n'
+              + notices.map(n => `- ${n.body}`).join('\n');
+            this.h.protectBroadcastRecord(live.id, staff_id);
+            this.h.queuePrompt(staff_id, text + this.unreadLine(staff_id));
+            this.acknowledge(notices.map(n => n.id));
+          }
+        }
+        // Resolve once. An inbox-only notice stays unread and cannot wake a later, unrelated turn.
+        db.run('UPDATE notices SET broadcast_pending=0 WHERE staff_id=? AND broadcast_pending=1', staff_id);
+      });
     }
   }
 
@@ -670,8 +702,14 @@ export class Host {
     }
     s = h.session(sessionId);
     const account = s.account_id ? h.account(s.account_id) : null;
-    this.opts.log(`${tag} turn ${s.turns + 1} (${s.runtime ?? 'claude'}${s.model ? ` ${s.model}` : ''}${account ? `, ${account.name}` : ''}) ← ${prompt.split('\n')[0].slice(0, 120)}`);
-    this.transcript(sessionId, `PROMPT ${prompt}`);
+    const hasUnreadBroadcast = h.db.get(
+      'SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.read_at IS NULL AND e.type=? LIMIT 1',
+      me.id, BROADCAST_TYPE);
+    const providerPrompt = hasUnreadBroadcast
+      ? prompt + '\n\n[There are unread announcements in your Inbox. Use inbox(broadcasts_only=true, mark_read=true) to read them. No acknowledgement or reply is expected.]'
+      : prompt;
+    this.opts.log(`${tag} turn ${s.turns + 1} (${s.runtime ?? 'claude'}${s.model ? ` ${s.model}` : ''}${account ? `, ${account.name}` : ''})${s.private_broadcast ? '' : ` ← ${prompt.split('\n')[0].slice(0, 120)}`}`);
+    this.transcript(sessionId, `PROMPT ${providerPrompt}`);
     try {
       const workspace = this.workspaceView(sessionId);
       this.opts.log(`${tag} ${workspace.backend} configured write roots: ${JSON.stringify(workspace.writableDirectories)}`);
@@ -691,7 +729,7 @@ export class Host {
       out = { error: invalidExecution, retryable: false, unanswered: [prompt], unansweredConvs: startConvs };
       initialCarried = true;
     } else try {
-      const turn: Turn = { s, me, prompt, home, account, tag };
+      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag };
       out = aborted ? { error: 'aborted by host' } : await (s.runtime === 'codex' ? this.runCodex(turn) : this.runClaude(turn));
     } catch (e) {
       out = { error: (e as Error).message };
@@ -750,6 +788,7 @@ export class Host {
       s = h.session(sessionId);
       decision = afterTurn(out, s);
       const { kind, status, prompt: next, error } = decision;
+      const publicError = s.private_broadcast ? 'See the private session record for details.' : error;
       const nextConvs = convsFor(decision, s);
       h.db.tx(() => {
         h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
@@ -763,22 +802,25 @@ export class Host {
         this.opts.log(`${tag} paused mid-turn; waits for resume`);
       } else if (kind === 'retry') {
         h.emit({ type: 'session.retried', entity: ['session', sessionId], actor: me.id,
-          summary: `S-${sessionId} (@${me.handle}${s.ticket_id ? `, T-${s.ticket_id}` : ''}) hit an error and is being resumed: ${error}` });
+          summary: `S-${sessionId} (@${me.handle}${s.ticket_id ? `, T-${s.ticket_id}` : ''}) hit an error and is being resumed: ${publicError}` });
         this.transcript(sessionId, `RETRY after error: ${error}`);
-        this.opts.log(`${tag} error, resuming once: ${error}`);
+        this.opts.log(`${tag} error, resuming once: ${publicError}`);
       } else if (kind === 'limited') {
         this.transcript(sessionId, `HELD the account reached its usage limit: ${out.limited?.reason ?? ''}`);
         this.opts.log(`${tag} held: account at its usage limit`);
       } else if (kind === 'fail') {
         h.emit({ type: 'session.failed', entity: ['session', sessionId], actor: me.id, urgent: true, notify: managers,
-          summary: `S-${sessionId} (@${me.handle}${s.ticket_id ? `, T-${s.ticket_id}` : ''}) failed: ${error}` });
-        if (s.ticket_id) h.noteTicket(s.ticket_id, me.id, `Session S-${sessionId} failed: ${error}`.slice(0, 240));
+          summary: `S-${sessionId} (@${me.handle}${s.ticket_id ? `, T-${s.ticket_id}` : ''}) failed: ${publicError}` });
+        if (s.ticket_id) h.noteTicket(s.ticket_id, me.id, `Session S-${sessionId} failed: ${publicError}`.slice(0, 240));
         // what was queued for it (notices, requeued steers) would die with it: a standing seat takes it into a fresh session, as a new notice would
-        if (next && h.seatsOf(me.id).some(x => x.kind === 'standing')) h.queuePrompt(me.id, next, { conversations: nextConvs });
-        this.opts.log(`${tag} FAILED: ${error}`);
+        if (next && h.seatsOf(me.id).some(x => x.kind === 'standing')) h.db.tx(() => {
+          const successor = h.queuePrompt(me.id, next, { conversations: nextConvs });
+          if (s.private_broadcast) h.protectBroadcastRecord(successor, me.id);
+        });
+        this.opts.log(`${tag} FAILED: ${publicError}`);
       } else if (kind === 'finish') {
         this.finish(h.session(sessionId));
-        this.opts.log(`${tag} ended: ${s.summary ?? ''}`);
+        this.opts.log(`${tag} ended${s.private_broadcast ? '' : `: ${s.summary ?? ''}`}`);
       } else if (kind === 'idle') this.opts.log(`${tag} ${status}${cost ? ` ($${cost.toFixed(3)})` : ''}`);
     } catch (e) {
       this.opts.log(`${tag} bookkeeping after the turn failed: ${(e as Error).stack}`);
@@ -807,11 +849,11 @@ export class Host {
       tools: toolsFor(h, me.id).map(t => sdkTool(t.name, t.description, t.shape, async args => {
         try {
           const content = callToolContent(ctx, t.name, args);   // attachment_view returns an image block (T-22)
-          this.transcript(sessionId, `TOOL ${t.name} ${JSON.stringify(args)}`);
+          this.transcript(sessionId, toolLog(t.name, args));
           return { content };
         } catch (e) {
-          if (!(e instanceof HarnessError)) this.opts.log(`${tag} tool ${t.name} crashed: ${(e as Error).stack}`);
-          this.transcript(sessionId, `TOOL ${t.name} ${JSON.stringify(args)} → ERROR ${(e as Error).message}`);
+          if (!(e instanceof HarnessError)) this.opts.log(`${tag} tool ${t.name} crashed${t.name === 'broadcast_notice' ? '' : `: ${(e as Error).stack}`}`);
+          this.transcript(sessionId, toolLog(t.name, args, e));
           return { content: [{ type: 'text' as const, text: (e as Error).message }], isError: true };
         }
       })),
@@ -1060,9 +1102,9 @@ export class Host {
   nudge(force = false) {
     if (!force && Date.now() < this.nudgeDue) return;
     this.nudgeDue = Date.now() + this.opts.nudgeEveryMs;
-    const candidates = this.h.nudgeCandidates(this.opts.nudgeIdleMs, [...QUIET_TYPES, ...LAZY_TYPES]);   // a cheap pre-filter; nudgeStep re-checks
+    const candidates = this.h.nudgeCandidates(this.opts.nudgeIdleMs, AWARENESS_TYPES);   // a cheap pre-filter; nudgeStep re-checks
     if (!candidates.length) return;
-    const w = waitInputs(this.h), awarenessTypes = [...QUIET_TYPES, ...LAZY_TYPES];
+    const w = waitInputs(this.h), awarenessTypes = AWARENESS_TYPES;
     // waiting is checked again inside nudgeStep's transaction, against fresh records: anything written meanwhile holds the nudge off
     const waiting = (me: Staff) => waitingOn(me, 'stopped', waitInputs(this.h)).length > 0;
     for (const x of candidates) {
@@ -1098,7 +1140,7 @@ export class Host {
   private sweep() {
     if (Date.now() < this.sweepDue) return;
     this.sweepDue = Date.now() + 10 * 60_000;
-    for (const s of this.h.sweepable(this.opts.idleSweepMs, [...QUIET_TYPES, ...LAZY_TYPES])) {
+    for (const s of this.h.sweepable(this.opts.idleSweepMs, AWARENESS_TYPES)) {
       if (this.running.has(s.id)) continue;
       const hours = Math.round(this.opts.idleSweepMs / 3_600_000);
       this.finish(s, `${SWEEP_SUMMARY} ${hours}h without work${s.summary ? `. Last summary: ${s.summary}` : ''}`);

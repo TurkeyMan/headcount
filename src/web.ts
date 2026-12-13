@@ -5,13 +5,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR } from './db.ts';
-import { Harness, HarnessError, shortLabel } from './harness.ts';
+import { BROADCAST_TYPE, Harness, HarnessError, shortLabel } from './harness.ts';
 import type { EntityRef, Session, Staff, Ticket } from './harness.ts';
 import { hostState } from './host-control.ts';
 import { buildSystemPrompt } from './host.ts';
 import { callTool } from './tools.ts';
 import { refreshAccounts } from './accounts.ts';
-import { fullHistory, recordSize } from './records.ts';
+import { recordView, recordSize } from './records.ts';
 import { restOf, waitInputs, waitingOn } from './waiting.ts';
 import { modelOptions } from './model-options.ts';
 import type { WaitInputs } from './waiting.ts';
@@ -137,14 +137,16 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
       if (m) entries.push({ at: m[1], kind: m[2], text: m[3] });
       else if (entries.length && line) entries[entries.length - 1].text += '\n' + line;
     }
-    return entries.slice(-tail);
+    return h.canViewBroadcastRecord(meId, h.session(id)) ? entries.slice(-tail) : [];
   }
 
   /** One session as the Session tab shows it; also served alone so the tab can keep it current while open (T-78). */
   const sessionRow = (x: Session) => ({ id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
           selection: (r => r ? JSON.parse(r.payload) : null)(h.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, x.id)),
           cache: cacheView(h.db.get<LedgerTurn>('SELECT at, runtime, model, tokens_in, tokens_out, cache_read, cache_write FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', x.id)), resumable: resumability(x),
-          ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null, summary: x.summary, error: x.error, home: x.status === 'done' && !x.keep_home ? null : x.home_dir,
+          ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null,
+          summary: h.canViewBroadcastRecord(meId, x) ? x.summary : null, error: h.canViewBroadcastRecord(meId, x) ? x.error : null,
+          private_record: !h.canViewBroadcastRecord(meId, x), home: x.status === 'done' && !x.keep_home ? null : x.home_dir,
           switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,
             handover: st.handover ? { model: st.handover.model, account: st.handover.account_id ? h.account(st.handover.account_id).name : null } : null,
             from: st.from_session ? `S-${st.from_session}` : null, to: st.to_session ? `S-${st.to_session}` : null }))(h.switchState(x)),
@@ -153,7 +155,7 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
   const routes: [method: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET', /^\/api\/state$/, () => ({
-      host: hostAlive(), can_restart: h.canManage(h.staff(meId)), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`)!.n,
+      host: hostAlive(), can_restart: h.canManage(h.staff(meId)), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
       staff: (w => h.staffList(true).map(s => staffRow(s, w)))(waitInputs(h)),
@@ -187,7 +189,10 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
     ['GET', /^\/api\/session\/S?-?(\d+)\/log$/, (m, _b, url) => sessionLog(Number(m[1]), Number(url.searchParams.get('tail') ?? 300))],
     // T-7: the full record, as one history across runtimes: [{n, kind, role, name, text}], newest last
     ['GET', /^\/api\/session\/S?-?(\d+)\/record$/, (m, _b, url) => {
-      const all = fullHistory(Number(m[1])), tail = Number(url.searchParams.get('tail') ?? 400);
+      const session = h.session(Number(m[1]));
+      if (!h.canViewBroadcastRecord(meId, session)) return { total: 0, entries: [] };
+      const all = recordView(session.id, meId === session.staff_id), tail = Number(url.searchParams.get('tail') ?? 400);
+      if (!h.canViewBroadcastRecord(meId, h.session(session.id))) return { total: 0, entries: [] };
       return { total: all.length, entries: all.slice(-tail).map((t, i) => ({ n: all.length - Math.min(tail, all.length) + i + 1, kind: t.kind, role: t.role,
         name: t.kind === 'text' ? null : t.name, text: t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output })) };
     }],

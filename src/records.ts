@@ -322,6 +322,14 @@ export function history(sessionId: number, nid: string): Turnlet[] {
 /** The whole record's visible history, every segment in order. */
 export function fullHistory(sessionId: number): Turnlet[] { return segments(sessionId).flatMap(s => history(sessionId, s.nid)); }
 
+/** Hide broadcast arguments already recorded by the runtime before the tool handler can mark its session private. */
+export function recordView(sessionId: number, own: boolean): Turnlet[] {
+  const entries = fullHistory(sessionId);
+  if (own) return entries;
+  return entries.map(entry => entry.kind === 'call' && /(?:^|\.|__)broadcast_notice$/.test(entry.name)
+    ? { ...entry, input: '[Private broadcast]' } : entry);
+}
+
 const RESULT_CAP = 12_000;
 const cap = (s: string, n = RESULT_CAP) => s.length > n ? `${s.slice(0, n)}\n[… ${s.length - n} more characters not carried over]` : s;
 
