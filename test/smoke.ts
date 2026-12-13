@@ -1600,6 +1600,33 @@ ok('runtime outages: durable backoff, preserved input, transactional history and
   assert.equal(h.ticket(ticket).assignee_id, w.id);
   assert.deepEqual(h.db.all('PRAGMA foreign_key_check'), []);
 
+  // Active reports block retirement, both explicit (manager_id) and derived from the positions above (review T-236 r1 #1).
+  const snapshot = (id: number) => JSON.stringify(['staff', 'seats', 'sessions', 'subscriptions', 'notices'].map(table =>
+    h.db.all(`SELECT * FROM ${table} WHERE ${table === 'staff' ? 'id' : 'staff_id'}=? ORDER BY id`, id)));
+  const leadWithReport = (lead: { id: number; handle: string }, blocked: RegExp, reassign: () => void) => {
+    as(lead.handle)('subscribe', { target_type: 'event_type', target: 'ticket.*' });
+    const leadSession = h.queuePrompt(lead.id, 'Lead work');
+    h.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", leadSession);
+    h.takeNotices(lead.id);
+    h.emit({ type: 'staff.paused', entity: ['staff', lead.id], summary: 'lazy', notify: [lead.id] });
+    const before = snapshot(lead.id);
+    throws(() => morgan('staff_retire', { handle: lead.handle }), blocked);
+    assert.equal(snapshot(lead.id), before, 'a refused retirement changes nothing');
+    reassign();
+    assert.deepEqual(JSON.parse(morgan('staff_retire', { handle: lead.handle })), { retired: '@' + lead.handle, closed_session: `S-${leadSession}` });
+  };
+  const explicitLead = h.hire({ handle: 'menu-lead', kind: 'agent', position: 'coder', manager: 'morgan' });
+  const explicitReport = h.hire({ handle: 'menu-report', kind: 'agent', position: 'coder', manager: explicitLead.handle });
+  leadWithReport(explicitLead, /@menu-report reports to @menu-lead\. Give them another manager before/,
+    () => h.db.run('UPDATE staff SET manager_id=? WHERE id=?', h.staff('morgan').id, explicitReport.id));
+  morgan('position_define', { slug: 'menu-lead-pool', title: 'Lead pool', kind: 'worker', reports_to: 'eng-manager' });
+  morgan('position_define', { slug: 'menu-sub-pool', title: 'Sub pool', kind: 'worker', reports_to: 'menu-lead-pool' });
+  const poolLead = h.hire({ handle: 'menu-pool-lead', kind: 'agent', position: 'menu-lead-pool', manager: 'morgan' });
+  const poolReport = h.hire({ handle: 'menu-pool-report', kind: 'agent', position: 'menu-sub-pool' });
+  assert.deepEqual(h.managersOf(h.staff(poolReport.id)).map(s => s.handle), ['menu-pool-lead'], 'report derived through positions');
+  leadWithReport(poolLead, /@menu-pool-report reports to @menu-pool-lead\. Give them another manager or reporting line/,
+    () => morgan('position_define', { slug: 'menu-sub-pool', reports_to: 'eng-manager' }));
+
   // A worker with no session and nothing pending retires without any session change.
   const quiet = h.hire({ handle: 'menu-quiet', kind: 'agent', position: 'coder', manager: 'morgan' });
   assert.deepEqual(JSON.parse(manu('staff_retire', { handle: quiet.handle })), { retired: '@menu-quiet', closed_session: null });

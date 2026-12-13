@@ -2110,8 +2110,9 @@ export class Harness {
       if (request) fail(`@${who.handle} has open request D-${request.id}. Answer or withdraw it before retiring them.`);
       const project = this.db.get<{ slug: string }>('SELECT slug FROM projects WHERE lead_id=?', who.id);
       if (project) fail(`@${who.handle} leads project P:${project.slug}. Give it a new lead before retiring them.`);
-      const report = this.db.get<{ handle: string }>("SELECT handle FROM staff WHERE manager_id=? AND status<>'retired'", who.id);
-      if (report) fail(`@${report.handle} reports to @${who.handle}. Give them another manager before retiring @${who.handle}.`);
+      // The full management graph (explicit manager_id, else occupants of the positions above): retiring them would orphan the report.
+      const report = this.reportsOf(who)[0];
+      if (report) fail(`@${report.handle} reports to @${who.handle}. Give them another manager${report.manager_id ? '' : ' or reporting line'} before retiring @${who.handle}.`);
 
       const sessions = this.db.all<Session>("SELECT * FROM sessions WHERE staff_id=? AND status IN ('idle','queued','running')", who.id);
       for (const session of sessions) {
