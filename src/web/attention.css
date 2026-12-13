@@ -1,0 +1,8 @@
+.attention {padding:12px; max-width:100%; overflow-wrap:anywhere}
+.attention h1 {font-size:18px; margin:0 0 8px}
+.attention h2 {font-size:15px; margin:16px 0 4px}
+.attention p {margin:4px 0; white-space:pre-wrap}
+.attention-row {padding:8px 0; border-bottom:1px solid var(--line,#aaa)}
+.attention button {min-height:32px; max-width:100%; white-space:normal; overflow-wrap:anywhere; margin:4px 8px 4px 0; cursor:pointer}
+.attention button:focus-visible {outline:2px solid var(--accent,#2467ce); outline-offset:2px}
+@media(max-width:759px) {.attention button {min-height:44px} .attention {padding:8px}}
