@@ -17,6 +17,10 @@ import { sharedWorkerWorkdirs } from './worker-workdirs.ts';
 import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
 import type { CodeRef, CodeRefFields } from './code-refs.ts';
 import { awarenessNoticeSql, QUIET_TYPES } from './notices.ts';
+import { recordsFor } from './records.ts';
+import { nativeSegments, nativeTranscriptTargets, removeNativeTargets, removeTreeWithin } from './worker-delete.ts';
+import type { RecordLine } from './records.ts';
+import type { NativeTarget } from './worker-delete.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
@@ -36,9 +40,12 @@ export type Staff = {
   manager_id: number | null; status: 'active' | 'paused' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
   broadcast_wake: number;
   admin_retired_at: string | null;
+  deleted_at: string | null;
   start_error: string | null; start_error_at: string | null;
 };
 export const BROADCAST_TYPE = 'notice.broadcast';
+/** T-237: a deleted worker's tombstone is renamed to this prefix plus its id, and shown as "Deleted worker". */
+export const DELETED_HANDLE_PREFIX = 'deleted-worker-', DELETED_WORKER_NAME = 'Deleted worker';
 export const BROADCAST_DELIVERIES = ['next_turn', 'wake_related_idle', 'wake_all_idle'] as const;
 export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
@@ -690,25 +697,32 @@ export class Harness {
   staff(ref: string | number): Staff {
     const s = typeof ref === 'number'
       ? this.db.get<Staff>('SELECT * FROM staff WHERE id=?', ref)
-      : this.db.get<Staff>('SELECT * FROM staff WHERE handle=?', ref.replace(/^@/, '').toLowerCase());
+      // A deleted worker (T-237) is never resolved by handle: it exists only as the tombstone its id points at.
+      : this.db.get<Staff>('SELECT * FROM staff WHERE handle=? AND deleted_at IS NULL', ref.replace(/^@/, '').toLowerCase());
     return s ?? fail(`No such staff member: ${ref}`);
   }
 
   staffList(includeRetired = false): Staff[] {
-    return this.db.all<Staff>(`SELECT * FROM staff ${includeRetired ? '' : "WHERE status<>'retired'"} ORDER BY id`);   // paused staff are still staff (T-43)
+    return this.db.all<Staff>(`SELECT * FROM staff WHERE deleted_at IS NULL ${includeRetired ? '' : "AND status<>'retired'"} ORDER BY id`);   // paused staff are still staff (T-43)
   }
 
   hire(p: { handle: string; name?: string; kind: 'agent' | 'human'; position?: string; persona?: string; manager?: string; by?: number }): Staff {
     return this.db.tx(() => {
       const handle = p.handle.replace(/^@/, '').toLowerCase();
       if (!/^[a-z0-9][a-z0-9_-]*$/.test(handle)) fail('Handle must be lowercase letters, digits, - or _');
-      if (this.db.get('SELECT 1 FROM staff WHERE handle=?', handle)) fail(`Handle @${handle} is taken`);
+      if (handle.startsWith(DELETED_HANDLE_PREFIX)) fail(`Handles starting with ${DELETED_HANDLE_PREFIX} are reserved for deleted workers`);
+      if (this.handleTaken(handle)) fail(`Handle @${handle} is taken`);
       const id = this.db.insert(`INSERT INTO staff (handle,name,kind,manager_id,persona,created_at) VALUES (?,?,?,?,?,?)`,
         handle, p.name ?? handle, p.kind, p.manager ? this.staff(p.manager).id : null, p.persona ?? null, now());
       if (p.position) this.seat(id, p.position);
       this.emit({ type: 'staff.hired', entity: ['staff', id], actor: p.by, summary: `@${handle} joined${p.position ? ` as ${this.position(p.position).title}` : ''}` });
       return this.staff(id);
     });
+  }
+
+  /** In use by someone, or once used by a deleted worker (T-237): never reissued, so old @handle text never points at someone new. */
+  handleTaken(handle: string): boolean {
+    return !!this.db.get('SELECT 1 FROM staff WHERE handle=? UNION ALL SELECT 1 FROM reserved_handles WHERE handle=?', handle, handle);
   }
 
   retire(staffId: number) {
@@ -1222,7 +1236,7 @@ export class Harness {
       this.db.run('INSERT INTO messages_fts (rowid, body) VALUES (?,?)', id, body);
       this.db.run(`UPDATE conversations SET updated_at=?, status='open' WHERE id=?`, now(), convId);   // posting reopens a concluded conversation
       this.db.run('UPDATE conversation_members SET last_read_id=? WHERE conversation_id=? AND staff_id=?', id, convId, authorId);
-      const mentioned = [...new Set([...body.matchAll(/@([a-z0-9][a-z0-9_-]*)/g)].map(m => this.db.get<{ id: number }>('SELECT id FROM staff WHERE handle=?', m[1])?.id))]
+      const mentioned = [...new Set([...body.matchAll(/@([a-z0-9][a-z0-9_-]*)/g)].map(m => this.db.get<{ id: number }>('SELECT id FROM staff WHERE handle=? AND deleted_at IS NULL', m[1])?.id))]
         .filter((x): x is number => !!x && x !== authorId);
       const members = this.members(convId), dm = c.kind === 'chat' && members.length === 2;
       const author = this.staff(authorId);
@@ -2146,6 +2160,146 @@ export class Harness {
     });
   }
 
+  /**
+   * Delete a retired worker's records (T-237, Manu's D-118; contract C-743 #6451 and C-754). A full purge:
+   * - Removed: their sessions with transcripts (harness record, host log, runtime-native files), homes, seats, notices,
+   *   subscriptions, personal side-context, rest notes, expertise, and session.input events (text typed into their session).
+   * - Kept and re-attributed: everything others rely on (messages, tickets, items, reviews, landings, ledger cost, command
+   *   results, decisions, KB revisions, events) stays on the worker's own staff id, which becomes their tombstone: renamed
+   *   to @deleted-worker-<id>, shown as "Deleted worker", stripped of name, persona and settings. One tombstone per worker
+   *   keeps distinct actors distinct (a closed landing never reads as self-reviewed). Their session-linked rows move to one
+   *   stub session of the tombstone, so cost rollups and foreign keys stay intact.
+   * - The old handle is reserved for good. Stored text that mentions it (message bodies, summaries, titles) is not rewritten.
+   * Only a human may delete, only an administratively retired agent (staff_retire), with the handle typed as confirmation.
+   * Refused, before any write, while they hold open work, a pending landing or review round, or any live session.
+   * One serialized transaction; files are removed after it commits, and anything that could not be removed is reported.
+   */
+  deleteWorker(by: number, handle: string, confirm: string) {
+    const records = recordsFor(this.context);
+    const plan = this.db.tx(() => {
+      const me = this.staff(by), who = this.staff(handle);
+      if (me.kind !== 'human') fail('Only a human can delete a worker.');
+      if (who.kind !== 'agent') fail(`@${who.handle} is a human; only agents can be deleted.`);
+      if (!who.admin_retired_at || who.status !== 'retired') fail(`Retire @${who.handle} first. Only a worker retired from the menu (staff_retire) can be deleted.`);
+      if (confirm.trim().replace(/^@/, '').toLowerCase() !== who.handle) fail(`To confirm, type the handle exactly: ${who.handle}`);
+
+      const blocked = (sql: string, ...args: (string | number)[]) => this.db.get<{ ref: string }>(sql, ...args)?.ref;
+      const id = who.id;
+      const why =
+        blocked('SELECT 1 ref FROM company WHERE owner_id=?', id) ? `@${who.handle} owns the company record.`
+        : (x => x && `@${who.handle} leads project ${x}. Give it a new lead first.`)(blocked("SELECT 'P:'||slug ref FROM projects WHERE lead_id=?", id))
+        || (x => x && `${x} reports to @${who.handle}. Give them another manager first.`)(blocked("SELECT '@'||handle ref FROM staff WHERE manager_id=? AND status<>'retired' AND deleted_at IS NULL", id))
+        || (x => x && `@${who.handle} still holds a seat in ${x}.`)(blocked('SELECT p.slug ref FROM seats s JOIN positions p ON p.id=s.position_id WHERE s.staff_id=? AND (s.until IS NULL OR s.until>?)', id, now()))
+        || (x => x && `@${who.handle} is on open ticket ${x}. Reassign it or close it first.`)(blocked(`SELECT 'T-'||t.id ref FROM tickets t WHERE t.status NOT IN ('done','cancelled')
+            AND (t.assignee_id=? OR t.owner_id=? OR EXISTS (SELECT 1 FROM items i WHERE i.owner_type='ticket' AND i.owner_id=t.id AND i.reviewer_id=? AND i.state='open')) ORDER BY t.id`, id, id, id))
+        || (x => x && `@${who.handle} has open request ${x}. Answer or withdraw it first.`)(blocked("SELECT 'D-'||id ref FROM requests WHERE status='open' AND (asker_id=? OR to_id=?) ORDER BY id", id, id))
+        || (x => x && `@${who.handle} is on landing ${x}, which has not finished. Wait for it to land or be withdrawn.`)(blocked(`SELECT '#'||id ref FROM landings
+            WHERE (requester_id=? OR reviewer_id=?) AND state IN ('queued','checking','publishing','restart_pending','restart_failed','blocked') ORDER BY id`, id, id))
+        || (x => x && `@${who.handle} is on review round ${x}, which is still pending.`)(blocked(`SELECT 'T-'||ticket_id||' round '||round ref FROM review_rounds
+            WHERE (requester_id=? OR reviewer_id=?) AND submitted_at IS NULL AND superseded_at IS NULL ORDER BY ticket_id`, id, id))
+        || (x => x && `${x} of @${who.handle} has not finished. Wait for it to end, then delete.`)(blocked("SELECT 'S-'||id ref FROM sessions WHERE staff_id=? AND status NOT IN ('done','failed') ORDER BY id", id));
+      if (why) fail(why);
+
+      const sessions = this.db.all<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id', id);
+      const ids = sessions.map(s => s.id), list = `(${ids.join(',') || 'NULL'})`;   // integer ids from the table: safe to inline
+      const at = now();
+      // Native transcripts: resolved exactly now (accounts may change later), removed after commit. A runtime id still used by a
+      // session that survives (someone else's) is never touched.
+      // Every segment counts, not only the current one: earlier thread ids, runtime and account switches (from the record's provenance).
+      const native: NativeTarget[] = [];
+      for (const s of sessions) {
+        const current = s.account_id ? this.db.get<Account>('SELECT * FROM accounts WHERE id=?', s.account_id) : undefined;
+        let lines: RecordLine[] | null = null;
+        try { lines = records.readRecord(s.id); } catch (e) {
+          native.push({ session: s.id, runtime: s.runtime ?? 'claude', files: [], dirs: [], unresolved: `S-${s.id}: its record could not be read (${(e as Error).message}); native transcripts beyond its current one are unknown` });
+        }
+        const hasRecord = existsSync(records.recordPath(s.id)) || existsSync(records.compressedPath(s.id));
+        if (!hasRecord && s.sdk_session_id) native.push({ session: s.id, runtime: s.runtime ?? 'claude', files: [], dirs: [],
+          unresolved: `S-${s.id}: has no record, so only its current native transcript is known; earlier segments, if any, were not found` });
+        const { segments: segs, unproven } = nativeSegments(lines ?? [], { runtime: s.runtime, nid: s.sdk_session_id, account: current?.name ?? null });
+        for (const u of unproven) native.push({ session: s.id, runtime: u.runtime, files: [], dirs: [],
+          unresolved: `S-${s.id}: native session ${u.nid} (${u.runtime}) appears in the record without a marker saying which account it ran under; left alone` });
+        for (const seg of segs) {
+          if (this.db.get(`SELECT 1 FROM sessions WHERE sdk_session_id=? AND id NOT IN ${list}`, seg.nid)) {
+            native.push({ session: s.id, runtime: seg.runtime, files: [], dirs: [], unresolved: `S-${s.id}: native session ${seg.nid} is also used by a session that is kept; left alone` });
+            continue;
+          }
+          const a = seg.account === null ? undefined : this.db.get<Account>('SELECT * FROM accounts WHERE name=?', seg.account);
+          if (seg.account !== null && !a) {
+            native.push({ session: s.id, runtime: seg.runtime, files: [], dirs: [], unresolved: `S-${s.id}: native session ${seg.nid} ran under account "${seg.account}", which no longer exists; its transcript location is unknown` });
+            continue;
+          }
+          native.push(nativeTranscriptTargets({ id: s.id, runtime: seg.runtime, sdk_session_id: seg.nid, home_dir: s.home_dir }, a?.kind === 'config_dir' ? a.value : undefined));
+        }
+      }
+
+      // One stub session holds what other records link to: cost (ledger), command results, decisions, vault items, origins.
+      let stub: number | null = null;
+      const linked = ids.length && ['ledger', 'command_results', 'requests', 'vault'].some(t => this.db.get(`SELECT 1 FROM ${t} WHERE session_id IN ${list}`))
+        || ids.length && !!this.db.get(`SELECT 1 FROM tickets WHERE origin_session_id IN ${list}`)
+        || ids.length && !!this.db.get(`SELECT 1 FROM events WHERE entity_type='session' AND entity_id IN ${list} AND type<>'session.input'`);
+      if (linked) {
+        const totals = this.db.get<{ turns: number; cost: number; first: string }>(`SELECT COALESCE(SUM(turns),0) turns, COALESCE(SUM(cost_usd),0) cost, MIN(created_at) first FROM sessions WHERE id IN ${list}`)!;
+        stub = this.db.insert(`INSERT INTO sessions (staff_id,status,turns,cost_usd,keep_home,summary,created_at,updated_at,ended_at) VALUES (?,?,?,?,1,?,?,?,?)`,
+          id, 'done', totals.turns, totals.cost, `Sessions of a deleted worker (${ids.length}); their transcripts were deleted.`, totals.first ?? at, at, at);
+        for (const t of ['ledger', 'command_results', 'requests', 'vault']) this.db.run(`UPDATE ${t} SET session_id=? WHERE session_id IN ${list}`, stub);
+        this.db.run(`UPDATE tickets SET origin_session_id=? WHERE origin_session_id IN ${list}`, stub);
+        // Their session events stay as history on the stub, minus what could quote a prompt (summaries of failures and handovers, payloads).
+        this.db.run(`UPDATE events SET entity_id=?, summary='A deleted worker''s session: '||type, payload='{}' WHERE entity_type='session' AND entity_id IN ${list} AND type<>'session.input'`, stub);
+      }
+      // What a person typed into their session is transcript content: gone, with its notices.
+      const typed = this.db.all<{ id: number }>(`SELECT id FROM events WHERE entity_type='session' AND entity_id IN ${list} AND type='session.input'`).map(e => e.id);
+      if (typed.length) { this.db.run(`DELETE FROM notices WHERE event_id IN (${typed.join(',')})`); this.db.run(`DELETE FROM events WHERE id IN (${typed.join(',')})`); }
+
+      const count = (sql: string, ...args: (string | number)[]) => this.db.run(sql, ...args).changes;
+      const removed = {
+        sessions: ids.length,
+        notices: count(`DELETE FROM notices WHERE staff_id=? OR claimed_session IN ${list}`, id),
+        subscriptions: count('DELETE FROM subscriptions WHERE staff_id=?', id),
+        context: count("DELETE FROM context WHERE owner_type='staff' AND owner_id=?", id),
+        rest_notes: count(`DELETE FROM rest_notes WHERE staff_id=? OR session_id IN ${list}`, id),
+        seats: count('DELETE FROM seats WHERE staff_id=?', id),
+        expertise: count("DELETE FROM taggings WHERE entity_type='staff' AND entity_id=?", id),
+      };
+      // Retired workers who reported to them fall back to their position's line rather than to a tombstone.
+      this.db.run("UPDATE staff SET manager_id=NULL WHERE manager_id=? AND id<>?", id, id);
+      this.db.run(`DELETE FROM sessions WHERE id IN ${list}`);
+      const tombstone = DELETED_HANDLE_PREFIX + id;
+      this.db.run('INSERT INTO reserved_handles (handle,staff_id,reserved_at) VALUES (?,?,?)', who.handle, id, at);
+      this.db.run(`UPDATE staff SET handle=?, name=?, name_custom=1, persona=NULL, model=NULL, account_id=NULL, manager_id=NULL, broadcast_wake=0, start_error=NULL, start_error_at=NULL, deleted_at=? WHERE id=?`,
+        tombstone, DELETED_WORKER_NAME, at, id);
+      // Quiet audit: who did it and how much went, no content (C-754 #6501).
+      this.emit({ type: 'staff.deleted', entity: ['staff', id], actor: by,
+        summary: `@${me.handle} deleted the records of retired worker @${who.handle} (now @${tombstone}): ${ids.length} session${ids.length === 1 ? '' : 's'} and their transcripts.`,
+        payload: { ...removed, stub_session: stub } });
+      return { id, handle: who.handle, tombstone, stub, sessions, native, removed };
+    });
+
+    // After commit: files cannot roll back, so a failure here is reported, never undone. Homes only inside the homes folder.
+    let files = 0; const failed: string[] = [], unresolved: string[] = [];
+    const attempt = (what: string, fn: () => boolean | void) => { try { if (fn() !== false) files++; } catch (e) { failed.push(`${what}: ${(e as Error).message}`); } };
+    for (const s of plan.sessions) {
+      records.forgetRecord(s.id);
+      for (const f of [records.recordPath(s.id), records.compressedPath(s.id), join(this.context.logsDir, `S-${s.id}.log`)])
+        if (existsSync(f)) attempt(f, () => rmSync(f, { force: true }));
+      const home = s.home_dir;
+      if (home) attempt(home, () => removeTreeWithin(home, this.context.homesDir));
+    }
+    for (const t of plan.native) {
+      if (t.unresolved) unresolved.push(t.unresolved);
+      const r = removeNativeTargets(t); files += r.removed; failed.push(...r.failed);
+    }
+    // What is left on disk is retained where an operator can find it (paths only, no content), not just shown once.
+    if (failed.length || unresolved.length)
+      this.emit({ type: 'staff.delete_incomplete', entity: ['staff', plan.id], actor: by,
+        summary: `Deleting the records of @${plan.handle} left ${failed.length} file${failed.length === 1 ? '' : 's'} in place and ${unresolved.length} native transcript${unresolved.length === 1 ? '' : 's'} unresolved. Remove them by hand after checking each path; deleting again is not possible.`,
+        payload: { files_failed: failed, native_unresolved: unresolved } });
+    return { deleted: '@' + plan.handle, now_shown_as: DELETED_WORKER_NAME, tombstone: '@' + plan.tombstone, sessions_deleted: plan.sessions.length,
+      stub_session: plan.stub ? `S-${plan.stub}` : null, removed: plan.removed, files_removed: files,
+      ...(failed.length ? { files_failed: failed } : {}), ...(unresolved.length ? { native_unresolved: unresolved } : {}),
+      ...(failed.length || unresolved.length ? { recovery: 'The records are deleted; deleting again is not possible. Check each listed path and remove it by hand if it belongs to this worker (a link: remove the link itself, never its target). The list is kept in the staff.delete_incomplete event.' } : {}) };
+  }
+
   /** Queue a prompt for an agent: continues their live session if there is one, else starts a new one. */
   /** conversations: those whose notices are in this prompt, so the turn that answers it is charged to them (T-41). */
   queuePrompt(staffId: number, prompt: string, opts: { ticket_id?: number; position?: string; conversations?: number[] } = {}): number {
@@ -2455,7 +2609,7 @@ export class Harness {
 
   /** A free handle and display name for a new worker in a pool: named for its ticket (@coder-t20, then @coder-t20-2), else numbered. Existing staff are never renamed. */
   private workerName(pos: Position, ticketId?: number): { handle: string; name: string } {
-    const taken = (h: string) => !!this.db.get('SELECT 1 FROM staff WHERE handle=?', h);
+    const taken = (h: string) => this.handleTaken(h);
     if (ticketId) {
       const title = shortLabel(this.ticket(ticketId)), base = `${pos.slug}-t${ticketId}`;
       let k = 1;
@@ -2809,7 +2963,7 @@ export class Harness {
   /** A plain agent's mention is recorded but must not accidentally start a paid session. */
   retiredMentionWarning(body: string): string {
     const handles = [...new Set([...body.matchAll(/@([a-z0-9][a-z0-9_-]*)/g)].map(m => m[1]))]
-      .filter(handle => this.db.get<Staff>('SELECT * FROM staff WHERE handle=?', handle)?.status === 'retired');
+      .filter(handle => this.db.get<Staff>('SELECT * FROM staff WHERE handle=? AND deleted_at IS NULL', handle)?.status === 'retired');
     return handles.map(handle => `@${handle} is retired; ask a manager to reassign or revive.`).join(' ');
   }
 
@@ -2861,7 +3015,7 @@ export class Harness {
   graveyard(limit = 200) {
     const gone = this.db.all<Staff & { ended: string | null }>(
       `SELECT s.*, (SELECT MAX(COALESCE(x.ended_at, x.updated_at)) FROM sessions x WHERE x.staff_id=s.id) ended FROM staff s
-        WHERE s.status='retired' AND s.kind='agent' ORDER BY ended IS NULL, ended DESC, s.id DESC LIMIT ?`, limit);
+        WHERE s.status='retired' AND s.kind='agent' AND s.deleted_at IS NULL ORDER BY ended IS NULL, ended DESC, s.id DESC LIMIT ?`, limit);
     const brief = (id: number) => { const t = this.db.get<Ticket>('SELECT * FROM tickets WHERE id=?', id); return t ? { ref: `T-${t.id}`, title: t.title, short: shortLabel(t), status: t.status } : null; };
     return gone.map(s => {
       const role = this.db.get<{ title: string; slug: string }>(`SELECT p.title, p.slug FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=? ORDER BY st.id DESC LIMIT 1`, s.id);

@@ -26,4 +26,5 @@ jobs:
       - run: npm exec -- playwright install --with-deps chromium
       - run: node --disable-warning=ExperimentalWarning test/browser/web-boot.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/web-companies.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/worker-delete.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/start-failure.ts
