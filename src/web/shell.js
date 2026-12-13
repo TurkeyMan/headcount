@@ -49,12 +49,13 @@ export function createShell({ root, onNavigate = () => {} }) {
     ['stoppages', 'Stopped', 'Stoppages'], ['projects','Projects','Projects'],
   ];
   const links = new Map(), sidebars = new Map(), routes = new Map();
-  const sidebarKey = view => ['accounts','roles'].includes(view) ? 'settings' : view;
+  const sidebarKey = view => ['accounts','roles','company'].includes(view) ? 'settings' : view;
   const configuration = make('div', 'server-configuration');
   const categories = make('nav', 'configuration-categories'); categories.setAttribute('aria-label', 'Server configuration');
   const categoryLinks = new Map();
-  for (const [view, label] of [['settings', 'Settings'], ['accounts', 'Accounts'], ['roles','Roles']]) {
+  for (const [view, label] of [['settings', 'Settings'], ['accounts', 'Accounts'], ['roles','Roles'], ['company','Company']]) {
     const link = make('a', 'configuration-category', label); link.href = '#/' + view;
+    if(view==='company')link.hidden=true;
     categories.append(link); categoryLinks.set(view, link);
   }
   const accountList = make('div', 'configuration-accounts'); accountList.hidden = true;
@@ -140,7 +141,7 @@ export function createShell({ root, onNavigate = () => {} }) {
     { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'inert', 'aria-hidden'] });
   return {
     sidebarHost, companyHost, projectHost, paneHost, viewHost, identity,
-    setViewAvailable(view,available){const entry=links.get(view);if(entry)entry.link.hidden=!available;},
+    setViewAvailable(view,available){const entry=links.get(view);if(entry)entry.link.hidden=!available;if(view==='company')categoryLinks.get(view).hidden=!available;},
     setConfigurationAccounts(node) {
       if (!disposed) accountList.replaceChildren(node);
     },

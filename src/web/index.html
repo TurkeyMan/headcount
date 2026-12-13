@@ -661,6 +661,17 @@ const shell = createShell({ root: document.body, onNavigate: ({destination}) => 
   if (messageWorkspace && location.hash===destination) route(); else location.hash=destination;
 } });
 let messageWorkspace,companyBinding,managementApplication,managementOutcomeHost;
+let companySettingsView;
+async function viewCompany() {
+  if(!COMPANY||!companyNames.has(COMPANY)||companyBinding)throw Error('Company settings unavailable');
+  const epoch=contextEpoch,sequence=routeEpoch;
+  const current=()=>epoch===contextEpoch&&sequence===routeEpoch&&injectedContext===undefined&&!companyBinding;
+  const host=el('section');main.replaceChildren(host);
+  const {mountCompanySettings}=await import('/assets/company-guidance.js');
+  if(!current())return;
+  companySettingsView=mountCompanySettings({host,company:Object.freeze({id:COMPANY,name:companyNames.get(COMPANY)}),
+    read:()=>api('company-guidance'),write:args=>tool('startup_guidance_set',args),isCurrent:current});
+}
 let memberPresentation;
 let workerActivityFraction=.44;
 /** T-222: the open agent page's "cannot start" banner. Always mounted (hidden when there is no failure) so each state poll can
@@ -758,6 +769,7 @@ function configureAttentionIndex(options) {
 function setInjectedContext(next) {
   if(next!=null&&(typeof next.id!=='string'||!next.id))throw new Error('Valid explicit company required');
   invalidateKb();invalidateTicketFilters();
+  if(typeof companySettingsView!=='undefined'){companySettingsView?.dispose();companySettingsView=null;}
   memberPresentation?.dispose();memberPresentation=null;
   document.body.classList.remove('member-landing');
   injectedContext=null;contextEpoch++;routeEpoch++;contextReadAbort.abort();contextReadAbort=new AbortController();clearInterval(viewTimer);
@@ -947,7 +959,7 @@ function renderSide() {
     return;
   }
   shell.identity.textContent = '@' + S.me;
-  shell.update({ view: section==='create-role'?'roles':section || 'team', title: {team:'Messages',conversations:'Messages',kb:'Find',decisions:'Attention',settings:'Settings',projects:'Projects','create-role':'Create role'}[section] || section,
+  shell.update({ view: section==='create-role'?'roles':section || 'team', title: {team:'Messages',conversations:'Messages',kb:'Find',decisions:'Attention',settings:'Settings',projects:'Projects',company:'Company configuration','create-role':'Create role'}[section] || section,
     destination: location.hash, attentionCount: injectedContext!==undefined ? attentionCounts.requests : S.decisions.length, unreadCount: injectedContext!==undefined ? null : S.unread, unreadAlerts: injectedContext!==undefined ? attentionCounts.unreadAlerts : S.unread });
   hoststate.replaceChildren(S.host==null?el('div',{class:'muted'},'Host state unavailable.'):S.host === false ? el('div', {class:'offline'}, el('strong',{},'Agents are not running. '),'Messages are recorded; waiting for the host.') : '');
   if (injectedContext===undefined && S.host && S.can_restart) {
@@ -1435,6 +1447,7 @@ async function refresh() { if(injectedContext===null)return;const state=await ap
 
 async function route() {
   const epoch=contextEpoch,sequence=++routeEpoch;
+  if(typeof companySettingsView!=='undefined'){companySettingsView?.dispose();companySettingsView=null;}
   for(const dialog of document.querySelectorAll('dialog.pr-chooser[open]'))dialog.close();
   invalidateKb();invalidateTicketFilters();
   const kbRenderEpoch=kbEpoch;
@@ -1487,6 +1500,7 @@ async function route() {
     else if (section === 'tickets') await viewTickets(id);
     else if (section === 'kb') await viewKb(id);
     else if (section === 'roles') await viewRoles(id, tab);
+    else if (section === 'company') await viewCompany();
     else if (section === 'inbox') await viewInbox();
     else if (section === 'accounts') await viewAccounts(id, epoch, sequence);
     else if (section === 'settings') await viewSettings(epoch, sequence);
@@ -2765,6 +2779,7 @@ async function startCompanies() {
   } }, registry.map(c => el('option', { value: c.id, selected: c.id === COMPANY }, c.name)));
   shell.companyHost.replaceChildren(el('label', {}, 'Company ', select));
   document.title = `${companyNames.get(COMPANY) || COMPANY} · Headcount`;
+  if(registry.some(company=>company.id===COMPANY))shell.setViewAvailable('company',true);
   return true;
 }
 unknownHost = el('section', { class: 'write-unknowns', 'aria-live': 'polite' });
