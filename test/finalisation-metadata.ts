@@ -123,7 +123,7 @@ if (process.argv[2] === '--metadata-mcp') {
       const body = JSON.parse(r.canonical_json); r.request_key = body.request_key = 'raw-' + Math.random().toString(16).slice(2);
       mutate(r, body); r.canonical_json = canonicalJson(body); r.hash = hashValue(kind, body);
       if (badHash) r.hash = '0'.repeat(64);
-      r.metadata_event_id = h.emit({ type: `finalisation.metadata.${kind}`, entity: ['ticket', tid], actor: coder, summary: 'Fixture raw write',
+      r.metadata_event_id = h.emit({ type: `finalisation.metadata.${kind}`, entity: ['ticket', r.ticket_id], actor: r.recorded_by, summary: 'Fixture raw write',
         payload: { company: r.company_id, hash: r.hash, request_key: r.request_key } });
       r.recorded_at = h.db.get<any>('SELECT created_at FROM events WHERE id=?', r.metadata_event_id)!.created_at;
       const keys = Object.keys(r); h.db.run(`INSERT INTO ${table}(${keys.join(',')}) VALUES(${keys.map(() => '?').join(',')})`, ...Object.values(r) as any[]);
@@ -152,7 +152,25 @@ if (process.argv[2] === '--metadata-mcp') {
   const ba = recordFinalisationArtifact(hb, hb.staff('coder').id, bt, declaration);
   assert.equal(ba.id, a.id); assert.notEqual(ba.hash, a.hash);
   assert.throws(() => recordFinalisationArtifact(hb, hb.staff('coder').id, bt, { ...declaration, request_key: 'cross-company-token', predecessor: aToken(a) }), /CAS/);
+  const stamp = new Date().toISOString();
+  const vaultEvidence = (owner: Harness, id: number, ticket: number | null) => owner.db.run(
+    'INSERT INTO vault(id,title,rel_path,staff_id,ticket_id,created_at) VALUES(?,?,?,?,?,?)', id, 'Metadata evidence fixture', 'not-an-archive', boss, ticket, stamp);
+  const sessionEvidence = (owner: Harness, id: number, ticket: number | null) => owner.db.run(
+    "INSERT INTO sessions(id,staff_id,status,ticket_id,created_at,updated_at) VALUES(?,?,'done',?,?,?)", id, coder, ticket, stamp, stamp);
+  vaultEvidence(h, 900001, tid); sessionEvidence(h, 900001, tid);
+  vaultEvidence(h, 900002, other); sessionEvidence(h, 900002, other);
+  vaultEvidence(hb, 900003, bt); sessionEvidence(hb, 900003, bt);
+  call('finalisation_artifact_record', { ...declaration, request_key: 'existing-own-evidence', evidence_refs: ['V-900001','S-900001'] });
+  for (const evidence of ['V-999999','S-999999','V-900002','S-900002','V-900003','S-900003','metadata-B:V-900003','metadata-B:S-900003']) {
+    for (const [name, input] of [['finalisation_artifact_record', declaration], ['finalisation_plan_record', planInput], ['finalisation_observation_record', observation]] as const)
+      deny(() => call(name, { ...input, request_key: 'bad-evidence-' + Math.random().toString(16).slice(2), evidence_refs: [evidence] }));
+  }
+  // Same numeric ID is interpreted solely within the owning company, never by
+  // looking up a coincidentally equal foreign-company record.
+  assert.throws(() => recordFinalisationArtifact(hb, hb.staff('coder').id, bt,
+    { ...declaration, request_key: 'foreign-company-evidence', evidence_refs: ['V-900001','S-900001'] }), /owning company/);
   hb.db.raw.close();
+  ok('existing owning-company evidence only; missing, foreign-company and cross-ticket vault/session pointers reject');
 
   async function race(ticket: number, tool: string, inputs: object[]) {
     const children = inputs.map(input => spawn(process.execPath, ['--disable-warning=ExperimentalWarning', import.meta.filename, '--metadata-worker', context.home, String(coder), String(ticket), tool, JSON.stringify(input)],
@@ -172,8 +190,30 @@ if (process.argv[2] === '--metadata-mcp') {
   const pp = call('finalisation_plan_record', { ...planInput, request_key: 'fresh-for-attempt-race', predecessor: token(p3), artifacts: [aToken(ar)], units: [uToken(completed)], code_refs: [{ id: ref2.id, version: ref2.version }] });
   const so = { ...observation, plan: token(pp), artifact: aToken(ar) };
   const sw = await race(tid, 'finalisation_observation_record', [{ ...so, request_key: 'race-attempt-1' }, { ...so, request_key: 'race-attempt-2' }]);
-  deny(() => rawInsert('step', sw, (r, b) => { r.attempt_no = b.payload.attempt_no = 2; r.classification = b.payload.classification = 'succeeded'; }));
-  deny(() => rawInsert('plan', pp, (r, b) => { r.prior_plan_id = b.payload.prior_plan_id = pp.id; b.payload.artifacts[0].version++; }));
+  // Each base mutation is independently accepted by the intact database. Roll
+  // back its successful insertion, then change just the invariant under test.
+  const control = (kind: 'artifact' | 'plan' | 'step', original: any, prepare: (r: any, b: any) => void) => {
+    deny(() => h.db.tx(() => { rawInsert(kind, original, prepare); throw Error('Accepted control rolled back'); }), /Accepted control rolled back/);
+  };
+  const nextArtifact = (r: any, b: any) => {
+    r.predecessor_id = b.payload.predecessor_id = ar.id; r.series_root_id = b.payload.series_root_id = ar.series_root_id ?? ar.id;
+    r.version = b.payload.version = ar.version + 1;
+  };
+  control('artifact', ar, nextArtifact);
+  deny(() => rawInsert('artifact', ar, (r,b) => { nextArtifact(r,b); r.predecessor_id = b.payload.predecessor_id = alienArtifact.id; }), /Artifact CAS/);
+  deny(() => rawInsert('artifact', ar, (r,b) => { nextArtifact(r,b); r.version = b.payload.version = ar.version + 2; }), /Artifact CAS/);
+  deny(() => rawInsert('artifact', ar, (r,b) => { nextArtifact(r,b); r.ticket_id = b.ticket = other; }), /Artifact CAS/);
+  const nextPlan = (r: any, b: any) => { r.prior_plan_id = b.payload.prior_plan_id = pp.id; };
+  control('plan', pp, nextPlan);
+  deny(() => rawInsert('plan', pp, (r,b) => { nextPlan(r,b); r.prior_plan_id = b.payload.prior_plan_id = p.id; }), /Plan CAS/);
+  const otherTicketLeaf = h.db.get<any>('SELECT p.id FROM finalisation_plans p WHERE p.ticket_id=? AND NOT EXISTS(SELECT 1 FROM finalisation_plans c WHERE c.prior_plan_id=p.id)', raceTicket)!;
+  deny(() => rawInsert('plan', pp, (r,b) => { nextPlan(r,b); r.prior_plan_id = b.payload.prior_plan_id = otherTicketLeaf.id; }), /Plan CAS/);
+  const nextStep = (r: any, b: any) => { r.attempt_no = b.payload.attempt_no = sw.attempt_no + 1; };
+  control('step', sw, nextStep);
+  deny(() => rawInsert('step', sw, (r,b) => { nextStep(r,b); r.artifact_version_id = b.payload.artifact_version_id = alienArtifact.id; b.payload.artifact_hash = alienArtifact.hash; r.attempt_no = b.payload.attempt_no = 1; }), /inconsistent metadata/);
+  deny(() => rawInsert('step', sw, (r,b) => { nextStep(r,b); r.ticket_id = b.ticket = other; }), /inconsistent metadata/);
+  deny(() => rawInsert('step', sw, (r,b) => { nextStep(r,b); r.attempt_no = b.payload.attempt_no = sw.attempt_no + 2; }), /attempt conflict/);
+  ok('intact raw SQL controls isolate wrong parent/version/ticket, plan-artifact nonmembership and attempt guards');
   ok('two-process root/replacement/artifact/attempt CAS races have exactly one winner');
 
   const sideEffect = () => { throw Error('Forbidden side-effect path invoked'); };
@@ -191,18 +231,45 @@ if (process.argv[2] === '--metadata-mcp') {
   }
   ok('metadata records do not touch declared paths, processes, network or removal primitives');
 
-  const cli = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning','src/cli.ts','--as','coder','finalisation_artifact_record', `ticket=T-${tid}`,
-    `input=${JSON.stringify({ ...declaration, request_key: 'cli-record' })}`], { encoding: 'utf8', env: { ...process.env, HARNESS_HOME: context.home, HARNESS_COMPANY: context.id } });
-  assert.equal(cli.status, 0, cli.stderr); assert.equal(JSON.parse(cli.stdout).execution_authority, 'none');
-  const cliDeny = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning','src/cli.ts','--as','coder','finalisation_artifact_record', `ticket=T-${tid}`,
-    `input=${JSON.stringify({ ...declaration, request_key: 'cli-forge' })}`, 'finalised=true'], { encoding: 'utf8', env: { ...process.env, HARNESS_HOME: context.home, HARNESS_COMPANY: context.id } });
-  assert.notEqual(cliDeny.status, 0);
+  type Reply = { ok: boolean; value?: any; error?: string };
+  async function boundary(label: string, invoke: (name: string, body: Record<string, any>) => Promise<Reply>) {
+    const ticket = h.createTicket({ by: boss, assignee: 'coder', title: `${label} transport fixture` });
+    const artifactInput = { ...declaration, request_key: label + '-artifact', evidence_refs: [] };
+    const artifact = await invoke('finalisation_artifact_record', { ticket, input: artifactInput });
+    assert.equal(artifact.ok, true, artifact.error); assert.equal(artifact.value.execution_authority, 'none');
+    const plan = { ...racePlan, request_key: label + '-plan', artifacts: [aToken(artifact.value)] };
+    const proposed = await invoke('finalisation_plan_record', { ticket, input: plan });
+    assert.equal(proposed.ok, true, proposed.error); assert.equal(proposed.value.execution_authority, 'none');
+    const observed = { ...observation, request_key: label + '-observation', plan: token(proposed.value), artifact: aToken(artifact.value), evidence_refs: [] };
+    const recorded = await invoke('finalisation_observation_record', { ticket, input: observed });
+    assert.equal(recorded.ok, true, recorded.error); assert.equal(recorded.value.classification, 'simulated');
+    for (const [name, input] of [['finalisation_artifact_record', artifactInput], ['finalisation_plan_record', plan], ['finalisation_observation_record', observed]] as const) {
+      for (const field of ['approved_by','execution_enabled','grant','intent','succeeded','finalised','company_id','recorded_by']) {
+        for (const nested of [false, true]) {
+          const before = counts();
+          const reply = await invoke(name, nested ? { ticket, input: { ...input, [field]: true } } : { ticket, input, [field]: true });
+          assert.equal(reply.ok, false, `${label}/${name}/${field}/${nested}`);
+          assert.match(reply.error ?? '', /Bad arguments|unrecognized key|input validation/i);
+          assert.deepEqual(counts(), before, `${label}/${name} failed write must be atomic`);
+        }
+      }
+    }
+    ok(`${label}: artifact/plan/observation succeed; all outer/nested authority/provenance fields reject without writes`);
+  }
+  await boundary('CLI', async (name, body) => {
+    const cli = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning','src/cli.ts','--as','coder',name,
+      ...Object.entries(body).map(([k,v]) => `${k}=${JSON.stringify(v)}`)],
+      { encoding: 'utf8', env: { ...process.env, HARNESS_HOME: context.home, HARNESS_COMPANY: context.id } });
+    return cli.status === 0 ? { ok: true, value: JSON.parse(cli.stdout) } : { ok: false, error: cli.stderr };
+  });
   const probe = createServer(); probe.listen(0,'127.0.0.1'); await once(probe,'listening'); const port = (probe.address() as { port: number }).port; await new Promise<void>(r => probe.close(() => r()));
   const web = startWeb(h, { me: 'coder', port });
   try {
-    const post = (body: object) => fetch(web.url + '/api/tool/finalisation_artifact_record', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    assert.equal((await post({ ticket: tid, input: { ...declaration, request_key: 'http-record' } })).status, 200);
-    const before = counts(); assert.equal((await post({ ticket: tid, input: declaration, finalised: true })).status, 400); assert.deepEqual(counts(), before);
+    await boundary('HTTP', async (name, body) => {
+      const response = await fetch(web.url + '/api/tool/' + name, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const text = await response.text();
+      return response.ok ? { ok: true, value: JSON.parse(text).result } : { ok: false, error: text };
+    });
   } finally { web.close(); }
   const client = new Client({ name: 'metadata-regression', version: '1' });
   const transport = new StdioClientTransport({ command: process.execPath,
@@ -210,12 +277,13 @@ if (process.argv[2] === '--metadata-mcp') {
   try {
     await client.connect(transport);
     const tools = await client.listTools();
-    assert.equal(tools.tools.find(t => t.name === 'finalisation_artifact_record')!.inputSchema.additionalProperties, false);
-    const result = await client.callTool({ name: 'finalisation_artifact_record', arguments: { ticket: tid, input: { ...declaration, request_key: 'mcp-record' } } });
-    assert.notEqual(result.isError, true);
-    const before = counts();
-    const forged = await client.callTool({ name: 'finalisation_artifact_record', arguments: { ticket: tid, input: { ...declaration, request_key: 'mcp-forged' }, finalised: true } });
-    assert.equal(forged.isError, true); assert.deepEqual(counts(), before);
+    for (const name of ['finalisation_artifact_record','finalisation_plan_record','finalisation_observation_record'])
+      assert.equal(tools.tools.find(t => t.name === name)!.inputSchema.additionalProperties, false);
+    await boundary('MCP', async (name, body) => {
+      const result = await client.callTool({ name, arguments: body });
+      const text = (result.content as { type: string; text?: string }[]).filter(c => c.type === 'text').map(c => c.text).join('\n');
+      return result.isError ? { ok: false, error: text } : { ok: true, value: JSON.parse(text) };
+    });
   } finally { await client.close(); }
   ok('normal CLI, HTTP and actual stdio MCP preserve strict identity-bound metadata semantics');
   assert.equal(existsSync(declaredPath), false);

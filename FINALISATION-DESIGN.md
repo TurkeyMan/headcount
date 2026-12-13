@@ -85,6 +85,9 @@ T-202 round 2 / V-690 defines the separately reviewed metadata contract.
 the ordinary CLI, MCP and HTTP tool entry points. Writes require the ticket's
 active assignee, owner or manager; operator assertions additionally require a
 manager. Unknown input fields are rejected, including at the outer tool boundary.
+Vault and session evidence must exist in the owning company database, and their
+ticket association must match when present. Unresolved or foreign-company claims
+are rejected rather than retained as validated internal evidence pointers.
 
 Artifacts are declarations, operator metadata assertions or withdrawals. Plans
 freeze nominated review rows, exact artifact versions and the entire current

@@ -19,9 +19,12 @@ function refs(h: Harness, ticket: number, values: string[]): string[] {
   return [...new Set(values.map(ref => {
     const [kind, id] = h.resolveRef(ref);
     if (kind === 'ticket' && id !== ticket) fail('Cross-ticket evidence reference.');
-    if (kind === 'vault') {
-      const v = h.db.get<{ ticket_id: number | null }>('SELECT ticket_id FROM vault WHERE id=?', id);
-      if (v?.ticket_id != null && v.ticket_id !== ticket) fail('Cross-ticket vault evidence.');
+    if (kind === 'vault' || kind === 'session') {
+      // Numeric V/S pointers are not existence-checked by Harness.resolveRef.
+      // Query only this Harness's owning-company database, never another home.
+      const target = h.db.get<{ ticket_id: number | null }>(`SELECT ticket_id FROM ${kind === 'vault' ? 'vault' : 'sessions'} WHERE id=?`, id)
+        ?? fail(`Missing ${kind} evidence in the owning company.`);
+      if (target.ticket_id != null && target.ticket_id !== ticket) fail(`Cross-ticket ${kind} evidence.`);
     }
     return h.refString([kind, id]);
   }))].sort();
