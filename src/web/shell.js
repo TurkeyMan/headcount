@@ -1,0 +1,123 @@
+/** Presentation only. Renderers own requests, drafts and company authorization. */
+export function createShell({ root, onNavigate = () => {} }) {
+  const make = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  };
+  const app = make('div', 'client-shell'); app.id = 'app-shell';
+  const rail = make('nav', 'client-rail'); rail.setAttribute('aria-label', 'Application');
+  const brand = make('span', 'client-brand', 'h.'); brand.title = 'Harness'; rail.append(brand);
+  const companyHost = make('div', 'company-slot'); companyHost.id = 'company-slot';
+  const projectHost = make('div', 'project-slot'); projectHost.id = 'project-slot';
+  const sidebar = make('aside', 'client-sidebar'); sidebar.id = 'side';
+  sidebar.setAttribute('aria-label', 'Context');
+  const sideHead = make('div', 'sidebar-heading');
+  const sideTitle = make('strong', '', 'Team');
+  const close = make('button', 'drawer-close', 'Close'); close.type = 'button';
+  close.setAttribute('aria-label', 'Close sidebar');
+  sideHead.append(sideTitle, close);
+  const sidebarHost = make('div', 'context-host'); sidebarHost.id = 'context-sidebar';
+  sidebar.append(companyHost, projectHost, sideHead, sidebarHost);
+  const work = make('section', 'client-work');
+  const toolbar = make('header', 'client-toolbar');
+  const toggle = make('button', 'drawer-toggle', 'Team'); toggle.type = 'button';
+  toggle.setAttribute('aria-controls', 'side'); toggle.setAttribute('aria-expanded', 'false');
+  const titleNode = make('strong', 'client-title', 'Messages');
+  const identity = make('span', 'client-identity');
+  toolbar.append(toggle, titleNode, identity);
+  const paneHost = make('div', 'message-pane-host'); paneHost.id = 'message-pane-host'; paneHost.hidden = true;
+  const viewHost = make('div', 'client-view'); viewHost.id = 'view-host';
+  work.append(toolbar, paneHost, viewHost);
+  const backdrop = make('button', 'drawer-backdrop'); backdrop.type = 'button';
+  backdrop.tabIndex = -1; backdrop.setAttribute('aria-label', 'Close sidebar');
+  app.append(rail, sidebar, work, backdrop); root.append(app);
+  const entries = [
+    ['team', 'People', 'Messages'], ['conversations', 'Chats', 'Conversations'],
+    ['decisions', 'Attention', 'Attention'], ['tickets', 'Tickets', 'Tickets'], ['kb', 'Find', 'Find'],
+    ['inbox', 'Inbox', 'Inbox'], ['roles', 'Roles', 'Roles'], ['accounts', 'Accounts', 'Accounts'],
+    ['stoppages', 'Stopped', 'Stoppages'], ['projects','Projects','Projects'],
+  ];
+  const links = new Map(), sidebars = new Map(), routes = new Map();
+  for (const [view, label, title] of entries) {
+    const link = make('a', 'rail-entry'); link.href = '#/' + view; link.title = title;
+    link.hidden=view==='projects'; // Only explicit management binding exposes this entry.
+    link.append(make('span', '', label));
+    const count = make('span', 'badge'); count.hidden = true; link.append(count);
+    link.addEventListener('click', e => {
+      e.preventDefault(); closeDrawer(false);
+      const destination = routes.get(view) || '#/' + view;
+      onNavigate({ view, destination });
+    });
+    rail.append(link); links.set(view, { link, count });
+  }
+  const media = matchMedia('(max-width: 760px)');
+  let current = 'team', disposed = false;
+  function closeDrawer(returnFocus = true) {
+    const wasOpen = app.classList.contains('drawer-open');
+    app.classList.remove('drawer-open'); toggle.setAttribute('aria-expanded', 'false');
+    if (media.matches) sidebar.inert = true;
+    if (wasOpen && returnFocus) toggle.focus();
+  }
+  function openDrawer() {
+    sidebar.inert = false; app.classList.add('drawer-open');
+    toggle.setAttribute('aria-expanded', 'true'); close.focus();
+  }
+  function syncMedia() { closeDrawer(false); sidebar.inert = media.matches; }
+  function keydown(e) {
+    if (!app.classList.contains('drawer-open')) return;
+    // A body-mounted native dialog owns its own Escape/Tab and focus return.
+    if (document.querySelector('dialog[open]')) return;
+    if (e.key === 'Escape') { e.preventDefault(); closeDrawer(); }
+    if (e.key === 'Tab') {
+      const controls = [...sidebar.querySelectorAll('a[href],button,input,select,textarea,summary,[tabindex="0"]')]
+        .filter(n => !n.disabled && !n.closest('[hidden]') && n.getClientRects().length);
+      const first = controls[0], last = controls.at(-1);
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+    }
+  }
+  toggle.addEventListener('click', () => app.classList.contains('drawer-open') ? closeDrawer() : openDrawer());
+  close.addEventListener('click', () => closeDrawer()); backdrop.addEventListener('click', () => closeDrawer());
+  sidebar.addEventListener('click', e => { if (e.target.closest('a[href]')) closeDrawer(); });
+  document.addEventListener('keydown', keydown); media.addEventListener('change', syncMedia); syncMedia();
+  return {
+    sidebarHost, companyHost, projectHost, paneHost, viewHost, identity,
+    setViewAvailable(view,available){const entry=links.get(view);if(entry)entry.link.hidden=!available;},
+    setSidebar(view, node) {
+      if (disposed) return;
+      const old = sidebars.get(view);
+      if (old !== node) { old?.remove(); sidebars.set(view, node); sidebarHost.append(node); }
+      for (const [key, item] of sidebars) item.hidden = key !== current;
+    },
+    update({ view = current, title, attentionCount = 0, unreadCount = 0, unreadAlerts = 0, destination }) {
+      if (disposed) return;
+      current = view;
+      if (destination) routes.set(view, destination);
+      const heading = { team: 'Team', conversations: 'Conversations', tickets: 'Tickets', kb: 'Find' }[view] || title || view;
+      sideTitle.textContent = heading; toggle.textContent = heading;
+      titleNode.textContent = title || heading;
+      for (const [key, item] of sidebars) item.hidden = key !== view;
+      for (const [key, { link, count }] of links) {
+        if (key === view) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+        const value = key === 'decisions' ? attentionCount : key === 'inbox' ? unreadCount : 0;
+        const label=n=>Number.isInteger(n)&&n>=0?(n>=50?'50+':String(n)):'Unknown';
+        count.textContent = label(value); count.hidden = key==='decisions' ? false : value===0;
+        link.setAttribute('aria-label', key === 'decisions' ? `Attention: ${label(attentionCount)} open requests, ${label(unreadAlerts)} unread alerts` : link.title + (value===null ? ', Unknown' : value ? `, ${label(value)}` : ''));
+      }
+    },
+    closeDrawer,
+    /** Called by approved context adapter before exposing a different company. */
+    clearContext() {
+      for (const node of sidebars.values()) node.remove();
+      sidebars.clear(); routes.clear(); closeDrawer(false);
+      companyHost.replaceChildren();projectHost.replaceChildren();identity.textContent='';
+      this.update({view:'none',title:'Select company',attentionCount:null,unreadCount:null,unreadAlerts:null});
+    },
+    dispose() {
+      disposed = true; document.removeEventListener('keydown', keydown);
+      media.removeEventListener('change', syncMedia); app.remove();
+    },
+  };
+}

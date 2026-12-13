@@ -97,11 +97,17 @@ if (!isMainThread) {
       if (kind !== 'fresh') {
         db = new DB(path);
         db.run("INSERT INTO staff(id,handle,name,kind,created_at) VALUES(1,'sentinel','Preserved','human','fixture')");
-        if (kind === 'legacy') db.raw.exec('ALTER TABLE staff DROP COLUMN model');
+        if (kind === 'legacy') db.raw.exec(`ALTER TABLE staff DROP COLUMN model;
+          ALTER TABLE positions DROP COLUMN worker_models; ALTER TABLE sessions DROP COLUMN active_prompt;
+          ALTER TABLE sessions DROP COLUMN switch_json; ALTER TABLE notices DROP COLUMN claimed_session;`);
         db.raw.close();
       }
       for (let round = 0; round < 4; round++) await concurrent(Array(4).fill(path));
       inspect(path, kind !== 'fresh');
+      const migrated = new DB(path);
+      for (const [table, column] of [['positions', 'worker_models'], ['sessions', 'active_prompt'], ['sessions', 'switch_json'], ['notices', 'claimed_session']])
+        assert.ok(migrated.all<{ name: string }>(`PRAGMA table_info(${table})`).some(c => c.name === column));
+      migrated.raw.close();
       console.log(`ok - four concurrent ${kind} constructors and repeated reopen`);
     }
     const homes = ['a', 'b'].map(name => { const home = join(root, name); mkdirSync(home); return join(home, 'harness.db'); });
@@ -148,6 +154,40 @@ if (!isMainThread) {
     assert.deepEqual(raw.prepare('SELECT name,sql FROM sqlite_master ORDER BY name').all(), before);
     raw.close(); inspect(failurePath);
     console.log('ok - mid-migration failure rolls back schema and closes connection');
+
+    // T-92 composition: an error after worker_models must roll back that ALTER,
+    // then reopen/repeat without changing existing account identity/history.
+    const combinedPath = join(root, 'combined-migrations.db');
+    db = new DB(combinedPath);
+    db.run("INSERT INTO accounts(id,name,created_at) VALUES(41,'preserved-account','fixture')");
+    db.raw.exec(`ALTER TABLE positions DROP COLUMN worker_models;
+      ALTER TABLE sessions DROP COLUMN active_prompt; ALTER TABLE sessions DROP COLUMN switch_json;
+      ALTER TABLE notices DROP COLUMN claimed_session;`);
+    const combinedBefore = db.all('SELECT name,sql FROM sqlite_master ORDER BY name');
+    db.raw.close();
+    try {
+      DatabaseSync.prototype.exec = function(sql: string) {
+        if (sql.includes('ALTER TABLE notices ADD COLUMN claimed_session')) throw Error('injected combined failure');
+        return exec.call(this, sql);
+      };
+      assert.throws(() => new DB(combinedPath), /injected combined/);
+    } finally { DatabaseSync.prototype.exec = exec; }
+    const failedCombined = new DatabaseSync(combinedPath);
+    assert.deepEqual(failedCombined.prepare('SELECT name,sql FROM sqlite_master ORDER BY name').all(), combinedBefore);
+    assert.equal(failedCombined.prepare('SELECT name FROM accounts WHERE id=41').get()!.name, 'preserved-account');
+    failedCombined.close();
+    await concurrent(Array(4).fill(combinedPath));
+    for (let round = 0; round < 2; round++) {
+      db = new DB(combinedPath);
+      assert.equal(db.get<{ name: string }>('SELECT name FROM accounts WHERE id=41')!.name, 'preserved-account');
+      assert.ok(db.all<{ name: string }>('PRAGMA table_info(positions)').some(c => c.name === 'worker_models'));
+      assert.ok(db.all<{ name: string }>('PRAGMA table_info(sessions)').some(c => c.name === 'active_prompt'));
+      assert.ok(db.all<{ name: string }>('PRAGMA table_info(sessions)').some(c => c.name === 'switch_json'));
+      assert.ok(db.all<{ name: string }>('PRAGMA table_info(notices)').some(c => c.name === 'claimed_session'));
+      db.raw.close();
+    }
+    inspect(combinedPath);
+    console.log('ok - combined T-1/T-7/T-66 migration rolls back, opens concurrently, repeats and preserves account ID');
 
     // Exercise the existing nested transaction's legacy table rebuild with data.
     const rebuildPath = join(root, 'rebuild.db');

@@ -1,0 +1,20 @@
+# T100 isolated convergence and caller proof
+
+Branch integration/T100-convergence (S192/convergence) is a private diagnostic, not an operator handoff. T102 owns authoritative d79→chat convergence/re-review; final shell must consume that reviewed pin. Module/caller source40f85e0 on7a26 remains fallback. T100-CURRENT-PINS.json records exact inputs and unchanged module correspondence. Windows checkout CRLF changed raw Attention hashes; canonical LF publication restores exact V373 JS/CSS bytes, with no Git blob change. All five T102 and two T101 module blobs match author branches.
+
+Dependency order:7a26→T90aafd861→ticket prerequisite6d98fe9f/e8a84295/76f73e15→reviewed d79ad825→chat e4682373→shell. Original prerequisite second parents remain ancestors. T1014c41a10 and T1027899a0f author histories also merged. Private912da88 d79/chat probe andce009b6 shell merge were clean. Neither supersedes the assigned convergence owner/review.
+
+Conflicts/adaptations:
+- Reapplication on7a26 had one web.ts overlap: retained both T7 Session full-record route and T101 conversation-page route unchanged.
+- T101 ancestry add/add conflict changed only conversation-entry.mjs default target; retained portable current src/web/index.html path.
+- Old Attention entry patch failed to apply; manually adapted imports/allowlist/uncalled hook/route. decisions canonical, inbox independent. Chrome explicitly labels Unknown and50+.
+- Shell carries explicit T77 renderer input ced2d4d+b040d87 from consultation; not claimed landed. T67/T78/T83/T94 preservation remains open.
+- Own postmerge change labels code-ref dialog for context cleanup; no ticket command payload change. No product conflicts in ticket/chat/shell probe merges.
+
+Safe-empty transaction advances epochs/aborts reads, suspends list/Attention, hides detail, invalidates panes/Attention, invalidates person-close focus epoch before closing body dialogs, clears sidebar/company/project/header and legacy detail, then exposes/focuses a neutral surface. Origin stores and accepted writes remain untouched. Synchronous count callbacks remain behind unavailable injectedContext until hosts are reattached, then route. Initially absent context installs nothing; invalid factory input has no side effects. No injected hook runs at ordinary startup.
+
+shell-context.mjs executes actual entry transaction/API/route/dialog-close functions with controlled completions: absent/invalid startup, clear-before-show/focus ordering, synchronous callback isolation, null→valid/ABA old success/error suppression, delayed dialog-close focus suppression and same-lifetime focus return. These are Node DOM models, not native keyboard/dialog evidence. Portable fixture adds real pane text/files, list/query/nav, Attention scoped write outcomes, null/ABA success+error and native initial/detail/dialog/header/focus cases. Browser NOT RUN for current source.
+
+Retained failures: Attention HTTP first passed12 then rejected optional-hook presence under a standalone-only assertion (raw86103d3:test/attention-http-report.json). Adapted final check now requires exact combined entry, one declaration/no automatic binding; all13 pass. Code-refs HTTP reached final bare-script extraction then failed on type=module (Windows UV cleanup assertion followed). T90 codex-cost.ts had the same bare-script-only terminal extraction failure after its backend assertions (raw codex-cost.initial-bare-script-failure.log). Both extractions now accept module and parse body after imports; full actual inline ES module separately checked with node --check. No failures promoted to runtime acceptance.
+
+D36 fixture injection only. No production identity/transport/principal mapping; legacy ticket writes do not prove scoped production transport (fixture rejects writes). T103 renderer/cost, T108 metadata and T29 Activity are not included. Native browser/poll/Cancel/keyboard, dark/touch, combined review and remaining preservation gates stay open. Shared main last read7a26 with operator src/host.ts modified/seed.log untracked, untouched. Recheck main/operator changes before handoff. No shared edit/push/merge/restart/deploy/browser retry.

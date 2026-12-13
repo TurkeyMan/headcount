@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 const html = readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
-const body = html.slice(html.indexOf('async function openModelDialog('), html.indexOf('\nasync function viewStaff('));
+const body = html.slice(html.indexOf('async function openModelDialog('), html.indexOf('\nfunction workerProgressLine('));
 const clone = (x: any) => JSON.parse(JSON.stringify(x));
 const deferred = () => { let resolve!: (x: any) => void; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const target = { id: 'gpt-6-sol', name: 'gpt-6-sol', provider: 'codex', accounts: ['codex', 'codex-alt'], uses: 2 };
@@ -35,11 +35,12 @@ function fixture() {
     }
   }
   const document = { activeElement: { isConnected: true, focus() { focusRestored++; } }, body: { append(x: any) { root.push(x); } } };
+  const context = { epoch: 0 };
   const location = { hash: '#/team/swap/chat' };
   const api = async (path: string) => { reads.push(path); const intercepted = readHook?.(path); return intercepted ? await intercepted : clone(path.startsWith('staff/') ? state : catalogue); };
   const tool = async (name: string, args: any) => { posts.push([name, clone(args)]); return postHook ? await postHook(name, args) : 'Request queued'; };
-  const open = new Function('api', 'tool', 'el', 'document', 'location', 'let modelDialog = null, modelDialogHash; const pendingModelCommits = new Set();\n' + body + '\nreturn openModelDialog;')(
-    api, tool, (tag: string, attrs: any, ...children: any[]) => new Node(tag, attrs, ...children), document, location);
+  const open = new Function('api', 'tool', 'el', 'document', 'location', 'context', 'let modelDialog = null, modelDialogHash; const pendingModelCommits = new Set();\n' + body.replaceAll('contextEpoch', 'context.epoch') + '\nreturn openModelDialog;')(
+    api, tool, (tag: string, attrs: any, ...children: any[]) => new Node(tag, attrs, ...children), document, location, context);
   const dialog = () => root.at(-1) as Node;
   const find = (predicate: (n: any) => boolean) => dialog().querySelectorAll('button,input,select,p,fieldset').find(predicate)!;
   const button = (label: string) => find(n => n.tag === 'button' && n.textContent === label);
@@ -50,7 +51,7 @@ function fixture() {
   };
   const escape = () => { if (!dialog().emit('cancel')) dialog().close(); };
   return { open: () => open({ handle: 'swap', active: clone(state.active) }), dialog, button, choose, action, escape, find,
-    state, catalogue, location, posts, reads, document, get focusRestored() { return focusRestored; },
+    state, catalogue, location, context, posts, reads, document, get focusRestored() { return focusRestored; },
     setReadHook(fn: typeof readHook) { readHook = fn; }, setPostHook(fn: typeof postHook) { postHook = fn; } };
 }
 
@@ -112,12 +113,13 @@ console.log('PASS draft edits, final captured action/target, Commit-only submiss
 }
 console.log('PASS pending lock, duplicate guard, failure retains editable final choice, corrected retry');
 
-for (const kind of ['ended', 'replaced', 'pending', 'incompatible', 'navigated']) {
+for (const kind of ['ended', 'replaced', 'pending', 'incompatible', 'navigated', 'company-switched']) {
   const f = fixture(); await f.open(); f.choose();
   if (kind === 'ended') f.state.active = null;
   if (kind === 'replaced') f.state.active.session = 'S-2';
   if (kind === 'pending') f.state.sessions[0].switching.pending = { model: other.id };
   if (kind === 'incompatible') f.catalogue.models[0].accounts = [];
+  if (kind === 'company-switched') f.context.epoch++;
   if (kind === 'navigated') f.location.hash = '#/team/other';
   await f.button('Commit').onclick!(); assert.equal(f.posts.length, 0, kind + ' must not submit');
 }
@@ -129,8 +131,8 @@ for (const kind of ['ended', 'replaced', 'pending', 'incompatible', 'navigated']
 {
   const f = fixture(); await f.open(); f.choose(); const gate = deferred();
   f.setReadHook(path => path.startsWith('staff/') ? gate.promise : undefined);
-  const pending = f.button('Commit').onclick!(); f.dialog().close(); gate.resolve(clone(f.state)); await pending;
-  assert.equal(f.posts.length, 0, 'navigation close during Commit validation cannot submit');
+  const pending = f.button('Commit').onclick!(); f.context.epoch++; gate.resolve(clone(f.state)); await pending;
+  assert.equal(f.posts.length, 0, 'company switch during Commit validation cannot submit even with the same route');
 }
 {
   const f = fixture(); f.state.sessions[0].switching.handover = { model: target.id }; await f.open();

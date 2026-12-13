@@ -212,9 +212,9 @@ try {
   const app = startWeb(h, { me: human.handle, port: 18958 });
   try {
     const html = await fetch(app.url).then(r => r.text());
-    const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    const script = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/)?.[1];
     assert.ok(script);
-    new Script(script);
+    new Script(script.replace(/^import .*;\r?$/gm, ''));
     assert.match(script, /Send an announcement/);
     assert.match(script, /Announcement · no reply needed/);
     assert.match(script, /Wake all idle recipients/);

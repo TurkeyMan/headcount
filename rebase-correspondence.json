@@ -1,0 +1,66 @@
+{
+  "base": "7a26b798baf796c54a7f99603f2a16caf0084c78",
+  "historical_review": "21291f5 / V290 / V291; independent PASS C362",
+  "query_method_sha256": "a067f9b602f47b9dacb4377c67ac67c95c955d7a4c2d89ac3ed01fdfaefaff5e",
+  "query_exact_text_unchanged": true,
+  "existing_harness_content_preserved_exactly": true,
+  "conflicts": [],
+  "unchanged_files": [
+    {
+      "path": "src/web/personal-conversations.js",
+      "reviewed_21291f5_file_sha256": "9dd1643025d1e0155af2c0101dd5cca7aebc6f6ee1e90c1394910697c15e9eec",
+      "rebased_file_sha256": "9dd1643025d1e0155af2c0101dd5cca7aebc6f6ee1e90c1394910697c15e9eec",
+      "exact_file_bytes_unchanged": true
+    },
+    {
+      "path": "src/web/personal-conversations.css",
+      "reviewed_21291f5_file_sha256": "3f3f0e3ba9993318a756a8411d9abe8171874a72b03fa79480c7285d131e5b3b",
+      "rebased_file_sha256": "3f3f0e3ba9993318a756a8411d9abe8171874a72b03fa79480c7285d131e5b3b",
+      "exact_file_bytes_unchanged": true
+    },
+    {
+      "path": "test/conversation-page.ts",
+      "reviewed_21291f5_file_sha256": "4d2aa79b30a50be4f37a62c5d581723355c106f1a29125bea92cfd16d476880a",
+      "rebased_file_sha256": "4d2aa79b30a50be4f37a62c5d581723355c106f1a29125bea92cfd16d476880a",
+      "exact_file_bytes_unchanged": true
+    },
+    {
+      "path": "test/personal-conversations-api.mjs",
+      "reviewed_21291f5_file_sha256": "a0cecd6f542f43db9e2494b78bf7148e6960101fb7ae4c59327a1e2db6daa2a7",
+      "rebased_file_sha256": "a0cecd6f542f43db9e2494b78bf7148e6960101fb7ae4c59327a1e2db6daa2a7",
+      "exact_file_bytes_unchanged": true
+    },
+    {
+      "path": "test/conversation-http.ts",
+      "reviewed_21291f5_file_sha256": "01a349e30b4292d2c1eb7225e2e8b78d8dfe0f16c5d3276bd07a4cb94457de05",
+      "rebased_file_sha256": "01a349e30b4292d2c1eb7225e2e8b78d8dfe0f16c5d3276bd07a4cb94457de05",
+      "exact_file_bytes_unchanged": true
+    },
+    {
+      "path": "test/conversation-entry.mjs",
+      "reviewed_21291f5_file_sha256": "65bf38bb77ce70ce88043f36569aaa2f1320bc899d3e1d616a5dee215ef533b8",
+      "rebased_file_sha256": "65bf38bb77ce70ce88043f36569aaa2f1320bc899d3e1d616a5dee215ef533b8",
+      "exact_file_bytes_unchanged": true
+    },
+    {
+      "path": "test/fixtures/personal-conversations.html",
+      "reviewed_21291f5_file_sha256": "a5667d608dba3c1c81158333efb069edb3d36fdf83a7fcd7d5bd9645d97c3f63",
+      "rebased_file_sha256": "a5667d608dba3c1c81158333efb069edb3d36fdf83a7fcd7d5bd9645d97c3f63",
+      "exact_file_bytes_unchanged": true
+    },
+    {
+      "path": "verify.mjs",
+      "reviewed_21291f5_file_sha256": "76a7a1c4c791540d763526f50d31814673fbd0f5d8509b635f9f4ed8f4824142",
+      "rebased_file_sha256": "76a7a1c4c791540d763526f50d31814673fbd0f5d8509b635f9f4ed8f4824142",
+      "exact_file_bytes_unchanged": true
+    },
+    {
+      "path": "SCRIPTED-CHECK.md",
+      "reviewed_21291f5_file_sha256": "dcc6113f69ef575cd0625a4ed35678f2368ca3586682ac077d372cb58dc1cc16",
+      "rebased_file_sha256": "dcc6113f69ef575cd0625a4ed35678f2368ca3586682ac077d372cb58dc1cc16",
+      "exact_file_bytes_unchanged": true
+    }
+  ],
+  "browser": "NOT RUN on rebased candidate; V292 only historical standalone evidence; no launch/retry authorized",
+  "entry": "Separate web-only patch targets exact landed base. Ordinary entry untouched; actual configured shell composition owned by T100; old5790 configured test remains historical."
+}

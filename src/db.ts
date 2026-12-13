@@ -1,9 +1,10 @@
 // SQLite storage for the harness. One file, WAL mode, safe for the daemon and CLI to share.
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { CompanyContext, DEFAULT_COMPANY } from './company.ts';
 
-export const DATA_DIR = resolve(process.env.HARNESS_HOME ?? join(import.meta.dirname, '..', 'data'));
+// Compatibility export; runtime consumers use their owning Harness context.
+export const DATA_DIR = DEFAULT_COMPANY.home;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS command_results (
@@ -294,10 +295,14 @@ export class DB {
   raw: DatabaseSync;
   private depth = 0;
 
-  constructor(path?: string) {
+  readonly context: CompanyContext;
+
+  constructor(pathOrContext?: string | CompanyContext) {
+    this.context = pathOrContext instanceof CompanyContext ? pathOrContext : DEFAULT_COMPANY;
+    let path = typeof pathOrContext === 'string' ? pathOrContext : undefined;
     if (!path) {
-      mkdirSync(DATA_DIR, { recursive: true });
-      path = join(DATA_DIR, 'harness.db');
+      mkdirSync(this.context.home, { recursive: true });
+      path = this.context.dbPath;
     }
     this.raw = new DatabaseSync(path);
     try {

@@ -1,0 +1,33 @@
+# Isolated company transport contract (T-111)
+
+Fixture preparation against T-92 exact `5471268b28eef8bfe5b40bccc6211775a0c28602` / V-303. C-370 confirms ownership and signatures with Riley and T-92; C-371 preserves T-109's boundary. Only `src/company-transport.ts`, `test/company-transport.ts` and this document are new. Registry, gateway, DB, lifecycle, supervisor and ordinary single-home entry are unchanged. No production authentication, deployment, network exposure or activation is supplied or approved.
+
+`createCompanyTransport({gateway, resolveCredential, expectedOrigin})` returns an async `(IncomingMessage, ServerResponse) => Promise<boolean>`. Await it in an explicitly opt-in mount: true means it owns the response, false means an unrelated path was untouched and the caller can run its existing single-home handler. It creates no listener. Pass mount-relative request URLs; no prefix is inferred. `expectedOrigin` is an explicitly configured exact URL origin, independent of Host/Forwarded. Supplied Origin headers must match exactly; absent Origin is allowed for non-browser callers and is not authentication. No CORS, login, credentials, principal mapping or fallback is configured here.
+
+`resolveCredential(req): unknown | Promise<unknown>` extracts an opaque credential using the trusted host integration. Null/undefined denies. It never returns a request-supplied principal as verified; the existing gateway's injected `Authenticate` remains responsible for server-validated identity, current revocation and company-local human mapping. Resolve runs per request, after any body upload. Gateway reauthorizes each read, action/execute, event poll and outcome lookup. Its injected `Write` must call the existing tool layer with captured `harness` and `staffId`; it must not infer rights from client principal/capability fields, model/account or synthetic T-109 reports, or bypass tool rules with raw DB mutation. The adapter supplies no alternate Write or permission engine.
+
+| Method and path | Response |
+| --- | --- |
+| `GET /api/companies` | `{companies:[{id,label}]}` filtered by current identity and available company binding |
+| `GET /api/companies/:company/tickets` | Gateway `{company,value}` ticket snapshot |
+| `GET /api/companies/:company/events?cursor=…&limit=…` | `{company,events,cursor,window:100,limit,complete:false,resyncRequired}` |
+| `POST /api/companies/:company/actions` | Pass JSON command unchanged to gateway; await execute; `200 {origin}` when operation completes |
+| `GET /api/outcomes` | `{outcomes}` for currently authorized origins of the current principal, independent of selected company |
+
+Company route IDs use the registry's bounded identifier syntax. There is no default/inferred company or principal. Unknown or revoked identity/company denies with generic 403. Unknown matched paths return 404; wrong methods 405; invalid/repeated/unknown query fields or JSON 400; non-JSON action 415; bodies over 2,000,000 bytes 413. Responses use no-store and nosniff. Gateway errors are opaque denies; command/tool errors remain in outcomes with their original error text. A tool failure therefore still produces the completed-operation 200 envelope: inspect the matching outcome's `ok`, `value` or `error` before showing success. Actions are command envelopes interpreted by the existing injected Write (fixture uses `{name,args}` and `callTool`). No generic UI endpoint coverage is claimed beyond this table.
+
+Events are bounded recent snapshots, ascending ID, with limit 1–100 (default100). The canonical base64url cursor contains company and last delivered ID; it is untrusted navigation state, never an authorization grant. Reject another company's cursor, malformed values and unsupported query fields. Each poll reauthenticates, so a cursor cannot authorize a company or principal. Initial snapshot, a cursor older than the available window, an ahead-of-head cursor or a missing former window sets `resyncRequired:true`; clients must perform authoritative resync. `complete:false` always means no lossless replay/continuous-stream guarantee. No SSE/subscription lifetime or durable event delivery is promised. Clients must scope cursors by trusted host/principal/company and discard responses whose captured company/context epoch no longer matches their current view; the response's company prevents silent retargeting but the adapter cannot enforce browser epochs.
+
+Action origin is captured by the gateway: company, companyLabel, registryRevision, principal and server-generated request UUID. Navigation and disconnect never retarget or cancel accepted writes. GET outcomes remains separate from selected-company reads and filters through current authorization, including revocation. After an in-flight revocation the accepted operation can finish at its captured origin, while outcomes remain inaccessible until authorization is restored. Another principal sees none of the former principal's outcomes.
+
+The action object memoizes execute only in process. A repeated POST creates a new operation. Disconnect/lost acknowledgement is **unknown outcome**, never permission to auto-replay. Reconcile through currently authorized origin outcomes when available; absence is not proof of non-execution. There is no durable idempotency key, persistent request/outcome log, restart recovery or exactly-once guarantee. A caller losing the returned origin cannot unambiguously correlate identical concurrent requests from content alone. Production needs a separately approved durable reconciliation/authentication contract; this fixture must not be activated as production routing.
+
+Verify with Node v24+ (TypeScript stripping, node:sqlite) and the repository's dependencies:
+
+```powershell
+node --disable-warning=ExperimentalWarning test/company-transport.ts
+node --disable-warning=ExperimentalWarning test/company-gateway.ts
+npm run typecheck
+```
+
+The disposable test uses an owned ephemeral loopback HTTP server, synthetic opaque credentials and two new retained homes under the checkout's parent. It calls actual gateway/registry/tool code, exercises equal local IDs, deny/revoke, malformed/cross-company cursor and window gaps, slow write plus navigation, tool-layer errors and disconnected completion/reconciliation without retry. It closes its server/connections/DB handles and leaves fixture files for inspection. It does not access live DBs, credentials, providers or services. Stale-event testing verifies response origin and a simulated view comparison, not browser integration. Existing single-home handler fallback is tested without changing the real entry.

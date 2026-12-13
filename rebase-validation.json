@@ -1,0 +1,59 @@
+{
+  "base": "7a26b798baf796c54a7f99603f2a16caf0084c78",
+  "results": [
+    {
+      "command": "node --disable-warning=ExperimentalWarning test/conversation-page.ts",
+      "result": "PASS",
+      "details": "125 records, membership/ties/FTS/cursor bounds/activity/conclude/reopen;50 search queries584ms"
+    },
+    {
+      "command": "node test/personal-conversations-api.mjs",
+      "result": "PASS"
+    },
+    {
+      "command": "node test/conversation-landed-entry.mjs",
+      "result": "PASS",
+      "details": "actual landed index/New link + selected composer id/draft key"
+    },
+    {
+      "command": "node --disable-warning=ExperimentalWarning test/smoke.ts",
+      "result": "PASS",
+      "details": "42 checks;71 tools"
+    },
+    {
+      "command": "D:/Code/harness/node_modules/.bin/tsc.cmd --noEmit",
+      "result": "PASS"
+    },
+    {
+      "command": "node --disable-warning=ExperimentalWarning test/session-target.ts",
+      "result": "PASS",
+      "details": "58 cases"
+    },
+    {
+      "command": "node --disable-warning=ExperimentalWarning test/status.ts",
+      "result": "PASS"
+    },
+    {
+      "command": "node --disable-warning=ExperimentalWarning test/notice-continuation.ts",
+      "result": "PASS",
+      "details": "10 cases"
+    },
+    {
+      "command": "node --disable-warning=ExperimentalWarning test/conversation-http.ts (http-check-main7a)",
+      "result": "PASS",
+      "details": "actual disposable server using separate entry-web-main7a.patch"
+    },
+    {
+      "command": "D:/Code/harness/node_modules/.bin/tsc.cmd --noEmit -p ../http-check-main7a/tsconfig.json",
+      "result": "PASS"
+    },
+    {
+      "command": "node --check module, runner, extracted static fixture script; git diff --check",
+      "result": "PASS"
+    }
+  ],
+  "not_run": [
+    "Browser on rebased source",
+    "Configured entry test on current T100 composition (in-progress source not owned by T101)"
+  ]
+}

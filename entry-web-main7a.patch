@@ -1,0 +1,31 @@
+--- a/src/web.ts
++++ b/src/web.ts
+@@ -157,6 +157,11 @@
+       return { total: all.length, entries: all.slice(-tail).map((t, i) => ({ n: all.length - Math.min(tail, all.length) + i + 1, kind: t.kind, role: t.role,
+         name: t.kind === 'text' ? null : t.name, text: t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output })) };
+     }],
++    ['GET', /^\/api\/conversation-page$/, (_m, _b, url) => h.conversationPage({
++      member: meId, mode: url.searchParams.get('mode') ?? 'mine', query: url.searchParams.get('query') ?? '',
++      status: url.searchParams.get('status') || undefined, cursor: url.searchParams.get('cursor') || undefined,
++      limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 40,
++    })],
+     ['GET', /^\/api\/conversations$/, (_m, _b, url) => h.listConversations({ member: url.searchParams.get('mine') === '1' ? meId : undefined, limit: 100 })],
+     ['GET', /^\/api\/conversation\/C?-?(\d+)$/, m => ({ ...h.readConversation(Number(m[1]), meId, { limit: 200 }), spend: h.spendOf('conversation', Number(m[1])) })],
+     ['GET', /^\/api\/positions$/, () => h.positions().map(p => ({
+@@ -200,6 +205,16 @@
+   const server = createServer(async (req, res) => {
+     const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+     try {
++      const personalAssets: Record<string, [string, string]> = {
++        '/assets/personal-conversations.js': ['personal-conversations.js', 'text/javascript; charset=utf-8'],
++        '/assets/personal-conversations.css': ['personal-conversations.css', 'text/css; charset=utf-8'],
++      };
++      if (req.method === 'GET' && url.pathname.startsWith('/assets/')) {
++        const entry = personalAssets[url.pathname];
++        if (!entry) return send(res, 404, { ok: false, error: 'Not found' });
++        const [file, mime] = entry;
++        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', file), 'utf8'), mime);
++      }
+       if (req.method === 'GET' && !url.pathname.startsWith('/api/'))
+         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8'), 'text/html');
+       // This server acts with a human's authority: only accept same-origin JSON requests.

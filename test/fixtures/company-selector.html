@@ -1,0 +1,41 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Company selector fixture</title>
+<style>
+body { margin: 0; font: 16px system-ui; color: #202734; background: #f6f7f9; }
+header { position: sticky; top: 0; padding: 16px; background: white; border-bottom: 1px solid #ccd1da; }
+select, button, input { font: inherit; padding: 8px; max-width: 100%; box-sizing: border-box; }
+main { padding: 16px; max-width: 700px; } pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+input { display: block; width: 100%; margin-block: 12px; } button { margin: 4px; }
+</style>
+<header id="selector"></header>
+<main>
+<p>Isolated company fixture · both companies contain T-1 / S-1</p>
+<button id="read">Read T-1 (delayed)</button><button id="write">Save T-1 (delayed)</button>
+<button id="event">Emit S-1 event</button><button id="unknown">Unknown company</button>
+<label>Draft for T-1<input id="draft" aria-label="Draft for T-1"></label>
+<pre id="view"></pre><p id="status" role="status"></p>
+</main>
+<script type="module">
+import { createCompanyContext } from '/src/web/company-context.js';
+import { mountCompanySelector } from '/src/web/company-selector.js';
+const byId = id => document.getElementById(id);
+const callbacks = new Map();
+const context = createCompanyContext([{ id: 'alpha', name: 'Alpha Company' }, { id: 'beta', name: 'Beta Company' }], {
+  read: (id, request) => new Promise(resolve => setTimeout(() => resolve({ company: id, ticket: 'T-1', session: 'S-1' }), 1500)),
+  write: (id, command) => new Promise(resolve => setTimeout(() => resolve({ company: id, command }), 1500)),
+  subscribe(id, emit) { callbacks.set(id, emit); return () => callbacks.delete(id); },
+});
+mountCompanySelector(byId('selector'), context, state => {
+  byId('view').textContent = JSON.stringify(state, null, 2);
+  byId('draft').value = state?.drafts['T-1'] ?? '';
+  for (const id of ['draft','read','write','event']) byId(id).disabled = !state;
+  byId('status').textContent = state ? `Viewing ${state.company.name}` : 'No company selected';
+});
+context.select('alpha');
+byId('draft').oninput = event => context.draft('T-1', event.target.value);
+byId('read').onclick = () => context.read('T-1', { ticket: 'T-1' });
+byId('write').onclick = () => context.action({ ticket: 'T-1', draft: byId('draft').value })();
+byId('event').onclick = () => { const id = context.snapshot().company.id; callbacks.get(id)?.({ company: id, session: 'S-1' }); };
+byId('unknown').onclick = () => { try { context.select('unknown'); } catch {} };
+</script>
