@@ -100,7 +100,10 @@ const staffView = new Script(`${script[1].slice(staffBegin, staffEnd)}\nviewStaf
   }
   let mounted: Element[] = [];
   const harness = {
-    location, routeEpoch: 0, companyBinding: null, local: { set() {} }, parts: () => location.hash.slice(2).split('/'),
+    location, routeEpoch: 0, contextEpoch: 0, contextReadAbort: new AbortController(),
+    companyBinding: null, messageWorkspace: null,
+    document: { body: { classList: { toggle() {} } } },
+    local: { set() {} }, parts: () => location.hash.slice(2).split('/'),
     STATE_HELP: {}, STATE_LABEL: {}, linkify: (text: string) => text,
     main: {
       replaceChildren(...children: Element[]) {
