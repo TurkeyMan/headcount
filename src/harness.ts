@@ -2097,10 +2097,20 @@ export class Harness {
           const account = accounts.find(account => account.id === pair.account_id);
           return account ? [defaultPair(account)] : [];
         });
-        const choices = pairs.length || models.length
+        const roleChoices = pairs.length || models.length
           ? [...explicitPairs, ...models]
           : accounts.map(defaultPair);
-        const matching = s.model ? choices.filter(entry => (typeof entry === 'string' ? entry : entry.model) === s.model) : choices;
+        // T-222: the agent's own model/account setting is always used. Role choices are only the defaults
+        // for an agent with no setting of its own; they never restrict an explicit one.
+        // When the role also lists the agent's model, its listed accounts for that model are preferred.
+        const onAccount = (entry: string | { account_id: number }) => !s.account_id || typeof entry === 'string' || entry.account_id === s.account_id;
+        const modelOf = (entry: string | { model: string | null }) => typeof entry === 'string' ? entry : entry.model;
+        const listed = s.model ? roleChoices.filter(entry => modelOf(entry) === s.model && onAccount(entry)) : [];
+        const matching = s.model
+          ? listed.length ? listed : accounts.map(account => ({ account_id: account.id, model: s.model }))
+          : s.account_id && !roleChoices.some(onAccount)
+            ? accounts.map(defaultPair)
+            : roleChoices;
         const active = new Map<number, number>();
         for (const live of this.db.all<Session>(`SELECT * FROM sessions WHERE status IN ('queued','running','idle')`)) {
           const person = this.staff(live.staff_id);
