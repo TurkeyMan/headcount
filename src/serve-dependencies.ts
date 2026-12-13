@@ -171,11 +171,12 @@ export const dependencyProblems = async (checkout: string, runner: Runner = run)
  *
  * npm install leaves a package whose manifest and version survived alone, even when its files
  * did not. Each damaged package is moved aside first so npm sees it as missing and reinstalls it.
- * If npm does not put a package back, the old copy is restored, so a live Serve loses nothing.
+ * The originals stay in quarantine until settleQuarantine decides, after the re-check, whether
+ * npm's copies are verified or the originals go back.
  */
 export async function repairDependencies(checkout: string, runner: Runner = run, damaged: string[] = []) {
   const quarantine = join(checkout, QUARANTINE, `${process.pid}-${Date.now()}`);
-  const moved: { from: string; to: string }[] = [];
+  const moved: Quarantined[] = [];
   for (const [index, path] of damaged.entries()) {
     const from = join(checkout, path), to = join(quarantine, String(index));
     try {
@@ -185,17 +186,43 @@ export async function repairDependencies(checkout: string, runner: Runner = run,
     } catch { /* missing already, or locked (a loaded native addon): npm gets the chance anyway */ }
   }
   const args = ['install', '--ignore-scripts', '--no-save', '--no-audit', '--no-fund'];
-  const result = process.platform === 'win32'
-    ? await runner(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', 'npm.cmd', ...args], checkout, REPAIR_TIMEOUT)
-    : await runner('npm', args, checkout, REPAIR_TIMEOUT);
-  for (const { from, to } of moved) {
+  let result: { code: number | null; output: string };
+  try {
+    result = process.platform === 'win32'
+      ? await runner(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', 'npm.cmd', ...args], checkout, REPAIR_TIMEOUT)
+      : await runner('npm', args, checkout, REPAIR_TIMEOUT);
+  } catch (error) { result = { code: null, output: String((error as Error)?.message ?? error) }; }
+  return { ...result, quarantine, moved };
+}
+
+type Quarantined = { from: string; to: string };
+
+/**
+ * Finishes a repair. verified (the re-check passed): npm's copies stay and the originals are deleted.
+ * Otherwise every original goes back where it was, so the live Serve keeps exactly the files it had;
+ * whatever npm left in its place is moved aside first and deleted only once the original is back.
+ * Returns the quarantine paths of originals that could not be restored. They are never deleted.
+ */
+export function settleQuarantine(repair: { quarantine: string; moved: Quarantined[] }, verified: boolean): string[] {
+  const retained: string[] = [];
+  for (const { from, to } of repair.moved) {
+    if (verified) { try { rmSync(to, { recursive: true, force: true, maxRetries: 3 }); } catch { /* harmless leftover */ } continue; }
+    const replaced = `${to}.npm`;
     try {
-      if (!existsSync(from)) { mkdirSync(dirname(from), { recursive: true }); renameSync(to, from); }
-    } catch { /* leave it in quarantine; the re-check reports the package */ }
+      if (existsSync(from)) renameSync(from, replaced);
+      mkdirSync(dirname(from), { recursive: true });
+      renameSync(to, from);
+    } catch {
+      // The original stays in quarantine. Put npm's copy back if it was moved, so nothing else changes.
+      if (!existsSync(from) && existsSync(replaced)) try { renameSync(replaced, from); } catch { /* both kept in quarantine */ }
+      retained.push(to);
+      continue;
+    }
+    try { rmSync(replaced, { recursive: true, force: true, maxRetries: 3 }); } catch { /* harmless leftover */ }
   }
-  rmSync(quarantine, { recursive: true, force: true, maxRetries: 3 });
-  try { rmdirSync(dirname(quarantine)); } catch { /* another repair's quarantine is still there */ }
-  return { ...result, moved: moved.length };
+  // Non-recursive: a quarantine still holding an original (or another repair's) is left alone.
+  for (const dir of [repair.quarantine, dirname(repair.quarantine)]) try { rmdirSync(dir); } catch { /* not empty or absent */ }
+  return retained;
 }
 
 export type DependencyGateOptions = { log: (line: string) => void; runner?: Runner; now?: () => number };
@@ -229,10 +256,16 @@ export class ServeDependencyGate {
     const reinstall = found.damaged.length ? `, reinstalling damaged ${found.damaged.map(packageName).join(', ')}` : '';
     log(`[deps] Repairing with npm install --ignore-scripts --no-save${reinstall}. The current Serve keeps running.`);
     const repair = await repairDependencies(this.checkout, runner, found.damaged);
-    const remaining = await dependencyReport(this.checkout, runner);
+    let remaining: DependencyReport;
+    try { remaining = await dependencyReport(this.checkout, runner); }
+    catch (error) { remaining = { problems: [`re-check failed: ${(error as Error)?.message ?? error}`], damaged: [] }; }
+    // A partial fix is not kept: unless everything verifies, the originals go back as they were.
+    const retained = settleQuarantine(repair, !remaining.problems.length);
+    if (retained.length) log(`[deps] Could not restore ${retained.length} original package(s); kept at ${retained.join(', ')}`);
     if (remaining.problems.length) {
       const npm = repair.code === 0 ? '' : ` npm install failed (${repair.code}): ${repair.output.split(/\r?\n/).filter(Boolean).slice(-3).join(' | ')}`;
-      throw new ServeDependencyHold(`Dependency repair did not fix ${remaining.problems.length} problem(s). Restart held; the current Serve keeps running.${npm}`, remaining.problems);
+      const kept = retained.length ? ` Original package(s) that could not be put back are kept at: ${retained.join(', ')}.` : '';
+      throw new ServeDependencyHold(`Dependency repair did not fix ${remaining.problems.length} problem(s). Restart held; the current Serve keeps running.${npm}${kept}`, remaining.problems);
     }
     this.lastRepair = -Infinity;
     log('[deps] Dependencies repaired and verified. Continuing the restart.');

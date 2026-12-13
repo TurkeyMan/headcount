@@ -2,12 +2,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dependencyProblems, importProblems, importReport, lockedPackageProblems, lockedPackageReport, repairDependencies,
-  ServeDependencyGate, ServeDependencyHold } from '../src/serve-dependencies.ts';
+  ServeDependencyGate, ServeDependencyHold, settleQuarantine } from '../src/serve-dependencies.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'harness-serve-deps-'));
 const npm = (cwd: string, ...args: string[]) => process.platform === 'win32'
@@ -83,13 +83,63 @@ try {
   assert.ok(existsSync(join(installed, 'index.js')), 'the entry file is back');
   assert.match(partialLines.join('\n'), /fixture-dep is missing index\.js[\s\S]*reinstalling damaged fixture-dep[\s\S]*repaired and verified/);
   assert.equal(existsSync(join(checkout, 'node_modules', '.serve-repair')), false, 'quarantine removed');
-  // When npm cannot reinstall, the moved package goes back as it was (a live Serve keeps what it had).
-  rmSync(join(installed, 'index.js'));
-  const restored = await repairDependencies(checkout, async () => ({ code: 1, output: 'npm ERR! offline' }), ['node_modules/fixture-dep']);
-  assert.equal(restored.moved, 1);
-  assert.equal(readFileSync(manifest, 'utf8'), original, 'the original package directory is restored');
-  assert.equal(existsSync(join(checkout, 'node_modules', '.serve-repair')), false);
   console.log('PASS partially damaged package (manifest intact, entry missing) is detected, reinstalled and verified');
+
+  // Failure injection: the quarantined original is kept until it is restored or a replacement verifies.
+  rmSync(join(installed, 'index.js'));
+  const quarantineRoot = join(checkout, 'node_modules', '.serve-repair');
+  const intact = () => readFileSync(manifest, 'utf8') === original && !existsSync(join(installed, 'index.js'));
+  // npm fails outright: the original goes back as it was.
+  const failed = await repairDependencies(checkout, async () => ({ code: 1, output: 'npm ERR! offline' }), ['node_modules/fixture-dep']);
+  assert.equal(failed.moved.length, 1);
+  assert.ok(!existsSync(installed) && existsSync(join(failed.moved[0].to, 'package.json')), 'original held in quarantine until settled');
+  assert.deepEqual(settleQuarantine(failed, false), []);
+  assert.ok(intact(), 'the original package directory is restored');
+  assert.equal(existsSync(quarantineRoot), false);
+  // The runner throws: reported as a failed repair, original restored.
+  const thrown = await repairDependencies(checkout, async () => { throw new Error('spawn EPERM'); }, ['node_modules/fixture-dep']);
+  assert.equal(thrown.code, null);
+  assert.match(thrown.output, /spawn EPERM/);
+  assert.deepEqual(settleQuarantine(thrown, false), []);
+  assert.ok(intact());
+  // npm leaves a partial package where the original was: the original replaces it.
+  const partialCopy = async () => { mkdirSync(installed, { recursive: true }); writeFileSync(join(installed, 'half-written'), 'x'); return { code: 1, output: 'npm ERR! EIO' }; };
+  const partial = await repairDependencies(checkout, partialCopy, ['node_modules/fixture-dep']);
+  assert.ok(existsSync(join(installed, 'half-written')));
+  assert.deepEqual(settleQuarantine(partial, false), []);
+  assert.ok(intact() && !existsSync(join(installed, 'half-written')), 'partial copy replaced by the original');
+  assert.equal(existsSync(quarantineRoot), false);
+  // Restoration itself fails (npm's copy cannot be moved aside): the original stays in quarantine, reported, never deleted.
+  const blocked = await repairDependencies(checkout, partialCopy, ['node_modules/fixture-dep']);
+  mkdirSync(join(`${blocked.moved[0].to}.npm`, 'blocker'), { recursive: true });
+  writeFileSync(join(`${blocked.moved[0].to}.npm`, 'blocker', 'file'), 'x');
+  assert.deepEqual(settleQuarantine(blocked, false), [blocked.moved[0].to]);
+  assert.equal(readFileSync(join(blocked.moved[0].to, 'package.json'), 'utf8'), original, 'the unrestorable original is kept');
+  // Put it back by hand for the next cases.
+  rmSync(installed, { recursive: true });
+  renameSync(blocked.moved[0].to, installed);
+  rmSync(quarantineRoot, { recursive: true });
+  assert.ok(intact());
+  // Through the gate: the hold names where the original is kept.
+  const gateBlocked = new ServeDependencyGate(checkout, { log: () => {}, runner: async file => {
+    if (file === process.execPath) throw new Error('lock check decides');
+    const [run] = readdirSync(quarantineRoot);
+    mkdirSync(join(quarantineRoot, run, '0.npm', 'blocker'), { recursive: true });
+    writeFileSync(join(quarantineRoot, run, '0.npm', 'blocker', 'file'), 'x');
+    return partialCopy();
+  } });
+  await assert.rejects(gateBlocked.ensure(), (error: unknown) => error instanceof ServeDependencyHold &&
+    /could not be put back are kept at: .*\.serve-repair/.test(error.message));
+  const [keptRun] = readdirSync(quarantineRoot);
+  assert.equal(readFileSync(join(quarantineRoot, keptRun, '0', 'package.json'), 'utf8'), original);
+  rmSync(installed, { recursive: true });
+  renameSync(join(quarantineRoot, keptRun, '0'), installed);
+  rmSync(quarantineRoot, { recursive: true });
+  // A verified replacement drops the original.
+  const verified = await new ServeDependencyGate(checkout, { log: () => {} }).ensure();
+  assert.deepEqual(verified, { repaired: true });
+  assert.ok(existsSync(join(installed, 'index.js')) && !existsSync(quarantineRoot));
+  console.log('PASS quarantined originals survive npm failure, a throwing runner, partial copies and failed restoration');
 
   rmSync(installed, { recursive: true });
   assert.deepEqual(lockedPackageProblems(checkout), ['fixture-dep is missing']);
