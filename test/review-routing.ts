@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // Model-free coder entry-point regression checks. Each case uses a disposable database.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -9,6 +10,8 @@ process.env.HARNESS_HOME = dir;
 const { Harness } = await import('../src/harness.ts');
 const { callTool, toolsFor } = await import('../src/tools.ts');
 const h = new Harness();
+seedModelCatalog(h, 'claude', 'claude-opus-5-5');
+seedModelCatalog(h, 'codex', 'gpt-6.1-sol');
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
 h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker' });
 h.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker', account: 'codex' });

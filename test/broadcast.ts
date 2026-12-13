@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'harness-broadcast-'));
 process.env.HARNESS_HOME = dir;
@@ -16,6 +17,7 @@ const { startWeb } = await import('../src/web.ts');
 
 const db = new DB(join(dir, 'harness.db'));
 const h = new Harness(db);
+seedModelCatalog(h, 'claude', 'claude-opus-5-5');
 const host = new Host(h, { maxConcurrent: 0, debounceMs: 0, log: () => {} });
 host['usageDue'] = Infinity;
 host['clockDue'] = Infinity;

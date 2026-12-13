@@ -3,18 +3,32 @@ import type { Harness } from './harness.ts';
 /** Cached account catalogues only: opening the picker never probes a provider. */
 export function modelOptions(h: Harness, at = Date.now()) {
   const since = new Date(at - 7 * 86400_000).toISOString();
-  const counts = h.db.all<{ runtime: string; model: string; uses: number }>(
-    'SELECT runtime,model,COUNT(*) uses FROM ledger WHERE at>=? AND at<=? AND model IS NOT NULL GROUP BY runtime,model', since, new Date(at).toISOString());
+  const usage = h.db.all<{ runtime: string; model: string; account_id: number | null; uses: number }>(
+    `SELECT runtime, model, account_id, COUNT(*) uses FROM ledger
+      WHERE at>=? AND at<=? AND model IS NOT NULL
+      GROUP BY runtime, model, account_id ORDER BY MAX(at) DESC, account_id, model`, since, new Date(at).toISOString());
+  const counts = new Map<string, number>();
+  for (const row of usage) {
+    const key = `${row.runtime}:${row.model}`;
+    counts.set(key, (counts.get(key) ?? 0) + row.uses);
+  }
   const models = new Map<string, { id: string; name: string; provider: string; accounts: string[]; uses: number }>();
-  for (const a of h.accounts()) {
+  const accounts = h.accounts();
+  const accountsById = new Map(accounts.map(account => [account.id, account]));
+  for (const a of accounts) {
     for (const m of h.accountView(a).usage?.models ?? []) {
       if (!m.id) continue;
       const key = `${a.provider}:${m.id}`;
-      const row = models.get(key) ?? { id: m.id, name: m.name || m.id, provider: a.provider, accounts: [],
-        uses: counts.find(c => c.runtime === a.provider && c.model === m.id)?.uses ?? 0 };
+      const row = models.get(key) ?? { id: m.id, name: m.name || m.id, provider: a.provider, accounts: [], uses: counts.get(key) ?? 0 };
       if (!row.accounts.includes(a.name)) row.accounts.push(a.name);
       models.set(key, row);
     }
   }
-  return { since, models: [...models.values()].sort((a, b) => b.uses - a.uses || a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)) };
+  const recentPairs = usage.flatMap(({ account_id, model, runtime }) => {
+    if (account_id == null) return [];
+    const account = accountsById.get(account_id);
+    return account?.provider === runtime && models.get(`${runtime}:${model}`)?.accounts.includes(account.name)
+      ? [{ account_id, model }] : [];
+  });
+  return { since, recentPairs, models: [...models.values()].sort((a, b) => b.uses - a.uses || a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)) };
 }

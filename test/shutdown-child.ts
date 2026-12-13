@@ -1,3 +1,4 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // Deliberately model-free child: exercises real process death with durable host state.
 if (!process.env.HARNESS_HOME) throw new Error('Child fixture requires an explicit temporary HARNESS_HOME');
 // Fixture identity derives from its own home, never from an inherited production company.
@@ -18,6 +19,7 @@ if (process.argv[2] === 'recover') {
   process.exit(0);
 }
 const runtime = process.argv[2] === 'codex' ? 'codex' : 'claude';
+seedModelCatalog(h, runtime, runtime === 'codex' ? 'gpt-6.1-sol' : 'claude-opus-5-5');
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
 h.definePosition({ slug: 'worker', title: 'Worker', reports_to: 'manager' });
 h.hire({ handle: 'boss', kind: 'human', position: 'manager' });
@@ -30,7 +32,7 @@ const paused = h.queuePrompt(h.staff('paused').id, 'paused work');
 h.db.run("UPDATE sessions SET status='idle',prompt=NULL WHERE id=?", idle);
 h.db.run("UPDATE staff SET status='paused' WHERE handle='paused'");
 const account = h.defineAccount({ name: 'fixture-runtime', provider: runtime, kind: 'default' });
-h.db.run("UPDATE sessions SET runtime=?,account_id=?,sdk_session_id=?,token='fixture-token' WHERE id=?", runtime, account.id, `native-${runtime}`, sid);
+h.db.run("UPDATE sessions SET runtime=?,account_id=?,model=?,sdk_session_id=?,token='fixture-token' WHERE id=?", runtime, account.id, runtime === 'codex' ? 'gpt-6.1-sol' : 'claude-opus-5-5', `native-${runtime}`, sid);
 for (const tool of ['ask_decision', 'ask_assistance']) callTool({ h, staffId: h.staff('agent').id, sessionId: sid }, tool,
   tool === 'ask_decision' ? {
     to: 'boss', working_on: 'Checking host crash recovery while a deployment decision stays open.', why_yours: 'The deployment policy belongs to you.', context: 'The fixture must preserve an unanswered request.', question: 'Which deployment?', options: ['Canary', 'Fleet'],

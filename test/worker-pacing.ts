@@ -60,6 +60,12 @@ assert.equal(pick(claude([overall, scoped])).choice?.pace, 1.8);
 assert.equal(pick(claude([overall])).choice?.weekly.length, 1, 'absent scope is not synthesized as zero');
 assert.equal(pick(claude([overall, weekly(99, .5, 'claude:seven_day_sonnet')])).choice?.pace, .4);
 assert.equal(pick(claude([overall, weekly(10, .5, 'claude:unidentified')])).choice?.quota, 'unknown');
+const unresolved = { account_id: 3, model: null };
+const uncertain = claude([weekly(5, .5, 'claude:seven_day'), weekly(95, .5, 'claude:seven_day_opus')]);
+assert.equal(selectWorker([unresolved], [uncertain], new Map(), at, true).choice?.quota, 'unknown');
+assert.equal(selectWorker([unresolved, model], [uncertain, account(1, [weekly(20, .5)])], new Map(), at, true).choice?.account.id, 1,
+  'an unresolved Claude default with model-specific windows cannot outrank known unreserved quota');
+assert.equal(selectWorker([unresolved], [claude([overall])], new Map(), at, true).choice?.quota, 'known');
 const aliases = [account(1, [weekly(40, .8)], { identity: 'same-sign-in' }), account(2, [weekly(40, .8)], { identity: 'same-sign-in' })];
 assert.equal(pick(...aliases).choice?.account.id, 1);
 assert.equal(pick(...aliases).choice?.pace, .5, 'sign-in aliases never create summed quota or a credit multiplier');
