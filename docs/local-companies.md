@@ -14,6 +14,8 @@ Read/write/outcome grants are reloaded from the configured file for each authori
 
 New `/api/companies/...`, exact `/api/outcomes` and `/api/company-management` are owned by the strict company mount, including disabled/denied/unknown cases; there is no primary fallback. Legacy `/api/tool` and `/api/accounts/refresh` remain on the original Harness only. Same-loopback authorities and Origin/JSON checks apply. Bootstrap sends only display-safe descriptors/read path names, never operator maps, grants or DB paths. A failed browser install stays unavailable and never starts ordinary primary refresh on that page.
 
+Normal project.status events and durable inbox notices are preserved for leads/subscribers in the owning company. The mount does not enqueue prompts or change session scheduling state. A separately authorized future Host may deliver these stored notices under its normal policy.
+
 Shutdown uses the existing web close promise: finish admitted HTTP work before closing secondary DB handles. It does not stop/restart any secondary runtime because none exists. Rollback removes `--companies` or the mount configuration during a separately authorized normal Serve restart; preserve all company databases and committed project changes. Re-enable with the same approved canonical config to recover those rows. Do not restore old authority/DB snapshots to create capacity or retry unknown writes.
 
 The close path explicitly tracks company/outcome handler promises in addition to draining sockets, so a client disconnect does not permit closing DBs ahead of awaited application work. Current strict management DB effects are synchronous after body parsing; a test-only async handler delay exercises the broader shutdown contract. Startup rechecks the opened SQLite filename and current file identity against preflight; this is not atomic hostile-filesystem ABA protection.
@@ -36,22 +38,22 @@ $env:HARNESS_HOME='D:/Companies/openwatt'; $env:HARNESS_COMPANY='openwatt'
 # If uninitialised and approved: node src/cli.ts init --me manu --name Manu
 node src/cli.ts --as manu project_list
 # After inspecting the inventory, create only missing approved slugs; existing rows are kept.
-node src/cli.ts --as manu project_define slug=openwatt
-node src/cli.ts --as manu project_define slug=openwatt-web
-node src/cli.ts --as manu project_define slug=openwatt-droid
+node src/cli.ts --as manu project_define slug=openwatt name=openwatt
+node src/cli.ts --as manu project_define slug=openwatt-web name=openwatt-web
+node src/cli.ts --as manu project_define slug=openwatt-droid name=openwatt-droid
 
 # BeautifulCode
 $env:HARNESS_HOME='D:/Companies/beautifulcode'; $env:HARNESS_COMPANY='beautifulcode'
 # If uninitialised and approved: node src/cli.ts init --me manu --name Manu
 node src/cli.ts --as manu project_list
-node src/cli.ts --as manu project_define slug=rapport
-node src/cli.ts --as manu project_define slug=tortilla
-node src/cli.ts --as manu project_define slug=ifritview
-node src/cli.ts --as manu project_define slug=offcut
-node src/cli.ts --as manu project_define slug=expedition
+node src/cli.ts --as manu project_define slug=rapport name=rapport
+node src/cli.ts --as manu project_define slug=tortilla name=tortilla
+node src/cli.ts --as manu project_define slug=ifritview name=ifritview
+node src/cli.ts --as manu project_define slug=offcut name=offcut
+node src/cli.ts --as manu project_define slug=expedition name=expedition
 ```
 
-Set each per-home environment **before** any approved init command. The blocks above are a proposal, not an automatic idempotent seed script: `project_define` is an upsert, so confirm absence before each create. It defaults display name to the slug. Do not invent tickets, workload, project leads or workdir grants. `D:/Code/<project>` references do not authorize writes there.
+Set each per-home environment **before** any approved init command. The blocks above are a proposal, not an automatic idempotent seed script: `project_define` is an upsert, so confirm absence before each create. A new project requires an explicit name; the proposed display names above match the approved slugs pending owner confirmation. Do not invent tickets, workload, project leads or workdir grants. `D:/Code/<project>` references do not authorize writes there.
 
 T113's existing `tools/plan-company-bootstrap.ts`/`src/company-bootstrap.ts` remains a JSON-only dry-run validator with canonical registry/snapshot and explicit origin checks. Its manifest requires synthetic workload/tickets and is not a live apply tool; do not fabricate tickets to force the project-only seed through it. Reuse its read-only planning/inventory discipline. When real workload/appointments are supplied, that separate planner can prepare their richer seed.
 

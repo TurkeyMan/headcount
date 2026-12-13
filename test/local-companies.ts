@@ -6,6 +6,7 @@ import { request as httpRequest } from 'node:http';
 import { localCompaniesFixture } from './fixtures/local-companies.ts';
 import { openLocalCompanyManagement } from '../src/local-company-management.ts';
 import { TOOLS } from '../src/tools.ts';
+import { Harness } from '../src/harness.ts';
 const f = localCompaniesFixture();
 let web: Awaited<ReturnType<typeof f.start>> | undefined, count = 0;
 const pass = (name: string) => console.log(`PASS ${++count} ${name}`);
@@ -70,6 +71,31 @@ try {
   assert.equal((await fetch(web.url+'/api/companies/openwatt/management/projects')).status,403);
   f.config.companies[0].reads=['state','positions','projects']; f.save();
   pass('file policies reload per write/read/outcome; revocation hides original-company results and restores without replay');
+
+  // Normal project inbox records remain durable, without scheduling any secondary runtime.
+  for (const id of ['openwatt','beautifulcode']) f.inspect(id, db => {
+    const h = new Harness(db), agent = h.hire({handle:'subscriber',kind:'agent',position:'manager'});
+    h.subscribe(agent.id,'project','same');
+    h.defineProject({slug:'same',lead:agent.handle,by:h.staff('operator').id});
+  });
+  const inbox = (id: string) => f.inspect(id, db => ({
+    events:db.all("SELECT * FROM events WHERE type='project.status' ORDER BY id"),
+    notices:db.all('SELECT n.* FROM notices n JOIN events e ON e.id=n.event_id WHERE e.type=? ORDER BY n.id','project.status'),
+  }));
+  const otherInbox = inbox('beautifulcode'), primaryInbox = f.primary.db.all("SELECT * FROM events WHERE type='project.status'");
+  const ownBefore = inbox('openwatt');
+  f.config.companies[0].writes.forEach(grant => grant.relatedStaff.push('subscriber')); f.save();
+  assert.equal((await action('openwatt','project_define',{slug:'same',health:'red',now:'Owned project update'})).status,200);
+  const ownAfter = inbox('openwatt');
+  assert.equal(ownAfter.events.length,ownBefore.events.length+1);
+  assert.equal(ownAfter.notices.length,ownBefore.notices.length+1);
+  const notice = ownAfter.notices.at(-1)! as {staff_id:number;delivered_at:string|null};
+  assert.equal(notice.staff_id,f.inspect('openwatt',db=>db.get<{id:number}>('SELECT id FROM staff WHERE handle=?','subscriber')!.id));
+  assert.equal(notice.delivered_at,null);
+  assert.deepEqual(inbox('beautifulcode'),otherInbox);
+  assert.deepEqual(f.primary.db.all("SELECT * FROM events WHERE type='project.status'"),primaryInbox);
+  assert.deepEqual(runtime(),baselineRuntime);
+  pass('agent lead/subscriber receives owning-company event and notice only; no session/prompt queue or usage changes');
 
   let handlerCalls=0;
   const kb = ['knowledge_query','kb_read','kb_write','kb_history','kb_archive'].map(name=>{const d=TOOLS.find(t=>t.name===name)!;return {d,run:d.run};});
