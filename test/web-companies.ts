@@ -10,7 +10,7 @@ import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
 import { startWeb } from '../src/web.ts';
 import { registerCompany } from '../src/company-registration.ts';
-import { FencedHarness, openWebCompanies, secondaryAllows, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
+import { FencedHarness, openStartupWebCompanies, openWebCompanies, secondaryAllows, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
 import { TOOLS } from '../src/tools.ts';
 const TOOL_NAMES = TOOLS.map(t => t.name);
 
@@ -258,6 +258,45 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   closedAfter(config([{ id: 'headcount', home: headcount.context.home }, { id: 'openwatt', home: openwatt.context.home }, { id: 'unregistered', home: unregistered.context.home }]), /no company record/);
   assert.throws(() => openWebCompanies(headcount.h, 'operator', { ...three, version: 1 }));
   pass('mismatched ID, operator, overlap, missing record or wrong first company refuse startup and close every owned handle');
+}
+
+// 7. The existing Serve invocation reads a fresh registry path from its home at startup.
+{
+  const primaryConfig = headcount.context.configPath;
+  const registryPath = join(headcount.context.home, 'registry.json');
+  const flagPath = join(root, 'flag-registry.json');
+  const setPath = (companyRegistryPath?: string | number) =>
+    writeFileSync(primaryConfig, JSON.stringify({ me: 'operator', companyRegistryPath }));
+  const check = async (ids: string[], flag?: string) => {
+    const { web, call } = await listen(headcount.h, openStartupWebCompanies(headcount.h, 'operator', flag));
+    try {
+      assert.deepEqual((await call('/api/company-registry')).json.companies.map((c: { id: string }) => c.id), ids);
+      assert.equal((await call('/api/company/headcount/state')).json.me, 'operator');
+      if (!ids.includes('openwatt')) assert.equal((await call('/api/company/openwatt/state')).status, 404);
+    } finally {
+      await web.close();
+    }
+  };
+  writeFileSync(registryPath, JSON.stringify(three));
+  writeFileSync(flagPath, JSON.stringify({ ...three, companies: three.companies.slice(0, 2) }));
+  setPath('registry.json');
+  await check(['headcount', 'openwatt', 'beautifulcode']);
+  setPath(3);
+  await check(['headcount', 'openwatt'], flagPath);
+  await check(['headcount']);
+  setPath('missing.json');
+  await check(['headcount']);
+  setPath('registry.json');
+  writeFileSync(registryPath, '{');
+  assert.throws(() => openStartupWebCompanies(headcount.h, 'operator', registryPath), SyntaxError);
+  await check(['headcount']);
+  writeFileSync(registryPath, JSON.stringify({ ...three, version: 1 }));
+  await check(['headcount']);
+  writeFileSync(registryPath, JSON.stringify(three));
+  await check(['headcount', 'openwatt', 'beautifulcode']);
+  setPath();
+  await check(['headcount']);
+  pass('config-relative registry enables companies, flag takes precedence, and invalid or removed config leaves Headcount available');
 }
 
 legacy.h.db.raw.close(); headcount.h.db.raw.close();

@@ -10,9 +10,9 @@ a maintenance window and the operator's backup procedure. Registration commands 
 - **Inventory the current Serve launch:** `HARNESS_HOME`, `HARNESS_COMPANY` (set or unset), the operator handle (`--as`,
   `HARNESS_USER` or config `me`), port, and every flag and environment variable of the pinned preload/follower/restart
   invocation.
-- **Check for `--companies`:** if the current launch passes `--companies <file>` (the retired T-203 version 1
-  management file), remove that flag in this rollout. The new code accepts only the version 2 format below, so an old file
-  makes Serve refuse to start. That refusal is safe, but it is an outage until the flag is removed.
+- **Check the registry source:** an explicit `--companies <file>` takes precedence over `companyRegistryPath` in the primary
+  home's `config.json`. The normal detached Serve launcher should keep its existing invocation. The config-based sequence below
+  assumes it does not already pass `--companies`. Both sources accept the version 2 format below.
 - **Quiesce and back up:** use the approved shutdown procedure, then take a consistent SQLite backup that covers WAL
   state, config and records. Record hashes of the source, config and backups outside the DB.
 
@@ -75,9 +75,12 @@ Only after stage A is verified and Morgan has approved the secondary scope (see 
    ```
 
    Headcount must come first, with exactly its runtime ID and home, and its operator must be the Serve operator. Every
-   entry must have a matching company record and an active local human operator in its own DB. Startup refuses on any
-   mismatch, overlap, duplicate or missing record, before it opens any secondary database.
-4. **Restart Serve** with the same launch plus `--companies <file>`. Verify:
+   entry must have a matching company record and an active local human operator in its own DB. A mismatch, overlap, duplicate
+   or missing record prevents the secondary mount.
+4. **Add `"companyRegistryPath": "<approved absolute registry path>"`** to the primary home's `config.json`, keeping its
+   other keys. A relative registry path resolves from the directory containing `config.json`. Request an ordinary Serve restart
+   with the same invocation. At startup a missing or invalid configured registry logs `[web] configured company registry unavailable`
+   and leaves Headcount available by itself. Treat that message as a failed activation check. Verify:
    - The selector lists Headcount, OpenWatt and BeautifulCode. Switching companies loads `/c/<id>/`.
    - Each company shows only its own people, projects and tickets. The same local IDs (for example T-1) resolve per company.
    - A runtime action in a secondary (for example spawning a worker) is refused with "Not available for company …".
@@ -85,6 +88,6 @@ Only after stage A is verified and Morgan has approved the secondary scope (see 
 
 Secondaries have no Host, so messages and mentions there are stored as undelivered notices. Before any later step attaches a Host to a secondary (T-92), review those notices: under T-221 a human's direct message or mention starts the addressed agent.
 
-**Rollback for B:** restart Serve without `--companies`. The app returns to Headcount alone (stage A), and the secondary
-homes and records stay as they are. Removing a single company means removing its entry from the file and restarting. No
-data is deleted or moved in either case.
+**Rollback for B:** remove only `companyRegistryPath` from the primary `config.json` and request an ordinary restart; a deployment
+using the explicit flag must remove that flag instead. The app returns to Headcount alone (stage A), and the secondary homes
+and records stay as they are. To remove one company, remove its registry entry and restart.

@@ -2,8 +2,8 @@
 // Headcount (the Serve database) is borrowed: its Harness, Host and close belong to the CLI.
 // Secondary companies are owned here: validated before any open, closed by the web lifecycle,
 // and fenced so no request can queue, wake, restart or probe a runtime for them (T-92 boundary).
-import { realpathSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { DB } from './db.ts';
 import { Harness, HarnessError } from './harness.ts';
@@ -139,6 +139,34 @@ export function openWebCompanies(primary: Harness, operator: string, config: unk
     }
   } catch (error) { close(); throw error; }
   return done(list);
+}
+
+/** Resolve the operator's registry once at startup, before creating the web listener. */
+export function openStartupWebCompanies(primary: Harness, operator: string, companyFlag?: string): WebCompanies {
+  if (companyFlag) {
+    console.info('[web] company registry source: --companies');
+    return openWebCompanies(primary, operator, JSON.parse(readFileSync(resolve(companyFlag), 'utf8')));
+  }
+
+  const configPath = primary.context.configPath;
+  try {
+    const path: unknown = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8'))?.companyRegistryPath : undefined;
+    if (path !== undefined) {
+      if (typeof path !== 'string' || !path.trim()) throw new HarnessError('companyRegistryPath must be a nonempty path');
+      const registry: unknown = JSON.parse(readFileSync(resolve(dirname(configPath), path), 'utf8'));
+      const companies = openWebCompanies(primary, operator, registry);
+      console.info('[web] company registry source: config.json companyRegistryPath');
+      return companies;
+    }
+  } catch (error) {
+    // A cleanup failure is not a safe Headcount-only startup.
+    if (error instanceof AggregateError) throw error;
+    const reason = error instanceof SyntaxError ? 'invalid JSON' : error instanceof Error ? error.message : 'cannot read registry';
+    console.error(`[web] configured company registry unavailable: ${reason}; using Headcount only`);
+    return openWebCompanies(primary, operator, undefined);
+  }
+  console.info('[web] company registry source: none (Headcount only)');
+  return openWebCompanies(primary, operator, undefined);
 }
 
 // ── Secondary action table ──
