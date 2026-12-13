@@ -16,8 +16,14 @@ import { recordFinalisationArtifact, recordFinalisationPlan, recordFinalisationO
 import { canonicalJson, hashValue, validateMetadataHash } from '../src/finalisation-metadata-format.ts';
 import { startWeb } from '../src/web.ts';
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
-if (process.argv[2] === '--metadata-worker') {
+if (process.argv[2] === '--metadata-mcp') {
+  const h = new Harness(new DB(new CompanyContext(process.argv[3]!, 'metadata-A')));
+  const { serveStdio } = await import('../src/mcp.ts');
+  await serveStdio({ h, staffId: Number(process.argv[4]) });
+} else if (process.argv[2] === '--metadata-worker') {
   const [, , , home, actor, ticket, tool, input] = process.argv;
   const h = new Harness(new DB(new CompanyContext(home!, 'metadata-A')));
   process.send!({ ready: true });
@@ -198,7 +204,20 @@ if (process.argv[2] === '--metadata-worker') {
     assert.equal((await post({ ticket: tid, input: { ...declaration, request_key: 'http-record' } })).status, 200);
     const before = counts(); assert.equal((await post({ ticket: tid, input: declaration, finalised: true })).status, 400); assert.deepEqual(counts(), before);
   } finally { web.close(); }
-  ok('normal CLI and HTTP entry points preserve strict identity-bound metadata semantics');
+  const client = new Client({ name: 'metadata-regression', version: '1' });
+  const transport = new StdioClientTransport({ command: process.execPath,
+    args: ['--disable-warning=ExperimentalWarning', resolve('test/finalisation-metadata.ts'), '--metadata-mcp', context.home, String(coder)], stderr: 'pipe' });
+  try {
+    await client.connect(transport);
+    const tools = await client.listTools();
+    assert.equal(tools.tools.find(t => t.name === 'finalisation_artifact_record')!.inputSchema.additionalProperties, false);
+    const result = await client.callTool({ name: 'finalisation_artifact_record', arguments: { ticket: tid, input: { ...declaration, request_key: 'mcp-record' } } });
+    assert.notEqual(result.isError, true);
+    const before = counts();
+    const forged = await client.callTool({ name: 'finalisation_artifact_record', arguments: { ticket: tid, input: { ...declaration, request_key: 'mcp-forged' }, finalised: true } });
+    assert.equal(forged.isError, true); assert.deepEqual(counts(), before);
+  } finally { await client.close(); }
+  ok('normal CLI, HTTP and actual stdio MCP preserve strict identity-bound metadata semantics');
   assert.equal(existsSync(declaredPath), false);
   const beforeClose = counts(), oldBytes = h.db.get<any>('SELECT canonical_json FROM finalisation_plans WHERE id=?', p.id)!.canonical_json;
   h.db.raw.close(); const reopened = new DB(context); assert.equal(reopened.get<any>('SELECT canonical_json FROM finalisation_plans WHERE id=?', p.id)!.canonical_json, oldBytes);
