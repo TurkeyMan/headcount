@@ -138,6 +138,15 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; heigh
 dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; } dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
 
 .chat { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.worker-progress { padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.worker-progress-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+.worker-progress-copy { flex: 1 1 220px; overflow-wrap: anywhere; }
+.worker-progress-copy strong { margin-right: 8px; }
+.worker-progress time { font-size: 12px; white-space: nowrap; }
+.worker-progress details { margin-top: 4px; font-size: 12px; }
+.worker-progress summary { cursor: pointer; }
+.worker-progress ol { list-style: none; margin: 4px 0 0; padding: 0; max-height: min(10rem, 15vh); overflow-y: auto; }
+.worker-progress li { padding: 6px 0; border-top: 1px solid var(--line); }
 .msgs { flex: 1; min-height: 0; overflow: auto; padding: 16px 24px; }
 .msg { max-width: 760px; margin-bottom: 14px; } .msg .who { font-weight: 600; } .msg .when { color: var(--muted); font-size: 12px; margin-left: 6px; font-weight: 400; }
 .msg .text { white-space: pre-wrap; overflow-wrap: anywhere; } .msg.mine .who { color: var(--accent); }
@@ -803,6 +812,35 @@ async function openModelDialog(d) {
   } catch (e) { if (dialog.open) { status.className = 'err'; status.textContent = e.message; } }
 }
 
+function workerProgressLine(withHistory = false) {
+  const summary = el('span', { role: 'status' }), age = el('time', { class: 'muted' });
+  const list = withHistory ? el('ol') : null;
+  const history = list ? el('details', { hidden: true }, el('summary', {}, 'Recent updates'), list) : null;
+  const node = el('section', { class: 'worker-progress', 'aria-label': 'Progress updates', hidden: true },
+    el('div', { class: 'worker-progress-row' }, el('span', { class: 'worker-progress-copy' }, el('strong', {}, 'Latest update'), ' ', summary), age), history);
+  const setAge = (time, at) => {
+    time.dateTime = at ?? '';
+    time.title = at ? new Date(at).toLocaleString() : '';
+    time.textContent = ago(at);
+  };
+  let snapshot = '';
+  return { node, update(progress, earlier = []) {
+    node.hidden = !progress;
+    const text = progress?.summary ?? '';
+    if (summary.textContent !== text) summary.textContent = text;
+    setAge(age, progress?.at);
+    if (!history) return;
+    history.hidden = !earlier.length;
+    const next = JSON.stringify(earlier);
+    if (next !== snapshot) {
+      snapshot = next;
+      list.replaceChildren(...earlier.map(entry => el('li', { class: 'worker-progress-row' },
+        el('span', { class: 'worker-progress-copy' }, entry.summary), el('time', { class: 'muted' }))));
+    }
+    earlier.forEach((entry, i) => setAge(list.children[i].lastElementChild, entry.at));
+  } };
+}
+
 async function viewStaff(handle, tab) {
   const asked = location.hash, d = await api('staff/' + handle), agent = d.kind === 'agent';
   if (location.hash !== asked) return;   // navigated elsewhere while this loaded: the newer view owns the page (and the URL)
@@ -815,16 +853,26 @@ async function viewStaff(handle, tab) {
   // Only while the URL still names this member without a tab: after the await above the user may have moved on (Back, a link), and that newer entry must not be overwritten.
   const [sec, who, shown] = parts();
   if (sec === 'team' && who === handle && !shown) history.replaceState(history.state, '', `#/team/${encodeURIComponent(handle)}/${tab}`);
+  const origin = location.hash;
   const top = el('div', { class: 'top' }, el('h1', { title: d.name !== d.display ? d.name : null }, linkify(d.display || d.name)),
     el('div', { class: 'meta' }, '@' + d.handle + ' · ' + (d.positions.map(p => p.title).join(', ') || 'no seat') + ' · ',
       el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('button', { class: 'pill model-action', disabled: !d.active, onclick: () => openModelDialog(d), title: d.active ? 'Change the model for this live session' : 'No live session. Change next-session defaults in Settings.' }, d.active ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`, d.active ? ' ▾' : '') : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
     el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label))));
   const body = el('div', { class: 'body' });
+  const isCurrent = () => origin === location.hash && body.isConnected;
   const asking = (d.asking || []).filter(r => r.status === 'open');
   main.replaceChildren(...[top, asking.length ? el('div', { class: 'askbar' }, asking.map(r => el('a', { href: '#/decisions' }, el('strong', {}, `${d.display || d.name} is waiting on ${r.to === '@' + S.me ? 'your' : r.to + "'s"} decision: `), r.question, ' ', el('u', {}, 'Open ' + r.id)))) : null, body].filter(Boolean));
 
   if (tab === 'chat') {
     body.className = 'body flush';
+    const progress = workerProgressLine(true);
+    if (agent) body.append(progress.node);
+    let progressRequest = 0;
+    async function loadProgress() {
+      const request = ++progressRequest;
+      const [latest, ...earlier] = await api('staff/' + encodeURIComponent(handle) + '/progress');
+      if (isCurrent() && request === progressRequest) progress.update(latest, earlier);
+    }
     // T-28: say so when others are in this chat, so it isn't mistaken for private.
     // The notice is fed by the pane's own load of the conversation it displays and sends to (never a fresh dmWith pick),
     // so it follows joins while the tab is open and stays on the same chat as the transcript and Send.
@@ -840,12 +888,18 @@ async function viewStaff(handle, tab) {
     }, 'dm:' + handle, showNotice);
     body.append(notice);
     body.append(handle === S.me ? el('div', { class: 'empty' }, 'This is you.') : pane.node);
-    if (handle !== S.me) { await pane.load(); every(() => pane.load()); }
+    const loadChat = async () => {
+      await Promise.all([handle === S.me ? null : pane.load(), agent ? loadProgress().catch(() => {}) : null]);
+    };
+    try { await loadChat(); }
+    catch (e) { if (isCurrent()) throw e; }
+    if (isCurrent() && (agent || handle !== S.me)) every(loadChat);
   } else if (tab === 'session') {
     if (!d.sessions.length) return body.append(el('div', { class: 'empty' }, 'No session yet. This agent starts one when it receives a message or a ticket.'));
     let current = d.sessions[0].id, count = -1;
     const log = el('div', { class: 'log' });
-    const picker = el('select', { style: 'width:auto;max-width:100%', onchange: () => { current = picker.value; count = -1; load(); } },
+    const progress = workerProgressLine();
+    const picker = el('select', { style: 'width:auto;max-width:100%', onchange: () => { current = picker.value; count = -1; progress.update(null); load(); } },
       d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · ${sessionCostLabel(s)}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
     const info = el('div', { class: 'muted', style: 'margin-top:8px' });
     const KIND = { PROMPT: 'received', STEER: 'received while working', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
@@ -859,10 +913,11 @@ async function viewStaff(handle, tab) {
     async function load() {
       const want = current, wantView = view, mine = ++loads;
       const [fresh, payload] = await Promise.all([api(`session/${want}`), api(`session/${want}/${wantView === 'record' ? 'record' : 'log'}?tail=400`)]);
-      if (mine !== loads || want !== current || wantView !== view || fresh.id !== want) return;
+      if (!isCurrent() || mine !== loads || want !== current || wantView !== view || fresh.id !== want) return;
       const i = d.sessions.findIndex(x => x.id === want);
       if (i < 0) return;
       const s = d.sessions[i] = fresh, sw = s.switching || {};
+      progress.update(s.progress);
       info.replaceChildren(spendChip(s.spend, 'session'), ' A session is the agent\'s private working context; nobody else reads it. ',
         `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.selection ? `Selected at creation: ${s.selection.model ?? 'the provider default'} on ${s.selection.account}. ${s.selection.reason}. ` : '', ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
         s.record_bytes ? `Record ${mb(s.record_bytes)}. ` : '', sw.from ? `Took over from ${sw.from}. ` : '', sw.to ? `Handed over to ${sw.to}. ` : '',
@@ -925,7 +980,12 @@ async function viewStaff(handle, tab) {
     picker.addEventListener('change', showComposer); showComposer();
     // a standing agent can go through several sessions (turn cap, failures, limits): say so, so the newest short one is not taken for all of it
     const earlier = d.sessions.length > 1 ? el('div', { class: 'muted', style: 'margin:4px 0' }, `${d.sessions.length - 1} earlier session${d.sessions.length > 2 ? 's' : ''} for this agent: ${d.sessions.slice(1).map(x => `${x.id} (${x.turns} turns${x.error ? ', ' + x.error.slice(0, 40) : ''})`).join(', ')}. Pick one above to read it.`) : null;
-    body.append(el('div', { class: 'sesshead' }, el('label', { style: 'font-weight:600;margin-right:6px' }, 'Session'), picker, views, earlier, info, moveBox), log); main.append(composer); await load(); body.scrollTop = body.scrollHeight; every(load);
+    // Keep progress above the scroller so it is visible when the transcript opens at the latest entry.
+    body.before(progress.node);
+    body.append(el('div', { class: 'sesshead' }, el('label', { style: 'font-weight:600;margin-right:6px' }, 'Session'), picker, views, earlier, info, moveBox), log); main.append(composer);
+    try { await load(); }
+    catch (e) { if (isCurrent()) throw e; }
+    if (isCurrent()) { body.scrollTop = body.scrollHeight; every(load); }
   } else if (tab === 'context') {
     const notes = rows => rows.length ? el('dl', {}, rows.map(n => [el('dt', {}, n.key), el('dd', {}, linkify(n.value), el('span', { class: 'muted' }, `  (${n.updated_by}, ${when(n.updated_at)})`))])) : el('div', { class: 'muted' }, 'Nothing pinned.');
     body.append(...[

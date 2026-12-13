@@ -152,6 +152,17 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
             from: st.from_session ? `S-${st.from_session}` : null, to: st.to_session ? `S-${st.to_session}` : null }))(h.switchState(x)),
           record_bytes: recordSize(x.id) });
 
+  type Progress = { summary: string; at: string };
+  // Only shared progress summaries, in event order. Other actors' ticket changes don't count as this agent's work.
+  const memberProgress = (staffId: number) => h.db.all<Progress>(
+    `SELECT CASE WHEN length(summary)>360 THEN substr(summary, 1, 360) || '…' ELSE summary END AS summary,
+            created_at AS at FROM events WHERE actor_id=?
+     AND (type='worker.progress' OR type='ticket.progress' OR type='ticket.status') ORDER BY id DESC LIMIT 8`, staffId);
+  // Ticket activity has no session provenance. The payload is used only to match explicit updates to this session.
+  const sessionProgress = (x: Session) => h.db.get<Progress>(
+    `SELECT summary, created_at AS at FROM events WHERE type='worker.progress' AND actor_id=?
+     AND json_extract(payload, '$.session')=? ORDER BY id DESC LIMIT 1`, x.staff_id, x.id) ?? null;
+
   const routes: [method: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET', /^\/api\/state$/, () => ({
@@ -185,7 +196,14 @@ export function startWeb(h: Harness, opts: { me: string; port?: number; onListen
         tickets: h.findTickets({ assignee: s.handle, open_only: true }).map(ticketSummary), owned: h.findTickets({ owner: s.handle, open_only: true }).map(ticketSummary),
       };
     }],
-    ['GET', /^\/api\/session\/S?-?(\d+)$/, m => sessionRow(h.session(Number(m[1])))],
+    ['GET', /^\/api\/staff\/([\w-]+)\/progress$/, m => {
+      const s = h.staff(m[1]);
+      return s.kind === 'agent' ? memberProgress(s.id) : [];
+    }],
+    ['GET', /^\/api\/session\/S?-?(\d+)$/, m => {
+      const session = h.session(Number(m[1])), row = sessionRow(session);
+      return { ...row, progress: row.private_record ? null : sessionProgress(session) };
+    }],
     ['GET', /^\/api\/session\/S?-?(\d+)\/log$/, (m, _b, url) => sessionLog(Number(m[1]), Number(url.searchParams.get('tail') ?? 300))],
     // T-7: the full record, as one history across runtimes: [{n, kind, role, name, text}], newest last
     ['GET', /^\/api\/session\/S?-?(\d+)\/record$/, (m, _b, url) => {

@@ -167,6 +167,8 @@ CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY, type TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
   actor_id INTEGER, summary TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_progress_actor ON events(actor_id, id)
+  WHERE type='worker.progress' OR type='ticket.progress' OR type='ticket.status';
 CREATE TABLE IF NOT EXISTS subscriptions (
   id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id),
   target_type TEXT NOT NULL,                   -- ticket | conversation | kb_article | project | tag | event_type | staff
