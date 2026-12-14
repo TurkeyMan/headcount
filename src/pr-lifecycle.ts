@@ -1,7 +1,9 @@
 // T-247: the host's side of the draft PR lifecycle.
 // - A PASS on a round pinned to PR heads marks the PR ready; a new round on a PR link puts it back to draft. The review tools
 //   only queue these (pr_actions); this runs them in the host process with the operator's gh identity, never a worker's.
-//   A failure shows on the ticket and never touches the verdict.
+//   A failure shows on the ticket and never touches the verdict. GitHub cannot make "ready" conditional on a head, so ready is a
+//   best-effort signal (D-155): checked before, re-checked after and reverted on a race. Merge authority stays a PASS covering
+//   the current head plus green CI. A ready that may have reached GitHub is persisted (mutating_at) and reconciled, never dropped.
 // - An open ticket PR more than N commits behind its default branch earns the ticket's assignee one loud rebase notice per
 //   threshold crossing. It runs on the host's existing scheduler tick beside the GitHub follower, not on a poller of its own.
 import { execFile } from 'node:child_process';
@@ -22,13 +24,14 @@ export const hostGh: Gh = (args, signal) => new Promise((resolve, reject) => {
   });
 });
 
-type Action = { id: number; ticket_id: number; pr: string; action: 'ready' | 'draft'; request_event_id: number; actor_id: number; attempts: number };
+type Action = { id: number; ticket_id: number; pr: string; action: 'ready' | 'draft'; request_event_id: number; actor_id: number; attempts: number; mutating_at: string | null };
 type Options = { gh?: Gh; log?: (line: string) => void; now?: () => number; behindEveryMs?: number; retryMs?: number };
 
 export const PR_ACTION_ATTEMPTS = 3;
 export const PR_BEHIND_EVERY_MS = 10 * 60_000;
 const PR_IN_TEXT = /https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/g;
 const short = (sha: string) => sha.slice(0, 12);
+const lower = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
 class Stopped extends Error { constructor() { super('PR lifecycle stopped'); } }
 const parts = (pr: string) => { const [, , , owner, repo, , n] = pr.split('/'); return { owner, repo, n }; };
@@ -121,55 +124,67 @@ export class PrLifecycle {
     return this.allowed(row);
   }
 
+  /** Mark (or clear) that a gh pr ready may have reached GitHub. Persisted first, so an interruption is reconciled, not dropped. */
+  private uncertain(row: Action, on: boolean) {
+    row.mutating_at = on ? new Date(this.now()).toISOString() : null;
+    this.h.db.run('UPDATE pr_actions SET mutating_at=? WHERE id=?', row.mutating_at, row.id);
+  }
+
+  /** Return a PR the host may have made ready to draft. A failure throws to apply's retry, with the row still uncertain. */
+  private async revert(row: Action, view: { isDraft: boolean; headRefOid: string }, why: string, round?: number, reviewed?: string) {
+    if (!view.isDraft) await this.call(['pr', 'ready', row.pr, '--undo']);
+    this.finish(row, 'skipped', `${view.isDraft ? 'Not ready' : 'Reverted'}: ${why}`);
+    if (!view.isDraft) this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.ready_reverted',
+      `Host returned ${row.pr} to draft ${why}.`, { pr: row.pr, round, reviewed, head: view.headRefOid });
+  }
+
   private async apply(row: Action) {
-    const ok = this.allowed(row);
-    if (typeof ok === 'string') return this.finish(row, 'skipped', ok);
     const ready = row.action === 'ready', t = `T-${row.ticket_id}`;
+    // A ready whose gh call may have reached GitHub (interrupted, or its check failed) is reconciled against GitHub, never dropped.
+    const wasUncertain = ready && !!row.mutating_at;
+    const ok = this.allowed(row);
+    if (typeof ok === 'string' && !wasUncertain) return this.finish(row, 'skipped', ok);
     try {
       const view = await this.view(row.pr);
       const again = this.still(row);   // the review may have moved on while GitHub was read
-      if (typeof again === 'string') return this.finish(row, 'skipped', again);
       if (view.state !== 'OPEN') return this.finish(row, 'skipped', `PR is ${String(view.state).toLowerCase()}.`);
-      if (ready && view.headRefOid !== ok.head) {
-        this.finish(row, 'skipped', `Head ${short(view.headRefOid)} is not the reviewed ${short(ok.head!)}.`);
-        this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.ready_held',
-          `${row.pr} not marked ready: its head ${short(view.headRefOid)} moved since the round ${ok.round} PASS (${short(ok.head!)}). ` +
-          'After a trivial rebase, review_rebase marks it ready; otherwise request a review round.',
-          { pr: row.pr, round: ok.round, reviewed: ok.head, head: view.headRefOid });
-        return;
-      }
-      if (view.isDraft !== ready) return this.finish(row, 'done', `Already ${ready ? 'ready' : 'a draft'}.`);
-      await this.call(ready ? ['pr', 'ready', row.pr] : ['pr', 'ready', row.pr, '--undo']);
-      if (ready) {
-        // gh pr ready cannot be conditioned on a head or on our review state, so check both after the fact. If a new round
-        // arrived or a push landed while it ran, an unreviewed head must not stay presented as approved: undo at once.
-        const after = await this.view(row.pr), still = this.still(row);
-        const why = typeof still === 'string' ? still : after.headRefOid !== ok.head ? `its head moved to ${short(after.headRefOid)} while it was being marked` : '';
-        if (why) {
-          try { if (after.state === 'OPEN' && !after.isDraft) await this.call(['pr', 'ready', row.pr, '--undo']); }
-          catch (e) {
-            if (e instanceof Stopped) throw e;
-            row.attempts++;
-            this.finish(row, 'failed', `Could not revert: ${reason(e)}`);
-            this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.action_failed',
-              `Host marked ${row.pr} ready but ${why.replace(/\.$/, '')}, and returning it to draft failed: ${reason(e)}. ` +
-              `It is NOT approved as it stands; run gh pr ready --undo ${row.pr} by hand.`, { pr: row.pr, action: 'revert', error: reason(e) });
-            return;
-          }
-          this.finish(row, 'skipped', `Reverted: ${why}`);
-          this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.ready_reverted',
-            `Host returned ${row.pr} to draft right after marking it ready: ${why.charAt(0).toLowerCase()}${why.slice(1).replace(/\.$/, '')}.`,
-            { pr: row.pr, round: ok.round, reviewed: ok.head, head: after.headRefOid });
+      if (wasUncertain) {
+        const why = typeof again === 'string' ? again.replace(/\.$/, '') : view.headRefOid !== again.head ? `its head ${short(view.headRefOid)} is not the reviewed ${short(again.head!)}` : '';
+        if (why) return await this.revert(row, view, `after an interrupted ready: ${lower(why)}`, typeof again === 'string' ? undefined : again.round, typeof again === 'string' ? undefined : again.head);
+        if (!view.isDraft && typeof again !== 'string') {
+          this.finish(row, 'done', 'Ready, confirmed after an interrupted check.');
+          this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.ready',
+            `Host confirmed ${row.pr} ready for merge after an interrupted check: round ${again.round} PASS covers head ${short(view.headRefOid)}.`,
+            { pr: row.pr, round: again.round, head: view.headRefOid });
           return;
         }
       }
+      if (typeof again === 'string') return this.finish(row, 'skipped', again);
+      if (ready && view.headRefOid !== again.head) {
+        this.finish(row, 'skipped', `Head ${short(view.headRefOid)} is not the reviewed ${short(again.head!)}.`);
+        this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.ready_held',
+          `${row.pr} not marked ready: its head ${short(view.headRefOid)} moved since the round ${again.round} PASS (${short(again.head!)}). ` +
+          'After a trivial rebase, review_rebase marks it ready; otherwise request a review round.',
+          { pr: row.pr, round: again.round, reviewed: again.head, head: view.headRefOid });
+        return;
+      }
+      if (view.isDraft !== ready) return this.finish(row, 'done', `Already ${ready ? 'ready' : 'a draft'}.`);
+      if (ready) this.uncertain(row, true);
+      await this.call(ready ? ['pr', 'ready', row.pr] : ['pr', 'ready', row.pr, '--undo']);
+      if (ready) {
+        // gh pr ready cannot be conditioned on a head or on our review state (D-155: ready is a best-effort signal), so check
+        // both after the fact. If a new round arrived or a push landed while it ran, undo at once.
+        const after = await this.view(row.pr), still = this.still(row);
+        const why = typeof still === 'string' ? still.replace(/\.$/, '') : after.headRefOid !== again.head ? `its head moved to ${short(after.headRefOid)} while it was being marked` : '';
+        if (why) return await this.revert(row, after, `right after marking it ready: ${lower(why)}`, again.round, again.head);
+      }
       this.finish(row, 'done', ready ? 'Marked ready.' : 'Returned to draft.');
       this.h.recordPrTransition(row.ticket_id, row.actor_id, ready ? 'pr.ready' : 'pr.draft', ready
-        ? `Host marked ${row.pr} ready for merge: round ${ok.round} PASS covers head ${short(view.headRefOid)}.`
-        : `Host returned ${row.pr} to draft for review round ${ok.round}.`,
-        { pr: row.pr, round: ok.round, head: view.headRefOid });
+        ? `Host marked ${row.pr} ready for merge: round ${again.round} PASS covers head ${short(view.headRefOid)}.`
+        : `Host returned ${row.pr} to draft for review round ${again.round}.`,
+        { pr: row.pr, round: again.round, head: view.headRefOid });
     } catch (e) {
-      if (e instanceof Stopped) return;   // left pending for the next host; it re-reads GitHub before acting
+      if (e instanceof Stopped) return;   // left pending (and uncertain, if gh pr ready had started) for the next host
       row.attempts++;
       if (row.attempts < PR_ACTION_ATTEMPTS) {
         this.h.db.run(`UPDATE pr_actions SET attempts=?, detail=?, next_at=? WHERE id=? AND state='pending'`, row.attempts, reason(e),
@@ -177,10 +192,12 @@ export class PrLifecycle {
         return;
       }
       this.finish(row, 'failed', reason(e));
-      this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.action_failed',
-        `Host could not ${ready ? 'mark' : 'return'} ${row.pr} ${ready ? 'ready' : 'to draft'} (${t}): ${reason(e)}. ` +
-        `The review verdict stands; run gh pr ready ${ready ? '' : '--undo '}${row.pr} by hand.`,
-        { pr: row.pr, action: row.action, error: reason(e) });
+      this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.action_failed', row.mutating_at
+        ? `Host may have marked ${row.pr} ready (${t}) but could not confirm or undo it: ${reason(e)}. ` +
+          `Unless its head is the reviewed one it is NOT approved as it stands; check it and run gh pr ready --undo ${row.pr} by hand.`
+        : `Host could not ${ready ? 'mark' : 'return'} ${row.pr} ${ready ? 'ready' : 'to draft'} (${t}): ${reason(e)}. ` +
+          `The review verdict stands; run gh pr ready ${ready ? '' : '--undo '}${row.pr} by hand.`,
+        { pr: row.pr, action: row.action, uncertain: !!row.mutating_at, error: reason(e) });
     }
   }
 

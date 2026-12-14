@@ -3394,7 +3394,8 @@ export class Harness {
   /** T-247: queue host-run PR state changes (drained by src/pr-lifecycle.ts). A newer action replaces any still pending on that PR. */
   private queuePrActions(ticketId: number, requestEventId: number, action: 'ready' | 'draft', prs: string[], by: number) {
     for (const pr of new Set(prs)) {
-      this.db.run(`UPDATE pr_actions SET state='skipped', detail='Replaced by a later review action.', finished_at=? WHERE pr=? AND state='pending'`, now(), pr);
+      // A ready whose gh call may already have reached GitHub (mutating_at) stays pending: the host reconciles it first.
+      this.db.run(`UPDATE pr_actions SET state='skipped', detail='Replaced by a later review action.', finished_at=? WHERE pr=? AND state='pending' AND mutating_at IS NULL`, now(), pr);
       this.db.run(`INSERT INTO pr_actions (ticket_id,pr,action,request_event_id,actor_id,next_at,created_at) VALUES (?,?,?,?,?,?,?)`,
         ticketId, pr, action, requestEventId, by, now(), now());
     }

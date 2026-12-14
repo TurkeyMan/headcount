@@ -244,7 +244,8 @@ CREATE TABLE IF NOT EXISTS pr_actions (
   action TEXT NOT NULL CHECK (action IN ('ready','draft')), request_event_id INTEGER NOT NULL REFERENCES events(id),
   actor_id INTEGER NOT NULL REFERENCES staff(id),
   state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','done','skipped','failed')),
-  attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL, finished_at TEXT
+  attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL, finished_at TEXT,
+  mutating_at TEXT   -- set before gh pr ready: the PR may be ready even if what followed failed; reconciled, never dropped
 );
 CREATE INDEX IF NOT EXISTS pr_actions_pending ON pr_actions(state, next_at, id);
 -- T-247: the last behind-master reading per open ticket PR; nudged=1 once the author was told for this threshold crossing.

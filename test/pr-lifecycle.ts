@@ -174,7 +174,7 @@ try {
   held.release(); await pass;
   assert.equal(pr.isDraft, true);
   assert.deepEqual(mutations().slice(-2), [`pr ready ${PR}`, `pr ready ${PR} --undo`]);
-  assert.match(log(rt), /Host returned .*pull\/7 to draft right after marking it ready: a later review action replaced this one/);
+  assert.match(log(rt), /Host returned .*pull\/7 to draft right after marking it ready: a later review round replaced this one/);
   assert.equal(h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM pr_actions WHERE state='pending'`)!.n, 0);
   ok('a new round during gh pr ready: reverted to draft, recorded on the ticket');
 
@@ -198,12 +198,63 @@ try {
   await held.atGate;
   pr.head = C; failUndo = true;
   held.release(); await pass;
+  assert.equal(pr.isDraft, false); assert.equal(lastRow().state, 'pending');
+  for (let i = 1; i < PR_ACTION_ATTEMPTS; i++) { clock += 60_000; await race.tick(); }
   failUndo = false;
   assert.equal(pr.isDraft, false);
-  assert.match(log(rt), /returning it to draft failed: HTTP 502\. It is NOT approved as it stands; run gh pr ready --undo/);
+  assert.match(log(rt), /Host may have marked .*pull\/7 ready .* but could not confirm or undo it: HTTP 502\. Unless its head is the reviewed one it is NOT approved as it stands; check it and run gh pr ready --undo/);
   assert.equal(lastRow().state, 'failed');
   pr.isDraft = true;
-  ok('a failed revert is reported on the ticket with the manual command');
+  ok('a revert that keeps failing is retried, then reported on the ticket with the manual command');
+
+  // ── Interrupted ready (review round 2, P2): the mutation reached GitHub but what followed did not complete. ──
+  let failViewOnce = false;
+  const viewFails = (a: string[]) => a[1] === 'view' && failViewOnce && (failViewOnce = false, true);
+  const flaky = new PrLifecycle(h, { gh: async (a, signal) => { if (viewFails(a)) throw new Error('HTTP 503'); return gh(a, signal); },
+    now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1000 });
+  const ready = () => h.db.get<{ id: number; state: string; mutating_at: string | null; detail: string }>(`SELECT id,state,mutating_at,detail FROM pr_actions WHERE action='ready' ORDER BY id DESC LIMIT 1`)!;
+  const armReadThenFailView = async (request = true) => {
+    pr.head = A;
+    if (request) call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'p2' });
+    await flaky.tick(); passRound(rt);
+    held = hold(a => a[1] === 'ready' && !a.includes('--undo'));
+    const p = flaky.tick();
+    await held.atGate; failViewOnce = true; held.release(); await p;
+    assert.equal(pr.isDraft, false); assert.equal(ready().state, 'pending'); assert.ok(ready().mutating_at);
+  };
+  // (e) the check after gh pr ready fails, then the head moves: the retry reconciles and returns the PR to draft.
+  await armReadThenFailView();
+  pr.head = B; clock += 60_000; await flaky.tick();
+  assert.equal(pr.isDraft, true); assert.match(ready().detail, /^Reverted: after an interrupted ready: its head bbbbbbbbbbbb is not the reviewed aaaaaaaaaaaa/);
+  assert.match(log(rt), /Host returned .*pull\/7 to draft after an interrupted ready: its head bbbbbbbbbbbb is not the reviewed aaaaaaaaaaaa/);
+  ok('ready applied, its check failed, then the head moved: the retry returns the PR to draft and says why');
+  // (f) the same, then a new round: the old ready is not discarded by the new round; it is reconciled first.
+  await armReadThenFailView();
+  call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'p2 new round' });
+  assert.equal(ready().state, 'pending');
+  clock += 60_000; await flaky.tick();
+  assert.equal(pr.isDraft, true); assert.match(ready().detail, /^Reverted: after an interrupted ready: a later review round replaced this one/);
+  ok('ready applied, its check failed, then a new round: the uncertain ready is reconciled, not dropped');
+  // (g) the check failed but nothing changed: the retry confirms the PR ready. (The round from (f) is still pending.)
+  await armReadThenFailView(false);
+  clock += 60_000; await flaky.tick();
+  assert.equal(pr.isDraft, false); assert.equal(ready().state, 'done');
+  assert.match(log(rt), /Host confirmed .*pull\/7 ready for merge after an interrupted check: round \d+ PASS covers head aaaaaaaaaaaa/);
+  pr.isDraft = true;
+  ok('ready applied, its check failed, nothing changed: the retry confirms it ready');
+  // (h) stop() lands during the check after gh pr ready, then a push and a restart: the successor returns it to draft.
+  pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'p2 stop' });
+  await flaky.tick(); passRound(rt);
+  const stopping = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12 });
+  held = hold(a => a[1] === 'view' && !pr.isDraft);
+  const sp = stopping.tick();
+  await held.atGate;
+  await stopping.stop(); await sp;
+  assert.equal(pr.isDraft, false); assert.equal(ready().state, 'pending'); assert.ok(ready().mutating_at);
+  pr.head = C;
+  await new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12 }).tick();
+  assert.equal(pr.isDraft, true); assert.match(ready().detail, /^Reverted: after an interrupted ready: its head cccccccccccc/);
+  ok('stop() during the check after gh pr ready: the next host reconciles and returns a moved head to draft');
 
   // ── Shutdown (review round 1, P2): stop() kills the call in flight, starts nothing new, and loses no action. ──
   pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'last' });
