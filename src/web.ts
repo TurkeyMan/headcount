@@ -357,7 +357,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         active: (a => a ? { session: `S-${a.id}`, status: a.status, started: !!a.sdk_session_id, provider: a.runtime ?? 'claude', account: a.account_id ? h.account(a.account_id).name : null, model: a.model } : null)(h.activeSession(s.id)),
         reports_to: h.managersOf(s).map(x => x.handle), reports: h.reportsOf(s).map(x => x.handle),
         context: { personal: h.ctxList('staff', s.id), positions: seats.map(p => ({ slug: p.slug, title: p.title, notes: h.ctxList('position', p.id) })) },
-        system_prompt: s.kind === 'agent' ? buildSystemPrompt(h, current ?? ({ staff_id: s.id, position_id: null, ticket_id: null } as Session)) : null,
+        system_prompt: s.kind === 'agent' ? (() => { try { return buildSystemPrompt(h, current ?? ({ staff_id: s.id, position_id: null, ticket_id: null } as Session)); } catch (e) { return `(The system prompt cannot be rendered: ${(e as Error).message})`; } })() : null,
         sessions: sessions.map(sessionRow),
         tickets: h.findTickets({ assignee: s.handle, open_only: true }).map(ticketSummary), owned: h.findTickets({ owner: s.handle, open_only: true }).map(ticketSummary),
       };

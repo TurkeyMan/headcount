@@ -76,7 +76,7 @@ try {
     const [code] = await once(p, 'exit');
     assert.equal(code, 0, output); return output;
   }
-  await command(['init', '--me', 'boss', '--name', 'Fixture manager']);
+  await command(['init', '--company-name', 'Fixture company', '--me', 'boss', '--name', 'Fixture manager']);
   delete env.HARNESS_FIXTURE_UNUSED_CREDENTIAL;
   const fixtureDb = new DatabaseSync(join(home, 'harness.db'));
   fixtureDb.exec("UPDATE accounts SET kind='api_key_env', value='HARNESS_FIXTURE_UNUSED_CREDENTIAL' WHERE provider='claude' AND kind='default'");

@@ -1846,7 +1846,7 @@ export class Harness {
       at, ...tags, ...tags).map(r => r.id).filter(x => x !== by && x !== t.owner_id && x !== t.assignee_id);
     if (!experts.length) return;
     this.emit({ type: 'ticket.landed', entity: ['ticket', t.id], actor: by, project_id: t.project_id, notify: experts,
-      summary: `Landed: T-${t.id} "${t.title}" — ${excerpt(t.result ?? '(no result recorded)', 240)}` });
+      summary: `Landed: T-${t.id} "${t.title}" — ${excerpt(t.result ?? '(no result recorded)', 240)} (FYI, because it matches your expertise; no action or reply needed.)` });
   }
 
   /** Self-attributed activity, independent of ticket state and ticket logs. */

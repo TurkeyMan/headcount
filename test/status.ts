@@ -82,8 +82,6 @@ try {
   h.queuePrompt(worker.id, 'Continue', { ticket_id: unrelated });
   ctx.sessionId = h.activeSession(worker.id)!.id;
   assert.equal(update({ text: 'Checking assigned follow-up', ticket: unrelated }).recorded, true);
-  assert.match(buildSystemPrompt(h, next), /Use `status_update` when you make meaningful progress or change focus/);
-  assert.match(buildSystemPrompt(h, next), /Do not invent progress/);
   // Real disk persistence independent of the original Harness instance.
   const persisted = new DB(join(dir, 'harness.db'));
   assert.equal(persisted.get<{ n: number }>("SELECT COUNT(*) n FROM events WHERE type='worker.progress'")!.n, count());

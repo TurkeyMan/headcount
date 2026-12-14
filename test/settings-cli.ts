@@ -14,6 +14,9 @@ const { Host } = await import('../src/host.ts');
 const h = new Harness();
 h.definePosition({ slug: 'principal', title: 'Principal', can_manage: true });
 h.hire({ handle: 'tester', kind: 'human', position: 'principal' });
+h.setStartupGuidance(h.staff('tester').id, { company: { name: 'Fixture company', text: '' } });   // serve requires the startup guidance record
+// ...but not T-218's ownership registration: serve below must start with no company row (T-231 registers the live DB later)
+assert.equal(h.db.get("SELECT 1 x FROM sqlite_master WHERE name='company'") && h.db.get('SELECT 1 x FROM company'), undefined);
 h.db.raw.close();
 Host.prototype.start = function () {};
 const port = scenario === 'override' ? 48172 : scenario === 'default' ? 48173 : 48174;
