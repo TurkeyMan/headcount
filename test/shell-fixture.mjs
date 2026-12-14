@@ -43,7 +43,7 @@ export function startFixture(frontend=path.resolve(here,'../src/web'),{compositi
       return json({error:'Unknown fixture route '+url.pathname},404);
     }
     const files={'/':'index.html','/assets/shell.js':'shell.js','/assets/shell.css':'shell.css'};
-    if(composition)for(const name of ['personal-conversations.js','personal-conversations.css','message-state.js','message-panes.js','message-panes.css','message-renderer.js','message-workspace.js','company-context.js','company-selector.js','attention.js','attention.css','attention-binding.js','management-application.js','management-recovery.js','role-access.js','tickets.js','tickets.css'])files['/assets/'+name]=name;
+    if(composition)for(const name of ['personal-conversations.js','personal-conversations.css','message-state.js','message-panes.js','message-panes.css','message-renderer.js','message-workspace.js','company-context.js','company-selector.js','attention.js','attention.css','attention-binding.js','management-application.js','management-recovery.js','role-access.js','tickets.js','markdown.js','tickets.css'])files['/assets/'+name]=name;
     if(composition && url.pathname==='/fixture/bootstrap.js'){
       res.writeHead(200,{'content-type':'text/javascript'});return res.end(readFileSync(path.join(here,'shell-composition-bootstrap.js')));
     }

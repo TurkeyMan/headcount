@@ -497,6 +497,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         '/assets/company-selector.js': ['company-selector.js', 'text/javascript; charset=utf-8'],
         '/assets/company-message-transport.js': ['company-message-transport.js', 'text/javascript; charset=utf-8'],
         '/assets/tickets.js': ['tickets.js', 'text/javascript; charset=utf-8'],
+        '/assets/markdown.js': ['markdown.js', 'text/javascript; charset=utf-8'],
         '/assets/ticket-filters.js': ['ticket-filters.js','text/javascript; charset=utf-8'],
         '/assets/ticket-filters.css': ['ticket-filters.css','text/css; charset=utf-8'],
         '/assets/tickets.css': ['tickets.css', 'text/css; charset=utf-8'],

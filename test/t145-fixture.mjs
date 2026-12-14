@@ -4,7 +4,7 @@ import {startRoleCreateBackend} from './t145-backend.mjs';
 const here=dirname(fileURLToPath(import.meta.url));
 export async function startT145Fixture(){
  const fixture=await startRoleCreateBackend();
- const files=new Set(['shell.js','shell.css','company-binding.js','company-message-transport.js','company-context.js','company-selector.js','management-application.js','management-recovery.js','role-access.js','role-create.js','projects.js','projects.css','tickets.js','tickets.css','attention.js','attention.css','attention-binding.js','personal-conversations.js','personal-conversations.css','message-panes.js','message-panes.css','message-state.js','message-renderer.js','message-workspace.js']);
+ const files=new Set(['shell.js','shell.css','company-binding.js','company-message-transport.js','company-context.js','company-selector.js','management-application.js','management-recovery.js','role-access.js','role-create.js','projects.js','projects.css','tickets.js','markdown.js','tickets.css','attention.js','attention.css','attention-binding.js','personal-conversations.js','personal-conversations.css','message-panes.js','message-panes.css','message-state.js','message-renderer.js','message-workspace.js']);
  fixture.setFallback(async(req,res)=>{
   const url=new URL(req.url,fixture.url),json=(value,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));};
   try{
