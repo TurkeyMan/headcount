@@ -244,6 +244,11 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 .tk .more { margin-top: 6px; font-size: 12.5px; }
 .tk .items { padding: 4px 0; } .tk .item { display: grid; grid-template-columns: 18px 1fr; gap: 0 8px; padding: 5px 14px; }
 .tk .item + .item { border-top: 1px solid var(--line); }
+.tk .ticket-secondary>summary,.tk .ticket-history>summary { cursor:pointer;font-size:12px;color:var(--muted);min-height:28px;align-content:center; }
+.tk .ticket-secondary[open]>summary { margin-bottom:8px; }
+.tk .ticket-history>summary { padding:6px 14px;border-top:1px solid var(--line); }
+.tk .ticket-secondary>summary:focus-visible,.tk .ticket-history>summary:focus-visible { outline:2px solid var(--accent);outline-offset:2px; }
+@media(max-width:760px) { .tk .ticket-secondary>summary,.tk .ticket-history>summary { min-height:44px; } }
 .tk .box { width: 14px; height: 14px; margin-top: 3px; border: 1.5px solid var(--muted); border-radius: 3px; font: 700 11px/11px system-ui; text-align: center; color: var(--accent-ink); }
 .tk .item.done .box { background: var(--good); border-color: var(--good); } .tk .item.done .box::before { content: "✓"; }
 .tk .item.struck { opacity: .55; } .tk .item.struck .box { border-style: dashed; } .tk .item.struck .txt { text-decoration: line-through; }
@@ -2128,32 +2133,44 @@ function codeReferenceRow(t) {
         ['repo_url', 'local_path', 'branch', 'base_ref', 'pr_url', 'title'].filter(k => r[k]).map(k => el('div', {}, `${k.replaceAll('_', ' ')}: ${r[k]}`))))),
     t.can_edit_code_refs ? el('button', { class: 'link', onclick: () => editCodeRef(t) }, 'Add code reference') : null);
 }
-const ticketUi = {};   // per ticket: whether the long brief and the log are expanded, kept across polls and revisits
+const ticketUi = {};   // per ticket: brief, log, secondary metadata and completed-history disclosures
 
 function renderTicket(t) {
+  const previousFocus=document.activeElement;
+  const focusKey=previousFocus?.closest?.('.tk')?.getAttribute('data-ticket')===t.ref?previousFocus.getAttribute('data-ticket-focus'):null;
   const ui = ticketUi[t.ref] ||= { brief: false, log: false };
+  const disclosure = (key, label, ...content) => {
+    const node=el('details',{class:key==='metadata'?'card ticket-secondary':'ticket-history',open:!!ui[key],
+      ontoggle:()=>{if(node.isConnected)ui[key]=node.open;}},el('summary',{'data-ticket-focus':key},label),...content);
+    return node;
+  };
   const items = ITEM_KINDS.map(([k, name]) => { const g = t.items.filter(i => i.kind === k), live = g.filter(i => i.state !== 'struck');
     return { k, name, g, done: live.filter(i => i.state === 'done').length, total: live.length }; }).filter(x => x.g.length);
   const sections = {};
   const longBrief = t.brief.length > 600 || t.brief.split('\n').length > 9;
   const brief = el('div', { class: 'brief' + (longBrief && !ui.brief ? ' clamped' : '') }, linkify(t.brief.trim()));
   const head = el('div', {},
-    el('div', {}, el('span', { class: 'id' }, t.ref), t.label ? el('span', { class: 'lbl' }, t.label) : null, t.kind !== 'task' ? el('span', { class: 'muted' }, ` · ${t.kind}`) : null),
+    el('div', {}, el('span', { class: 'id' }, t.ref), ' ',statusChip(t.status),prioChip(t.priority),t.kind !== 'task' ? el('span', { class: 'muted' }, ` · ${t.kind}`) : null),
     el('h1', {}, t.title),
-    el('div', { class: 'meta' }, statusChip(t.status), el('span', { class: 'st ' + t.priority, title: 'Priority' }, t.priority),
+    el('div', { class: 'meta' },
       t.assignee ? metaChip('assignee', t.assignee) : el('span', { class: 'chip' }, el('b', {}, 'unassigned')),
-      t.assignee_paused ? el('span', { class: 'pill paused', title: 'The assignee is paused: nothing of theirs runs until they are resumed' }, 'assignee paused') : null, t.owner ? metaChip('owner', t.owner) : null, spendChip(t.spend, 'ticket'),
-      t.project ? refChip(t.project, t.project + (t.milestone ? ' ' + t.milestone : '')) : null, t.due_at ? el('span', { class: 'chip' }, el('b', {}, 'due'), t.due_at.slice(0, 10)) : null,
-      t.parent ? tChip(t.parent, 'under') : null, t.origin ? tChip(t.origin, 'found in') : null,
-      t.tags.map(x => el('span', { class: 'muted' }, '#' + x))),
+      t.assignee_paused ? el('span', { class: 'pill paused', title: 'The assignee is paused: nothing of theirs runs until they are resumed' }, 'assignee paused') : null,
+      t.due_at ? el('span', { class: 'chip' }, el('b', {}, 'due'), t.due_at.slice(0, 10)) : null),
     el('div', { class: 'now' + (t.now ? '' : ' unset'), title: 'Where it is at right now' }, t.now ? linkify(t.now) : 'No “now” line set'),
     t.result ? el('div', { class: 'result' }, el('span', { class: 'cap' }, 'Result'), linkify(t.result)) : null,
     t.review ? el('section', {}, el('h3', {}, `Review round ${t.review.round}${t.review.superseded ? ' · superseded' : ''}`),
       el('pre', { style: 'white-space:pre-wrap;font:inherit' }, t.review.outcome),
       t.review.result ? el('a', { href: String(t.review.report_link).replace(/^\/api\//, API), target: '_blank', rel: 'noopener' }, 'Full review report') : null) : null,
-    codeReferenceRow(t),
-    items.length ? el('div', { class: 'prog' }, items.map(x => el('a', { href: '#', onclick: e => { e.preventDefault(); sections[x.k].scrollIntoView({ behavior: 'smooth', block: 'start' }); } },
-      el('b', {}, x.name), `${x.done}/${x.total}`, el('span', { class: 'pbar' }, el('i', { style: `width:${x.total ? Math.round(100 * x.done / x.total) : 100}%` }))))) : null);
+    codeReferenceRow(t));
+  const metadata=disclosure('metadata','Ticket details',
+    el('div',{class:'meta'},t.label?el('span',{class:'lbl'},t.label):null,
+      el('span',{class:'muted'},`Kind: ${t.kind}`),el('span',{class:'st '+t.priority,title:'Priority'},t.priority),
+      t.owner?metaChip('owner',t.owner):null,spendChip(t.spend,'ticket'),
+      t.project?refChip(t.project,t.project+(t.milestone?' '+t.milestone:'')):null,
+      t.parent?tChip(t.parent,'under'):null,t.origin?tChip(t.origin,'found in'):null,
+      t.tags.map(x=>el('span',{class:'muted'},'#'+x))),
+    items.length?el('div',{class:'prog'},items.map(x=>el('a',{href:'#',onclick:e=>{e.preventDefault();sections[x.k].scrollIntoView({behavior:'smooth',block:'start'});}},
+      el('b',{},x.name),`${x.done}/${x.total}`,el('span',{class:'pbar'},el('i',{style:`width:${x.total?Math.round(100*x.done/x.total):100}%`}))))) : null);
   const itemRow = i => el('div', { class: 'item ' + i.state },
     el('span', { class: 'box', title: i.state }), el('div', {}, el('span', { class: 'num' }, '#' + i.id), el('span', { class: 'txt' }, linkify(i.text)),
       (t.command_results || []).filter(r => r.item_id === i.id).map(r => el('a', { href: '#', class: 'chip', onclick: e => { e.preventDefault(); const row = document.getElementById(`command-result-${r.id}`); row.open = true; row.scrollIntoView({ block: 'nearest' }); } }, `R-${r.id}`)),
@@ -2168,13 +2185,16 @@ function renderTicket(t) {
   const log = el('details', { class: 'log', open: ui.log, ontoggle: () => { ui.log = log.open; } },
     el('summary', {}, `Log · ${t.log.total} entr${t.log.total === 1 ? 'y' : 'ies'}${t.log.total > t.log.entries.length ? `, latest ${t.log.entries.length} shown` : ''}, newest first`),
     [...t.log.entries].reverse().map(l => el('div', { class: 'logrow' }, el('span', { class: 'when' }, when(l.at)), el('a', { href: hrefFor(l.by) }, l.by), el('span', { class: 'lb' }, linkify(l.body)))));
-  return el('div', { class: 'tk' }, head,
+  const node=el('div', { class: 'tk','data-ticket':t.ref }, head,
     ticketActions(el('button', { onclick: () => editTicket(t) }, 'Edit ticket'), el('button', { onclick: () => editTicketItem(t) }, 'Add item'),
       !['done', 'cancelled'].includes(t.status) ? el('button', { onclick: () => signOffTicket(t) }, 'Sign off') : null),
+    metadata,
+    items.map(x => [sections[x.k] = el('h2', {}, x.name, el('span', { class: 'n' }, `${x.done}/${x.total}${x.g.length > x.total ? ` · ${x.g.length - x.total} struck` : ''}`)),
+      el('div', { class: 'card items', style: 'padding:0' }, x.g.filter(i=>!['done','struck'].includes(i.state)).map(itemRow),
+        x.g.some(i=>['done','struck'].includes(i.state))?disclosure('history-'+x.k,`${x.name} history · ${x.g.filter(i=>['done','struck'].includes(i.state)).length} completed / struck`,
+          x.g.filter(i=>['done','struck'].includes(i.state)).map(itemRow)):null)]),
     t.brief.trim() ? [el('h2', {}, 'Brief'), el('div', { class: 'card' }, brief,
       longBrief ? el('div', { class: 'more' }, el('button', { class: 'link', onclick: e => { ui.brief = !ui.brief; brief.classList.toggle('clamped', !ui.brief); e.target.textContent = ui.brief ? 'Show less' : 'Show the full brief'; } }, ui.brief ? 'Show less' : 'Show the full brief')) : null)] : null,
-    items.map(x => [sections[x.k] = el('h2', {}, x.name, el('span', { class: 'n' }, `${x.done}/${x.total}${x.g.length > x.total ? ` · ${x.g.length - x.total} struck` : ''}`)),
-      el('div', { class: 'card items', style: 'padding:0' }, x.g.map(itemRow))]),
     refs.length ? [el('h2', {}, 'References'), el('div', { class: 'card refs' }, refs.map(([cap, chips]) => [el('span', { class: 'cap' }, cap), el('div', { class: 'chips' }, chips)]))] : null,
     (t.command_results || []).length ? [el('h2', {}, 'Command results'), t.command_results.map(r =>
       el('details', { class: 'card command-result', id: `command-result-${r.id}` },
@@ -2185,6 +2205,11 @@ function renderTicket(t) {
         el('pre', { style: 'max-height:300px;overflow:auto;white-space:pre-wrap' }, r.tail),
         r.screenshot_mime ? el('a', { href: `${API}command-result/${r.id}/screenshot`, target: '_blank' }, el('img', { class: 'att', src: `${API}command-result/${r.id}/screenshot`, alt: `R-${r.id} screenshot`, loading: 'lazy' })) : null))] : null,
     t.log.total ? log : null);
+  if(focusKey)queueMicrotask(()=>{
+    if(node.isConnected&&!previousFocus.isConnected&&document.activeElement===document.body)
+      [...node.querySelectorAll('[data-ticket-focus]')].find(n=>n.getAttribute('data-ticket-focus')===focusKey)?.focus({preventScroll:true});
+  });
+  return node;
 }
 
 const ticketFilterStates=new Map();
