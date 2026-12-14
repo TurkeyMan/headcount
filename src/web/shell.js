@@ -124,7 +124,8 @@ export function createShell({ root, onNavigate = () => {} }) {
     if (!app.classList.contains('drawer-open')) return;
     // A body-mounted native dialog owns its own Escape/Tab and focus return.
     if (document.querySelector('dialog[open]')) return;
-    if (e.key === 'Escape') { e.preventDefault(); closeDrawer(); }
+    // T-289: an inner layer (row menu, wait popover) that handled this Escape keeps the drawer open until the next one.
+    if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); closeDrawer(); }
     if (e.key === 'Tab') {
       const controls = [...sidebar.querySelectorAll('a[href],button,input,select,textarea,summary,[tabindex="0"]')]
         .filter(n => !n.disabled && !n.closest('[hidden]') && n.getClientRects().length);
