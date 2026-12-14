@@ -458,7 +458,10 @@ export class Host {
       if (live?.status === 'running') {
         const steer = this.running.get(live.id)?.steer;
         if (!steer) continue;                                    // still starting up
-        const notices = this.h.takeNotices(p.staff_id, live.id);
+        // T-266: re-checked in the claiming transaction (BEGIN IMMEDIATE serializes with host_pause): a pause committed since the
+        // tick's first read takes nothing, so nothing is steered after the pause was acknowledged
+        const notices = this.h.db.tx(() => this.h.hostHold() ? undefined : this.h.takeNotices(p.staff_id, live.id));
+        if (!notices) continue;
         const ids = notices.map(n => n.id);
         const text = deliveryText(notices, true, live.id);
         if (!text) { this.acknowledge(ids); continue; }
@@ -486,6 +489,7 @@ export class Host {
       // Atomic idle wake-up: notice acknowledgement cannot outlive its queued prompt.
       try {
         this.h.db.tx(() => {
+          if (this.h.hostHold()) return;                  // T-266: paused since the tick's first read; nothing is taken
           let notices = this.h.takeNotices(p.staff_id);   // may include rows that arrived since the peek: harmless, not re-decided
           let more = '';
           if (reviving) {
@@ -555,6 +559,7 @@ export class Host {
     const { db } = this.h;
     for (const { staff_id } of db.all<{ staff_id: number }>('SELECT DISTINCT staff_id FROM notices WHERE broadcast_pending=1')) {
       db.tx(() => {
+        if (this.h.hostHold()) return;   // T-266: paused since the tick's first read
         const recipient = this.h.staff(staff_id);
         const live = recipient.kind === 'agent' && recipient.status === 'active' ? this.h.activeSession(staff_id) : undefined;
         if (live?.status === 'idle' && !live.end_requested) {
@@ -838,7 +843,9 @@ export class Host {
     try {
       prepared = h.db.tx(() => {
         s = h.session(sessionId);
-        if (s.status === 'queued') return this.claimTurn(s, me, tag);
+        // T-266: the durable boundary for the global pause. host_pause commits in its own BEGIN IMMEDIATE transaction, so a turn is
+        // claimed only if no pause committed first; one committed after this is a turn already in progress, which finishes.
+        if (s.status === 'queued' && !h.hostHold()) return this.claimTurn(s, me, tag);
       });
     } catch (error) {
       this.running.delete(sessionId);

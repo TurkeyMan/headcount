@@ -798,6 +798,33 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   assert.ok(started.includes(queued) && started.includes(idleSid), 'queued work starts and the idle agent wakes');
   assert.ok(!started.includes(soloSid), 'the individually paused agent still does not start');
   assert.equal(h.db.all<{ type: string }>(`SELECT type FROM events WHERE type IN ('host.paused','host.resumed') ORDER BY id`).map(e => e.type).join(), 'host.paused,host.resumed');
+  // transition race (T-266 review): the pause commits after the tick's first read (as from the web or MCP process). Every
+  // durable step re-checks inside its BEGIN IMMEDIATE transaction, so nothing is taken, steered, woken or claimed after it.
+  host['running'].set(runSid, { abort: () => { aborted++; }, steer: async (text: string) => { steered.push(text); return true; } });
+  h.db.run(`UPDATE sessions SET status='done' WHERE status IN ('queued','idle')`);
+  const idle2 = h.queuePrompt(idle, 'earlier again'); h.db.run(`UPDATE sessions SET status='idle' WHERE id=?`, idle2);
+  const queued2 = h.queuePrompt(h.staff('gp-queued').id, 'more queued work');
+  for (const st of h.staffList()) h.takeNotices(st.id);
+  morgan('conv_open', { members: ['gp-run'], message: 'racing steer', urgent: true });
+  morgan('conv_open', { members: ['gp-idle'], message: 'racing wake', urgent: true });
+  const realHold = h.hostHold.bind(h);
+  let reads = 0;
+  h.hostHold = () => {
+    if (reads++ === 0) { h.db.run('INSERT INTO host_hold (singleton, paused_at, paused_by) VALUES (1, ?, ?)', new Date().toISOString(), h.staff('manu').id); return undefined; }
+    return realHold();
+  };
+  let ran = 0;
+  delete (host as any).runTurn;   // the real claim path, with the runtime stubbed
+  host['runClaude'] = async () => { ran++; return {}; };
+  host['runCodex'] = async () => { ran++; return {}; };
+  const steeredBefore = steered.length;
+  try { host.tick(); await Promise.all([...host['tasks']]); } finally { h.hostHold = realHold; }
+  assert.equal(steered.length, steeredBefore, 'no steer after the pause committed');
+  assert.equal(ran, 0, 'no queued turn is claimed after the pause committed');
+  assert.equal(h.session(queued2).status, 'queued', 'the queued session waits, unclaimed');
+  assert.equal(h.session(idle2).status, 'idle', 'the idle agent is not woken');
+  for (const who of [run, idle]) assert.ok(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', who)!.n >= 1, 'their notices stay pending and unclaimed');
+  manu('host_pause', { paused: false });
   host['running'].delete(runSid);
   manu('staff_pause', { handle: 'gp-solo', paused: false });
   h.db.run(`UPDATE sessions SET status='done' WHERE status IN ('queued','running','idle')`);
