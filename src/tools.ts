@@ -468,12 +468,23 @@ tool('rest_note', `Before ending a turn with work still open, record why you are
   ticket: id('Which of your tickets this is about, if you are assigned several; default your session\'s ticket').optional(),
 }, (c, a) => c.h.restNote({ by: c.staffId, session_id: c.sessionId, category: a.category, reason: a.reason, on: a.on, ticket_id: a.ticket ? parseId(a.ticket) : undefined }));
 tool('stoppages', 'Where work is stopped: blocked tickets with the reason and who can resolve it, agents idle with no reason after a nudge, and counts of stoppage reasons (rest notes) over the last 7 days, each Monday UTC week and all time, plus other reasons to assess future categories.', {}, c => c.h.stoppages());
-tool('decision_answer', 'Answer a decision or assistance request someone asked of you (D-n): pick one of its options or outcomes by letter, write your own answer (e.g. why you could not), or both. The asker is notified at once.', {
+tool('decision_answer', 'Answer a decision or assistance request someone asked of you (D-n): pick one of its options or outcomes by letter, write your own answer (e.g. why you could not), or both. Quote the card of the version you read: if the asker revised or withdrew it since, the answer is refused and you read it again. The asker is notified at once.', {
   request: z.string().describe('D-n'), choice: z.string().optional().describe('Option letter: a, b, c or d'), answer: z.string().optional().describe('Your own answer, or a qualification of the option picked'),
-}, (c, a) => c.h.answerDecision({ by: c.staffId, id: parseId(a.request), choice: a.choice, answer: a.answer }));
-tool('decision_list', 'Decisions waiting: those asked of you, and those you asked that are still open.', {},
+  expected_card: z.string().optional().describe('Required: the card value of the version you read (in the request notice, decision_get or decision_list). Never fetch a fresh one just to make an old answer pass'),
+}, (c, a) => c.h.answerDecision({ by: c.staffId, id: parseId(a.request), choice: a.choice, answer: a.answer, expected_card: a.expected_card }));
+tool('decision_list', 'Decisions waiting: those asked of you, and those you asked that are still open. Each shows its current card and any earlier versions.', {},
   c => ({ asked_of_you: c.h.requests({ to: c.staffId }), asked_by_you: c.h.requests({ asker: c.staffId }) }));
-tool('decision_withdraw', 'Withdraw a decision request of yours that no longer needs an answer.', { request: z.string().describe('D-n') },
+tool('decision_get', 'One decision or assistance request (D-n) you asked, were asked or manage: its current version and card, status, answer, and earlier versions.', { request: z.string().describe('D-n') },
+  (c, a) => c.h.getDecision(c.staffId, parseId(a.request)));
+tool('decision_revise', 'Revise an open decision or assistance request you asked (D-n), usually after a question in its side-chat changed what you need. Give only what changes; the previous version is kept in the side-chat and history, the decider is told, and answers to the older version are refused. If the discussion changes nothing, reply in the side-chat that it stands instead.', {
+  request: z.string().describe('D-n'), expected_card: z.string().describe('The card value of the version you are revising (decision_get shows it)'),
+  note: z.string().describe('One line for the decider: what changed and why'),
+  context: z.string().optional().describe('New context (for assistance: the instructions), whole, up to 2500 characters'),
+  question: z.string().optional().describe('New question (for assistance: the one-line summary of what you need)'),
+  options: z.array(z.string()).optional().describe('New options, whole list, your recommendation first (for assistance: the outcomes)'),
+  working_on: z.string().optional(), why_yours: z.string().optional().describe('Decisions only'), refs: z.array(z.string()).optional().describe('New refs, whole list'),
+}, (c, a) => c.h.reviseDecision({ by: c.staffId, id: parseId(a.request), expected_card: a.expected_card, note: a.note, context: a.context, question: a.question, options: a.options, working_on: a.working_on, why_yours: a.why_yours, refs: a.refs }));
+tool('decision_withdraw', 'Withdraw a decision request of yours that no longer needs an answer. The decider is told, and an answer to it is refused.', { request: z.string().describe('D-n') },
   (c, a) => c.h.withdrawDecision(c.staffId, parseId(a.request)));
 tool('escalate', 'Raise a question, concern or problem you cannot or should not resolve alone. Opens an urgent recorded discussion with your manager (default), the nearest human, or a named person, and notes it on the ticket. Do this as soon as things go sideways rather than guessing or pushing on.', {
   subject: z.string().describe('One line'), body: z.string().describe('What happened, what you tried, what you need decided'),

@@ -199,14 +199,14 @@ export const SECONDARY_ROUTES: Readonly<Record<string, ActionClass>> = Object.fr
 
 export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   account_list: 'read', attachment_view: 'read', command_result_view: 'read', conv_list: 'read', conv_read: 'read',
-  decision_list: 'read', events_recent: 'read', kb_history: 'read', kb_read: 'read', knowledge_query: 'read',
+  decision_get: 'read', decision_list: 'read', events_recent: 'read', kb_history: 'read', kb_read: 'read', knowledge_query: 'read',
   org_chart: 'read', project_list: 'read', project_status: 'read', record_read: 'read', review_get: 'read', search: 'read',
   sessions_list: 'read', sessions_summary: 'read', staff_list: 'read', stoppages: 'read', subscriptions: 'read',
   tags_list: 'read', template_list: 'read', ticket_get: 'read', ticket_list: 'read', vault_search: 'read', who_knows: 'read',
   whoami: 'read',
   ask_assistance: 'record', ask_decision: 'record', broadcast_wake: 'record', code_ref_add: 'record', code_ref_remove: 'record',
   code_ref_update: 'record', context_delete: 'record', context_set: 'record', conv_conclude: 'record', conv_edit: 'record',
-  conv_invite: 'record', conv_open: 'record', conv_post: 'record', decision_answer: 'record', decision_withdraw: 'record',
+  conv_invite: 'record', conv_open: 'record', conv_post: 'record', decision_answer: 'record', decision_revise: 'record', decision_withdraw: 'record',
   escalate: 'record', expertise_set: 'record', issue_file: 'record', item_add: 'record', item_set: 'record',
   kb_archive: 'record', kb_write: 'record', link_add: 'record', milestone_set: 'record', position_define: 'record',
   project_define: 'record', rest_note: 'record', review_submit: 'record', seat_assign: 'record',
