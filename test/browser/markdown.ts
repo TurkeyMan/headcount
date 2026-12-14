@@ -138,7 +138,8 @@ try {
 
           // Standalone ticket view (src/web/tickets.js) with a stub adapter over the real API, plus the synthetic review.
           const standalone = await page.evaluate(async ({ ticket, review }) => {
-            const { createTicketsView } = await import('/assets/tickets.js');
+            const asset = '/assets/tickets.js'; // browser-side URL, not a Node module
+            const { createTicketsView } = await import(asset);
             const sidebarHost = document.createElement('div'), detailHost = document.createElement('div');
             document.body.append(sidebarHost, detailHost);
             const api = async (path: string) => { const v = await (await fetch('/api/' + path)).json(); return path.startsWith('ticket/') ? { ...v, review } : v; };
