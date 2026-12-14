@@ -66,6 +66,11 @@ try {
     const info = () => page.locator('#team .person[data-handle="active"] .row-info');
     const dialog = page.locator('dialog.person-details');
     const activeIs = (selector: string) => page.evaluate(s => document.activeElement === document.querySelector(s), selector);
+    // T-288: the 3 s state poll rebuilds the #team rows (renderSide) and may re-render the ticket view, so a locator's
+    // element can be replaced between its resolution and a separate evaluate. Look up and compare in one evaluate.
+    const rowFocused = () => activeIs('#team .person[data-handle="active"] .row-info');
+    const headingFocused = () => page.evaluate(() => { const a = document.activeElement;
+      return !!a?.matches('#main .detail h1') && (a.textContent || '').includes('Focus target work') && a.getClientRects().length > 0; });
     const describe = () => page.evaluate(() => { const a = document.activeElement; return a ? `${a.tagName}.${a.className}:${(a.textContent || '').trim().slice(0, 40)}` : 'none'; });
     const people = async () => { await page.goto(base + '#/team/active/activity'); await info().waitFor(); };
     const openDetails = async () => { await info().focus(); await page.keyboard.press('Enter'); await dialog.waitFor(); };
@@ -94,25 +99,29 @@ try {
     assert.notEqual(await pending(), null, `${label}: departure transfer pending while the destination loads`);
     filtersModule.release();
     await page.waitForFunction(() => document.activeElement?.matches('#main .detail h1'), undefined, { timeout: 10000 });
-    assert.equal(await ticketHeading().evaluate(n => n === document.activeElement), true, `${label}: newer departure focuses its destination`);
+    assert.equal(await headingFocused(), true, `${label}: newer departure focuses its destination`);
     assert.equal(await pending(), null);
     pass(`${label}: stale earlier ticket route does not consume a newer departure`);
 
     // Same-view dismissal is unchanged: Escape and Close both return focus to the row's details button.
     await people();
     await openDetails(); await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'detached' });
-    assert.equal(await info().evaluate(n => n === document.activeElement), true, `${label}: Escape returns to row`);
+    assert.equal(await rowFocused(), true, `${label}: Escape returns to row`);
     await openDetails(); await dialog.getByRole('button', { name: 'Close', exact: true }).focus(); await page.keyboard.press('Enter');
     await dialog.waitFor({ state: 'detached' });
-    assert.equal(await info().evaluate(n => n === document.activeElement), true, `${label}: Close returns to row`);
+    assert.equal(await rowFocused(), true, `${label}: Close returns to row`);
     pass(`${label}: same-view Escape/Close focus return preserved`);
 
     // Intentional departure: keyboard activation of the task link lands focus on the mounted ticket heading.
     await openDetails(); await taskLink().focus(); await page.keyboard.press('Enter');
     await page.waitForURL(base + '#/tickets/' + ref); await ticketHeading().waitFor();
     await page.waitForFunction(() => document.activeElement?.matches('#main .detail h1'));
-    assert.equal(await dialog.count(), 0);
-    assert.equal(await ticketHeading().evaluate(n => n === document.activeElement && n.getClientRects().length > 0), true, `${label}: focus on ticket heading, got ${await describe()}`);
+    // T-288: the hashchange closes the dialog at once, but its removal runs in the native 'close' event task, which
+    // Chromium may dispatch after the cached ticket view has mounted and taken focus. Assert it is closed now, then
+    // that the late close handler removes it without pulling focus back to the row.
+    assert.equal(await page.locator('dialog.person-details[open]').count(), 0, `${label}: departure closes the dialog`);
+    await dialog.waitFor({ state: 'detached' });
+    assert.equal(await headingFocused(), true, `${label}: focus on ticket heading, got ${await describe()}`);
     await page.keyboard.press('Tab');
     const next = await page.evaluate(() => { const a = document.activeElement; return { inMain: !!a?.closest('#main'), body: a === document.body, tag: a?.tagName }; });
     assert.equal(next.body, false); assert.equal(next.inMain, true, `${label}: Tab continues inside the ticket view`);
@@ -134,7 +143,7 @@ try {
       assert.equal(await dialog.count(), 1, `${label}: ${how} keeps the dialog`);
       assert.equal(await pending(), null, `${label}: ${how} records no transfer`);
       await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'detached' });
-      assert.equal(await info().evaluate(n => n === document.activeElement), true, `${label}: ${how} then Escape returns to row, got ${await describe()}`);
+      assert.equal(await rowFocused(), true, `${label}: ${how} then Escape returns to row, got ${await describe()}`);
     }
     for (const p of opened) await p.close();
     pass(`${label}: Ctrl/Shift/middle click keep the dialog and same-view focus return`);
@@ -153,7 +162,7 @@ try {
         await info().waitFor(); release(); await page.waitForTimeout(300);
         await page.evaluate(r => { location.hash = '#/tickets/' + r; }, ref);
         await ticketHeading().waitFor(); await page.waitForTimeout(300);
-        assert.equal(await ticketHeading().evaluate(n => n === document.activeElement), false, `${label}: dropped departure never re-applies`);
+        assert.equal(await activeIs('#main .detail h1'), false, `${label}: dropped departure never re-applies`);
       }
       pass(`${label}: ${scenario} during ticket load is not overridden`);
     }
