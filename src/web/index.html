@@ -259,6 +259,20 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 .tk details.log > summary { cursor: pointer; color: var(--accent); font-size: 12.5px; margin: 18px 0 6px; }
 .tk .logrow { display: grid; grid-template-columns: max-content max-content 1fr; gap: 0 10px; font-size: 12.5px; padding: 3px 0; border-top: 1px solid var(--line); }
 .tk .logrow .when { color: var(--muted); font: 11.5px/1.7 var(--mono); white-space: nowrap; } .tk .logrow .lb { overflow-wrap: anywhere; min-width: 0; }
+/* Rendered markdown (src/web/markdown.js): KB bodies, ticket briefs/results, decision context */
+.md { white-space: normal; overflow-wrap: anywhere; line-height: 1.55; } .md-inline { white-space: normal; }
+.md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
+.md p, .md ul, .md ol, .md blockquote, .md pre, .md .md-table { margin: 0 0 .7em; }
+.md h2, .md h3, .md h4, .md h5, .md h6 { margin: 1.1em 0 .4em; color: var(--ink); text-transform: none; letter-spacing: 0; font-weight: 650; line-height: 1.3; }
+.md h2 { font-size: 1.3em; } .md h3 { font-size: 1.12em; } .md h4, .md h5, .md h6 { font-size: 1em; }
+.md ul, .md ol { padding-left: 1.6em; } .md li > ul, .md li > ol { margin: .2em 0; } .md li + li { margin-top: .15em; }
+.md code { font: .9em var(--mono); background: var(--soft); border: 1px solid var(--line); border-radius: 4px; padding: 0 .3em; }
+.md pre { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; overflow: auto; white-space: pre; }
+.md pre code { background: none; border: 0; padding: 0; font-size: 12.5px; }
+.md blockquote { border-left: 3px solid var(--line); padding-left: 10px; color: var(--muted); }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
+.md .md-table { overflow-x: auto; } .md table { border-collapse: collapse; font-size: .95em; }
+.md th, .md td { border: 1px solid var(--line); padding: 4px 8px; vertical-align: top; text-align: left; } .md th { background: var(--soft); }
 /* ticket list rows (Tickets view, member Open work) */
 .trow { display: block; padding: 8px 16px; border-bottom: 1px solid var(--line); color: var(--ink); } .trow:hover { background: var(--soft); text-decoration: none; } .trow.on { background: var(--soft); box-shadow: inset 3px 0 var(--accent); }
 .trow .l1 { display: flex; gap: 6px; align-items: center; min-width: 0; } .trow .ref { font: 12px var(--mono); color: var(--muted); }
@@ -293,6 +307,7 @@ import { mountRoleCreate } from "/assets/role-create.js";
 import { mountProjects } from "/assets/projects.js";
 import { createCompanyBinding } from "/assets/company-binding.js";
 import { createTicketsView } from "/assets/tickets.js";
+import { renderMarkdown } from "/assets/markdown.js";
 import { createShell } from "/assets/shell.js";
 import { mountPanelResizer } from "/assets/panel-resizer.js";
 import { createAttentionBinding } from "/assets/attention-binding.js";
@@ -476,6 +491,8 @@ function linkify(text, ticketRefs) {
   }
   frag.append(text.slice(last)); return frag;
 }
+/** Long-form text as markdown (T-272), with refs still linked. `compact` keeps a one-paragraph text inline. */
+const md = (text, compact = false) => renderMarkdown(text, { inline: linkify, refHref: hrefFor, compact });
 /** A ticket shown beside a person (T-37, D-5): "T-n label", the full title on hover, opens the ticket.
  *  Inside another link (a team-list row) a nested <a> is invalid HTML, so it is a span that navigates itself. */
 function ticketRef(ref, label, title, nested) {
@@ -975,7 +992,7 @@ function decisionCard(r, canAnswer) {
     part('Working on', r.working_on ? linkify(r.working_on) : el('span', { class: 'muted' }, 'Not stated.'),
       r.ticket ? el('div', { class: 'muted' }, linkify(r.ticket), ` ${r.ticket_title || ''}${r.ticket_now ? ' · now: ' + r.ticket_now : ''}`) : null),
     assist ? part('What I need you to do', el('div', { class: 'q' }, linkify(r.question))) : null,
-    part(assist ? 'How' : 'Context', el('div', { style: 'white-space:pre-wrap' }, linkify(r.context)),
+    part(assist ? 'How' : 'Context', md(r.context),
       (r.refs || []).length ? el('div', { class: 'refs' }, 'Related: ', r.refs.map(x => el('a', { class: 'chip', href: hrefFor(x.ref) }, x.ref + (x.title ? ' ' + x.title : '')))) : null),
     r.why_yours ? part('Why this is yours to decide', linkify(r.why_yours)) : null,
     assist ? null : part('Decision needed', el('div', { class: 'q' }, linkify(r.question))),
@@ -2206,7 +2223,7 @@ function renderTicket(t) {
     return { k, name, g, done: live.filter(i => i.state === 'done').length, total: live.length }; }).filter(x => x.g.length);
   const sections = {};
   const longBrief = t.brief.length > 600 || t.brief.split('\n').length > 9;
-  const brief = el('div', { class: 'brief' + (longBrief && !ui.brief ? ' clamped' : '') }, linkify(t.brief.trim()));
+  const brief = el('div', { class: 'brief' + (longBrief && !ui.brief ? ' clamped' : '') }, md(t.brief.trim()));
   const head = el('div', {},
     el('div', {}, el('span', { class: 'id' }, t.ref), ' ',statusChip(t.status),prioChip(t.priority),t.kind !== 'task' ? el('span', { class: 'muted' }, ` · ${t.kind}`) : null),
     el('h1', {}, t.title),
@@ -2215,9 +2232,9 @@ function renderTicket(t) {
       t.assignee_paused ? el('span', { class: 'pill paused', title: 'The assignee is paused: nothing of theirs runs until they are resumed' }, 'assignee paused') : null,
       t.due_at ? el('span', { class: 'chip' }, el('b', {}, 'due'), t.due_at.slice(0, 10)) : null),
     el('div', { class: 'now' + (t.now ? '' : ' unset'), title: 'Where it is at right now' }, t.now ? linkify(t.now) : 'No “now” line set'),
-    t.result ? el('div', { class: 'result' }, el('span', { class: 'cap' }, 'Result'), linkify(t.result)) : null,
+    t.result ? el('div', { class: 'result' }, el('span', { class: 'cap' }, 'Result'), md(t.result, true)) : null,
     t.review ? el('section', {}, el('h3', {}, `Review round ${t.review.round}${t.review.superseded ? ' · superseded' : ''}`),
-      el('pre', { style: 'white-space:pre-wrap;font:inherit' }, t.review.outcome),
+      md(t.review.outcome),
       t.review.result ? el('a', { href: String(t.review.report_link).replace(/^\/api\//, API), target: '_blank', rel: 'noopener' }, 'Full review report') : null) : null,
     codeReferenceRow(t));
   const metadata=disclosure('metadata','Ticket details',
@@ -2378,7 +2395,7 @@ async function viewKb(slug) {
     if (!current()) return;
     detail.append(el('div', { class: 'card' }, el('h1', {}, a.title),
       el('div', { class: 'muted', style: 'margin:4px 0 12px' }, linkify(`${a.slug} · v${a.version} · ${a.updated_by} · ${when(a.updated_at)} · ${a.tags.map(t => '#' + t).join(' ')}${a.archived ? ' · archived' : ''}`)),
-      el('pre', { style: 'font:14px/1.6 system-ui,sans-serif' }, linkify(a.body)),
+      md(a.body),
       a.related.length ? el('div', { class: 'muted', style: 'margin-top:12px' }, 'Related: ', linkify(a.related.join('; '))) : null,
       el('div', { class: 'actions' }, el('a', { href: `#/kb/${slug}/edit` }, el('button', {}, 'Edit')),
         act('Archive', async () => { if (!current() || !confirm('Archive this article? It stops appearing in search.')) return ''; await kbTool('kb_archive', { slug }); if(!current())return ''; location.hash = '#/kb'; return 'Archived'; }, ''))),

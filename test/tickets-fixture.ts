@@ -10,6 +10,7 @@ const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content
 <div id="layout"><aside id="sidebar"></aside><main id="detail"></main></div><pre id="report"></pre><script type="module" src="/tickets-browser.js"></script>`;
 const files: Record<string, [string, string]> = {
   '/tickets.js': ['src/web/tickets.js', 'text/javascript'],
+  '/markdown.js': ['src/web/markdown.js', 'text/javascript'],
   '/tickets.css': ['src/web/tickets.css', 'text/css'],
   '/tickets-browser.js': ['test/tickets-browser.js', 'text/javascript'],
 };

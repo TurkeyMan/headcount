@@ -1,5 +1,6 @@
 // T-103 standalone no-build ticket view. Preparation composition: T6/T62/T84.
 // Context is routing, never authorization. The injected API/tool adapter must bind it.
+import { renderMarkdown } from './markdown.js';
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -52,6 +53,7 @@ function linkify(text) {
   frag.append(text.slice(last)); return frag;
 }
 
+const md = (text, compact = false) => renderMarkdown(text, { inline: linkify, refHref: hrefFor, compact });
 const ITEM_KINDS = [['scope','Scope'],['risk','Risks'],['consideration','Considerations'],['check','Checklist']];
 const statusChip = s => el('span', {class: 'st ' + s}, s.replaceAll('_', ' '));
 const field = (label, control) => el('label', {}, label, control);
@@ -310,13 +312,14 @@ export function createTicketsView({sidebarHost,detailHost,context,api,tool,repor
         t.assignee_paused?el('span',{class:'pausedtag'},'assignee paused'):null),el('h1',{},t.title),
       el('div',{class:'ticket-assignee'},t.assignee?refChip(t.assignee):'unassigned',t.due_at?' · due '+t.due_at.slice(0,10):''),
       t.now?el('div',{class:'ticket-now'},el('span',{class:'muted'},'Now '),linkify(t.now)):null,
-      t.result?el('div',{class:'ticket-result'},el('strong',{},'Result '),linkify(t.result)):null,
+      t.result?el('div',{class:'ticket-result'},el('strong',{},'Result '),md(t.result,true)):null,
+      t.review?el('section',{class:'ticket-review'},el('h3',{},`Review round ${t.review.round}${t.review.superseded?' · superseded':''}`),md(t.review.outcome)):null,
       sourceRefs,
       el('div',{class:'ticket-actions'},canEdit?action('Edit ticket',()=>editorFor().editTicket(t)):null,
         canItems?action('Add item',()=>editorFor().editTicketItem(t)):null,
         t.can_sign_off!==false&&canEdit&&!['done','cancelled'].includes(t.status)?action('Sign off',()=>editorFor().signOffTicket(t)):null)),
       groups,
-      t.brief?.trim()?disclosure(ticketState,'brief','Brief',el('div',{class:'ticket-brief'},linkify(t.brief.trim()))):null,metadata,results,log);
+      t.brief?.trim()?disclosure(ticketState,'brief','Brief',el('div',{class:'ticket-brief'},md(t.brief.trim()))):null,metadata,results,log);
     // Native disclosure state and keyboard focus survive data-driven polling replacements.
     detail.querySelectorAll('.apiestimate > summary').forEach(node=>node.dataset.focusKey='api-estimate');
     detail.querySelectorAll('summary').forEach((node,i)=>{if(!node.dataset.focusKey)node.dataset.focusKey='source-summary-'+i;});
