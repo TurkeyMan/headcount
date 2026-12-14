@@ -174,6 +174,7 @@ export function mountProjects({host,sidebarHost,scope,recoverySource,observation
       note.textContent='';if(company){const s=state();s.name=company.name;selected=s.selected;if(visible)void refresh();}else{visible=false;host.hidden=true;}},
     setVisible(next){if(visible===Boolean(next))return;visible=Boolean(next);host.hidden=!visible;if(visible&&company)void refresh();else request++;},
     refresh,
+    openProject(slug){if(!company||typeof slug!=='string'||!slug)return;selected=Object.freeze({kind:'project',slug});state().selected=selected;if(authorized){drawList();drawEditor();}},
     snapshot:()=>({companyId:company?.id||null,selected,authorized,rows:rows.map(row=>({...row}))}),
     dispose(){disposed=true;epoch++;request++;offRecovery?.();host.replaceChildren();sidebarHost.replaceChildren();},
   };

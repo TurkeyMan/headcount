@@ -1,5 +1,6 @@
 // D65 explicit projections. No listener, authentication, writes or generic legacy proxy.
 import type { Harness, Position } from './harness.ts';
+import {projectSummary} from './project-summary.ts';
 
 export type ManagementResource = 'state' | 'positions' | 'projects' | 'role-editor'
   | 'accounts' | 'role-runtime' | 'role-account-model';
@@ -71,14 +72,7 @@ export function managementValue(h: Harness, staffId: number, read: ManagementRea
       occupants: h.occupants(position.id).map(staff => staff.handle), can_manage: !!position.can_manage }));
   }
   if (read.resource === 'projects') {
-    return h.db.all<{ slug: string; name: string; lead_id: number | null; status: string; health: string; now: string }>(
-      'SELECT slug,name,lead_id,status,health,now FROM projects ORDER BY slug')
-      .map(project => {
-        if (!['active', 'paused', 'complete'].includes(project.status) || !['green', 'amber', 'red'].includes(project.health))
-          throw Error('Project summary unavailable');
-        return { slug: project.slug, name: project.name, lead: project.lead_id === null ? null : h.staff(project.lead_id).handle,
-          status: project.status, health: project.health, now: project.now };
-      });
+    return projectSummary(h);
   }
   if (read.resource === 'accounts') return { default: h.defaultAccount()?.name ?? null,
     accounts: h.accounts().map(account => ({ name: account.name, provider: account.provider, usage: models(account.usage_json) })) };

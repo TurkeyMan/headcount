@@ -1,4 +1,5 @@
 import {createTicketPageQuery} from './ticket-page.ts';
+import {projectSummary} from './project-summary.ts';
 import { commandFile, commandOutput, commandResults } from './command-results.ts';
 // Local web UI server. The browser acts as one human staff member; every change goes through the same
 // tools agents use (POST /api/tool/<name>) or a dedicated local settings endpoint.
@@ -332,6 +333,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const c = webConversation(h, meId, Number(m[1]), raw === null ? undefined : Number(raw));
       return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
     }],
+    ['GET /api/projects', /^\/api\/projects$/, () => projectSummary(h)],
     ['GET /api/positions', /^\/api\/positions$/, () => h.positions().map(p => ({
       slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage,
       worker_model_pairs: h.workerModelPairs(p), role_model_choices: h.roleModelChoices(p),
