@@ -43,7 +43,7 @@ try {
   const recordedHome=join(home,'homes','S-42-agent');
   h.db.run('UPDATE sessions SET home_dir=? WHERE id=?',recordedHome,sid);
   assert.deepEqual(await get(`session/S-${sid}`),{
-    ...staff.sessions[0],home:recordedHome,progress:{summary:'@agent: Checking the session API',at},
+    ...staff.sessions[0],home:recordedHome,progress:{summary:'Checking the session API',at,refs:[]},
   });
   assert.deepEqual((await get('staff/agent')).sessions,staff.sessions);
   h.db.run("UPDATE sessions SET status='done',keep_home=0 WHERE id=?",sid);

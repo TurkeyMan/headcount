@@ -50,4 +50,17 @@ buttons[1].click(); buttons[1].click(); assert.equal(r2[1].s.aborted,true);
 r2[2].resolve(page('new cursor')); await tick(); r2[1].resolve(page('STALE-OVERLAP')); await tick();
 assert.ok(h2.textContent.includes('new cursor')); assert.ok(!h2.textContent.includes('STALE-OVERLAP'));
 m2.dispose(); assert.equal(timers.size,0);
-console.log('PASS activity lifecycle: immutable origin, hide/resume, stale success/error, company guard, parent abort/dispose, out-of-order requests and literal text');
+// A substring is not a linked reference: retain the short authorized link alongside plain longer text.
+const collisionHost=new Node('host'),collisionReads=[];
+const collisionMount=mountMemberActivity({host:collisionHost,handle:'worker',read:()=>new Promise(resolve=>collisionReads.push(resolve))});
+function descendants(node){return [node,...node.children.flatMap(descendants)];}
+const collisions=[['T-70','T-7'],['T-7','T-70'],['C-70','C-7'],['kb:alpha','kb:a'],['@riley-team','@riley'],['D-70','D-7']];
+for(let i=0;i<collisions.length;i++){
+  if(i)for(const fn of timers)fn();
+  const [mentioned,allowed]=collisions[i];
+  collisionReads[i]({member:'worker',current:null,older:null,events:[{id:i+1,at:'2026-12-13T00:00:00Z',summary:'Checking '+mentioned,refs:[allowed]}]});await tick();
+  const anchors=descendants(collisionHost).filter(n=>n.tagName==='a');assert.equal(anchors.length,1);assert.equal(anchors[0].textContent,allowed);
+  assert.ok(collisionHost.textContent.includes('Checking '+mentioned+' '+allowed));
+}
+collisionMount.dispose();assert.equal(timers.size,0);
+console.log('PASS activity lifecycle: immutable origin, hide/resume, stale success/error, company guard, parent abort/dispose, out-of-order requests, literal text and exact reference-prefix collisions');

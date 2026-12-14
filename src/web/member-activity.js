@@ -2,14 +2,16 @@
 export function mountMemberActivity({host, handle, origin, read, signal, isCurrent = () => true, interval = 2500}) {
   const destination = String(handle), source = origin && typeof origin === 'object' ? Object.freeze({...origin}) : origin;
   const make = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
-  const href = ref => ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref : '#/kb/' + ref.slice(3);
+  const href = ref => ref.startsWith('@') ? '#/team/' + ref.slice(1) : ref.startsWith('D-') ? '#/decisions' : ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref : '#/kb/' + ref.slice(3);
   const linked = (text, refs) => {
-    const f = document.createDocumentFragment(), allowed = new Set(refs); let last = 0;
-    for (const m of String(text).matchAll(/\b(T-\d+|C-\d+|kb:[a-z0-9-]+)\b/g)) {
+    const f = document.createDocumentFragment(), allowed = new Set(refs), matched = new Set(); let last = 0;
+    for (const m of String(text).matchAll(/\b(T-\d+|C-\d+|D-\d+|kb:[a-z0-9-]+)\b|(?<![\w.])@[a-z0-9][a-z0-9_-]*/g)) {
       if (!allowed.has(m[0])) continue;
-      f.append(text.slice(last, m.index)); const a = make('a', '', m[0]); a.href = href(m[0]); f.append(a); last = m.index + m[0].length;
+      f.append(text.slice(last, m.index)); const a = make('a', '', m[0]); a.href = href(m[0]); f.append(a); matched.add(m[0]); last = m.index + m[0].length;
     }
-    f.append(text.slice(last)); return f;
+    f.append(text.slice(last));
+    for(const ref of allowed)if(!matched.has(ref)){const a=make('a','activity-ref',ref);a.href=href(ref);f.append(' ',a);}
+    return f;
   };
   const region = make('section', 'member-activity'), heading = make('div', 'activity-heading', 'Activity');
   region.setAttribute('aria-label', 'Worker activity');
@@ -48,7 +50,6 @@ export function mountMemberActivity({host, handle, origin, read, signal, isCurre
           row.title = item.summary;
           time.dateTime = item.at; time.title = new Date(item.at).toLocaleString();
           const text = make('span', 'activity-text'); text.append(linked(item.summary, item.refs));
-          for (const ref of item.refs) if (!item.summary.includes(ref)) { const a = make('a', 'activity-ref', ref); a.href = href(ref); text.append(' ', a); }
           row.append(time, text); return row;
         }));
         if (!page.events.length) lines.append(make('div', 'activity-note', 'No recorded activity yet.'));
