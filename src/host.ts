@@ -27,6 +27,8 @@ import type { HostObservation, HostValues } from './settings.ts';
 import type { CodexSandbox } from './codex-sandbox.ts';
 import { hasProviderEntry, hasUnprovenProviderEntry, isProviderHome, installProviderEntry, enterProviderTurn } from './provider-entry.ts';
 import type { CoordinatedProviderEntry, EntryResult } from './provider-entry.ts';
+import { ClaudeCacheTap, codexTurnCache, mergeWake, parseWake } from './cache-warmth.ts';
+import type { TurnCache, WakeCause } from './cache-warmth.ts';
 
 const inside = containsPath;
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -78,7 +80,7 @@ type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: str
 type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess; effort?: string };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
-export type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
+export type Outcome = { error?: string; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
 
 /** A runtime's running totals for a whole session (T-41). Token fields are absent when the runtime gave none. */
 export type Totals = { cost: number; in?: number; out?: number; cache_read?: number; cache_write?: number };
@@ -142,6 +144,17 @@ export const deliveryText = (notices: Pending[], midTurn: boolean, sessionId: nu
   const typed = notices.filter(n => n.type === 'session.input' && n.entity_id === sessionId);
   const rest = notices.filter(n => n.type !== 'session.input');
   return [...typed.map(n => n.body), ...(rest.length ? [noticeText(rest, midTurn)] : [])].join('\n\n');
+};
+
+/** T-281: why a batch of notices wakes a session. `addressed` is decided by Host.addressed (1:1 chat, manager @mention, decision). */
+export const noticeWake = <N extends Pending>(notices: N[], sessionId: number | undefined, addressed: (n: N) => boolean): WakeCause[] => {
+  const out = new Set<WakeCause>();
+  for (const n of notices) {
+    if (n.type === 'session.input') { if (n.entity_id === sessionId) out.add('typed'); }
+    else if (n.type === 'staff.nudged') out.add('nudge');
+    else out.add(addressed(n) ? 'addressed' : 'notice');
+  }
+  return out.size ? [...out] : ['notice'];
 };
 
 /** What a finished turn does to its session. */
@@ -327,10 +340,12 @@ export class Host {
     this.opts.log(`[host] previous exit: ${clean ? 'clean' : 'unclean or first start'}`);
     this.h.db.tx(() => {
       for (const s of this.h.db.all<Session>(`SELECT * FROM sessions WHERE status='running'`)) {
-        const active: { text: string; convs: number[] } | null = s.active_prompt ? JSON.parse(s.active_prompt) : null;
+        const active: { text: string; convs: number[]; wake?: string[] } | null = s.active_prompt ? JSON.parse(s.active_prompt) : null;
         const prompt = [s.pause_now ? PAUSE_RESUME : RESTART_RESUME, active?.text, s.prompt].filter(Boolean).join('\n\n');
         const convs = [...new Set([...(active?.convs ?? []), ...JSON.parse(s.prompt_convs || '[]')])];
-        this.h.db.run(`UPDATE sessions SET status='queued', prompt=?, prompt_convs=?, active_prompt=NULL, pause_now=0, updated_at=? WHERE id=?`, prompt, JSON.stringify(convs), now(), s.id);
+        // T-281: the interrupted turn's causes stay, plus why it runs again
+        const wake = mergeWake([s.pause_now ? 'pause_resume' : 'restart_resume'], active?.wake ?? [], s.prompt ? s.prompt_wake : null);
+        this.h.db.run(`UPDATE sessions SET status='queued', prompt=?, prompt_convs=?, prompt_wake=?, active_prompt=NULL, pause_now=0, updated_at=? WHERE id=?`, prompt, JSON.stringify(convs), wake, now(), s.id);
       }
       // All previous runtimes are gone: replay only notices whose outcome was not committed.
       this.h.db.run('UPDATE notices SET claimed_session=NULL WHERE claimed_session IS NOT NULL');
@@ -436,7 +451,7 @@ export class Host {
         const asPrompt = deliveryText(notices, false, live.id), convs = convsOf(notices);
         const delivery = steer(text, !!p.urgent, asPrompt, convs).catch(() => false).then(ok => {
           if (ok) for (const c of convs) this.turnConvs.get(live.id)?.add(c);   // the turn in progress handles them: it is charged to them too
-          else this.h.db.tx(() => { this.h.queuePrompt(p.staff_id, asPrompt, { conversations: convs }); this.acknowledge(ids); });     // the turn ended first: it becomes the next turn
+          else this.h.db.tx(() => { this.h.queuePrompt(p.staff_id, asPrompt, { conversations: convs, wake: noticeWake(notices, live.id, n => this.addressed(p.staff_id, n)) }); this.acknowledge(ids); });     // the turn ended first: it becomes the next turn
         });
         const pending = this.deliveries.get(live.id) ?? new Set<Promise<void>>();
         pending.add(delivery); this.deliveries.set(live.id, pending);
@@ -471,7 +486,8 @@ export class Host {
             }
           }
           const text = deliveryText(notices, false, live?.id);
-          if (text) this.h.queuePrompt(p.staff_id, text + more + this.unreadLine(p.staff_id), { conversations: convsOf(notices) });
+          if (text) this.h.queuePrompt(p.staff_id, text + more + this.unreadLine(p.staff_id), { conversations: convsOf(notices),
+            wake: noticeWake(notices, live?.id, n => this.addressed(p.staff_id, n)) });
         });
         this.startFailures.delete(p.staff_id);
       } catch (error) {
@@ -543,7 +559,7 @@ export class Host {
           if (notices.length) {
             const text = '[Announcements. Do not acknowledge or reply. Carry out requested actions within your authorized scope.]\n'
               + notices.map(n => `- ${n.body}`).join('\n');
-            this.h.queuePrompt(staff_id, text + this.unreadLine(staff_id));
+            this.h.queuePrompt(staff_id, text + this.unreadLine(staff_id), { wake: ['announcement'] });
             this.acknowledge(notices.map(n => n.id));
           }
         }
@@ -826,8 +842,12 @@ export class Host {
     const dispatch = renderedTask ?? given;
     const firstPromptState = renderedTask === undefined ? s.first_prompt_state ?? 0 : 1;
     const startConvs: number[] = JSON.parse(s.prompt_convs || '[]');   // read before the UPDATE below clears it (s is re-read after)
-    h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', first_prompt_state=?, pause_now=0, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: dispatch, convs: startConvs }), firstPromptState, home, now(), s.id);
-    return { home, prompt, dispatch, firstPromptState, firstRun, startConvs };
+    // T-281: why this turn runs. A queued prompt with no recorded cause predates T-281 or came another way: `other`.
+    const startWake = parseWake(mergeWake(s.prompt_wake, firstRun ? ['start'] : []));
+    if (!startWake.length) startWake.push('other');
+    const startedAt = now();
+    h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', prompt_wake='[]', first_prompt_state=?, pause_now=0, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: dispatch, convs: startConvs, wake: startWake }), firstPromptState, home, startedAt, s.id);
+    return { home, prompt, dispatch, firstPromptState, firstRun, startConvs, startWake, startedAt };
   }
 
   private async doRunTurn(sessionId: number): Promise<void> {
@@ -875,8 +895,9 @@ export class Host {
     if (refusal) this.reportStartFailure(me.id, `S-${sessionId} is waiting: ${refusal}`);
     else if (prepared) this.startFailures.delete(me.id);
     if (!prepared) { this.running.delete(sessionId); this.entryAttempts.delete(sessionId); return; }
-    const { home, dispatch, firstPromptState, firstRun, startConvs } = prepared;
+    const { home, dispatch, firstPromptState, firstRun, startConvs, startedAt } = prepared;
     let { prompt } = prepared;
+    const startWake: WakeCause[] = [...prepared.startWake];
     this.turnConvs.set(sessionId, new Set(startConvs));
     // Account, runtime and model are fixed when a session first runs: its transcript lives with that sign-in, so a resume must use the same one.
     if (firstRun) {
@@ -897,7 +918,13 @@ export class Host {
     // T-7: a model or account change waiting for this turn (or a handover's target, on a successor's first turn)
     try {
       const note = await this.applySwitch(s, home, me);
-      if (note) prompt = `${note}\n\n${prompt}`;
+      if (note) {
+        prompt = `${note}\n\n${prompt}`;
+        startWake.push('switch');
+        // Durable before any provider call, on every path: a restart from here on requeues with the switch cause (review T-281 r1).
+        const active = h.session(sessionId).active_prompt;
+        if (active) h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ ...JSON.parse(active), wake: startWake }), sessionId);
+      }
     } catch (e) {
       this.opts.log(`${tag} could not switch: ${(e as Error).message}`);
       this.transcript(sessionId, `SWITCH FAILED ${(e as Error).message}`);
@@ -951,7 +978,7 @@ export class Host {
       const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, network, effort: value ?? undefined };
       if (coordinated) {
         // Retain the fully prepared input (including switch/start context), once.
-        h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs }), sessionId);
+        h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs, wake: startWake }), sessionId);
         let result: EntryResult<Outcome>;
         if (aborted || !account || !s.runtime || !s.model) result = { kind: 'denied', reason: 'Stopped or unresolved execution tuple' };
         else result = await enterProviderTurn(h, {
@@ -972,8 +999,8 @@ export class Host {
             if (result.kind === 'denied') {
               const current = h.session(sessionId), queued = current.prompt;
               const convs = [...new Set([...startConvs, ...JSON.parse(current.prompt_convs || '[]') as number[]])];
-              h.db.run(`UPDATE sessions SET status='queued', active_prompt=NULL, prompt=?, prompt_convs=?, error=?, updated_at=? WHERE id=?`,
-                [prompt, queued].filter(Boolean).join('\n\n'), JSON.stringify(convs), result.reason, now(), sessionId);
+              h.db.run(`UPDATE sessions SET status='queued', active_prompt=NULL, prompt=?, prompt_convs=?, prompt_wake=?, error=?, updated_at=? WHERE id=?`,
+                [prompt, queued].filter(Boolean).join('\n\n'), JSON.stringify(convs), mergeWake(startWake, queued ? current.prompt_wake : null), result.reason, now(), sessionId);
               // No admission/runtime exposure: claims are replayable, not acknowledged.
               h.db.run('UPDATE notices SET claimed_session=NULL WHERE claimed_session=?', sessionId);
             } else {
@@ -1055,7 +1082,7 @@ export class Host {
       cost = spend.cost_usd ?? 0;
       h.db.tx(() => {
         h.db.run('UPDATE sessions SET usage_mark=?, cost_usd=cost_usd+? WHERE id=?', mark ? JSON.stringify(mark) : null, cost, sessionId);
-        h.recordTurn(cur, spend, convs);
+        h.recordTurn(cur, spend, convs, { started_at: startedAt, wake: startWake, cache: out.cache });
       });
     } catch (e) { this.opts.log(`${tag} could not record the turn's spend: ${(e as Error).message}`); }
     // T-8: only a turn that completed has shown the agent its network line; a failed one announces it again next time
@@ -1076,11 +1103,14 @@ export class Host {
     };
     // T-41: conversations travel with whatever prompt the decision leaves queued: those queued meanwhile plus the unanswered steers'
     const convsFor = (d: Decision, row: Session) => d.prompt ? [...new Set([...JSON.parse(row.prompt_convs || '[]') as number[], ...carried])] : [];
+    // T-281: causes travel the same way: those of prompts queued meanwhile, plus why the host carried anything of this turn over
+    const wakeFor = (d: Decision, row: Session) => !d.prompt ? '[]' : mergeWake(row.prompt ? row.prompt_wake : null,
+      d.prompt !== row.prompt ? [out.paused ? 'pause_resume' : 'requeue', ...(initialCarried ? startWake : [])] : []);
     const carryToStandingSuccessor = (d: Decision, row: Session, conversations: number[]) => {
       if (d.kind !== 'fail' || !d.prompt || !h.seatsOf(me.id).some(x => x.kind === 'standing')) return;
       try {
         // The same transaction retires the old row and preserves the prepared input on its successor.
-        const successor = h.queuePrompt(me.id, d.prompt, { conversations });
+        const successor = h.queuePrompt(me.id, d.prompt, { conversations, wake: [...parseWake(wakeFor(d, row)), 'requeue'] });
         if (nextFirstPromptState === 1) h.db.run('UPDATE sessions SET first_prompt_state=1 WHERE id=?', successor);
       } catch (error) {
         // Account selection fails before inserting a successor. The failed row retains its prepared input.
@@ -1096,8 +1126,8 @@ export class Host {
         const d = decide(out, s);
         decision = d;
         const nextConvs = convsFor(d, s);
-        h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, first_prompt_state=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
-          d.kind === 'finish' ? 'running' : d.status, d.prompt, JSON.stringify(nextConvs), nextFirstPromptState, d.error, now(), d.status, now(), sessionId);   // finish() itself closes the session
+        h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, prompt_wake=?, first_prompt_state=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
+          d.kind === 'finish' ? 'running' : d.status, d.prompt, JSON.stringify(nextConvs), wakeFor(d, s), nextFirstPromptState, d.error, now(), d.status, now(), sessionId);   // finish() itself closes the session
         this.h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
         carryToStandingSuccessor(d, s, nextConvs);
         recordRetry(d, s);
@@ -1137,8 +1167,8 @@ export class Host {
           const d = decision ?? decide({ ...out, error: out.error ?? 'bookkeeping after the turn failed', retryable: false }, cur);
           const nextConvs = convsFor(d, cur);
           h.db.tx(() => {
-            h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, first_prompt_state=?, error=?, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
-              d.status, d.prompt, JSON.stringify(nextConvs), nextFirstPromptState, d.error, d.status, now(), sessionId);
+            h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, prompt_wake=?, first_prompt_state=?, error=?, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
+              d.status, d.prompt, JSON.stringify(nextConvs), wakeFor(d, cur), nextFirstPromptState, d.error, d.status, now(), sessionId);
             h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
             carryToStandingSuccessor(d, cur, nextConvs);
             recordRetry(d, cur);
@@ -1222,6 +1252,7 @@ export class Host {
     // Claude serves the harness tools in-process, so its CLI and shell get no HARNESS_* at all (T-303).
     const env = workerEnv(accountEnvironment.env, home), envError = accountEnvironment.error;
     let error = envError, totals: Totals | undefined;
+    const cacheTap = new ClaudeCacheTap();
     try {
       if (error) throw new Error(error);
       this.captureRecord(s);   // T-7: import missing native entries before resuming from the record
@@ -1260,11 +1291,13 @@ export class Host {
           if (m.rate_limit_info.status !== 'allowed') this.usageSoon();
         }
         else if (m.type === 'assistant') {
+          cacheTap.assistant(m as never);   // T-281: first and last main-thread call
           for (const block of m.message.content as { type: string; text?: string; name?: string; input?: unknown }[]) {
             if (block.type === 'text' && block.text?.trim()) this.transcript(sessionId, `THINKS ${block.text.trim()}`);
             else if (block.type === 'tool_use' && !block.name?.startsWith('mcp__harness__')) this.transcript(sessionId, `USES ${block.name} ${JSON.stringify(block.input).slice(0, 400)}`);
           }
         } else if (m.type === 'result') {
+          cacheTap.result(m as never);   // T-281: this result's main-loop 5m/1h cache-write split
           { const t = claudeTotals(m); if (usable(t)) totals = t; }   // running totals for the session: the latest real reading wins; an all-zero (crash) result never replaces one
           // The installed CLI lists user_message_uuids on every result, error results included (checked on SDK 0.3.341). Without the
           // field, everything echoed counts as consumed. That includes an interrupting urgent message, which is echoed before the
@@ -1298,7 +1331,7 @@ export class Host {
       until: rejected?.resetsAt ? new Date(rejected.resetsAt < 1e12 ? rejected.resetsAt * 1000 : rejected.resetsAt).toISOString() : undefined,
       reason: rejected?.rateLimitType ? `${LIMIT_NAMES[rejected.rateLimitType] ?? rejected.rateLimitType} limit` : error.replace(/^.*?(you'?ve hit|usage limit|rate limit)/i, '$1').slice(0, 160),
     } : undefined;
-    return { error, ...(isTransientError(error) ? { transient: true as const } : {}), totals, unanswered, unansweredConvs, answeredConvs, ...(envError ? { retryable: false as const } : {}), ...(limited ? { limited } : {}) };
+    return { error, ...(isTransientError(error) ? { transient: true as const } : {}), totals, cache: cacheTap.done(), unanswered, unansweredConvs, answeredConvs, ...(envError ? { retryable: false as const } : {}), ...(limited ? { limited } : {}) };
   }
 
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
@@ -1331,7 +1364,8 @@ export class Host {
     // Codex acknowledges acceptance, not an answer to each input. Keep accepted steers until this turn succeeds (T-46).
     // Entries are allocated before the RPC so concurrent replies cannot reorder distinct, even identical, inputs.
     const steers: { asPrompt: string; convs: number[]; accepted: boolean }[] = [], pending = new Set<Promise<boolean>>();
-    let usageFirst: Parameters<typeof codexTurnSpend>[0], usageLatest: Parameters<typeof codexTurnSpend>[1];   // token counts this turn reported (T-41)
+    let usageFirst: Parameters<typeof codexTurnSpend>[0], usageLatest: Parameters<typeof codexTurnSpend>[1] & Parameters<typeof codexTurnCache>[1];   // token counts this turn reported (T-41)
+    let usageAt: string | null = null;
     let ended!: () => void;
     const done = new Promise<void>(r => { ended = r; });
     srv.onNotify = (method, p) => {
@@ -1356,7 +1390,7 @@ export class Host {
         else if (p.turn.status === 'interrupted' && !aborted) error = 'turn interrupted';
         ended();
       } else if (method === 'account/rateLimits/updated') this.usageSoon();
-      else if (method === 'thread/tokenUsage/updated' && p.tokenUsage?.total && turnId && p.turnId === turnId) { usageFirst ??= p.tokenUsage; usageLatest = p.tokenUsage; }   // T-41
+      else if (method === 'thread/tokenUsage/updated' && p.tokenUsage?.total && turnId && p.turnId === turnId) { usageFirst ??= p.tokenUsage; usageLatest = p.tokenUsage; usageAt = now(); }   // T-41; T-281 last call time
     };
     void srv.exited.then(() => { if (!error && !stopped) error = `Codex exited unexpectedly: ${srv.stderr.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').pop()?.slice(0, 300) ?? ''}`; ended(); });
     this.running.set(sessionId, {
@@ -1449,7 +1483,7 @@ export class Host {
     if (aborted) { error = 'aborted by host'; limited = undefined; transient = false; }   // a late failed completion must not replace the host stop
     const accepted = steers.filter(x => x.accepted), answered = succeeded && !error;
     void tag;
-    return { error, ...((transient || isTransientError(error)) ? { transient: true as const } : {}), spend: codexTurnSpend(usageFirst, usageLatest),
+    return { error, ...((transient || isTransientError(error)) ? { transient: true as const } : {}), spend: codexTurnSpend(usageFirst, usageLatest), cache: codexTurnCache(usageFirst, usageLatest, usageAt),
       unanswered: answered ? [] : accepted.map(x => x.asPrompt), unansweredConvs: answered ? [] : accepted.flatMap(x => x.convs),
       answeredConvs: answered ? accepted.flatMap(x => x.convs) : [], ...(limited ? { limited } : {}) };
   }

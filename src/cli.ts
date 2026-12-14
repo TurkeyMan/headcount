@@ -381,7 +381,7 @@ async function main() {
       break;
     }
     case 'run': {
-      const who = h.staff(rest[0]), sid = h.queuePrompt(who.id, rest.slice(1).join(' '));
+      const who = h.staff(rest[0]), sid = h.queuePrompt(who.id, rest.slice(1).join(' '), { wake: ['cli'] });
       h.emit({ type: 'session.injected', entity: ['session', sid], actor: me(), summary: `@${h.staff(me()).handle} injected a prompt directly into S-${sid} (@${who.handle})` });
       console.log(`Queued for S-${sid}. The daemon will run it.`);
       break;
