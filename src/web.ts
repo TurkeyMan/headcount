@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { BROADCAST_TYPE, Harness, HarnessError, shortLabel } from './harness.ts';
+import { BROADCAST_TYPE, Harness, HarnessError, shortLabel, restCategory } from './harness.ts';
 import type { EntityRef, Session, Staff, Ticket } from './harness.ts';
 import { hostState } from './host-control.ts';
 import { buildSystemPrompt } from './host.ts';
@@ -212,9 +212,33 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     'ticket.landed': 'Completed ticket', 'review.requested': 'Requested review',
     'kb.created': 'Wrote article', 'kb.updated': 'Updated article', 'kb.archived': 'Archived article',
     'conversation.opened': 'Opened conversation', 'conversation.invited': 'Invited participants',
-    'conversation.concluded': 'Concluded conversation', 'message.posted': 'Posted message',
+    'conversation.concluded': 'Concluded conversation',
     'session.input': 'Sent session input', 'session.ended': 'Ended session',
     'staff.paused': 'Paused member', 'staff.resumed': 'Resumed member', 'rest.noted': 'Recorded a rest note',
+  };
+  // Strip only the emitter's known envelope, never a current/renamed ticket title.
+  const conciseActivity = (e: {type:string;entity_type:string;entity_id:number;summary:string}, handle:string) => {
+    let text=e.summary;
+    if(e.type==='worker.progress') {
+      const prefix=`@${handle}${e.entity_type==='ticket'?` (T-${e.entity_id})`:''}: `;
+      if(text.startsWith(prefix))text=text.slice(prefix.length);
+    } else if(e.entity_type==='ticket') {
+      const prefix=`T-${e.entity_id} "`, marker=`" — @${handle}`;
+      if(text.startsWith(prefix)) {
+        const end=text.indexOf(marker,prefix.length);
+        if(end>=0) {
+          const body=text.slice(end+marker.length);
+          const match=/^(?: noted| revised the ticket)?: (.*)$/s.exec(body);
+          if(match)text=match[1];
+        }
+      }
+      if(e.type==='ticket.created')text='Filed ticket';
+      if(e.type==='ticket.landed') {
+        const match=new RegExp(`^Landed: T-${e.entity_id} ".*?" — (.*)$`,'s').exec(text);
+        text=match?'Completed: '+match[1]:'Completed ticket';
+      }
+    }
+    return text.replace(/\s+/g,' ').trim().slice(0,320);
   };
   const activityPage = (handle: string, before: string | null) => {
     const member = h.staff(handle);
@@ -226,9 +250,16 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       if (!/^(T-\d+|C-\d+|kb:[a-z0-9-]+)$/.test(ref)) return false;
       try { h.resolveRef(ref); return true; } catch { return false; }
     };
-    const rows = h.db.all<{ id: number; type: string; entity_type: string; entity_id: number; summary: string; created_at: string }>(
-      `SELECT id,type,entity_type,entity_id,summary,created_at FROM events WHERE actor_id=? AND id<?
-       AND type IN (${Object.keys(activityLabels).map(() => '?').join(',')}) ORDER BY id DESC LIMIT 51`,
+    type ActivityRow = { id:number; type:string; entity_type:string; entity_id:number; summary:string; created_at:string;
+      rest_id:number|null; rest_category:string|null; rest_reason:string|null; rest_on:string|null; rest_ticket:number|null; old_category:string|null };
+    const rows = h.db.all<ActivityRow>(
+      `SELECT e.id,e.type,e.entity_type,e.entity_id,e.summary,e.created_at,r.id rest_id,r.category rest_category,
+       r.reason rest_reason,r.on_ref rest_on,r.ticket_id rest_ticket,
+       CASE WHEN e.type='rest.noted' THEN json_extract(CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END,'$.category') END old_category
+       FROM events e LEFT JOIN rest_notes r ON e.type='rest.noted' AND r.staff_id=e.actor_id
+       AND r.id=json_extract(CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END,'$.note')
+       WHERE e.actor_id=? AND e.id<?
+       AND e.type IN (${Object.keys(activityLabels).map(() => '?').join(',')}) ORDER BY e.id DESC LIMIT 51`,
       member.id, before === null ? Number.MAX_SAFE_INTEGER : Number(before), ...Object.keys(activityLabels));
     const events = rows.slice(0, 50).map(e => {
       const refs = new Set<string>();
@@ -240,7 +271,25 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const textAllowed = e.type === 'worker.progress' && (e.entity_type === 'staff' && e.entity_id === member.id || e.entity_type === 'ticket' && readableEntity)
         || /^ticket\.(created|updated|revised|progress|misdirection|landed|status|assigned)$/.test(e.type) && e.entity_type === 'ticket' && readableEntity
         || /^kb\.(created|updated|archived)$/.test(e.type) && e.entity_type === 'kb_article' && readableEntity;
-      const summary = textAllowed ? e.summary.replace(/\s+/g, ' ').slice(0, 320) : activityLabels[e.type];
+      let summary = textAllowed ? conciseActivity(e,member.handle) : activityLabels[e.type];
+      if(e.type==='rest.noted') {
+        // Only this event's retained note, never restOf()/latest note. C727 approved fields.
+        const rawCategory=e.rest_id!=null?e.rest_category:e.old_category;
+        const category=typeof rawCategory==='string'&&rawCategory.length<=40?restCategory(rawCategory):null;
+        const reason=e.rest_id!=null&&typeof e.rest_reason==='string'?e.rest_reason.replace(/\s+/g,' ').trim().slice(0,160):'';
+        let target:string|null=null;
+        if(e.rest_id!=null&&typeof e.rest_on==='string'&&e.rest_on.length<=128&&/^(@[a-z0-9][a-z0-9_-]*|[TDC]-\d+|kb:[a-z0-9-]+)$/.test(e.rest_on)) {
+          try {
+            if(e.rest_on.startsWith('@'))h.staff(e.rest_on.slice(1));
+            else if(e.rest_on.startsWith('D-'))h.request(Number(e.rest_on.slice(2)));
+            else h.resolveRef(e.rest_on);
+            target=e.rest_on;
+          }catch{}
+        }
+        if(target)refs.add(target);
+        if(e.rest_ticket&&readableRef(`T-${e.rest_ticket}`))refs.add(`T-${e.rest_ticket}`);
+        summary=`Stopped${category?': '+category:''}${target?' on '+target:''}${reason?' — '+reason:' — No reason recorded.'}`;
+      }
       for (const m of summary.matchAll(/\b(T-\d+|C-\d+|kb:[a-z0-9-]+)\b/g)) if (readableRef(m[0])) refs.add(m[0]);
       return { id: e.id, type: e.type, at: e.created_at, summary, refs: [...refs] };
     });
@@ -251,16 +300,24 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       older: rows.length > 50 ? rows[49].id : null };
   };
 
-  type Progress = { summary: string; at: string };
+  type Progress = { summary: string; at: string; refs:string[] };
+  const progressRow=(e:{summary:string;created_at:string;type:string;entity_type:string;entity_id:number;actor_id:number}):Progress=>{
+    const ticket=e.entity_type==='ticket'&&h.db.get('SELECT id FROM tickets WHERE id=?',e.entity_id);
+    const readable=ticket||e.type==='worker.progress'&&e.entity_type==='staff'&&e.entity_id===e.actor_id;
+    return {summary:readable?conciseActivity(e,h.staff(e.actor_id).handle):activityLabels[e.type],at:e.created_at,
+      refs:ticket?[`T-${e.entity_id}`]:[]};
+  };
   // Only shared progress summaries, in event order. Other actors' ticket changes don't count as this agent's work.
-  const memberProgress = (staffId: number) => h.db.all<Progress>(
-    `SELECT CASE WHEN length(summary)>360 THEN substr(summary, 1, 360) || '…' ELSE summary END AS summary,
-            created_at AS at FROM events WHERE actor_id=?
-     AND (type='worker.progress' OR type='ticket.progress' OR type='ticket.status') ORDER BY id DESC LIMIT 8`, staffId);
+  const memberProgress = (staffId: number) => h.db.all<{summary:string;created_at:string;type:string;entity_type:string;entity_id:number;actor_id:number}>(
+    `SELECT summary,created_at,type,entity_type,entity_id,actor_id FROM events WHERE actor_id=?
+     AND (type='worker.progress' OR type='ticket.progress' OR type='ticket.status') ORDER BY id DESC LIMIT 8`, staffId).map(progressRow);
   // Ticket activity has no session provenance. The payload is used only to match explicit updates to this session.
-  const sessionProgress = (x: Session) => h.db.get<Progress>(
-    `SELECT summary, created_at AS at FROM events WHERE type='worker.progress' AND actor_id=?
-     AND json_extract(payload, '$.session')=? ORDER BY id DESC LIMIT 1`, x.staff_id, x.id) ?? null;
+  const sessionProgress = (x: Session) => {
+    const e=h.db.get<{summary:string;created_at:string;type:string;entity_type:string;entity_id:number;actor_id:number}>(
+      `SELECT summary,created_at,type,entity_type,entity_id,actor_id FROM events WHERE type='worker.progress' AND actor_id=?
+       AND json_extract(payload, '$.session')=? ORDER BY id DESC LIMIT 1`,x.staff_id,x.id);
+    return e?progressRow(e):null;
+  };
 
   // Each key ("METHOD /api/path/:param") names the route in the secondary action table (web-companies.ts).
   const routes: [key: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [

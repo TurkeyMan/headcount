@@ -1731,6 +1731,17 @@ async function openModelDialog(d) {
 }
 
 function workerProgressLine(withHistory = false) {
+  const renderText = (target, entry) => {
+    const text=entry?.summary??'',refs=new Set((entry?.refs??[]).filter(ref=>/^(T-\d+|C-\d+|kb:[a-z0-9-]+)$/.test(ref)));
+    const nodes=[],linked=new Set();let last=0;
+    for(const match of text.matchAll(/\b(T-\d+|C-\d+|kb:[a-z0-9-]+)\b/g)) {
+      if(!refs.has(match[0]))continue;
+      nodes.push(text.slice(last,match.index),el('a',{href:hrefFor(match[0])},match[0]));linked.add(match[0]);last=match.index+match[0].length;
+    }
+    nodes.push(text.slice(last));
+    for(const ref of refs)if(!linked.has(ref))nodes.push(' ',el('a',{href:hrefFor(ref)},ref));
+    target.replaceChildren(...nodes);
+  };
   const summary = el('span', { role: 'status' }), age = el('time', { class: 'muted' });
   const list = withHistory ? el('ol') : null;
   const history = list ? el('details', { hidden: true }, el('summary', {}, 'Recent updates'), list) : null;
@@ -1745,15 +1756,18 @@ function workerProgressLine(withHistory = false) {
   return { node, update(progress, earlier = []) {
     node.hidden = !progress;
     const text = progress?.summary ?? '';
-    if (summary.textContent !== text) summary.textContent = text;
+    const display=JSON.stringify([text,progress?.refs??[]]);
+    if (summary.dataset.display !== display) {renderText(summary,progress);summary.dataset.display=display;}
     setAge(age, progress?.at);
     if (!history) return;
     history.hidden = !earlier.length;
     const next = JSON.stringify(earlier);
     if (next !== snapshot) {
       snapshot = next;
-      list.replaceChildren(...earlier.map(entry => el('li', { class: 'worker-progress-row' },
-        el('span', { class: 'worker-progress-copy' }, entry.summary), el('time', { class: 'muted' }))));
+      list.replaceChildren(...earlier.map(entry => {
+        const copy=el('span',{class:'worker-progress-copy'});renderText(copy,entry);
+        return el('li',{class:'worker-progress-row'},copy,el('time',{class:'muted'}));
+      }));
     }
     earlier.forEach((entry, i) => setAge(list.children[i].lastElementChild, entry.at));
   } };
