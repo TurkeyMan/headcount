@@ -60,6 +60,11 @@ try {
     if (request.method() === 'POST') posts.push(path); else if (path.startsWith('/api/')) reads.push(path);
   });
   await page.route('**/*', route => new URL(route.request().url()).origin === web.url ? route.continue() : route.abort());
+  // T-305: hold the entry's first state read so a member page is shown before the panes can install (S.me unknown),
+  // the order a fast hash navigation after load can produce. Its "Open beside" must still appear once state arrives.
+  let releaseState!: () => void;
+  const stateHeld = new Promise<void>(ok => { releaseState = ok; });
+  await page.route('**/api/company/*/state', async (route: Route) => { await stateHeld; await route.continue(); }, { times: 1 });
   await page.goto(web.url + '/');
   await page.waitForURL(/\/c\/[^/]+\//);
   const company = /\/c\/([^/]+)\//.exec(new URL(page.url()).pathname)![1];
@@ -72,7 +77,10 @@ try {
     // Canonical routes keep their single views; "Open beside" is an explicit, separate gesture.
     await page.goto(base + '#/team/alex/activity');
     const beside = page.locator('.tabs .open-beside');
-    await beside.waitFor();
+    await page.locator('.tabs').getByText('Activity').waitFor();   // member page shown while state is still held
+    assert.equal(await beside.count(), 0, 'no panes before state arrives');
+    releaseState();
+    await beside.waitFor({ timeout: 10_000 });
     assert.equal(await paneHost.isHidden(), true, 'Activity does not show panes');
     assert.equal(await beside.getAttribute('href'), '#/team/alex/pane');
     await page.goto(base + '#/team/alex/chat');   // a human's Chat tab stays the single view
