@@ -767,8 +767,9 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   host['runTurn'] = (async (id: number) => { started.push(id); }) as typeof host.runTurn;
   let aborted = 0;
   host['running'].set(runSid, { abort: () => { aborted++; }, steer: async (text: string) => { steered.push(text); return true; } });
-  assert.match(String(manu('host_pause', { paused: true })), /Paused all agents\. 1 turn in progress will finish/);
-  assert.match(String(morgan('host_pause', { paused: true })), /already paused \(by @manu/, 'a manager may use it too; idempotent');
+  assert.match(String(manu('host_pause', { paused: true })), /Pausing all agents\. 1 turn in progress will finish/);
+  assert.equal(h.hostHold()?.confirmed_at, null, 'only the host confirms a pause');
+  assert.match(String(morgan('host_pause', { paused: true })), /already pausing \(by @manu/, 'a manager may use it too; idempotent');
   assert.equal(h.hostHold()?.paused_by, 'manu');
   morgan('conv_open', { members: ['gp-run'], message: 'mid-turn message', urgent: true });
   morgan('conv_open', { members: ['gp-idle'], message: 'wake up' });
@@ -777,6 +778,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   const soloSid = h.queuePrompt(solo, 'waits for its own resume');
   manu('session_input', { session: `S-${idleSid}`, text: 'typed while held' });
   host.tick(); host.tick();
+  assert.ok(h.hostHold()?.confirmed_at, 'the running host confirms it (nothing in flight)');
   assert.equal(aborted, 0, 'the turn in progress is not stopped');
   assert.equal(steered.length, 0, 'nothing is steered into the running turn');
   assert.equal(started.length, 0, 'no queued session starts and no idle agent is woken');

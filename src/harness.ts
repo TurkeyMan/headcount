@@ -2120,9 +2120,10 @@ export class Harness {
    * out on resume. Per-agent pause (staff.status) is untouched, so resuming restores each agent's own state. Survives host restarts.
    * Two-phase: the row stops every new delivery decision at once, but a message the host had already decided to hand to a runtime
    * may still be on its way. So the pause is "pausing" until the running host confirms no handoff is in flight (Host.tick); only then
-   * is it reported as in effect. With no live host (hostAlive false) nothing can be in flight, so it is confirmed at once.
+   * is it reported as in effect. Only the host itself confirms (it alone knows what is in flight); nothing here infers that from a
+   * heartbeat. With no host running, it stays "pausing" and the next host confirms it on its first tick, before it can hand anything over.
    */
-  setHostPaused(by: number, paused: boolean, hostAlive = true): string {
+  setHostPaused(by: number, paused: boolean): string {
     return this.db.tx(() => {
       const me = this.staff(by);
       if (!this.canManage(me)) fail('Only a human or a manager can pause or resume all agents.');
@@ -2131,11 +2132,10 @@ export class Harness {
       if (paused) {
         if (hold) return hold.confirmed_at ? `All agents are already paused (by @${hold.paused_by} at ${hold.paused_at}).`
           : `All agents are already pausing (by @${hold.paused_by}); the host confirms once no message is mid-handoff.`;
-        this.db.run('INSERT INTO host_hold (singleton, paused_at, paused_by, confirmed_at) VALUES (1, ?, ?, ?)', now(), me.id, hostAlive ? null : now());
+        this.db.run('INSERT INTO host_hold (singleton, paused_at, paused_by, confirmed_at) VALUES (1, ?, ?, NULL)', now(), me.id);
         this.emit({ type: 'host.paused', entity: ['staff', me.id], actor: by, summary: `@${me.handle} paused all agents. Turns in progress finish; nothing new is delivered until resumed.` });
         const finish = running ? `${running} turn${running === 1 ? '' : 's'} in progress will finish; nothing new is delivered or started until resumed.` : 'Nothing new is delivered or started until resumed.';
-        return hostAlive ? `Pausing all agents. ${finish} The host confirms within a few seconds, once no message is mid-handoff; the banner then shows it in effect.`
-          : `Paused all agents. ${finish}`;
+        return `Pausing all agents. ${finish} The running host confirms it within a few seconds, once no message is mid-handoff (or on its first tick if it is not running now); the banner then shows it in effect.`;
       }
       if (!hold) return 'Agents are not globally paused.';
       this.db.run('DELETE FROM host_hold WHERE singleton=1');

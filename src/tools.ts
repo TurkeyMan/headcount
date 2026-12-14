@@ -8,7 +8,7 @@ import { BROADCAST_DELIVERIES, Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PE
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
-import { hostState, requestRestart } from './host-control.ts';
+import { requestRestart } from './host-control.ts';
 import { approveLanding, assertLandingRebase, requestLanding, landingStatus } from './landing-queue.ts';
 import { reviewPacketSchema, reviewVerdictSchema } from './reviews.ts';
 import { backfillSessionInstructions } from './home-bootstrap.ts';
@@ -105,7 +105,7 @@ tool('host_restart', 'Gracefully restart the host. Active sessions resume; idle 
 }, (c, a) => { requireManager(c); return requestRestart(c.h, c.staffId, a.dry_run ?? true); });
 tool('host_pause', 'Pause or resume all agents at once (humans and managers). Paused: turns in progress finish, then nothing new is delivered or started; notices, messages and queued work wait and go out on resume. Survives host restarts. Agents paused individually with staff_pause stay paused after a global resume.', {
   paused: z.boolean(),
-}, (c, a) => c.h.setHostPaused(c.staffId, a.paused, !!hostState(c.h.context)));
+}, (c, a) => c.h.setHostPaused(c.staffId, a.paused));
 
 // ── images posted with a message (T-22) ──
 tool('knowledge_query', 'Opt-in Knowledge Base search over actual articles, conversations and tickets in the caller context. No types means all three; types OR, tags AND text. Each bounded batch returns counts and tag overlaps for that batch only. Accumulate continuations for full discovery; counts remain incomplete until complete=true. Legacy search and tags_list are unchanged.', knowledgeShape,

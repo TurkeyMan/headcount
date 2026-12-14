@@ -988,7 +988,7 @@ function renderSide() {
   hoststate.replaceChildren(S.host==null?el('div',{class:'muted'},'Host state unavailable.'):S.host === false ? el('div', {class:'offline'}, el('strong',{},'Agents are not running. '),'Messages are recorded; waiting for the host.') : '');
   // T-266 global pause: everyone sees it is on; humans and managers can flip it
   if (injectedContext===undefined && S.host_paused) hoststate.append(el('div', {class:'offline host-paused', 'data-confirmed': S.host_paused.confirmed_at ? '1' : '0'},
-    el('strong',{},S.host_paused.confirmed_at ? 'All agents paused. ' : 'Pausing all agents… '),
+    el('strong',{},S.host_paused.confirmed_at ? 'All agents paused. ' : S.host ? 'Pausing all agents… ' : 'Pausing all agents (confirmed when the host runs). '),
     (S.running_turns ? S.running_turns+' turn'+(S.running_turns===1?'':'s')+' finishing; ' : '')+'nothing new is delivered until resumed (by @'+S.host_paused.paused_by+').'));
   if (injectedContext===undefined && S.can_restart) {
     const pauseEpoch=contextEpoch, paused=!!S.host_paused;

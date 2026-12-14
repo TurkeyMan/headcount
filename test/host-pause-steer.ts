@@ -3,7 +3,7 @@
 // turn, which waits for the resume. Only the SDK event source and the Codex app server are substituted; no billed calls.
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CodexServer } from '../src/accounts.ts';
@@ -14,6 +14,7 @@ for (const k of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete 
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
+const { callTool } = await import('../src/tools.ts');
 
 let checks = 0, n = 0;
 const ok = (text: string) => console.log(`ok ${++checks} - ${text}`);
@@ -41,7 +42,8 @@ function fixture(runtime: 'claude' | 'codex', backends: any = {}) {
   const message = (summary: string) => h.emit({ type: 'test.input', entity: ['session', sid], actor: boss, notify: [agent], urgent: true, summary });
   // The pause comes from another process (web or MCP): a separate connection to the same database, with a live host.
   const web = new Harness(new DB(path)); others.push(web);
-  const pause = () => web.setHostPaused(boss, true, true);
+  // Through the real tool, which never confirms: only the host does (review r4).
+  const pause = () => String(callTool({ h: web, staffId: boss }, 'host_pause', { paused: true }));
   return { h, web, host, sid, boss, agent, path, message, pause };
 }
 const others: InstanceType<typeof Harness>[] = [];
@@ -130,7 +132,10 @@ for (const order of ['read before result', 'result before read'] as const) {
     f.host.tick();                                   // claims and queues it
     steered = (await input.next()).value;            // the generator checks (no hold) and yields: the handoff is in flight
     assert.match(String(steered?.message?.content), /in-flight/);
-    assert.match(String(f.pause()), /Pausing all agents/, 'the pause commits from the other connection mid-handoff');
+    // the heartbeat is unreadable (as when stale or mid-write): the pause must still wait for the host, not be inferred from it
+    writeFileSync(f.h.context.hostAlivePath, 'not json');
+    assert.match(f.pause(), /Pausing all agents/, 'the pause commits from the other connection mid-handoff');
+    states.push(f.web.hostHold()?.confirmed_at);
     f.host.tick(); f.host.tick();
     states.push(f.web.hostHold()?.confirmed_at);     // as the web process sees it
     after = input.next();                            // the SDK has written it and asks for more: taken
@@ -141,8 +146,9 @@ for (const order of ['read before result', 'result before read'] as const) {
     yield { type: 'result', subtype: 'success', is_error: false, result: '', user_message_uuids: [original.uuid, steered.uuid] };
   })()) as any });
   await f.host.runTurn(f.sid);
-  assert.equal(states[0], null, 'not reported in effect while the message could still reach the agent');
-  assert.ok(states[1], 'confirmed once the runtime took it');
+  assert.equal(states[0], null, 'the tool never confirms, whatever the heartbeat says');
+  assert.equal(states[1], null, 'not reported in effect while the message could still reach the agent');
+  assert.ok(states[2], 'confirmed by the host once the runtime took it');
   assert.equal((await after!).done, true);
   assert.ok(!f.h.session(f.sid).prompt?.includes('in-flight'), 'the delivered message was answered, not requeued');
   assert.equal(f.host['handoffs'].size, 0);

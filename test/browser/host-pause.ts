@@ -51,18 +51,18 @@ try {
   page.once('dialog', d => void d.accept());
   await button.click();
   await banner.waitFor({ timeout: 10_000 });
-  assert.match(await banner.innerText(), /All agents paused\.[\s\S]*nothing new is delivered until resumed \(by @manu\)/);
+  assert.match(await banner.innerText(), /nothing new is delivered until resumed \(by @manu\)/);
   assert.equal(await button.innerText(), 'Resume all agents');
   assert.equal(h.hostHold()?.paused_by, 'manu', 'the hold is in the database');
   assert.equal((await state(web.url)).host_paused?.paused_by, 'manu', '/api/state reports it');
   pass('pause: confirmation, banner, button flips, hold persisted (database and API)');
 
-  // two-phase: until the running host confirms no message is mid-handoff, the banner says "Pausing", not "paused"
-  h.db.run('UPDATE host_hold SET confirmed_at=NULL');
+  // two-phase: only the host confirms (no host runs in this fixture), so the banner says "Pausing", not "paused", until it does
   await page.locator('#hoststate .host-paused[data-confirmed="0"]').waitFor({ timeout: 10_000 });
-  assert.match(await banner.innerText(), /^Pausing all agents…/);
+  assert.match(await banner.innerText(), /^Pausing all agents \(confirmed when the host runs\)/);
+  assert.equal(h.hostHold()?.confirmed_at, null, 'the web tool did not confirm it');
   assert.equal(await button.innerText(), 'Resume all agents', 'a pending pause can be resumed');
-  assert.equal(h.confirmHostHold(), true);
+  assert.equal(h.confirmHostHold(), true);   // what the host's tick does once nothing is in flight
   await page.locator('#hoststate .host-paused[data-confirmed="1"]').waitFor({ timeout: 10_000 });
   assert.match(await banner.innerText(), /^All agents paused\./);
   pass('pausing → paused banner follows the host confirmation');
