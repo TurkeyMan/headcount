@@ -326,6 +326,10 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const guidance = h.startupGuidance();
       return { exists: !!guidance, company: guidance ? { name: guidance.company_name, text: guidance.company_text } : null, can_edit: true };
     }],
+    ['GET /api/review-criteria', /^\/api\/review-criteria$/, () => {
+      if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can read review criteria settings');
+      return h.reviewCriteria();
+    }],
     ['GET /api/staff/:handle/activity', /^\/api\/staff\/([\w-]+)\/activity$/, (m, _b, url) => activityPage(m[1], url.searchParams.get('before'))],
     ['GET /api/settings', /^\/api\/settings$/, () => settingsView({ home: h.context.home, host: hostSettings?.(), port: boundPort(),
       portSource: opts.portSource ?? (opts.port === undefined ? 'startWeb default' : 'startWeb port argument'), me: h.staff(meId).handle })],
@@ -488,6 +492,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       // Explicit no-build asset allowlist; never use a request path as a filesystem path.
       const assets: Record<string, [string, string]> = {
         '/assets/company-guidance.js': ['company-guidance.js', 'text/javascript; charset=utf-8'],
+        '/assets/review-criteria.js': ['review-criteria.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.js': ['member-activity.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],
         '/assets/octicons.js': ['octicons.js', 'text/javascript; charset=utf-8'],

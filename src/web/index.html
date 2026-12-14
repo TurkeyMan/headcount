@@ -688,11 +688,13 @@ async function viewCompany() {
   if(!COMPANY||!companyNames.has(COMPANY)||companyBinding)throw Error('Company settings unavailable');
   const epoch=contextEpoch,sequence=routeEpoch;
   const current=()=>epoch===contextEpoch&&sequence===routeEpoch&&injectedContext===undefined&&!companyBinding;
-  const host=el('section');main.replaceChildren(host);
-  const {mountCompanySettings}=await import('/assets/company-guidance.js');
+  const host=el('section'),criteriaHost=el('section');main.replaceChildren(host,criteriaHost);
+  const [{mountCompanySettings},{mountReviewCriteria}]=await Promise.all([import('/assets/company-guidance.js'),import('/assets/review-criteria.js')]);
   if(!current())return;
-  companySettingsView=mountCompanySettings({host,company:Object.freeze({id:COMPANY,name:companyNames.get(COMPANY)}),
+  const guidance=mountCompanySettings({host,company:Object.freeze({id:COMPANY,name:companyNames.get(COMPANY)}),
     read:()=>api('company-guidance'),write:args=>tool('startup_guidance_set',args),isCurrent:current});
+  const criteria=mountReviewCriteria({host:criteriaHost,read:()=>api('review-criteria'),write:args=>tool('startup_guidance_set',args),isCurrent:current});
+  companySettingsView={dispose(){guidance.dispose();criteria.dispose();}};
 }
 let normalProjects;
 function mountNormalProjects(company) {

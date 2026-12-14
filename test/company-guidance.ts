@@ -40,6 +40,12 @@ try {
   assert.equal(readCompany(a.db)!.name,'alpha registered');
   assert.equal((await call('/api/company/beta/tool/startup_guidance_set',{company:{name:'Shared guidance label',text:'Beta only'}})).status,200);
   assert.equal((await call('/api/company/beta/company-guidance')).value.company.text,'Beta only');
+  // T-245: review criteria read/write per company over the same gates.
+  const criteria=[{id:'minimal-patch',text:'Minimal patch'}];
+  assert.equal((await call('/api/company/alpha/tool/startup_guidance_set',{review_criteria:{company:criteria}})).status,200);
+  assert.deepEqual((await call('/api/company/alpha/review-criteria')).value,{company:criteria,projects:[]});
+  assert.deepEqual((await call('/api/company/beta/review-criteria')).value,{company:[],projects:[]});
+  assert.equal((await call('/api/company/alpha/tool/startup_guidance_set',{review_criteria:{company:[...criteria,...criteria]}})).status,400);
   for(const company of [{name:' ',text:''},{name:'x'.repeat(161),text:''},{name:'valid',text:'x'.repeat(8001)}])
     assert.equal((await call('/api/company/beta/tool/startup_guidance_set',{company})).status,400);
   const cross=await fetch(web!.url+'/api/company/beta/tool/startup_guidance_set',{method:'POST',headers:{origin:'http://different.invalid','content-type':'application/json'},body:JSON.stringify(args)});
@@ -47,6 +53,7 @@ try {
   assert.equal((await fetch(web!.url+'/api/company/beta/tool/startup_guidance_set',{method:'POST',body:'{}'})).status,415);
   denied=await new Promise(ok=>{const w=startWeb(a,{me:'reader',port:0,onListening:()=>ok(w)});});
   assert.equal((await fetch(denied!.url+'/api/company-guidance')).status,400);
+  assert.equal((await fetch(denied!.url+'/api/review-criteria')).status,400);
   assert.equal((await fetch(denied!.url+'/api/tool/startup_guidance_set',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(args)})).status,400);
   assert.equal(a.startupGuidance()!.company_text,'Alpha only');
   for(const h of fixtures)assert.equal(h.db.get<{n:number}>('SELECT COUNT(*) n FROM sessions')!.n,0);
