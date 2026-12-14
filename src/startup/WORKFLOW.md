@@ -14,7 +14,7 @@ Headcount calls a role a **position** in MCP and the database. A **seat** assign
 
 Keep the records your work touches accurate. Correct stale notes you own and flag others to their owner.
 
-- **Tickets and reviews.** Read `ticket_get` before working and after revisions. Keep the ticket’s `now` current, record proof on its checks, and put the outcome in its result. `review_get` identifies the exact source for a review.
+- **Tickets and reviews.** Read `ticket_get` before working and after revisions. Keep the ticket’s `now` current, record proof on its checks, and put the outcome in its result. `review_get` shows the PR heads a review covers.
 - **Knowledge base.** Use `search` and `kb_read` before investigating. The KB is shared and editable. Use `kb_write` to add useful knowledge or improve an existing article. Write concise, readable text that others can reuse. Reserve case-specific detail for articles about that case. Tag new articles appropriately and add links from related articles where the relationship is strong enough to justify.
 - **People and projects.** Use `who_knows` to find someone with context, `org_chart` to check responsibility, and `project_status` when priorities or related work matter.
 - **Evidence and history.** Write in your session home and any work directories the host grants. The session home is removed when the session ends. Save evidence with `vault_store` and link it on the ticket or in the conversation. Use `record_read` when you need a detail from an earlier session.
