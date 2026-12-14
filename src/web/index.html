@@ -2594,8 +2594,8 @@ async function viewDecisions() {
         el('p', {}, n.body),
         n.origin?.type === 'conversation' && Number.isSafeInteger(n.origin.id) && n.origin.id > 0 ?
           el('a', { href: hrefFor(`C-${n.origin.id}`) }, `Open C-${n.origin.id}`) : null)) : el('p', { class: 'muted' }, 'No unread collaboration alerts.'),
-      alerts?.length ? act('Mark all collaboration alerts read', async () => {
-        await sendWrite(API + 'inbox/read', { collaborations_only: true, through_id: Math.max(...alerts.map(n => n.id)) }, 'mark collaboration alerts read', acceptRoute);
+      alerts?.length ? act('Mark displayed collaboration alerts read', async () => {
+        await sendWrite(API + 'inbox/read', { collaborations_only: true, from_id: Math.min(...alerts.map(n => n.id)), through_id: Math.max(...alerts.map(n => n.id)) }, 'mark displayed collaboration alerts read', acceptRoute);
         await draw(); await refresh(); return 'Collaboration alerts marked read';
       }) : null)); };
   const body = el('div', { class: 'body' });

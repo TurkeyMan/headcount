@@ -65,10 +65,10 @@ try {
     assert.ok(!(await section.innerText()).includes('alpha goal'));
     const betaBefore = unread(b).map(n => n.id);
     await page.goto(web.url + '/c/alpha/#/decisions');
-    await section.getByRole('button', { name: 'Mark all collaboration alerts read', exact: true }).waitFor();
+    await section.getByRole('button', { name: 'Mark displayed collaboration alerts read', exact: true }).waitFor();
     // Arrive after the displayed snapshot. The acknowledgment must leave it unread.
     a.open(`late-${width}`);
-    await section.getByRole('button', { name: 'Mark all collaboration alerts read', exact: true }).click();
+    await section.getByRole('button', { name: 'Mark displayed collaboration alerts read', exact: true }).click();
     await section.getByText('alpha goal', { exact: false }).waitFor();
     await page.waitForFunction(() => document.querySelector('[aria-label="Collaboration alerts"]')?.querySelectorAll('article').length === 1);
     assert.equal(unread(a).filter(n => n.type === 'collaboration.requested').length, 1);
@@ -76,7 +76,7 @@ try {
     assert.deepEqual(unread(b).map(n => n.id), betaBefore, 'other company untouched');
     assert.equal(a.h.requests({ to: a.human }).length, 2, 'decision and help remain pending');
     // Reset collaboration notices for the next viewport only, after proving the race.
-    a.h.markCollaborationRead(a.human, Number.MAX_SAFE_INTEGER);
+    a.h.markCollaborationRead(a.human, 1, Number.MAX_SAFE_INTEGER);
     a.id = Number(/C-(\d+)/.exec(String(a.open(`viewport-${width}`)))![1]);
     await page.close();
   }

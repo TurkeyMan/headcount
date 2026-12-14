@@ -26,6 +26,7 @@ Keep the records your work touches accurate. Correct stale notes you own and fla
 - **Announcements.** Use `broadcast_notice` for short-lived information, such as telling `@[coder]` that the shared test runner is unavailable for ten minutes. It goes to the inbox with no reply expected. Keep the default next-turn delivery unless eligible idle recipients need to see it now. Put information a future session needs in a durable record.
 - **Conversations.** Use `conv_read`, `conv_post`, or `conv_open` when you need an answer or several exchanges, such as investigating an intermittent failure with its maintainer.
 - **Decision or assistance.** Use `ask_decision` for a blocking choice that belongs to someone else. Use `ask_assistance` for a concrete action a human must take.
+- **Joint work.** For several rounds of collaboration, open a new purpose-named 1:1 with `conv_open`: state the goal, why joint work is needed and the first step; keep follow-up there. When opening human collaboration that needs their attention, supply a stable `collaboration_id` to request one alert. Reuse that key and unchanged opener for retries. Ordinary chats omit it.
 
 Use `status_update` when work moves to a new stage or changes direction. A few words are enough, such as “Running restart tests” or “Fixing restart failure”.
 

@@ -429,7 +429,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       include_read: url.searchParams.get('collaborations_only') !== '1',
       collaborations_only: url.searchParams.get('collaborations_only') === '1', limit: 60 })],
     ['POST /api/inbox/read', /^\/api\/inbox\/read$/, (_m, body) => {
-      if (body?.collaborations_only === true) h.markCollaborationRead(meId, body.through_id);
+      if (body?.collaborations_only === true) h.markCollaborationRead(meId, body.from_id, body.through_id);
       else h.markRead(meId);
       return { ok: true };
     }],

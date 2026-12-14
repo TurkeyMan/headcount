@@ -985,10 +985,11 @@ export class Harness {
     else for (const id of ids) this.db.run('UPDATE notices SET read_at=? WHERE id=? AND staff_id=?', now(), id, staffId);
   }
 
-  markCollaborationRead(staffId: number, throughId: number) {
-    if (!Number.isSafeInteger(throughId) || throughId <= 0) fail('collaborations_only requires a positive integer through_id.');
-    this.db.run(`UPDATE notices SET read_at=? WHERE staff_id=? AND id<=? AND read_at IS NULL
-      AND event_id IN (SELECT id FROM events WHERE type='collaboration.requested')`, now(), staffId, throughId);
+  markCollaborationRead(staffId: number, fromId: number, throughId: number) {
+    if (!Number.isSafeInteger(fromId) || fromId <= 0 || !Number.isSafeInteger(throughId) || throughId < fromId)
+      fail('collaborations_only requires positive integer from_id and through_id, with from_id <= through_id.');
+    this.db.run(`UPDATE notices SET read_at=? WHERE staff_id=? AND id BETWEEN ? AND ? AND read_at IS NULL
+      AND event_id IN (SELECT id FROM events WHERE type='collaboration.requested')`, now(), staffId, fromId, throughId);
   }
 
   /** Host side: a staff member's undelivered, unclaimed notices (broadcasts excluded), without marking anything. */

@@ -101,19 +101,29 @@ try {
     assert.ok(!alert.origins.includes('C-999'));
     assert.equal(db.get<any>('SELECT read_at FROM notices WHERE id=?', alert.id)!.read_at, null, 'read/open do not acknowledge');
     assert.equal((await read('state')).decisions.length, 0);
+    for (let i = 0; i < 65; i++) open({ ...args, collaboration_id: `overflow-${i}` });
+    const allBefore = h.inbox(human, { collaborations_only: true, limit: -1 });
     const displayed = await read('inbox?collaborations_only=1');
+    assert.equal(displayed.length, 60);
     assert.ok(displayed.every((n: any) => n.type === 'collaboration.requested' && !n.read));
     const through = Math.max(...displayed.map((n: any) => n.id));
+    const from = Math.min(...displayed.map((n: any) => n.id));
+    const hidden = allBefore.filter(n => n.id < from).map(n => n.id);
+    assert.ok(hidden.length > 0, 'fixture has older undisplayed alerts');
     open({ ...args, collaboration_id: 'after-render' });
     const later = h.inbox(human, { collaborations_only: true })[0];
     const otherBefore = h.inbox(other);
     const postMark = (body: unknown) => fetch(web.url + '/api/inbox/read', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     for (const through_id of [undefined, '1', -1, 1.5]) {
-      const response = await postMark({ collaborations_only: true, through_id });
+      const response = await postMark({ collaborations_only: true, from_id: from, through_id });
       assert.equal(response.status, 400); await response.text();
     }
-    assert.equal((await postMark({ collaborations_only: true, through_id: through })).status, 200);
-    assert.deepEqual(h.inbox(human, { collaborations_only: true }).map(n => n.id), [later.id], 'newer collaboration stays unread');
+    for (const from_id of [undefined, '1', -1, 1.5, through + 1]) {
+      const response = await postMark({ collaborations_only: true, from_id, through_id: through });
+      assert.equal(response.status, 400); await response.text();
+    }
+    assert.equal((await postMark({ collaborations_only: true, from_id: from, through_id: through })).status, 200);
+    assert.deepEqual(h.inbox(human, { collaborations_only: true, limit: -1 }).map(n => n.id), [later.id, ...hidden], 'older hidden and newer collaboration stay unread');
     assert.deepEqual(h.inbox(other), otherBefore, 'other recipient is untouched');
     assert.ok(h.inbox(human).some(n => n.type === 'message.posted'), 'ordinary notice remains unread');
   } finally { await web.close(); }
