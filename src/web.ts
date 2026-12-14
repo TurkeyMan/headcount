@@ -23,6 +23,8 @@ import { ticketPrLinks, type PrLink, type PrStatusCache } from './pr-status.ts';
 import { webDm, webConversation, parseWebSessionLog } from './web-message-resources.ts';
 import type { WaitInputs } from './waiting.ts';
 import { codexSandbox } from './codex-sandbox.ts';
+import { effectiveNetwork } from './network.ts';
+import { hasProviderEntry } from './provider-entry.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
 import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
@@ -128,7 +130,10 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       : (r => ({ name: r.model, runtime: r.provider, source: 'default' }))(h.explainRuntime(s));
     return { handle: s.handle, name: s.name, name_custom: !!s.name_custom, display: displayName(s), kind: s.kind, status: s.status, admin_retired: !!s.admin_retired_at, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, model, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w),
       // T-222: why the host last could not start this agent, until a session starts
-      start_error: s.kind === 'agent' && s.start_error ? { reason: s.start_error, at: s.start_error_at } : null };
+      start_error: s.kind === 'agent' && s.start_error ? { reason: s.start_error, at: s.start_error_at } : null,
+      // T-8: the network the next turn gets, by the same rule the host applies
+      network: s.kind === 'human' ? null : hasProviderEntry(h) ? 'Role setting not applied (coordinated provider)' : effectiveNetwork({ role: (live?.position_id ? h.position(live.position_id) : h.seatsOf(s.id)[0])?.network,
+        runtime: model?.runtime, codexSandbox: codexMode, codexNetworkEnv: process.env.HARNESS_CODEX_NETWORK !== 'off' }).label };
   };
   const dmWith = (other: number) => webDm(h, meId, other);
   const stateRows = () => {
@@ -397,7 +402,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     }],
     ['GET /api/projects', /^\/api\/projects$/, () => projectSummary(h)],
     ['GET /api/positions', /^\/api\/positions$/, () => h.positions().map(p => ({
-      slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage,
+      slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage, network: p.network ?? null, network_applies: !hasProviderEntry(h),
       worker_model_pairs: h.workerModelPairs(p), role_model_choices: h.roleModelChoices(p),
       workdirs: workdirs(h.positionWorkdirs(p.id)),
       reports_to: p.reports_to ? h.position(p.reports_to).slug : '', account: p.account_id ? h.account(p.account_id).name : '', occupants: h.occupants(p.id).map(s => s.handle),

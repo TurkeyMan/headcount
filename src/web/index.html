@@ -1328,6 +1328,7 @@ function personDetailContent(p) {
     pair('Model',p.model?.name ? p.model.name + (p.model.source === 'default' ? ' (default for next session)' : '') : 'Not reported'),
     pair('Task',p.ticket ? el('a',{href:'#/tickets/'+p.ticket},[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')) : 'No current task'),
     pair('Last active',p.since ? ago(p.since) : 'Unknown'),pair('Waiting',waitSummary(p) || 'No recorded wait'),
+    p.network ? pair('Network',p.network) : [],
     p.start_error ? pair('Cannot start',startLine(p.start_error)) : []);
 }
 function refreshPersonDetails() {
@@ -1335,7 +1336,7 @@ function refreshPersonDetails() {
   const p = S.staff.find(p=>p.handle === personDetails.handle);
   if (!p) { personDetails.dialog.close(); return; }
   // Content only: polling never replaces the focused Close button.
-  const signature=JSON.stringify([p.name,p.display,p.positions,p.state,p.model,p.ticket,p.ticket_label,p.ticket_title,ago(p.since),p.waiting,p.rest,p.start_error]);
+  const signature=JSON.stringify([p.name,p.display,p.positions,p.state,p.model,p.ticket,p.ticket_label,p.ticket_title,ago(p.since),p.waiting,p.rest,p.start_error,p.network]);
   if (personDetails.signature===signature) return;
   personDetails.signature=signature;
   const active=personDetails.content.contains(document.activeElement) ? document.activeElement : null;
@@ -2702,7 +2703,7 @@ async function runtimePicker(accountName, modelName, fallback, suitableModels = 
 async function usagePanel(name, archived) {
   const d = archived || await api('accounts/' + encodeURIComponent(name) + '/history');
   const pct = n => n == null ? '—' : n.toFixed(1) + '%';
-  const spend = s => !s.turns ? 'No recorded turns' : `${s.cost_usd == null ? 'Cost unknown' : '$' + s.cost_usd.toFixed(3)} · ${s.turns} ${s.turns === 1 ? 'turn' : 'turns'} · ${s.tokens_in == null && s.tokens_out == null && s.cache_read == null && s.cache_write == null ? 'tokens unknown' : ((s.tokens_in || 0) + (s.tokens_out || 0) + (s.cache_read || 0) + (s.cache_write || 0)).toLocaleString() + ' reported tokens'}${s.unknown_cost_turns ? ' · ' + s.unknown_cost_turns + ' with unknown cost' : ''}`;
+  const spend = s => !s.turns ? 'No recorded turns' : `${s.cost_usd == null ? 'Cost unknown' : '$' + s.cost_usd.toFixed(3)} · ${s.turns} ${s.turns === 1 ? 'turn' : 'turns'} · ${s.tokens_in == null && s.tokens_out == null && s.cache_read == null && s.cache_write == null ? 'tokens unknown' : ((s.tokens_in || 0) + (s.tokens_out || 0) + (s.cache_read || 0) + (s.cache_write || 0)).toLocaleString() + ' reported tokens'}${s.unknown_cost_turns ? ' · ' + s.unknown_cost_turns + ' with unknown cost' : ''}${s.api_estimate?.turns ? ` · API-equivalent estimate, partial: ${s.api_estimate.usd == null ? 'unavailable' : usd(s.api_estimate.usd)} (${s.api_estimate.covered_turns}/${s.api_estimate.turns} Codex turns; writes excluded; not a bill)` : ''}`;
   const table = (head, rows) => el('div', { style: 'overflow-x:auto;max-width:100%', tabindex: '0', role: 'region', 'aria-label': 'Quota history table; scroll horizontally for all columns' },
     el('table', { class: 'stoptable', style: head.length > 3 ? 'min-width:760px' : '' }, el('tr', {}, head.map(x => el('th', {}, x))), rows.map(row => el('tr', {}, row.map(x => el('td', {}, x))))));
   return el('div', {}, el('h2', {}, archived ? `${d.account} (${d.provider}, deleted): quota history` : 'Quota history'),
@@ -3081,6 +3082,8 @@ async function viewRoles(slug, sub) {
   if (!isCurrent()) return;
   const rt = access ? scopedRoleRuntimePicker({ el, slug, access, read: api, isCurrent }) : null;
   if (boundCompany && !rt) return;
+  // T-8: a company whose turns run through a coordinated provider stores the role network setting but cannot apply it
+  const networkApplies = (p.network_applies ?? positions.find(x => x.network_applies !== undefined)?.network_applies) !== false;
   const f = {
     slug: el('input', { value: p.slug, disabled: !isNew, placeholder: 'short-id' }), title: el('input', { value: p.title }),
     kind: el('select', {}, [['standing', 'Standing role (persistent)'], ['worker', 'Worker pool (temporary agents per task)']].map(([k, label]) => el('option', { value: k, selected: p.kind === k }, label))),
@@ -3088,7 +3091,11 @@ async function viewRoles(slug, sub) {
     description: el('textarea', { value: p.description }), role_prompt: el('textarea', { value: p.role_prompt, style: 'min-height:220px' }),
     can_manage: el('input', { type: 'checkbox', checked: p.can_manage }),
     expertise: el('input', { value: (p.expertise || []).join(', '), placeholder: 'repos, subsystems, domains (comma separated)' }),
+    // T-8: null inherits the default (on); the operator's HARNESS_CODEX_NETWORK=off still wins
+    network: el('select', { 'aria-label': 'Network access', disabled: !networkApplies }, [['', 'On (default)'], ['on', 'On (set for this role)'], ['off', 'Off']].map(([k, label]) =>
+      el('option', { value: k, selected: (p.network == null ? '' : p.network ? 'on' : 'off') === k }, label))),
   };
+  let networkLoaded = f.network.value;   // the stored value as far as this editor knows; moves on each successful save
   if (rt) f.kind.disabled = true;
   const runtime = ordinaryRuntime ? roleRuntimeEditor(p, ordinaryRuntime[0].accounts, ordinaryRuntime[1].recentPairs) : null;
   const runtimeElement = rt ? el('div', {}, el('div', { class: 'grid2' }, field('Account', rt.account), field('Model', rt.model)), rt.says) : runtime.element;
@@ -3105,11 +3112,16 @@ async function viewRoles(slug, sub) {
     el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to)), runtimeElement,
     field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
     el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
+    field(networkApplies ? 'Network access for agents in this role (Codex: shell sandbox; Claude: web tools only, shell not enforced on Windows). Applies from the next turn.'
+      : 'Network access for agents in this role. Not applied: this company runs turns through a coordinated provider, which does not take the role network setting.', f.network),
     el('div', { class: 'actions' }, roleAct(isNew ? 'Create role' : 'Save', async () => {
       if (!isCurrent()) throw Error('Obsolete company action');
       if (rt?.valid === false) throw Error('Role runtime selection unavailable');
       const kind = f.kind.value, settings = rt ? { account: rt.account.value, model: rt.modelValue } : runtime.settings();
-      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, ...settings, can_manage: f.can_manage.checked, expertise: list(f.expertise.value) });
+      // sent only when changed, so a save never resets a setting the page could not load
+      const network = f.network.value === networkLoaded ? {} : { network: f.network.value === '' ? null : f.network.value === 'on' };
+      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, ...settings, can_manage: f.can_manage.checked, expertise: list(f.expertise.value), ...network });
+      networkLoaded = f.network.value;
       if (!isCurrent()) return 'Saved';
       if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
       else {
