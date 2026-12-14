@@ -195,7 +195,7 @@ for (const runtime of ['claude', 'codex'] as const) {
   assert.match(reviewHome, /read the diff and inspect the CI results/);
   const reviewValues = {
     'task.ticket': `T-${ticket}`, 'task.round': '1', 'task.requester': 'owner', 'task.sourceid': 'fixture-source',
-    'task.packet': 'Fixture packet', 'task.earlierreview': '', 'task.title': 'Review fixture',
+    'task.packet': 'Fixture packet', 'task.criteria': '', 'task.earlierreview': '', 'task.title': 'Review fixture',
     'task.conversation': 'C-1', 'task.reviewnote': '', 'task.reviewer': 'checker',
     'task.revisioncue': '', 'task.check': String(check),
   };

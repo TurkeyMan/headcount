@@ -17,18 +17,58 @@ export type PinnedHead = { pr: string; head: string };
 export const reviewFindingSchema = z.object({
   priority: z.enum(['P1', 'P2', 'P3']), location: line, change: z.string().trim().min(1).max(2000),
 }).strict();
+/** T-245: a company or project review criterion. The harness holds no opinion on them; the reviewer answers each by id. */
+export const reviewCriterionSchema = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/, 'Criterion id: lowercase letters, digits and hyphens (max 40)'),
+  text: z.string().trim().min(1).max(1000),
+}).strict();
+export const reviewCriteriaSchema = z.array(reviewCriterionSchema).max(30)
+  .refine(list => new Set(list.map(c => c.id)).size === list.length, 'Criterion ids must be unique within the list');
+export type ReviewCriterion = z.infer<typeof reviewCriterionSchema>;
+/** A round's snapshot: company criteria keep their id; a project's are qualified as `<project>:<id>`. */
+export type RoundCriterion = ReviewCriterion & { scope: string };
+export const reviewCriterionAnswerSchema = z.object({
+  // No length cap of its own: project slugs are unbounded, so a qualified `<project>:<id>` can be long. The round's
+  // snapshot is the authority; submitReview refuses any id not in it.
+  id: z.string().trim().min(1), met: z.boolean(), note: z.string().trim().max(2000).optional(),
+}).strict();
 export const reviewVerdictSchema = z.object({
   verdict: z.enum(['pass', 'changes_requested']), summary: line,
   findings: z.array(reviewFindingSchema).max(100), report: z.string().trim().min(1).max(64000),
-}).strict().refine(v => v.verdict !== 'changes_requested' || v.findings.length > 0, 'Changes requested needs actionable findings')
-  .refine(v => v.verdict !== 'pass' || v.findings.every(f => f.priority === 'P3'), 'PASS cannot contain blocking P1/P2 findings');
+  criteria: z.array(reviewCriterionAnswerSchema).max(100).default([]),
+}).strict().refine(v => v.verdict !== 'changes_requested' || v.findings.length > 0 || v.criteria.some(c => !c.met), 'Changes requested needs actionable findings or an unmet criterion')
+  .refine(v => v.verdict !== 'pass' || v.findings.every(f => f.priority === 'P3'), 'PASS cannot contain blocking P1/P2 findings')
+  .refine(v => v.verdict !== 'pass' || v.criteria.every(c => c.met), 'PASS requires every review criterion met; an unmet criterion counts as a P2 finding')
+  .refine(v => v.criteria.every(c => c.met || !!c.note), 'Give a note saying what must change for each unmet criterion');
 export type ReviewPacket = z.infer<typeof reviewPacketSchema>;
 export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>;
+export type ReviewVerdictInput = z.input<typeof reviewVerdictSchema>;
 export type ReviewRound = {
   request_event_id: number; ticket_id: number; round: number; requester_id: number; reviewer_id: number; item_id: number;
   source_id: string; packet_json: string; result_json: string | null; result_event_id: number | null; created_at: string; submitted_at: string | null;
-  superseded_at: string | null;
+  superseded_at: string | null; criteria_json?: string | null;
 };
+export const roundCriteria = (r: Pick<ReviewRound, 'criteria_json'>): RoundCriterion[] => r.criteria_json ? JSON.parse(r.criteria_json) : [];
+/** The round's criteria snapshot, in order: company first, then the ticket's project. */
+export function snapshotCriteria(company: ReviewCriterion[], project?: { slug: string; criteria: ReviewCriterion[] }): RoundCriterion[] {
+  return [...company.map(c => ({ id: c.id, text: c.text, scope: 'company' })),
+    ...(project?.criteria ?? []).map(c => ({ id: `${project!.slug}:${c.id}`, text: c.text, scope: `project ${project!.slug}` }))];
+}
+/** Every snapshot criterion answered exactly once, and nothing else. Returns the problem, or undefined. */
+export function criteriaProblem(snapshot: RoundCriterion[], answers: ReviewVerdict['criteria']): string | undefined {
+  const want = new Set(snapshot.map(c => c.id)), seen = new Set<string>();
+  const unknown = answers.filter(a => !want.has(a.id)).map(a => a.id);
+  const dup = answers.filter(a => seen.has(a.id) || !seen.add(a.id)).map(a => a.id);
+  const missing = snapshot.filter(c => !seen.has(c.id)).map(c => c.id);
+  const parts = [missing.length && `unanswered: ${missing.join(', ')}`, unknown.length && `not in this round: ${unknown.join(', ')}`,
+    dup.length && `answered twice: ${dup.join(', ')}`].filter(Boolean);
+  if (parts.length) return `This round's review criteria must each be answered once by id (${parts.join('; ')}). review_get lists them.`;
+}
+/** The checklist rendered into the round prompt; empty when the round has none. */
+export function criteriaChecklist(snapshot: RoundCriterion[]): string {
+  if (!snapshot.length) return '';
+  return snapshot.map((c, i) => `${i + 1}. [ ] \`${c.id}\` (${c.scope}): ${c.text.replace(/\r?\n/g, '\n   ')}`).join('\n');
+}
 export function packetIdentity(packet: ReviewPacket, heads?: PinnedHead[]) {
   // Explicit field order makes object-key ordering irrelevant to retry identity. Absent fields drop out of the JSON,
   // so packets written before T-243 keep their source IDs.
@@ -38,8 +78,16 @@ export function packetIdentity(packet: ReviewPacket, heads?: PinnedHead[]) {
   return { json: JSON.stringify(canonical), id: createHash('sha256').update(JSON.stringify(canonical)).digest('hex') };
 }
 export const reviewReportLink = (ticket: number, round: number) => `/api/tickets/${ticket}/reviews/${round}/report`;
-export function reviewResultText(ticket: number, round: number, result: ReviewVerdict): string {
+export function reviewResultText(ticket: number, round: number, result: ReviewVerdict, criteria: RoundCriterion[] = []): string {
   const out = [`T-${ticket} review round ${round}: ${result.verdict === 'pass' ? 'PASS' : 'CHANGES REQUESTED'} — ${result.summary}`];
+  const answers = result.criteria ?? [];
+  if (criteria.length) {
+    out.push('', `Review criteria (${answers.filter(a => a.met).length}/${criteria.length} met)`, '');
+    for (const c of criteria) {
+      const a = answers.find(x => x.id === c.id);
+      out.push(`- [${a?.met ? 'x' : ' '}] ${c.id}${a?.note ? ` — ${a.note.replace(/\r?\n/g, '\n  ')}` : ''}`);
+    }
+  }
   let n = 0;
   for (const priority of ['P1', 'P2', 'P3'] as const) {
     const findings = result.findings.filter(f => f.priority === priority);

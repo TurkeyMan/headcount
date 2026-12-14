@@ -1,6 +1,6 @@
 ## Complete a review
 
-For a structured packet, use `review_get` and `review_submit` for the exact round and source. For a legacy round, use the linked review conversation and the assigned review check. Reviewers leave the implementation and ticket assignment to others.
+For a structured packet, use `review_get` and `review_submit` for the exact round and source. For a legacy round, use the linked review conversation and the assigned review check. Reviewers leave the implementation and ticket assignment to others. If the round lists company or project review criteria, check each one and answer every one by id in the verdict. An unmet criterion blocks a PASS just as a P2 finding does.
 
 {{include headcount:testing}}
 

@@ -10,8 +10,9 @@ import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
 import type { AccountUsage } from './accounts.ts';
 import { selectWorker } from './worker-selection.ts';
-import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink } from './reviews.ts';
-import type { PinnedHead, ReviewPacket, ReviewRound, ReviewVerdict } from './reviews.ts';
+import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink, reviewCriteriaSchema,
+  snapshotCriteria, roundCriteria, criteriaProblem, criteriaChecklist, type ReviewCriterion, type RoundCriterion } from './reviews.ts';
+import type { PinnedHead, ReviewPacket, ReviewRound, ReviewVerdict, ReviewVerdictInput } from './reviews.ts';
 import { ghPrHead, githubPrUrl } from './pr-heads.ts';
 import type { PrHeadReader } from './pr-heads.ts';
 import { renderEntry } from './startup-documents.ts';
@@ -1550,10 +1551,27 @@ export class Harness {
       'SELECT company_name,company_text FROM startup_guidance WHERE singleton=1');
   }
 
+  /** T-245: the company's and each project's ordered review criteria. */
+  reviewCriteria(): { company: ReviewCriterion[]; projects: { slug: string; name: string; criteria: ReviewCriterion[] }[] } {
+    const company = this.db.get<{ review_criteria: string }>('SELECT review_criteria FROM startup_guidance WHERE singleton=1');
+    return { company: JSON.parse(company?.review_criteria ?? '[]'),
+      projects: this.db.all<{ slug: string; name: string; review_criteria: string }>(`SELECT slug,name,review_criteria FROM projects ORDER BY slug`)
+        .map(p => ({ slug: p.slug, name: p.name, criteria: JSON.parse(p.review_criteria) })) };
+  }
+
+  /** The criteria a new round of this ticket is judged against: company first, then the ticket's project. */
+  private roundCriteriaFor(t: Ticket): RoundCriterion[] {
+    const company = this.db.get<{ review_criteria: string }>('SELECT review_criteria FROM startup_guidance WHERE singleton=1');
+    const project = t.project_id ? this.db.get<{ slug: string; review_criteria: string }>('SELECT slug,review_criteria FROM projects WHERE id=?', t.project_id) : undefined;
+    return snapshotCriteria(JSON.parse(company?.review_criteria ?? '[]'),
+      project && { slug: project.slug, criteria: JSON.parse(project.review_criteria) });
+  }
+
   setStartupGuidance(by: number, settings: {
     company?: { name: string; text: string };
     projects?: { slug: string; text: string }[];
     roles?: { slug: string; text: string }[];
+    review_criteria?: { company?: ReviewCriterion[]; projects?: { slug: string; criteria: ReviewCriterion[] }[] };
   }) {
     if (!this.canManage(this.staff(by))) fail('Only a manager can configure startup guidance');
     this.db.tx(() => {
@@ -1566,6 +1584,13 @@ export class Harness {
       if (settings.company) this.db.run(`INSERT INTO startup_guidance (singleton,company_name,company_text) VALUES (1,?,?)
         ON CONFLICT (singleton) DO UPDATE SET company_name=excluded.company_name, company_text=excluded.company_text`,
         settings.company.name, settings.company.text);
+      const criteria = settings.review_criteria;
+      for (const { slug, criteria: list } of criteria?.projects ?? [])
+        this.db.run('UPDATE projects SET review_criteria=?,updated_at=? WHERE id=?', JSON.stringify(reviewCriteriaSchema.parse(list)), now(), this.project(slug).id);
+      if (criteria?.company) {
+        if (!this.startupGuidance()) fail('Save the company startup guidance record (company name) before its review criteria.');
+        this.db.run('UPDATE startup_guidance SET review_criteria=? WHERE singleton=1', JSON.stringify(reviewCriteriaSchema.parse(criteria.company)));
+      }
       this.emit({ type: 'startup.guidance_updated', entity: ['staff', by], actor: by,
         summary: `@${this.staff(by).handle} updated startup guidance.`, explicitOnly: true });
     });
@@ -2132,7 +2157,7 @@ export class Harness {
     const links = this.linksOf('ticket', id);
     const review = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', id);
     if (review) out.push(`Review: round ${review.round}${this.getReview(id, review.round).superseded ? ' (superseded)' : ''}, @${this.staff(review.reviewer_id).handle}, source ${review.source_id}; review_get(ticket=T-${id}, round=${review.round})`,
-      review.result_json ? reviewResultText(id, review.round, JSON.parse(review.result_json)) : 'Review verdict pending.');
+      review.result_json ? reviewResultText(id, review.round, JSON.parse(review.result_json), roundCriteria(review)) : 'Review verdict pending.');
     if (links.length) out.push('Linked: ' + links.join('; '));
     if (t.result) out.push(`Result: ${t.result}`);
     const evidence = commandResults(this, id);
@@ -3178,20 +3203,24 @@ export class Harness {
       const round = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=?`, t.id)!.n + 1;
       if (t.status !== 'review') this.updateTicket(t.id, by, { status: 'review' });
       if (source) {
+        // T-245: snapshot the criteria now, so later edits never change what this round is judged against.
+        const criteria = this.roundCriteriaFor(t), checklist = criteriaChecklist(criteria);
+        const criteriaSection = checklist ? `## Additional review criteria\n\nThis company and project set these criteria. Check each one, and answer every one by id in review_submit's \`criteria\` as \`{id, met, note}\`. A PASS needs all of them met. An unmet criterion counts as a P2 finding, so give a note saying what must change.\n\n${checklist}` : '';
         const ask = (this.startupGuidance() ? renderEntry('review', {
           'task.round': String(round), 'task.ticket': `T-${t.id}`, 'task.requester': me.handle,
-          'task.sourceid': source.id, 'task.packet': source.json,
+          'task.sourceid': source.id, 'task.packet': source.json, 'task.criteria': criteriaSection,
         }) : `Review round ${round} of T-${t.id}, requested by @${me.handle}. Source ${source.id}.\n\n${source.json}\n\n`
           + `Read ticket_get and review_get(ticket=T-${t.id}, round=${round}). Confirm the PR head matches the pinned head (or the exact commit), read the diff and CI, and don't re-run tests; then use review_submit with this round and source_id. `
           + `Return one overall verdict, every actionable finding grouped P1/P2/P3 with location and requested change, and the full supporting report. `
-          + `Use direct clarification only for missing facts that block review. Do not post routine progress/verdict chat or use item_set. Do not edit files, change status or assignee. This generic verdict does not grant Git publication approval.`)
+          + `Use direct clarification only for missing facts that block review. Do not post routine progress/verdict chat or use item_set. Do not edit files, change status or assignee. This generic verdict does not grant Git publication approval.`
+          + (criteriaSection ? '\n\n' + criteriaSection : ''))
           + (this.renderCodeRefs(t.id) ? '\n\n' + this.renderCodeRefs(t.id) : '');
         const live = this.activeSession(reviewer.id);
         const event = this.emit({ type: 'review.requested', entity: ['ticket', t.id], actor: by, explicitOnly: true, urgent: true,
           notify: live ? [reviewer.id] : [], summary: ask,
           payload: { reviewer: reviewer.id, round, check: item.id, requester: by, source_id: source.id, reason: how, revived: !!revived, skipped: [...new Set(skipped)] } });
-        this.db.run(`INSERT INTO review_rounds (request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-          event, t.id, round, by, reviewer.id, item.id, source.id, source.json, now());
+        this.db.run(`INSERT INTO review_rounds (request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,created_at,criteria_json) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+          event, t.id, round, by, reviewer.id, item.id, source.id, source.json, now(), JSON.stringify(criteria));
         if (!live) this.queuePrompt(reviewer.id, ask, { ticket_id: t.id, position: REVIEW_POOL });
         this.logTicket(t.id, by, 'note', `Review round ${round} → @${reviewer.handle} (${how}); check #${item.id}; structured source ${source.id}`);
         return `Review round ${round} of T-${t.id} → @${reviewer.handle} (${how}). Source ${source.id}; use review_get for packet/report. One result notice will return to @${me.handle}.`;
@@ -3310,15 +3339,15 @@ export class Harness {
     const result: ReviewVerdict | null = r.result_json ? JSON.parse(r.result_json) : null;
     return { ticket: `T-${r.ticket_id}`, round: r.round, request_event_id: r.request_event_id,
       requester: '@' + this.staff(r.requester_id).handle, reviewer: '@' + this.staff(r.reviewer_id).handle, check: r.item_id,
-      source_id: r.source_id, packet: JSON.parse(r.packet_json), result,
+      source_id: r.source_id, packet: JSON.parse(r.packet_json), criteria: roundCriteria(r), result,
       ...this.roundHeads(r),
-      outcome: result ? reviewResultText(ticketId, r.round, result) : 'pending',
+      outcome: result ? reviewResultText(ticketId, r.round, result, roundCriteria(r)) : 'pending',
       report_link: reviewReportLink(ticketId, r.round), retention: 'retained; no automatic expiry',
       superseded: !!r.superseded_at || r.request_event_id !== this.db.get<{ id: number }>(`SELECT id FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1`, ticketId)?.id,
       submitted_at: r.submitted_at };
   }
 
-  submitReview(by: number, ticketId: number, round: number, sourceId: string, input: ReviewVerdict) {
+  submitReview(by: number, ticketId: number, round: number, sourceId: string, input: ReviewVerdictInput) {
     return this.db.tx(() => {
       const r = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? AND round=?', ticketId, round)
         ?? fail('No structured round. Use the existing review chat for legacy requests.');
@@ -3329,20 +3358,24 @@ export class Harness {
       const latest = this.db.get<{ id: number }>(`SELECT id FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1`, ticketId);
       const item = this.db.get<Item>('SELECT * FROM items WHERE id=?', r.item_id)!;
       if (r.superseded_at || latest?.id !== r.request_event_id || item.reviewer_id !== by || item.state === 'struck') fail('This review round is superseded or rerouted. Read the latest packet.');
-      const result = reviewVerdictSchema.parse(input), json = JSON.stringify(result);
+      const result = reviewVerdictSchema.parse(input), json = JSON.stringify(result), criteria = roundCriteria(r);
       if (r.result_json) {
-        if (json !== r.result_json) fail('A verdict is already recorded; corrections require rework and a new review_request round.');
-        return reviewResultText(ticketId, round, result);
+        // Re-parse the stored verdict so ones recorded before T-245 (no criteria key) still match an exact retry.
+        if (json !== JSON.stringify(reviewVerdictSchema.parse(JSON.parse(r.result_json)))) fail('A verdict is already recorded; corrections require rework and a new review_request round.');
+        return reviewResultText(ticketId, round, result, criteria);
       }
       if (t.status !== 'review' || item.state !== 'open') fail('Ticket/check is no longer pending review. Request a new round after rework.');
-      const outcome = `${result.verdict === 'pass' ? 'PASS' : 'CHANGES'}: ${result.summary}`.slice(0, LINE);
+      const problem = criteriaProblem(criteria, result.criteria);
+      if (problem) fail(problem);
+      const tally = criteria.length ? ` [criteria ${result.criteria.filter(c => c.met).length}/${criteria.length} met]` : '';
+      const outcome = `${result.verdict === 'pass' ? 'PASS' : 'CHANGES'}${tally}: ${result.summary}`.slice(0, LINE);
       this.db.run('UPDATE items SET state=?, outcome=?, updated_by=?, updated_at=? WHERE id=?', result.verdict === 'pass' ? 'done' : 'open', outcome, by, now(), item.id);
       this.clearReviewApproval(item.id);
-      const text = reviewResultText(ticketId, round, result);
+      const text = reviewResultText(ticketId, round, result, criteria);
       const event = this.emit({ type: 'review.completed', entity: ['ticket', ticketId], actor: by,
         notify: [r.requester_id], explicitOnly: true, urgent: true, summary: text,
         payload: { request_event_id: r.request_event_id, round, source_id: sourceId, reviewer: by, check: item.id,
-          verdict: result.verdict, summary: result.summary, findings: result.findings, report: reviewReportLink(ticketId, round) } });
+          verdict: result.verdict, summary: result.summary, findings: result.findings, criteria: result.criteria, report: reviewReportLink(ticketId, round) } });
       this.db.run('UPDATE review_rounds SET result_json=?, result_event_id=?, submitted_at=? WHERE request_event_id=?', json, event, now(), r.request_event_id);
       this.logTicket(ticketId, by, 'note', `Review round ${round}: ${outcome}; report ${reviewReportLink(ticketId, round)}`);
       return text;
