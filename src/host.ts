@@ -1148,9 +1148,24 @@ export class Host {
       wake?.();
     };
     const close = () => { closed = true; wake?.(); };
+    // T-266: a steered message is handed to Claude Code only when the generator yields it. The hold is checked right there, the last
+    // point the host controls (the SDK writes it to the CLI in the same microtask chain, with no I/O between). A message withheld
+    // because a pause committed after it was queued is never shown to the agent: it stays in `sent` unanswered, so the turn hands it
+    // back and afterTurn requeues it as the next turn, which waits for the resume.
+    const withheld = new Set<string>();
+    let settled = false;   // a successful result arrived while messages were still unread
+    const held = () => !!this.h.hostHold();
     async function* input(): AsyncGenerator<SDKUserMessage> {
       for (;;) {
-        while (queue.length) yield queue.shift()!;
+        while (queue.length) {
+          const next = queue.shift()!;
+          if (sent.get(next.uuid!)?.asPrompt && held()) {
+            withheld.add(next.uuid!); unread = Math.max(0, unread - 1);
+            if (settled && unread === 0) close();   // the turn was only waiting for this message
+            continue;
+          }
+          yield next;
+        }
         if (closed) return;
         await new Promise<void>(r => { wake = r; });
       }
@@ -1217,10 +1232,11 @@ export class Host {
           // (terminal_reason aborted_streaming/aborted_tools), then runs the message as a new turn. That is a steer, not a failure (T-33).
           const steeredOff = failed && m.subtype === 'error_during_execution' && !ac.signal.aborted
             && (m.terminal_reason === 'aborted_streaming' || m.terminal_reason === 'aborted_tools')
-            && [...sent].some(([u, x]) => x.urgent && !answered.has(u));
+            && [...sent].some(([u, x]) => x.urgent && !answered.has(u) && !withheld.has(u));
           if (steeredOff) this.transcript(sessionId, `INTERRUPTED by an urgent message; the turn continues on it`);
           else if (failed) { error = m.subtype === 'success' ? String(m.result).slice(0, 500) : `${m.subtype}${'errors' in m && m.errors?.length ? `: ${m.errors.join('; ')}` : ''}`; close(); }
           else if (unread === 0) close();        // otherwise a message arrived too late for this turn and Claude Code starts another on it
+          else settled = true;
         }
       }
       if (ac.signal.aborted) error = 'aborted by host';   // whatever the stopped run reported last
@@ -1296,9 +1312,15 @@ export class Host {
       abort: () => { aborted = true; stopped = true; error = 'aborted by host'; if (threadId && turnId) void srv.request('turn/interrupt', { threadId, turnId }).catch(() => {}); setTimeout(() => { srv.kill(); ended(); }, 1500); },
       steer: async (text, _urgent, asPrompt, convs) => {
         if (!threadId || !turnId || stopped) return false;
+        // T-266: the hold is checked and the request written to Codex's stdin (synchronously, in srv.request) inside one BEGIN IMMEDIATE
+        // transaction, so host_pause cannot commit between them: a steer is either written before the pause commits or not at all.
+        // Refused, it returns false and the caller requeues the text as the next turn, which waits for the resume.
+        let sent: Promise<unknown> | undefined;
+        if (!this.h.db.tx(() => { if (this.h.hostHold()) return false; sent = srv.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] }, 15_000); return true; }))
+          return false;
         const entry = { asPrompt, convs, accepted: false }; steers.push(entry);
         const request = (async () => {
-          try { await srv.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] }, 15_000); entry.accepted = true; return true; } catch { return false; }
+          try { await sent; entry.accepted = true; return true; } catch { return false; }
         })();
         pending.add(request);
         try { return await request; } finally { pending.delete(request); }
