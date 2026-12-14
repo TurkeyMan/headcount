@@ -1193,6 +1193,14 @@ function openPersonDetails(handle,trigger) {
   const content=el('div'), dialog=el('dialog',{class:'person-details','aria-labelledby':'person-detail-title',tabindex:-1});
   const close=el('button',{type:'button',onclick:()=>dialog.close()},'Close');
   dialog.append(el('header',{},el('strong',{id:'person-detail-title'},'Person details'),close),content);
+  // T-279: following the task link leaves this view, so focus must not return to the row
+  // (it leaves the visible view); the route moves it into the mounted ticket instead.
+  let departing=false;
+  content.addEventListener('click',e=>{
+    const ref=e.target.closest?.('a[href^="#/tickets/"]')?.getAttribute('href').slice(10);
+    if(!ref||location.hash==='#/tickets/'+ref||e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+    departing=true;pendingRouteFocus={section:'tickets',id:decodeURIComponent(ref),contextEpoch:epochAtOpen};
+  });
   const cycle = e => {
     if (!dialog.open || e.key !== 'Tab') return;
     const targets=[...dialog.querySelectorAll('a[href],button,input,select,textarea,[tabindex="0"]')]
@@ -1206,7 +1214,7 @@ function openPersonDetails(handle,trigger) {
   const closed=()=>{
     document.removeEventListener('keydown',cycle,true);
     dialog.remove(); if (personDetails?.dialog === dialog) personDetails=null;
-    if (epochAtOpen!==contextEpoch) return;
+    if (epochAtOpen!==contextEpoch || departing) return;
     const row=[...team.querySelectorAll('.person')].find(n=>n.dataset.handle===handle);
     (trigger.isConnected ? trigger : row?.querySelector('.row-info'))?.focus();
   };
@@ -1214,6 +1222,24 @@ function openPersonDetails(handle,trigger) {
   personDetails={handle,content,dialog}; refreshPersonDetails(); dialog.showModal(); close.focus();
 }
 addEventListener('hashchange',()=>personDetails?.dialog.close());
+/** T-279: one pending focus transfer after an intentional person-details → ticket departure.
+ *  Applied once by the matching current route after the ticket view mounts; dropped by any
+ *  other route, a company change, or when the user has already moved focus somewhere real. */
+var pendingRouteFocus=null; // var: route() may run before this line during boot; never TDZ.
+function focusLost() {
+  const a=document.activeElement;
+  return !a||a===document.body||a===document.documentElement||!a.isConnected||!!a.closest('[hidden],[inert]')||!a.getClientRects().length;
+}
+function applyRouteFocus(section,id,epoch,sequence) {
+  const pending=pendingRouteFocus;
+  if(!pending)return;
+  pendingRouteFocus=null;
+  if(pending.section!==section||pending.id!==id||pending.contextEpoch!==epoch||epoch!==contextEpoch||sequence!==routeEpoch||parts()[0]!==section||parts()[1]!==id)return;
+  if(!focusLost()||main.hidden)return;
+  const target=main.querySelector('.detail h1')||main.querySelector('.top h1')||main;
+  if(!target.hasAttribute('tabindex'))target.setAttribute('tabindex','-1');
+  target.focus({preventScroll:true});
+}
 
 /** T-193: a handle from a display name, within hire()'s rule (lowercase letters, digits, - or _; starts with a letter or digit). */
 function handleFromName(name) {
@@ -1559,6 +1585,7 @@ async function refresh() { if(injectedContext===null)return;const state=await ap
 
 async function route() {
   const epoch=contextEpoch,sequence=++routeEpoch;
+  {const [s,i]=parts();if(pendingRouteFocus&&(pendingRouteFocus.section!==s||pendingRouteFocus.id!==i||pendingRouteFocus.contextEpoch!==epoch))pendingRouteFocus=null;}
   if(typeof companySettingsView!=='undefined'){companySettingsView?.dispose();companySettingsView=null;}
   for(const dialog of document.querySelectorAll('dialog.pr-chooser[open]'))dialog.close();
   invalidateKb();invalidateTicketFilters();
@@ -1614,7 +1641,7 @@ async function route() {
     }
     if (section === 'team' && id) await viewStaff(id, tab);
     else if (section === 'conversations') await viewConversations(id);
-    else if (section === 'tickets') await viewTickets(id);
+    else if (section === 'tickets') { await viewTickets(id); applyRouteFocus(section, id, epoch, sequence); }
     else if (section === 'kb') await viewKb(id);
     else if (section === 'roles') await viewRoles(id, tab);
     else if (section === 'company') await viewCompany();
