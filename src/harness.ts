@@ -685,6 +685,44 @@ export class Harness {
   request(id: number): Request { return this.db.get<Request>('SELECT * FROM requests WHERE id=?', id) ?? fail(`No such request: D-${id}`); }
 
   /**
+   * T-32: the fingerprint of what a request currently asks. Every answer and revision must quote the fingerprint of the card the
+   * person read, so a choice made against an older or withdrawn version is refused rather than recorded. No column: it is recomputed
+   * from the row, and a card restored to identical content has the identical meaning and fingerprint.
+   */
+  cardToken(r: Request): string {
+    return createHash('sha256').update(JSON.stringify([r.id, r.kind ?? 'decision', r.to_id, r.ticket_id, r.working_on, r.why_yours, r.situation, r.question,
+      JSON.parse(r.options), JSON.parse(r.refs || '[]')])).digest('hex').slice(0, 16);
+  }
+
+  /** Inside the caller's transaction: the request is still open and the caller read its current version. */
+  private checkCard(r: Request, expected: string | undefined, verb: string) {
+    if (r.status !== 'open') fail(`D-${r.id} is already ${r.status}.`);
+    if (!expected?.trim()) return fail(`Pass expected_card: the card value of the D-${r.id} version you read (decision_get D-${r.id} shows it), so you ${verb} the request as it stands.`);
+    if (expected.trim() !== this.cardToken(r)) fail(`D-${r.id} has changed since you read it. Read it again with decision_get D-${r.id} and ${verb} the current version.`);
+  }
+
+  /** The decision-bearing text of a request, validated the same way when asked and when revised. */
+  private requestContent(kind: 'decision' | 'assistance', p: { working_on: string; why_yours?: string; situation: string; question: string; options?: string[]; refs?: string[] }) {
+    const help = kind === 'assistance';
+    const workingOn = terse(p.working_on, 300, 'working_on');
+    if (workingOn.length < 15) fail('working_on is too thin. In one or two sentences say what you are working on and for whom: the reader has not seen your session.');
+    const situation = p.situation.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim(), what = help ? 'Instructions' : 'Context';
+    if (!situation) fail(`${what} cannot be empty`);
+    if (situation.length > 2500) fail(`${what} ${help ? 'are' : 'is'} too long (max 2500 chars, got ${situation.length}). Put the detail on the ticket, in a conversation or in the vault, and list it under refs.`);
+    const refs = (p.refs ?? []).map(r => this.refString(this.resolveRef(r)));
+    let options: string[];
+    if (help) {
+      options = (p.options?.length ? p.options : ['I did it']).map(o => terse(o, 120, 'Outcome'));
+      if (options.length > 4) fail('Give at most four outcomes. They can always answer in their own words instead.');
+    } else {
+      options = (p.options ?? []).map(o => terse(o, 300, 'Option')).filter(Boolean);
+      if (options.length < 2 || options.length > 4) fail('Give two to four options. "Something else" is always offered, so do not add it.');
+    }
+    return { working_on: workingOn, why_yours: help ? '' : terse(p.why_yours ?? '', 300, 'why_yours'), situation, refs,
+      question: terse(p.question, LINE, help ? 'summary' : 'Question'), options };
+  }
+
+  /**
    * Ask one person for a decision. The reader has none of the asker's context, so it reads top-down: what the asker is
    * working on, the context that led to the question, the one question, and a few options. The answer comes back as a notice.
    */
@@ -693,26 +731,21 @@ export class Harness {
       const me = this.staff(p.by);
       const target = !p.to || p.to === 'manager' ? this.managersOf(me)[0] ?? this.nearestHuman(me) : p.to === 'human' ? this.nearestHuman(me) : this.staff(p.to);
       if (!target || target.id === me.id) return fail('Nobody to ask: no manager or human found. Name someone with `to` (see staff_list).');
-      const options = p.options.map(o => terse(o, 300, 'Option')).filter(Boolean);
-      const context = p.situation.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
-      if (!context) fail('Context cannot be empty');
-      if (context.length > 2500) fail(`Context is too long (max 2500 chars, got ${context.length}). Put the detail on the ticket, in a conversation or in the vault, and list it under refs.`);
-      const refs = (p.refs ?? []).map(r => this.refString(this.resolveRef(r)));
-      if (options.length < 2 || options.length > 4) fail('Give two to four options. "Something else" is always offered, so do not add it.');
+      const { working_on: workingOn, why_yours: whyYours, situation: context, refs, question, options } =
+        this.requestContent('decision', { working_on: p.working_on, why_yours: p.why_yours, situation: p.situation, question: p.question, options: p.options, refs: p.refs });
       const ticketId = p.ticket_id ?? (p.session_id ? this.session(p.session_id).ticket_id : null) ?? undefined;
-      const workingOn = terse(p.working_on, 300, 'working_on');
-      if (workingOn.length < 15) fail('working_on is too thin. In one or two sentences say what you are working on and for whom: the reader has not seen your session.');
       const id = this.db.insert('INSERT INTO requests (asker_id,to_id,session_id,ticket_id,working_on,why_yours,refs,situation,question,options,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-        me.id, target.id, p.session_id ?? null, ticketId ?? null, workingOn, terse(p.why_yours, 300, 'why_yours'), JSON.stringify(refs), context, terse(p.question, LINE, 'Question'), JSON.stringify(options), now());
+        me.id, target.id, p.session_id ?? null, ticketId ?? null, workingOn, whyYours, JSON.stringify(refs), context, question, JSON.stringify(options), now());
+      const card = this.cardToken(this.request(id));
       // Every request has its own recorded side-chat: the decider can ask questions there before choosing, and the opening message is the request itself.
       const convId = this.openConversation({
-        by: me.id, kind: 'decision', title: `Decision D-${id}: ${excerpt(p.question, 110)}`, members: [target.handle], tags: ['decision'], urgent: true,
+        by: me.id, kind: 'decision', title: `Decision D-${id}: ${excerpt(question, 110)}`, members: [target.handle], tags: ['decision'], urgent: true,
         about: ticketId ? [`T-${ticketId}`] : [],
-        message: `I need a decision from you (D-${id}).\n\nWorking on: ${workingOn}\nWhy it is yours: ${p.why_yours.trim()}\n\n${context}\n\nQuestion: ${p.question.trim()}\n${options.map((o, i) => `${'abcd'[i]}) ${o}`).join('\n')}\n\nAsk me anything here first. To decide, use decision_answer with D-${id}.`,
+        message: `I need a decision from you (D-${id}).\n\nWorking on: ${workingOn}\nWhy it is yours: ${whyYours}\n\n${context}\n\nQuestion: ${question}\n${options.map((o, i) => `${'abcd'[i]}) ${o}`).join('\n')}\n\nAsk me anything here first. To decide, use decision_answer with D-${id} and expected_card ${card}.`,
       });
       this.db.run('UPDATE requests SET conversation_id=? WHERE id=?', convId, id);
       this.emit({ type: 'decision.requested', entity: ['request', id], actor: me.id, urgent: true,
-        summary: `@${me.handle} needs a decision (D-${id}${ticketId ? `, T-${ticketId}` : ''}). Working on: ${workingOn} Context: ${excerpt(context, 400)} Question: ${p.question} Options: ${options.map((o, i) => `${'abcd'[i]}) ${o}`).join('  ')}. Answer with decision_answer.` });
+        summary: `@${me.handle} needs a decision (D-${id}${ticketId ? `, T-${ticketId}` : ''}). Working on: ${workingOn} Context: ${excerpt(context, 400)} Question: ${question} Options: ${options.map((o, i) => `${'abcd'[i]}) ${o}`).join('  ')}. Answer with decision_answer, expected_card ${card}.` });
       return { request: `D-${id}`, asked: '@' + target.handle, side_chat: `C-${convId}`, note: `The decider may ask you questions in C-${convId} before choosing: answer them there, briefly. The decision itself arrives as a notice. Carry on with anything that does not depend on it, otherwise end your turn and wait.` };
     });
   }
@@ -727,35 +760,30 @@ export class Harness {
       const me = this.staff(p.by);
       const target = !p.to || p.to === 'human' ? this.nearestHuman(me) : p.to === 'manager' ? this.managersOf(me)[0] ?? this.nearestHuman(me) : this.staff(p.to);
       if (!target || target.id === me.id) return fail('Nobody to ask: no human found. Name someone with `to` (see staff_list).');
-      const outcomes = (p.outcomes?.length ? p.outcomes : ['I did it']).map(o => terse(o, 120, 'Outcome'));
-      if (outcomes.length > 4) fail('Give at most four outcomes. They can always answer in their own words instead.');
-      const steps = p.instructions.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
-      if (!steps) fail('Instructions cannot be empty');
-      if (steps.length > 2500) fail(`Instructions are too long (max 2500 chars, got ${steps.length}). Put the detail on the ticket, in a conversation or in the vault, and list it under refs.`);
-      const refs = (p.refs ?? []).map(r => this.refString(this.resolveRef(r)));
+      const { working_on: workingOn, situation: steps, refs, question: ask, options: outcomes } =
+        this.requestContent('assistance', { working_on: p.working_on, situation: p.instructions, question: p.summary, options: p.outcomes, refs: p.refs });
       const ticketId = p.ticket_id ?? (p.session_id ? this.session(p.session_id).ticket_id : null) ?? undefined;
-      const workingOn = terse(p.working_on, 300, 'working_on');
-      if (workingOn.length < 15) fail('working_on is too thin. In one or two sentences say what you are working on and for whom: the reader has not seen your session.');
-      const ask = terse(p.summary, LINE, 'summary');
       const id = this.db.insert(`INSERT INTO requests (kind,asker_id,to_id,session_id,ticket_id,working_on,why_yours,refs,situation,question,options,created_at) VALUES ('assistance',?,?,?,?,?,'',?,?,?,?,?)`,
         me.id, target.id, p.session_id ?? null, ticketId ?? null, workingOn, JSON.stringify(refs), steps, ask, JSON.stringify(outcomes), now());
+      const card = this.cardToken(this.request(id));
       const convId = this.openConversation({
         by: me.id, kind: 'decision', title: `Assistance D-${id}: ${excerpt(ask, 110)}`, members: [target.handle], tags: ['assistance'], urgent: true,
         about: ticketId ? [`T-${ticketId}`] : [],
-        message: `I need your help with something only you can do (D-${id}).\n\nWorking on: ${workingOn}\n\nWhat I need: ${ask}\n\n${steps}\n\nWhen done, answer with decision_answer D-${id}: ${outcomes.map((o, i) => `${'abcd'[i]}) ${o}`).join('  ')}, or write why you could not. Ask me anything here first.`,
+        message: `I need your help with something only you can do (D-${id}).\n\nWorking on: ${workingOn}\n\nWhat I need: ${ask}\n\n${steps}\n\nWhen done, answer with decision_answer D-${id} (expected_card ${card}): ${outcomes.map((o, i) => `${'abcd'[i]}) ${o}`).join('  ')}, or write why you could not. Ask me anything here first.`,
       });
       this.db.run('UPDATE requests SET conversation_id=? WHERE id=?', convId, id);
       this.emit({ type: 'assistance.requested', entity: ['request', id], actor: me.id, urgent: true, notify: [target.id],
-        summary: `@${me.handle} needs your help (D-${id}${ticketId ? `, T-${ticketId}` : ''}): ${ask}. ${excerpt(steps, 400)} Outcomes: ${outcomes.map((o, i) => `${'abcd'[i]}) ${o}`).join('  ')}. Answer with decision_answer.` });
+        summary: `@${me.handle} needs your help (D-${id}${ticketId ? `, T-${ticketId}` : ''}): ${ask}. ${excerpt(steps, 400)} Outcomes: ${outcomes.map((o, i) => `${'abcd'[i]}) ${o}`).join('  ')}. Answer with decision_answer, expected_card ${card}.` });
       return { request: `D-${id}`, asked: '@' + target.handle, side_chat: `C-${convId}`, note: `They may ask you questions in C-${convId}: answer them there, briefly. Their answer arrives as a notice. Carry on with anything that does not depend on it, otherwise record a rest_note (needs-human, on D-${id}) and end your turn.` };
     });
   }
 
-  answerDecision(p: { by: number; id: number; choice?: string; answer?: string }) {
+  answerDecision(p: { by: number; id: number; choice?: string; answer?: string; expected_card?: string }) {
     return this.db.tx(() => {
       const r = this.request(p.id), me = this.staff(p.by);
       if (r.status !== 'open') fail(`D-${r.id} is already ${r.status}.`);
       if (r.to_id !== me.id && !this.canManage(me)) fail(`D-${r.id} was asked of @${this.staff(r.to_id).handle}, not you.`);
+      this.checkCard(r, p.expected_card, 'answer');
       const options = JSON.parse(r.options) as string[], i = p.choice ? 'abcd'.indexOf(p.choice.trim().toLowerCase()[0]) : -1;
       if (p.choice && (i < 0 || i >= options.length)) fail(`No option "${p.choice}". Options: ${options.map((o, n) => `${'abcd'[n]}) ${o}`).join('  ')}`);
       const text = [i >= 0 ? `${'abcd'[i]}) ${options[i]}` : '', (p.answer ?? '').trim()].filter(Boolean).join('. ');
@@ -764,32 +792,96 @@ export class Harness {
       const help = r.kind === 'assistance';
       if (r.conversation_id) this.concludeConversation(r.conversation_id, me.id, excerpt(`${help ? 'Answered' : 'Decided'}: ${text}`, 300));
       this.emit({ type: help ? 'assistance.answered' : 'decision.answered', entity: ['request', r.id], actor: me.id, urgent: true, notify: [r.asker_id],
-        summary: help ? `@${me.handle} answered your assistance request D-${r.id} ("${excerpt(r.question, 80)}"): ${text}` : `@${me.handle} decided D-${r.id} ("${excerpt(r.question, 80)}"): ${text}` });
+        payload: { card: p.expected_card!.trim() }, summary: help ? `@${me.handle} answered your assistance request D-${r.id} ("${excerpt(r.question, 80)}"): ${text}` : `@${me.handle} decided D-${r.id} ("${excerpt(r.question, 80)}"): ${text}` });
       if (r.ticket_id) this.noteTicket(r.ticket_id, me.id, excerpt(`${help ? 'Assistance' : 'Decided'} D-${r.id}: ${text}`, 230));
       return `D-${r.id} answered`;
     });
   }
 
   withdrawDecision(by: number, id: number) {
-    const r = this.request(id);
-    if (r.asker_id !== by) fail('Only the person who asked can withdraw a request.');
-    this.db.run(`UPDATE requests SET status='withdrawn', answered_at=? WHERE id=? AND status='open'`, now(), id);
-    return `D-${id} withdrawn`;
+    return this.db.tx(() => {
+      const r = this.request(id);
+      if (r.asker_id !== by) fail('Only the person who asked can withdraw a request.');
+      if (r.status !== 'open') return `D-${id} is already ${r.status}`;
+      this.db.run(`UPDATE requests SET status='withdrawn', answered_at=? WHERE id=? AND status='open'`, now(), id);
+      // The decider hears at once, so nobody spends time on a question that is gone; an open card refuses the old answer.
+      this.emit({ type: `${r.kind === 'assistance' ? 'assistance' : 'decision'}.withdrawn`, entity: ['request', id], actor: by, notify: [r.to_id],
+        summary: `@${this.staff(by).handle} withdrew D-${id} ("${excerpt(r.question, 80)}"): it no longer needs an answer.` });
+      return `D-${id} withdrawn`;
+    });
   }
 
-  requestView(r: Request) {
+  /**
+   * T-32: the asker revises an open request in place, usually after a question in its side-chat. The version they read must still
+   * be current (expected_card), so two edits cannot silently overwrite each other. The previous version is kept in the
+   * decision.revised event and in a side-chat note; the decider is told, and any answer to the older card is refused.
+   */
+  reviseDecision(p: { by: number; id: number; expected_card?: string; note: string; working_on?: string; why_yours?: string; context?: string; question?: string; options?: string[]; refs?: string[] }) {
+    return this.db.tx(() => {
+      const r = this.request(p.id), me = this.staff(p.by), help = r.kind === 'assistance';
+      if (r.asker_id !== me.id) fail(`Only the person who asked can revise D-${r.id}.`);
+      this.checkCard(r, p.expected_card, 'revise');
+      const note = terse(p.note ?? '', 300, 'note');
+      if (help && p.why_yours !== undefined) fail('An assistance request has no why_yours.');
+      const before = this.cardToken(r), oldOptions = JSON.parse(r.options) as string[], oldRefs = JSON.parse(r.refs || '[]') as string[];
+      const next = this.requestContent(help ? 'assistance' : 'decision', {
+        working_on: p.working_on ?? r.working_on, why_yours: p.why_yours ?? r.why_yours, situation: p.context ?? r.situation,
+        question: p.question ?? r.question, options: p.options ?? oldOptions, refs: p.refs ?? oldRefs });
+      this.db.run('UPDATE requests SET working_on=?, why_yours=?, refs=?, situation=?, question=?, options=? WHERE id=?',
+        next.working_on, next.why_yours, JSON.stringify(next.refs), next.situation, next.question, JSON.stringify(next.options), r.id);
+      const card = this.cardToken(this.request(r.id));
+      if (card === before) fail(`Nothing changed in D-${r.id}. Give the new context, question, options or refs, or reply in the side-chat that it stands.`);
+      const previous = { working_on: r.working_on, why_yours: r.why_yours, context: r.situation, question: r.question, options: oldOptions, refs: oldRefs };
+      const lines = (q: string, o: string[]) => [`${help ? 'What I need' : 'Question'}: ${q}`, ...o.map((x, i) => `${'abcd'[i]}) ${x}`)].join('\n');
+      const changed = [r.working_on !== next.working_on && 'working on', r.why_yours !== next.why_yours && 'why it is yours', r.situation !== next.situation && (help ? 'instructions' : 'context'),
+        JSON.stringify(oldRefs) !== JSON.stringify(next.refs) && 'refs'].filter(Boolean);
+      if (r.conversation_id) this.post(r.conversation_id, me.id, [`I revised D-${r.id}: ${note}`, `Now:\n${lines(next.question, next.options)}`,
+        `Previous version:\n${lines(r.question, oldOptions)}${changed.length ? `\nAlso changed: ${changed.join(', ')}.` : ''}${r.situation !== next.situation ? `\nPrevious ${help ? 'instructions' : 'context'}: ${r.situation}` : ''}`,
+        `Answers to the previous version are refused. To ${help ? 'answer' : 'decide'}, use decision_answer with D-${r.id} and expected_card ${card}.`].join('\n\n'), true, [], r.to_id);
+      this.emit({ type: `${help ? 'assistance' : 'decision'}.revised`, entity: ['request', r.id], actor: me.id, urgent: true, notify: [r.to_id],
+        payload: { note, previous, card_before: before, card },
+        summary: `D-${r.id} revised by @${me.handle}: ${note}. ${help ? 'What I need' : 'Question'}: ${next.question} ${help ? 'Outcomes' : 'Options'}: ${next.options.map((o, i) => `${'abcd'[i]}) ${o}`).join('  ')}. The previous version is in ${r.conversation_id ? `C-${r.conversation_id}` : 'decision_get'}; answer the current one with decision_answer, expected_card ${card}.` });
+      return { request: `D-${r.id}`, card, note: `@${this.staff(r.to_id).handle} was told. Answers to the previous version are refused.` };
+    });
+  }
+
+  /** One request as its asker, the person asked or a manager sees it: the current card with its fingerprint and earlier versions. */
+  getDecision(by: number, id: number) {
+    const r = this.request(id), me = this.staff(by);
+    if (r.asker_id !== me.id && r.to_id !== me.id && !this.canManage(me)) fail(`D-${r.id} is between @${this.staff(r.asker_id).handle} and @${this.staff(r.to_id).handle}.`);
+    return this.requestView(r, this.requestRevisions([r.id]).get(r.id));
+  }
+
+  /** Earlier versions of requests, from their revision events, oldest first. Read only for requests that may have any. */
+  private requestRevisions(ids: number[]) {
+    const out = new Map<number, { at: string; by: string; note: string; previous: Record<string, unknown> }[]>();
+    if (!ids.length) return out;
+    for (const e of this.db.all<{ entity_id: number; actor_id: number | null; payload: string; created_at: string }>(
+      `SELECT entity_id, actor_id, payload, created_at FROM events WHERE entity_type='request' AND type IN ('decision.revised','assistance.revised') AND entity_id IN (${ids.map(() => '?').join(',')}) ORDER BY id`, ...ids)) {
+      const d = JSON.parse(e.payload) as { note?: string; previous?: Record<string, unknown> };
+      const list = out.get(e.entity_id) ?? []; out.set(e.entity_id, list);
+      list.push({ at: e.created_at, by: e.actor_id ? '@' + this.staff(e.actor_id).handle : '', note: d.note ?? '', previous: d.previous ?? {} });
+    }
+    return out;
+  }
+
+  requestView(r: Request, revisions: { at: string; by: string; note: string; previous: Record<string, unknown> }[] = []) {
     const asker = this.staff(r.asker_id), t = r.ticket_id ? this.ticket(r.ticket_id) : null;
     return { id: `D-${r.id}`, kind: r.kind ?? 'decision', from: '@' + asker.handle, from_name: asker.name, from_role: this.seatsOf(asker.id).map(p => p.title).join(', '), from_kind: asker.kind,
       from_does: this.seatsOf(asker.id).map(p => p.description).filter(Boolean).join(' '), from_reports_to: this.managersOf(asker).map(m => '@' + m.handle),
       why_yours: r.why_yours, side_chat: r.conversation_id ? `C-${r.conversation_id}` : null, to: '@' + this.staff(r.to_id).handle,
       ticket: t ? `T-${t.id}` : null, ticket_title: t?.title ?? null, ticket_label: t ? shortLabel(t) : null, ticket_now: t?.now ?? null,
       working_on: r.working_on, context: r.situation,
-      refs: (JSON.parse(r.refs || '[]') as string[]).map(ref => { const [type, id] = this.resolveRef(ref); return { ref, title: this.titleOf(type, id) }; }), question: r.question, options: JSON.parse(r.options) as string[], status: r.status, answer: r.answer, asked_at: r.created_at };
+      refs: (JSON.parse(r.refs || '[]') as string[]).map(ref => { const [type, id] = this.resolveRef(ref); return { ref, title: this.titleOf(type, id) }; }), question: r.question, options: JSON.parse(r.options) as string[], status: r.status, answer: r.answer, asked_at: r.created_at,
+      // T-32: quote `card` when answering or revising; anything else means the reader saw an older version
+      card: this.cardToken(r), revised_at: revisions.at(-1)?.at ?? null, revisions };
   }
 
   requests(f: { to?: number; asker?: number; open_only?: boolean } = {}) {
-    return this.db.all<Request>(`SELECT * FROM requests WHERE (? IS NULL OR to_id=?) AND (? IS NULL OR asker_id=?) AND (?=0 OR status='open') ORDER BY id DESC LIMIT 50`,
-      f.to ?? null, f.to ?? null, f.asker ?? null, f.asker ?? null, f.open_only === false ? 0 : 1).map(r => this.requestView(r));
+    const rows = this.db.all<Request>(`SELECT * FROM requests WHERE (? IS NULL OR to_id=?) AND (? IS NULL OR asker_id=?) AND (?=0 OR status='open') ORDER BY id DESC LIMIT 50`,
+      f.to ?? null, f.to ?? null, f.asker ?? null, f.asker ?? null, f.open_only === false ? 0 : 1);
+    const revisions = this.requestRevisions(rows.filter(r => r.status === 'open').map(r => r.id));
+    return rows.map(r => this.requestView(r, revisions.get(r.id)));
   }
 
   staff(ref: string | number): Staff {
@@ -1379,11 +1471,16 @@ export class Harness {
       }
       // members (and humans, who join by posting) hear the message as usual; an agent mentioned from outside gets it with its own context window
       const guests = mentioned.filter(x => !this.isMember(convId, x) && this.staff(x).kind === 'agent');
+      // T-32: a question in an open request's side-chat may change what is being asked, so its asker hears it with what to do next.
+      const req = c.kind === 'decision' && excludeNoticeFor === undefined
+        ? this.db.get<Request>(`SELECT * FROM requests WHERE conversation_id=? AND status='open' AND asker_id<>?`, convId, authorId) : undefined;
       this.emit({
-        type: 'message.posted', entity: ['conversation', convId], actor: authorId, urgent, tags: this.tagsOf('conversation', convId), excludeNoticeFor,
+        type: 'message.posted', entity: ['conversation', convId], actor: authorId, urgent, tags: this.tagsOf('conversation', convId), excludeNoticeFor: req ? req.asker_id : excludeNoticeFor,
         notify: [...this.messageAudience(convId, authorId, id), ...mentioned.filter(x => !guests.includes(x))],
         summary: `@${this.staff(authorId).handle} in C-${convId} "${c.title}": ${excerpt(body, 700)}`,
       });
+      if (req) this.emit({ type: `${req.kind === 'assistance' ? 'assistance' : 'decision'}.discussed`, entity: ['request', req.id], actor: authorId, urgent: true, notify: [req.asker_id], explicitOnly: true,
+        summary: `@${author.handle} in C-${convId} about your D-${req.id}: ${excerpt(body, 700)}\nIf this changes what you are asking, revise the card with decision_revise (D-${req.id}, expected_card ${this.cardToken(req)}, a note saying what changed); otherwise reply in C-${convId} that it stands.` });
       if (guests.length) this.emit({ type: 'message.mentioned', entity: ['conversation', convId], actor: authorId, urgent, notify: guests,
         summary: this.mentionBrief(convId, c.title, authorId, id, body) });
       return id;

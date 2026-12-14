@@ -297,12 +297,35 @@ assert.deepEqual([card.question, card.from_role, /hardening work/.test(card.work
 assert.ok('from_does' in card && card.why_yours && card.refs[0].ref === 'T-1' && card.refs[0].title);
 manu('conv_post', { conversation: ask.side_chat, message: 'Does the vendor cap apply to downloads too?' });
 assert.ok(h.db.all<{ body: string }>('SELECT body FROM notices WHERE staff_id=?', h.staff('morgan').id).some(n => /apply to downloads/.test(n.body)), 'a question in the side-chat reaches the asker');
-throws(() => manu('decision_answer', { request: 'D-1', choice: 'c' }), /No option/);
-manu('decision_answer', { request: 'D-1', choice: 'b', answer: 'only for the vendor endpoint' });
+assert.ok(h.db.all<{ body: string }>('SELECT body FROM notices WHERE staff_id=?', h.staff('morgan').id).some(n => /apply to downloads[\s\S]*decision_revise \(D-1, expected_card [0-9a-f]{16}[\s\S]*that it stands/.test(n.body)), 'the asker is told to revise the card or say it stands');
+throws(() => manu('decision_answer', { request: 'D-1', choice: 'b' }), /Pass expected_card/);
+throws(() => manu('decision_answer', { request: 'D-1', choice: 'c', expected_card: card.card }), /No option/);
+throws(() => manu('decision_revise', { request: 'D-1', expected_card: card.card, note: 'mine', question: 'Mine?' }), /Only the person who asked/);
+throws(() => morgan('decision_revise', { request: 'D-1', expected_card: card.card, note: 'no change', question: 'Which cap do we ship?' }), /Nothing changed/);
+const revised = JSON.parse(morgan('decision_revise', { request: 'D-1', expected_card: card.card, note: 'downloads too, per the vendor', question: 'Which cap do we ship for uploads and downloads?', options: ['Keep 3', 'Raise to 5', 'Raise to 5 for uploads only'] }));
+assert.notEqual(revised.card, card.card);
+throws(() => morgan('decision_revise', { request: 'D-1', expected_card: card.card, note: 'again', question: 'Stale edit?' }), /has changed since you read it/);
+assert.ok(h.inbox(h.staff('manu').id).some(n => /D-1 revised by @morgan: downloads too/.test(n.body)), 'the decider hears of the revision');
+assert.ok(h.db.all<{ body: string }>('SELECT body FROM messages WHERE conversation_id=?', Number(ask.side_chat.slice(2))).some(m => /I revised D-1[\s\S]*Previous version:\nQuestion: Which cap do we ship\?\na\) Keep 3\nb\) Raise to 5/.test(m.body)), 'the side-chat keeps the previous version');
+const card2 = JSON.parse(manu('decision_get', { request: 'D-1' }));
+assert.deepEqual([card2.card, card2.question, card2.revisions.length, card2.revisions[0].note, card2.revisions[0].previous.question], [revised.card, 'Which cap do we ship for uploads and downloads?', 1, 'downloads too, per the vendor', 'Which cap do we ship?']);
+assert.equal(JSON.parse(manu('decision_list')).asked_of_you[0].revised_at, card2.revised_at);
+throws(() => manu('decision_answer', { request: 'D-1', choice: 'a', expected_card: card.card }), /has changed since you read it/);
+throws(() => manu('decision_answer', { request: 'D-1', answer: 'free text', expected_card: card.card }), /has changed since you read it/);
+manu('decision_answer', { request: 'D-1', choice: 'b', answer: 'only for the vendor endpoint', expected_card: card2.card });
 assert.ok(h.db.all<{ body: string }>('SELECT body FROM notices WHERE staff_id=?', h.staff('morgan').id).some(n => /decided D-1.*b\) Raise to 5\. only for the vendor endpoint/.test(n.body)));
-throws(() => manu('decision_answer', { request: 'D-1', choice: 'a' }), /already answered/);
+throws(() => manu('decision_answer', { request: 'D-1', choice: 'a', expected_card: card2.card }), /already answered/);
+throws(() => morgan('decision_revise', { request: 'D-1', expected_card: card2.card, note: 'late', question: 'Late?' }), /already answered/);
 assert.equal(h.db.get<{ status: string }>('SELECT status FROM conversations WHERE id=?', Number(ask.side_chat.slice(2)))!.status, 'concluded');
 ok('a decision request carries what the asker is working on, the context, the question and options; the answer goes straight back to the asker');
+const ask2 = JSON.parse(morgan('ask_decision', { working_on: 'Reviewing the uploader hardening work for the transfers project; two of three tickets are done.', why_yours: 'It changes what we committed to the vendor.', context: 'Retries can be logged or silent.', question: 'Do we log retries?', options: ['Log them', 'Stay silent'], to: 'manu' }));
+const open2 = JSON.parse(manu('decision_get', { request: ask2.request }));
+throws(() => manu('decision_withdraw', { request: ask2.request }), /Only the person who asked/);
+morgan('decision_withdraw', { request: ask2.request });
+assert.ok(h.inbox(h.staff('manu').id).some(n => new RegExp(`withdrew ${ask2.request}`).test(n.body)), 'the decider hears of a withdrawal');
+throws(() => manu('decision_answer', { request: ask2.request, choice: 'a', expected_card: open2.card }), /already withdrawn/);
+assert.equal(JSON.parse(manu('decision_get', { request: ask2.request })).status, 'withdrawn');
+ok('T-32: decisions are revised in place with their history kept; stale or withdrawn answers and edits are refused');
 
 // ── a human typing into an agent's live session ──
 const { deliveryText } = await import('../src/host.ts');
@@ -1061,10 +1084,13 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   assert.ok(notices('manu').some(b => /needs your help/.test(b)));
   let w = waitInputs(h);
   assert.deepEqual(waitingOn(h.staff(A.w), 'stopped', w).map(x => [x.who, x.why]), [['@manu', 'assistance']], 'the asker shows as waiting on the human');
-  manu('decision_answer', { request: help.request, choice: 'a' });
+  throws(() => A.call('decision_revise', { request: help.request, expected_card: helpCard.card, note: 'x', why_yours: 'no' }), /no why_yours/);
+  const helpRevised = JSON.parse(A.call('decision_revise', { request: help.request, expected_card: helpCard.card, note: 'port 2 works too', context: '1. Take the board from the shelf.\n2. Plug it into USB port 2 or 3.\n3. The green LED should blink.' }));
+  throws(() => manu('decision_answer', { request: help.request, choice: 'a', expected_card: helpCard.card }), /has changed since you read it/);
+  manu('decision_answer', { request: help.request, choice: 'a', expected_card: helpRevised.card });
   assert.ok(notices(A.w).some(b => /answered your assistance request .*a\) I did it/.test(b)), 'the answer wakes the asker');
   const help2 = JSON.parse(A.call('ask_assistance', { working_on: 'Flashing firmware onto the test board for the uploader project.', summary: 'Approve the board purchase', instructions: 'Approve PO 12 in the portal.', outcomes: ['Approved', 'Rejected'] }));
-  manu('decision_answer', { request: help2.request, answer: 'The portal is down today, try tomorrow' });
+  manu('decision_answer', { request: help2.request, answer: 'The portal is down today, try tomorrow', expected_card: JSON.parse(manu('decision_get', { request: help2.request })).card });
   assert.ok(notices(A.w).some(b => /portal is down/.test(b)), 'a text-only answer (why they could not) goes back too');
   ok('assistance requests: instructions, outcome buttons (default "I did it"), text answers, waiting on the human, answer wakes the asker');
 

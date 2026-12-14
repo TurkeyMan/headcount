@@ -51,7 +51,7 @@ export function clockScan(h: Harness, at = Date.now()): ClockEvent[] {
     const changed = Math.max(Date.parse(r.created_at), r.last_post ? Date.parse(r.last_post) : 0);
     if (!active(r.to_id) || !due('clock.decision_unanswered', 'request', r.id, changed + DECISION_REMINDER_MS)) continue;
     out.push({ type: 'clock.decision_unanswered', entity: ['request', r.id], notify: [r.to_id],
-      summary: `D-${r.id} still needs your decision: ${r.question}${r.conversation_id ? ` (C-${r.conversation_id})` : ''}. Answer with decision_answer.` });
+      summary: `D-${r.id} still needs your decision: ${r.question}${r.conversation_id ? ` (C-${r.conversation_id})` : ''}. Read its current version with decision_get, then answer with decision_answer.` });
   }
   return out;
 }

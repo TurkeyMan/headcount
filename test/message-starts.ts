@@ -77,7 +77,7 @@ try {
   const asked = h.askDecision({ by: gus.id, to: 'human', working_on: 'Checking which retry policy to use for the host', why_yours: 'Policy',
     situation: 'Two retry policies are viable.', question: 'Which retry policy?', options: ['Fixed', 'Backoff'] });
   host.tick();
-  h.answerDecision({ by: human.id, id: Number(asked.request.slice(2)), choice: 'b' });
+  h.answerDecision({ by: human.id, id: Number(asked.request.slice(2)), choice: 'b', expected_card: h.cardToken(h.request(Number(asked.request.slice(2)))) });
   host.tick();
   const gusSession = h.activeSession(gus.id);
   assert.ok(gusSession, 'a decision answer starts the worker that asked it');
