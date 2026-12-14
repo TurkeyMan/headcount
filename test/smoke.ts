@@ -88,7 +88,7 @@ assert.ok(session.prompt);
 assert.match(session.prompt, /assess the underlying issue before choosing an approach/);
 for (const runtime of ['claude', 'codex'] as const) {
   const workerPrompt = buildSystemPrompt(h, { ...session, runtime });
-  assert.match(workerPrompt, /push your ticket branch and open or update its pull request \(fixes, rebases\) without asking: use `git push` and `gh pr create`\. Record the PR URL on the ticket\. Never push master\./);
+  assert.match(workerPrompt, /push your ticket branch and open or update its pull request \(fixes, rebases\) without asking: use `git push` and `gh pr create --draft`\. Open it as a draft as soon as the branch is pushed; the host marks it ready when its review passes\. Record the PR URL in the ticket result\. Never push master\./);
 }
 assert.doesNotMatch(buildSystemPrompt(h, { ...session, staff_id: h.staff('morgan').id, position_id: h.position('eng-manager').id }), /release-freeze|git push/);
 notices('coder-t1');

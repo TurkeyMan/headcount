@@ -255,6 +255,9 @@ async function main() {
       }
       if (cmd !== 'web') {
         const { Host } = await import('./host.ts');
+        // T-247: PR ready/draft transitions and the behind-master nudge, through this host's own gh identity, on the host tick.
+        const prLifecycle = process.env.HARNESS_PR_LIFECYCLE === 'off' ? undefined
+          : new (await import('./pr-lifecycle.ts')).PrLifecycle(h, { log: console.error });
         const maxFlag = flag('max');
         host = new Host(h, { ...(maxFlag === undefined ? {} : { maxConcurrent: Number(maxFlag) }), onRestart: () => {
           if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
@@ -264,7 +267,7 @@ async function main() {
             .catch(error => console.error('[host] restart handoff failed:', error));
         },
           restartAllowed: () => !preparingLandingRestart,
-          landingTick: () => { if (!stopping) void landings?.tick(); } });
+          landingTick: () => { if (!stopping) { void landings?.tick(); void prLifecycle?.tick(); } } });
         host.start();
         console.log(`[host] running; data in ${h.context.home}. Ctrl+C to stop.`);
       }

@@ -1,0 +1,170 @@
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
+// T-247: PASS marks the reviewed PR ready, a new round returns it to draft, and an open PR too far behind master nudges its
+// author once per crossing. The host's gh is faked: no network, no model calls.
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+const dir = mkdtempSync(join(tmpdir(), 'harness-pr-lifecycle-'));
+process.env.HARNESS_HOME = dir;
+const { Harness } = await import('../src/harness.ts');
+const { callTool } = await import('../src/tools.ts');
+const { PrLifecycle, PR_ACTION_ATTEMPTS } = await import('../src/pr-lifecycle.ts');
+const h = new Harness();
+seedModelCatalog(h, 'claude', 'claude-opus-5-5');
+h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
+h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker' });
+h.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker' });
+h.hire({ handle: 'boss', kind: 'human', position: 'manager' });
+h.hire({ handle: 'coder', kind: 'agent', position: 'coder', manager: 'boss' });
+const boss = h.staff('boss').id, coder = h.staff('coder').id;
+const call = (by: number, name: string, args: Record<string, unknown>) => callTool({ h, staffId: by, home: dir }, name, args);
+const PR = 'https://github.com/acme/widgets/pull/7';
+const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40);
+
+// The fake GitHub: one PR's state, and the behind_by count the compare API reports.
+const pr = { state: 'OPEN', isDraft: true, head: A, behind: 0 };
+const ghCalls: string[][] = [];
+let ghFails = 0;
+h.prHeadReader = () => ({ head: pr.head, state: pr.state as 'OPEN' });
+const gh = async (args: string[]) => {
+  ghCalls.push(args);
+  if (ghFails > 0) { ghFails--; throw new Error('HTTP 401: Bad credentials'); }
+  if (args[0] === 'pr' && args[1] === 'view') return JSON.stringify({ state: pr.state, isDraft: pr.isDraft, headRefOid: pr.head });
+  if (args[0] === 'pr' && args[1] === 'ready') { pr.isDraft = args.includes('--undo'); return ''; }
+  if (args[0] === 'api' && args[1] === 'repos/acme/widgets/pulls/7') return JSON.stringify({ state: pr.state.toLowerCase(), sha: pr.head, branch: 'master' });
+  if (args[0] === 'api' && args[1] === `repos/acme/widgets/compare/master...${pr.head}`) return `${pr.behind}\n`;
+  throw new Error(`unexpected gh ${args.join(' ')}`);
+};
+let clock = Date.parse('2026-12-14T10:00:00Z');
+const lifecycle = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1000 });
+const mutations = () => ghCalls.filter(a => a[1] === 'ready').map(a => a.join(' '));
+const log = (t: number) => call(boss, 'ticket_get', { ticket: `T-${t}`, log: 30 });
+const noticesOf = (type: string) => h.db.all<{ staff_id: number; urgent: number }>(
+  `SELECT n.staff_id, n.urgent FROM notices n JOIN events e ON e.id=n.event_id WHERE e.type=?`, type);
+let n = 0;
+const ok = (name: string) => console.log(`ok pr-lifecycle ${++n} - ${name}`);
+try {
+  call(boss, 'ticket_create', { title: 'widgets', assignee: 'coder' });
+  const t = h.db.get<{ id: number }>(`SELECT id FROM tickets WHERE title='widgets'`)!.id, ref = `T-${t}`;
+
+  // Round 1 on a draft PR: the queued "back to draft" finds it already a draft and changes nothing.
+  call(coder, 'review_request', { ticket: ref, packet: { prs: [PR] } });
+  const r1 = h.getReview(t), reviewer = h.staff(r1.reviewer.slice(1)).id;
+  await lifecycle.tick();
+  assert.deepEqual(mutations(), []);
+  assert.equal(h.db.get<{ state: string; detail: string }>(`SELECT state,detail FROM pr_actions WHERE action='draft'`)!.detail, 'Already a draft.');
+  ok('a round on a PR that is already a draft makes no GitHub change');
+
+  // PASS → the host marks it ready, logged quietly on the ticket; the reviewer runs nothing.
+  call(reviewer, 'review_submit', { ticket: ref, round: 1, source_id: r1.source_id, verdict: 'pass', summary: 'fine', findings: [], report: 'ok' });
+  assert.equal(h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM pr_actions WHERE action='ready' AND state='pending'`)!.n, 1);
+  await lifecycle.tick();
+  assert.deepEqual(mutations(), [`pr ready ${PR}`]); assert.equal(pr.isDraft, false);
+  assert.match(log(t), /Host marked .*pull\/7 ready for merge: round 1 PASS covers head aaaaaaaaaaaa/);
+  assert.deepEqual(noticesOf('pr.ready'), []);
+  ok('PASS on a pinned round: the host marks the PR ready, as a quiet ticket event');
+
+  // A new round on the ready PR returns it to draft.
+  pr.head = B;
+  call(coder, 'review_request', { ticket: ref, packet: { prs: [PR] }, note: 'resolved a conflict' });
+  await lifecycle.tick();
+  assert.deepEqual(mutations().slice(-1), [`pr ready ${PR} --undo`]); assert.equal(pr.isDraft, true);
+  assert.match(log(t), /Host returned .*pull\/7 to draft for review round 2/);
+  ok('a new non-trivial round returns a ready PR to draft');
+
+  // PASS on round 2, but the head moved before the host acted: held, shown on the ticket, verdict untouched.
+  const r2 = h.getReview(t);
+  call(reviewer, 'review_submit', { ticket: ref, round: 2, source_id: r2.source_id, verdict: 'pass', summary: 'fine', findings: [], report: 'ok' });
+  pr.head = C;
+  const before = mutations().length;
+  await lifecycle.tick();
+  assert.equal(mutations().length, before); assert.equal(pr.isDraft, true);
+  assert.match(log(t), /not marked ready: its head cccccccccccc moved since the round 2 PASS \(bbbbbbbbbbbb\)/);
+  assert.equal(h.itemsOf('ticket', t).find(i => i.id === r2.check)!.state, 'done');
+  ok('a head that moved since the PASS is not marked ready; the ticket says why and the PASS stands');
+
+  // The author records the trivial rebase: the PASS covers the new head, and the host marks it ready.
+  call(coder, 'review_rebase', { ticket: ref, note: 'clean rebase' });
+  await lifecycle.tick();
+  assert.deepEqual(mutations().slice(-1), [`pr ready ${PR}`]); assert.equal(pr.isDraft, false);
+  assert.match(log(t), /round 2 PASS covers head cccccccccccc/);
+  ok('review_rebase after a trivial rebase lets the host mark the new head ready');
+
+  // gh failures: retried, then shown on the ticket; the verdict is never blocked or changed.
+  call(coder, 'review_request', { ticket: ref, packet: { prs: [PR] }, note: 'one more change' });
+  await lifecycle.tick();   // back to draft
+  const r3 = h.getReview(t);
+  call(reviewer, 'review_submit', { ticket: ref, round: 3, source_id: r3.source_id, verdict: 'pass', summary: 'fine', findings: [], report: 'ok' });
+  ghFails = 99;
+  for (let i = 0; i < PR_ACTION_ATTEMPTS; i++) { await lifecycle.tick(); clock += 60_000; }
+  ghFails = 0;
+  const failed = h.db.get<{ state: string; attempts: number }>(`SELECT state,attempts FROM pr_actions ORDER BY id DESC LIMIT 1`)!;
+  assert.deepEqual({ ...failed }, { state: 'failed', attempts: PR_ACTION_ATTEMPTS });
+  assert.match(log(t), /Host could not mark .*pull\/7 ready .*Bad credentials\. The review verdict stands/);
+  assert.equal(h.getReview(t).result!.verdict, 'pass'); assert.equal(pr.isDraft, true);
+  ok('gh failure is retried, then shown on the ticket; the verdict stands');
+
+  // A newer action replaces a pending one on the same PR.
+  pr.isDraft = false;
+  h.db.run(`INSERT INTO pr_actions (ticket_id,pr,action,request_event_id,actor_id,next_at,created_at) VALUES (?,?,'ready',?,?,?,?)`,
+    t, PR, r3.request_event_id, reviewer, new Date(clock).toISOString(), new Date(clock).toISOString());
+  call(coder, 'review_request', { ticket: ref, packet: { prs: [PR] }, note: 'rework' });
+  assert.equal(h.db.get<{ state: string }>(`SELECT state FROM pr_actions WHERE action='ready' ORDER BY id DESC LIMIT 1`)!.state, 'skipped');
+  await lifecycle.tick();
+  assert.equal(pr.isDraft, true);
+  ok('a later review action replaces a pending one on the same PR');
+
+  // Closed PRs are left alone.
+  const r4 = h.getReview(t);
+  call(reviewer, 'review_submit', { ticket: ref, round: 4, source_id: r4.source_id, verdict: 'pass', summary: 'fine', findings: [], report: 'ok' });
+  pr.state = 'MERGED';
+  const m = mutations().length;
+  await lifecycle.tick();
+  assert.equal(mutations().length, m);
+  assert.match(h.db.get<{ detail: string }>(`SELECT detail FROM pr_actions ORDER BY id DESC LIMIT 1`)!.detail, /merged/);
+  pr.state = 'OPEN';
+  ok('a merged or closed PR is skipped');
+
+  // Behind-master nudge: default 5; one loud notice per crossing to the assignee.
+  const behind = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 0 });
+  assert.equal(h.rebaseBehindLimit(t), 5);
+  pr.behind = 5; await behind.tick();
+  assert.deepEqual(noticesOf('pr.behind'), []);
+  pr.behind = 6; await behind.tick(); await behind.tick();
+  assert.deepEqual(noticesOf('pr.behind').map(x => ({ ...x })), [{ staff_id: coder, urgent: 1 }]);
+  assert.match(h.db.get<{ summary: string }>(`SELECT summary FROM events WHERE type='pr.behind'`)!.summary, /6 commits behind master \(limit 5\)\. Rebase it onto master.*review_rebase.*review_request/);
+  pr.behind = 2; await behind.tick();
+  pr.behind = 8; await behind.tick();
+  assert.equal(noticesOf('pr.behind').length, 2);
+  ok('behind-master nudge: loud, to the assignee, once per threshold crossing');
+
+  // Company setting and project override; managers only; 0 turns it off.
+  assert.throws(() => call(coder, 'pr_policy_set', { behind_limit: 3 }), /Only a manager/);
+  call(boss, 'project_define', { slug: 'w', name: 'Widgets' });
+  call(boss, 'ticket_update', { ticket: ref, project: 'w' });
+  call(boss, 'pr_policy_set', { behind_limit: 20 });
+  assert.equal(h.rebaseBehindLimit(t), 20);
+  call(boss, 'pr_policy_set', { behind_limit: 10, project: 'P:w' });
+  assert.equal(h.rebaseBehindLimit(t), 10);
+  call(boss, 'pr_policy_set', { behind_limit: null, project: 'w' });
+  assert.equal(h.rebaseBehindLimit(t), 20);
+  call(boss, 'pr_policy_set', { behind_limit: 0, project: 'w' });
+  const calls = ghCalls.length;
+  pr.behind = 50; await behind.tick();
+  assert.equal(ghCalls.length, calls); assert.equal(noticesOf('pr.behind').length, 2);
+  call(boss, 'pr_policy_set', { behind_limit: null });
+  call(boss, 'pr_policy_set', { behind_limit: null, project: 'w' });
+  assert.equal(h.rebaseBehindLimit(t), 5);
+  ok('limit: company setting with project override; 0 is off; manager-only');
+
+  // Done tickets are not polled.
+  call(boss, 'ticket_update', { ticket: ref, status: 'cancelled' });
+  const quiet = ghCalls.length;
+  await behind.tick();
+  assert.equal(ghCalls.length, quiet);
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM pr_behind')!.n, 0);
+  ok('closed tickets are not polled and their behind state is forgotten');
+} finally {
+  h.db.raw.close(); rmSync(dir, { recursive: true, force: true });
+}

@@ -237,6 +237,25 @@ CREATE TABLE IF NOT EXISTS host_hold (
   singleton INTEGER PRIMARY KEY CHECK (singleton=1),
   paused_at TEXT NOT NULL, paused_by INTEGER NOT NULL REFERENCES staff(id), confirmed_at TEXT
 );
+-- T-247: GitHub PR state changes a review causes (ready on PASS, back to draft on a new round). The host drains these with
+-- its own gh identity; the actor is whose review action caused it. A newer action on the same PR skips older pending ones.
+CREATE TABLE IF NOT EXISTS pr_actions (
+  id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id), pr TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('ready','draft')), request_event_id INTEGER NOT NULL REFERENCES events(id),
+  actor_id INTEGER NOT NULL REFERENCES staff(id),
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','done','skipped','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL, finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS pr_actions_pending ON pr_actions(state, next_at, id);
+-- T-247: the last behind-master reading per open ticket PR; nudged=1 once the author was told for this threshold crossing.
+CREATE TABLE IF NOT EXISTS pr_behind (
+  pr TEXT PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id), behind_by INTEGER NOT NULL,
+  limit_n INTEGER NOT NULL, nudged INTEGER NOT NULL DEFAULT 0, checked_at TEXT NOT NULL
+);
+-- Company-wide policy values by key (T-247: pr.rebase_behind_limit). Projects may override with their own column.
+CREATE TABLE IF NOT EXISTS company_settings (
+  key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by INTEGER REFERENCES staff(id), updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS github_deployments (
   id INTEGER PRIMARY KEY,
   base_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
@@ -393,6 +412,7 @@ export class DB {
         this.ensureColumn('startup_guidance', 'review_criteria', "TEXT NOT NULL DEFAULT '[]'");   // T-245: ordered [{id,text}] every review must answer
         this.ensureColumn('projects', 'review_criteria', "TEXT NOT NULL DEFAULT '[]'");
         this.ensureColumn('review_rounds', 'criteria_json', 'TEXT');   // T-245: the criteria snapshot this round is judged against
+        this.ensureColumn('projects', 'rebase_behind_limit', 'INTEGER');   // T-247: overrides company pr.rebase_behind_limit; NULL inherits, 0 is off
         this.ensureColumn('notices', 'claimed_session', 'INTEGER');   // delivery ownership, not the addressee (D-1)
         this.ensureColumn('notices', 'broadcast_pending', 'INTEGER NOT NULL DEFAULT 0');
         this.raw.exec('CREATE INDEX IF NOT EXISTS notices_broadcast_pending ON notices(staff_id) WHERE broadcast_pending=1');

@@ -52,7 +52,7 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
   if (guidance) out.push(guidance);
   if (me.persona) out.push(`## You, specifically\n${me.persona}`);
   if (session.ticket_id && !h.isReviewer(me.id) && (session.position_id ? h.position(session.position_id) : h.seatsOf(me.id)[0])?.kind === 'worker')
-    out.push('You may commit and push your ticket branch and open or update its pull request (fixes, rebases) without asking: use `git push` and `gh pr create`. Record the PR URL on the ticket. Never push master.');
+    out.push('You may commit and push your ticket branch and open or update its pull request (fixes, rebases) without asking: use `git push` and `gh pr create --draft`. Open it as a draft as soon as the branch is pushed; the host marks it ready when its review passes. Record the PR URL in the ticket result. Never push master.');
   if (session.runtime === 'codex') out.push(`## Shell access\n${codexSandboxNotice(sandbox)}`);
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
   const roleWorkdirs = availableRoleWorkdirs(h.sessionRoleWorkdirs(session));

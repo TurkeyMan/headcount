@@ -35,6 +35,7 @@ const environmentDefaults: Record<string, string> = {
   HARNESS_LAND_SOURCE: 'Unset (no landing source)',
   HARNESS_LAND_SYNC_GITHUB: 'Disabled unless 1; incompatible with follower mode',
   HARNESS_GITHUB_CI_WORKFLOW_BLOB: 'Unset (follower has no pinned workflow blob)',
+  HARNESS_PR_LIFECYCLE: 'On unless exact value off: host marks reviewed PRs ready/draft and nudges rebases (T-247)',
 };
 /** Presence only: environment values can contain credentials or private command arguments. */
 export function observeHostEnvironment(): Record<string, string> {
@@ -55,12 +56,12 @@ export function settingsView(input: { home: string; host?: HostObservation; port
     source: input.host ? 'Observed presence in host process environment; value withheld' : 'Unknown: web environment does not establish daemon environment',
     scope: 'Host process', applies: key === 'HARNESS_CODEX_NETWORK' ? 'Module-load environment; restart process to change; no UI edits'
       : ['HARNESS_CODEX_SANDBOX', 'HARNESS_WORKER_WORKDIRS'].includes(key) ? 'Host constructor environment; recreate Host to change; no UI edits'
-      : /^HARNESS_(LAND_|FOLLOW_|GITHUB_)/.test(key) ? 'CLI startup/preflight environment; restart serve to change; no UI edits'
+      : /^HARNESS_(LAND_|FOLLOW_|GITHUB_|PR_LIFECYCLE)/.test(key) ? 'CLI startup/preflight environment; restart serve to change; no UI edits'
       : key === 'HARNESS_CODEX_BIN' ? 'Discovery cached after first resolution; restart process to change'
       : 'Fallback read when runtime/account is resolved; assigned session choices take precedence',
     reference: key === 'HARNESS_ACCOUNT' ? 'src/harness.ts: defaultAccount'
       : key === 'HARNESS_CODEX_BIN' ? 'src/accounts.ts: codexCommand'
-      : /^HARNESS_(LAND_|FOLLOW_|GITHUB_)/.test(key) ? 'src/cli.ts: serve preflight'
+      : /^HARNESS_(LAND_|FOLLOW_|GITHUB_|PR_LIFECYCLE)/.test(key) ? 'src/cli.ts: serve preflight'
       : key === 'HARNESS_WORKER_WORKDIRS' ? 'src/worker-workdirs.ts; src/host.ts: constructor'
       : key === 'HARNESS_CODEX_SANDBOX' ? 'src/codex-sandbox.ts; src/host.ts: constructor'
       : 'src/host.ts: runClaude / runCodex; src/harness.ts: explainRuntime' });
