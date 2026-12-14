@@ -3396,6 +3396,8 @@ export class Harness {
     for (const pr of new Set(prs)) {
       // A ready whose gh call may already have reached GitHub (mutating_at) stays pending: the host reconciles it first.
       this.db.run(`UPDATE pr_actions SET state='skipped', detail='Replaced by a later review action.', finished_at=? WHERE pr=? AND state='pending' AND mutating_at IS NULL`, now(), pr);
+      // The host runs a PR's actions strictly in order; reconcile that uncertain ready now instead of after its retry backoff.
+      this.db.run(`UPDATE pr_actions SET next_at=? WHERE pr=? AND state='pending' AND mutating_at IS NOT NULL AND next_at>?`, now(), pr, now());
       this.db.run(`INSERT INTO pr_actions (ticket_id,pr,action,request_event_id,actor_id,next_at,created_at) VALUES (?,?,?,?,?,?,?)`,
         ticketId, pr, action, requestEventId, by, now(), now());
     }

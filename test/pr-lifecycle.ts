@@ -256,6 +256,41 @@ try {
   await new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12 }).tick();
   assert.equal(pr.isDraft, true); assert.match(ready().detail, /^Reverted: after an interrupted ready: its head cccccccccccc/);
   ok('stop() during the check after gh pr ready: the next host reconciles and returns a moved head to draft');
+  // (i) Review round 3: ready applied, its check failed (long backoff), then a new round is requested and PASSes before that
+  // retry is due. The old uncertain ready must not act after the new one: actions on a PR run strictly in order.
+  const slowRetry = new PrLifecycle(h, { gh: async (a, signal) => { if (viewFails(a)) throw new Error('HTTP 503'); return gh(a, signal); },
+    now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1e9 });
+  pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'r3' });
+  await slowRetry.tick(); passRound(rt);
+  held = hold(a => a[1] === 'ready' && !a.includes('--undo'));
+  const sp2 = slowRetry.tick();
+  await held.atGate; failViewOnce = true; held.release(); await sp2;
+  const stale = ready();
+  assert.equal(pr.isDraft, false); assert.equal(stale.state, 'pending'); assert.ok(stale.mutating_at);
+  await slowRetry.tick();
+  assert.equal(h.db.get<{ state: string }>('SELECT state FROM pr_actions WHERE id=?', stale.id)!.state, 'pending');
+  const m3 = mutations().length;
+  call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'r3 new round' });
+  passRound(rt);
+  const latest = h.getReview(rt).round;
+  // Its reconciliation read fails again (back into a long backoff): the newer draft and ready must keep waiting behind it.
+  failViewOnce = true;
+  await slowRetry.tick();
+  assert.deepEqual(mutations().slice(m3), []);
+  // (the PASS's ready replaced the new round's draft; it waits behind the stale one)
+  assert.deepEqual(h.db.all<{ action: string }>(`SELECT action FROM pr_actions WHERE state='pending' AND id>?`, stale.id).map(r => r.action), ['ready']);
+  clock += 2e9;
+  await slowRetry.tick();
+  assert.deepEqual(mutations().slice(m3), [`pr ready ${PR} --undo`, `pr ready ${PR}`]);
+  assert.equal(pr.isDraft, false);
+  assert.match(h.db.get<{ detail: string }>('SELECT detail FROM pr_actions WHERE id=?', stale.id)!.detail, /^Reverted: after an interrupted ready: a later review round replaced this one/);
+  assert.equal(ready().state, 'done'); assert.ok(ready().id > stale.id);
+  const added = log(rt);
+  const reverted = added.lastIndexOf('to draft after an interrupted ready: a later review round replaced this one');
+  const marked = added.lastIndexOf(`ready for merge: round ${latest} PASS covers head aaaaaaaaaaaa`);
+  assert.ok(reverted > 0 && marked > reverted, 'the audit shows the revert, then the latest PASS marking it ready');
+  pr.isDraft = true;
+  ok('an older uncertain ready runs before, never after, a newer ready on the same PR; the final state reflects the latest PASS');
 
   // ── Shutdown (review round 1, P2): stop() kills the call in flight, starts nothing new, and loses no action. ──
   pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'last' });

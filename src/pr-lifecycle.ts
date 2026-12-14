@@ -82,8 +82,12 @@ export class PrLifecycle {
 
   private async run() {
     // One row at a time, re-read after each: an action queued while another ran (a new round's "draft") runs in this same pass.
+    // Per PR, strictly in order: only the oldest pending action of a PR may run, so an older uncertain ready can never act after
+    // (and undo) a newer one. queuePrActions brings that older one forward when a newer action is queued behind it.
     for (let i = 0; i < 20 && !this.stopped; i++) {
-      const row = this.h.db.get<Action>(`SELECT * FROM pr_actions WHERE state='pending' AND next_at<=? ORDER BY id LIMIT 1`, new Date(this.now()).toISOString());
+      const row = this.h.db.get<Action>(`SELECT a.* FROM pr_actions a WHERE a.state='pending' AND a.next_at<=?
+        AND NOT EXISTS (SELECT 1 FROM pr_actions o WHERE o.pr=a.pr AND o.state='pending' AND o.id<a.id)
+        ORDER BY a.id LIMIT 1`, new Date(this.now()).toISOString());
       if (!row) break;
       await this.apply(row);
     }
