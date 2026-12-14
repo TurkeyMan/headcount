@@ -9,11 +9,11 @@ import type { Harness } from './harness.ts';
 import type { ReviewRound } from './reviews.ts';
 import { githubPrUrl } from './pr-heads.ts';
 
-/** Runs gh with the given arguments and resolves its stdout; rejects with a short reason. */
-export type Gh = (args: string[]) => Promise<string>;
+/** Runs gh with the given arguments and resolves its stdout; rejects with a short reason. The signal kills it. */
+export type Gh = (args: string[], signal?: AbortSignal) => Promise<string>;
 
-export const hostGh: Gh = args => new Promise((resolve, reject) => {
-  execFile('gh', args, { encoding: 'utf8', timeout: 30_000, windowsHide: true, maxBuffer: 1 << 20,
+export const hostGh: Gh = (args, signal) => new Promise((resolve, reject) => {
+  execFile('gh', args, { encoding: 'utf8', timeout: 30_000, windowsHide: true, maxBuffer: 1 << 20, signal,
     env: { ...process.env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' } }, (error, stdout, stderr) => {
     if (!error) return resolve(stdout);
     const code = (error as NodeJS.ErrnoException).code;
@@ -30,11 +30,14 @@ export const PR_BEHIND_EVERY_MS = 10 * 60_000;
 const PR_IN_TEXT = /https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/g;
 const short = (sha: string) => sha.slice(0, 12);
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
+class Stopped extends Error { constructor() { super('PR lifecycle stopped'); } }
 const parts = (pr: string) => { const [, , , owner, repo, , n] = pr.split('/'); return { owner, repo, n }; };
 
 export class PrLifecycle {
   private pending?: Promise<void>;
   private nextBehind = 0;
+  private stopped = false;
+  private readonly abort = new AbortController();
   private readonly gh: Gh;
   private readonly log: (line: string) => void;
   private readonly now: () => number;
@@ -50,16 +53,38 @@ export class PrLifecycle {
     this.now = options.now ?? Date.now;
   }
 
-  /** One pass at a time; a tick while one runs is a no-op. */
+  /** One pass at a time; a tick while one runs, or after stop(), is a no-op. */
   tick(): Promise<void> {
-    this.pending ??= this.run().catch(e => this.log(`[pr lifecycle] ${reason(e)}`)).finally(() => { this.pending = undefined; });
+    if (this.stopped) return Promise.resolve();
+    this.pending ??= this.run().catch(e => { if (!this.stopped) this.log(`[pr lifecycle] ${reason(e)}`); }).finally(() => { this.pending = undefined; });
     return this.pending;
   }
 
+  /**
+   * Shutdown/restart: no gh call starts after this, the one in flight is killed, and the returned promise settles once the
+   * pass has left the database. An interrupted action stays pending, so the next host re-reads GitHub and finishes it.
+   */
+  stop(): Promise<void> {
+    this.stopped = true;
+    this.abort.abort();
+    return this.pending ?? Promise.resolve();
+  }
+
+  /** Every gh call goes through here: refused once stopped, killed by stop(). */
+  private async call(args: string[]): Promise<string> {
+    if (this.stopped) throw new Stopped();
+    try { return await this.gh(args, this.abort.signal); }
+    catch (e) { if (this.stopped) throw new Stopped(); throw e; }
+  }
+
   private async run() {
-    const due = new Date(this.now()).toISOString();
-    for (const row of this.h.db.all<Action>(`SELECT * FROM pr_actions WHERE state='pending' AND next_at<=? ORDER BY id LIMIT 20`, due))
+    // One row at a time, re-read after each: an action queued while another ran (a new round's "draft") runs in this same pass.
+    for (let i = 0; i < 20 && !this.stopped; i++) {
+      const row = this.h.db.get<Action>(`SELECT * FROM pr_actions WHERE state='pending' AND next_at<=? ORDER BY id LIMIT 1`, new Date(this.now()).toISOString());
+      if (!row) break;
       await this.apply(row);
+    }
+    if (this.stopped) return;
     if (this.now() >= this.nextBehind) {
       this.nextBehind = this.now() + (this.options.behindEveryMs ?? PR_BEHIND_EVERY_MS);
       await this.checkBehind();
@@ -84,13 +109,26 @@ export class PrLifecycle {
     return head ? { round: r.round, head } : `Round ${r.round} does not cover ${row.pr}.`;
   }
 
+  private async view(pr: string) {
+    const v = JSON.parse(await this.call(['pr', 'view', pr, '--json', 'state,isDraft,headRefOid'])) as { state?: string; isDraft?: boolean; headRefOid?: string };
+    if (typeof v.isDraft !== 'boolean' || typeof v.headRefOid !== 'string') throw new Error('gh returned incomplete PR data');
+    return v as { state?: string; isDraft: boolean; headRefOid: string };
+  }
+
+  /** Re-checked after every await: the row must still be pending (a newer review action skips it) and the review still allow it. */
+  private still(row: Action) {
+    if (this.h.db.get<{ state: string }>('SELECT state FROM pr_actions WHERE id=?', row.id)?.state !== 'pending') return 'A later review action replaced this one.';
+    return this.allowed(row);
+  }
+
   private async apply(row: Action) {
     const ok = this.allowed(row);
     if (typeof ok === 'string') return this.finish(row, 'skipped', ok);
     const ready = row.action === 'ready', t = `T-${row.ticket_id}`;
     try {
-      const view = JSON.parse(await this.gh(['pr', 'view', row.pr, '--json', 'state,isDraft,headRefOid'])) as { state?: string; isDraft?: boolean; headRefOid?: string };
-      if (typeof view.isDraft !== 'boolean' || typeof view.headRefOid !== 'string') throw new Error('gh returned incomplete PR data');
+      const view = await this.view(row.pr);
+      const again = this.still(row);   // the review may have moved on while GitHub was read
+      if (typeof again === 'string') return this.finish(row, 'skipped', again);
       if (view.state !== 'OPEN') return this.finish(row, 'skipped', `PR is ${String(view.state).toLowerCase()}.`);
       if (ready && view.headRefOid !== ok.head) {
         this.finish(row, 'skipped', `Head ${short(view.headRefOid)} is not the reviewed ${short(ok.head!)}.`);
@@ -101,13 +139,37 @@ export class PrLifecycle {
         return;
       }
       if (view.isDraft !== ready) return this.finish(row, 'done', `Already ${ready ? 'ready' : 'a draft'}.`);
-      await this.gh(ready ? ['pr', 'ready', row.pr] : ['pr', 'ready', row.pr, '--undo']);
+      await this.call(ready ? ['pr', 'ready', row.pr] : ['pr', 'ready', row.pr, '--undo']);
+      if (ready) {
+        // gh pr ready cannot be conditioned on a head or on our review state, so check both after the fact. If a new round
+        // arrived or a push landed while it ran, an unreviewed head must not stay presented as approved: undo at once.
+        const after = await this.view(row.pr), still = this.still(row);
+        const why = typeof still === 'string' ? still : after.headRefOid !== ok.head ? `its head moved to ${short(after.headRefOid)} while it was being marked` : '';
+        if (why) {
+          try { if (after.state === 'OPEN' && !after.isDraft) await this.call(['pr', 'ready', row.pr, '--undo']); }
+          catch (e) {
+            if (e instanceof Stopped) throw e;
+            row.attempts++;
+            this.finish(row, 'failed', `Could not revert: ${reason(e)}`);
+            this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.action_failed',
+              `Host marked ${row.pr} ready but ${why.replace(/\.$/, '')}, and returning it to draft failed: ${reason(e)}. ` +
+              `It is NOT approved as it stands; run gh pr ready --undo ${row.pr} by hand.`, { pr: row.pr, action: 'revert', error: reason(e) });
+            return;
+          }
+          this.finish(row, 'skipped', `Reverted: ${why}`);
+          this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.ready_reverted',
+            `Host returned ${row.pr} to draft right after marking it ready: ${why.charAt(0).toLowerCase()}${why.slice(1).replace(/\.$/, '')}.`,
+            { pr: row.pr, round: ok.round, reviewed: ok.head, head: after.headRefOid });
+          return;
+        }
+      }
       this.finish(row, 'done', ready ? 'Marked ready.' : 'Returned to draft.');
       this.h.recordPrTransition(row.ticket_id, row.actor_id, ready ? 'pr.ready' : 'pr.draft', ready
         ? `Host marked ${row.pr} ready for merge: round ${ok.round} PASS covers head ${short(view.headRefOid)}.`
         : `Host returned ${row.pr} to draft for review round ${ok.round}.`,
         { pr: row.pr, round: ok.round, head: view.headRefOid });
     } catch (e) {
+      if (e instanceof Stopped) return;   // left pending for the next host; it re-reads GitHub before acting
       row.attempts++;
       if (row.attempts < PR_ACTION_ATTEMPTS) {
         this.h.db.run(`UPDATE pr_actions SET attempts=?, detail=?, next_at=? WHERE id=? AND state='pending'`, row.attempts, reason(e),
@@ -145,7 +207,7 @@ export class PrLifecycle {
         seen.add(pr);
         if (limit <= 0) { this.h.db.run('DELETE FROM pr_behind WHERE pr=?', pr); continue; }
         try { await this.checkOne(ticket, assignee, pr, limit); }
-        catch (e) { this.log(`[pr lifecycle] behind check of ${pr} failed: ${reason(e)}`); }
+        catch (e) { if (e instanceof Stopped) return; this.log(`[pr lifecycle] behind check of ${pr} failed: ${reason(e)}`); }
       }
     }
     // Forget PRs no open ticket names any more, so a reopened ticket starts afresh.
@@ -155,12 +217,12 @@ export class PrLifecycle {
 
   private async checkOne(ticket: number, assignee: number | null, pr: string, limit: number) {
     const { owner, repo, n } = parts(pr);
-    const pull = JSON.parse(await this.gh(['api', `repos/${owner}/${repo}/pulls/${n}`,
+    const pull = JSON.parse(await this.call(['api', `repos/${owner}/${repo}/pulls/${n}`,
       '--jq', '{state: .state, sha: .head.sha, branch: .base.repo.default_branch}'])) as { state?: string; sha?: string; branch?: string };
     if (pull.state !== 'open') { this.h.db.run('DELETE FROM pr_behind WHERE pr=?', pr); return; }
     if (typeof pull.sha !== 'string' || !/^[0-9a-f]{40,64}$/.test(pull.sha) || typeof pull.branch !== 'string' || !pull.branch)
       throw new Error('gh returned incomplete PR data');
-    const behind = Number((await this.gh(['api', `repos/${owner}/${repo}/compare/${encodeURIComponent(pull.branch)}...${pull.sha}`, '--jq', '.behind_by'])).trim());
+    const behind = Number((await this.call(['api', `repos/${owner}/${repo}/compare/${encodeURIComponent(pull.branch)}...${pull.sha}`, '--jq', '.behind_by'])).trim());
     if (!Number.isSafeInteger(behind) || behind < 0) throw new Error('gh returned no behind_by count');
     const prev = this.h.db.get<{ nudged: number }>('SELECT nudged FROM pr_behind WHERE pr=?', pr);
     let nudged = behind > limit ? prev?.nudged ?? 0 : 0;

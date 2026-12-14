@@ -25,11 +25,25 @@ const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40);
 // The fake GitHub: one PR's state, and the behind_by count the compare API reports.
 const pr = { state: 'OPEN', isDraft: true, head: A, behind: 0 };
 const ghCalls: string[][] = [];
-let ghFails = 0;
+let ghFails = 0, failUndo = false;
 h.prHeadReader = () => ({ head: pr.head, state: pr.state as 'OPEN' });
-const gh = async (args: string[]) => {
+// hold(): the next matching gh call waits (as a slow network call would) until released or aborted, so races are deterministic.
+let gate: { when: (a: string[]) => boolean; reached: () => void; release: Promise<void> } | undefined;
+const hold = (when: (a: string[]) => boolean) => {
+  let reached!: () => void, release!: () => void;
+  const atGate = new Promise<void>(r => { reached = r; });
+  gate = { when, reached, release: new Promise<void>(r => { release = r; }) };
+  return { atGate, release };
+};
+const gh = async (args: string[], signal?: AbortSignal) => {
   ghCalls.push(args);
+  if (gate?.when(args)) {
+    const g = gate; gate = undefined; g.reached();
+    await Promise.race([g.release, new Promise<void>((_, reject) => signal?.addEventListener('abort', () => reject(new Error('aborted'))))]);
+  }
+  if (signal?.aborted) throw new Error('aborted');
   if (ghFails > 0) { ghFails--; throw new Error('HTTP 401: Bad credentials'); }
+  if (failUndo && args.includes('--undo')) throw new Error('HTTP 502');
   if (args[0] === 'pr' && args[1] === 'view') return JSON.stringify({ state: pr.state, isDraft: pr.isDraft, headRefOid: pr.head });
   if (args[0] === 'pr' && args[1] === 'ready') { pr.isDraft = args.includes('--undo'); return ''; }
   if (args[0] === 'api' && args[1] === 'repos/acme/widgets/pulls/7') return JSON.stringify({ state: pr.state.toLowerCase(), sha: pr.head, branch: 'master' });
@@ -125,6 +139,91 @@ try {
   assert.match(h.db.get<{ detail: string }>(`SELECT detail FROM pr_actions ORDER BY id DESC LIMIT 1`)!.detail, /merged/);
   pr.state = 'OPEN';
   ok('a merged or closed PR is skipped');
+
+  // ── Races (review round 1, P1): the review moves on, or the head moves, while GitHub is being read or changed. ──
+  const race = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1000 });
+  const passRound = (t: number) => {
+    const r = h.getReview(t);
+    call(h.staff(r.reviewer.slice(1)).id, 'review_submit', { ticket: `T-${t}`, round: r.round, source_id: r.source_id, verdict: 'pass', summary: 'fine', findings: [], report: 'ok' });
+  };
+  const lastRow = () => h.db.get<{ action: string; state: string; detail: string; attempts: number }>(`SELECT action,state,detail,attempts FROM pr_actions WHERE action='ready' ORDER BY id DESC LIMIT 1`)!;
+  pr.state = 'OPEN'; pr.isDraft = true; pr.head = A;
+  call(boss, 'ticket_create', { title: 'races', assignee: 'coder' });
+  const rt = h.db.get<{ id: number }>(`SELECT id FROM tickets WHERE title='races'`)!.id, rref = `T-${rt}`;
+  call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] } });
+  await race.tick();   // round 1 draft: already a draft
+  passRound(rt);
+
+  // (a) A new round arrives while the ready action is reading the PR: it must not mark ready.
+  let held = hold(a => a[1] === 'view');
+  let pass = race.tick();
+  await held.atGate;
+  call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'more work' });
+  let m0 = mutations().length;
+  held.release(); await pass;
+  assert.deepEqual(mutations().slice(m0), []); assert.equal(pr.isDraft, true);
+  assert.deepEqual({ ...lastRow() }, { action: 'ready', state: 'skipped', detail: 'Replaced by a later review action.', attempts: 0 });
+  ok('a new round during the ready read: the PR is never marked ready');
+
+  // (b) A new round arrives while gh pr ready runs: the host reverts at once and records why.
+  passRound(rt);
+  held = hold(a => a[1] === 'ready' && !a.includes('--undo'));
+  pass = race.tick();
+  await held.atGate;
+  call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'even more work' });
+  held.release(); await pass;
+  assert.equal(pr.isDraft, true);
+  assert.deepEqual(mutations().slice(-2), [`pr ready ${PR}`, `pr ready ${PR} --undo`]);
+  assert.match(log(rt), /Host returned .*pull\/7 to draft right after marking it ready: a later review action replaced this one/);
+  assert.equal(h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM pr_actions WHERE state='pending'`)!.n, 0);
+  ok('a new round during gh pr ready: reverted to draft, recorded on the ticket');
+
+  // (c) A push lands while gh pr ready runs: an unreviewed head is not left looking approved.
+  passRound(rt);
+  held = hold(a => a[1] === 'ready' && !a.includes('--undo'));
+  pass = race.tick();
+  await held.atGate;
+  pr.head = B;
+  held.release(); await pass;
+  assert.equal(pr.isDraft, true);
+  assert.match(log(rt), /Host returned .*pull\/7 to draft right after marking it ready: its head moved to bbbbbbbbbbbb/);
+  assert.equal(h.getReview(rt).result!.verdict, 'pass');
+  ok('the head moves during gh pr ready: reverted to draft; the PASS itself stands');
+
+  // (d) If that revert fails, the ticket says loudly that the PR is not approved as it stands.
+  pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'again' });
+  await race.tick(); passRound(rt);
+  held = hold(a => a[1] === 'ready' && !a.includes('--undo'));
+  pass = race.tick();
+  await held.atGate;
+  pr.head = C; failUndo = true;
+  held.release(); await pass;
+  failUndo = false;
+  assert.equal(pr.isDraft, false);
+  assert.match(log(rt), /returning it to draft failed: HTTP 502\. It is NOT approved as it stands; run gh pr ready --undo/);
+  assert.equal(lastRow().state, 'failed');
+  pr.isDraft = true;
+  ok('a failed revert is reported on the ticket with the manual command');
+
+  // ── Shutdown (review round 1, P2): stop() kills the call in flight, starts nothing new, and loses no action. ──
+  pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'last' });
+  await race.tick(); passRound(rt);
+  held = hold(a => a[1] === 'view');
+  pass = race.tick();
+  await held.atGate;
+  const calls0 = ghCalls.length;
+  const stopped = race.stop();
+  await Promise.race([stopped, new Promise((_, reject) => setTimeout(() => reject(new Error('stop did not settle')), 2000))]);
+  await pass;
+  await race.tick();
+  assert.equal(ghCalls.length, calls0); assert.equal(pr.isDraft, true);
+  assert.deepEqual({ ...lastRow() }, { action: 'ready', state: 'pending', detail: null, attempts: 0 });
+  const successor = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12 });
+  await successor.tick();
+  assert.equal(pr.isDraft, false); assert.equal(lastRow().state, 'done');
+  pr.isDraft = true;
+  ok('stop() kills the gh call in flight, starts no more, and leaves the action pending for the next host');
+  call(boss, 'ticket_update', { ticket: rref, status: 'cancelled' });
 
   // Behind-master nudge: default 5; one loud notice per crossing to the assignee.
   const behind = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 0 });
