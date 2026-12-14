@@ -24,12 +24,14 @@ child.stdout.on('data',data=>{
 });
 child.stderr.on('data',data=>stderr+=data);
 child.once('error',error=>spawnError=error);
-const exited=new Promise<void>(done=>child.once('exit',(code,signal)=>{exit={code,signal};observe('exit');done();}));
+let streamsClosed=false;
+child.once('exit',(code,signal)=>{exit={code,signal};observe('exit');});
+const closed=new Promise<void>(done=>child.once('close',()=>{streamsClosed=true;observe('streams-closed');done();}));
 child.stdin.on('error',error=>spawnError=error);
 const delay=(ms:number)=>new Promise<void>(done=>setTimeout(done,ms));
 async function waitExit(ms:number){
  let timer:ReturnType<typeof setTimeout>|undefined;
- try{await Promise.race([exited,new Promise<void>(done=>timer=setTimeout(done,ms))]);}
+ try{await Promise.race([closed,new Promise<void>(done=>timer=setTimeout(done,ms))]);}
  finally{clearTimeout(timer);}
 }
 async function waitFor(predicate:()=>boolean,label:string){
@@ -76,6 +78,7 @@ finally{
   if(!exit&&!spawnError){child.stdin.write('release-bind\n');await waitFor(()=>events.some(row=>row.event==='listening'),'cleanup bind');child.stdin.end('stop\n');}
   await waitExit(10000);
   if(!exit){child.kill();await waitExit(5000);throw Error('Owned CLI shutdown timeout PID '+child.pid);}
+  assert.equal(streamsClosed,true,'Owned CLI output streams did not close');
   assert.equal(exit.code,0);assert.equal(exit.signal,null);
  }catch(error){failure??=error;if(!exit){child.kill();await waitExit(5000);}}
  try{if(exit){rmSync(home,{recursive:true,force:true});assert.equal(existsSync(home),false);}}catch(error){failure??=error;}
