@@ -1,13 +1,20 @@
 // Context-bound transport is supplied by the shell/company adapter. This module never discovers a home.
-export function createMessageRenderer({read, write, me, renderMessage, renderSessionInfo, reconcile, observations, pollMs = 2500}) {
+// detailHref(destination) optionally links a pane back to the caller's canonical view.
+// dismissJournal(journal) is the caller's explicit removal of a journalled unknown write; it resolves true only
+// when that exact entry was removed. The renderer never resends from Check or Dismiss.
+export function createMessageRenderer({read, write, me, renderMessage, renderSessionInfo, reconcile, observations, detailHref, dismissJournal, pollMs = 2500}) {
   return function mountDestination({element, destination, origin, signal, isCurrent, action, draft}) {
     const doc=element.ownerDocument;
     const el=(tag,cls,text)=>{const n=doc.createElement(tag);n.className=cls;if(text)n.textContent=text;return n;};
     const metadata=el('div','message-metadata'), messages=el('div','msgs'), tray=el('div','attbar'), box=el('textarea',''), send=el('button','primary','Send'), error=el('div','err');
     error.setAttribute('role','status');
     const check=el('button','','Check outcome');check.type='button';
+    const journalCheck=el('a','message-journal-check','Check'),journalDismiss=el('button','','Dismiss');journalDismiss.type='button';
+    const journal=el('div','message-journal');journal.append(journalCheck,journalDismiss);journal.hidden=true;
     const composer=el('div','composer');composer.append(box,send,check);
-    element.append(metadata,messages,tray,error,composer);
+    const href=typeof detailHref==='function'?detailHref(destination):null;
+    if(href){const details=el('a','message-pane-details','Open full view');details.href=href;element.append(details);}
+    element.append(metadata,messages,tray,error,journal,composer);
     box.placeholder=destination.view==='session'?'Type into this session. Only this agent sees it.':'Write a message. Enter to send, Shift+Enter for a new line.';
     let sequence=0, signature, conversation=draft.state.conversation, timer, disposed=false;
     const valid=()=>!disposed&&isCurrent()&&!signal.aborted;
@@ -16,7 +23,10 @@ export function createMessageRenderer({read, write, me, renderMessage, renderSes
       if(box.value!==draft.state.text)box.value=draft.state.text;
       // Editing remains enabled during FileReader/network work; later edits belong to a later send.
       send.disabled=draft.state.busy||Boolean(draft.state.uncertain);
-      check.hidden=!draft.state.uncertain;check.disabled=!reconcile||Boolean(draft.state.uncertain?.checking);
+      const journalled=draft.state.uncertain?.journal;
+      journal.hidden=!journalled;
+      if(journalled){journalCheck.href=journalled.href;journalDismiss.disabled=typeof dismissJournal!=='function';}
+      check.hidden=!draft.state.uncertain||Boolean(journalled);check.disabled=!reconcile||Boolean(draft.state.uncertain?.checking);
       check.title=draft.state.uncertain&&!draft.state.uncertain.reconcilable?'Refresh recorded status. A server check requires acknowledgement. Do not resend.':'';error.textContent=draft.state.error;tray.replaceChildren();
       for(const item of draft.state.files) {
         const thumb=el('div','thumb'),image=el('img',''),remove=el('button','','Remove');image.src=item.url;image.alt=item.name;remove.type='button';remove.setAttribute('aria-label','Remove '+item.name);
@@ -104,6 +114,13 @@ export function createMessageRenderer({read, write, me, renderMessage, renderSes
       } catch {} // The destination draft and external origin outcome retain the error.
     }
     check.addEventListener('click',async()=>{check.disabled=true;try{await reconcile(origin);if(valid()){conversation=draft.state.conversation||conversation;await load();}}catch{}finally{drawDraft();}});
+    journalDismiss.addEventListener('click',async()=>{
+      const entry=draft.state.uncertain?.journal;if(!entry||typeof dismissJournal!=='function')return;
+      journalDismiss.disabled=true;
+      try{if(!await dismissJournal(entry))draft.state.error='The unknown outcome could not be dismissed. It is still recorded.';}
+      catch(error){draft.state.error=error.message;}
+      finally{draft.changed();}
+    });
     send.addEventListener('click',submit);
     box.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();submit();}});
     drawDraft();load();timer=setInterval(load,pollMs);

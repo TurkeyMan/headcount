@@ -1,13 +1,14 @@
 import {createMessagePanes} from './message-panes.js';
 import {createMessageRenderer} from './message-renderer.js';
 
-/** Single-home compatibility adapter. It cannot route requests to another company. */
+/** Single-home compatibility adapter. It cannot route requests to another company.
+ * writeTool also receives the captured origin, so the caller can record the pane's own recovery destination. */
 export function createHomeMessageTransport({homeCompanyId,readApi,writeTool}) {
   if(typeof homeCompanyId!=='string'||!homeCompanyId)throw new Error('Explicit current-home identity required');
   const check=origin=>{if(origin.companyId!==homeCompanyId)throw new Error('Destination belongs to another home');};
   return {
     read(origin,path,signal){check(origin);return readApi(path,signal);},
-    write(origin,name,args){check(origin);return writeTool(name,structuredClone(args));},
+    write(origin,name,args){check(origin);return writeTool(name,structuredClone(args),Object.freeze(structuredClone(origin)));},
   };
 }
 
@@ -26,10 +27,10 @@ export function createHomeMessageTransport({homeCompanyId,readApi,writeTool}) {
  * visibility. This is the approved C298 contract; historical T100 composition must
  * be adapted and reverified against it rather than treated as proof of this sequence.
  */
-export function installMessageWorkspace({shell,company,store,transport,me,renderMessage,renderSessionInfo,onChange,pollMs}) {
+export function installMessageWorkspace({shell,company,store,transport,me,renderMessage,renderSessionInfo,detailHref,dismissJournal,onChange,pollMs}) {
   if(!store)throw new Error('An external destination store is required');
   let current=Object.freeze({...company});
-  const controller=createMessagePanes({host:shell.paneHost,context:current,store,onChange,mountDestination:createMessageRenderer({...transport,reconcile:origin=>store.reconcile(origin,transport),me,renderMessage,renderSessionInfo,pollMs})});
+  const controller=createMessagePanes({host:shell.paneHost,context:current,store,onChange,mountDestination:createMessageRenderer({...transport,reconcile:origin=>store.reconcile(origin,transport),me,renderMessage,renderSessionInfo,detailHref,dismissJournal,pollMs})});
   const show=visible=>{visible=visible&&Boolean(current.id);shell.viewHost.hidden=visible;if(visible)controller.resume();else controller.suspend();};
   show(false);
   return {

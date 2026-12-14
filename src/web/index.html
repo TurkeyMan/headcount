@@ -315,7 +315,8 @@ import { createShell } from "/assets/shell.js";
 import { mountPanelResizer } from "/assets/panel-resizer.js";
 import { createAttentionBinding } from "/assets/attention-binding.js";
 import { installPersonalConversations } from "/assets/personal-conversations.js";
-import { installMessageWorkspace } from "/assets/message-workspace.js";
+import { installMessageWorkspace, createHomeMessageTransport } from "/assets/message-workspace.js";
+import { createDestinationStore, draftIdentity } from "/assets/message-state.js";
 import { mountMemberActivity } from "/assets/member-activity.js";
 'use strict';
 // ── helpers ──
@@ -341,9 +342,9 @@ async function api(path, body, signal) {
   if(epoch!==contextEpoch)throw new Error('Obsolete company read');
   if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
-async function tool(name, args, recoveryRoute) {
+async function tool(name, args, recoveryRoute, draftOwner) {
   if(companyBinding)return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).tool(name,args);
-  return (await sendWrite(API + 'tool/' + name, args || {}, `${name} ${writeRefs(args)}`.trim(), acceptTool, recoveryRoute)).result;
+  return (await sendWrite(API + 'tool/' + name, args || {}, `${name} ${writeRefs(args)}`.trim(), acceptTool, recoveryRoute, draftOwner)).result;
 }
 // Write journal (localStorage, shared by every company page on this origin).
 // - A write is sent only after its pending entry is stored and read back; if the journal cannot be written, or the stored
@@ -371,10 +372,11 @@ const writeRefs = args => ['ticket', 'session', 'conversation', 'slug', 'handle'
 // Definite outcomes only. A tool replies {ok:true,result} or, refused by the server, {ok:false,error} with a 4xx status.
 const acceptTool = (r, j) => j && typeof j === 'object' && typeof j.ok === 'boolean' && (j.ok ? r.ok : r.status >= 400 && r.status < 500) ? (j.ok ? 'ok' : 'refused') : 'unknown';
 const acceptRoute = (r, j) => r.ok && j !== undefined ? 'ok' : r.status >= 400 && r.status < 500 && j?.ok === false ? 'refused' : 'unknown';
-async function sendWrite(url, body, what, accept, recoveryRoute = location.hash) {
+// draftOwner (T-302): the draft identity (dm:<h>, conv:C-n) whose composers stay locked while this entry is unresolved.
+async function sendWrite(url, body, what, accept, recoveryRoute = location.hash, draftOwner) {
   const id = crypto.randomUUID();
   try {
-    journal.write(rows => [...rows, { id, page: PAGE_ID, state: 'pending', company: COMPANY, what, route: recoveryRoute, at: new Date().toISOString() }]);
+    journal.write(rows => [...rows, { id, page: PAGE_ID, state: 'pending', company: COMPANY, what, route: recoveryRoute, at: new Date().toISOString(), ...(draftOwner ? { draft: draftOwner } : {}) }]);
     if (!journal.read().some(row => row.id === id)) throw new Error('the entry did not persist');
   } catch (error) {
     renderUnknownWrites();
@@ -383,7 +385,7 @@ async function sendWrite(url, body, what, accept, recoveryRoute = location.hash)
   let settled; inFlightWrites.set(id, new Promise(ok => { settled = ok; }));
   const unknown = () => {
     journal.tryWrite(rows => rows.map(row => row.id === id ? { ...row, state: 'unknown' } : row));
-    return Object.assign(new Error(`Outcome unknown: ${what}. It was not resent; check before trying again.`),{code:'OUTCOME_UNKNOWN'});
+    return Object.assign(new Error(`Outcome unknown: ${what}. It was not resent; check before trying again.`),{code:'OUTCOME_UNKNOWN',journal:{id,href:(COMPANY ? `/c/${encodeURIComponent(COMPANY)}/` : '/') + (recoveryRoute || '')}});
   };
   try {
     let r, j;
@@ -401,6 +403,11 @@ window.addEventListener('pagehide', () => {
   if (inFlightWrites.size) journal.tryWrite(rows => rows.map(row => row.page === PAGE_ID && row.state === 'pending' ? { ...row, state: 'unknown' } : row));
 });
 window.addEventListener('beforeunload', event => { if (inFlightWrites.size) event.preventDefault(); });let companyNames = new Map(), unknownHost = null;
+/** Removes exactly this journal entry; true only when a readable journal no longer holds it. Never resends. */
+function dismissJournalEntry(id) {
+  journal.tryWrite(rows => rows.filter(other => other.id !== id));
+  try { return !journal.read().some(row => row.id === id); } catch { return false; }
+}
 function renderUnknownWrites() {
   if (!unknownHost) return;
   const now = Date.now();
@@ -410,10 +417,20 @@ function renderUnknownWrites() {
     return;
   }
   // Pending entries whose request is no longer running here (or, from another page, for a while) are unknown too.
+  // T-302: a pane composer locked on a journalled write unlocks only once that exact entry is gone (dismissed).
+  const panes = typeof ordinaryPanes === 'undefined' ? null : ordinaryPanes;
+  if (panes) {
+    const present = new Set(all.map(row => row.id));
+    for (const id of panes.store.journalled()) if (!present.has(id)) panes.store.release(id);
+    // Durable: a pane write still unresolved in the journal (also after reload or a lost acknowledgement) keeps its composer locked.
+    for (const row of all) if (row.company === COMPANY && typeof row.draft === 'string' && !(row.page === PAGE_ID && inFlightWrites.has(row.id)))
+      panes.store.lock(panes.company, row.draft, { id: row.id, href: (row.company ? `/c/${encodeURIComponent(row.company)}/` : '/') + (row.route || '') },
+        `Outcome unknown: ${row.what}. It was not resent; check before trying again.`);
+  }
   const rows = all.filter(row => row.state === 'unknown' || (row.page === PAGE_ID ? !inFlightWrites.has(row.id) : now - Date.parse(row.at) > STALE_PENDING_MS));
   unknownHost.replaceChildren(...rows.map(row => {
     const name = row.company ? companyNames.get(row.company) || row.company : 'Headcount';
-    const href = (row.company ? `/c/${encodeURIComponent(row.company)}/` : '/') + (row.route || '');
+    const href = (row.company ? `/c/${encodeURIComponent(row.company)}/` : '/') + (row.route || '');   // same href as a pane's journalled Check
     return el('div', { class: 'card err', role: 'status' },
       `Outcome unknown in ${name}: ${row.what} (${when(row.at)}). It was not resent. `,
       el('a', { href }, `Check in ${name}`), ' ',
@@ -621,12 +638,22 @@ function watchDraft(box, draw) {
 }
 /** Snapshot before reading files; a pending send owns only that snapshot, even after navigation. */
 async function postDraft(key, tray, post) {
-  const draft = chatDraft(key), text = draft.text.trim(), revision = draft.revision, items = draft.items.slice();
+  const draft = chatDraft(key), raw = draft.text, text = raw.trim(), revision = draft.revision, items = draft.items.slice();
   if (draft.sending || (!text && !items.length)) return;
+  // T-302: an unresolved pane write to this destination blocks a resend from here too, until it is checked and dismissed.
+  if (typeof unresolvedDraftWrite === 'function' && unresolvedDraftWrite(key)) {
+    draft.error = 'An earlier send to this chat has an unknown outcome. It was not resent; check it, then dismiss it before sending again.';
+    drawDrafts(); return;
+  }
   draft.sending = true; draft.error = ''; drawDrafts();
   try {
     const result = await post(text, await tray.take(items));
-    if (draft.revision === revision) { draft.text = ''; local.set('draft:' + key, ''); }
+    if (draft.revision === revision) {
+      // T-302: a message pane shares this stored key; keep text it wrote during the send.
+      const stored = local.read('draft:' + key);
+      if (stored === undefined || (stored ?? '') === raw) { draft.text = ''; local.set('draft:' + key, ''); }
+      else { draft.text = stored ?? ''; draft.revision++; }
+    }
     for (const it of items) {
       const i = draft.items.indexOf(it);
       if (i >= 0) { draft.items.splice(i, 1); URL.revokeObjectURL(it.url); }
@@ -686,6 +713,8 @@ const shell = createShell({ root: document.body, onNavigate: ({destination}) => 
   if (messageWorkspace && location.hash===destination) route(); else location.hash=destination;
 } });
 let messageWorkspace,companyBinding,managementApplication,managementOutcomeHost;
+// T-302: panes installed by the ordinary registered-company entry. Separate from the injected messageWorkspace.
+let ordinaryPanes = null;
 let companySettingsView;
 async function viewCompany() {
   if(!COMPANY||!companyNames.has(COMPANY)||companyBinding)throw Error('Company settings unavailable');
@@ -753,6 +782,7 @@ function configureCompanyManagement(options) {
   managementApplication ||= options.application || createManagementApplication({request:options.request,state:options.state});
   if(options.request&&!managementApplication.acceptsRequest(options.request))throw Error('Cannot replace the trusted credential request');
   if(options.state&&options.state!==managementApplication.state)throw Error('App-owned state must survive binding replacement');
+  if(typeof disposeOrdinaryPanes==='function')disposeOrdinaryPanes(); // T-302: management binding takes over from ordinary panes
   companyBinding?.roleCreate?.setContext(null);companyBinding?.roleCreate?.setVisible(false);
   companyBinding?.dispose();companyBinding?.projects?.dispose();companyBinding?.projectsHost?.remove();companyBinding?.projectsSidebar?.remove();
   shell.setViewAvailable('projects',false);
@@ -813,6 +843,7 @@ function configureAttentionIndex(options) {
 /** Synchronous presentation invalidation. Origin draft/outcome stores are never cleared. */
 function setInjectedContext(next) {
   if(next!=null&&(typeof next.id!=='string'||!next.id))throw new Error('Valid explicit company required');
+  if(typeof disposeOrdinaryPanes==='function')disposeOrdinaryPanes(); // T-302: injection takes over from ordinary panes
   invalidateKb();invalidateTicketFilters();
   if(typeof companySettingsView!=='undefined'){companySettingsView?.dispose();companySettingsView=null;}
   if(typeof normalProjects!=='undefined'&&normalProjects){normalProjects.view.dispose();normalProjects.host.remove();normalProjects=null;shell.setViewAvailable('projects',false);}
@@ -877,6 +908,7 @@ function configureTickets({context,api,tool,reportOutcome}) {
 }
 function configureMessageWorkspace(options) {
   if(typeof options.company?.id!=='string'||!options.company.id)throw new Error('Valid initial company required; defer installation');
+  if(typeof disposeOrdinaryPanes==='function')disposeOrdinaryPanes(); // T-302: explicit injection replaces ordinary panes
   messageWorkspace?.dispose();
   messageWorkspace = installMessageWorkspace({shell,renderMessage:renderTranscriptMessage,...options});
   return messageWorkspace;
@@ -920,6 +952,99 @@ function ensureNormalConversationIndex() {
   const hide=event=>{index.suspend();if(!event.persisted){disposed=true;index.dispose();removeEventListener('pageshow',show);removeEventListener('pagehide',hide);}};
   const show=event=>{if(event.persisted&&current()&&parts()[0]==='conversations')index.resume();};
   addEventListener('pagehide',hide);addEventListener('pageshow',show);
+}
+/**
+ * T-302: side-by-side message panes for the ordinary registered-company page (C-839). The page is bound to one
+ * registered company (COMPANY) for its whole life; switching company loads another page, so there is no in-page
+ * switch. Panes open only through the explicit "Open beside" routes (#/team/<h>/pane, #/conversations/C-n/pane);
+ * canonical member and conversation routes keep their single views. Reads use api() and writes use tool(), so every
+ * write is journalled against this company with the pane's own destination as its recovery route. Unknown or
+ * unregistered companies, the legacy page and injected/management takeover never install it.
+ */
+function ensureOrdinaryPanes() {
+  if(ordinaryPanes||messageWorkspace||!COMPANY||!companyNames.has(COMPANY)||companyBinding||injectedContext!==undefined)return null;
+  const companyId=COMPANY,epoch=contextEpoch,company=Object.freeze({id:companyId,name:companyNames.get(companyId)});
+  let disposed=false,visible=false,storage=null;
+  const current=()=>!disposed&&COMPANY===companyId&&epoch===contextEpoch&&injectedContext===undefined&&!companyBinding;
+  try{storage=localStorage;}catch{}
+  // The existing composers' company-scoped keys (localKey): a pane, the Activity composer and a side-chat share one draft.
+  const store=createDestinationStore({storage,storageKey:(owner,identity)=>{
+    if(owner.id!==companyId)throw Error('Draft belongs to another company');
+    return localKey('draft:'+identity);
+  }});
+  const transport=createHomeMessageTransport({homeCompanyId:companyId,
+    readApi(path,signal){if(!current())throw Error('Message pane company unavailable');return api(path,undefined,signal);},
+    async writeTool(name,args,origin){
+      if(!current())throw Error('Message pane company unavailable; nothing was sent');
+      if(!['conv_post','conv_open'].includes(name))throw Error('Unsupported pane action');
+      // Recovery opens the canonical view, which never depends on free pane capacity; the entry names its draft owner.
+      const result=await tool(name,args,canonicalRoute(origin.destination),draftIdentity(origin.destination));
+      // conv_open may append a warning line; the pane binds only the opened conversation.
+      return name==='conv_open'?String(result).split('\n')[0]:result;
+    }});
+  const workspace=installMessageWorkspace({shell,company,store,transport,me:S.me,renderMessage:renderTranscriptMessage,
+    detailHref:canonicalRoute,
+    dismissJournal:entry=>current()&&dismissJournalEntry(entry.id)});
+  const dispose=()=>{
+    if(disposed)return;disposed=true;
+    if(visible)workspace.setVisible(false);workspace.dispose();
+    removeEventListener('pagehide',pagehide);
+    if(ordinaryPanes===panes)ordinaryPanes=null;
+  };
+  // A page kept in the back/forward cache keeps its panes; any other unload disposes them.
+  const pagehide=event=>{if(!event.persisted)dispose();};
+  addEventListener('pagehide',pagehide);
+  const panes={store,current,company,
+    get visible(){return visible;},
+    /** Shows the panes and opens or focuses this destination. False when it cannot be opened here. */
+    open(destination){
+      if(!current())return false;
+      visible=true;
+      // At the four-pane limit open() returns null and the pane notice explains it; the panes stay shown.
+      try{return workspace.openDestination(destination,{companyId})!==false;}
+      catch{visible=false;workspace.setVisible(false);return false;}
+    },
+    hide(){if(visible){visible=false;workspace.setVisible(false);}},
+    dispose};
+  ordinaryPanes=panes;
+  renderUnknownWrites(); // restore locks for pane writes still unresolved in the journal
+  return panes;
+}
+/** The canonical single view of a pane destination: its "Open full view" link and its journalled recovery route. */
+function canonicalRoute(destination){
+  return destination.kind==='worker'?'#/team/'+encodeURIComponent(destination.id)+'/activity':'#/conversations/'+destination.id;
+}
+/** True while the journal holds an unresolved pane write owned by this draft identity on this page's company. */
+function unresolvedDraftWrite(key){
+  let rows;try{rows=journal.read();}catch{return false;} // an unreadable journal already refuses every send
+  return rows.some(row=>row.company===COMPANY&&row.draft===key&&!(row.page===PAGE_ID&&inFlightWrites.has(row.id)));
+}
+function disposeOrdinaryPanes(){const panes=typeof ordinaryPanes==='undefined'?null:ordinaryPanes;panes?.dispose();}
+/** The "Open beside" route for a pane destination. */
+function paneRoute(destination){
+  return destination.kind==='worker'?'#/team/'+encodeURIComponent(destination.id)+'/pane':'#/conversations/'+destination.id+'/pane';
+}
+/** The pane destination an "Open beside" route names, or null. */
+function paneDestination(section,id,tab){
+  if(tab!=='pane'||!id)return null;
+  if(section==='conversations'&&/^C-[1-9]\d*$/.test(id))return {kind:'conversation',id,label:id};
+  if(section==='team'){
+    const member=S.staff.find(s=>s.handle===id);
+    if(!member||member.handle===S.me)return null;
+    return {kind:'worker',id,view:'chat',label:member.display||member.name||'@'+id};
+  }
+  return null;
+}
+/** "Open beside" control for the ordinary page; absent when panes are not installed. */
+function openBesideLink(destination){
+  if(typeof ordinaryPanes==='undefined'||!ordinaryPanes)return null;
+  return el('a',{class:'open-beside',href:paneRoute(destination),title:'Open in a message pane beside the others',
+    onclick:e=>{e.preventDefault();openBeside(destination);}},'Open beside');
+}
+/** Navigates to the destination's pane route; re-routes when the URL already names it (a closed pane re-opens). */
+function openBeside(destination){
+  const target=paneRoute(destination);
+  if(location.hash===target)route();else location.hash=target;
 }
 
 shell.viewHost.append(main);
@@ -1036,11 +1161,15 @@ function parts() { return location.hash.replace(/^#\/?/, '').split('/').map(deco
 const localKey = k => 'harness:' + (COMPANY && k.startsWith('draft:') ? 'company:' + encodeURIComponent(COMPANY) + ':' : '') + k;
 const local = {
   get: k => { try { return localStorage.getItem(localKey(k)); } catch { return null; } },
+  /** Like get, but undefined when storage cannot be read (null: nothing stored). */
+  read: k => { try { return localStorage.getItem(localKey(k)); } catch { return undefined; } },
   set: (k, v) => { try { if (v) localStorage.setItem(localKey(k), v); else localStorage.removeItem(localKey(k)); } catch {} },
 };
 /** Text retains its existing localStorage convention; files and in-flight state stay page-local. */
 function keepDraft(box, key) {
   const draft = chatDraft(key);
+  // T-302: adopt text a message pane stored under this key since the draft was cached.
+  if (typeof ordinaryPanes !== 'undefined' && ordinaryPanes && !draft.sending) { const stored = local.read('draft:' + key); if (stored !== undefined && (stored ?? '') !== draft.text) { draft.text = stored ?? ''; draft.revision++; } }
   watchDraft(box, () => { box.value = draft.text; box.disabled = draft.sending; });
   box.addEventListener('input', () => {
     draft.text = box.value; draft.revision++; local.set('draft:' + key, draft.text);
@@ -1487,6 +1616,8 @@ function openMenu(p, btn) {
     el('div', { class: 'head' }, `@${p.handle} · retired`), del, note)
   : el('div', { class: 'menu', role: 'menu', onclick: e => e.stopPropagation() },
     el('div', { class: 'head' }, `@${p.handle} · ${STATE_LABEL[p.state] || p.state}`),
+    // T-302: opens or focuses this person's message pane beside the others, without leaving the People list.
+    typeof ordinaryPanes !== 'undefined' && ordinaryPanes && p.handle !== S.me ? item('Open beside', 'Chat with them in a pane next to your other open chats', e => { e.stopPropagation(); closeMenu(); openBeside({ kind: 'worker', id: p.handle }); }) : null,
     item('Rename', 'Change the display name; keep the same @handle', () => openRename(p)),
     paused ? [item('Resume', 'Carries on where they left off; what queued while paused is delivered', run({ paused: false })),
               p.state === 'pausing' ? item('Stop the turn now', 'Cut the turn in progress short instead of letting it finish', run({ paused: true, now: true })) : null]
@@ -1654,6 +1785,8 @@ async function route() {
   invalidateKb();invalidateTicketFilters();
   const kbRenderEpoch=kbEpoch;
   if(injectedContext===null)return;
+  // T-302: install once the registry and state (S.me) are known; the guard refuses legacy, unknown and injected pages.
+  if(typeof ensureOrdinaryPanes==='function'&&S.me)ensureOrdinaryPanes();
   if (modelDialog && location.hash !== modelDialogHash) modelDialog.close();
   let [nextSection,nextHandle,nextTab]=parts();
   const nextMember=S.staff.find(s=>s.handle===nextHandle);
@@ -1685,6 +1818,17 @@ async function route() {
     attentionIndex.suspend();
   }
   try {
+    // T-302: explicit "Open beside" routes show the ordinary panes; every other route hides them (drafts kept).
+    const panes=typeof ordinaryPanes==='undefined'?null:ordinaryPanes;
+    if(tab==='pane'&&(section==='team'||section==='conversations')){
+      const target=panes?paneDestination(section,id,tab):null;
+      if(target&&section==='conversations'){ensureNormalConversationIndex();personalConversationIndex?.setSelected(id);}
+      if(target&&panes.open(target))return;
+      panes?.hide();
+      // Not openable here (legacy page, unknown member, yourself): the canonical view instead.
+      location.replace(section==='team'?(id?`#/team/${encodeURIComponent(id)}/activity`:'#/team'):(id?`#/conversations/${id}`:'#/conversations'));return;
+    }
+    panes?.hide();
     if(section==='create-role'){
       if(!companyBinding?.roleCreate||!companyBinding.createRoleHint)throw Error('Role creation unavailable');
       shell.setSidebar('roles',el('div',{class:'list'},el('a',{href:'#/roles'},'All roles')));
@@ -1945,7 +2089,8 @@ async function viewStaff(handle, tab) {
   const top = el('div', { class: 'top' }, el('h1', { title: d.name !== d.display ? d.name : null }, linkify(d.display || d.name)),
     el('div', { class: 'meta' }, '@' + d.handle + ' · ' + (d.positions.map(p => p.title).join(', ') || 'no seat') + ' · ',
       el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('button', { class: 'pill model-action', disabled: !d.active, onclick: () => openModelDialog(d), title: d.active ? 'Change the model for this live session' : 'No live session. Change next-session defaults in Settings.' }, d.active && (d.active.started || d.active.model) ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`, d.active ? ' ▾' : '') : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
-    el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label))));
+    el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label)),
+      typeof openBesideLink === 'function' && handle !== S.me ? openBesideLink({ kind: 'worker', id: handle }) : null));
   const body = el('div', { class: 'body' });
   const isCurrent = () => {
     const [section,member,mode]=parts();
@@ -2159,6 +2304,7 @@ async function viewConversations(id) {
     detail.append(el('div', { class: 'bar', style: 'flex-wrap:wrap' }, el('div', { style: 'flex:1;min-width:240px' }, el('strong', {}, linkify(c.title)), ' ', c.kind === 'chat' ? null : el('span', { class: 'pill' }, c.kind), el('span', { class: 'pill' }, c.status), ' ', spendChip(c.spend, 'conversation'),
         el('div', { class: 'muted' }, linkify(c.members.join(' ')), c.tags.length ? ' · #' + c.tags.join(' #') : '', c.about.length ? [' · about ', linkify(c.about.join('; '))] : ''),
         c.agenda ? el('div', {}, el('span', { class: 'muted' }, 'Agenda: '), linkify(c.agenda)) : null, c.summary ? el('div', {}, el('span', { class: 'muted' }, 'Outcome: '), linkify(c.summary)) : null),
+      typeof openBesideLink === 'function' ? openBesideLink({ kind: 'conversation', id }) : null,
       el('button', { onclick: async () => { const who = prompt('Handles to invite (comma separated)'); if (who) { await tool('conv_invite', { conversation: id, members: list(who) }).catch(e => alert(e.message)); route(); } } }, 'Invite'),
       el('button', { onclick: async () => { const t = prompt('Tags (comma separated)', c.tags.join(', ')); if (t != null) { await tool('conv_edit', { conversation: id, tags: list(t) }).catch(e => alert(e.message)); route(); } } }, 'Tags'),
       el('button', { onclick: async () => { const s = prompt('Outcome: what was decided and what follows?'); if (s) { await tool('conv_conclude', { conversation: id, summary: s }).catch(e => alert(e.message)); route(); } } }, 'Conclude')),
