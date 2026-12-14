@@ -2279,57 +2279,67 @@ export class Harness {
       if (who.id === me.id) fail('You cannot retire yourself. Use session_end, or ask your manager.');
       if (me.kind !== 'human' && !this.managersOf(who).some(m => m.id === me.id)) fail(`Only a human or @${who.handle}'s manager can retire them.`);
       if (who.admin_retired_at) return { retired: '@' + who.handle, closed_session: null, already_retired: true };
-      const standing = this.seatsOf(who.id).find(p => p.kind !== 'worker');
-      if (standing) fail(`@${who.handle} holds the standing role ${standing.slug}. End that seat first; Retire is for temporary workers.`);
-
-      const ticket = this.db.get<{ id: number; how: string }>(`SELECT t.id, CASE WHEN t.assignee_id=? THEN 'assigned to' WHEN t.owner_id=? THEN 'the owner of'
-          ELSE 'the reviewer on' END how FROM tickets t WHERE t.status NOT IN ('done','cancelled')
-          AND (t.assignee_id=? OR t.owner_id=? OR EXISTS (SELECT 1 FROM items i
-            WHERE i.owner_type='ticket' AND i.owner_id=t.id AND i.reviewer_id=? AND i.state='open')) ORDER BY t.id`,
-        who.id, who.id, who.id, who.id, who.id);
-      if (ticket) fail(`@${who.handle} is ${ticket.how} open ticket T-${ticket.id}. Reassign it or close it before retiring them.`);
-      const request = this.db.get<{ id: number }>("SELECT id FROM requests WHERE status='open' AND (asker_id=? OR to_id=?) ORDER BY id", who.id, who.id);
-      if (request) fail(`@${who.handle} has open request D-${request.id}. Answer or withdraw it before retiring them.`);
-      const project = this.db.get<{ slug: string }>('SELECT slug FROM projects WHERE lead_id=?', who.id);
-      if (project) fail(`@${who.handle} leads project P:${project.slug}. Give it a new lead before retiring them.`);
-      // The full management graph (explicit manager_id, else occupants of the positions above): retiring them would orphan the report.
-      const report = this.reportsOf(who)[0];
-      if (report) fail(`@${report.handle} reports to @${who.handle}. Give them another manager${report.manager_id ? '' : ' or reporting line'} before retiring @${who.handle}.`);
-
-      const sessions = this.db.all<Session>("SELECT * FROM sessions WHERE staff_id=? AND status IN ('idle','queued','running')", who.id);
-      for (const session of sessions) {
-        if (session.status === 'running') fail(`@${who.handle} is working in S-${session.id}. Wait for the turn to finish, or pause them, then retire.`);
-        const change = this.switchState(session);
-        if (session.status !== 'idle' || session.prompt !== null || session.active_prompt !== null || session.prompt_convs !== '[]' ||
-            session.end_requested || session.pause_now || change.pending || change.handover || (change.live_handover && !change.live_handover.failure && !change.live_handover.completed_at) || change.seed)
-          fail(`S-${session.id} has a queued turn for @${who.handle}. Let it run, then retire them.`);
-      }
-      if (this.db.get('SELECT 1 FROM notices WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NOT NULL', who.id))
-        fail(`A delivery to @${who.handle} is in progress. Try again once it has been delivered.`);
-      // Anything that would wake them is input someone expects them to act on: let it be delivered (or handled) first.
-      if (this.db.get(`SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.delivered_at IS NULL
-          AND e.type<>? AND NOT ${awarenessNoticeSql(QUIET_TYPES)}`, who.id, BROADCAST_TYPE))
-        fail(who.status === 'paused' ? `@${who.handle} is paused with notices waiting for them. Resume them so the notices are delivered, then retire.`
-          : `@${who.handle} has notices waiting to be delivered. Try again once they have been delivered.`);
-
-      const at = now();
-      for (const session of sessions) {
-        this.db.run('UPDATE sessions SET keep_home=1 WHERE id=?', session.id);
-        this.closeSession(session.id, undefined, by);
-      }
-      this.retire(who.id);
-      this.db.run('UPDATE staff SET admin_retired_at=? WHERE id=?', at, who.id);
-      // T-221 never silently acknowledges: undelivered awareness notices would otherwise wait forever for someone who cannot return.
-      this.db.run('UPDATE notices SET delivered_at=?, read_at=COALESCE(read_at,?), broadcast_pending=0 WHERE staff_id=? AND delivered_at IS NULL', at, at, who.id);
-      this.db.run('DELETE FROM subscriptions WHERE staff_id=?', who.id);
-      this.emit({ type: 'staff.retired', entity: ['staff', who.id], actor: by, notify: this.managersOf(who).map(m => m.id),
-        summary: `@${me.handle} retired @${who.handle}${sessions.length ? ` and closed S-${sessions[0].id}` : ''}. They will not be revived automatically.` });
-      return { retired: '@' + who.handle, closed_session: sessions.length ? `S-${sessions[0].id}` : null };
+      return this.retireChecked(me, who, 'retire');
     });
   }
 
   /**
-   * Delete a retired worker's records (T-237, Manu's D-118; contract C-743 #6451 and C-754). A full purge:
+   * The body of retireWorker after its authorization: every guard, then the retirement. Must run inside a transaction.
+   * T-275: Delete calls this too, so deleting a worker who is not yet retired is one step with the same guards; act names
+   * the action in each refusal.
+   */
+  private retireChecked(me: Staff, who: Staff, act: 'retire' | 'delete'): { retired: string; closed_session: string | null } {
+    const by = me.id, Act = act === 'retire' ? 'Retire' : 'Delete', ing = act === 'retire' ? 'retiring' : 'deleting';
+    const standing = this.seatsOf(who.id).find(p => p.kind !== 'worker');
+    if (standing) fail(`@${who.handle} holds the standing role ${standing.slug}. End that seat first; ${Act} is for temporary workers.`);
+
+    const ticket = this.db.get<{ id: number; how: string }>(`SELECT t.id, CASE WHEN t.assignee_id=? THEN 'assigned to' WHEN t.owner_id=? THEN 'the owner of'
+        ELSE 'the reviewer on' END how FROM tickets t WHERE t.status NOT IN ('done','cancelled')
+        AND (t.assignee_id=? OR t.owner_id=? OR EXISTS (SELECT 1 FROM items i
+          WHERE i.owner_type='ticket' AND i.owner_id=t.id AND i.reviewer_id=? AND i.state='open')) ORDER BY t.id`,
+      who.id, who.id, who.id, who.id, who.id);
+    if (ticket) fail(`@${who.handle} is ${ticket.how} open ticket T-${ticket.id}. Reassign it or close it before ${ing} them.`);
+    const request = this.db.get<{ id: number }>("SELECT id FROM requests WHERE status='open' AND (asker_id=? OR to_id=?) ORDER BY id", who.id, who.id);
+    if (request) fail(`@${who.handle} has open request D-${request.id}. Answer or withdraw it before ${ing} them.`);
+    const project = this.db.get<{ slug: string }>('SELECT slug FROM projects WHERE lead_id=?', who.id);
+    if (project) fail(`@${who.handle} leads project P:${project.slug}. Give it a new lead before ${ing} them.`);
+    // The full management graph (explicit manager_id, else occupants of the positions above): retiring them would orphan the report.
+    const report = this.reportsOf(who)[0];
+    if (report) fail(`@${report.handle} reports to @${who.handle}. Give them another manager${report.manager_id ? '' : ' or reporting line'} before ${ing} @${who.handle}.`);
+
+    const sessions = this.db.all<Session>("SELECT * FROM sessions WHERE staff_id=? AND status IN ('idle','queued','running')", who.id);
+    for (const session of sessions) {
+      if (session.status === 'running') fail(`@${who.handle} is working in S-${session.id}. Wait for the turn to finish, or pause them, then ${act}.`);
+      const change = this.switchState(session);
+      if (session.status !== 'idle' || session.prompt !== null || session.active_prompt !== null || session.prompt_convs !== '[]' ||
+          session.end_requested || session.pause_now || change.pending || change.handover || (change.live_handover && !change.live_handover.failure && !change.live_handover.completed_at) || change.seed)
+        fail(`S-${session.id} has a queued turn for @${who.handle}. Let it run, then ${act} them.`);
+    }
+    if (this.db.get('SELECT 1 FROM notices WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NOT NULL', who.id))
+      fail(`A delivery to @${who.handle} is in progress. Try again once it has been delivered.`);
+    // Anything that would wake them is input someone expects them to act on: let it be delivered (or handled) first.
+    if (this.db.get(`SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.delivered_at IS NULL
+        AND e.type<>? AND NOT ${awarenessNoticeSql(QUIET_TYPES)}`, who.id, BROADCAST_TYPE))
+      fail(who.status === 'paused' ? `@${who.handle} is paused with notices waiting for them. Resume them so the notices are delivered, then ${act}.`
+        : `@${who.handle} has notices waiting to be delivered. Try again once they have been delivered.`);
+
+    const at = now();
+    for (const session of sessions) {
+      this.db.run('UPDATE sessions SET keep_home=1 WHERE id=?', session.id);
+      this.closeSession(session.id, undefined, by);
+    }
+    this.retire(who.id);
+    this.db.run('UPDATE staff SET admin_retired_at=? WHERE id=?', at, who.id);
+    // T-221 never silently acknowledges: undelivered awareness notices would otherwise wait forever for someone who cannot return.
+    this.db.run('UPDATE notices SET delivered_at=?, read_at=COALESCE(read_at,?), broadcast_pending=0 WHERE staff_id=? AND delivered_at IS NULL', at, at, who.id);
+    this.db.run('DELETE FROM subscriptions WHERE staff_id=?', who.id);
+    this.emit({ type: 'staff.retired', entity: ['staff', who.id], actor: by, notify: this.managersOf(who).map(m => m.id),
+      summary: `@${me.handle} retired @${who.handle}${sessions.length ? ` and closed S-${sessions[0].id}` : ''}. They will not be revived automatically.` });
+    return { retired: '@' + who.handle, closed_session: sessions.length ? `S-${sessions[0].id}` : null };
+  }
+
+  /**
+   * Delete a worker and their records (T-237, Manu's D-118; contract C-743 #6451 and C-754). A full purge:
    * - Removed: their sessions with transcripts (harness record, host log, runtime-native files), homes, seats, notices,
    *   subscriptions, personal side-context, rest notes, expertise, and session.input events (text typed into their session).
    * - Kept and re-attributed: everything others rely on (messages, tickets, items, reviews, landings, ledger cost, command
@@ -2338,18 +2348,21 @@ export class Harness {
    *   keeps distinct actors distinct (a closed landing never reads as self-reviewed). Their session-linked rows move to one
    *   stub session of the tombstone, so cost rollups and foreign keys stay intact.
    * - The old handle is reserved for good. Stored text that mentions it (message bodies, summaries, titles) is not rewritten.
-   * Only a human may delete, only an administratively retired agent (staff_retire), with the handle typed as confirmation.
+   * Only a human may delete, and only an agent. T-275: one step. A worker not yet retired from the menu is retired first, in the
+   * same transaction and with every guard of staff_retire (working, queued turn, delivery in flight, open work, reports, standing
+   * role); a refusal from either step writes nothing. No typed confirmation.
    * Refused, before any write, while they hold open work, a pending landing or review round, or any live session.
    * One serialized transaction; files are removed after it commits, and anything that could not be removed is reported.
    */
-  deleteWorker(by: number, handle: string, confirm: string) {
+  deleteWorker(by: number, handle: string) {
     const records = recordsFor(this.context);
     const plan = this.db.tx(() => {
       const me = this.staff(by), who = this.staff(handle);
       if (me.kind !== 'human') fail('Only a human can delete a worker.');
       if (who.kind !== 'agent') fail(`@${who.handle} is a human; only agents can be deleted.`);
-      if (!who.admin_retired_at || who.status !== 'retired') fail(`Retire @${who.handle} first. Only a worker retired from the menu (staff_retire) can be deleted.`);
-      if (confirm.trim().replace(/^@/, '').toLowerCase() !== who.handle) fail(`To confirm, type the handle exactly: ${who.handle}`);
+      if (who.id === me.id) fail('You cannot delete yourself.');
+      const retiredNow = !who.admin_retired_at || who.status !== 'retired';
+      if (retiredNow) this.retireChecked(me, who, 'delete');
 
       const blocked = (sql: string, ...args: (string | number)[]) => this.db.get<{ ref: string }>(sql, ...args)?.ref;
       const id = who.id;
@@ -2438,9 +2451,9 @@ export class Harness {
         tombstone, DELETED_WORKER_NAME, at, id);
       // Quiet audit: who did it and how much went, no content (C-754 #6501).
       this.emit({ type: 'staff.deleted', entity: ['staff', id], actor: by,
-        summary: `@${me.handle} deleted the records of retired worker @${who.handle} (now @${tombstone}): ${ids.length} session${ids.length === 1 ? '' : 's'} and their transcripts.`,
+        summary: `@${me.handle} ${retiredNow ? 'retired and deleted' : 'deleted the records of retired'} worker @${who.handle} (now @${tombstone}): ${ids.length} session${ids.length === 1 ? '' : 's'} and their transcripts.`,
         payload: { ...removed, stub_session: stub } });
-      return { id, handle: who.handle, tombstone, stub, sessions, native, removed };
+      return { id, handle: who.handle, tombstone, stub, sessions, native, removed, retiredNow };
     });
 
     // After commit: files cannot roll back, so a failure here is reported, never undone. Homes only inside the homes folder.
@@ -2462,7 +2475,7 @@ export class Harness {
       this.emit({ type: 'staff.delete_incomplete', entity: ['staff', plan.id], actor: by,
         summary: `Deleting the records of @${plan.handle} left ${failed.length} file${failed.length === 1 ? '' : 's'} in place and ${unresolved.length} native transcript${unresolved.length === 1 ? '' : 's'} unresolved. Remove them by hand after checking each path; deleting again is not possible.`,
         payload: { files_failed: failed, native_unresolved: unresolved } });
-    return { deleted: '@' + plan.handle, now_shown_as: DELETED_WORKER_NAME, tombstone: '@' + plan.tombstone, sessions_deleted: plan.sessions.length,
+    return { deleted: '@' + plan.handle, ...(plan.retiredNow ? { retired_first: true } : {}), now_shown_as: DELETED_WORKER_NAME, tombstone: '@' + plan.tombstone, sessions_deleted: plan.sessions.length,
       stub_session: plan.stub ? `S-${plan.stub}` : null, removed: plan.removed, files_removed: files,
       ...(failed.length ? { files_failed: failed } : {}), ...(unresolved.length ? { native_unresolved: unresolved } : {}),
       ...(failed.length || unresolved.length ? { recovery: 'The records are deleted; deleting again is not possible. Check each listed path and remove it by hand if it belongs to this worker (a link: remove the link itself, never its target). The list is kept in the staff.delete_incomplete event.' } : {}) };

@@ -1437,9 +1437,10 @@ function openMenu(p, btn) {
   const unavailable = (button, off, cls) => { button.className = cls; button.disabled = off; button.dataset.unavailable = off ? '1' : ''; return button; };
   const paused = p.status === 'paused', busy = p.state === 'working' || p.state === 'pausing';
   const worker = (p.positions || []).every(x => x.kind === 'worker');   // standing roles end through their seats, not Retire
-  // T-237: a worker retired from this menu keeps one action, Delete; it is last for everyone else and needs Retire first.
-  const del = unavailable(item('Delete…', p.admin_retired ? 'Removes their sessions and records for good; cannot be undone' : 'Available once they are retired',
-    () => openDelete(p)), !p.admin_retired, 'danger');
+  // T-237: a worker retired from this menu keeps one action, Delete; it is last for everyone else. T-275: Delete retires and deletes
+  // in one step, so it needs no Retire first; like Retire it waits for a turn in progress (the server re-checks every guard).
+  const del = unavailable(item('Delete…', !p.admin_retired && busy ? 'Available once the turn in progress finishes' : 'Removes them, their sessions and records for good; cannot be undone',
+    () => openDelete(p)), !p.admin_retired && busy, 'danger');
   const menu = p.admin_retired ? el('div', { class: 'menu', role: 'menu', onclick: e => e.stopPropagation() },
     el('div', { class: 'head' }, `@${p.handle} · retired`), del, note)
   : el('div', { class: 'menu', role: 'menu', onclick: e => e.stopPropagation() },
@@ -1555,21 +1556,20 @@ function openRetire(p) {
 }
 
 /**
- * T-237 / D-118: delete a retired worker's records (staff_delete). The person types the handle; Delete stays disabled until it
- * matches, and the server checks it again with every other guard. Cancel has focus.
+ * T-237 / D-118: delete a worker and their records (staff_delete). T-275: one step and one click-through: a worker not yet retired
+ * is retired in the same action, and there is no typed confirmation. The server checks every guard and explains a refusal here.
+ * Cancel has focus.
  */
 function openDelete(p) {
   const who = p.display || p.name || p.handle;
-  const typed = el('input', { id: 'delete-confirm', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'delete-hint' });
-  let check = () => {};
-  const dialog = menuDialog(p, { cls: 'delete', title: `Delete ${who}?`, submit: 'Delete for good', danger: true, busy: on => { typed.readOnly = on; if (!on) check(); },
-    body: [el('p', {}, `This removes @${p.handle}'s records and cannot be undone.`),
-      el('ul', {}, el('li', {}, 'Deleted: their sessions and transcripts, session folders, seats, notices, subscriptions and notes.'),
+  menuDialog(p, { cls: 'delete', title: `Delete ${who}?`, submit: 'Delete for good', danger: true,
+    body: [el('p', {}, `This removes @${p.handle} and their records, and cannot be undone.`),
+      el('ul', {}, p.admin_retired ? null : el('li', {}, 'They are retired first. This is refused while they are working or have open tickets, review checks, decisions or undelivered notices; reassign or finish those first.'),
+        el('li', {}, 'Deleted: their sessions and transcripts, session folders, seats, notices, subscriptions and notes.'),
         el('li', {}, 'Kept: their messages, tickets, reviews, landings and cost, shown as "Deleted worker".'),
-        el('li', {}, `@${p.handle} is never given to anyone else. Text that mentions it is not changed.`)),
-      el('label', { for: 'delete-confirm', id: 'delete-hint' }, `Type ${p.handle} to confirm`), typed],
+        el('li', {}, `@${p.handle} is never given to anyone else. Text that mentions it is not changed.`))],
     onSubmit: async () => {
-      const r = await tool('staff_delete', { handle: p.handle, confirm: typed.value });
+      const r = await tool('staff_delete', { handle: p.handle });
       const failed = r?.files_failed || [], unresolved = r?.native_unresolved || [];
       if (!failed.length && !unresolved.length) return null;
       // The records are gone and the worker cannot be selected again, so this report is the operator's one view of what is left.
@@ -1580,9 +1580,6 @@ function openDelete(p) {
         unresolved.length ? [el('p', {}, el('b', {}, 'Not located, so left alone')), el('ul', { class: 'delete-left' }, unresolved.map(f => el('li', {}, f)))] : null,
         el('p', {}, 'Check each path, then remove it by hand if it belongs to this worker. Look out for links to shared folders such as node_modules: remove a link itself (rmdir without /s), never what it points at. This list is also kept in the events feed as staff.delete_incomplete.')] };
     } });
-  const go = dialog.querySelector('button[type=submit]');
-  check = () => { go.disabled = typed.value.trim().replace(/^@/, '').toLowerCase() !== p.handle; };
-  typed.addEventListener('input', check); check();
 }
 document.addEventListener('click', () => { if (menuFor) closeMenu(); });
 // T-289: Escape dismisses only the innermost open People layer. The row menu or wait popover takes it first (capture phase)

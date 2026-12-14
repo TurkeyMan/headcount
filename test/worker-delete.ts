@@ -1,4 +1,4 @@
-// T-237 / D-118: deleting a retired worker's records (staff_delete). Disposable home only; no runtime runs.
+// T-237 / D-118: deleting a worker's records (staff_delete); T-275: one step, retiring first when needed, no typed confirmation. Disposable home only; no runtime runs.
 import assert from 'node:assert/strict';
 import { existsSync, lstatSync, mkdirSync, readFileSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -23,7 +23,7 @@ const records = recordsFor(h.context);
 let step = 0;
 const ok = (what: string) => console.log(`ok ${++step} - ${what}`);
 const call = (by: string, tool: string, args: Record<string, unknown>) => callTool({ h, staffId: h.staff(by).id }, tool, args);
-const del = (by: string, handle: string, confirm = handle) => JSON.parse(call(by, 'staff_delete', { handle, confirm }) as string);
+const del = (by: string, handle: string, extra: Record<string, unknown> = {}) => JSON.parse(call(by, 'staff_delete', { handle, ...extra }) as string);
 
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
 h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'manager' });
@@ -143,13 +143,24 @@ const snapshot = () => JSON.stringify(['staff', 'sessions', 'ledger', 'notices',
   .map(t => h.db.all(`SELECT * FROM ${t} ORDER BY rowid`)));
 const files = () => JSON.stringify([readdirSync(h.context.homesDir).sort(), readdirSync(h.context.recordsDir).sort(), readdirSync(h.context.logsDir).sort()]);
 const refuse = (fn: () => unknown, re: RegExp) => { const db = snapshot(), fs = files(); assert.throws(fn, re); assert.equal(snapshot(), db); assert.equal(files(), fs); };
-refuse(() => del('manu', w1.handle), /Retire @coder-t1 first/);
+// T-275: an active worker is retired in the same step, so every staff_retire guard refuses first, phrased for delete, writing nothing
+refuse(() => del('manu', w1.handle), /@coder-t1 has notices waiting to be delivered/);
 h.takeNotices(w1.id); h.takeNotices(w2.id);   // delivered, as T-236's retire requires
-call('manu', 'staff_retire', { handle: w1.handle });
-call('manu', 'staff_retire', { handle: w2.handle });
+refuse(() => del('morgan', w2.handle), /Only a human/);   // their manager may retire them, but deleting stays human-only
+const tOpen = h.createTicket({ by: manu, title: 'Active worker still on it' });
+h.db.run('UPDATE tickets SET assignee_id=? WHERE id=?', w2.id, tOpen);
+refuse(() => del('manu', w2.handle), new RegExp(`assigned to open ticket T-${tOpen}. Reassign it or close it before deleting them`));
+h.db.run("UPDATE tickets SET status='cancelled' WHERE id=?", tOpen);
+h.db.run("UPDATE sessions SET status='running' WHERE id=?", s3.id);
+refuse(() => del('manu', w2.handle), new RegExp(`working in S-${s3.id}. Wait for the turn to finish, or pause them, then delete`));
+h.db.run("UPDATE sessions SET status='idle', prompt=NULL, active_prompt=NULL, prompt_convs='[]' WHERE id=?", s3.id);   // idle: one-step delete closes it
+h.db.run("UPDATE sessions SET prompt='queued work' WHERE id=?", s3.id);
+refuse(() => del('manu', w2.handle), new RegExp(`S-${s3.id} has a queued turn for @coder-t1-2. Let it run, then delete them`));
+h.db.run('UPDATE sessions SET prompt=NULL WHERE id=?', s3.id);
+assert.equal(h.staff(w2.id).admin_retired_at, null, 'refusals left w2 active');
+call('manu', 'staff_retire', { handle: w1.handle });   // w1 takes the T-237 path: already retired from the menu
 refuse(() => del('morgan', w1.handle), /Only a human/);
 refuse(() => del('manu', 'manu'), /only agents/);
-refuse(() => del('manu', w1.handle, 'coder-t'), /type the handle exactly: coder-t1/);
 // open work blocks: an open ticket, a pending review round, a landing in flight, an unfinished session
 const t2 = h.createTicket({ by: manu, title: 'Still open' });
 h.db.run('UPDATE tickets SET assignee_id=? WHERE id=?', w1.id, t2);
@@ -166,15 +177,19 @@ h.db.run("UPDATE sessions SET status='idle' WHERE id=?", s2.id);
 refuse(() => del('manu', w1.handle), new RegExp(`S-${s2.id} of @coder-t1 has not finished`));
 h.db.run("UPDATE sessions SET status='done' WHERE id=?", s2.id);
 assert.equal(secondaryAllows('POST /api/tool/:name', 'staff_delete', { handle: 'x', confirm: 'x' }), false, 'runtime class: refused on secondary companies');
-ok('guards: not retired, not human caller, human target, bad confirmation, open ticket, pending review round, landing in flight, live session; none write anything');
+ok('guards: active worker (undelivered notices, open ticket, working, queued turn: the retire guards, phrased for delete), not human caller, human target, open ticket, pending review round, landing in flight, live session; none write anything');
 
 // ── the purge ──
 // T-222's start banner can name the account; it must not survive on the tombstone.
 h.recordStartFailure(w1.id, 'Account "profile" is rate limited');
 const pre = h.staff(w1.id);
 assert.equal(pre.start_error, 'Account "profile" is rate limited'); assert.ok(pre.start_error_at, 'precondition: a start failure is recorded');
-const r1 =del('manu', w1.handle, '@coder-t1');
-const r2 = del('manu', w2.handle);
+const r1 = del('manu', w1.handle, { confirm: 'ignored' });   // a legacy confirm argument is ignored, not checked
+const r2 = del('manu', w2.handle);   // T-275: active, idle worker; retired and deleted in one call
+assert.equal(r1.retired_first, undefined); assert.equal(r2.retired_first, true);
+assert.ok(h.db.get("SELECT 1 FROM events WHERE type='staff.retired' AND entity_id=?", w2.id), 'the retirement is recorded');
+assert.match(h.db.get<any>("SELECT summary FROM events WHERE type='staff.deleted' AND entity_id=?", w2.id)!.summary, /@manu retired and deleted worker @coder-t1-2/);
+ok('one step: an active idle worker is retired (idle session closed) and deleted by one staff_delete; no typed confirmation');
 const tomb1 = h.staff(w1.id), tomb2 = h.staff(w2.id);
 assert.equal(r1.tombstone, `@deleted-worker-${w1.id}`);
 assert.equal(tomb1.handle, `deleted-worker-${w1.id}`); assert.equal(tomb1.name, 'Deleted worker');

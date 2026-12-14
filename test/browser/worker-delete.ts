@@ -1,5 +1,6 @@
 // T-237: the worker menu's Delete in a real browser, on a disposable fixture. Covers the clean path and a partial purge whose
 // leftovers must stay on screen (the worker is gone afterwards, so the dialog is the operator's one view of them).
+// T-275: Delete is one step (an active idle worker is retired and deleted together) and a plain click-through, no typed handle.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +19,11 @@ h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
 h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'manager' });
 h.hire({ handle: 'manu', kind: 'human', position: 'manager' });
 const manu = h.staff('manu').id;
-h.hire({ handle: 'busy-coder', name: 'Busy coder', kind: 'agent', position: 'coder', manager: 'manu' });
+const busy = h.hire({ handle: 'busy-coder', name: 'Busy coder', kind: 'agent', position: 'coder', manager: 'manu' });
+h.hire({ handle: 'idle-coder', name: 'Idle coder', kind: 'agent', position: 'coder', manager: 'manu' });
+const blocked = h.hire({ handle: 'blocked-coder', name: 'Blocked coder', kind: 'agent', position: 'coder', manager: 'manu' });
+const openTicket = h.createTicket({ by: manu, title: 'Still with blocked-coder' });
+h.db.run('UPDATE tickets SET assignee_id=? WHERE id=?', blocked.id, openTicket);   // direct: assignment would queue a session
 const clean = h.hire({ handle: 'old-coder', name: 'Old coder', kind: 'agent', position: 'coder', manager: 'manu' });
 const messy = h.hire({ handle: 'messy-coder', name: 'Messy coder', kind: 'agent', position: 'coder', manager: 'manu' });
 const conv = h.openConversation({ by: manu, members: ['old-coder'], message: 'Hi @old-coder' });
@@ -32,6 +37,9 @@ const at = new Date().toISOString();
 h.db.run(`INSERT INTO sessions (staff_id,status,home_dir,created_at,updated_at,ended_at) VALUES (?,?,?,?,?,?)`,
   messy.id, 'done', join(h.context.homesDir, 'linked', 'S-9-messy-coder'), at, at, at);
 for (const w of [clean, messy]) { h.takeNotices(w.id); h.retireWorker(manu, w.handle); }
+const idleAt = new Date().toISOString();
+h.db.run(`INSERT INTO sessions (staff_id,status,created_at,updated_at) VALUES (?,?,?,?)`, busy.id, 'running', idleAt, idleAt);   // a turn in progress
+for (const handle of ['idle-coder', 'blocked-coder']) h.takeNotices(h.staff(handle).id);
 
 let web!: ReturnType<typeof startWeb>;
 await new Promise<void>(onListening => { web = startWeb(h, { me: 'manu', port: 0, onListening }); });
@@ -48,38 +56,63 @@ try {
     return (await page.locator('.menu button').allInnerTexts()).map(t => t.split('\n')[0]);
   };
 
-  // an active worker: Delete is last, after Retire, and unavailable; the danger items keep the menu's own background
+  // a working worker: Delete is last, after Retire, and waits for the turn like Retire; the danger items keep the menu's own background
   const items = await menuOf('busy-coder');
   assert.deepEqual(items.slice(-2), ['Retire…', 'Delete…']);
   const del = page.locator('.menu button', { hasText: 'Delete…' });
   assert.equal(await del.isDisabled(), true);
+  assert.match(await del.innerText(), /Available once the turn in progress finishes/);
   assert.equal(await del.evaluate(b => getComputedStyle(b).backgroundColor), 'rgba(0, 0, 0, 0)', 'menu item is not a filled button');
   await page.keyboard.press('Escape');
-  pass('active worker: Delete… last after Retire…, unavailable, readable');
+  pass('working worker: Delete… last after Retire…, unavailable until the turn finishes, readable');
 
-  // a retired worker: menu holds only Delete; typing gates the button; a clean purge closes the dialog
-  await page.locator('details.finished summary').click();
-  assert.deepEqual(await menuOf('old-coder'), ['Delete…']);
+  // T-275 one step: an active idle worker, no Retire first and no typed handle; one click deletes them
+  assert.deepEqual((await menuOf('idle-coder')).slice(-2), ['Retire…', 'Delete…']);
   await page.locator('.menu button', { hasText: 'Delete…' }).click();
   let dialog = page.locator('dialog.menu-dialog.delete');
   await dialog.waitFor();
-  const go = dialog.locator('button[type=submit]');
-  assert.equal(await go.isDisabled(), true);
+  assert.equal(await dialog.locator('input').count(), 0, 'nothing to type');
+  assert.match(await dialog.innerText(), /They are retired first/);
   assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Cancel', 'Cancel has focus');
-  await dialog.locator('#delete-confirm').fill('old-code');
-  assert.equal(await go.isDisabled(), true, 'a near miss does not enable it');
-  await dialog.locator('#delete-confirm').fill('old-coder');
+  let go = dialog.locator('button[type=submit]');
   assert.equal(await go.isDisabled(), false);
   await go.click();
   await dialog.waitFor({ state: 'detached' });
+  assert.equal(await page.locator('.person[data-handle="idle-coder"]').count(), 0);
+  assert.ok(h.db.get("SELECT 1 FROM staff WHERE handle LIKE 'deleted-worker-%' AND name='Deleted worker'"), 'deleted in the database');
+  pass('active idle worker: one click-through retires and deletes; row removed');
+
+  // a refusal: an active worker still on an open ticket; the dialog says what to resolve and nothing changes
+  await menuOf('blocked-coder');
+  await page.locator('.menu button', { hasText: 'Delete…' }).click();
+  dialog = page.locator('dialog.menu-dialog.delete');
+  await dialog.locator('button[type=submit]').click();
+  await dialog.locator('.err', { hasText: `open ticket T-${openTicket}` }).waitFor();
+  assert.match(await dialog.locator('.err').innerText(), /Reassign it or close it before deleting them/);
+  assert.equal(h.staff('blocked-coder').admin_retired_at, null, 'not retired either');
+  await dialog.locator('button', { hasText: 'Cancel' }).click();
+  await dialog.waitFor({ state: 'detached' });
+  assert.equal(await page.locator('.person[data-handle="blocked-coder"]').count(), 1);
+  pass('refusal: open ticket named in the dialog; worker neither retired nor deleted');
+
+  // a retired worker: menu holds only Delete; a plain click-through; a clean purge closes the dialog
+  await page.locator('details.finished summary').click();
+  assert.deepEqual(await menuOf('old-coder'), ['Delete…']);
+  await page.locator('.menu button', { hasText: 'Delete…' }).click();
+  dialog = page.locator('dialog.menu-dialog.delete');
+  await dialog.waitFor();
+  assert.equal(await dialog.locator('input').count(), 0, 'nothing to type');
+  assert.doesNotMatch(await dialog.innerText(), /retired first/);
+  go = dialog.locator('button[type=submit]');
+  await go.click();
+  await dialog.waitFor({ state: 'detached' });
   assert.equal(await page.locator('.person[data-handle="old-coder"]').count(), 0);
-  pass('retired worker: typed-handle confirmation, clean purge closes the dialog and removes the row');
+  pass('retired worker: click-through, clean purge closes the dialog and removes the row');
 
   // a partial purge: the dialog stays open with what was left and how to finish safely; nothing is retried
   assert.deepEqual(await menuOf('messy-coder'), ['Delete…']);
   await page.locator('.menu button', { hasText: 'Delete…' }).click();
   dialog = page.locator('dialog.menu-dialog.delete');
-  await dialog.locator('#delete-confirm').fill('messy-coder');
   await dialog.locator('button[type=submit]').click();
   await dialog.locator('h2', { hasText: 'deleted, with files left over' }).waitFor();
   const report = await dialog.innerText();
