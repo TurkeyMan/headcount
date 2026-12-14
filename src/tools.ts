@@ -535,13 +535,18 @@ tool('session_handover', 'Ask a live session to hand over to a fresh session of 
   session: id('S-n, or an agent handle for its live session'), model: z.string().optional().describe('Model for the new session, or "default"'), account: z.string().optional().describe('Account for the new session'),
   note: z.string().optional().describe('Anything the agent should know or cover in its brief'),
 }, (c, a) => c.h.requestHandover(c.staffId, a.session, a));
-tool('handover_give', 'Hand your work over to a fresh session of yourself, with a brief, when asked to (or to start fresh when your context has grown long). A new session starts from the brief on the requested model; this session closes when the turn ends, so stop after calling it. The brief must stand alone: where things stand, decisions and why, what failed, next steps, files/tickets/chats involved, promises and waits.', {
+tool('handover_give', 'Hand your work over to a fresh session of yourself, with a brief, when asked to (or to start fresh when your context has grown long). A new session starts from the brief on the requested model; this session closes when the turn ends, so stop after calling it. When you were asked to hand over to another agent (staff_handover), the brief goes to them instead, and your work moves to them once they have received it. The brief must stand alone: where things stand, decisions and why, what failed, next steps, files/tickets/chats involved, promises and waits.', {
   brief: z.string().describe('The brief your successor starts from'),
 }, (c, a) => {
   if (!c.sessionId) throw new HarnessError('Not in an agent session.');
   const r = c.h.handOver(c.sessionId, a.brief);
+  if (r.target) return `Brief sent to ${r.target}. Stop here and end your turn. Once they have received it, your tickets and review checks move to them and this session closes; until then start nothing new.`;
   return `Handed over to S-${r.to}. This session closes when the turn ends: stop here.`;
 });
+tool('staff_handover', 'Hand an agent\'s work over to another agent who is at work now (an active, unpaused agent with a live session). The source is asked to write a brief (as with session_handover); it reaches the target as a loud notice in their running session. Once the target has received it, the source\'s open tickets (assignee, and owner where the source owns them) and open review checks move to the target, and the source\'s session closes and the source is retired for good. Until then, and if delivery fails, the source keeps everything. Refused when the target is paused, retired or the source itself, or could not independently review a review check it would take over (or reviews a ticket it would be given). For humans and the source\'s managers.', {
+  handle: z.string().describe('The agent handing over'), to: z.string().describe('The live agent taking over'),
+  note: z.string().optional().describe('Anything the source should cover in its brief'),
+}, (c, a) => c.h.requestLiveHandover(c.staffId, a.handle, a.to, a.note));
 tool('record_read', 'Read a page of a session\'s full record (every message, tool call and result, across runtimes), newest last. Use it after a handover to look up detail your brief left out, or to see what a session did. A record is available to its agent, the agent\'s managers and humans.', {
   session: id('e.g. S-12'), offset: z.number().int().min(0).optional().describe('Entry to start from (0-based); default: the last page'),
   limit: z.number().int().min(1).max(200).optional().describe('Entries per page (default 40)'), find: z.string().optional().describe('Only entries containing this text'),
