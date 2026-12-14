@@ -34,7 +34,9 @@ try{
   const name=()=>page.locator('.project-editor [name="name"]'),slug=()=>page.locator('.project-editor [name="slug"]');
   await page.goto(alpha+'#/settings');await page.locator('h1').filter({hasText:/Settings/}).waitFor();
   await step('configuration cog exposes Projects with one selector and no Projects rail',async()=>{
-   await page.locator('.client-rail a[href="#/settings"]').click();await clickCategory('projects');
+   await page.locator('.client-rail a[href="#/settings"]').click();await clickCategory('company');
+   await page.getByRole('heading',{name:'Company',exact:true}).waitFor();await page.getByText('Registered company: Alpha company',{exact:true}).waitFor();await page.locator('[data-company-guidance="text"]').waitFor();
+   await clickCategory('projects');
    await openSidebar();await page.locator('.project-list [data-project="same"]').waitFor();assert.equal(await page.locator('.client-rail a[href="#/projects"]:visible').count(),0);assert.equal(await page.locator('select[aria-label="Company"]').count(),1);
    assert.equal(await page.locator('.configuration-projects .project-list').count(),1);assert.equal(await page.locator('.projects-view .project-list').count(),0);await closeSidebar();
   });
