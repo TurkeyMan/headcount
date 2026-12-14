@@ -51,8 +51,18 @@ try {
     ['registered company', webs[0], webs[0].url + '/c/focus-registered/', registered.ref],
     ['unregistered home', webs[1], webs[1].url + '/', plain.ref],
   ] as const) {
-    const page: Page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page: Page = await context.newPage();
     page.on('pageerror', e => errors.push(`${label}: ${e}`));
+    // Test-only probe, appended at the app's own startup line: read the pending transfer and drive the real
+    // company-context invalidation (setInjectedContext), which ordinary pages otherwise only reach from a shell host.
+    const marker = 'refresh().then(route);';
+    await page.route(url => { const p = new URL(url).pathname; return p === '/' || p === '/c/focus-registered/'; }, async (route: Route) => {
+      const response = await route.fetch(), body = await response.text();
+      assert.equal(body.split(marker).length, 2, `${label}: one startup marker`);
+      await route.fulfill({ response, body: body.replace(marker, marker + 'window.__t279probe={pending:()=>pendingRouteFocus,clearContext:()=>setInjectedContext(null)};') });
+    });
+    const pending = () => page.evaluate(() => (window as any).__t279probe.pending());
     const info = () => page.locator('#team .person[data-handle="active"] .row-info');
     const dialog = page.locator('dialog.person-details');
     const activeIs = (selector: string) => page.evaluate(s => document.activeElement === document.querySelector(s), selector);
@@ -61,6 +71,32 @@ try {
     const openDetails = async () => { await info().focus(); await page.keyboard.press('Enter'); await dialog.waitFor(); };
     const taskLink = () => dialog.locator(`a[href="#/tickets/${ref}"]`);
     const ticketHeading = () => page.locator('#main .detail h1', { hasText: 'Focus target work' });
+
+    // Hold one network response (default: the ticket detail) so a scenario can act while the destination is loading.
+    const hold = async (suffix = '/ticket/' + ref) => {
+      let release!: () => void, arrived!: () => void;
+      const gate = new Promise<void>(r => release = r), arrival = new Promise<void>(r => arrived = r);
+      await page.route(url => new URL(url).pathname.endsWith(suffix), async (route: Route) => {
+        const response = await route.fetch(); arrived(); await gate; await route.fulfill({ response }).catch(() => {});
+      }, { times: 1 });
+      return { release, arrival };
+    };
+    const depart = async () => { await openDetails(); await taskLink().focus(); await page.keyboard.press('Enter'); };
+
+    // An earlier, now-stale Tickets route completing late must not consume a newer departure's transfer. Leaving Tickets
+    // aborts its fetches, so on a fresh page the earlier route is held at the first, unabortable ticket-filters import,
+    // which the newer departure's route then awaits too; the earlier continuation runs first on release.
+    await people();
+    const filtersModule = await hold('/assets/ticket-filters.js');
+    await page.evaluate(r => { location.hash = '#/tickets/' + r; }, ref); await filtersModule.arrival;
+    await page.evaluate(() => { location.hash = '#/team/active/activity'; }); await info().waitFor();
+    await depart(); await page.waitForURL(base + '#/tickets/' + ref);
+    assert.notEqual(await pending(), null, `${label}: departure transfer pending while the destination loads`);
+    filtersModule.release();
+    await page.waitForFunction(() => document.activeElement?.matches('#main .detail h1'), undefined, { timeout: 10000 });
+    assert.equal(await ticketHeading().evaluate(n => n === document.activeElement), true, `${label}: newer departure focuses its destination`);
+    assert.equal(await pending(), null);
+    pass(`${label}: stale earlier ticket route does not consume a newer departure`);
 
     // Same-view dismissal is unchanged: Escape and Close both return focus to the row's details button.
     await people();
@@ -86,15 +122,28 @@ try {
     assert.equal(await page.evaluate(() => document.activeElement === (window as any).__t279), true, `${label}: detail poll does not move focus`);
     pass(`${label}: task link departure focuses mounted ticket heading; Tab continues; poll does not steal`);
 
+    // Modified and middle clicks open elsewhere: this view keeps its dialog, records no transfer and Escape still returns.
+    const opened: Page[] = [];
+    context.on('page', p => { opened.push(p); });
+    const clicks: [string, { modifiers?: ('Control' | 'Shift')[]; button?: 'middle' }][] =
+      [['Ctrl+click', { modifiers: ['Control'] }], ['Shift+click', { modifiers: ['Shift'] }], ['middle click', { button: 'middle' }]];
+    for (const [how, options] of clicks) {
+      await people(); await openDetails();
+      await taskLink().click(options); await page.waitForTimeout(300);
+      assert.equal(page.url(), base + '#/team/active/activity', `${label}: ${how} keeps this view`);
+      assert.equal(await dialog.count(), 1, `${label}: ${how} keeps the dialog`);
+      assert.equal(await pending(), null, `${label}: ${how} records no transfer`);
+      await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'detached' });
+      assert.equal(await info().evaluate(n => n === document.activeElement), true, `${label}: ${how} then Escape returns to row, got ${await describe()}`);
+    }
+    for (const p of opened) await p.close();
+    pass(`${label}: Ctrl/Shift/middle click keep the dialog and same-view focus return`);
+
     // A user focus move while the ticket loads is never overridden.
     for (const scenario of ['user focus', 'newer route'] as const) {
       await people();
-      let release!: () => void, arrived!: () => void;
-      const gate = new Promise<void>(r => release = r), arrival = new Promise<void>(r => arrived = r);
-      await page.route(url => new URL(url).pathname.endsWith('/ticket/' + ref), async (route: Route) => {
-        const response = await route.fetch(); arrived(); await gate; await route.fulfill({ response }).catch(() => {});
-      }, { times: 1 });
-      await openDetails(); await taskLink().focus(); await page.keyboard.press('Enter'); await arrival;
+      const { release, arrival } = await hold();
+      await depart(); await arrival;
       if (scenario === 'user focus') {
         await page.locator('.client-rail a[href="#/kb"]').focus();
         release(); await ticketHeading().waitFor(); await page.waitForTimeout(300);
@@ -108,7 +157,20 @@ try {
       }
       pass(`${label}: ${scenario} during ticket load is not overridden`);
     }
-    await page.close();
+
+    // A company-context change while the destination loads drops the transfer; the late route never moves focus.
+    await people();
+    const changed = await hold();
+    await depart(); await changed.arrival;
+    assert.notEqual(await pending(), null);
+    await page.evaluate(() => (window as any).__t279probe.clearContext());
+    assert.equal(await pending(), null, `${label}: context change drops the transfer`);
+    const neutral = await describe();
+    changed.release(); await page.waitForTimeout(300);
+    assert.equal(await describe(), neutral, `${label}: late ticket load leaves context focus alone`);
+    assert.equal(await page.locator('#main .detail h1:focus').count(), 0);
+    pass(`${label}: company-context change during ticket load drops the transfer`);
+    await context.close();
   }
   assert.deepEqual(errors, []);
 } finally {

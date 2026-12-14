@@ -813,7 +813,7 @@ function setInjectedContext(next) {
   if(typeof normalProjects!=='undefined'&&normalProjects){normalProjects.view.dispose();normalProjects.host.remove();normalProjects=null;shell.setViewAvailable('projects',false);}
   memberPresentation?.dispose();memberPresentation=null;
   document.body.classList.remove('member-landing');
-  injectedContext=null;contextEpoch++;routeEpoch++;contextReadAbort.abort();contextReadAbort=new AbortController();clearInterval(viewTimer);
+  injectedContext=null;contextEpoch++;routeEpoch++;pendingRouteFocus=null;contextReadAbort.abort();contextReadAbort=new AbortController();clearInterval(viewTimer);
   personalConversationIndex?.suspend();attentionIndex?.suspend();companyBinding?.projects?.setContext(null);companyBinding?.roleCreate?.setContext(null);
   ticketView?.suspend();ticketSidebar?.replaceChildren();ticketDetail?.replaceChildren();
   shell.viewHost.hidden=true;
@@ -1230,11 +1230,20 @@ function focusLost() {
   const a=document.activeElement;
   return !a||a===document.body||a===document.documentElement||!a.isConnected||!!a.closest('[hidden],[inert]')||!a.getClientRects().length;
 }
-function applyRouteFocus(section,id,epoch,sequence) {
+function claimRouteFocus(section,id,epoch,sequence) {
   const pending=pendingRouteFocus;
   if(!pending)return;
+  // The newest matching route owns the transfer; anything else drops it.
+  if(pending.section===section&&pending.id===id&&pending.contextEpoch===epoch)pending.sequence=sequence;
+  else pendingRouteFocus=null;
+}
+function applyRouteFocus(section,id,epoch,sequence) {
+  const pending=pendingRouteFocus;
+  // Only the route that claimed the transfer may consume it; an older, stale completion leaves it alone.
+  // A newer route always re-claims or drops it, so a claimant match means no newer route owns it.
+  if(!pending||pending.sequence!==sequence)return;
   pendingRouteFocus=null;
-  if(pending.section!==section||pending.id!==id||pending.contextEpoch!==epoch||epoch!==contextEpoch||sequence!==routeEpoch||parts()[0]!==section||parts()[1]!==id)return;
+  if(epoch!==contextEpoch||sequence!==routeEpoch||parts()[0]!==section||parts()[1]!==id)return;
   if(!focusLost()||main.hidden)return;
   const target=main.querySelector('.detail h1')||main.querySelector('.top h1')||main;
   if(!target.hasAttribute('tabindex'))target.setAttribute('tabindex','-1');
@@ -1585,7 +1594,7 @@ async function refresh() { if(injectedContext===null)return;const state=await ap
 
 async function route() {
   const epoch=contextEpoch,sequence=++routeEpoch;
-  {const [s,i]=parts();if(pendingRouteFocus&&(pendingRouteFocus.section!==s||pendingRouteFocus.id!==i||pendingRouteFocus.contextEpoch!==epoch))pendingRouteFocus=null;}
+  {const [s,i]=parts();claimRouteFocus(s,i,epoch,sequence);}
   if(typeof companySettingsView!=='undefined'){companySettingsView?.dispose();companySettingsView=null;}
   for(const dialog of document.querySelectorAll('dialog.pr-chooser[open]'))dialog.close();
   invalidateKb();invalidateTicketFilters();
