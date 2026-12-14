@@ -157,6 +157,25 @@ h.db.run("UPDATE sessions SET status='idle', prompt=NULL, active_prompt=NULL, pr
 h.db.run("UPDATE sessions SET prompt='queued work' WHERE id=?", s3.id);
 refuse(() => del('manu', w2.handle), new RegExp(`S-${s3.id} has a queued turn for @coder-t1-2. Let it run, then delete them`));
 h.db.run('UPDATE sessions SET prompt=NULL WHERE id=?', s3.id);
+// Blockers checked only after the retire step has run inside the transaction: the whole step rolls back (session still idle,
+// still seated, not retired, subscriptions and notices kept, no staff.retired event, no files touched). refuse() asserts all of it.
+h.subscribe(w2.id, 'ticket', String(t1));
+const seatsBefore = h.seatsOf(w2.id).length;
+assert.ok(seatsBefore > 0, 'precondition: w2 is seated');
+const pendingLanding = h.db.insert(`INSERT INTO landings (requester_id,review_item_id,review_event_id,review_stamp,reviewer_id,verdict,commit_id,base_id,tree_id,state,created_at,updated_at) VALUES (?,?,?,'s',?,'approve','c','b','t','queued',?,?)`, w2.id, item, ev, h.staff('morgan').id, at(), at());
+refuse(() => del('manu', w2.handle), new RegExp(`@coder-t1-2 is on landing #${pendingLanding}, which has not finished`));
+h.db.run("UPDATE landings SET state='withdrawn' WHERE id=?", pendingLanding);
+const tRound = h.createTicket({ by: manu, title: 'Round still pending' });
+const evRound = h.emit({ type: 'review.requested', entity: ['ticket', tRound], actor: w2.id, summary: 'pending round' });
+h.db.run("UPDATE tickets SET status='cancelled' WHERE id=?", tRound);
+h.db.run(`INSERT INTO review_rounds (request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,created_at) VALUES (?,?,1,?,?,?,'x','{}',?)`, evRound, tRound, w2.id, h.staff('morgan').id, item, at());
+refuse(() => del('manu', w2.handle), new RegExp(`@coder-t1-2 is on review round T-${tRound} round 1, which is still pending`));
+h.db.run('UPDATE review_rounds SET superseded_at=? WHERE request_event_id=?', at(), evRound);
+assert.equal(h.session(s3.id).status, 'idle', 'the idle session was not closed');
+assert.equal(h.seatsOf(w2.id).length, seatsBefore, 'still seated');
+assert.equal(h.staff(w2.id).status, 'active');
+assert.equal(h.db.get("SELECT 1 FROM events WHERE type='staff.retired' AND entity_id=?", w2.id), undefined, 'no retirement recorded');
+assert.ok(h.db.get("SELECT 1 FROM subscriptions WHERE staff_id=?", w2.id), 'subscription kept');
 assert.equal(h.staff(w2.id).admin_retired_at, null, 'refusals left w2 active');
 call('manu', 'staff_retire', { handle: w1.handle });   // w1 takes the T-237 path: already retired from the menu
 refuse(() => del('morgan', w1.handle), /Only a human/);
@@ -177,7 +196,7 @@ h.db.run("UPDATE sessions SET status='idle' WHERE id=?", s2.id);
 refuse(() => del('manu', w1.handle), new RegExp(`S-${s2.id} of @coder-t1 has not finished`));
 h.db.run("UPDATE sessions SET status='done' WHERE id=?", s2.id);
 assert.equal(secondaryAllows('POST /api/tool/:name', 'staff_delete', { handle: 'x', confirm: 'x' }), false, 'runtime class: refused on secondary companies');
-ok('guards: active worker (undelivered notices, open ticket, working, queued turn: the retire guards, phrased for delete), not human caller, human target, open ticket, pending review round, landing in flight, live session; none write anything');
+ok('guards: active worker (undelivered notices, open ticket, working, queued turn: the retire guards, phrased for delete; pending landing and review round after the retire step: rolled back), not human caller, human target, open ticket, pending review round, landing in flight, live session; none write anything');
 
 // ── the purge ──
 // T-222's start banner can name the account; it must not survive on the tombstone.
