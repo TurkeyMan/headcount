@@ -135,6 +135,8 @@ const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').repla
 /** Review affinity (T-36): the worker pool fresh reviewers come from, how many open reviews a reviewer may hold before step (c)
  *  passes them over, and how a session ended by the host's idle sweep is summarised. */
 export const REVIEW_POOL = 'reviewer', REVIEW_CAPACITY = 3, SWEEP_SUMMARY = 'Ended by the host after';
+/** T-247: an open ticket PR more than this many commits behind the default branch earns its author one rebase nudge. */
+export const DEFAULT_REBASE_BEHIND_LIMIT = 5;
 /** Keep this set small; add categories only when weekly usage and repeated other reasons justify them. */
 export const REST_CATEGORIES = {
   waiting: { help: 'waiting on a named agent, review or decision; on is required', on: 'name an agent (@handle), review ticket (T-n) or decision (D-n)' },
@@ -3221,6 +3223,8 @@ export class Harness {
           payload: { reviewer: reviewer.id, round, check: item.id, requester: by, source_id: source.id, reason: how, revived: !!revived, skipped: [...new Set(skipped)] } });
         this.db.run(`INSERT INTO review_rounds (request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,created_at,criteria_json) VALUES (?,?,?,?,?,?,?,?,?,?)`,
           event, t.id, round, by, reviewer.id, item.id, source.id, source.json, now(), JSON.stringify(criteria));
+        // T-247: a new round on a PR link puts the PR back to draft (the host skips one already in draft).
+        if (heads?.length) this.queuePrActions(t.id, event, 'draft', heads.map(h => h.pr), by);
         if (!live) this.queuePrompt(reviewer.id, ask, { ticket_id: t.id, position: REVIEW_POOL });
         this.logTicket(t.id, by, 'note', `Review round ${round} → @${reviewer.handle} (${how}); check #${item.id}; structured source ${source.id}`);
         return `Review round ${round} of T-${t.id} → @${reviewer.handle} (${how}). Source ${source.id}; use review_get for packet/report. One result notice will return to @${me.handle}.`;
@@ -3270,7 +3274,7 @@ export class Harness {
   }
 
   /** The heads a round was pinned to, its trivial rebases (T-243), and the heads its PASS now covers. */
-  private roundHeads(r: ReviewRound) {
+  roundHeads(r: ReviewRound) {
     const pinned: PinnedHead[] = JSON.parse(r.packet_json).heads ?? [];
     if (!pinned.length) return {};
     const rebases = this.db.all<{ id: number; actor_id: number; payload: string; created_at: string }>(
@@ -3318,6 +3322,8 @@ export class Harness {
         summary: `T-${t.id}: the author recorded a trivial rebase; your round ${r.round} PASS stands. ${lines}. Note: ${text}. No action needed.`,
         payload: { request_event_id: r.request_event_id, round: r.round, moved, note: text } });
       this.logTicket(t.id, by, 'note', `Trivial rebase, round ${r.round} PASS kept: ${lines} (${text})`);
+      // T-247: the PASS now covers the new head, so a PR the host could not mark ready (its head had moved) can be marked now.
+      this.queuePrActions(t.id, r.request_event_id, 'ready', moved.map(m => m.pr), by);
       return { recorded: event, round: r.round, moved, note: text,
         next: 'The PASS covers the new head. Merge still needs green CI on it. A rebase that resolved conflicts or changed behaviour needs a new review_request round instead.' };
     });
@@ -3378,8 +3384,61 @@ export class Harness {
           verdict: result.verdict, summary: result.summary, findings: result.findings, criteria: result.criteria, report: reviewReportLink(ticketId, round) } });
       this.db.run('UPDATE review_rounds SET result_json=?, result_event_id=?, submitted_at=? WHERE request_event_id=?', json, event, now(), r.request_event_id);
       this.logTicket(ticketId, by, 'note', `Review round ${round}: ${outcome}; report ${reviewReportLink(ticketId, round)}`);
+      // T-247: the host, not the reviewer, marks the reviewed PR(s) ready. A failure there shows on the ticket; the verdict stands.
+      const prs = result.verdict === 'pass' ? this.roundHeads(r).current_heads : undefined;
+      if (prs?.length) this.queuePrActions(ticketId, r.request_event_id, 'ready', prs.map(h => h.pr), by);
       return text;
     });
+  }
+
+  /** T-247: queue host-run PR state changes (drained by src/pr-lifecycle.ts). A newer action replaces any still pending on that PR. */
+  private queuePrActions(ticketId: number, requestEventId: number, action: 'ready' | 'draft', prs: string[], by: number) {
+    for (const pr of new Set(prs)) {
+      // A ready whose gh call may already have reached GitHub (mutating_at) stays pending: the host reconciles it first.
+      this.db.run(`UPDATE pr_actions SET state='skipped', detail='Replaced by a later review action.', finished_at=? WHERE pr=? AND state='pending' AND mutating_at IS NULL`, now(), pr);
+      // The host runs a PR's actions strictly in order; reconcile that uncertain ready now instead of after its retry backoff.
+      this.db.run(`UPDATE pr_actions SET next_at=? WHERE pr=? AND state='pending' AND mutating_at IS NOT NULL AND next_at>?`, now(), pr, now());
+      this.db.run(`INSERT INTO pr_actions (ticket_id,pr,action,request_event_id,actor_id,next_at,created_at) VALUES (?,?,?,?,?,?,?)`,
+        ticketId, pr, action, requestEventId, by, now(), now());
+    }
+  }
+
+  /** T-247: a quiet ticket event (no notices) plus a log line for a PR transition the host made or could not make. */
+  recordPrTransition(ticketId: number, actor: number, type: string, summary: string, payload: Record<string, unknown>) {
+    this.db.tx(() => {
+      this.emit({ type, entity: ['ticket', ticketId], actor, explicitOnly: true, summary, payload });
+      this.logTicket(ticketId, actor, 'note', summary);
+    });
+  }
+
+  /** T-247: the behind-master limit for a ticket's PR: project override, else company setting, else 5. 0 turns the nudge off. */
+  rebaseBehindLimit(ticketId: number): number {
+    const project = this.db.get<{ n: number | null }>('SELECT p.rebase_behind_limit n FROM tickets t JOIN projects p ON p.id=t.project_id WHERE t.id=?', ticketId)?.n;
+    return project ?? this.companyBehindLimit();
+  }
+
+  /** T-247 (managers): set the company behind-master limit, or a project's override (null clears it back to the company value). */
+  setPrPolicy(by: number, p: { behind_limit: number | null; project?: string }) {
+    if (!this.canManage(this.staff(by))) fail('Only a manager or human can set PR policy.');
+    const n = p.behind_limit;
+    if (n !== null && (!Number.isInteger(n) || n < 0 || n > 1000)) fail('behind_limit is a whole number from 0 (off) to 1000.');
+    return this.db.tx(() => {
+      if (p.project) {
+        const project = this.db.get<{ id: number; slug: string }>('SELECT id,slug FROM projects WHERE slug=?', p.project.replace(/^P:/i, ''))
+          ?? fail(`No project ${p.project}.`);
+        this.db.run('UPDATE projects SET rebase_behind_limit=?, updated_at=? WHERE id=?', n, now(), project.id);
+        return { project: `P:${project.slug}`, behind_limit: n ?? `inherits company (${this.companyBehindLimit()})` };
+      }
+      if (n === null) this.db.run(`DELETE FROM company_settings WHERE key='pr.rebase_behind_limit'`);
+      else this.db.run(`INSERT INTO company_settings (key,value,updated_by,updated_at) VALUES ('pr.rebase_behind_limit',?,?,?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_by=excluded.updated_by, updated_at=excluded.updated_at`, String(n), by, now());
+      return { company: true, behind_limit: this.companyBehindLimit() };
+    });
+  }
+
+  private companyBehindLimit() {
+    const v = this.db.get<{ value: string }>(`SELECT value FROM company_settings WHERE key='pr.rebase_behind_limit'`)?.value;
+    return v === undefined ? DEFAULT_REBASE_BEHIND_LIMIT : Number(v);
   }
 
   /** New work must be independent and within capacity. Same-ticket rounds retain their reviewer,

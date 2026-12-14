@@ -401,6 +401,10 @@ tool('review_request', 'Request independent review as assignee, owner or manager
 tool('review_rebase', 'Assignee only: after rebasing a PR whose latest review round PASSED (requested by PR link), record that the rebase is trivial so the PASS carries to the new head. The harness reads each PR head and records old → new with your note on the ticket. The reviewer gets a quiet notice. If the rebase resolved conflicts in changed files or changed behaviour, call review_request for a new (delta) round instead. Merging still needs green CI on the current head.', {
   ticket: id('T-n'), note: z.string().describe('One line on why it is trivial, e.g. "clean rebase, no conflicts in changed files"'),
 }, (c, a) => c.h.reviewRebase(c.staffId, parseId(a.ticket), a.note));
+tool('pr_policy_set', 'Managers: set how far behind its default branch an open ticket PR may fall before the host nudges its author to rebase (once per crossing). Omit project for the company value (default 5); give a project to override it there, or null to make the project inherit again. 0 turns the nudge off.', {
+  behind_limit: z.number().int().min(0).max(1000).nullable().describe('Commits behind the default branch before the nudge; 0 = off; null clears (project: inherit company; company: back to 5)'),
+  project: z.string().optional().describe('P:slug or slug; omit for the company value'),
+}, (c, a) => c.h.setPrPolicy(c.staffId, a));
 
 tool('review_get', 'Read the immutable source packet and full structured review report for a ticket/round. Same all-staff read access as ticket_get. Legacy rounds remain in their linked chat. Reports remain available after sign-off; no automatic expiry.', {
   ticket: id('T-n'), round: z.number().int().positive().optional(),

@@ -168,6 +168,7 @@ async function main() {
         h, h.staff(me()).handle, companyConfig, startupConfig);
       let prStatuses: import('./pr-status.ts').PrStatusCache | undefined;
       let host: import('./host.ts').Host | undefined;
+      let prLifecycle: import('./pr-lifecycle.ts').PrLifecycle | undefined;
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
       let preparingLandingRestart = false;
@@ -178,7 +179,10 @@ async function main() {
         try {
           const closed = web?.close().finally(() => prStatuses?.dispose());
           if (!closed) prStatuses?.dispose();
-          await host?.stop(500, 20_000, closed ? [closed] : []);
+          // T-247: no GitHub action starts after this; the pass in flight is drained (its gh killed) before the DB closes.
+          const lifecycle = prLifecycle?.stop();
+          await host?.stop(500, 20_000, [...(closed ? [closed] : []), ...(lifecycle ? [lifecycle] : [])]);
+          await lifecycle;
           await closed;
           if (!host) h.db.get('PRAGMA wal_checkpoint(TRUNCATE)');
           h.db.raw.close();
@@ -255,6 +259,9 @@ async function main() {
       }
       if (cmd !== 'web') {
         const { Host } = await import('./host.ts');
+        // T-247: PR ready/draft transitions and the behind-master nudge, through this host's own gh identity, on the host tick.
+        prLifecycle = process.env.HARNESS_PR_LIFECYCLE === 'off' ? undefined
+          : new (await import('./pr-lifecycle.ts')).PrLifecycle(h, { log: console.error });
         const maxFlag = flag('max');
         host = new Host(h, { ...(maxFlag === undefined ? {} : { maxConcurrent: Number(maxFlag) }), onRestart: () => {
           if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
@@ -264,7 +271,7 @@ async function main() {
             .catch(error => console.error('[host] restart handoff failed:', error));
         },
           restartAllowed: () => !preparingLandingRestart,
-          landingTick: () => { if (!stopping) void landings?.tick(); } });
+          landingTick: () => { if (!stopping) void landings?.tick(); if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
         host.start();
         console.log(`[host] running; data in ${h.context.home}. Ctrl+C to stop.`);
       }
