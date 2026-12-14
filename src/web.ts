@@ -133,7 +133,9 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       start_error: s.kind === 'agent' && s.start_error ? { reason: s.start_error, at: s.start_error_at } : null,
       // T-8: the network the next turn gets, by the same rule the host applies
       network: s.kind === 'human' ? null : hasProviderEntry(h) ? 'Role setting not applied (coordinated provider)' : effectiveNetwork({ role: (live?.position_id ? h.position(live.position_id) : h.seatsOf(s.id)[0])?.network,
-        runtime: model?.runtime, codexSandbox: codexMode, codexNetworkEnv: process.env.HARNESS_CODEX_NETWORK !== 'off' }).label };
+        runtime: model?.runtime, codexSandbox: codexMode, codexNetworkEnv: process.env.HARNESS_CODEX_NETWORK !== 'off' }).label,
+      // T-281: estimated prompt-cache warmth of the live (or, for a finished worker, the last) session
+      warmth: s.kind === 'agent' && live ? h.cacheWarmth(live.id) : null };
   };
   const dmWith = (other: number) => webDm(h, meId, other);
   const stateRows = () => {
@@ -202,6 +204,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const sessionRow = (x: Session) => ({ id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
           selection: (r => r ? JSON.parse(r.payload) : null)(h.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, x.id)),
           cache: cacheView(h.db.get<LedgerTurn>('SELECT at, runtime, model, tokens_in, tokens_out, cache_read, cache_write FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', x.id)), resumable: resumability(x),
+          warmth: h.cacheWarmth(x.id),   // T-281: an estimate from the ledger; no provider is asked
           ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null, effort: h.sessionEffort(x),
           summary: x.summary, error: x.error,
           switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,

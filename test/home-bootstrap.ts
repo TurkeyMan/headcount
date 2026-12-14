@@ -332,7 +332,9 @@ for (const runtime of ['claude', 'codex'] as const) {
     assert.match(prompt, /Personal fixture \{\{include headcount:workflow\}\}/);
     assert.match(prompt, /Shared role fixture/);
     const session = f.h.session(f.sid);
-    assert.deepEqual(JSON.parse(session.active_prompt!), { text: prompt, convs: [146] });
+    const { wake, ...active } = JSON.parse(session.active_prompt!);
+    assert.deepEqual(active, { text: prompt, convs: [146] });
+    assert.ok(Array.isArray(wake) && wake.length, 'T-281: the claimed turn records why it runs');
     assert.equal(f.h.mayReadRecord(owner.id, session), true, 'personal notes never hide a record from its human owner');
     return { error: 'aborted by host' };
   };

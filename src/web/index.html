@@ -244,6 +244,7 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 .tk .meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); }
 .tk .meta .chip, .tk .refs .chip { cursor: auto; display: inline-flex; gap: 4px; align-items: baseline; max-width: 100%; overflow-wrap: anywhere; }
 .tk .meta .chip b, .tk .refs .chip b { font-weight: 600; color: var(--muted); }
+.chip.warmth.warm, .chip.warmth.likely_warm { color: var(--good); } .chip.warmth.cold { color: var(--muted); } .person .chip.warmth { flex: none; font-size: 11px; padding: 0 6px; }
 .chip.spend { cursor: help; display: inline-flex; gap: 4px; align-items: baseline; font-weight: 400; } .chip.spend b { font-weight: 600; color: var(--muted); } .tk a.chip { color: var(--ink); cursor: pointer; } .tk a.chip:hover { border-color: var(--accent); text-decoration: none; }
 .cacheline { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; margin-top: 6px; }
 .tk .now { margin: 12px 0 4px; padding: 8px 12px; border-left: 4px solid var(--accent); background: var(--panel); border-radius: 0 6px 6px 0; font-size: 15px; font-weight: 550; overflow-wrap: anywhere; }
@@ -491,14 +492,27 @@ function spendChip(sp, what) {
     sp.unpriced ? `${sp.unpriced} turn(s) reported no cost (Codex reports tokens only).` : '', sp.uncounted ? `${sp.uncounted} turn(s) reported no tokens.` : ''].filter(Boolean).join('\n');
   return el('span', {}, el('span', { class: 'chip spend', title: tip }, el('b', {}, sp.estimate ? 'spend ≈' : 'spend'), [cost, tokens].filter(Boolean).join(' · ')), estimateLine(sp.api_estimate));
 }
-/** T-78: the last completed turn's observed cache reuse, and separately whether the session can be carried on. History only:
- *  the harness has no reading of the cache's current state or expiry, so it never shows one (kb:harness-session-cache-visibility-and-idle-warming-t74). */
+/** T-281: "warm 34m" / "cold" / "likely warm" from Harness.cacheWarmth. An estimate (last model call + the TTL the cache writes
+ *  used), never a provider reading; the tooltip says so. null when there is nothing to show. `full` adds the last hit ratio. */
+function warmthChip(w, full) {
+  if (!w || w.state === 'unknown') return null;
+  const label = w.state === 'warm' ? `warm ${Math.max(1, Math.ceil((w.remaining_s || 0) / 60))}m` : w.state === 'likely_warm' ? 'likely warm' : 'cold';
+  const tip = [w.state === 'warm' ? `Prompt cache probably warm until ${new Date(w.warm_until).toLocaleTimeString()} (${w.ttl} TTL, ${w.ttl_basis}).`
+      : w.state === 'cold' ? `Prompt cache probably expired at ${new Date(w.warm_until).toLocaleTimeString()} (${w.ttl} TTL, ${w.ttl_basis}).` : '',
+    w.note, w.context_tokens ? `Waking it ${w.state === 'cold' ? 'will' : 'after expiry would'} re-read about ${tok(w.context_tokens)} tokens.` : '',
+    w.last_hit_ratio != null ? `Last turn: ${Math.round(w.last_hit_ratio * 100)}% of input served from cache.` : '',
+    'An estimate: no provider reports whether a prefix is still cached.'].filter(Boolean).join('\n');
+  return el('span', { class: 'chip spend warmth ' + w.state, title: tip, 'aria-label': `Prompt cache ${label} (estimate)` }, full ? el('b', {}, 'cache') : null, label
+    + (full && w.last_hit_ratio != null ? ` · last hit ${Math.round(w.last_hit_ratio * 100)}%` : ''));
+}
+/** T-78: the last completed turn's observed cache reuse, and separately whether the session can be carried on. Current warmth
+ *  is an estimate (T-281, warmthChip) shown only where the ledger supports one (kb:harness-session-cache-visibility-and-idle-warming-t74). */
 const RESUME_TEXT = { resumable: ['resumable', 'The harness can carry this session on with its conversation kept. That says nothing about the provider\'s cache.'],
   ended: ['ended', 'This session is over; contact starts a new session, which builds its context afresh.'], not_started: ['not started', 'The runtime has not started this session yet.'] };
 function cacheLine(s) {
   const [rlabel, rtip] = RESUME_TEXT[s.resumable] || ['unknown', ''];
   const resume = el('span', { class: 'chip spend', title: rtip }, el('b', {}, 'session'), rlabel);
-  const c = s.cache, unknown = el('span', { class: 'muted', title: 'The harness does not probe the provider. It cannot tell whether the cache is still warm or when it expires.' }, 'Current cache availability unknown.');
+  const c = s.cache, unknown = warmthChip(s.warmth, true) || el('span', { class: 'muted', title: 'The harness does not probe the provider. It cannot tell whether the cache is still warm or when it expires.' }, 'Current cache availability unknown.');
   if (!c) return el('div', { class: 'cacheline' }, resume, el('span', { class: 'chip spend', title: 'Cache reuse is read from the ledger, one row per finished turn.' }, el('b', {}, 'last turn cache'), 'no completed turn recorded'), unknown);
   const missing = c.unreported.map(k => ({ tokens_in: 'uncached input', cache_read: 'cache read', cache_write: 'cache write' })[k]);
   const what = c.share != null ? `${Math.round(c.share * 100)}% of input served from cache`
@@ -1298,6 +1312,7 @@ function teamTree(selected) {
       p.ticket ? el('a',{class:'row-ref',href:'#/tickets/'+p.ticket,title:[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')},p.ticket) : null,
       p.ticket ? prControl(p.pr_links,{current,choose:trigger=>openPrChoices(p.handle,p.ticket,trigger)}) : null,
       waits(p) ? waitIcon(p,0) : null,
+      p.kind === 'agent' && p.state !== 'running' ? warmthChip(p.warmth, false) : null,
       el('button',{class:'row-info',type:'button','aria-label':'Details for @'+p.handle, title:'Details for @'+p.handle, onclick:e=>openPersonDetails(p.handle,e.currentTarget)},octicon('info')),
       p.kind === 'agent' && p.handle !== S.me && (p.status !== 'retired' || p.admin_retired) ? moreButton(p) : null);
   };
