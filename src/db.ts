@@ -378,6 +378,7 @@ export class DB {
         this.ensureColumn('positions', 'worker_models', 'TEXT'); // optional suitable-model list; inside serialized initialization
         this.ensureColumn('positions', 'worker_model_pairs', 'TEXT'); // exact account/model choices for worker pools
         this.ensureColumn('positions', 'deleted_at', 'TEXT'); // retain historical seat/session foreign keys
+        this.ensureColumn('positions', 'network', 'INTEGER'); // T-8: NULL inherits (on), 0 off, 1 on; HARNESS_CODEX_NETWORK=off still wins
         this.ensureColumn('staff', 'model', 'TEXT');
         // D-16/T-83: future explicit names bypass legacy worker-name shortening. Prior intent is unknown.
         this.ensureColumn('staff', 'name_custom', 'INTEGER NOT NULL DEFAULT 0');
@@ -427,6 +428,7 @@ export class DB {
         this.ensureColumn('landings', 'sync_detail', 'TEXT');
         this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
         this.ensureColumn('sessions', 'switch_json', 'TEXT');   // T-7: a model/account change or handover waiting to be applied, and how the session came to be (JSON)
+        this.ensureColumn('sessions', 'network_told', 'TEXT');   // T-8: the network label last announced to the agent; a change is announced in the next turn
         // T-57: a database made by an earlier cut of the usage tables lacks these; the archive indexes need them, so they come after
         for (const t of ['usage_samples', 'usage_resets']) {
           this.ensureColumn(t, 'account_name', "TEXT NOT NULL DEFAULT ''");

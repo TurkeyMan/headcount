@@ -20,6 +20,8 @@ import { prepareSessionHome } from './home-bootstrap.ts';
 import { startupDocuments, StartupGuidanceError } from './startup-documents.ts';
 import { availableRoleWorkdirs, canonicalIfAvailable, sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
 import { codexSandbox, codexSandboxNotice } from './codex-sandbox.ts';
+import { CLAUDE_WEB_TOOLS, effectiveNetwork, networkNotice } from './network.ts';
+import type { NetworkAccess } from './network.ts';
 import { HOST_DEFAULTS, observeHostEnvironment } from './settings.ts';
 import type { HostObservation, HostValues } from './settings.ts';
 import type { CodexSandbox } from './codex-sandbox.ts';
@@ -63,6 +65,8 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
 export type WorkerBackends = { query?: typeof query; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer };
 export type HostOptions = {
   codexSandbox?: CodexSandbox;
+  /** T-8: the operator's network ceiling for Codex (default: HARNESS_CODEX_NETWORK is not off). Roles can only remove network. */
+  codexNetwork?: boolean;
   sharedWorkdirs?: string[]; backends?: WorkerBackends;
   maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number;
   idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
@@ -71,7 +75,7 @@ export type HostOptions = {
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
 type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
-type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string };
+type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
 export type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
@@ -271,7 +275,7 @@ export class Host {
     this.backends = opts.backends ?? {};
     this.opts = { ...HOST_DEFAULTS, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, ...opts,
       sharedWorkdirs: opts.sharedWorkdirs === undefined ? workerWorkdirsFromEnv() : sharedWorkerWorkdirs(opts.sharedWorkdirs),
-      codexSandbox: codexSandbox(opts.codexSandbox ?? process.env.HARNESS_CODEX_SANDBOX) };
+      codexSandbox: codexSandbox(opts.codexSandbox ?? process.env.HARNESS_CODEX_SANDBOX), codexNetwork: opts.codexNetwork ?? CODEX_NETWORK };
     this.optionSources = Object.fromEntries(Object.keys(HOST_DEFAULTS).map(k => [k,
       Object.hasOwn(opts, k) ? `HostOptions.${k} constructor argument` : 'Host constructor default (HOST_DEFAULTS)'])) as Record<keyof HostValues, string>;
     // logging is diagnostics: a failing logger must never leave a session half-handled (T-33 review)
@@ -695,6 +699,12 @@ export class Host {
     return { roleWorkdirs, ...workerWorkspace(session.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(session.staff_id), roleWorkdirs) };
   }
 
+  /** T-8: the network this session gets on its next turn, from its role (the session's position, else the first seat) and the operator ceiling. */
+  network(session: Session): NetworkAccess {
+    const role = session.position_id ? this.h.position(session.position_id) : this.h.seatsOf(session.staff_id)[0];
+    return effectiveNetwork({ role: role?.network, runtime: session.runtime, codexSandbox: this.opts.codexSandbox, codexNetworkEnv: this.opts.codexNetwork });
+  }
+
   /** Operator diagnostics only: configured paths, not effective-policy attestation. */
   workspaceView(sessionId: number) {
     const s = this.h.session(sessionId);
@@ -885,9 +895,14 @@ export class Host {
     const hasUnreadBroadcast = h.db.get(
       'SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.read_at IS NULL AND e.type=? LIMIT 1',
       me.id, BROADCAST_TYPE);
-    const providerPrompt = hasUnreadBroadcast
+    // T-8: enforced per turn on the host's own backends; the agent hears of a change once, appended to the turn it takes effect in
+    // (like the broadcast hint). The coordinated provider contract carries no network setting, so such turns neither apply nor
+    // announce it; the Roles editor, position_define and the person card say it is not applied (NETWORK_NOT_APPLIED).
+    const network = coordinated ? undefined : this.network(s);
+    const networkLine = network && networkNotice(s.network_told, network);
+    const providerPrompt = (hasUnreadBroadcast
       ? prompt + '\n\n[There are unread announcements in your Inbox. Use inbox(broadcasts_only=true, mark_read=true) to read them. No acknowledgement or reply is expected.]'
-      : prompt;
+      : prompt) + (networkLine ? '\n\n' + networkLine : '');
     this.opts.log(`${tag} turn ${s.turns + 1} (${s.runtime ?? 'claude'}${s.model ? ` ${s.model}` : ''}${account ? `, ${account.name}` : ''})${` ← ${prompt.split('\n')[0].slice(0, 120)}`}`);
     this.transcript(sessionId, `PROMPT ${providerPrompt}`);
     try {
@@ -909,7 +924,7 @@ export class Host {
       out = { error: invalidExecution, retryable: false, unanswered: [prompt], unansweredConvs: startConvs };
       initialCarried = true;
     } else try {
-      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag };
+      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, network };
       if (coordinated) {
         // Retain the fully prepared input (including switch/start context), once.
         h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs }), sessionId);
@@ -1019,6 +1034,9 @@ export class Host {
         h.recordTurn(cur, spend, convs);
       });
     } catch (e) { this.opts.log(`${tag} could not record the turn's spend: ${(e as Error).message}`); }
+    // T-8: only a turn that completed has shown the agent its network line; a failed one announces it again next time
+    if (network && network.label !== s.network_told && !out.error) try { h.db.run('UPDATE sessions SET network_told=? WHERE id=?', network!.label, sessionId); }
+    catch (e) { this.opts.log(`${tag} could not record the network notice: ${(e as Error).message}`); }
     // What happens to the session is decided once, before anything is written, by afterTurn(). The normal path applies it with
     // its events and logs; if that throws part-way, the catch re-applies the same decision's status/prompt/error (T-33 review).
     let decision: Decision | undefined;
@@ -1107,7 +1125,7 @@ export class Host {
   }
 
   /** A turn in Claude Code, through the Agent SDK. The harness tools are served in-process. */
-  private async runClaude({ s, me, prompt, home, account, tag }: Turn): Promise<Outcome> {
+  private async runClaude({ s, me, prompt, home, account, tag, network = this.network(s) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, ac = new AbortController();
     const ctx: Ctx = { h, staffId: me.id, sessionId, home };
     const server = createSdkMcpServer({
@@ -1193,7 +1211,9 @@ export class Host {
           // A hook, not canUseTool: Claude Code auto-allows read-only commands (e.g. `sleep`) without asking canUseTool.
           hooks: { PreToolUse: [{ hooks: [async (i) => noBackground(i)] }] },
           permissionMode: 'default',
-          settingSources: [],                    // isolated: no user/project settings, memory files or extra MCP servers leak in
+          // T-8: native Windows has no Bash sandbox, so a role with network off loses only Claude's own web tools
+          ...(network.on ? {} : { disallowedTools: [...CLAUDE_WEB_TOOLS] }),
+          settingSources: [],                   // isolated: no user/project settings, memory files or extra MCP servers leak in
           model: s.model ?? (h.switchState(s).backend_default ? undefined : process.env.HARNESS_MODEL),
           env,
           resume: s.sdk_session_id ?? undefined,
@@ -1256,7 +1276,7 @@ export class Host {
   }
 
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
-  private async runCodex({ s, me, prompt, home, account, tag }: Turn): Promise<Outcome> {
+  private async runCodex({ s, me, prompt, home, account, tag, network = this.network(s) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
     const env = this.h.context.childEnv(accountEnv(account).env);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
@@ -1273,8 +1293,9 @@ export class Host {
       'project_doc_max_bytes=0',
       // the sandbox that confines shell commands to the session's directories; on Windows the variant that needs no administrator setup
       ...(this.opts.codexSandbox === 'confined' && process.platform === 'win32' ? [`windows.sandbox=${toml(process.env.HARNESS_CODEX_WINDOWS_SANDBOX ?? 'unelevated')}`] : []),
-      // network for shell commands (package installs, docs, browsers); HARNESS_CODEX_NETWORK=off turns it off
-      ...(this.opts.codexSandbox === 'confined' ? [`sandbox_workspace_write.network_access=${CODEX_NETWORK}`] : []),
+      // network for shell commands (package installs, docs, browsers): the role's setting under the operator ceiling (T-8), the same
+      // value turn/start sends, so the launch config never contradicts the turn
+      ...(this.opts.codexSandbox === 'confined' ? [`sandbox_workspace_write.network_access=${network.on}`] : []),
     ] });
     let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false, transient = false, limited: Outcome['limited'];
     let aborted = false, completed = false, succeeded = false;
@@ -1384,7 +1405,7 @@ export class Host {
       const extra = this.workspace(s).additionalDirectories;
       if (aborted) throw new Error('aborted by host');
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }],
-        sandboxPolicy: this.opts.codexSandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, CODEX_NETWORK) })).turn.id;
+        sandboxPolicy: this.opts.codexSandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, network.on) })).turn.id;
       await done;
     } catch (e) {
       error ??= (e as Error).message;

@@ -4,7 +4,7 @@ import { TOOLS, callTool } from './tools.ts';
 import type { Harness } from './harness.ts';
 
 const fields = {
-  position_define: ['slug','title','kind','reports_to','description','role_prompt','model','account','can_manage','expertise'],
+  position_define: ['slug','title','kind','reports_to','description','role_prompt','model','account','can_manage','expertise','network'],
   staff_hire: ['handle','name','kind','position','persona'],
   staff_set: ['handle','name','model','account','persona','expertise'],
   seat_assign: ['handle','position','until','remove'],

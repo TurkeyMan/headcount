@@ -1,6 +1,7 @@
 // D65 explicit projections. No listener, authentication, writes or generic legacy proxy.
 import type { Harness, Position } from './harness.ts';
 import {projectSummary} from './project-summary.ts';
+import {hasProviderEntry} from './provider-entry.ts';
 
 export type ManagementResource = 'state' | 'positions' | 'projects' | 'role-editor'
   | 'accounts' | 'role-runtime' | 'role-account-model';
@@ -78,7 +79,7 @@ export function managementValue(h: Harness, staffId: number, read: ManagementRea
     accounts: h.accounts().map(account => ({ name: account.name, provider: account.provider, usage: models(account.usage_json) })) };
   const position = h.position(read.role!);
   if (read.resource === 'role-editor') return { slug: position.slug, description: position.description,
-    role_prompt: position.role_prompt, expertise: h.tagsOf('position', position.id),
+    role_prompt: position.role_prompt, expertise: h.tagsOf('position', position.id), network: position.network ?? null, network_applies: !hasProviderEntry(h),
     context: h.ctxList('position', position.id).map(note => ({ key: note.key, value: note.value })) };
   if (read.resource === 'role-runtime') {
     const workerModels: unknown = JSON.parse(position.worker_models ?? '[]');

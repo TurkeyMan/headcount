@@ -1,10 +1,13 @@
 // T-57: quota observations and inferred resets. No provider calls; safe to test without spending quota.
 import type { Harness, Account } from './harness.ts';
 import type { AccountUsage } from './accounts.ts';
+import { codexCostEstimate } from './codex-cost.ts';
+import type { CostGroup } from './codex-cost.ts';
 
 type Sample = { id: number; window_key: string; label: string; used_pct: number; resets_at: string | null; sampled_at: string; source: string; period_started_at: string };
 type Reset = { id: number; window_key: string; label: string; previous_used_pct: number; unused_pct: number; previous_resets_at: string | null; resets_at: string | null; previous_sampled_at: string; detected_at: string; period_started_at: string; timing: string; reason: string; awaiting_drop: number; awaiting_schedule: number };
-type Spend = { turns: number; cost_usd: number | null; unknown_cost_turns: number | null; tokens_in: number | null; tokens_out: number | null; cache_read: number | null; cache_write: number | null };
+type Spend = { turns: number; cost_usd: number | null; unknown_cost_turns: number | null; tokens_in: number | null; tokens_out: number | null; cache_read: number | null; cache_write: number | null;
+  api_estimate?: ReturnType<typeof codexCostEstimate> };
 const DAY = 86400_000;
 const timestamp = (s: unknown) => typeof s === 'string' && Number.isFinite(Date.parse(s)) ? new Date(s).toISOString() : null;
 
@@ -63,10 +66,15 @@ export function usageHistory(h: Harness, accountId: number | null, archive?: { n
   // Deleted-account ledger attribution is unavailable; do not run aggregates that cannot match NULL account ids.
   const spend = (start: string, end: string): Spend => archive
     ? { turns: 0, cost_usd: null, unknown_cost_turns: null, tokens_in: null, tokens_out: null, cache_read: null, cache_write: null }
-    : h.db.get<Spend>(`SELECT COUNT(*) turns, SUM(cost_usd) cost_usd,
+    : { ...h.db.get<Spend>(`SELECT COUNT(*) turns, SUM(cost_usd) cost_usd,
     SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) unknown_cost_turns,
     SUM(tokens_in) tokens_in, SUM(tokens_out) tokens_out, SUM(cache_read) cache_read, SUM(cache_write) cache_write
-    FROM ledger WHERE account_id=? AND at>=? AND at<?`, accountId, start, end)!;
+    FROM ledger WHERE account_id=? AND at>=? AND at<?`, accountId, start, end)!,
+      // T-8: Codex reports tokens, not dollars; the same partial T-90 API-equivalent estimate the spend chips show, never a bill
+      api_estimate: codexCostEstimate(h.db.all<CostGroup>(`SELECT model, COUNT(*) turns, 1.0 weight,
+        SUM(tokens_in) tokens_in, SUM(tokens_out) tokens_out, SUM(cache_read) cache_read, SUM(cache_write) cache_write
+        FROM ledger WHERE account_id=? AND at>=? AND at<? AND runtime='codex' AND cost_usd IS NULL
+        GROUP BY model, tokens_in IS NULL, tokens_out IS NULL, cache_read IS NULL`, accountId, start, end)) };
   const windows = h.db.all<Sample>(`SELECT * FROM usage_samples WHERE ${filter} AND id IN
     (SELECT MAX(id) FROM usage_samples WHERE ${filter} GROUP BY window_key)`, ...params, ...params);
   return { account: archive?.name ?? h.account(accountId!).name, archived: !!archive, retention_days: 30, windows: windows.map(w => {
