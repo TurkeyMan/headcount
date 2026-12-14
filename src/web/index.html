@@ -318,9 +318,9 @@ async function api(path, body, signal) {
   if(epoch!==contextEpoch)throw new Error('Obsolete company read');
   if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
-async function tool(name, args) {
+async function tool(name, args, recoveryRoute) {
   if(companyBinding)return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).tool(name,args);
-  return (await sendWrite(API + 'tool/' + name, args || {}, `${name} ${writeRefs(args)}`.trim(), acceptTool)).result;
+  return (await sendWrite(API + 'tool/' + name, args || {}, `${name} ${writeRefs(args)}`.trim(), acceptTool, recoveryRoute)).result;
 }
 // Write journal (localStorage, shared by every company page on this origin).
 // - A write is sent only after its pending entry is stored and read back; if the journal cannot be written, or the stored
@@ -348,10 +348,10 @@ const writeRefs = args => ['ticket', 'session', 'conversation', 'slug', 'handle'
 // Definite outcomes only. A tool replies {ok:true,result} or, refused by the server, {ok:false,error} with a 4xx status.
 const acceptTool = (r, j) => j && typeof j === 'object' && typeof j.ok === 'boolean' && (j.ok ? r.ok : r.status >= 400 && r.status < 500) ? (j.ok ? 'ok' : 'refused') : 'unknown';
 const acceptRoute = (r, j) => r.ok && j !== undefined ? 'ok' : r.status >= 400 && r.status < 500 && j?.ok === false ? 'refused' : 'unknown';
-async function sendWrite(url, body, what, accept) {
+async function sendWrite(url, body, what, accept, recoveryRoute = location.hash) {
   const id = crypto.randomUUID();
   try {
-    journal.write(rows => [...rows, { id, page: PAGE_ID, state: 'pending', company: COMPANY, what, route: location.hash, at: new Date().toISOString() }]);
+    journal.write(rows => [...rows, { id, page: PAGE_ID, state: 'pending', company: COMPANY, what, route: recoveryRoute, at: new Date().toISOString() }]);
     if (!journal.read().some(row => row.id === id)) throw new Error('the entry did not persist');
   } catch (error) {
     renderUnknownWrites();
@@ -682,7 +682,7 @@ function mountNormalProjects(company) {
     read(path){if(!current()||path!=='projects')throw Error('Project read unavailable');return api('projects');},
     async tool(name,args){
       if(!current()||name!=='project_define')throw Error('Project action unavailable');
-      const result=await tool(name,args);
+      const result=await tool(name,args,`#/projects/${encodeURIComponent(args.slug)}`);
       if(!current())throw Object.assign(Error('Origin write completed'),{code:'ORIGIN_WRITE_COMPLETED'});
       return result;
     }
