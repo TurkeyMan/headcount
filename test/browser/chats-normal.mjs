@@ -31,7 +31,11 @@ try{
   const show=async()=>{if(width===400&&await page.locator('.drawer-toggle').getAttribute('aria-expanded')!=='true')await page.locator('.drawer-toggle').click();};
   const hide=async()=>{if(width===400&&await page.locator('.drawer-toggle').getAttribute('aria-expanded')==='true')await page.locator('.drawer-close').click();};
   const row=title=>list().locator('.pc-row').filter({has:page.locator('strong').filter({hasText:new RegExp('^'+title+'$')})});
-  const goto=async(url)=>{await page.goto(url);await box().waitFor();};
+  const goto=async(url)=>{
+   const before=new URL(page.url()),next=new URL(url);
+   const old=before.origin===next.origin&&before.pathname===next.pathname&&before.hash!==next.hash?await box().elementHandle():null;
+   await page.goto(url);if(old)await old.waitForElementState('hidden');await box().waitFor();
+  };
   await step('server-local Mine and canonical deep-link/Back selection; no unqualified reads',async()=>{
    await goto(alpha+'#/conversations/C-1');await show();await row('Alpha Alex chat').waitFor();assert.equal(await row('Alpha Bea chat').count(),0);
    assert.equal(await row('Alpha Alex chat').getAttribute('aria-current'),'true');
