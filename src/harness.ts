@@ -11,7 +11,9 @@ import type { CostGroup } from './codex-cost.ts';
 import type { AccountUsage } from './accounts.ts';
 import { selectWorker } from './worker-selection.ts';
 import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink } from './reviews.ts';
-import type { ReviewPacket, ReviewRound, ReviewVerdict } from './reviews.ts';
+import type { PinnedHead, ReviewPacket, ReviewRound, ReviewVerdict } from './reviews.ts';
+import { ghPrHead, githubPrUrl } from './pr-heads.ts';
+import type { PrHeadReader } from './pr-heads.ts';
 import { renderEntry } from './startup-documents.ts';
 import { sharedWorkerWorkdirs } from './worker-workdirs.ts';
 import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
@@ -175,6 +177,8 @@ export class RoleAccountUnavailableError extends HarnessError {}
 
 export class Harness {
   db: DB;
+  /** T-243: how a PR-link review packet learns each PR's head. Tests replace it; production asks gh as the operator. */
+  prHeadReader: PrHeadReader = ghPrHead;
   constructor(db: DB = new DB()) { this.db = db; this.ensureDefaultAccounts(); }
 
   get context() { return this.db.context; }
@@ -3103,9 +3107,12 @@ export class Harness {
    * (an item with reviewer_id) open; the reviewer ticks it with a one-line verdict. Findings go in one review chat per ticket.
    */
   reviewRequest(by: number, ticketId: number, note?: string, packet?: ReviewPacket) {
+    const parsed = packet ? reviewPacketSchema.parse({ ...packet, brief: [packet.brief?.trim(), note?.trim()].filter(Boolean).join('\n\n') || undefined }) : undefined;
+    // T-243: a packet of PR link(s) alone is pinned to each PR's head as read now, outside the transaction (gh is slow).
+    const heads = parsed && !parsed.commit && !parsed.artifact ? this.readPrHeads(parsed.prs, 'review') : undefined;
     return this.db.tx(() => {
       const t = this.ticket(ticketId), me = this.staff(by);
-      const source = packet ? packetIdentity(reviewPacketSchema.parse({ ...packet, brief: [packet.brief, note?.trim()].filter(Boolean).join('\n\n') })) : undefined;
+      const source = parsed ? packetIdentity(parsed, heads) : undefined;
       if (packet?.artifact && !existsSync(this.vaultPath(parseId(packet.artifact)))) fail('Review artifact is not accessible in the vault.');
       if (closed(t.status)) fail(`T-${t.id} is ${t.status}; there is nothing to review. Ask the owner to reopen it.`);
       if (by !== t.assignee_id && by !== t.owner_id && !this.canManage(me)) fail(`Only the assignee or owner of T-${t.id} (or a manager) can ask for its review.`);
@@ -3162,7 +3169,7 @@ export class Harness {
           'task.round': String(round), 'task.ticket': `T-${t.id}`, 'task.requester': me.handle,
           'task.sourceid': source.id, 'task.packet': source.json,
         }) : `Review round ${round} of T-${t.id}, requested by @${me.handle}. Source ${source.id}.\n\n${source.json}\n\n`
-          + `Read ticket_get and review_get(ticket=T-${t.id}, round=${round}), verify this exact source independently, then use review_submit with this round and source_id. `
+          + `Read ticket_get and review_get(ticket=T-${t.id}, round=${round}). Confirm the PR head matches the pinned head (or the exact commit), read the diff and CI, and don't re-run tests; then use review_submit with this round and source_id. `
           + `Return one overall verdict, every actionable finding grouped P1/P2/P3 with location and requested change, and the full supporting report. `
           + `Use direct clarification only for missing facts that block review. Do not post routine progress/verdict chat or use item_set. Do not edit files, change status or assignee. This generic verdict does not grant Git publication approval.`)
           + (this.renderCodeRefs(t.id) ? '\n\n' + this.renderCodeRefs(t.id) : '');
@@ -3206,6 +3213,74 @@ export class Harness {
     });
   }
 
+  /** Reads every PR's head; refuses non-GitHub links, closed PRs and unreadable ones with one clear message. */
+  private readPrHeads(prs: string[], purpose: 'review' | 'rebase'): PinnedHead[] {
+    if (!prs.length) fail('Give the PR link(s) to review, or for work with no PR an exact commit or artifact.');
+    const bad = prs.filter(u => !githubPrUrl(u));
+    if (bad.length) fail(`Not a GitHub pull request URL: ${bad.join(', ')}. Use https://github.com/<owner>/<repo>/pull/<n>, or give an exact commit.`);
+    return [...new Set(prs)].map(pr => {
+      let read;
+      try { read = this.prHeadReader(pr); }
+      catch (e) { return fail(`Could not read the head of ${pr}: ${(e as Error).message}. ${purpose === 'review' ? 'Retry, or give the exact commit in the packet.' : 'Retry shortly.'}`); }
+      if (read.state !== 'OPEN') fail(`${pr} is ${read.state.toLowerCase()}; only an open PR can be ${purpose === 'review' ? 'reviewed by link' : 'rebased onto a review'}.`);
+      return { pr, head: read.head };
+    });
+  }
+
+  /** The heads a round was pinned to, its trivial rebases (T-243), and the heads its PASS now covers. */
+  private roundHeads(r: ReviewRound) {
+    const pinned: PinnedHead[] = JSON.parse(r.packet_json).heads ?? [];
+    if (!pinned.length) return {};
+    const rebases = this.db.all<{ id: number; actor_id: number; payload: string; created_at: string }>(
+      `SELECT id,actor_id,payload,created_at FROM events WHERE type='review.rebased' AND entity_type='ticket' AND entity_id=? ORDER BY id`, r.ticket_id)
+      .map(e => ({ event: e.id, by: e.actor_id, at: e.created_at, ...JSON.parse(e.payload) as { request_event_id: number; moved: { pr: string; from: string; to: string }[]; note: string } }))
+      .filter(e => e.request_event_id === r.request_event_id);
+    const current = new Map(pinned.map(h => [h.pr, h.head]));
+    for (const e of rebases) for (const m of e.moved) current.set(m.pr, m.to);
+    return { heads: pinned,
+      rebases: rebases.map(e => ({ event: e.event, by: '@' + this.staff(e.by).handle, at: e.at, moved: e.moved, note: e.note })),
+      current_heads: [...current].map(([pr, head]) => ({ pr, head })) };
+  }
+
+  /**
+   * T-243: the author rebased a PR whose PASS should stand (no conflicts in the changed files). Records old → new head with
+   * the author's note, keeps the PASS, and tells the reviewer quietly. A non-trivial rebase is a new review_request round.
+   */
+  reviewRebase(by: number, ticketId: number, note: string) {
+    const text = note?.trim() ?? '';
+    if (!text || /[\r\n]/.test(text) || text.length > 240) fail('Give one line (max 240 chars) saying why the rebase is trivial, e.g. "no conflicts in changed files".');
+    const t = this.ticket(ticketId);
+    if (closed(t.status)) fail(`T-${t.id} is ${t.status}.`);
+    if (by !== t.assignee_id || this.staff(by).status !== 'active') fail(`Only the active assignee of T-${t.id} can record a rebase of its reviewed PR.`);
+    const round = () => {
+      const latest = this.db.get<{ id: number }>(`SELECT id FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1`, t.id);
+      const r = latest && this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE request_event_id=?', latest.id);
+      if (!r || r.superseded_at) return fail(`T-${t.id} has no current structured review round.`);
+      if (!r.result_json || JSON.parse(r.result_json).verdict !== 'pass') return fail(`Round ${r.round} of T-${t.id} has no PASS to keep. Request a review round instead.`);
+      const item = this.db.get<Item>('SELECT * FROM items WHERE id=?', r.item_id);
+      if (!item || item.state !== 'done') return fail(`The review check of T-${t.id} is no longer passed. Request a review round instead.`);
+      const now_ = this.roundHeads(r);
+      if (!now_.current_heads) return fail(`Round ${r.round} of T-${t.id} was not requested by PR link, so there is no PR head to move. Request a review round for the new commit.`);
+      return { r, current: now_.current_heads };
+    };
+    const before = round();
+    const fresh = this.readPrHeads(before.current.map(h => h.pr), 'rebase');
+    return this.db.tx(() => {
+      const { r, current } = round();
+      if (r.request_event_id !== before.r.request_event_id) fail('The review round changed while the PR was being read. Retry.');
+      const moved = fresh.map(f => ({ pr: f.pr, from: current.find(c => c.pr === f.pr)!.head, to: f.head })).filter(m => m.from !== m.to);
+      if (!moved.length) fail('No PR head has moved since the reviewed (or last recorded) head; nothing to record.');
+      const reviewer = this.staff(r.reviewer_id), lines = moved.map(m => `${m.pr} ${m.from.slice(0, 12)} → ${m.to.slice(0, 12)}`).join('; ');
+      const event = this.emit({ type: 'review.rebased', entity: ['ticket', t.id], actor: by, explicitOnly: true,
+        notify: reviewer.status === 'active' ? [reviewer.id] : [],
+        summary: `T-${t.id}: the author recorded a trivial rebase; your round ${r.round} PASS stands. ${lines}. Note: ${text}. No action needed.`,
+        payload: { request_event_id: r.request_event_id, round: r.round, moved, note: text } });
+      this.logTicket(t.id, by, 'note', `Trivial rebase, round ${r.round} PASS kept: ${lines} (${text})`);
+      return { recorded: event, round: r.round, moved, note: text,
+        next: 'The PASS covers the new head. Merge still needs green CI on it. A rebase that resolved conflicts or changed behaviour needs a new review_request round instead.' };
+    });
+  }
+
   /** T-125 owns this optional column. Never create an approval here; all review-bearing changes invalidate it. */
   private clearReviewApproval(itemId: number) {
     const row = this.db.get<Record<string, unknown>>('SELECT * FROM items WHERE id=?', itemId);
@@ -3223,6 +3298,7 @@ export class Harness {
     return { ticket: `T-${r.ticket_id}`, round: r.round, request_event_id: r.request_event_id,
       requester: '@' + this.staff(r.requester_id).handle, reviewer: '@' + this.staff(r.reviewer_id).handle, check: r.item_id,
       source_id: r.source_id, packet: JSON.parse(r.packet_json), result,
+      ...this.roundHeads(r),
       outcome: result ? reviewResultText(ticketId, r.round, result) : 'pending',
       report_link: reviewReportLink(ticketId, r.round), retention: 'retained; no automatic expiry',
       superseded: !!r.superseded_at || r.request_event_id !== this.db.get<{ id: number }>(`SELECT id FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1`, ticketId)?.id,
