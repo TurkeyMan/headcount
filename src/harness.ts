@@ -2103,6 +2103,36 @@ export class Harness {
     });
   }
 
+  /** T-266: the global pause, if on. */
+  hostHold(): { paused_at: string; paused_by: string } | undefined {
+    return this.db.get<{ paused_at: string; paused_by: string }>(
+      'SELECT h.paused_at, s.handle AS paused_by FROM host_hold h JOIN staff s ON s.id=h.paused_by WHERE h.singleton=1');
+  }
+
+  /**
+   * T-266 global pause, for humans and managers. While held the host lets turns in progress finish but delivers nothing new: no notices
+   * (so no steering and no wake-ups), no announcements, no queued session starts, no idle nudges or sweeps. Everything waits and goes
+   * out on resume. Per-agent pause (staff.status) is untouched, so resuming restores each agent's own state. Survives host restarts.
+   */
+  setHostPaused(by: number, paused: boolean): string {
+    return this.db.tx(() => {
+      const me = this.staff(by);
+      if (!this.canManage(me)) fail('Only a human or a manager can pause or resume all agents.');
+      const hold = this.hostHold();
+      const running = this.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n;
+      if (paused) {
+        if (hold) return `All agents are already paused (by @${hold.paused_by} at ${hold.paused_at}).`;
+        this.db.run('INSERT INTO host_hold (singleton, paused_at, paused_by) VALUES (1, ?, ?)', now(), me.id);
+        this.emit({ type: 'host.paused', entity: ['staff', me.id], actor: by, summary: `@${me.handle} paused all agents. Turns in progress finish; nothing new is delivered until resumed.` });
+        return `Paused all agents. ${running ? `${running} turn${running === 1 ? '' : 's'} in progress will finish; then` : 'Nothing is running;'} nothing new is delivered or started until resumed.`;
+      }
+      if (!hold) return 'Agents are not globally paused.';
+      this.db.run('DELETE FROM host_hold WHERE singleton=1');
+      this.emit({ type: 'host.resumed', entity: ['staff', me.id], actor: by, summary: `@${me.handle} resumed all agents.` });
+      return 'Resumed all agents. Waiting notices and queued sessions go out now; agents paused individually stay paused.';
+    });
+  }
+
   /**
    * Administrative retirement of one worker from the team menu (T-236, contract C-743 #6391; same semantics as position_delete, C-670).
    * Sticky: admin_retired_at blocks every revival path (mentions, 1:1 posts, reassignment, review affinity) and new seats.

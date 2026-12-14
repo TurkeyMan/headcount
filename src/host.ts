@@ -438,11 +438,14 @@ export class Host {
     try { for (const line of this.h.completeLiveHandovers()) this.opts.log(`[host] ${line}`); }
     catch (e) { this.opts.log(`[host] live handover completion failed: ${(e as Error).message}`); }
     const cutoff = new Date(Date.now() - this.opts.debounceMs).toISOString();
+    // T-266 global pause: turns in progress run to the end; nothing new is delivered (no steering, wake-ups or announcements), no queued
+    // session starts, and no nudge or idle sweep acts on agents that are idle only because of the hold. "Pause now" stops still apply.
+    const globalHold = !!this.h.hostHold();
     // Quiet notices (QUIET_TYPES) never wake anyone on their own: they ride along with the next wake-up, or go as one batch once QUIET_BATCH pile up.
     // Lazy event types and recipient-specific lazyFor records never wake or count towards a quiet batch.
     const sqlList = (ts: string[]) => ts.map(t => `'${t}'`).join(',');
     const quiet = sqlList(QUIET_TYPES), lazy = awarenessNoticeSql(), awareness = awarenessNoticeSql(QUIET_TYPES);
-    const pending = this.h.db.all<{ staff_id: number; last: number; newest: string | null; urgent: number; loud: number; batch: number }>(
+    const pending = globalHold ? [] : this.h.db.all<{ staff_id: number; last: number; newest: string | null; urgent: number; loud: number; batch: number }>(
       `SELECT n.staff_id, MAX(n.id) AS last, MAX(CASE WHEN NOT ${lazy} THEN n.created_at END) AS newest, MAX(n.urgent) AS urgent,
               SUM(NOT ${awareness}) AS loud, SUM(e.type IN (${quiet}) AND NOT ${lazy}) AS batch
          FROM notices n JOIN staff s ON s.id=n.staff_id JOIN events e ON e.id=n.event_id
@@ -507,7 +510,7 @@ export class Host {
         this.reportStartFailure(p.staff_id, error.message);
       }
     }
-    this.routeBroadcasts();
+    if (!globalHold) this.routeBroadcasts();
     // T-43 "Pause now": stop the running turn; afterTurn requeues it (a host abort, not an error) to carry on when resumed
     for (const { id } of this.h.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status='running' AND pause_now=1`)) {
       const live = this.running.get(id);
@@ -520,7 +523,7 @@ export class Host {
     }
     const held = new Map<number, boolean>();
     // a paused agent's queued session waits, including a worker's first one (T-43)
-    for (const s of this.h.db.all<Session>(`SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at`)) {
+    for (const s of globalHold ? [] : this.h.db.all<Session>(`SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at`)) {
       if (this.running.size >= this.opts.maxConcurrent) break;
       if (this.running.has(s.id)) continue;
       if (s.error) {
@@ -535,9 +538,9 @@ export class Host {
       void this.runTurn(s.id);
     }
     for (const dir of [...this.leftovers.keys()]) this.removeHome(dir);
-    this.sweep();
+    if (!globalHold) this.sweep();
     this.compressRecords();
-    this.nudge();
+    if (!globalHold) this.nudge();
     if (Date.now() >= this.clockDue) {
       this.h.db.tx(() => { for (const e of clockScan(this.h)) this.h.emit(e); });
       this.clockDue = Date.now() + CLOCK_SCAN_MS;
