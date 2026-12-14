@@ -33,3 +33,4 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/collaboration.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/person-details-route-focus.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/people-escape-layers.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/people-touch-layers.ts

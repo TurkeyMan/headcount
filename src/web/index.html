@@ -106,7 +106,10 @@ dialog.menu-dialog button.danger { background: var(--bad); color: #fff; border-c
 @keyframes model-pulse { 50% { opacity: .9; transform: scale(.9); } }
 @keyframes model-nudge { 0%, 80%, 100% { transform: none; } 90% { transform: scale(1.1); } }
 .person .wait:hover, .person .wait.open, .person .wait:focus-visible { color: var(--ink); background: var(--panel); }
-.waitpop { position: fixed; z-index: 50; max-width: 340px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.18); padding: 4px 0 6px; font-size: 13px; }
+/* T-301: above the narrow drawer (80) like .menu; a tapped (pinned) card or open menu sits over a transparent scrim that takes the
+   dismissing tap, so the tap never also reaches the control beneath it. */
+.layer-scrim { position: fixed; inset: 0; z-index: 89; background: transparent; -webkit-tap-highlight-color: transparent; }
+.waitpop { position: fixed; z-index: 90; max-width: 340px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.18); padding: 4px 0 6px; font-size: 13px; }
 .waitpop .head { padding: 4px 10px 6px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); margin-bottom: 4px; }
 .waitpop .wline { padding: 3px 10px; line-height: 1.6; }
 .waitpop .chip { display: inline-block; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; color: var(--ink); }
@@ -1364,9 +1367,17 @@ const waits = p => (p.waiting || []).length > 0 || !!p.rest || !!p.start_error;
 const startLine = e => e.reason + (e.at ? ` (${ago(e.at)})` : '');
 const restLine = r => `${r.category}${r.on ? ' on ' + r.on : ''}${r.reason ? ': ' + r.reason : ''}`;
 const waitSummary = p => [(p.waiting || []).length ? 'Waiting on ' + p.waiting.map(w => `${w.who} ${WAIT_WHY[w.why]} ${w.ref}`).join('; ') : '', p.rest ? 'Says: ' + restLine(p.rest) : '', p.start_error ? 'Cannot start: ' + startLine(p.start_error) : ''].filter(Boolean).join(' · ');
-let waitFor = null, waitHide = 0;
+let waitFor = null, waitHide = 0, waitPinned = false;
+/** T-301: a transparent full-window layer under an open People menu or tapped wait card. A tap or click on it only dismisses that
+ *  layer (the same path as Escape), so dismissing never also activates the row control beneath. */
+function layerScrim(kind) {
+  const scrim = el('div', { class: 'layer-scrim', 'data-for': kind, 'aria-hidden': 'true',
+    onclick: e => { e.preventDefault(); e.stopPropagation(); dismissPeopleLayer(); } });
+  document.body.append(scrim);
+}
 function waitIcon(p, left) {
-  const open = e => { e.preventDefault(); e.stopPropagation(); openWait(p.handle, e.currentTarget); };
+  // A click or tap pins the card (with its scrim) so it stays until dismissed; hover alone still opens an unpinned card.
+  const open = e => { e.preventDefault(); e.stopPropagation(); openWait(p.handle, e.currentTarget, true); };
   const icon = el('span', { class: 'wait' + (waitFor === p.handle ? ' open' : ''), 'data-h': p.handle, style: `left:${Math.max(1, left)}px`, role: 'button', tabindex: 0,
     'aria-label': waitSummary(p), onclick: open, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') open(e); } });
   icon.append(octicon('hourglass'));
@@ -1386,14 +1397,20 @@ function waitCard(p) {
       el('a', { class: 'chip', href: href(w), title: w.title || w.ref }, w.ref + (w.label ? ' ' + w.label : '')),
       w.why === 'decision' || w.why === 'assistance' || w.why === 'question' ? el('div', { class: 'muted' }, w.title) : null))];
 }
-function closeWait() { clearTimeout(waitHide); document.querySelector('.waitpop')?.remove(); document.querySelectorAll('.wait.open').forEach(b => b.classList.remove('open')); waitFor = null; }
-function openWait(handle, icon) {
+function closeWait() { clearTimeout(waitHide); document.querySelector('.waitpop')?.remove(); document.querySelector('.layer-scrim[data-for="wait"]')?.remove(); document.querySelectorAll('.wait.open').forEach(b => b.classList.remove('open')); waitFor = null; waitPinned = false; }
+function openWait(handle, icon, pin = false) {
   clearTimeout(waitHide);
   const p = S.staff.find(s => s.handle === handle);
   if (!p || !waits(p)) return closeWait();
-  if (waitFor === handle && document.querySelector('.waitpop')) return;
+  if (waitFor === handle && document.querySelector('.waitpop')) {
+    // Touch fires a synthetic mouseover before the click, so the card is often already open (unpinned) when the tap lands.
+    if (pin && !waitPinned) { waitPinned = true; layerScrim('wait'); }
+    return;
+  }
+  if (waitPinned && !pin) return;   // a pinned card stays until dismissed; hovering another hourglass does not replace it
   closeWait(); closeMenu();
   waitFor = handle; icon.classList.add('open');
+  if (pin) { waitPinned = true; layerScrim('wait'); }
   const pop = el('div', { class: 'waitpop', role: 'tooltip', onclick: e => e.stopPropagation() }, waitCard(p));
   document.body.append(pop);
   const r = icon.getBoundingClientRect(), w = pop.offsetWidth, hgt = pop.offsetHeight;
@@ -1411,23 +1428,24 @@ document.addEventListener('mouseover', e => {
   const icon = e.target.closest?.('.wait');
   if (icon) return openWait(icon.dataset.h, icon);
   if (e.target.closest?.('.waitpop')) return clearTimeout(waitHide);
-  if (waitFor) { clearTimeout(waitHide); waitHide = setTimeout(closeWait, 300); }
+  if (waitFor && !waitPinned) { clearTimeout(waitHide); waitHide = setTimeout(closeWait, 300); }
 });
-document.addEventListener('click', e => { if (waitFor && !e.target.closest?.('.waitpop')) closeWait(); });
+document.addEventListener('click', e => { if (waitFor && !waitPinned && !e.target.closest?.('.waitpop')) closeWait(); });
 addEventListener('hashchange', closeWait);
 addEventListener('resize', closeWait);
 document.getElementById('side')?.addEventListener('scroll', closeWait);
 /** T-43: the "..." actions for a team member. The menu lives on <body>, so the sidebar's 3s re-render does not close it. */
 let menuFor = null;
-function closeMenu() { document.querySelector('.menu')?.remove(); document.querySelectorAll('.more.open').forEach(b => b.classList.remove('open')); menuFor = null; }
+function closeMenu() { document.querySelector('.menu')?.remove(); document.querySelector('.layer-scrim[data-for="menu"]')?.remove(); document.querySelectorAll('.more.open').forEach(b => b.classList.remove('open')); menuFor = null; }
 function moreButton(p) {
   const btn = el('button', { class: 'more' + (menuFor === p.handle ? ' open' : ''), type: 'button', title: 'Actions', 'aria-label': `Actions for ${p.display || p.name}`, 'aria-haspopup': 'menu',
     onclick: e => { e.preventDefault(); e.stopPropagation(); if (menuFor === p.handle) closeMenu(); else openMenu(p, btn); } }, '⋯');
   return btn;
 }
 function openMenu(p, btn) {
-  closeMenu();
+  closeMenu(); closeWait();
   menuFor = p.handle; btn.classList.add('open');
+  layerScrim('menu');
   const note = el('div', { class: 'err', hidden: true });
   const run = (args, after) => async e => {
     e.stopPropagation();
@@ -1587,15 +1605,19 @@ document.addEventListener('click', () => { if (menuFor) closeMenu(); });
 // T-289: Escape dismisses only the innermost open People layer. The row menu or wait popover takes it first (capture phase)
 // and marks it handled, so the narrow People drawer (shell, bubble phase) stays open until the next Escape. A native dialog
 // keeps its own Escape. Focus that was in the closed layer (or lost) returns to the row control that opened it.
-document.addEventListener('keydown', e => {
-  if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('dialog[open]')) return;
+// T-301: a tap or click on the layer's scrim dismisses the same way.
+function dismissPeopleLayer() {
   const layer = menuFor ? { handle: menuFor, node: document.querySelector('.menu'), control: '.more', close: closeMenu }
     : waitFor ? { handle: waitFor, node: document.querySelector('.waitpop'), control: '.wait', close: closeWait } : null;
-  if (!layer) return;
-  e.preventDefault();
+  if (!layer) return false;
   const active = document.activeElement, inside = !active || active === document.body || !!layer.node?.contains(active);
   layer.close();
   if (inside) document.querySelector(`#team .person[data-handle="${CSS.escape(layer.handle)}"] ${layer.control}`)?.focus();
+  return true;
+}
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('dialog[open]')) return;
+  if (dismissPeopleLayer()) e.preventDefault();
 }, true);
 addEventListener('hashchange', closeMenu);
 addEventListener('resize', closeMenu);
