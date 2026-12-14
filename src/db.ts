@@ -370,6 +370,8 @@ export class DB {
         this.ensureColumn('accounts', 'usage_json', 'TEXT');   // last reading of identity, limits and models
         this.ensureColumn('accounts', 'usage_at', 'TEXT');
         this.ensureColumn('accounts', 'default_model', 'TEXT');
+        this.ensureColumn('accounts', 'disabled_at', 'TEXT');   // T-234: kept as history, never selected while set
+        this.ensureColumn('accounts', 'disabled_reason', 'TEXT');
         this.ensureColumn('requests', 'working_on', "TEXT NOT NULL DEFAULT ''");   // what the asker is in the middle of
         this.ensureColumn('requests', 'refs', "TEXT NOT NULL DEFAULT '[]'");   // tickets, conversations, articles the decider may need to open
         this.ensureColumn('requests', 'why_yours', "TEXT NOT NULL DEFAULT ''");   // why the asker cannot settle it themselves

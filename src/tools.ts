@@ -226,12 +226,18 @@ tool('staff_delete', 'Delete a retired worker\'s records for good (D-118). Remov
   handle: z.string(), confirm: z.string().describe('The worker\'s handle, typed out, to confirm'),
 }, (c, a) => c.h.deleteWorker(c.staffId, a.handle, a.confirm));
 tool('account_list', 'The accounts agent sessions can run under, each with its provider (claude or codex), the models it offers and its current usage limits. An account is a named sign-in; secrets are never stored or shown.', {},
-  c => c.h.accounts().map(a => { const v = c.h.accountView(a); return { id: v.id, name: v.name, provider: v.provider, kind: v.kind, note: v.note, default_model: v.default_model || v.usage?.default_model || null, signed_in: v.usage?.ok ?? null,
+  c => c.h.accounts().map(a => { const v = c.h.accountView(a); return { id: v.id, name: v.name, provider: v.provider, kind: v.kind, note: v.note, ...(v.disabled ? { disabled: true, disabled_at: v.disabled_at, disabled_reason: v.disabled_reason } : {}), default_model: v.default_model || v.usage?.default_model || null, signed_in: v.usage?.ok ?? null,
     limits: v.usage?.windows.map(w => `${w.label} ${w.used_pct ?? '?'}% used`) ?? [], models: v.usage?.models.map(m => m.id) ?? [] }; }));
 tool('account_define', 'Register or update an account. provider "claude" or "codex" decides which agent runtime its sessions use. kind "default": the sign-in this machine already has for that provider. kind "config_dir": a separate profile directory (left empty, the harness creates one) that a person signs in to once. kind "api_key_env" (claude only): value is the NAME of an environment variable, set where the host runs, that holds an API key. Never put a key itself here. Requires management rights.', {
   name: z.string(), provider: z.enum(['claude', 'codex']).optional(), kind: z.enum(['default', 'config_dir', 'api_key_env']).optional(), value: z.string().optional(), note: z.string().optional(),
   default_model: z.string().max(200).optional().describe('The model to offer when a role has no configured pairs. Leave blank to use the provider default.'),
-}, (c, a) => { requireManager(c); return c.h.accountView(c.h.defineAccount(a)); });
+  disabled: z.boolean().optional().describe('true retires the account: it stays as history (sessions, usage and ledger keep pointing at it) but nothing selects it and naming it is refused. Refused while a person or role still names it; clear those first. false re-enables it.'),
+  disabled_reason: z.string().max(300).optional().describe('Why it is disabled, shown with the account'),
+}, (c, a) => {
+  requireManager(c);
+  const { account, live_sessions } = c.h.manageAccount(c.staffId, a);
+  return { ...c.h.accountView(account), ...(live_sessions.length ? { live_sessions_left_running: live_sessions } : {}) };
+});
 tool('account_delete', 'Remove an account. Roles retain unavailable model entries for the deleted account. Requires management rights.', { name: z.string() },
   (c, a) => { requireManager(c); c.h.deleteAccount(a.name); return 'Deleted'; });
 
