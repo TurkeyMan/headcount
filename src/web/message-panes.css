@@ -13,3 +13,9 @@
 .message-pane .attbar .thumb{display:flex;align-items:center;gap:6px}
 .message-pane .attbar .thumb button{position:static;width:auto;height:auto;min-height:32px;padding:4px 8px;border-radius:4px;line-height:1.2;white-space:nowrap}
 @media(max-width:759px){.message-pane .attbar .thumb button{min-height:44px}}
+
+/* T-302 ordinary entry: canonical-view link, journalled unknown-outcome controls and "Open beside" entry points. */
+.message-pane-details{align-self:flex-start;margin:4px 8px 0;font-size:12px}
+.message-journal{display:flex;gap:8px;align-items:center;padding:4px 8px}.message-journal[hidden]{display:none}
+.open-beside{margin-left:auto;padding:6px 12px}
+@media(max-width:759px){.message-pane-details,.message-journal a,.message-journal button,.open-beside{min-height:44px;display:inline-flex;align-items:center}}
