@@ -50,7 +50,8 @@ const gh = async (args: string[], signal?: AbortSignal) => {
   if (args[0] === 'api' && args[1] === `repos/acme/widgets/compare/master...${pr.head}`) return `${pr.behind}\n`;
   throw new Error(`unexpected gh ${args.join(' ')}`);
 };
-let clock = Date.parse('2026-12-14T10:00:00Z');
+// Ahead of real time: actions are queued with the real clock and must be due.
+let clock = Date.now() + 3_600_000;
 const lifecycle = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1000 });
 const mutations = () => ghCalls.filter(a => a[1] === 'ready').map(a => a.join(' '));
 const log = (t: number) => call(boss, 'ticket_get', { ticket: `T-${t}`, log: 30 });
