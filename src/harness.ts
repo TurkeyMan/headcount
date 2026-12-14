@@ -2103,6 +2103,47 @@ export class Harness {
     });
   }
 
+  /** T-266: the global pause, if on. confirmed_at is null while it is still "pausing" (see setHostPaused). */
+  hostHold(): { paused_at: string; paused_by: string; confirmed_at: string | null } | undefined {
+    return this.db.get<{ paused_at: string; paused_by: string; confirmed_at: string | null }>(
+      'SELECT h.paused_at, s.handle AS paused_by, h.confirmed_at FROM host_hold h JOIN staff s ON s.id=h.paused_by WHERE h.singleton=1');
+  }
+
+  /** T-266: the host confirms a pending pause once no message is mid-handoff to a runtime. True if this call confirmed it. */
+  confirmHostHold(): boolean {
+    return this.db.run('UPDATE host_hold SET confirmed_at=? WHERE singleton=1 AND confirmed_at IS NULL', now()).changes > 0;
+  }
+
+  /**
+   * T-266 global pause, for humans and managers. While held the host lets turns in progress finish but delivers nothing new: no notices
+   * (so no steering and no wake-ups), no announcements, no queued session starts, no idle nudges or sweeps. Everything waits and goes
+   * out on resume. Per-agent pause (staff.status) is untouched, so resuming restores each agent's own state. Survives host restarts.
+   * Two-phase: the row stops every new delivery decision at once, but a message the host had already decided to hand to a runtime
+   * may still be on its way. So the pause is "pausing" until the running host confirms no handoff is in flight (Host.tick); only then
+   * is it reported as in effect. Only the host itself confirms (it alone knows what is in flight); nothing here infers that from a
+   * heartbeat. With no host running, it stays "pausing" and the next host confirms it on its first tick, before it can hand anything over.
+   */
+  setHostPaused(by: number, paused: boolean): string {
+    return this.db.tx(() => {
+      const me = this.staff(by);
+      if (!this.canManage(me)) fail('Only a human or a manager can pause or resume all agents.');
+      const hold = this.hostHold();
+      const running = this.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n;
+      if (paused) {
+        if (hold) return hold.confirmed_at ? `All agents are already paused (by @${hold.paused_by} at ${hold.paused_at}).`
+          : `All agents are already pausing (by @${hold.paused_by}); the host confirms once no message is mid-handoff.`;
+        this.db.run('INSERT INTO host_hold (singleton, paused_at, paused_by, confirmed_at) VALUES (1, ?, ?, NULL)', now(), me.id);
+        this.emit({ type: 'host.paused', entity: ['staff', me.id], actor: by, summary: `@${me.handle} paused all agents. Turns in progress finish; nothing new is delivered until resumed.` });
+        const finish = running ? `${running} turn${running === 1 ? '' : 's'} in progress will finish; nothing new is delivered or started until resumed.` : 'Nothing new is delivered or started until resumed.';
+        return `Pausing all agents. ${finish} The running host confirms it within a few seconds, once no message is mid-handoff (or on its first tick if it is not running now); the banner then shows it in effect.`;
+      }
+      if (!hold) return 'Agents are not globally paused.';
+      this.db.run('DELETE FROM host_hold WHERE singleton=1');
+      this.emit({ type: 'host.resumed', entity: ['staff', me.id], actor: by, summary: `@${me.handle} resumed all agents.` });
+      return 'Resumed all agents. Waiting notices and queued sessions go out now; agents paused individually stay paused.';
+    });
+  }
+
   /**
    * Administrative retirement of one worker from the team menu (T-236, contract C-743 #6391; same semantics as position_delete, C-670).
    * Sticky: admin_retired_at blocks every revival path (mentions, 1:1 posts, reassignment, review affinity) and new seats.

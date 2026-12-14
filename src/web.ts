@@ -331,7 +331,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       portSource: opts.portSource ?? (opts.port === undefined ? 'startWeb default' : 'startWeb port argument'), me: h.staff(meId).handle })],
     ['GET /api/model-options', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET /api/state', /^\/api\/state$/, () => ({
-      host: hostAlive(), can_restart: h.canManage(h.staff(meId)), waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
+      host: hostAlive(), can_restart: h.canManage(h.staff(meId)), host_paused: h.hostHold() ?? null,
+      running_turns: h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n, waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
       staff: stateRows(),

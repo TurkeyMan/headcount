@@ -229,6 +229,12 @@ CREATE INDEX IF NOT EXISTS landings_state ON landings(state, id);
 CREATE TABLE IF NOT EXISTS github_follower (
   singleton INTEGER PRIMARY KEY CHECK (singleton=1)
 );
+-- T-266 global pause: a row means the host is held. Running turns finish; nothing new is delivered, started or routed until it is deleted.
+-- confirmed_at: set by the host once no message is mid-handoff to a runtime; until then the pause is shown as "pausing", not in effect.
+CREATE TABLE IF NOT EXISTS host_hold (
+  singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+  paused_at TEXT NOT NULL, paused_by INTEGER NOT NULL REFERENCES staff(id), confirmed_at TEXT
+);
 CREATE TABLE IF NOT EXISTS github_deployments (
   id INTEGER PRIMARY KEY,
   base_id TEXT NOT NULL, candidate_id TEXT NOT NULL,

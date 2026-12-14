@@ -103,6 +103,9 @@ const inside = (root: string, p: string) => { const r = relative(root, p); retur
 tool('host_restart', 'Gracefully restart the host. Active sessions resume; idle sessions stay idle. Requires management rights. dry_run defaults to true and lists turns that would be interrupted and sessions already queued.', {
   dry_run: z.boolean().optional(),
 }, (c, a) => { requireManager(c); return requestRestart(c.h, c.staffId, a.dry_run ?? true); });
+tool('host_pause', 'Pause or resume all agents at once (humans and managers). Paused: turns in progress finish, then nothing new is delivered or started; notices, messages and queued work wait and go out on resume. Survives host restarts. Agents paused individually with staff_pause stay paused after a global resume.', {
+  paused: z.boolean(),
+}, (c, a) => c.h.setHostPaused(c.staffId, a.paused));
 
 // ── images posted with a message (T-22) ──
 tool('knowledge_query', 'Opt-in Knowledge Base search over actual articles, conversations and tickets in the caller context. No types means all three; types OR, tags AND text. Each bounded batch returns counts and tag overlaps for that batch only. Accumulate continuations for full discovery; counts remain incomplete until complete=true. Legacy search and tags_list are unchanged.', knowledgeShape,

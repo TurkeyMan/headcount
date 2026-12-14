@@ -273,6 +273,8 @@ export class Host {
   private optionSources: Record<keyof HostValues, string>;
   private usageDue = 0;
   private clockDue = 0;
+  /** T-266: steered messages that passed the global-pause check and that a runtime has not yet taken. A pause is confirmed only when empty. */
+  private handoffs = new Set<object>();
   /** Per running session: the conversations whose notices the turn in progress handles (its prompt plus what was steered in). */
   private turnConvs = new Map<number, Set<number>>();
   private beatAt = 0;
@@ -438,11 +440,17 @@ export class Host {
     try { for (const line of this.h.completeLiveHandovers()) this.opts.log(`[host] ${line}`); }
     catch (e) { this.opts.log(`[host] live handover completion failed: ${(e as Error).message}`); }
     const cutoff = new Date(Date.now() - this.opts.debounceMs).toISOString();
+    // T-266 global pause: turns in progress run to the end; nothing new is delivered (no steering, wake-ups or announcements), no queued
+    // session starts, and no nudge or idle sweep acts on agents that are idle only because of the hold. "Pause now" stops still apply.
+    const hold = this.h.hostHold(), globalHold = !!hold;
+    // Two-phase pause: the row stops new decisions at once; it is confirmed (reported in effect) only when no message that passed the
+    // check is still on its way to a runtime. Every handoff checks the row synchronously before registering, so none can start after this.
+    if (hold && !hold.confirmed_at && !this.handoffs.size && this.h.confirmHostHold()) this.opts.log('[host] global pause in effect');
     // Quiet notices (QUIET_TYPES) never wake anyone on their own: they ride along with the next wake-up, or go as one batch once QUIET_BATCH pile up.
     // Lazy event types and recipient-specific lazyFor records never wake or count towards a quiet batch.
     const sqlList = (ts: string[]) => ts.map(t => `'${t}'`).join(',');
     const quiet = sqlList(QUIET_TYPES), lazy = awarenessNoticeSql(), awareness = awarenessNoticeSql(QUIET_TYPES);
-    const pending = this.h.db.all<{ staff_id: number; last: number; newest: string | null; urgent: number; loud: number; batch: number }>(
+    const pending = globalHold ? [] : this.h.db.all<{ staff_id: number; last: number; newest: string | null; urgent: number; loud: number; batch: number }>(
       `SELECT n.staff_id, MAX(n.id) AS last, MAX(CASE WHEN NOT ${lazy} THEN n.created_at END) AS newest, MAX(n.urgent) AS urgent,
               SUM(NOT ${awareness}) AS loud, SUM(e.type IN (${quiet}) AND NOT ${lazy}) AS batch
          FROM notices n JOIN staff s ON s.id=n.staff_id JOIN events e ON e.id=n.event_id
@@ -455,7 +463,10 @@ export class Host {
       if (live?.status === 'running') {
         const steer = this.running.get(live.id)?.steer;
         if (!steer) continue;                                    // still starting up
-        const notices = this.h.takeNotices(p.staff_id, live.id);
+        // T-266: re-checked in the claiming transaction (BEGIN IMMEDIATE serializes with host_pause): a pause committed since the
+        // tick's first read takes nothing, so nothing is steered after the pause was acknowledged
+        const notices = this.h.db.tx(() => this.h.hostHold() ? undefined : this.h.takeNotices(p.staff_id, live.id));
+        if (!notices) continue;
         const ids = notices.map(n => n.id);
         const text = deliveryText(notices, true, live.id);
         if (!text) { this.acknowledge(ids); continue; }
@@ -483,6 +494,7 @@ export class Host {
       // Atomic idle wake-up: notice acknowledgement cannot outlive its queued prompt.
       try {
         this.h.db.tx(() => {
+          if (this.h.hostHold()) return;                  // T-266: paused since the tick's first read; nothing is taken
           let notices = this.h.takeNotices(p.staff_id);   // may include rows that arrived since the peek: harmless, not re-decided
           let more = '';
           if (reviving) {
@@ -507,7 +519,7 @@ export class Host {
         this.reportStartFailure(p.staff_id, error.message);
       }
     }
-    this.routeBroadcasts();
+    if (!globalHold) this.routeBroadcasts();
     // T-43 "Pause now": stop the running turn; afterTurn requeues it (a host abort, not an error) to carry on when resumed
     for (const { id } of this.h.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status='running' AND pause_now=1`)) {
       const live = this.running.get(id);
@@ -520,7 +532,7 @@ export class Host {
     }
     const held = new Map<number, boolean>();
     // a paused agent's queued session waits, including a worker's first one (T-43)
-    for (const s of this.h.db.all<Session>(`SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at`)) {
+    for (const s of globalHold ? [] : this.h.db.all<Session>(`SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at`)) {
       if (this.running.size >= this.opts.maxConcurrent) break;
       if (this.running.has(s.id)) continue;
       if (s.error) {
@@ -535,9 +547,9 @@ export class Host {
       void this.runTurn(s.id);
     }
     for (const dir of [...this.leftovers.keys()]) this.removeHome(dir);
-    this.sweep();
+    if (!globalHold) this.sweep();
     this.compressRecords();
-    this.nudge();
+    if (!globalHold) this.nudge();
     if (Date.now() >= this.clockDue) {
       this.h.db.tx(() => { for (const e of clockScan(this.h)) this.h.emit(e); });
       this.clockDue = Date.now() + CLOCK_SCAN_MS;
@@ -552,6 +564,7 @@ export class Host {
     const { db } = this.h;
     for (const { staff_id } of db.all<{ staff_id: number }>('SELECT DISTINCT staff_id FROM notices WHERE broadcast_pending=1')) {
       db.tx(() => {
+        if (this.h.hostHold()) return;   // T-266: paused since the tick's first read
         const recipient = this.h.staff(staff_id);
         const live = recipient.kind === 'agent' && recipient.status === 'active' ? this.h.activeSession(staff_id) : undefined;
         if (live?.status === 'idle' && !live.end_requested) {
@@ -835,7 +848,9 @@ export class Host {
     try {
       prepared = h.db.tx(() => {
         s = h.session(sessionId);
-        if (s.status === 'queued') return this.claimTurn(s, me, tag);
+        // T-266: the durable boundary for the global pause. host_pause commits in its own BEGIN IMMEDIATE transaction, so a turn is
+        // claimed only if no pause committed first; one committed after this is a turn already in progress, which finishes.
+        if (s.status === 'queued' && !h.hostHold()) return this.claimTurn(s, me, tag);
       });
     } catch (error) {
       this.running.delete(sessionId);
@@ -1138,9 +1153,30 @@ export class Host {
       wake?.();
     };
     const close = () => { closed = true; wake?.(); };
+    // T-266: a steered message is handed to Claude Code only when the generator yields it, and the SDK has taken it once it asks for
+    // the next input (for-await: the loop body, including its write to the CLI, completes first). The hold is checked at the yield; a
+    // message withheld because a pause committed after it was queued is never shown to the agent: it stays in `sent` unanswered, so
+    // the turn hands it back and afterTurn requeues it as the next turn, which waits for the resume. A message that passed the check
+    // is in flight until the SDK takes it; the host does not confirm a pause while any handoff is in flight (see tick), so a pause is
+    // never reported in effect while a message can still reach an agent.
+    const withheld = new Set<string>();
+    let settled = false;   // a successful result arrived while messages were still unread
+    const held = () => !!this.h.hostHold();
+    const handoffs = this.handoffs, mine = new Set<object>();
     async function* input(): AsyncGenerator<SDKUserMessage> {
       for (;;) {
-        while (queue.length) yield queue.shift()!;
+        while (queue.length) {
+          const next = queue.shift()!;
+          if (!sent.get(next.uuid!)?.asPrompt) { yield next; continue; }
+          if (held()) {
+            withheld.add(next.uuid!); unread = Math.max(0, unread - 1);
+            if (settled && unread === 0) close();   // the turn was only waiting for this message
+            continue;
+          }
+          const handoff = {};
+          handoffs.add(handoff); mine.add(handoff);
+          try { yield next; } finally { handoffs.delete(handoff); mine.delete(handoff); }
+        }
         if (closed) return;
         await new Promise<void>(r => { wake = r; });
       }
@@ -1207,10 +1243,11 @@ export class Host {
           // (terminal_reason aborted_streaming/aborted_tools), then runs the message as a new turn. That is a steer, not a failure (T-33).
           const steeredOff = failed && m.subtype === 'error_during_execution' && !ac.signal.aborted
             && (m.terminal_reason === 'aborted_streaming' || m.terminal_reason === 'aborted_tools')
-            && [...sent].some(([u, x]) => x.urgent && !answered.has(u));
+            && [...sent].some(([u, x]) => x.urgent && !answered.has(u) && !withheld.has(u));
           if (steeredOff) this.transcript(sessionId, `INTERRUPTED by an urgent message; the turn continues on it`);
           else if (failed) { error = m.subtype === 'success' ? String(m.result).slice(0, 500) : `${m.subtype}${'errors' in m && m.errors?.length ? `: ${m.errors.join('; ')}` : ''}`; close(); }
           else if (unread === 0) close();        // otherwise a message arrived too late for this turn and Claude Code starts another on it
+          else settled = true;
         }
       }
       if (ac.signal.aborted) error = 'aborted by host';   // whatever the stopped run reported last
@@ -1219,6 +1256,7 @@ export class Host {
       error = ac.signal.aborted ? 'aborted by host' : error ?? (e as Error).message;
     } finally {
       close();
+      for (const x of mine) handoffs.delete(x);   // the run is over: nothing of it is still on its way
     }
     const lost = [...sent].filter(([u, x]) => x.asPrompt && !answered.has(u)).map(([, x]) => x);
     const unanswered = lost.map(x => x.asPrompt!), unansweredConvs = lost.flatMap(x => x.convs ?? []);
@@ -1286,9 +1324,15 @@ export class Host {
       abort: () => { aborted = true; stopped = true; error = 'aborted by host'; if (threadId && turnId) void srv.request('turn/interrupt', { threadId, turnId }).catch(() => {}); setTimeout(() => { srv.kill(); ended(); }, 1500); },
       steer: async (text, _urgent, asPrompt, convs) => {
         if (!threadId || !turnId || stopped) return false;
+        // T-266: the hold is checked and the request written to Codex's stdin (synchronously, in srv.request) inside one BEGIN IMMEDIATE
+        // transaction, so host_pause cannot commit between them: a steer is either written before the pause commits or not at all.
+        // Refused, it returns false and the caller requeues the text as the next turn, which waits for the resume.
+        let sent: Promise<unknown> | undefined;
+        if (!this.h.db.tx(() => { if (this.h.hostHold()) return false; sent = srv.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] }, 15_000); return true; }))
+          return false;
         const entry = { asPrompt, convs, accepted: false }; steers.push(entry);
         const request = (async () => {
-          try { await srv.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] }, 15_000); entry.accepted = true; return true; } catch { return false; }
+          try { await sent; entry.accepted = true; return true; } catch { return false; }
         })();
         pending.add(request);
         try { return await request; } finally { pending.delete(request); }

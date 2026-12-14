@@ -747,6 +747,94 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   ok('pause/resume: paused agents start nothing and their notices wait; "Pause now" stops the turn and requeues it with a pause prompt; managers hear quietly');
 }
 
+// ── global pause (T-266): turns in progress finish, nothing new is delivered or started until resumed ──
+{
+  const { Host } = await import('../src/host.ts');
+  h.db.run(`UPDATE sessions SET status='done' WHERE status IN ('queued','running','idle')`);
+  for (const st of h.staffList()) h.takeNotices(st.id);
+  h.hire({ handle: 'gp-run', kind: 'agent', manager: 'morgan' });
+  h.hire({ handle: 'gp-idle', kind: 'agent', manager: 'morgan' });
+  h.hire({ handle: 'gp-solo', kind: 'agent', manager: 'morgan' });
+  const run = h.staff('gp-run').id, idle = h.staff('gp-idle').id, solo = h.staff('gp-solo').id;
+  throws(() => as('gp-run')('host_pause', { paused: true }), /Only a human or a manager/);
+  const runSid = h.queuePrompt(run, 'working'), idleSid = h.queuePrompt(idle, 'earlier');
+  h.db.run(`UPDATE sessions SET status='running' WHERE id=?`, runSid);
+  h.db.run(`UPDATE sessions SET status='idle' WHERE id=?`, idleSid);
+  manu('staff_pause', { handle: 'gp-solo' });
+  const started: number[] = [], steered: string[] = [];
+  const host = new Host(h, { log: () => {}, debounceMs: 0 });
+  host['usageDue'] = Infinity;
+  host['runTurn'] = (async (id: number) => { started.push(id); }) as typeof host.runTurn;
+  let aborted = 0;
+  host['running'].set(runSid, { abort: () => { aborted++; }, steer: async (text: string) => { steered.push(text); return true; } });
+  assert.match(String(manu('host_pause', { paused: true })), /Pausing all agents\. 1 turn in progress will finish/);
+  assert.equal(h.hostHold()?.confirmed_at, null, 'only the host confirms a pause');
+  assert.match(String(morgan('host_pause', { paused: true })), /already pausing \(by @manu/, 'a manager may use it too; idempotent');
+  assert.equal(h.hostHold()?.paused_by, 'manu');
+  morgan('conv_open', { members: ['gp-run'], message: 'mid-turn message', urgent: true });
+  morgan('conv_open', { members: ['gp-idle'], message: 'wake up' });
+  h.hire({ handle: 'gp-queued', kind: 'agent', manager: 'morgan' });
+  const queued = h.queuePrompt(h.staff('gp-queued').id, 'queued work');
+  const soloSid = h.queuePrompt(solo, 'waits for its own resume');
+  manu('session_input', { session: `S-${idleSid}`, text: 'typed while held' });
+  host.tick(); host.tick();
+  assert.ok(h.hostHold()?.confirmed_at, 'the running host confirms it (nothing in flight)');
+  assert.equal(aborted, 0, 'the turn in progress is not stopped');
+  assert.equal(steered.length, 0, 'nothing is steered into the running turn');
+  assert.equal(started.length, 0, 'no queued session starts and no idle agent is woken');
+  assert.equal(h.session(idleSid).status, 'idle');
+  assert.ok(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', idle)!.n >= 2, 'their notices wait');
+  // the hold is in the database, so a fresh host (a restart) keeps it
+  const host2 = new Host(h, { log: () => {}, debounceMs: 0 });
+  host2['usageDue'] = Infinity;
+  host2['runTurn'] = (async (id: number) => { started.push(id); }) as typeof host2.runTurn;
+  host2.tick();
+  assert.equal(started.length, 0, 'a restarted host stays held');
+  // resume: deliveries and starts go out; the agent paused on its own stays paused
+  assert.match(String(manu('host_pause', { paused: false })), /Resumed all agents/);
+  assert.match(String(manu('host_pause', { paused: false })), /not globally paused/);
+  assert.equal(h.hostHold(), undefined);
+  assert.equal(h.staff('gp-solo').status, 'paused', 'a per-agent pause survives the global resume');
+  host.tick();
+  assert.equal(steered.length, 1, 'the waiting message is steered into the running turn');
+  assert.ok(started.includes(queued) && started.includes(idleSid), 'queued work starts and the idle agent wakes');
+  assert.ok(!started.includes(soloSid), 'the individually paused agent still does not start');
+  assert.equal(h.db.all<{ type: string }>(`SELECT type FROM events WHERE type IN ('host.paused','host.resumed') ORDER BY id`).map(e => e.type).join(), 'host.paused,host.resumed');
+  // transition race (T-266 review): the pause commits after the tick's first read (as from the web or MCP process). Every
+  // durable step re-checks inside its BEGIN IMMEDIATE transaction, so nothing is taken, steered, woken or claimed after it.
+  host['running'].set(runSid, { abort: () => { aborted++; }, steer: async (text: string) => { steered.push(text); return true; } });
+  h.db.run(`UPDATE sessions SET status='done' WHERE status IN ('queued','idle')`);
+  const idle2 = h.queuePrompt(idle, 'earlier again'); h.db.run(`UPDATE sessions SET status='idle' WHERE id=?`, idle2);
+  const queued2 = h.queuePrompt(h.staff('gp-queued').id, 'more queued work');
+  for (const st of h.staffList()) h.takeNotices(st.id);
+  morgan('conv_open', { members: ['gp-run'], message: 'racing steer', urgent: true });
+  morgan('conv_open', { members: ['gp-idle'], message: 'racing wake', urgent: true });
+  const realHold = h.hostHold.bind(h);
+  let reads = 0;
+  h.hostHold = () => {
+    if (reads++ === 0) { h.db.run('INSERT INTO host_hold (singleton, paused_at, paused_by) VALUES (1, ?, ?)', new Date().toISOString(), h.staff('manu').id); return undefined; }
+    return realHold();
+  };
+  let ran = 0;
+  delete (host as any).runTurn;   // the real claim path, with the runtime stubbed
+  host['runClaude'] = async () => { ran++; return {}; };
+  host['runCodex'] = async () => { ran++; return {}; };
+  const steeredBefore = steered.length;
+  try { host.tick(); await Promise.all([...host['tasks']]); } finally { h.hostHold = realHold; }
+  assert.equal(steered.length, steeredBefore, 'no steer after the pause committed');
+  assert.equal(ran, 0, 'no queued turn is claimed after the pause committed');
+  assert.equal(h.session(queued2).status, 'queued', 'the queued session waits, unclaimed');
+  assert.equal(h.session(idle2).status, 'idle', 'the idle agent is not woken');
+  for (const who of [run, idle]) assert.ok(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL AND claimed_session IS NULL', who)!.n >= 1, 'their notices stay pending and unclaimed');
+  manu('host_pause', { paused: false });
+  host['running'].delete(runSid);
+  manu('staff_pause', { handle: 'gp-solo', paused: false });
+  h.db.run(`UPDATE sessions SET status='done' WHERE status IN ('queued','running','idle')`);
+  for (const st of h.staffList()) h.takeNotices(st.id);
+  await host.stop();
+  ok('global pause: running turns finish untouched, no steering, wake-ups or starts while held; survives a restart; resume delivers and leaves per-agent pauses alone');
+}
+
 // ── an epic lead spawns workers for its own epic's sub-tickets only (T-47) ──
 {
   h.definePosition({ slug: 'epic-lead', title: 'Epic Lead', reports_to: 'eng-manager' });   // standing, no management rights
