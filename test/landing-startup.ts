@@ -116,6 +116,7 @@ function createFixture(mode: Mode) {
   writeFileSync(join(target, 'seed.log'), 'keep untracked');
   const dbPath = join(home, 'harness.db'), h = new Harness(new DB(dbPath));
   const boss = h.hire({ handle: 'boss', kind: 'human' }).id;
+  h.db.run("INSERT INTO startup_guidance (singleton,company_name,company_text) VALUES (1,'Fixture company','')");   // serve requires the startup guidance record (not T-218 registration)
   if (github) {
     git(target, 'clone', '--bare', '.', remote);
     git(remote, 'update-ref', 'refs/heads/master', candidate);

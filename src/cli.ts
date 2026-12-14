@@ -74,10 +74,10 @@ function init() {
   if (h.positions().length) throw new HarnessError('Already initialised.');
   const currentConfig: unknown = existsSync(CONFIG) ? JSON.parse(readFileSync(CONFIG, 'utf8')) : {};
   if (!currentConfig || typeof currentConfig !== 'object' || Array.isArray(currentConfig)) throw new HarnessError('config.json must contain an object');
-  const hasCompanyName = argv.includes('--company-name');
-  const companyDisplayName = flag('company-name');
-  if (hasCompanyName && companyDisplayName === undefined) throw new HarnessError('--company-name requires a display name');
-  if (companyDisplayName !== undefined) companyName(companyDisplayName);
+  const companyDisplayName = flag('company-name')?.trim();
+  // Worker guidance is rendered from the company record, so a database without one is incomplete (T-210).
+  if (!companyDisplayName) throw new HarnessError('A company name is required: `harness init --company-name <name>`.');
+  companyName(companyDisplayName);
   const handle = (flag('me') ?? userInfo().username).toLowerCase().replace(/[^a-z0-9_-]/g, '');
   h.definePosition({ slug: 'principal', title: 'Principal', description: 'Owns the organisation and its direction. Final authority and point of escalation.', can_manage: true });
   h.definePosition({
@@ -103,7 +103,8 @@ function init() {
     role_prompt: `Assess whether the deliverable solves the underlying problem for the user and fits the wider system and agreed constraints. Check claims independently and report actionable findings without editing the work.`,
   });
   h.hire({ handle, name: flag('name') ?? userInfo().username, kind: 'human', position: 'principal' });
-  if (companyDisplayName !== undefined) registerCompany(h.db,{name:companyDisplayName,owner:handle});
+  registerCompany(h.db, { name: companyDisplayName, owner: handle });
+  h.setStartupGuidance(h.staff(handle).id, { company: { name: companyDisplayName, text: '' } });
   h.hire({ handle: 'morgan', name: 'Morgan', kind: 'agent', position: 'eng-manager' });
   h.hire({ handle: 'pat', name: 'Pat', kind: 'agent', position: 'project-manager' });
   h.defineTemplate({ slug: 'code-change', name: 'Code change', brief: 'Problem:\nConstraints:\nDone looks like:', tags: ['code'], items: [
@@ -122,7 +123,7 @@ function init() {
 
 const HELP = `harness — agent cooperation harness
 
-  init [--me handle] [--name "Your Name"] [--company-name "Company"]  starter org; optional explicit company record
+  init --company-name "Company" [--me handle] [--name "Your Name"]  create the database with a company record and a starter org
   company-register --name "Company" --owner handle  register the existing owning DB; never rename runtime ID
   company-check                            read-only existing DB company identity check
   serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional extra company databases in the selector
@@ -156,6 +157,9 @@ async function main() {
     case 'daemon': case 'serve': case 'web': {
       const { isProviderHome } = await import('./provider-entry.ts');
       if (isProviderHome(h)) throw new HarnessError('Coordinated homes require a qualified entry; ordinary serve/daemon/web is unavailable');
+      // Worker guidance is rendered from the startup guidance record; without one every session would start with no standing guidance.
+      // This is not T-218's ownership registration (the company table), which serve does not require.
+      if (cmd !== 'web' && !h.startupGuidance()) throw new HarnessError('Incomplete setup: this database has no startup guidance record, so sessions would start without guidance. Run `harness startup_guidance_set company=\'{"name":"<company>","text":""}\'` as a manager, or `harness init --company-name <name>` for a new database.');
       const companyConfig = flag('companies');
       if (companyConfig && cmd === 'daemon') throw new HarnessError('Company databases need a web listener');
       const startupConfig = cmd === 'daemon' ? undefined : (await import('./startup-config.ts')).readStartupConfig(CONFIG);

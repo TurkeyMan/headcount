@@ -2,14 +2,14 @@
 import { createInterface } from 'node:readline';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-let cwd;
+let cwd, developer;
 const send = m => process.stdout.write(JSON.stringify(m) + '\n');
 createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line); if (m.id === undefined) return;
   let result = {};
-  if (m.method === 'thread/start' || m.method === 'thread/resume') { cwd = m.params.cwd; result = { thread: { id: 'fixture-thread' } }; }
+  if (m.method === 'thread/start' || m.method === 'thread/resume') { cwd = m.params.cwd; developer = m.params.developerInstructions; result = { thread: { id: 'fixture-thread' } }; }
   if (m.method === 'turn/start') {
-    writeFileSync(process.env.HOME_BOOTSTRAP_TEST_PROOF, JSON.stringify({ cwd, agents: readFileSync(join(cwd, 'AGENTS.md'), 'utf8'), claude: readFileSync(join(cwd, 'CLAUDE.md'), 'utf8'), input: m.params.input[0].text }));
+    writeFileSync(process.env.HOME_BOOTSTRAP_TEST_PROOF, JSON.stringify({ cwd, agents: readFileSync(join(cwd, 'AGENTS.md'), 'utf8'), claude: readFileSync(join(cwd, 'CLAUDE.md'), 'utf8'), input: m.params.input[0].text, developer, argv: process.argv.slice(2) }));
     send({ method: 'turn/started', params: { threadId: 'fixture-thread', turn: { id: 'fixture-turn' } } });
     result = { turn: { id: 'fixture-turn' } };
   }

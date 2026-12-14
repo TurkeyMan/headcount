@@ -82,16 +82,15 @@ const coder = as('coder-t1', session.id);
 throws(() => as('coder-t1')('worker_spawn', { position: 'coder', brief: 'x' }), /not allowed to spawn/);
 assert.deepEqual(h.managersOf(h.staff('coder-t1')).map(s => s.handle), ['morgan']);
 const prompt = buildSystemPrompt(h, session);
-assert.match(prompt, /temporary worker/); assert.match(prompt, /T-1/);
+// T-210: the host adds only runtime facts; identity, role, lifecycle and side-context come from the startup templates.
+assert.doesNotMatch(prompt, /temporary worker|Tickets are starting points|When your work is done|Your ticket/);
 assert.ok(session.prompt);
 assert.match(session.prompt, /assess the underlying issue before choosing an approach/);
 for (const runtime of ['claude', 'codex'] as const) {
   const workerPrompt = buildSystemPrompt(h, { ...session, runtime });
-  assert.match(workerPrompt, /Tickets are starting points.*user’s needs.*wider system/);
-  assert.match(workerPrompt, /project maintainer or a human director one-on-one\. Otherwise proceed and record your approach/);
-  assert.match(workerPrompt, /use `git push` for your ticket branch and `gh pr create`/);
+  assert.match(workerPrompt, /push your ticket branch and open or update its pull request \(fixes, rebases\) without asking: use `git push` and `gh pr create`\. Record the PR URL on the ticket\. Never push master\./);
 }
-assert.match(buildSystemPrompt(h, { ...session, staff_id: h.staff('morgan').id, position_id: h.position('eng-manager').id }), /release-freeze: none until Jan/);
+assert.doesNotMatch(buildSystemPrompt(h, { ...session, staff_id: h.staff('morgan').id, position_id: h.position('eng-manager').id }), /release-freeze|git push/);
 notices('coder-t1');
 ok('template, items, worker spawn, session prompt carries role and side-context');
 
@@ -327,7 +326,6 @@ throws(() => morgan('session_input', { session: `S-${live}`, text: 'hi' }), /hum
 assert.ok(!toolsFor(h, morganId).some(t => t.name === 'session_input') && toolsFor(h, h.staff('manu').id).some(t => t.name === 'session_input'));
 h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, live);
 throws(() => manu('session_input', { session: `S-${live}`, text: 'still there?' }), /not live/);
-assert.match(buildSystemPrompt(h, h.session(live)), /typing in this session\]` is that human typing/);
 ok('a human types into a live session: delivered as written ahead of wrapped notices, recorded as an event, humans only, refused on a finished session');
 
 // ── group chats: an agent's message wakes only who it names and whom it answers ──
@@ -415,6 +413,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   const got = h.db.all<{ body: string; type: string }>(`SELECT n.body, e.type FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.delivered_at IS NULL`, quinn);
   assert.deepEqual(got.map(g => g.type), ['ticket.landed'], 'the expert gets exactly one landed line');
   assert.match(got[0].body, /^Landed: T-\d+ "Tidy upload retry" — Retry is a fixed 3x/);
+  assert.match(got[0].body, /\(FYI, because it matches your expertise; no action or reply needed\.\)$/);
   assert.equal(h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM notices n JOIN events e ON e.id=n.event_id WHERE e.type='ticket.landed' AND n.staff_id=?`, h.staff('morgan').id)!.n, 0, 'not the person who signed it off');
   const host = new Host(h, { log: () => {}, maxConcurrent: 0, debounceMs: 0 });   // maxConcurrent 0: nothing can launch
   host['usageDue'] = Infinity;
@@ -919,8 +918,8 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   assert.equal(h.inbox(rev.id).length, 0, 'a new session takes the request as its prompt; the chat notice is not delivered twice');
   assert.ok(!h.writableDirs(revSession.id).includes('D:/repo-a'), 'reviewer gets no write access (T-25)');
   assert.ok(h.writableDirs(h.activeSession(h.staff(cA).id)!.id).includes('D:/repo-a'), 'the assignee keeps it');
-  assert.match(buildSystemPrompt(h, revSession), /You are a reviewer/);
-  assert.match(buildSystemPrompt(h, h.activeSession(h.staff(cA).id)!), /review_request/);
+  assert.doesNotMatch(buildSystemPrompt(h, revSession), /git push|You are a reviewer/, 'reviewers get no publication line; their lifecycle comes from lifecycle/reviewer.md');
+  assert.match(buildSystemPrompt(h, h.activeSession(h.staff(cA).id)!), /git push/);
   const chat = Number(/C-(\d+)/.exec(r1.split('findings come in ')[1])![1]);
   assert.match(h.conversation(chat).title, new RegExp(`^Review: T-${A} `));
   throws(() => morgan('ticket_update', { ticket: `T-${A}`, status: 'done' }), /open items: #\d+ Reviewed by/);
@@ -1091,7 +1090,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   const stop = JSON.parse(morgan('stoppages'));
   assert.deepEqual(stop.blocked.filter((b: any) => b.ticket === `T-${B.t}`).map((b: any) => [b.reason, b.resolve]), [['staging DB credentials expired', '@morgan']]);
   assert.ok(stop.counts.some((c: any) => c.category === 'blocked' && c.total === 1) && stop.counts.some((c: any) => c.category === 'needs-human'));
-  assert.match(buildSystemPrompt(h, h.session(B.sid)), /Say why you stop/);
+  assert.doesNotMatch(buildSystemPrompt(h, h.session(B.sid)), /How this organisation works|Say why you stop/, 'standing workflow comes from the startup templates, not a hard-coded host block');
   // T-65: legacy rows remain intact while all read paths use the minimal category set.
   assert.deepEqual(stop.categories.map((c: any) => c.category), ['waiting', 'blocked', 'needs-human', 'done', 'other']);
   for (const category of ['waiting-on-agent', 'done-for-now', 'needs-restart', 'waiting-on-limit', 'toString'])

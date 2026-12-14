@@ -11,6 +11,9 @@ const MAX_FRAGMENT = 16 * 1024;
 const MAX_INCLUDES = 32;
 const MAX_DEPTH = 5;
 
+/** A selected guidance record cannot be rendered. Deterministic: retrying without a record change fails the same way. */
+export class StartupGuidanceError extends Error {}
+
 function template(name: string, values: Bindings, slots: Bindings = {}): string {
   let text = templates.get(name);
   if (text === undefined) {
@@ -104,6 +107,12 @@ export function startupDocuments(h: Harness, session: Session, staff: Staff, rol
   const diagnostics = new Set<string>();
   const { expand, references } = expandStartupGuidance(slug => h.startupArticle(slug), diagnostics);
   const roleText = role?.role_prompt.trim();
+  // A selected record that is too large is refused, not dropped: a worker must never run without its company, project or role guidance.
+  const bounded = (what: string, text: string | undefined) => {
+    if (text && Buffer.byteLength(text) > MAX_FRAGMENT) throw new StartupGuidanceError(`Startup guidance for ${what} is over ${MAX_FRAGMENT / 1024} KiB; shorten it before this worker can start`);
+    return text;
+  };
+  bounded('the company', config.company_text); bounded(`project ${project?.slug}`, project?.startup_guidance ?? undefined); bounded(`role ${role?.slug}`, roleText);
   const guide = template('AGENTS', {
     'agent.name': staff.name, 'agent.handle': staff.handle, 'role.title': role?.title ?? 'Agent',
     'role.summary': role?.description ?? '',
@@ -120,7 +129,7 @@ export function startupDocuments(h: Harness, session: Session, staff: Staff, rol
   const provenance = [...references.values()].map(article => `${article.slug} v${article.version}`).join(', ');
   const homeText = guide.trim() + '\n'
     + (provenance ? `\n<!-- Startup KB revisions: ${provenance} -->\n` : '');
-  if (Buffer.byteLength(homeText) > MAX_DOCUMENT) throw new Error('Rendered home instructions exceed the document limit');
+  if (Buffer.byteLength(homeText) > MAX_DOCUMENT) throw new StartupGuidanceError('Rendered home instructions exceed the document limit; shorten the company, project or role guidance');
   if (!task) return { homeText, diagnostics };
   const notes = (entries: { key: string; value: string }[]) =>
     entries.map(entry => `- ${entry.key}: ${entry.value}`).join('\n');

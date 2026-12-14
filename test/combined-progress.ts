@@ -55,7 +55,6 @@ try {
   assert.equal(firstPage[0].id, `S-${successor}`);
   assert.equal(call(current, 'sessions_list', { before_id: firstPage[0].id, limit: 1 })[0].id, `S-${source}`);
   assert.equal(h.db.get<{ n: number }>('SELECT total_changes() n')!.n, changes, 'combined reads remain side-effect free');
-  assert.match(buildSystemPrompt(h, h.session(successor)), /Use `status_update` when you make meaningful progress/);
   assert.equal(deliveryText([typed], false, successor), '', 'old-session typed input cannot steer successor');
   console.log('PASS combined MCP auth, progress attribution/dedup across actual handover, durable visibility/paging, continuation boundaries and typed steering');
 } finally { h.db.raw.close(); rmSync(dir, { recursive: true, force: true }); }

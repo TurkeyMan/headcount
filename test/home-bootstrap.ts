@@ -12,7 +12,7 @@ process.env.HARNESS_HOME = root;
 process.env.HARNESS_CODEX_BIN = fileURLToPath(new URL('./fixtures/home-bootstrap-codex.mjs', import.meta.url));
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
-const { Host } = await import('../src/host.ts');
+const { Host, buildSystemPrompt } = await import('../src/host.ts');
 const { callTool } = await import('../src/tools.ts');
 const { renderEntry, startupDocuments } = await import('../src/startup-documents.ts');
 let count = 0;
@@ -66,7 +66,8 @@ for (const runtime of ['claude', 'codex'] as const) {
     assert.equal(options.resume, calls ? 'fixture-claude' : undefined);
     const sent = await prompt.next();
     const content = sent.value.message.content;
-    assert.match(content, /Company launch marker/);
+    assert.match(options.systemPrompt.append, /Company launch marker/, 'standing guidance is in the system prompt (D-106)');
+    assert.doesNotMatch(content, /Company launch marker/, 'and not pasted into the user message');
     assert.match(content, calls ? /next turn$/ : /Literal note$/);
     calls++;
     yield { type: 'system', subtype: 'init', session_id: 'fixture-claude', model: 'fixture' };
@@ -81,16 +82,66 @@ for (const runtime of ['claude', 'codex'] as const) {
     assert.match(launch.agents, /Company launch marker/);
     assert.match(launch.input, /Literal note/);
     assert.doesNotMatch(launch.input, /Company launch marker/);
+    assert.match(launch.developer, /Company launch marker/, 'standing guidance is in developerInstructions (D-106)');
+    assert.ok(launch.argv.includes('project_doc_max_bytes=0'), 'native AGENTS.md loading is off so the guidance is not doubled');
   }
   f.h.queuePrompt(worker.id, 'next turn');
   await f.host.runTurn(f.sid);
   assert.equal(f.h.session(f.sid).first_prompt_state, 2);
   if (runtime === 'codex') {
-    assert.equal(JSON.parse(fs.readFileSync(proof, 'utf8')).input, 'next turn');
+    const resumed = JSON.parse(fs.readFileSync(proof, 'utf8'));
+    assert.equal(resumed.input, 'next turn');
+    assert.match(resumed.developer, /Company launch marker/, 'a resumed thread gets the guidance again');
     delete process.env.HOME_BOOTSTRAP_TEST_PROOF;
   } else assert.equal(calls, 2);
   f.h.db.raw.close();
   ok(`${runtime} transport sees current home guidance and literal first notes, then resumes without reapplying the first message`);
+}
+
+{
+  // Review T-210 r1/r2: an oversized role prompt must stop the worker (never run it with the role guidance dropped), be visible
+  // to its manager once, not be retried every scheduler tick, and start normally once the guidance is corrected.
+  const f = fixture();
+  const owner = f.h.staff('owner');
+  f.h.setStartupGuidance(owner.id, { company: { name: 'Oversize fixture', text: '' } });
+  f.h.db.run('UPDATE positions SET role_prompt=? WHERE slug=?', 'Role rule. '.repeat(2000), 'coder');   // ~22 KiB, as an existing record could be
+  const logs: string[] = [];
+  const host = new Host(f.h, { maxConcurrent: 1, debounceMs: 0, log: line => logs.push(line), sharedWorkdirs: [] });
+  let launches = 0;
+  host['claudeQuery'] = (({ prompt, options }: any) => (async function* () {
+    launches++;
+    assert.match(options.systemPrompt.append, /Implement the assigned ticket/, 'the corrected role guidance is delivered');
+    const sent = await prompt.next();
+    assert.match(sent.value.message.content, /original queued work/, 'the queued input survived the block');
+    yield { type: 'system', subtype: 'init', session_id: 'fixture-claude', model: 'fixture' };
+    yield { type: 'result', subtype: 'success', is_error: false, user_message_uuids: [sent.value.uuid] };
+  })()) as typeof host['claudeQuery'];
+  let claims = 0;
+  const claim = host['claimTurn'].bind(host);
+  host['claimTurn'] = ((...args: Parameters<typeof claim>) => { claims++; return claim(...args); }) as typeof claim;
+  host['usageDue'] = Infinity;   // no account usage probes (they spawn runtime processes) in this model-free test
+  const tick = async () => { host.tick(); await Promise.all([...host['tasks']]); };
+  const blockedEvents = () => f.h.db.get<{ n: number }>("SELECT count(*) n FROM events WHERE type='session.guidance_blocked'")!.n;
+  for (let i = 0; i < 4; i++) await tick();
+  let session = f.h.session(f.sid);
+  assert.equal(launches, 0, 'no provider session starts without the role guidance');
+  assert.equal(session.status, 'queued', 'the session is held, not failed or lost');
+  assert.match(session.prompt ?? '', /original queued work/, 'its queued input is kept');
+  assert.match(session.error ?? '', /Cannot start: Startup guidance for role coder is over 16 KiB/, 'the reason is on the session');
+  assert.equal(claims, 1, 'one start attempt; later ticks skip the held session');
+  assert.equal(blockedEvents(), 1, 'reported once, not on every tick');
+  assert.equal(logs.filter(l => /cannot start/.test(l)).length, 1, 'logged once');
+  assert.equal(f.h.db.get<{ n: number }>("SELECT count(*) n FROM notices x JOIN events e ON e.id=x.event_id WHERE e.type='session.guidance_blocked' AND x.staff_id=?", owner.id)!.n, 1, 'the manager is told');
+  assert.throws(() => buildSystemPrompt(f.h, session), /role coder is over 16 KiB/);
+  f.h.db.run('UPDATE positions SET role_prompt=? WHERE slug=?', 'Implement the assigned ticket.', 'coder');
+  await tick();
+  session = f.h.session(f.sid);
+  assert.equal(launches, 1, 'starts once the guidance is corrected');
+  assert.notEqual(session.status, 'queued');
+  assert.equal(session.error, null, 'the block clears on a successful turn');
+  await host.stop(0);
+  f.h.db.raw.close();
+  ok('oversized role guidance holds the session visibly without retry churn, then starts once corrected');
 }
 
 {
@@ -169,8 +220,9 @@ for (const runtime of ['claude', 'codex'] as const) {
     [{ session: `S-${f.sid}`, outcome: 'instruction file already exists' }]);
   assert.equal(fs.readFileSync(join(home, 'AGENTS.md'), 'utf8'), before);
   const configuredHost = new Host(f.h, { maxConcurrent: 0, log: () => {} });
-  configuredHost['runClaude'] = async ({ prompt, workspaceInstructions }) => {
-    assert.equal(workspaceInstructions, undefined, 'an older home rendering is preserved');
+  configuredHost['runClaude'] = async ({ s, prompt }) => {
+    assert.match(buildSystemPrompt(f.h, s), /Child guidance v3/, 'the system prompt carries the current rendering even when the home keeps an older copy');
+    assert.doesNotMatch(prompt, /Verified session-home/, 'guidance is not pasted into the first message');
     assert.match(prompt, /^original queued work/);
     assert.match(prompt, /Personal fixture \{\{include headcount:workflow\}\}/);
     assert.match(prompt, /Shared role fixture/);
@@ -280,5 +332,5 @@ for (const runtime of ['claude', 'codex'] as const) {
   ok('backfill publication and queued-to-running startup serialize across database connections');
 }
 
-fs.rmSync(root, { recursive: true, force: true });
+fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 console.log(`all ${count} home bootstrap checks passed (model-free launch fixtures; no live provider attestation)`);

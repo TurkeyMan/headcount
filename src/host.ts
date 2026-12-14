@@ -17,7 +17,7 @@ import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './acco
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { prepareSessionHome } from './home-bootstrap.ts';
-import { startupDocuments } from './startup-documents.ts';
+import { startupDocuments, StartupGuidanceError } from './startup-documents.ts';
 import { availableRoleWorkdirs, canonicalIfAvailable, sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
 import { codexSandbox, codexSandboxNotice } from './codex-sandbox.ts';
 import { HOST_DEFAULTS, observeHostEnvironment } from './settings.ts';
@@ -39,89 +39,24 @@ const noBackground = (i: HookInput): HookJSONOutput =>
         permissionDecisionReason: 'run_in_background is not available in this harness: a background task can outlive your turn, after which your harness tools stop working. Run it in the foreground instead, with a timeout long enough for it to finish.' } }
     : {};
 
-const HOUSE_RULES = `
-## How this organisation works
-
-You work inside a coordination harness shared with other agents and with humans. Its tools are named mcp__harness__*.
-
-**Do not rediscover what the organisation already knows.** Exploring a codebase or a problem from scratch is the most expensive thing you can do, and it fills your context with material you mostly will not need. Work in this order:
-1. \`search\` the knowledge base and past conversations.
-2. \`who_knows\` the topic, and ask that person a short, specific question in a conversation. Someone who already holds the context can answer in a line what would take you an hour to reconstruct. Anyone may ask anyone, across teams and projects; a factual question does not need to go through managers.
-3. Only then investigate yourself, and only as deep as the task needs.
-
-The same applies in the other direction. When a colleague asks you something, answer briefly from what you already know, and say plainly if you do not know rather than investigating on their behalf. When your work touches an area someone else is the authority on (another repo, another team's subsystem), ask them how it should be done rather than deciding it for them; coordinate changes that cross that line in a conversation with the people who own both sides. And if you had to work out something reusable the hard way (how a part of the system works, a convention, a pitfall), add it to the relevant knowledge base article before you finish, so it is the last time anyone pays for it.
-
-**This session is your private working context.** Nobody else reads it, and the text you write at the end of a turn goes nowhere. Anything another person needs has to be put into the harness: post it in a conversation or record it on the ticket, its review or the vault. Humans are staff like everyone else and are reached the same way.
-
-**Knowledge lives in the knowledge base, not in you.** You have no private memory between sessions. Before starting work or asking a colleague, \`search\` (it covers articles and past conversations). The KB is shared and editable. Use \`kb_write\` to add knowledge others can reuse (how something works, a convention, a decision) or to improve an existing article; prefer updating the article on the subject over adding a new one, and tag new articles. Work records do not go in the KB: progress, findings and verification evidence go on the ticket (items, \`ticket_note\`, \`result\`), review verdicts and findings in the review record, files and logs in the vault, and handovers through \`handover_give\`. An article titled after a ticket or artifact number is usually a work record. Use \`context_set\` only for your own small working notes and pointers.
-
-**Tickets show where the work is at.** Keep \`now\` to one current line. Record what is in scope, the key risks and the considerations as items, and tick them off as they are addressed. When an assessment turns out wrong or a path is abandoned, strike the item with the reason instead of deleting it, so nobody repeats it. Keep log notes to one line. If someone else revises your ticket, re-read it and adjust, including undoing work that no longer belongs. Revisions come with a reason; when you revise a ticket someone else is working, give yours. File unrelated issues with \`issue_file\`.
-
-**Progress in the activity stream.** Use \`status_update\` when you make meaningful progress or change focus: one short factual line saying what changed or what you are checking next. Do not invent progress, repeat unchanged updates, or include secrets, private conversation text or raw transcripts. These notes are visible activity; keep ticket \`now\` current separately, use \`ticket_note\` for durable findings, and \`rest_note\` when stopping.
-
-**Finishing.** Every item must be done or struck before a ticket can leave your hands. Put the outcome in \`result\`, set status "review", and the owner signs it off.
-
-**Talk through recorded conversations.** Use \`conv_open\` / \`conv_post\`. Pick up an earlier conversation when you are extending it; open a new one for a new subject. Reply when you have something to add; a bare acknowledgement only wakes the other person for nothing. In a chat of more than two people, your message wakes only the people you @mention and the author of the message you are answering (humans see everything). Mention whoever has to act or answer, and nobody just to keep them informed. If you are @mentioned in a conversation you are not in, you may answer there once with \`conv_post\`. The notice gives you the few messages before the mention; answer from those, and page back with \`conv_read\` (before_id) only if you cannot answer without more. You do not join it and are not woken by it again unless mentioned again. Keep a group chat for what several people must settle together; take one person's question to a chat with that person, and do not gather every worker into one standing chat.
-
-**"Landed:" notices are for awareness.** If your role is expert on a subject, you hear in one line when a ticket on it is signed off. That is all you need to know about it: do not open the diff or review the change (reviewers did that). Act only if the line makes a knowledge base article you keep wrong, and then correct the article.
-
-**Push back when a directive does not hold up.** You are expected to use judgment, whoever the instruction comes from, human or agent. If a brief, a ticket revision or a request conflicts with common sense, with how the system is actually built, or with what you have found, do not quietly comply and do not quietly ignore it: open a conversation with the person, link the ticket, state the concern and what you propose instead, and bring in others if it needs wider agreement. Once it is settled, follow the decision and record it.
-
-**When you need a decision, ask for one properly.** If you are stopped on a choice that belongs to your manager or a human, use \`ask_decision\`: a brief of what you are working on (they have not seen your session), why the choice is theirs rather than yours, the facts and trade-offs they need to choose well, the one question, and two to four options with your recommendation first. They see it as a card and you are marked as waiting on them. Do not bury a blocking question in a chat message or in your own notes.
-
-**Choose how to involve someone.** A choice, such as which configuration to use, goes to \`ask_decision\`. A one-off human action, such as plugging in one cable, goes to \`ask_assistance\`. For several rounds of joint work, such as trying cable arrangements and checking results together, open a new purpose-named 1:1 chat with that teammate or human using \`conv_open\`. State the goal, why you need to work together, and the first step. Keep follow-up in that chat.
-
-**Escalate early.** If something goes sideways, is ambiguous in a way that matters, or exceeds your authority, \`escalate\` to your manager or a human and say what you need decided.
-
-**Notices** from the harness arrive as the opening message of a turn, or in the middle of one while you are working. When you have nothing left to do and are waiting on someone, simply end your turn: you will be woken when something happens.
-
-**Say why you stop.** Before ending a turn idle while work you are assigned is still open, record why with \`rest_note\`: waiting (name an agent, review ticket or decision with \`on\`), blocked (what blocks you, and who can resolve it), needs a human (use \`ask_assistance\` first, so they get a card with what to do), done (nothing pending), or other (give a reason). It shows on your waiting card, and without one the host nudges you after a few minutes and then tells your ticket's owner.
-
-**A person typing in your session.** A message headed \`[@handle, typing in this session]\` is that human typing directly into this session; they are reading its transcript. Reply to them in plain text here. Anything others need from it (a decision, a change of scope) still goes on the ticket or into a conversation.
-
-**Workspace.** Your current directory is your home for this session. Write only there and in the work directories explicitly granted by your tickets, your session's role, or the operator's shared worker configuration. The home directory is deleted when the session ends: use \`vault_store\` for anything worth keeping.`;
-
-/** The standing prompt for a session: who you are, your role, your side-context, and the house rules. */
+/**
+ * A session's system prompt (Claude's append, Codex's developerInstructions): the standing guidance rendered from the startup
+ * templates in src/startup/ and the company/project/role records (D-106), then the runtime facts the host enforces (grants, sandbox).
+ * Rendered fresh for every turn, so it is current on resume and, being system text, survives compaction. The home's AGENTS.md is a
+ * readable copy only. No standing guidance is hard-coded here.
+ */
 export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs = workerWorkdirsFromEnv(), sandbox: CodexSandbox = codexSandbox()): string {
   const me = h.staff(session.staff_id);
-  const seats = h.seatsOf(me.id);
-  const acting: Position | undefined = session.position_id ? h.position(session.position_id) : seats[0];
-  const out: string[] = [`# You are ${me.name} (@${me.handle})`];
-  if (acting?.kind === 'worker') out.push('**Tickets are starting points.** A ticket records an issue and may be incomplete or mistaken. Consider the user’s needs and the wider system before choosing an approach. For far-reaching changes, broader design questions, or possible rework in related areas, briefly consult the project maintainer or a human director one-on-one. Otherwise proceed and record your approach on the ticket.');
-  if (acting) {
-    out.push(`You hold the position **${acting.title}**${acting.kind === 'worker' ? ' as a temporary worker: you exist for the task you were given and leave when it is done' : ''}.`);
-    if (acting.description) out.push(acting.description);
-    if (acting.role_prompt) out.push(`## Your role\n${acting.role_prompt}`);
-  }
+  const out: string[] = [];
+  const guidance = startupDocuments(h, session, me, session.position_id ? h.position(session.position_id) : h.seatsOf(me.id)[0])?.homeText.trim();
+  if (guidance) out.push(guidance);
   if (me.persona) out.push(`## You, specifically\n${me.persona}`);
-  const managers = h.managersOf(me).map(m => `@${m.handle}${m.kind === 'human' ? ' (human)' : ''}`);
-  const reports = h.reportsOf(me).map(m => '@' + m.handle);
-  out.push(`## Where you sit\nYou report to: ${managers.join(', ') || 'nobody'}.${reports.length ? ` Reporting to you: ${reports.join(', ')}.` : ''}`
-    + (seats.length > 1 ? ` You also hold: ${seats.filter(p => p.id !== acting?.id).map(p => p.title).join(', ')}.` : '')
-    + ` Use \`org_chart\` and \`staff_list\` to see everyone else.`);
-  out.push(HOUSE_RULES);
-  if (acting?.kind === 'worker' && session.ticket_id && !h.isReviewer(me.id)) {
-    out.push('For authorized GitHub publication, use `git push` for your ticket branch and `gh pr create` for the pull request. Record the PR URL on the ticket.');
-  }
-  out.push('Announcements need no acknowledgement, reply, or follow-up conversation. If an announcement asks you to act, act only within the scope you are authorized to carry out. Use broadcast_notice for short updates that need no reply.');
+  if (session.ticket_id && !h.isReviewer(me.id) && (session.position_id ? h.position(session.position_id) : h.seatsOf(me.id)[0])?.kind === 'worker')
+    out.push('You may commit and push your ticket branch and open or update its pull request (fixes, rebases) without asking: use `git push` and `gh pr create`. Record the PR URL on the ticket. Never push master.');
   if (session.runtime === 'codex') out.push(`## Shell access\n${codexSandboxNotice(sandbox)}`);
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
   const roleWorkdirs = availableRoleWorkdirs(h.sessionRoleWorkdirs(session));
   if (roleWorkdirs.length) out.push(`## Role work directories\nThe operator assigned these additional directories to your session's role: ${JSON.stringify(roleWorkdirs)}. Runtime and tool permissions still apply.`);
-  if (acting?.kind === 'worker') out.push(session.ticket_id && h.isReviewer(me.id)
-    // T-36 #148: reviewers are routed rounds and related tickets by review_request, so they outlive any one ticket
-    ? `**You are a reviewer.** Later rounds and related tickets come back to you through review_request. For a structured packet, read review_get, verify the exact source independently and call review_submit with its numeric round and source_id, one overall verdict, every actionable finding grouped P1/P2/P3 with location and requested change, and the full supporting report. The ticket delivers one result to the requester. Use direct clarification only for missing facts blocking review; no routine progress/verdict chat or item_set for packet rounds. Legacy requests without a packet keep their linked review chat and item_set verdict. Never change a ticket's status or assignee and never edit files. After a verdict or ticket close, end your turn and stay idle; do NOT call session_end. The host ends your session after a day without work. If told to stop, call session_end at once.`
-    : session.ticket_id
-    ? `**When your work is done**, put the result on the ticket and call \`review_request\` on it: it routes the review to the right reviewer and sets the ticket to "review" with the review check open (if your brief says no review is needed, set the status to "review" yourself instead). No manager needs to choose a reviewer. Every non-review item must be done or struck. For a bounded preparation review while implementation remains open, use \`ticket_create\` for a dedicated task with the same owner, yourself as assignee and \`depends_on\` pointing to the implementation ticket. Define the bounded deliverable and evidence, complete those items, and call \`review_request\` on that task; the implementation ticket stays open. A duplicate pending request returns the existing round/chat; post extra context there. After findings or rework, call again for a new round with the same reviewer. If the assigned reviewer cannot act, ask the owner to resolve it. Then simply end your turn. Do NOT call \`session_end\` at review: an idle session costs nothing, and you will be woken with full context when the reviewer or owner writes to you, so you can answer questions and make fixes. Call \`session_end\` (with a short summary) only once your ticket is done or cancelled; the owner's status notice will wake you for that. If you are told to stop, call \`session_end\` at once.`
-    : `**When your task is complete** (the result is delivered where your brief says), call \`session_end\` with a short summary. You have no ticket, so nothing else will wake you to close the session. That closes this session and you are done.`);
-  if (acting?.kind === 'worker' && session.ticket_id && !h.isReviewer(me.id)) out.push('For a structured review, include review_request.packet with the exact full commit and branch or retained artifact ID plus SHA-256, PR references and one scope/evidence brief. The ticket returns a grouped numbered checklist and full report through review_get plus one result notice. Use direct clarification only for missing facts blocking review. After corrections, enter rework and resubmit the new packet through review_request; automatic affinity retains the reviewer. Legacy no-packet callers remain supported.');
-  for (const p of seats) {
-    const notes = h.ctxList('position', p.id);
-    if (notes.length) out.push(`## Side-context of the ${p.title} position (shared with its occupants; scope "${p.slug}")\n${notes.map(n => `- ${n.key}: ${n.value}`).join('\n')}`);
-  }
-  const mine = h.ctxList('staff', me.id);
-  if (mine.length) out.push(`## Your personal side-context (scope "me")\n${mine.map(n => `- ${n.key}: ${n.value}`).join('\n')}`);
-  if (session.ticket_id) out.push(`## Your ticket\nThis session exists to work T-${session.ticket_id}.`);
   return out.join('\n\n');
 }
 
@@ -136,7 +71,7 @@ export type HostOptions = {
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
 type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
-type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; workspaceInstructions?: string };
+type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
 export type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
@@ -287,6 +222,8 @@ export class Host {
   private entryAttempts = new Map<number, symbol>();
   private background = new Set<Promise<unknown>>();
   private startFailures = new Map<number, string>();
+  /** Queued sessions whose startup guidance cannot be rendered: skipped until it renders again (T-210 review r2). */
+  private guidanceBlocked = new Map<number, string>();
   /** T-221: per agent with no live session, the newest pending notice already found not to start it. Its backlog stays
    *  pending (never acknowledged without a session) and is not re-examined until a newer notice arrives. */
   private parked = new Map<number, number>();
@@ -535,6 +472,8 @@ export class Host {
     for (const s of globalHold ? [] : this.h.db.all<Session>(`SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at`)) {
       if (this.running.size >= this.opts.maxConcurrent) break;
       if (this.running.has(s.id)) continue;
+      if (this.guidanceBlocked.has(s.id) && this.guidanceProblem(s)) continue;   // waits for its guidance to be corrected
+      this.guidanceBlocked.delete(s.id);
       if (s.error) {
         const outage = this.outageState(s.id);
         if (outage.heldAt && Date.now() < Date.parse(outage.heldAt) + outageDelay(s.id, outage.attempts)) continue;
@@ -784,6 +723,30 @@ export class Host {
     };
   }
 
+  /** Why this session's startup guidance cannot be rendered now, if it cannot. */
+  private guidanceProblem(s: Session): string | undefined {
+    const me = this.h.staff(s.staff_id);
+    try { startupDocuments(this.h, s, me, s.position_id ? this.h.position(s.position_id) : this.h.seatsOf(me.id)[0]); }
+    catch (e) { if (e instanceof StartupGuidanceError) return e.message; throw e; }
+  }
+
+  /**
+   * A worker must not run without its guidance, and retrying cannot help until someone corrects the record. The claim rolled back,
+   * so the session stays queued with its input; record the reason on it, tell the agent's managers once per reason, and let tick
+   * skip it until the guidance renders again.
+   */
+  private blockOnGuidance(s: Session, me: Staff, tag: string, reason: string) {
+    this.guidanceBlocked.set(s.id, reason);
+    const error = `Cannot start: ${reason}`;
+    if (this.h.session(s.id).error === error) return;          // already reported (e.g. before a host restart)
+    this.h.db.tx(() => {
+      this.h.db.run('UPDATE sessions SET error=?, updated_at=? WHERE id=?', error, now(), s.id);
+      this.h.emit({ type: 'session.guidance_blocked', entity: ['session', s.id], actor: me.id, notify: this.h.managersOf(me).map(m => m.id),
+        summary: `S-${s.id} (@${me.handle}) cannot start: ${reason}. Its queued input is kept; it starts once the guidance is corrected.` });
+    });
+    this.opts.log(`${tag} cannot start: ${reason}`);
+  }
+
   /** Run one turn of a session: deliver its pending prompt and let the agent work until it stops. */
   runTurn(sessionId: number): Promise<void> {
     if (this.stopping || this.running.has(sessionId)) return Promise.resolve();
@@ -826,13 +789,13 @@ export class Host {
       if (!s.home_dir) home = join(dirname(companyDatabase), 'homes', `S-${s.id}-${me.handle}`);
     }
     for (const diagnostic of repository?.diagnostics ?? []) this.opts.log(`${tag} ${diagnostic}`);
-    const { snapshot: workspaceInstructions, taskPrompt: renderedTask } = prepareSessionHome(home, repository);
+    const { taskPrompt: renderedTask } = prepareSessionHome(home, repository);   // AGENTS.md in a new home is a readable copy
     const prompt = renderedTask ?? taskMessage + startingPoints;
     const dispatch = renderedTask ?? given;
     const firstPromptState = renderedTask === undefined ? s.first_prompt_state ?? 0 : 1;
     const startConvs: number[] = JSON.parse(s.prompt_convs || '[]');   // read before the UPDATE below clears it (s is re-read after)
     h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', first_prompt_state=?, pause_now=0, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: dispatch, convs: startConvs }), firstPromptState, home, now(), s.id);
-    return { home, workspaceInstructions, prompt, dispatch, firstPromptState, firstRun, startConvs };
+    return { home, prompt, dispatch, firstPromptState, firstRun, startConvs };
   }
 
   private async doRunTurn(sessionId: number): Promise<void> {
@@ -855,10 +818,11 @@ export class Host {
     } catch (error) {
       this.running.delete(sessionId);
       this.entryAttempts.delete(sessionId);
+      if (error instanceof StartupGuidanceError) return this.blockOnGuidance(s, me, tag, error.message);
       throw error;
     }
     if (!prepared) { this.running.delete(sessionId); this.entryAttempts.delete(sessionId); return; }
-    const { home, workspaceInstructions, dispatch, firstPromptState, firstRun, startConvs } = prepared;
+    const { home, dispatch, firstPromptState, firstRun, startConvs } = prepared;
     let { prompt } = prepared;
     this.turnConvs.set(sessionId, new Set(startConvs));
     // Account, runtime and model are fixed when a session first runs: its transcript lives with that sign-in, so a resume must use the same one.
@@ -921,7 +885,7 @@ export class Host {
       out = { error: invalidExecution, retryable: false, unanswered: [prompt], unansweredConvs: startConvs };
       initialCarried = true;
     } else try {
-      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, workspaceInstructions };
+      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag };
       if (coordinated) {
         // Retain the fully prepared input (including switch/start context), once.
         h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs }), sessionId);
@@ -1119,7 +1083,7 @@ export class Host {
   }
 
   /** A turn in Claude Code, through the Agent SDK. The harness tools are served in-process. */
-  private async runClaude({ s, me, prompt, home, account, tag, workspaceInstructions }: Turn): Promise<Outcome> {
+  private async runClaude({ s, me, prompt, home, account, tag }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, ac = new AbortController();
     const ctx: Ctx = { h, staffId: me.id, sessionId, home };
     const server = createSdkMcpServer({
@@ -1145,11 +1109,11 @@ export class Host {
     let wake: (() => void) | undefined, closed = false, unread = 0;
     let rejected: SDKRateLimitInfo | undefined;   // a usage limit the runtime reported refusing this turn
     const sent = new Map<string, { urgent: boolean; asPrompt?: string; convs?: number[] }>(), replayed = new Set<string>(), answered = new Set<string>();
-    const push = (text: string, priority?: 'now' | 'next', asPrompt?: string, convs?: number[], composed = false) => {
+    const push = (text: string, priority?: 'now' | 'next', asPrompt?: string, convs?: number[]) => {
       unread++;
       const uuid = randomUUID();
       sent.set(uuid, { urgent: priority === 'now', asPrompt, convs });
-      queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, ...(priority ? { priority } : {}), ...(composed ? { client_composed: true } : {}) } as SDKUserMessage);
+      queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, ...(priority ? { priority } : {}) } as SDKUserMessage);
       wake?.();
     };
     const close = () => { closed = true; wake?.(); };
@@ -1181,9 +1145,8 @@ export class Host {
         await new Promise<void>(r => { wake = r; });
       }
     }
-    // settingSources stays empty: supply only verified generated bytes as workspace context, without loading settings/hooks/imports.
-    push(workspaceInstructions ? `[Verified session-home workspace guidance; runtime and tool policy remain authoritative]\n${workspaceInstructions}\n\n${prompt}` : prompt,
-      undefined, undefined, undefined, !!workspaceInstructions);
+    // settingSources stays empty (D-71): standing guidance arrives in the system prompt (buildSystemPrompt), not from home files.
+    push(prompt);
     this.running.set(sessionId, {
       abort: () => { ac.abort(); close(); },
       steer: async (text, urgent, asPrompt, convs) => { if (closed) return false; push(text, urgent ? 'now' : 'next', asPrompt, convs); return true; },
@@ -1282,6 +1245,8 @@ export class Host {
       `mcp_servers.harness.env_vars=${toml(['HARNESS_HOME', 'HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN'])}`,
       'mcp_servers.harness.default_tools_approval_mode="approve"',
       'mcp_servers.harness.startup_timeout_sec=60',
+      // guidance comes in developerInstructions (buildSystemPrompt); don't also load the home's AGENTS.md copy natively (D-106)
+      'project_doc_max_bytes=0',
       // the sandbox that confines shell commands to the session's directories; on Windows the variant that needs no administrator setup
       ...(this.opts.codexSandbox === 'confined' && process.platform === 'win32' ? [`windows.sandbox=${toml(process.env.HARNESS_CODEX_WINDOWS_SANDBOX ?? 'unelevated')}`] : []),
       // network for shell commands (package installs, docs, browsers); HARNESS_CODEX_NETWORK=off turns it off
