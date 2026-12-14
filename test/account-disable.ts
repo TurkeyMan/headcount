@@ -118,7 +118,11 @@ try {
   // Recovery: once an enabled default exists the same queued session claims, and the start failure clears.
   as({ name: 'claude', disabled: false });
   await host.runTurn(early);
-  assert.notEqual(h.session(early).status, 'queued', 'the waiting session claimed its turn');
+  // With no backend the turn then fails; depending on how the platform's spawn error is classified it may be requeued
+  // for retry, so status is not the signal. The claim pinned the enabled account and issued the session token.
+  const claimed = h.db.get<{ account_id: number | null; token: string | null }>('SELECT account_id, token FROM sessions WHERE id=?', early)!;
+  assert.equal(claimed.account_id, h.account('claude').id, `the waiting session claimed on the re-enabled default (logs: ${logs.slice(-3).join(' | ')})`);
+  assert.ok(claimed.token, 'the claim ran its first-run step');
   assert.equal(h.staff(loner).start_error, null, 'start_error cleared when the session starts');
   as({ name: 'claude', disabled: true });
   h.db.run(`UPDATE sessions SET status='cancelled', ended_at=? WHERE staff_id=? AND status IN ('queued','running','idle')`, new Date().toISOString(), loner);
