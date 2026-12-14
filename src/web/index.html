@@ -980,8 +980,7 @@ function sideChat(r) {
   tray.strip.style.cssText = 'padding:8px 0 0;border:0;background:none';
   return el('div', { class: 'part side' }, el('div', { class: 'lab' }, (r.kind === 'assistance' ? 'Questions' : 'Questions before deciding') + ' · ', el('a', { href: hrefFor(r.side_chat) }, r.side_chat)), msgs, tray.strip, el('div', { class: 'composer', style: 'padding:0;border:0;margin-top:6px' }, box, el('button', { onclick: send }, 'Ask')));
 }
-/**
- * A decision someone is waiting on: situation, the question, lettered options, or a free answer.
+/** A decision someone is waiting on: situation, the question, lettered options, or a free answer.
  * T-32: an answer quotes the card of exactly this rendering, so a click on a version the asker has since revised or withdrawn
  * is refused by the server. `prior` is the card this one replaces: its side-chat and typed answer carry over.
  */
