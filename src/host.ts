@@ -297,6 +297,9 @@ export class Host {
       throw Error('Coordinated recovery requires trusted reconciliation; original work retained');
     this.stopping = false;
     this.stopTask = undefined;
+    // T-234 (C-741): never a silent substitute default. Logged once per host start.
+    const disabledDefault = this.h.disabledDefaultAccountWarning();
+    if (disabledDefault) this.opts.log(`[host] WARNING: ${disabledDefault}`);
     let clean = false;
     try { clean = JSON.parse(readFileSync(this.h.context.hostAlivePath, 'utf8')).clean === true; } catch { /* first or unclean start */ }
     this.opts.log(`[host] previous exit: ${clean ? 'clean' : 'unclean or first start'}`);
@@ -807,13 +810,31 @@ export class Host {
     this.running.set(sessionId, { abort: () => { aborted = true; entryAbort.abort(); } });
     let s = h.session(sessionId);
     const me: Staff = h.staff(s.staff_id), tag = `[S-${sessionId} @${me.handle}]`;
-    let prepared: ReturnType<Host['claimTurn']> | undefined;
+    let prepared: ReturnType<Host['claimTurn']> | undefined, refusal: string | null = null;
     try {
       prepared = h.db.tx(() => {
         s = h.session(sessionId);
         // T-266: the durable boundary for the global pause. host_pause commits in its own BEGIN IMMEDIATE transaction, so a turn is
         // claimed only if no pause committed first; one committed after this is a turn already in progress, which finishes.
-        if (s.status === 'queued' && !h.hostHold()) return this.claimTurn(s, me, tag);
+        if (s.status !== 'queued' || h.hostHold()) return;
+        // T-234: a session that resolves its account now (not pinned at queue time) never starts on a disabled one,
+        // nor on a substitute. It stays queued with its input and its notices stay pending; the reason is reported below.
+        // Eligibility and pinning share this claim's BEGIN IMMEDIATE transaction, serialized with account disabling: either the
+        // enabled account is pinned first (and a later disable reports this live session), or the disable wins and we refuse.
+        if (!s.account_id && !s.runtime) {
+          const pos = s.position_id ? h.position(s.position_id) : undefined;
+          refusal = h.runtimeAccountRefusal(me, pos);
+          if (refusal) return;
+          const rt = h.runtimeFor(me, pos), account = rt.account ?? h.defaultAccount();
+          if (account) {
+            h.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', account.id, rt.model, rt.provider, s.id);
+            s = h.session(sessionId);
+          }
+        }
+        const claimed = this.claimTurn(s, me, tag);
+        // A session that starts settles any earlier start failure: this one never passes through queuePrompt again.
+        if (h.staff(me.id).start_error !== null) h.db.run('UPDATE staff SET start_error=NULL, start_error_at=NULL WHERE id=?', me.id);
+        return claimed;
       });
     } catch (error) {
       this.running.delete(sessionId);
@@ -821,6 +842,9 @@ export class Host {
       if (error instanceof StartupGuidanceError) return this.blockOnGuidance(s, me, tag, error.message);
       throw error;
     }
+    // T-222 surface, written after the claim transaction has ended: once-per-reason log plus staff.start_error for the agent page.
+    if (refusal) this.reportStartFailure(me.id, `S-${sessionId} is waiting: ${refusal}`);
+    else if (prepared) this.startFailures.delete(me.id);
     if (!prepared) { this.running.delete(sessionId); this.entryAttempts.delete(sessionId); return; }
     const { home, dispatch, firstPromptState, firstRun, startConvs } = prepared;
     let { prompt } = prepared;

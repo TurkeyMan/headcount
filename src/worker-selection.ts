@@ -25,6 +25,7 @@ export function selectWorker(models: (string | { account_id: number; model: stri
     if (model !== null && !fits(account.provider, model)) continue;
     const u = object(account.usage_json), windows: any[] = Array.isArray(u.windows) ? u.windows : [];
     const reject = (reason: string) => excluded.push({ account: account.name, model, reason });
+    if (account.disabled_at) { reject('account disabled' + (account.disabled_reason ? `: ${account.disabled_reason}` : '')); continue; }
     if (Date.parse(u.paused_until) > at) { reject('account held until ' + u.paused_until); continue; }
     // A Claude model bucket guards only its own models; with the provider default it may apply, so it still guards.
     const exhausted = windows.find(w => typeof w?.used_pct === 'number' && Number.isFinite(w.used_pct) && w.used_pct >= 100

@@ -173,4 +173,5 @@ export function refreshAccount(h: Harness, a: Account): Promise<AccountUsage> {
   }
   return p;
 }
-export const refreshAccounts = (h: Harness, name?: string) => Promise.all(h.accounts().filter(a => !name || a.name === name).map(a => refreshAccount(h, a)));
+// T-234: a disabled account keeps its last reading; it is not probed (a live session that hits a limit on it still refreshes via pauseFor).
+export const refreshAccounts = (h: Harness, name?: string) => Promise.all(h.accounts().filter(a => !a.disabled_at && (!name || a.name === name)).map(a => refreshAccount(h, a)));

@@ -29,7 +29,7 @@ export type Position = {
 };
 type WorkerModelPair = { account_id: number; account: string; model: string };
 type RoleWorkdir = { id: number; path: string };
-export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null };
+export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null; disabled_at?: string | null; disabled_reason?: string | null };
 /** An undelivered notice as the host sees it (peekNotices / takeNotices). */
 export type PendingNotice = { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number; actor_id: number | null };
 export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; kind: 'decision' | 'assistance'; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
@@ -350,7 +350,7 @@ export class Harness {
     if (this.db.get('SELECT 1 FROM positions WHERE slug=? AND deleted_at IS NOT NULL', slugify(p.slug)))
       fail(`Position ${p.slug} was removed and its slug is reserved for history.`);
     const existing = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', p.slug);
-    const accountId = p.account === undefined ? existing?.account_id ?? null : p.account ? this.account(p.account).id : null;
+    const accountId = p.account === undefined ? existing?.account_id ?? null : p.account ? this.enabledAccount(p.account).id : null;
     const parent = p.reports_to === undefined ? existing?.reports_to ?? null : p.reports_to ? this.position(p.reports_to).id : null;
     const models = p.worker_models === undefined ? JSON.parse(existing?.worker_models ?? '[]') as string[] : p.worker_models;
     if (!Array.isArray(models) || models.length > 50 || models.some(m => typeof m !== 'string' || !m.trim() || m.length > 200)) fail('worker_models must contain up to 50 nonempty model IDs');
@@ -416,7 +416,7 @@ export class Harness {
         pairs.push(saved); // Keep existing choices editable if a catalogue changes or an account is deleted.
       } else {
         if (!model.trim()) fail('A new account/model pair needs a model ID');
-        const account = this.account(account_id);
+        const account = this.enabledAccount(account_id);
         if (!modelFits(account.provider, model) || !this.accountView(account).usage?.models?.some(m => m.id === model)) {
           fail(`Model ${model} is not listed for account ${account.name}`);
         }
@@ -434,6 +434,48 @@ export class Harness {
   }
 
   accounts(): Account[] { return this.db.all<Account>('SELECT * FROM accounts ORDER BY name'); }
+
+  /** An account named as an explicit choice (a person's, a role's, a session target). A disabled account is refused, never substituted. */
+  enabledAccount(ref: string | number): Account {
+    const a = this.account(ref);
+    if (a.disabled_at) fail(`Account ${a.name} is disabled${a.disabled_reason ? ` (${a.disabled_reason})` : ''}. Choose an enabled account, or re-enable it with account_define disabled=false.`);
+    return a;
+  }
+
+  /** Explicit settings that point at an account: they would select it, so disabling waits until they are cleared (T-234, C-741). */
+  accountReferences(id: number) {
+    const staff = this.db.all<{ handle: string }>(`SELECT handle FROM staff WHERE account_id=? AND status!='retired' ORDER BY handle`, id).map(r => `@${r.handle}`);
+    const positions = this.db.all<Position>('SELECT * FROM positions WHERE deleted_at IS NULL ORDER BY slug')
+      .filter(p => p.account_id === id || this.workerModelPairs(p).some(pair => pair.account_id === id)).map(p => p.slug);
+    const sessions = this.db.all<{ id: number }>(`SELECT id FROM sessions WHERE account_id=? AND status IN ('queued','running','idle') ORDER BY id`, id).map(r => `S-${r.id}`);
+    return { staff, positions, sessions };
+  }
+
+  /**
+   * Disable or re-enable an account (T-234). A disabled account stays in the registry with its sessions, usage and ledger
+   * attributed to it; nothing selects it, its usage is no longer probed, and explicit choices of it are refused.
+   * Disabling is refused while a person or role still names it; live sessions already on it are reported and left to finish.
+   */
+  setAccountDisabled(by: number | undefined, ref: string | number, disabled: boolean, reason = ''): { account: Account; live_sessions: string[] } {
+    return this.db.tx(() => {
+      const a = this.account(ref), refs = this.accountReferences(a.id);
+      if (disabled === !!a.disabled_at) {
+        if (disabled && reason.trim() && reason.trim() !== a.disabled_reason) this.db.run('UPDATE accounts SET disabled_reason=? WHERE id=?', reason.trim(), a.id);
+        return { account: this.account(a.id), live_sessions: disabled ? refs.sessions : [] };
+      }
+      if (disabled && (refs.staff.length || refs.positions.length)) {
+        fail(`Account ${a.name} is still named by ${[refs.staff.length ? `staff ${refs.staff.join(', ')}` : '', refs.positions.length ? `positions ${refs.positions.join(', ')}` : ''].filter(Boolean).join(' and ')}. ` +
+          'Clear those settings (staff_set account="", position_define account="" or remove its worker_model_pairs) before disabling it.');
+      }
+      this.db.run('UPDATE accounts SET disabled_at=?, disabled_reason=? WHERE id=?', disabled ? now() : null, disabled ? reason.trim() || null : null, a.id);
+      const actor = by ? `@${this.staff(by).handle}` : 'The host';
+      this.emit({ type: disabled ? 'account.disabled' : 'account.enabled', entity: ['account', a.id], actor: by,
+        summary: disabled ? `${actor} disabled account ${a.name}${reason.trim() ? `: ${reason.trim()}` : ''}. It is kept as history and no longer selected.${refs.sessions.length ? ` Live sessions on it finish as they are: ${refs.sessions.join(', ')}.` : ''}`
+          : `${actor} re-enabled account ${a.name}.`,
+        payload: { account: a.name, account_id: a.id, reason: reason.trim() || null, live_sessions: refs.sessions } });
+      return { account: this.account(a.id), live_sessions: disabled ? refs.sessions : [] };
+    });
+  }
 
   /**
    * Create or update an account. `value` is a profile directory (config_dir) or the name of an environment variable (api_key_env),
@@ -462,11 +504,48 @@ export class Harness {
     return this.account(name);
   }
 
-  /** The account sessions use when nothing names one: HARNESS_ACCOUNT, else this machine's Claude sign-in. */
+  /** account_define: register/update an account and, when asked, disable or re-enable it, in one transaction. */
+  manageAccount(by: number, p: Parameters<Harness['defineAccount']>[0] & { disabled?: boolean; disabled_reason?: string }): { account: Account; live_sessions: string[] } {
+    return this.db.tx(() => {
+      const { disabled, disabled_reason, ...fields } = p;
+      const existing = this.db.get<Account>('SELECT * FROM accounts WHERE name=?', slugify(p.name));
+      const changesFields = Object.entries(fields).some(([k, v]) => k !== 'name' && v !== undefined);
+      const account = existing && !changesFields ? existing : this.defineAccount(fields);
+      if (disabled === undefined && disabled_reason === undefined) return { account, live_sessions: [] };
+      return this.setAccountDisabled(by, account.id, disabled ?? !!account.disabled_at, disabled_reason ?? '');
+    });
+  }
+
+  /**
+   * The account sessions use when nothing names one: HARNESS_ACCOUNT, else this machine's Claude sign-in. Disabled accounts
+   * are skipped (T-234); the host logs at start when HARNESS_ACCOUNT names one (see disabledDefaultAccountWarning).
+   */
   defaultAccount(): Account | null {
     const named = process.env.HARNESS_ACCOUNT;
-    return (named ? this.db.get<Account>('SELECT * FROM accounts WHERE name=?', named) : undefined)
-      ?? this.db.get<Account>(`SELECT * FROM accounts WHERE provider='claude' AND kind='default' ORDER BY id LIMIT 1`) ?? null;
+    return (named ? this.db.get<Account>('SELECT * FROM accounts WHERE name=? AND disabled_at IS NULL', named) : undefined)
+      ?? this.db.get<Account>(`SELECT * FROM accounts WHERE provider='claude' AND kind='default' AND disabled_at IS NULL ORDER BY id LIMIT 1`) ?? null;
+  }
+
+  /**
+   * Why a session that resolves its account at run time (no role selection) cannot start, or null: its own or its role's
+   * account is disabled, or the default it would fall back to is disabled with no enabled replacement. Never substitutes.
+   */
+  runtimeAccountRefusal(s: Staff, position?: Position): string | null {
+    const named = s.account_id ? this.account(s.account_id) : position?.account_id ? this.account(position.account_id) : null;
+    if (named?.disabled_at) return `account ${named.name} is disabled${named.disabled_reason ? ` (${named.disabled_reason})` : ''}; choose an enabled account for @${s.handle}`;
+    if (named || this.defaultAccount()) return null;
+    const disabledDefault = this.db.get<Account>(`SELECT * FROM accounts WHERE disabled_at IS NOT NULL AND (name=? OR (provider='claude' AND kind='default')) ORDER BY id LIMIT 1`, process.env.HARNESS_ACCOUNT ?? '');
+    return disabledDefault ? `the default account ${disabledDefault.name} is disabled and no enabled default account exists; give @${s.handle} an enabled account` : null;
+  }
+
+  /** A warning for the host log when HARNESS_ACCOUNT names a disabled account, so the substitute default is never silent. */
+  disabledDefaultAccountWarning(): string | null {
+    const named = process.env.HARNESS_ACCOUNT;
+    const a = named ? this.db.get<Account>('SELECT * FROM accounts WHERE name=?', named) : undefined;
+    if (!a?.disabled_at) return null;
+    const fallback = this.defaultAccount();
+    return `HARNESS_ACCOUNT names account ${a.name}, which is disabled${a.disabled_reason ? ` (${a.disabled_reason})` : ''}. ` +
+      (fallback ? `Sessions with no account of their own use ${fallback.name} instead.` : 'No enabled default account exists, so sessions with no account of their own cannot start.');
   }
 
   /** Every installation starts with the machine's own Claude and Codex sign-ins registered. */
@@ -520,6 +599,7 @@ export class Harness {
     const cli = a.provider === 'codex' ? 'codex login' : 'claude', variable = a.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
     return {
       id: a.id, name: a.name, provider: a.provider, kind: a.kind, value: a.value, note: a.note, default_model: a.default_model ?? null,
+      disabled: !!a.disabled_at, disabled_at: a.disabled_at ?? null, disabled_reason: a.disabled_reason ?? null,
       sign_in: a.kind === 'config_dir' ? `$env:${variable}='${a.value}'; ${cli}` : a.kind === 'default' ? cli : `set ${a.value} where the host runs`,
       usage: a.usage_json ? JSON.parse(a.usage_json) as AccountUsage & Record<string, unknown> : null,
     };
@@ -542,15 +622,19 @@ export class Harness {
 
   /** Per-person overrides of the position's model and account, plus name/persona. Empty string clears an override. */
   setStaff(handle: string, patch: { model?: string; account?: string; persona?: string; name?: string; expertise?: string[] }): Staff {
-    const s = this.staff(handle);
-    const name = patch.name === undefined ? s.name : patch.name.trim();
-    if (patch.name !== undefined && (!name || name.length > 120 || /[\u0000-\u001f\u007f-\u009f]/u.test(patch.name)))
-      throw new HarnessError('Name must be 1–120 characters with no control characters.');
-    if (patch.expertise) this.setTags('staff', s.id, patch.expertise);
-    this.db.run('UPDATE staff SET model=?, account_id=?, persona=?, name=?, name_custom=? WHERE id=?',
-      patch.model === undefined ? s.model : patch.model || null, patch.account === undefined ? s.account_id : patch.account ? this.account(patch.account).id : null,
-      patch.persona === undefined ? s.persona : patch.persona || null, name, patch.name === undefined ? s.name_custom : 1, s.id);
-    return this.staff(s.id);
+    // T-234: the enabled-account check and the write share one BEGIN IMMEDIATE transaction, serialized with
+    // setAccountDisabled, so a concurrent disable either sees this reference and refuses, or wins and this refuses.
+    return this.db.tx(() => {
+      const s = this.staff(handle);
+      const name = patch.name === undefined ? s.name : patch.name.trim();
+      if (patch.name !== undefined && (!name || name.length > 120 || /[\u0000-\u001f\u007f-\u009f]/u.test(patch.name)))
+        throw new HarnessError('Name must be 1–120 characters with no control characters.');
+      if (patch.expertise) this.setTags('staff', s.id, patch.expertise);
+      this.db.run('UPDATE staff SET model=?, account_id=?, persona=?, name=?, name_custom=? WHERE id=?',
+        patch.model === undefined ? s.model : patch.model || null, patch.account === undefined ? s.account_id : patch.account ? this.enabledAccount(patch.account).id : null,
+        patch.persona === undefined ? s.persona : patch.persona || null, name, patch.name === undefined ? s.name_custom : 1, s.id);
+      return this.staff(s.id);
+    });
   }
 
   /** What a staff member's next session would run with: their own setting, else their position's, else the host default. */
@@ -2400,7 +2484,41 @@ export class Harness {
         return live.id;
       }
       const pos = opts.position ? this.position(opts.position) : this.seatsOf(staffId)[0];
+      const selection = this.selectForNewSession(s, pos);
+      const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+        staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null,
+        this.snapshotRoleWorkdirs(pos?.id ?? null), now(), now());
+      // T-222: a session was queued, so any earlier start failure no longer applies (rolls back with the caller's transaction).
+      if (s.start_error !== null) this.db.run('UPDATE staff SET start_error=NULL, start_error_at=NULL WHERE id=?', staffId);
+      if (selection?.choice) {
+        const c = selection.choice;
+        this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, c.account.provider, id);
+        if (c.model === null) this.setSwitchState(id, { backend_default: true });
+        this.emitSelected(id, staffId, selection);
+      }
+      return id;
+    });
+  }
+
+  private emitSelected(id: number, staffId: number, selection: ReturnType<typeof selectWorker>) {
+    const c = selection.choice!;
+    this.emit({ type: 'session.selected', entity: ['session', id], actor: staffId,
+      summary: `S-${id}: selected ${c.model ?? 'the provider default'} on ${c.account.name}. ${selection.reason}`,
+      payload: { account: c.account.name, account_id: c.account.id, model: c.model, runtime: c.account.provider,
+        reason: selection.reason, quota: c.quota, used_pct: c.used_pct, resets_at: c.resets_at,
+        pace: c.pace, reserve: c.reserve, weekly: c.weekly,
+        checked_at: c.checked_at, compatibility: c.compatibility, excluded: selection.excluded, considered: selection.considered } });
+  }
+
+  /**
+   * The account/model a new session of this person would get: role selection for a seated person, nothing (resolved at run
+   * time) for a seatless one. Throws RoleAccountUnavailableError when nothing eligible remains.
+   */
+  private selectForNewSession(s: Staff, pos: Position | undefined): ReturnType<typeof selectWorker> | undefined {
       let selection: ReturnType<typeof selectWorker> | undefined;
+      // T-234: a disabled account is never selected; an explicit setting naming one fails visibly instead of being remapped.
+      const refusal = this.runtimeAccountRefusal(s, pos);
+      if (refusal && (!pos || s.account_id)) throw new RoleAccountUnavailableError(`cannot start @${s.handle}${pos ? ` in ${pos.slug}` : ''}: ${refusal}`);
       if (pos) {
         const { pairs, models } = this.roleModelChoices(pos);
         const accounts = this.accounts().filter(account => !s.account_id || account.id === s.account_id);
@@ -2439,25 +2557,7 @@ export class Harness {
           throw new RoleAccountUnavailableError(`${selection.reason} for ${pos.slug}: ${detail}`);
         }
       }
-
-      const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-        staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null,
-        this.snapshotRoleWorkdirs(pos?.id ?? null), now(), now());
-      // T-222: a session was queued, so any earlier start failure no longer applies (rolls back with the caller's transaction).
-      if (s.start_error !== null) this.db.run('UPDATE staff SET start_error=NULL, start_error_at=NULL WHERE id=?', staffId);
-      if (selection?.choice) {
-        const c = selection.choice;
-        this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, c.account.provider, id);
-        if (c.model === null) this.setSwitchState(id, { backend_default: true });
-        this.emit({ type: 'session.selected', entity: ['session', id], actor: staffId,
-          summary: `S-${id}: selected ${c.model ?? 'the provider default'} on ${c.account.name}. ${selection.reason}`,
-          payload: { account: c.account.name, account_id: c.account.id, model: c.model, runtime: c.account.provider,
-            reason: selection.reason, quota: c.quota, used_pct: c.used_pct, resets_at: c.resets_at,
-            pace: c.pace, reserve: c.reserve, weekly: c.weekly,
-            checked_at: c.checked_at, compatibility: c.compatibility, excluded: selection.excluded, considered: selection.considered } });
-      }
-      return id;
-    });
+      return selection;
   }
 
   /** T-222: record why the host could not start an agent, for the agent page. Cleared by queuePrompt's next new session. */
@@ -2530,6 +2630,9 @@ export class Harness {
     const requested = this.target(target.model === null ? 'default' : target.model, explicit?.name);
     if (target.model && !explicit && requested.provider && requested.provider !== source.runtime)
       fail(`${target.model} is not a ${source.runtime} model. To move S-${s.id} to ${requested.provider}, name a ${requested.provider} account too.`);
+    // T-234 (C-741): naming a disabled account is refused. A session pinned to one may still switch model in place (the
+    // session itself finishes on its sign-in); a handover successor is reselected instead of inheriting it (handOver).
+    if (explicit) this.enabledAccount(explicit.id);
     const account = explicit ?? (source.account_id ? this.account(source.account_id) : this.defaultAccount()) ?? null;
     const runtime = account?.provider ?? source.runtime;
     const model = target.model !== undefined ? target.model : runtime === source.runtime ? source.model : null;
@@ -2600,10 +2703,26 @@ export class Harness {
       if (st.to_session) fail(`S-${s.id} already handed over to S-${st.to_session}.`);
       if (st.live_handover) return this.giveLiveHandover(s, st, brief);
       if (brief.trim().length < 80) fail('The brief is too short to work from. Cover where things stand, decisions and why, next steps, and the files and chats involved.');
-      const ho = st.handover, execution = this.sourceExecution(s);
+      const ho = st.handover;
+      let execution = this.sourceExecution(s), reselected: ReturnType<typeof selectWorker> | undefined;
       const rejected = (reason: string) => `Handover target rejected: ${reason} Request a fresh compatible target with session_handover before trying again; S-${s.id} stays active.`;
       if (ho?.failure) return { error: rejected(ho.failure) };
-      try { this.resolveSessionTarget(s, ho ?? {}); }
+      try {
+        this.resolveSessionTarget(s, ho ?? {});
+        // T-234 (C-741): the successor is a new session. It never inherits a disabled account; with no account named it
+        // gets the normal filtered selection (person, then role, then default), and fails only if nothing enabled remains.
+        const inherited = !ho?.account_id && execution.account_id ? this.account(execution.account_id) : null;
+        if (inherited?.disabled_at) {
+          const pos = s.position_id ? this.position(s.position_id) : this.seatsOf(me.id)[0];
+          reselected = this.selectForNewSession(me, pos);
+          const c = reselected?.choice;
+          const rt = c ? null : this.runtimeFor(me, pos), account = c?.account ?? rt!.account ?? this.defaultAccount();
+          if (!account) throw new RoleAccountUnavailableError(`no enabled account for @${me.handle}`);
+          execution = { runtime: account.provider, model: c ? c.model : rt!.model, account_id: account.id };
+          const wanted = ho?.model ? this.target(ho.model, account.name) : undefined;   // a requested model must suit the new account
+          if (wanted?.provider && wanted.provider !== account.provider) fail(`${ho!.model} is not a ${account.provider} model.`);
+        }
+      }
       catch (e) {
         const reason = (e as Error).message;
         if (!ho) throw e;
@@ -2614,7 +2733,7 @@ export class Harness {
           summary: `S-${s.id} (@${me.handle}) could not hand over: ${reason} Request a fresh compatible target; the source and waiting work remain.` });
         return { error: rejected(reason) };
       }
-      const next: SwitchState = { from_session: s.id, backend_default: st.backend_default, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), by: ho.by, at: now() } } : {}) };
+      const next: SwitchState = { from_session: s.id, backend_default: reselected ? (execution.model === null ? true : undefined) : st.backend_default, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), by: ho.by, at: now() } } : {}) };
       const prompt = this.startupGuidance() ? renderEntry('handover', {
         'task.previousSession': `S-${s.id}`, 'task.brief': brief.trim(),
         'task.waitinginput': s.prompt ? `\n\n## Pending input\n\n${s.prompt}` : '',
@@ -2625,6 +2744,7 @@ export class Harness {
       const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,first_prompt_state,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, carriedFirstPrompt ? 1 : 0,
         this.snapshotRoleWorkdirs(s.position_id), now(), now());
+      if (reselected?.choice) this.emitSelected(to, me.id, reselected);
       this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
       // a session that is not mid-turn has no turn end to close it: close it now
       if (s.status !== 'running') this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
