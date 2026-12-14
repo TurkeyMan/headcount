@@ -62,9 +62,10 @@ export function createSingleHomeAttentionAdapter({ context, readState, readInbox
       const [state, alerts] = await Promise.all([readState(signal), readInbox(signal)]);
       return { requests: state.decisions, unreadAlerts: state.unread, scope: scopeFor(state),
         alerts: Array.isArray(alerts) ? alerts.map(row => ({ ...row,
-          // The existing inbox exposes bodies, not structured event origins.
-          // Surface only references actually present in the source body.
-          origins: [...new Set((row.body || '').match(/(?:\b[CDTS]-\d+\b|@[a-z0-9_-]+|\bkb:[a-z0-9-]+)/g) || [])]
+          // Collaboration routes only through the recipient-scoped event origin, never opener text.
+          origins: row.type === 'collaboration.requested' ?
+            (row.origin?.type === 'conversation' && Number.isSafeInteger(row.origin.id) && row.origin.id > 0 ? [`C-${row.origin.id}`] : []) :
+            [...new Set((row.body || '').match(/(?:\b[CDTS]-\d+\b|@[a-z0-9_-]+|\bkb:[a-z0-9-]+)/g) || [])]
         })) : null };
     },
     async markAllRead(origin, displayedScope) {
