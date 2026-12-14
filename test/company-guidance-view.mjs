@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {documentModel} from './message-dom-model.js';
 import {mountCompanySettings} from '../src/web/company-guidance.js';
+import {mountReviewCriteria} from '../src/web/review-criteria.js';
 const tick=()=>new Promise(ok=>setImmediate(ok));
 const trigger=async(node,type)=>{for(const fn of node.listeners.get(type)||[])await fn({preventDefault(){}});};
 function fixture(options={}) {
@@ -35,5 +36,27 @@ function fixture(options={}) {
 }
 {
   const f=fixture({read:async()=>{throw Error('Only a manager');}});await tick();assert.equal(f.host.querySelector('form'),null);assert.match(f.host.textContent,/Only a manager/);
+}
+{
+  // T-245: review criteria lists edit, reorder and save in full per scope; invalid ids never reach the tool.
+  const doc=documentModel();doc.createTextNode=text=>{const n=doc.createElement('text');n.textContent=text;return n;};
+  const host=doc.createElement('section');doc.body.append(host);const writes=[];
+  const view=mountReviewCriteria({host,isCurrent:()=>true,write:async args=>writes.push(args),
+    read:async()=>({company:[{id:'a',text:'First'},{id:'b',text:'Second'}],projects:[{slug:'core',name:'Core',criteria:[]}]})});
+  await tick();
+  const company=host.querySelector('form[data-review-criteria="company"]'),core=host.querySelector('form[data-review-criteria="project:core"]');
+  assert.ok(company&&core);
+  await trigger(company.querySelectorAll('button[data-action="down"]')[0],'click');
+  await trigger(company,'submit');
+  assert.deepEqual(writes.pop(),{review_criteria:{company:[{id:'b',text:'Second'},{id:'a',text:'First'}]}});
+  await trigger(core.querySelector('button[data-action="add"]'),'click');
+  const id=core.querySelector('input[data-field="id"]'),text=core.querySelector('textarea[data-field="text"]');
+  id.value='Bad Id';await trigger(id,'input');text.value='Tests cover it';await trigger(text,'input');
+  await trigger(core,'submit');assert.equal(writes.length,0);assert.match(core.textContent,/needs an id/);
+  id.value='tests';await trigger(id,'input');await trigger(core,'submit');
+  assert.deepEqual(writes.pop(),{review_criteria:{projects:[{slug:'core',criteria:[{id:'tests',text:'Tests cover it'}]}]}});
+  await trigger(company.querySelectorAll('button[data-action="remove"]')[0],'click');await trigger(company,'submit');
+  assert.deepEqual(writes.pop(),{review_criteria:{company:[{id:'a',text:'First'}]}});
+  view.dispose();assert.equal(host.children.length,0);
 }
 console.log('PASS guidance view: first-save confirmation, literal identity, stale load/save/disposal, locked unknown outcome and denied read');

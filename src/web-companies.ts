@@ -183,7 +183,7 @@ export type ActionClass = 'read' | 'record';
 type Rule = ActionClass | { class: ActionClass; allow: (args: any) => boolean; note: string };
 
 export const SECONDARY_ROUTES: Readonly<Record<string, ActionClass>> = Object.freeze({
-  'GET /api/company-guidance': 'read',
+  'GET /api/company-guidance': 'read', 'GET /api/review-criteria': 'read',
   'GET /api/projects': 'read',
   'GET /api/staff/:handle/activity': 'read', 'GET /api/settings': 'read', 'GET /api/model-options': 'read', 'GET /api/state': 'read',
   'GET /api/staff/:handle': 'read', 'GET /api/staff/:handle/progress': 'read', 'GET /api/session/:id': 'read',

@@ -390,6 +390,9 @@ export class DB {
         this.ensureColumn('sessions', 'first_prompt_state', 'INTEGER NOT NULL DEFAULT 0'); // 0 unprepared, 1 prepared in flight/queued, 2 settled
         this.ensureColumn('sessions', 'role_workdir_ids', "TEXT NOT NULL DEFAULT '[]'");
         this.ensureColumn('projects', 'startup_guidance', "TEXT NOT NULL DEFAULT ''");
+        this.ensureColumn('startup_guidance', 'review_criteria', "TEXT NOT NULL DEFAULT '[]'");   // T-245: ordered [{id,text}] every review must answer
+        this.ensureColumn('projects', 'review_criteria', "TEXT NOT NULL DEFAULT '[]'");
+        this.ensureColumn('review_rounds', 'criteria_json', 'TEXT');   // T-245: the criteria snapshot this round is judged against
         this.ensureColumn('notices', 'claimed_session', 'INTEGER');   // delivery ownership, not the addressee (D-1)
         this.ensureColumn('notices', 'broadcast_pending', 'INTEGER NOT NULL DEFAULT 0');
         this.raw.exec('CREATE INDEX IF NOT EXISTS notices_broadcast_pending ON notices(staff_id) WHERE broadcast_pending=1');

@@ -10,7 +10,7 @@ import { now } from './db.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { requestRestart } from './host-control.ts';
 import { approveLanding, assertLandingRebase, requestLanding, landingStatus } from './landing-queue.ts';
-import { reviewPacketSchema, reviewVerdictSchema } from './reviews.ts';
+import { reviewPacketSchema, reviewVerdictSchema, reviewCriteriaSchema } from './reviews.ts';
 import { backfillSessionInstructions } from './home-bootstrap.ts';
 import { startupDocuments } from './startup-documents.ts';
 import type { Session } from './harness.ts';
@@ -42,10 +42,14 @@ tool('finalisation_metadata_get', 'Read metadata-only finalisation history and d
 }, (c, a) => readFinalisationMetadata(c.h, parseId(a.ticket), a.kind, a.record), true);
 const startupText = z.string().max(8000);
 const startupRecord = z.object({ slug: z.string(), text: startupText }).strict();
-tool('startup_guidance_set', 'Configure company, project and role startup guidance in this company. Saving the company record enables repository templates for new sessions. Omitted fields stay as they are.', {
+tool('startup_guidance_set', 'Configure company, project and role startup guidance in this company, and the company and project review criteria. Saving the company record enables repository templates for new sessions. Omitted fields stay as they are. A criteria list replaces the stored list in full; every new review round must answer each criterion by id.', {
   company: z.object({ name: z.string().trim().min(1).max(160), text: startupText }).strict().optional(),
   projects: z.array(startupRecord).max(100).optional(), roles: z.array(startupRecord).max(100).optional(),
-}, (c, a) => { requireManager(c); c.h.setStartupGuidance(c.staffId, a); return { saved: true }; });
+  review_criteria: z.object({
+    company: reviewCriteriaSchema.optional().describe('Ordered company criteria [{id, text}]; [] clears them'),
+    projects: z.array(z.object({ slug: z.string(), criteria: reviewCriteriaSchema }).strict()).max(100).optional(),
+  }).strict().optional().describe('T-245: ordered {id, text} criteria each review must check off (company first, then the ticket\'s project)'),
+},(c, a) => { requireManager(c); c.h.setStartupGuidance(c.staffId, a); return { saved: true }; });
 tool('startup_homes_backfill', 'Inventory existing company session homes and optionally create their missing instruction pair. Defaults to preview. Preserves existing instruction files, skips running and missing homes, and never starts or restarts sessions.', {
   apply: z.boolean().default(false),
 }, (c, { apply }) => {
@@ -402,11 +406,11 @@ tool('review_get', 'Read the immutable source packet and full structured review 
   ticket: id('T-n'), round: z.number().int().positive().optional(),
 }, (c, a) => c.h.getReview(parseId(a.ticket), a.round));
 
-tool('review_submit', 'Assigned reviewer only: submit one independent verdict for the exact current structured round/source_id from review_get. Include every actionable finding with P1/P2/P3, location and requested change, plus the full supporting report. PASS allows only optional P3 findings; changes_requested needs findings. One result notice goes only to the requester. Exact retries are idempotent; changed verdicts require rework/new review_request. This does not approve Git publication.', {
+tool('review_submit', 'Assigned reviewer only: submit one independent verdict for the exact current structured round/source_id from review_get. Include every actionable finding with P1/P2/P3, location and requested change, plus the full supporting report. If review_get lists criteria for the round (company/project review criteria), answer every one by id in criteria [{id, met, note}]; PASS needs all met, and an unmet one counts as a P2 finding and needs a note. PASS allows only optional P3 findings; changes_requested needs findings or an unmet criterion. One result notice goes only to the requester. Exact retries are idempotent; changed verdicts require rework/new review_request. This does not approve Git publication.', {
   ticket: id('T-n'), round: z.number().int().positive(), source_id: z.string().regex(/^[a-f0-9]{64}$/),
   ...reviewVerdictSchema.shape,
 }, (c, a) => c.h.submitReview(c.staffId, parseId(a.ticket), a.round, a.source_id,
-  { verdict: a.verdict, summary: a.summary, findings: a.findings, report: a.report }));
+  { verdict: a.verdict, summary: a.summary, findings: a.findings, report: a.report, criteria: a.criteria }));
 tool('template_list', 'Ticket templates: reusable brief skeletons with default tags and checklist items.', {}, c => c.h.templates());
 tool('template_define', 'Create or update a ticket template. Requires management rights.', {
   slug: z.string(), name: z.string().optional(), kind: z.enum(TICKET_KINDS).optional(), brief: z.string().optional(), tags, items: itemSpec,

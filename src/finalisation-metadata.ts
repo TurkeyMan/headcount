@@ -118,7 +118,9 @@ export function recordFinalisationPlan(h: Harness, by: number, ticket: number, i
     const leaf = h.db.get<Row>(`SELECT p.* FROM finalisation_plans p WHERE company_id=? AND ticket_id=? AND NOT EXISTS(SELECT 1 FROM finalisation_plans c WHERE c.prior_plan_id=p.id)`, h.context.id, ticket);
     if (a.predecessor ? !leaf || leaf.id !== a.predecessor.id || leaf.hash !== a.predecessor.hash : !!leaf) fail('Plan CAS conflict.');
     const units = a.units.map(token => {
-      const r = h.db.get<any>('SELECT * FROM review_rounds WHERE request_event_id=? AND ticket_id=?', token.request_event_id, ticket);
+      // Explicit columns: the D-103 unit format is fixed, so later review_rounds columns (T-245 criteria_json) stay out of it.
+      const r = h.db.get<any>(`SELECT request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,result_json,
+        result_event_id,created_at,submitted_at,superseded_at FROM review_rounds WHERE request_event_id=? AND ticket_id=?`, token.request_event_id, ticket);
       if (!r || token.source_id !== r.source_id || token.result_event_id !== r.result_event_id || token.superseded_at !== r.superseded_at) fail('Review source CAS conflict.');
       return r;
     });
