@@ -960,9 +960,12 @@ function decisionCard(r, canAnswer) {
 function every(fn, ms = 2500) { clearInterval(viewTimer); viewTimer = setInterval(() => { fn().catch(() => {}); }, ms); }
 function parts() { return location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent); }
 /** Browser-local UI memory (drafts, last member tab). Never sent to the server; failures (private mode, quota) are ignored. */
+// COMPANY is captured once for this page. Unattributed old draft bytes remain
+// available only to the genuine legacy page; registered pages never import/delete them.
+const localKey = k => 'harness:' + (COMPANY && k.startsWith('draft:') ? 'company:' + encodeURIComponent(COMPANY) + ':' : '') + k;
 const local = {
-  get: k => { try { return localStorage.getItem('harness:' + k); } catch { return null; } },
-  set: (k, v) => { try { if (v) localStorage.setItem('harness:' + k, v); else localStorage.removeItem('harness:' + k); } catch {} },
+  get: k => { try { return localStorage.getItem(localKey(k)); } catch { return null; } },
+  set: (k, v) => { try { if (v) localStorage.setItem(localKey(k), v); else localStorage.removeItem(localKey(k)); } catch {} },
 };
 /** Text retains its existing localStorage convention; files and in-flight state stay page-local. */
 function keepDraft(box, key) {
