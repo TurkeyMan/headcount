@@ -35,6 +35,7 @@ const BODY = [
   '<img src=x onerror="window.__pwned=1"> literal html',
   '',
   '[safe](https://example.com/doc) [bad](javascript:window.__pwned=1) [article](kb:other-article) ![pic](https://example.com/p.png)',
+  '[wiki](https://en.wikipedia.org/wiki/Function_(mathematics)) and bare https://en.wikipedia.org/wiki/Set_(mathematics).',
 ].join('\n');
 
 try {
@@ -48,6 +49,12 @@ try {
     h.kbWrite({ by, slug: 'kb:md-article', title: 'Markdown article', body: BODY, tags: ['test'] });
     const ticket = h.createTicket({ by, title: 'Markdown ticket', brief: '## Problem\n- point **one**\n- point two\n\nSee kb:md-article.' });
     h.updateTicket(ticket, by, { result: 'Done in `src/web/markdown.js`, see T-' + ticket + '.' });
+    h.definePosition({ slug: 'asker', title: 'Asker', reports_to: 'operator' });
+    h.hire({ handle: 'md-asker', name: 'Markdown asker', kind: 'human', position: 'asker' });
+    h.askDecision({ by: h.staff('md-asker').id, to: 'md-tester', working_on: 'Checking markdown in decision context cards.', why_yours: 'Test fixture.',
+      situation: 'Two options:\n- **fast** path\n- `safe` path\n\n<b>raw</b> stays text', question: 'Which path?', options: ['Fast', 'Safe'] });
+    // Synthetic review record (injected into the ticket JSON below): creating a real review needs a reviewer pipeline.
+    const REVIEW = { round: 1, superseded: false, outcome: 'CHANGES REQUESTED\n\n1. Fix **parens** in `markdown.js`\n2. Add tests', result: null, report_link: null };
     let web!: ReturnType<typeof startWeb>;
     await new Promise<void>(onListening => { web = startWeb(h, { me: 'md-tester', port: 0, onListening }); });
     try {
@@ -93,9 +100,16 @@ try {
           assert.equal(link('bad'), undefined, 'javascript: link is rendered as plain text');
           assert.equal(link('article')?.[1], '#/kb/other-article');
           assert.equal(link('pic')?.[1], 'https://example.com/p.png', 'images are links, not loaded');
+          assert.equal(link('wiki')?.[1], 'https://en.wikipedia.org/wiki/Function_(mathematics)', 'balanced parentheses stay in the destination');
+          assert.equal(link('https://en.wikipedia.org/wiki/Set_(mathematics)')?.[1], 'https://en.wikipedia.org/wiki/Set_(mathematics)', 'bare URL keeps balanced parentheses, drops trailing period');
+          assert.ok(!kb.links.some(l => String(l[1]).endsWith('(mathematics')), 'no truncated destination');
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
           assert.ok(overflow <= 1, `no horizontal page overflow at ${width}px (got ${overflow})`);
 
+          await page.route(`**/api/ticket/T-${ticket}`, async route => {
+            const response = await route.fetch(); const json = await response.json();
+            await route.fulfill({ response, json: { ...json, review: REVIEW } });
+          });
           await page.goto(web.url + '/#/tickets/T-' + ticket, { timeout: 15_000 });
           const brief = page.locator('.tk .brief .md');
           await brief.waitFor({ timeout: 10_000 });
@@ -109,10 +123,41 @@ try {
           assert.equal(tk.kb, 'kb:md-article');
           assert.ok(tk.resultInline && !tk.resultBlock, 'a one-paragraph result stays inline beside its caption');
           assert.match(tk.resultText ?? '', /Done in src\/web\/markdown\.js, see T-\d+\./);
+          const review = await page.evaluate(() => { const s = [...document.querySelectorAll('.tk section')].find(n => n.querySelector('h3')?.textContent?.startsWith('Review round'));
+            return s && { items: [...s.querySelectorAll('.md ol > li')].map(li => li.textContent), strong: s.querySelector('.md strong')?.textContent, code: s.querySelector('.md code')?.textContent }; });
+          assert.deepEqual(review, { items: ['Fix parens in markdown.js', 'Add tests'], strong: 'parens', code: 'markdown.js' }, 'ordinary view review outcome (synthetic record)');
+
+          // Decision card context (real askDecision record).
+          await page.goto(web.url + '/#/decisions', { timeout: 15_000 });
+          await page.locator('main .md li').first().waitFor({ timeout: 10_000 });
+          const decision = await page.evaluate(() => { const m = document.querySelector('main .md')!;
+            return { items: [...m.querySelectorAll('li')].map(li => li.textContent), strong: m.querySelector('strong')?.textContent, raw: !!m.querySelector('b'), text: m.textContent };
+          });
+          assert.deepEqual(decision.items, ['fast path', 'safe path']); assert.equal(decision.strong, 'fast');
+          assert.equal(decision.raw, false); assert.match(decision.text, /<b>raw<\/b> stays text/);
+
+          // Standalone ticket view (src/web/tickets.js) with a stub adapter over the real API, plus the synthetic review.
+          const standalone = await page.evaluate(async ({ ticket, review }) => {
+            const { createTicketsView } = await import('/assets/tickets.js');
+            const sidebarHost = document.createElement('div'), detailHost = document.createElement('div');
+            document.body.append(sidebarHost, detailHost);
+            const api = async (path: string) => { const v = await (await fetch('/api/' + path)).json(); return path.startsWith('ticket/') ? { ...v, review } : v; };
+            const view = createTicketsView({ sidebarHost, detailHost, context: { companyId: 'headcount' }, api, tool: async () => ({}), reportOutcome: () => {} });
+            await view.navigate({ ticketId: 'T-' + ticket, includeClosed: false });
+            for (let n = 0; n < 100 && !detailHost.querySelector('.ticket-review'); n++) await new Promise(r => setTimeout(r, 50));
+            const brief = detailHost.querySelector('.ticket-brief .md'), result = detailHost.querySelector('.ticket-result'), rv = detailHost.querySelector('.ticket-review');
+            const out = { briefHeading: brief?.querySelector('h3')?.textContent, briefItems: [...(brief?.querySelectorAll('li') ?? [])].map(li => li.textContent),
+              resultCode: result?.querySelector('span.md-inline code')?.textContent, reviewTitle: rv?.querySelector('h3')?.textContent,
+              reviewItems: [...(rv?.querySelectorAll('.md ol > li') ?? [])].map(li => li.textContent) };
+            view.dispose(); sidebarHost.remove(); detailHost.remove();
+            return out;
+          }, { ticket, review: REVIEW });
+          assert.deepEqual(standalone, { briefHeading: 'Problem', briefItems: ['point one', 'point two'], resultCode: 'src/web/markdown.js',
+            reviewTitle: 'Review round 1', reviewItems: ['Fix parens in markdown.js', 'Add tests'] }, 'standalone ticket view');
           await page.close();
         }
         assert.deepEqual(issues, [], 'page errors or dialogs');
-        console.log('PASS markdown renders in KB article body and ticket brief/result; raw HTML and javascript: links inert; desktop and 400px');
+        console.log('PASS markdown renders in KB article body, ticket brief/result/review (ordinary + standalone views) and decision context; balanced-paren links; raw HTML and javascript: links inert; desktop and 400px');
       } finally { await browser.close(); }
     } finally { await web.close(); }
   } finally { h.db.raw.close(); }

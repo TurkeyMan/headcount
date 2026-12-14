@@ -47,24 +47,24 @@ function inlineNodes(text, opt, out, linkText = false) {
       if (p) out.push(linkText ? document.createTextNode(p) : opt.inline(p));
     });
   };
-  const re = /\\([\\`*_{}[\]()#+\-.!~|>])|(`+)([^`]|[^`][\s\S]*?[^`])\2(?!`)|(!?)\[([^\]\n]+)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<!\w)__(?=\S)([\s\S]*?\S)__(?!\w)|~~(?=\S)([\s\S]*?\S)~~|\*(?=[^\s*])([\s\S]*?[^\s*])\*|(?<!\w)_(?=[^\s_])([\s\S]*?[^\s_])_(?!\w)|<((?:https?:\/\/|mailto:)[^\s>]+)>|(https?:\/\/[^\s<>]*[^\s<>.,;:!?'")\]])/g;
+  const re = /\\([\\`*_{}[\]()#+\-.!~|>])|(`+)([^`]|[^`][\s\S]*?[^`])\2(?!`)|(!?)\[([^\]\n]+)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+"[^"\n]*")?\s*\)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<!\w)__(?=\S)([\s\S]*?\S)__(?!\w)|~~(?=\S)([\s\S]*?\S)~~|\*(?=[^\s*])([\s\S]*?[^\s*])\*|(?<!\w)_(?=[^\s_])([\s\S]*?[^\s_])_(?!\w)|<((?:https?:\/\/|mailto:)[^\s>]+)>|(https?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))*(?:[^\s<>().,;:!?'"\]]|\([^\s<>()]*\)))/g;
   let last = 0;
   for (const m of text.matchAll(re)) {
     plain(text.slice(last, m.index)); last = m.index + m[0].length;
     if (m[1] != null) out.push(document.createTextNode(m[1]));
     else if (m[2] != null) out.push(h('code', {}, [m[3].replace(/\n/g, ' ')]));
     else if (m[5] != null) {
-      const href = linkText ? null : safeHref(m[6], opt.refHref), label = [];
+      const dest = m[6] ?? m[7], href = linkText ? null : safeHref(dest, opt.refHref), label = [];
       inlineNodes(m[5], opt, label, true);
       if (!href) { out.push(...label); continue; }
       const external = /^(?:https?:|mailto:)/i.test(href);
-      out.push(h('a', { href, target: external ? '_blank' : null, rel: external ? 'noopener noreferrer' : null, title: m[4] ? 'Image (not loaded): ' + m[6] : null }, label));
+      out.push(h('a', { href, target: external ? '_blank' : null, rel: external ? 'noopener noreferrer' : null, title: m[4] ? 'Image (not loaded): ' + dest : null }, label));
     }
-    else if (m[7] != null || m[8] != null) { const k = []; inlineNodes(m[7] ?? m[8], opt, k, linkText); out.push(h('strong', {}, k)); }
-    else if (m[9] != null) { const k = []; inlineNodes(m[9], opt, k, linkText); out.push(h('del', {}, k)); }
-    else if (m[10] != null || m[11] != null) { const k = []; inlineNodes(m[10] ?? m[11], opt, k, linkText); out.push(h('em', {}, k)); }
+    else if (m[8] != null || m[9] != null) { const k = []; inlineNodes(m[8] ?? m[9], opt, k, linkText); out.push(h('strong', {}, k)); }
+    else if (m[10] != null) { const k = []; inlineNodes(m[10], opt, k, linkText); out.push(h('del', {}, k)); }
+    else if (m[11] != null || m[12] != null) { const k = []; inlineNodes(m[11] ?? m[12], opt, k, linkText); out.push(h('em', {}, k)); }
     else {
-      const url = m[12] ?? m[13];
+      const url = m[13] ?? m[14];
       out.push(linkText ? document.createTextNode(url) : h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, [url]));
     }
   }

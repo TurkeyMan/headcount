@@ -313,6 +313,7 @@ export function createTicketsView({sidebarHost,detailHost,context,api,tool,repor
       el('div',{class:'ticket-assignee'},t.assignee?refChip(t.assignee):'unassigned',t.due_at?' · due '+t.due_at.slice(0,10):''),
       t.now?el('div',{class:'ticket-now'},el('span',{class:'muted'},'Now '),linkify(t.now)):null,
       t.result?el('div',{class:'ticket-result'},el('strong',{},'Result '),md(t.result,true)):null,
+      t.review?el('section',{class:'ticket-review'},el('h3',{},`Review round ${t.review.round}${t.review.superseded?' · superseded':''}`),md(t.review.outcome)):null,
       sourceRefs,
       el('div',{class:'ticket-actions'},canEdit?action('Edit ticket',()=>editorFor().editTicket(t)):null,
         canItems?action('Add item',()=>editorFor().editTicketItem(t)):null,
