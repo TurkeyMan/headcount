@@ -39,9 +39,12 @@ function fixture(runtime: 'claude' | 'codex', backends: any = {}) {
   const host = new Host(h, { maxConcurrent: 0, debounceMs: 0, log: () => {}, backends });
   host['usageDue'] = Infinity; host['clockDue'] = Infinity;
   const message = (summary: string) => h.emit({ type: 'test.input', entity: ['session', sid], actor: boss, notify: [agent], urgent: true, summary });
-  const pause = () => h.setHostPaused(boss, true);
-  return { h, host, sid, boss, agent, path, message, pause };
+  // The pause comes from another process (web or MCP): a separate connection to the same database, with a live host.
+  const web = new Harness(new DB(path)); others.push(web);
+  const pause = () => web.setHostPaused(boss, true, true);
+  return { h, web, host, sid, boss, agent, path, message, pause };
 }
+const others: InstanceType<typeof Harness>[] = [];
 /** The pause commits right after the tick's notice claim commits: the claim saw no hold, the handoff must. */
 function pauseAfterClaim(h: InstanceType<typeof Harness>, boss: number) {
   const take = h.takeNotices.bind(h);
@@ -113,6 +116,40 @@ for (const order of ['read before result', 'result before read'] as const) {
   ok('Claude: pause between claim and steer(): withheld, requeued');
 }
 
+// ── Claude, review r3: the generator saw no hold and yielded the message, then another connection commits the pause before the SDK
+//    has taken it. The pause stays "pausing" (not reported in effect) until the SDK takes the message, then the host confirms it ──
+{
+  let f!: ReturnType<typeof fixture>, steered: any, after: Promise<IteratorResult<any>> | undefined;
+  const states: (string | null | undefined)[] = [];
+  f = fixture('claude', { query: ((options: any) => (async function* () {
+    const input = options.prompt[Symbol.asyncIterator]();
+    const original = (await input.next()).value;
+    yield { type: 'system', subtype: 'init', session_id: 'fixture-native' };
+    yield { ...original, isReplay: true };
+    f.message('in-flight');
+    f.host.tick();                                   // claims and queues it
+    steered = (await input.next()).value;            // the generator checks (no hold) and yields: the handoff is in flight
+    assert.match(String(steered?.message?.content), /in-flight/);
+    assert.match(String(f.pause()), /Pausing all agents/, 'the pause commits from the other connection mid-handoff');
+    f.host.tick(); f.host.tick();
+    states.push(f.web.hostHold()?.confirmed_at);     // as the web process sees it
+    after = input.next();                            // the SDK has written it and asks for more: taken
+    await tick();
+    f.host.tick();
+    states.push(f.web.hostHold()?.confirmed_at);
+    yield { ...steered, isReplay: true };
+    yield { type: 'result', subtype: 'success', is_error: false, result: '', user_message_uuids: [original.uuid, steered.uuid] };
+  })()) as any });
+  await f.host.runTurn(f.sid);
+  assert.equal(states[0], null, 'not reported in effect while the message could still reach the agent');
+  assert.ok(states[1], 'confirmed once the runtime took it');
+  assert.equal((await after!).done, true);
+  assert.ok(!f.h.session(f.sid).prompt?.includes('in-flight'), 'the delivered message was answered, not requeued');
+  assert.equal(f.host['handoffs'].size, 0);
+  await f.host.stop(); f.h.db.raw.close();
+  ok('Claude: pause committed mid-handoff from another connection stays "pausing" until the runtime takes the message');
+}
+
 // ── Codex: the hold check and the turn/steer write share one BEGIN IMMEDIATE transaction; an in-flight steer written before the
 //    pause may finish; after the pause nothing is written, and a claim the handoff refuses is requeued ──
 {
@@ -145,7 +182,9 @@ for (const order of ['read before result', 'result before read'] as const) {
   f.host.tick();
   await until(() => writes.length === 1, 'the steer write');
   assert.equal(lockedDuringWrite, true, 'the pause is locked out while the steer is written');
-  assert.match(String(f.pause()), /Paused all agents/, 'the pause commits once the write is done, with the steer still in flight');
+  assert.match(String(f.pause()), /Pausing all agents/, 'the pause commits once the write is done, with the steer still in flight');
+  f.host.tick();
+  assert.ok(f.h.hostHold()?.confirmed_at, 'a Codex steer written before the pause committed does not hold up confirmation');
   inflight();
   const steer = f.host['running'].get(f.sid)!.steer!;
   assert.equal(await steer('direct', false, 'direct', []), false, 'a steer handed over while paused is refused');
@@ -170,5 +209,6 @@ for (const order of ['read before result', 'result before read'] as const) {
   ok('Codex: hold check and write are atomic against the pause; in-flight steer finishes; nothing written after; refused claim requeued');
 }
 
+for (const o of others) { try { o.db.raw.close(); } catch { /* closed */ } }
 rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 console.log(`all ${checks} pause/steer handoff checks passed`);

@@ -57,6 +57,16 @@ try {
   assert.equal((await state(web.url)).host_paused?.paused_by, 'manu', '/api/state reports it');
   pass('pause: confirmation, banner, button flips, hold persisted (database and API)');
 
+  // two-phase: until the running host confirms no message is mid-handoff, the banner says "Pausing", not "paused"
+  h.db.run('UPDATE host_hold SET confirmed_at=NULL');
+  await page.locator('#hoststate .host-paused[data-confirmed="0"]').waitFor({ timeout: 10_000 });
+  assert.match(await banner.innerText(), /^Pausing all agents…/);
+  assert.equal(await button.innerText(), 'Resume all agents', 'a pending pause can be resumed');
+  assert.equal(h.confirmHostHold(), true);
+  await page.locator('#hoststate .host-paused[data-confirmed="1"]').waitFor({ timeout: 10_000 });
+  assert.match(await banner.innerText(), /^All agents paused\./);
+  pass('pausing → paused banner follows the host confirmation');
+
   // a viewer without management rights: banner, no button; the tool refuses them
   const other = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   other.on('pageerror', e => errors.push(String(e)));
