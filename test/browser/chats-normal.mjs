@@ -20,7 +20,7 @@ try{
  const deadline=Date.now()+15000;while(!stdout.includes('"stage":"ready"')&&Date.now()<deadline){if(child.exitCode!==null)throw Error(stderr);await new Promise(done=>setTimeout(done,20));}
  fixture=stdout.split(/\r?\n/).map(line=>{try{return JSON.parse(line);}catch{return null;}}).find(value=>value?.stage==='ready');
  assert.ok(fixture?.synthetic&&fixture.pid===child.pid&&/^http:\/\/127\.0\.0\.1:\d+$/.test(fixture.url));report.fixture=fixture;
- server=await chromium.launchServer({headless:true});const process=server.process();report.browser={pid:process.pid,args:process.spawnargs,profile:process.spawnargs.find(arg=>arg.startsWith('--user-data-dir='))?.slice(16)};
+ server=await chromium.launchServer({headless:true});const browserProcess=server.process();report.browser={pid:browserProcess.pid,args:browserProcess.spawnargs,profile:browserProcess.spawnargs.find(arg=>arg.startsWith('--user-data-dir='))?.slice(16)};
  browser=await chromium.connect(server.wsEndpoint());
  for(width of [1440,400]){
   const context=await browser.newContext({viewport:{width,height:900}});page=await context.newPage();page.on('pageerror',error=>report.errors.push(String(error)));

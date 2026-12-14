@@ -20,4 +20,15 @@ assert.equal(bytes.get('harness:draft:conv:C-1'),'Unattributed legacy');
 alpha.set('draft:conv:C-1','Shared sidechat');assert.equal(alpha.get('draft:conv:C-1'),'Shared sidechat');assert.equal(alpha.get('draft:dm:peer'),null);
 alpha.set('member-tab','context');assert.equal(beta.get('member-tab'),'context');
 const special=page('alpha:other');special.set('draft:conv:C-1','Distinct ID');assert.equal(alpha.get('draft:conv:C-1'),'Shared sidechat');
+// Exercise the actual async send snapshot: another page is visible and a later
+// edit-away-and-back has the same text but a newer revision, so it must survive.
+const sendStart=html.indexOf('async function postDraft('),sendEnd=html.indexOf('/** Images pasted',sendStart);
+assert.ok(sendStart>0&&sendEnd>sendStart);
+const draft={text:'Shared sidechat',revision:0,items:[],sending:false,error:''};let release!:()=>void,began!:()=>void;
+const waitForPost=()=>new Promise<void>(done=>began=done);let started=waitForPost();
+const sendScope:any={local:alpha,chatDraft:()=>draft,drawDrafts(){},URL,post:()=>{began();return new Promise<void>(done=>release=done);},tray:{take:async()=>[]}};
+runInNewContext(html.slice(sendStart,sendEnd)+';globalThis.send=()=>postDraft("conv:C-1",tray,post);',sendScope);
+const sending=sendScope.send();await started;beta.set('draft:conv:C-1','Beta after navigation');draft.revision+=2;
+release();await sending;assert.equal(draft.text,'Shared sidechat');assert.equal(alpha.get('draft:conv:C-1'),'Shared sidechat');assert.equal(beta.get('draft:conv:C-1'),'Beta after navigation');
+started=waitForPost();const unchanged=sendScope.send();await started;release();await unchanged;assert.equal(alpha.get('draft:conv:C-1'),null);assert.equal(beta.get('draft:conv:C-1'),'Beta after navigation');assert.equal(legacy.get('draft:conv:C-1'),'Unattributed legacy');
 console.log('PASS actual browser storage: colliding company IDs/destinations isolated, return/reload and captured clear, legacy bytes retained and UI memory unchanged.');
