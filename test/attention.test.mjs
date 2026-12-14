@@ -66,3 +66,15 @@ test('null context never reads or writes and stays unknown',async()=>{
   let reads=0;const c=createAttention({context:null,adapter:{read:async()=>{reads++;return{};}}});
   await c.refresh();await c.setContext(null);assert.equal(reads,0);assert.equal(c.snapshot().requests,null);c.dispose();
 });
+
+test('collaboration uses one authoritative chat origin and fails closed; ordinary origins are unchanged', async()=>{
+  const rows=[{id:1,type:'collaboration.requested',body:'See C-999 and @other',origin:{type:'conversation',id:7}},
+    ...[undefined,{type:'ticket',id:7},{type:'conversation',id:0},{type:'conversation',id:'7'},{type:'conversation',id:1.5}]
+      .map((origin,i)=>({id:i+2,type:'collaboration.requested',body:'C-999',origin})),
+    {id:9,type:'message.posted',body:'See C-8 and T-4'}];
+  const adapter=createSingleHomeAttentionAdapter({context:{id:'a',name:'Alpha'},readState:async()=>({me:'human',decisions:[],unread:rows.length}),readInbox:async()=>rows,markAllRead:async()=>{}});
+  const data=await adapter.read({id:'a'});
+  assert.deepEqual(data.alerts[0].origins,['C-7']);
+  for(const row of data.alerts.slice(1,-1))assert.deepEqual(row.origins,[]);
+  assert.deepEqual(data.alerts.at(-1).origins,['C-8','T-4']);
+});

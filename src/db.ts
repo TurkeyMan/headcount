@@ -203,6 +203,8 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_progress_actor ON events(actor_id, id)
   WHERE type='worker.progress' OR type='ticket.progress' OR type='ticket.status';
+CREATE INDEX IF NOT EXISTS events_collaboration_actor ON events(actor_id, id)
+  WHERE type='collaboration.requested';
 CREATE TABLE IF NOT EXISTS subscriptions (
   id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id),
   target_type TEXT NOT NULL,                   -- ticket | conversation | kb_article | project | tag | event_type | staff

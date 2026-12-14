@@ -67,6 +67,7 @@ for (const runtime of ['claude', 'codex'] as const) {
     const sent = await prompt.next();
     const content = sent.value.message.content;
     assert.match(options.systemPrompt.append, /Company launch marker/, 'standing guidance is in the system prompt (D-106)');
+    assert.match(options.systemPrompt.append, /When opening human collaboration.*supply a stable `collaboration_id`/, 'Claude receives the explicit alert opt-in route');
     assert.doesNotMatch(content, /Company launch marker/, 'and not pasted into the user message');
     assert.match(content, calls ? /next turn$/ : /Literal note$/);
     calls++;
@@ -76,6 +77,7 @@ for (const runtime of ['claude', 'codex'] as const) {
   await f.host.runTurn(f.sid);
   const home = f.h.session(f.sid).home_dir!;
   assert.match(fs.readFileSync(join(home, 'AGENTS.md'), 'utf8'), /Company launch marker/);
+  assert.match(fs.readFileSync(join(home, 'AGENTS.md'), 'utf8'), /Ordinary chats omit it/, 'shared home guidance preserves ordinary chat');
   if (runtime === 'codex') {
     const launch = JSON.parse(fs.readFileSync(proof, 'utf8'));
     assert.equal(launch.cwd, home);
@@ -83,6 +85,7 @@ for (const runtime of ['claude', 'codex'] as const) {
     assert.match(launch.input, /Literal note/);
     assert.doesNotMatch(launch.input, /Company launch marker/);
     assert.match(launch.developer, /Company launch marker/, 'standing guidance is in developerInstructions (D-106)');
+    assert.match(launch.developer, /When opening human collaboration.*supply a stable `collaboration_id`/, 'Codex receives the explicit alert opt-in route');
     assert.ok(launch.argv.includes('project_doc_max_bytes=0'), 'native AGENTS.md loading is off so the guidance is not doubled');
   }
   f.h.queuePrompt(worker.id, 'next turn');

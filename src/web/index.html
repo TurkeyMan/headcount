@@ -2586,8 +2586,18 @@ async function viewStoppages() {
 
 // ── decisions asked of me ──
 async function viewDecisions() {
-  const draw = async () => { const d = await tool('decision_list'); body.replaceChildren(...(d.asked_of_you.length ? d.asked_of_you.map(r => decisionCard(r, true)) : [el('div', { class: 'empty' }, 'Nobody is waiting on you.')]),
-    ...(d.asked_by_you.length ? [el('h2', {}, 'You are waiting on'), ...d.asked_by_you.map(r => decisionCard(r, false))] : [])); };
+  const draw = async () => { const [d, alerts] = await Promise.all([tool('decision_list'), api('inbox?collaborations_only=1').catch(() => null)]); body.replaceChildren(...(d.asked_of_you.length ? d.asked_of_you.map(r => decisionCard(r, true)) : [el('div', { class: 'empty' }, 'Nobody is waiting on you.')]),
+    ...(d.asked_by_you.length ? [el('h2', {}, 'You are waiting on'), ...d.asked_by_you.map(r => decisionCard(r, false))] : []),
+    el('section', { 'aria-label': 'Collaboration alerts' }, el('h2', {}, 'Collaboration alerts'),
+      alerts === null ? el('p', { class: 'muted' }, 'Collaboration alerts unavailable. Try again shortly.') : alerts.length ? alerts.map(n => el('article', { class: 'card' },
+        el('div', { class: 'muted' }, when(n.created_at) + (n.urgent ? ' · urgent' : '')),
+        el('p', {}, n.body),
+        n.origin?.type === 'conversation' && Number.isSafeInteger(n.origin.id) && n.origin.id > 0 ?
+          el('a', { href: hrefFor(`C-${n.origin.id}`) }, `Open C-${n.origin.id}`) : null)) : el('p', { class: 'muted' }, 'No unread collaboration alerts.'),
+      alerts?.length ? act('Mark displayed collaboration alerts read', async () => {
+        await sendWrite(API + 'inbox/read', { collaborations_only: true, from_id: Math.min(...alerts.map(n => n.id)), through_id: Math.max(...alerts.map(n => n.id)) }, 'mark displayed collaboration alerts read', acceptRoute);
+        await draw(); await refresh(); return 'Collaboration alerts marked read';
+      }) : null)); };
   const body = el('div', { class: 'body' });
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Decisions needed'), el('div', { class: 'meta' }, 'Each is someone stopped on a choice that is yours to make, or on something only you can do: pick an option or outcome, or write your own answer. They are told at once.')), body);
   await draw();

@@ -425,8 +425,14 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     }],
     // T-22: the image behind an attachment. Only files recorded in the attachments table are served; the id is the only input.
     ['GET /api/attachment/:id', /^\/api\/attachment\/A?-?(\d+)$/, m => { const a = h.attachment(Number(m[1])); return new FileReply(a.mime, readFileSync(a.file)); }],
-    ['GET /api/inbox', /^\/api\/inbox$/, () => h.inbox(meId, { include_read: true, limit: 60 })],
-    ['POST /api/inbox/read', /^\/api\/inbox\/read$/, () => { h.markRead(meId); return { ok: true }; }],
+    ['GET /api/inbox', /^\/api\/inbox$/, (_m, _b, url) => h.inbox(meId, {
+      include_read: url.searchParams.get('collaborations_only') !== '1',
+      collaborations_only: url.searchParams.get('collaborations_only') === '1', limit: 60 })],
+    ['POST /api/inbox/read', /^\/api\/inbox\/read$/, (_m, body) => {
+      if (body?.collaborations_only === true) h.markCollaborationRead(meId, body.from_id, body.through_id);
+      else h.markRead(meId);
+      return { ok: true };
+    }],
     ['POST /api/tool/:name', /^\/api\/tool\/(\w+)$/, (m, body) => {
       // A secondary tool runs in one transaction: if any indirect path reaches the runtime fence, nothing of it commits.
       // SQLite rolls back; files are not transactional. runTool removes exactly the attachment files this call placed

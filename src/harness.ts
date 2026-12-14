@@ -2,7 +2,7 @@ import { commandResults } from './command-results.ts';
 // Domain core: org chart and seats, side-context, conversations, knowledge base, tickets/items,
 // projects, events and notices, vault. Plain synchronous DB work; tools and CLI are thin wrappers.
 import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { DB, ftsQuery, now } from './db.ts';
 import { recordUsage, usageHistory, archivedUsage } from './usage.ts';
@@ -869,7 +869,7 @@ export class Harness {
   emit(e: {
     type: string; entity: EntityRef; actor?: number; summary: string; notify?: (number | null | undefined)[];
     urgent?: boolean; tags?: string[]; project_id?: number | null; payload?: Record<string, unknown>; explicitOnly?: boolean; lazyForManagers?: boolean;
-    noticeBody?: string;
+    noticeBody?: string; excludeNoticeFor?: number;
   }): number {
     const [etype, eid] = e.entity;
     const targets: [string, string][] = [[etype, String(eid)], ['event_type', e.type], ['event_type', e.type.split('.')[0] + '.*'], ['event_type', '*']];
@@ -881,6 +881,7 @@ export class Harness {
     for (const [tt, tv] of e.explicitOnly ? [] : targets)
       for (const r of this.db.all<{ staff_id: number }>('SELECT staff_id FROM subscriptions WHERE target_type=? AND target=?', tt, tv)) recipients.add(r.staff_id);
     if (e.actor) recipients.delete(e.actor);
+    if (e.excludeNoticeFor !== undefined) recipients.delete(e.excludeNoticeFor);
     // Managers and epic leads need the record of routine delegation activity, without an extra turn.
     const managers = e.lazyForManagers && e.actor ? this.managersOf(this.staff(e.actor)).map(s => s.id) : [];
     const lazyFor = e.lazyForManagers ? [...recipients].filter(id => managers.includes(id) || this.canManage(this.staff(id))) : [];
@@ -967,17 +968,28 @@ export class Harness {
           : s.target_type === 'staff' ? '@' + this.staff(Number(s.target)).handle : s.target }));
   }
 
-  inbox(staffId: number, opts: { include_read?: boolean; broadcasts_only?: boolean; limit?: number } = {}) {
-    return this.db.all<{ id: number; urgent: number; body: string; created_at: string; read: number; type: string }>(
-      `SELECT n.id, n.urgent, n.body, n.created_at, n.read_at IS NOT NULL AS read, e.type
+  inbox(staffId: number, opts: { include_read?: boolean; broadcasts_only?: boolean; collaborations_only?: boolean; limit?: number } = {}) {
+    return this.db.all<{ id: number; urgent: number; body: string; created_at: string; read: number; type: string; conversation_origin: number | null }>(
+      `SELECT n.id, n.urgent, n.body, n.created_at, n.read_at IS NOT NULL AS read, e.type,
+       CASE WHEN e.type='collaboration.requested' AND e.entity_type='conversation' THEN e.entity_id END AS conversation_origin
        FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? ${opts.include_read ? '' : 'AND n.read_at IS NULL'}
-       ${opts.broadcasts_only ? 'AND e.type=?' : ''} ORDER BY n.id DESC LIMIT ?`,
-      staffId, ...(opts.broadcasts_only ? [BROADCAST_TYPE] : []), opts.limit ?? 50);
+       ${opts.broadcasts_only ? 'AND e.type=?' : ''}
+       ${opts.collaborations_only ? "AND e.type='collaboration.requested'" : ''} ORDER BY n.id DESC LIMIT ?`,
+      staffId, ...(opts.broadcasts_only ? [BROADCAST_TYPE] : []), opts.limit ?? 50)
+      .map(({ conversation_origin, ...row }) => ({ ...row,
+        ...(Number.isSafeInteger(conversation_origin) && conversation_origin! > 0 ? { origin: { type: 'conversation' as const, id: conversation_origin! } } : {}) }));
   }
 
   markRead(staffId: number, ids?: number[]) {
     if (!ids) this.db.run('UPDATE notices SET read_at=? WHERE staff_id=? AND read_at IS NULL', now(), staffId);
     else for (const id of ids) this.db.run('UPDATE notices SET read_at=? WHERE id=? AND staff_id=?', now(), id, staffId);
+  }
+
+  markCollaborationRead(staffId: number, fromId: number, throughId: number) {
+    if (!Number.isSafeInteger(fromId) || fromId <= 0 || !Number.isSafeInteger(throughId) || throughId < fromId)
+      fail('collaborations_only requires positive integer from_id and through_id, with from_id <= through_id.');
+    this.db.run(`UPDATE notices SET read_at=? WHERE staff_id=? AND id BETWEEN ? AND ? AND read_at IS NULL
+      AND event_id IN (SELECT id FROM events WHERE type='collaboration.requested')`, now(), staffId, fromId, throughId);
   }
 
   /** Host side: a staff member's undelivered, unclaimed notices (broadcasts excluded), without marking anything. */
@@ -1141,7 +1153,7 @@ export class Harness {
 
   openConversation(p: {
     by: number; title?: string; agenda?: string; kind?: 'chat' | 'escalation' | 'decision'; members: string[];
-    message?: string; tags?: string[]; about?: string[]; urgent?: boolean; images?: ImageFile[];
+    message?: string; tags?: string[]; about?: string[]; urgent?: boolean; images?: ImageFile[]; collaboration_id?: string;
   }): number {
     if (p.images?.length) this.checkImages(p.images);   // refuse before anything is created
     return this.db.tx(() => {
@@ -1150,6 +1162,26 @@ export class Harness {
       if (this.staff(p.by).kind === 'agent' && others.length + 1 > MAX_AGENT_CHAT)
         fail(`An agent can open a chat of at most ${MAX_AGENT_CHAT} people. Talk to the one or two people who must act; tell the rest on the ticket, or ask a human to set up a larger group.`);
       const kind = p.kind ?? 'chat';
+      let collaboration: { key: string; intent: string; recipient: number } | undefined;
+      if (p.collaboration_id !== undefined) {
+        const key = p.collaboration_id;
+        const initiator = this.staff(p.by), recipient = this.staff(others[0]);
+        if (typeof key !== 'string' || !key.trim() || key.length > 128) fail('collaboration_id must be nonblank and at most 128 characters.');
+        if (initiator.kind !== 'agent' || initiator.status !== 'active' || others.length !== 1 || recipient.kind !== 'human' || recipient.status !== 'active')
+          fail('A collaboration opening requires an active agent and exactly one active human.');
+        if (kind !== 'chat' || !p.title?.trim() || !p.message?.trim()) fail('A collaboration opening needs a purpose title and opening message in a 1:1 chat.');
+        const intent = createHash('sha256').update(JSON.stringify([recipient.id, p.title!.trim(), p.agenda ?? '', p.message,
+          p.tags ?? [], p.about ?? [], p.images?.map(img => [img.name, createHash('sha256').update(img.bytes).digest('hex')]) ?? [], p.urgent ?? false])).digest('hex');
+        // BEGIN IMMEDIATE already holds the write lock: retries on other connections cannot pass this lookup together.
+        // Persistence deliberately lasts only as long as this event row (including across host restarts).
+        const prior = this.db.get<{ entity_id: number; intent_hash: string }>(`SELECT entity_id, json_extract(payload,'$.intent_hash') AS intent_hash
+          FROM events WHERE type='collaboration.requested' AND actor_id=? AND json_extract(payload,'$.collaboration_id')=? LIMIT 1`, p.by, key);
+        if (prior) {
+          if (prior.intent_hash !== intent) fail('collaboration_id already used with different intent.');
+          return this.conversation(prior.entity_id).id;
+        }
+        collaboration = { key, intent, recipient: recipient.id };
+      }
       // untitled chats are named after the people in them
       const title = p.title?.trim() || (others.length === 1 ? `@${this.staff(p.by).handle} ↔ @${this.staff(others[0]).handle}` : [p.by, ...others].map(id => '@' + this.staff(id).handle).join(', '));
       const id = this.db.insert('INSERT INTO conversations (title,agenda,kind,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?)',
@@ -1158,7 +1190,11 @@ export class Harness {
       this.setTags('conversation', id, p.tags ?? []);
       this.syncConvIndex(id);
       for (const ref of p.about ?? []) this.addLink(`C-${id}`, ref, p.by);
-      if (p.message || p.images?.length) this.post(id, p.by, p.message ?? '', p.urgent, p.images);
+      if (collaboration) this.emit({ type: 'collaboration.requested', entity: ['conversation', id], actor: p.by,
+        notify: [collaboration.recipient], urgent: p.urgent, tags: p.tags,
+        payload: { collaboration_id: collaboration.key, intent_hash: collaboration.intent },
+        summary: `@${this.staff(p.by).handle} requests collaboration in C-${id} "${title}": ${excerpt(p.message!, 700)}` });
+      if (p.message || p.images?.length) this.post(id, p.by, p.message ?? '', p.urgent, p.images, collaboration?.recipient);
       else this.emit({ type: 'conversation.opened', entity: ['conversation', id], actor: p.by, notify: others, tags: p.tags, urgent: p.urgent,
         summary: `@${this.staff(p.by).handle} opened ${kind} C-${id} "${title}" with you${p.agenda ? ` — agenda: ${excerpt(p.agenda, 300)}` : ''}` });
       return id;
@@ -1175,7 +1211,7 @@ export class Harness {
     });
   }
 
-  post(convId: number, authorId: number, body: string, urgent = false, images: ImageFile[] = []): number {
+  post(convId: number, authorId: number, body: string, urgent = false, images: ImageFile[] = [], excludeNoticeFor?: number): number {
     // Files are not part of the transaction, so their moves are ordered around it: each image is written to a temporary name first,
     // then renamed to its final name inside the transaction, right after its row is inserted and before COMMIT (T-22 review).
     // If any rename or anything else fails, the transaction rolls back and every file of this post (temp or already renamed) is
@@ -1213,7 +1249,7 @@ export class Harness {
         writeFileSync(tmp, img.bytes);
         return { ...types[i], name: img.name, bytes: img.bytes.length,
           place: (rel: string) => { s.final = join(this.context.home, rel); renameSync(s.tmp, s.final); s.placed = true; } };
-      }));
+      }), excludeNoticeFor);
     } catch (e) {
       for (const s of staged) if (s.placed) rmSync(s.final, { force: true });   // the rows were rolled back: their files go too
       throw e;
@@ -1223,7 +1259,7 @@ export class Harness {
   }
 
   private postRows(convId: number, authorId: number, body: string, urgent: boolean,
-    images: { mime: string; ext: string; name: string; bytes: number; place: (rel: string) => void }[]): number {
+    images: { mime: string; ext: string; name: string; bytes: number; place: (rel: string) => void }[], excludeNoticeFor?: number): number {
     return this.db.tx(() => {
       const c = this.conversation(convId);
       if (this.staff(authorId).kind === 'human') this.joinConv(convId, authorId);   // a human joins by posting; an agent guest answering a mention does not
@@ -1253,7 +1289,7 @@ export class Harness {
       // members (and humans, who join by posting) hear the message as usual; an agent mentioned from outside gets it with its own context window
       const guests = mentioned.filter(x => !this.isMember(convId, x) && this.staff(x).kind === 'agent');
       this.emit({
-        type: 'message.posted', entity: ['conversation', convId], actor: authorId, urgent, tags: this.tagsOf('conversation', convId),
+        type: 'message.posted', entity: ['conversation', convId], actor: authorId, urgent, tags: this.tagsOf('conversation', convId), excludeNoticeFor,
         notify: [...this.messageAudience(convId, authorId, id), ...mentioned.filter(x => !guests.includes(x))],
         summary: `@${this.staff(authorId).handle} in C-${convId} "${c.title}": ${excerpt(body, 700)}`,
       });
