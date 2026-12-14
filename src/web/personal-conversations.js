@@ -135,7 +135,12 @@ export function mountPersonalConversations({ host, context, adapter, openConvers
       selected: state.selected, rows: currentRows(), hasMore: state.hasMore, cursor: state.cursor, suspended });
   }
   setContext(context); resume();
-  return { setContext, suspend, resume, snapshot, refresh: reset,
-    setSelected(id) { state.selected = id; draw(); },
+  function setSelected(id) {
+    if (disposed) return;
+    id = typeof id === 'string' && /^C-\d+$/.test(id) ? id : null;
+    if (id === state.selected) return;
+    state.selected = id; draw();
+  }
+  return { setContext, suspend, resume, snapshot, setSelected, refresh: reset,
     dispose() { if (disposed) return; suspend(); disposed = true; root.remove(); states.clear(); } };
 }
