@@ -872,6 +872,33 @@ function configurePersonalConversationIndex({ context, adapter, openConversation
   if (parts()[0] !== 'conversations') personalConversationIndex.suspend();
   return personalConversationIndex;
 }
+// Ordinary registered-company list only: detail/composer and write recovery stay on
+// the existing page routes. Unregistered legacy and injected callers keep their paths.
+function ensureNormalConversationIndex() {
+  if(personalConversationIndex||!COMPANY||!companyNames.has(COMPANY)||companyBinding||injectedContext!==undefined)return;
+  const companyId=COMPANY,epoch=contextEpoch;
+  let disposed=false;
+  const current=()=>!disposed&&COMPANY===companyId&&epoch===contextEpoch&&injectedContext===undefined&&!companyBinding;
+  const index=configurePersonalConversationIndex({context:Object.freeze({id:companyId}),
+    adapter:{async page(origin,query,signal){
+      if(!current()||origin.id!==companyId)throw Error('Conversation company unavailable');
+      const params=new URLSearchParams();
+      for(const key of ['mode','query','status','cursor','limit'])if(query[key]!==undefined&&query[key]!=='')params.set(key,String(query[key]));
+      const result=await api('conversation-page?'+params,undefined,signal);
+      if(!current())throw Error('Obsolete conversation page');
+      return result;
+    }},
+    openConversation(destination,origin){
+      if(!current()||origin.id!==companyId||origin.companyId!==companyId||destination.kind!=='conversation'||!/^C-\d+$/.test(destination.id))return false;
+      const target='#/conversations/'+destination.id;
+      if(location.hash!==target)location.hash=target;
+      return true;
+    }
+  });
+  const hide=event=>{index.suspend();if(!event.persisted){disposed=true;index.dispose();removeEventListener('pageshow',show);removeEventListener('pagehide',hide);}};
+  const show=event=>{if(event.persisted&&current()&&parts()[0]==='conversations')index.resume();};
+  addEventListener('pagehide',hide);addEventListener('pageshow',show);
+}
 
 shell.viewHost.append(main);
 const teamContext = el('div', {class:'team-context'});
@@ -1991,6 +2018,8 @@ async function viewStaff(handle, tab) {
 
 // ── conversations ──
 async function viewConversations(id) {
+  ensureNormalConversationIndex();
+  personalConversationIndex?.setSelected(id&&id!=='new'?id:null);
   const detail = el('div', { class: 'detail' });
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Conversations'), el('div', { class: 'meta' }, 'Every exchange between staff, human or agent, is recorded here.')), el('div', { class: 'body flush' }, el('div', { class: 'split contextual' }, detail)));
   if (!personalConversationIndex) {

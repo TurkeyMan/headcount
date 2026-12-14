@@ -12,7 +12,7 @@ const source=html.slice(start,end);
 for(const configured of [false,true]) {
   let reads=0,sidebars=0;
   const make=(tag,attrs,...kids)=>({tag,attrs,kids,append(...items){this.kids.push(...items);}});
-  const sandbox={personalConversationIndex:configured?{}:undefined,
+  const sandbox={ensureNormalConversationIndex(){},personalConversationIndex:configured?{setSelected(){}}:undefined,
     api:async path=>{assert.equal(path,'conversations');reads++;return [{id:'C-1',title:'Existing chat',kind:'chat',status:'open',messages:2,members:['@human'],tags:[]}];},
     el:make,main:{replaceChildren(){}},shell:{setSidebar(view,list){assert.equal(view,'conversations');assert.equal(list.attrs.class,'list');sidebars++;}}};
   await runInNewContext(source+'\nviewConversations();',sandbox);

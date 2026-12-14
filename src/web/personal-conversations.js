@@ -136,5 +136,6 @@ export function mountPersonalConversations({ host, context, adapter, openConvers
   }
   setContext(context); resume();
   return { setContext, suspend, resume, snapshot, refresh: reset,
+    setSelected(id) { state.selected = id; draw(); },
     dispose() { if (disposed) return; suspend(); disposed = true; root.remove(); states.clear(); } };
 }
