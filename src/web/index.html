@@ -1412,7 +1412,6 @@ document.addEventListener('mouseover', e => {
   if (waitFor) { clearTimeout(waitHide); waitHide = setTimeout(closeWait, 300); }
 });
 document.addEventListener('click', e => { if (waitFor && !e.target.closest?.('.waitpop')) closeWait(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && waitFor) closeWait(); });
 addEventListener('hashchange', closeWait);
 addEventListener('resize', closeWait);
 document.getElementById('side')?.addEventListener('scroll', closeWait);
@@ -1586,7 +1585,19 @@ function openDelete(p) {
   typed.addEventListener('input', check); check();
 }
 document.addEventListener('click', () => { if (menuFor) closeMenu(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && menuFor) closeMenu(); });
+// T-289: Escape dismisses only the innermost open People layer. The row menu or wait popover takes it first (capture phase)
+// and marks it handled, so the narrow People drawer (shell, bubble phase) stays open until the next Escape. A native dialog
+// keeps its own Escape. Focus that was in the closed layer (or lost) returns to the row control that opened it.
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('dialog[open]')) return;
+  const layer = menuFor ? { handle: menuFor, node: document.querySelector('.menu'), control: '.more', close: closeMenu }
+    : waitFor ? { handle: waitFor, node: document.querySelector('.waitpop'), control: '.wait', close: closeWait } : null;
+  if (!layer) return;
+  e.preventDefault();
+  const active = document.activeElement, inside = !active || active === document.body || !!layer.node?.contains(active);
+  layer.close();
+  if (inside) document.querySelector(`#team .person[data-handle="${CSS.escape(layer.handle)}"] ${layer.control}`)?.focus();
+}, true);
 addEventListener('hashchange', closeMenu);
 addEventListener('resize', closeMenu);
 document.getElementById('side')?.addEventListener('scroll', closeMenu);
