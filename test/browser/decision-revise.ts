@@ -102,8 +102,33 @@ try {
         assert.deepEqual([h.request(d3).status, h.request(d3).answer], ['withdrawn', null]);
         await page.close();
 
+        // 5. Review round 1: a Decisions load that finishes after the reader left must not replace the destination's poll.
+        ask('Still open for the navigation check?', ['Yes', 'No']);
+        const nav = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+        nav.on('pageerror', error => issues.push(error.message));
+        await nav.route('**/*', route => new URL(route.request().url()).origin === web.url ? route.continue() : route.abort());
+        await nav.goto(web.url + '/#/team', { timeout: 15_000 });
+        await nav.locator('main').waitFor();
+        let release!: () => void; const held = new Promise<void>(r => { release = r; });
+        let first = true;
+        await nav.route('**/api/tool/decision_list', async route => { if (first) { first = false; await held; } await route.continue(); });
+        const calls: [string, number][] = [];
+        nav.on('request', r => { const p = new URL(r.url()).pathname; if (p === '/api/tool/decision_list' || p === '/api/stoppages') calls.push([p, Date.now()]); });
+        await nav.evaluate(() => { location.hash = '#/decisions'; });
+        await nav.waitForFunction(() => document.querySelector('main h1')?.textContent === 'Decisions needed');
+        await nav.evaluate(() => { location.hash = '#/stoppages'; });
+        await nav.waitForFunction(() => document.querySelector('main h1')?.textContent !== 'Decisions needed');
+        await nav.waitForTimeout(300);
+        const released = Date.now(); release();
+        await nav.waitForTimeout(11_000);
+        const after = (p: string) => calls.filter(([q, at]) => q === p && at > released + 100).length;
+        assert.equal(after('/api/tool/decision_list'), 0, 'no Decisions poll runs after leaving the view');
+        assert.ok(after('/api/stoppages') >= 2, `the destination keeps polling (${after('/api/stoppages')} stoppages reads in 11 s)`);
+        assert.equal(await nav.locator('main .card.decision').count(), 0, 'the late load drew nothing');
+        await nav.close();
+
         assert.deepEqual(issues, [], 'page errors or dialogs');
-        console.log(`PASS decision cards follow another session's revision (${reviseMs} ms) and withdrawal (${withdrawMs} ms) (2.5 s polling, no push channel); typed answer, focus and side-chat kept; stale and withdrawn clicks refused and redrawn, never recorded`);
+        console.log(`PASS decision cards follow another session's revision (${reviseMs} ms) and withdrawal (${withdrawMs} ms) (2.5 s polling, no push channel); typed answer, focus and side-chat kept; stale and withdrawn clicks refused and redrawn, never recorded; a late Decisions load after navigation neither draws nor replaces the destination poll`);
       } finally { await browser.close(); }
     } finally { await web.close(); }
   } finally { other.db.raw.close(); h.db.raw.close(); }

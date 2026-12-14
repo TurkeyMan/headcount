@@ -2657,6 +2657,8 @@ async function viewStoppages() {
 // keeping its side-chat and typed answer; a withdrawn or answered one is replaced by a note saying so. The view rereads every
 // 2.5 s and at once after a refused answer: there is no push channel, so another session's change shows within one poll.
 async function viewDecisions() {
+  // Bound to the route and company it was opened for: a late load after leaving never draws or installs a poll (T-32 review).
+  const epoch = contextEpoch, sequence = routeEpoch, current = () => epoch === contextEpoch && sequence === routeEpoch && injectedContext !== null;
   const cards = new Map(), gone = new Map(), headings = {}; let reading = 0, alertsKey, alertsNode;
   const heading = text => headings[text] ??= el('h2', {}, text);
   const cardFor = (r, canAnswer) => {
@@ -2671,13 +2673,14 @@ async function viewDecisions() {
     return el('div', { class: 'card decision closed', role: 'status', 'data-request': id }, old.conflict ? `Your answer was not sent. ${said}` : said);
   };
   const draw = async () => {
+    if (!current()) return;
     const seq = ++reading;
     const [d, alerts] = await Promise.all([tool('decision_list'), api('inbox?collaborations_only=1').catch(() => null)]);
-    if (seq !== reading || !body.isConnected) return;
+    if (seq !== reading || !body.isConnected || !current()) return;
     const open = new Set([...d.asked_of_you, ...d.asked_by_you].map(r => r.id));
     for (const [id, node] of cards) if (!open.has(id)) { cards.delete(id); if (node.isConnected) gone.set(id, closedNote(id, node.decision)); }
     const closed = await Promise.all([...gone].map(async ([id, p]) => { const n = await p; gone.set(id, n); return n; }));
-    if (seq !== reading || !body.isConnected) return;
+    if (seq !== reading || !body.isConnected || !current()) return;
     // Building a redrawn card moves the reader's input into it, which blurs it: note focus and caret first, restore after.
     const focused = document.activeElement, caret = focused && 'selectionStart' in focused ? [focused.selectionStart, focused.selectionEnd] : null;
     const key = JSON.stringify(alerts);
@@ -2701,7 +2704,8 @@ async function viewDecisions() {
   const nobody = el('div', { class: 'empty' }, 'Nobody is waiting on you.');
   const body = el('div', { class: 'body' });
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Decisions needed'), el('div', { class: 'meta' }, 'Each is someone stopped on a choice that is yours to make, or on something only you can do: pick an option or outcome, or write your own answer. They are told at once.')), body);
-  await draw(); every(draw, 2500);
+  await draw();
+  if (current()) every(draw, 2500);
 }
 
 // ── roles ──
