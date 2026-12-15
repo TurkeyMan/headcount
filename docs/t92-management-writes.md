@@ -17,7 +17,7 @@ Only current reviewed form fields are admitted:
 
 | Tool | Allowed fields |
 | --- | --- |
-| position_define | slug,title,kind,reports_to,description,role_prompt,model,account,can_manage,expertise |
+| position_define | slug,title,kind,reports_to,description,role_prompt,model,account,can_manage,expertise,network,project |
 | staff_hire | handle,name,kind,position,persona |
 | staff_set | handle,name,model,account,persona,expertise |
 | seat_assign | handle,position,until OR remove:true |
@@ -39,6 +39,13 @@ and role keys plus their current local IDs. There are no argument values or raw
 private descriptions/personas in this descriptor. Grants must consider the whole
 descriptor, including create/update, field rights and related targets; a target
 grant alone is not an implicit privilege to assign any account or change managers.
+
+T-309: a position_define naming `project` adds `project:{from,to}`, each
+`{key,id}` or null: the role's current binding and the requested one (to:null is
+an explicit clear with ""). It is directional, unlike the sorted related set, and
+absent for every other command and for position_define without `project`. Only a
+canonical slug is admitted; it is resolved in the bound company and the same
+value is what the tool binds. A Projects read grants nothing here.
 
 Action preparation authenticates and binds the active human in that company,
 derives current scope and checks the exact write grant in a short DB transaction.

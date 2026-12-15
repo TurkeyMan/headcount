@@ -4,7 +4,7 @@ import { TOOLS, callTool } from './tools.ts';
 import type { Harness } from './harness.ts';
 
 const fields = {
-  position_define: ['slug','title','kind','reports_to','description','role_prompt','model','account','can_manage','expertise','network'],
+  position_define: ['slug','title','kind','reports_to','description','role_prompt','model','account','can_manage','expertise','network','project'],
   staff_hire: ['handle','name','kind','position','persona'],
   staff_set: ['handle','name','model','account','persona','expertise'],
   seat_assign: ['handle','position','until','remove'],
@@ -14,8 +14,12 @@ export type ManagementCommandName = keyof typeof fields;
 export type ManagedCommand = Readonly<{ name: ManagementCommandName; args: Readonly<Record<string, any>>;
   expect?: Readonly<{ intent: 'create' }> }>;
 type RelatedTarget = Readonly<{ kind: 'role'|'staff'|'account'; key: string; id: number|null }>;
+type ProjectRef = Readonly<{ key: string; id: number|null }>;
+/** T-309: a role's project binding, old → requested. Present only when position_define names `project`; to null is an explicit clear. */
+export type ProjectRebinding = Readonly<{ from: ProjectRef|null; to: ProjectRef|null }>;
 export type MutationScope = Readonly<{ command: ManagementCommandName; target: string; entityId: number|null;
-  intent: 'create'|'update'|'assign'|'remove'; fields: readonly string[]; related: readonly RelatedTarget[] }>;
+  intent: 'create'|'update'|'assign'|'remove'; fields: readonly string[]; related: readonly RelatedTarget[];
+  project?: ProjectRebinding }>;
 export type ManagementWriteGrant = Readonly<MutationScope & { phase: 'write'|'outcome'; company: string; principal: string; staffId: number }>;
 export type AuthorizeManagementWrite = (grant: ManagementWriteGrant) => boolean;
 export class ManagementDenied extends Error { constructor() { super('Management action denied'); } }
@@ -66,10 +70,10 @@ export function describeMutation(h: Harness, command: ManagedCommand): MutationS
     const row = h.db.get<{id:number}>('SELECT id FROM accounts WHERE name=?',value);
     link('account',value,row?.id??null);
   };
-  let target: string, entityId: number|null, intent: MutationScope['intent'];
+  let target: string, entityId: number|null, intent: MutationScope['intent'], project: ProjectRebinding|undefined;
   if (name === 'position_define') {
     target=slug(args.slug);
-    const old=h.db.get<{id:number;reports_to:number|null;account_id:number|null}>('SELECT id,reports_to,account_id FROM positions WHERE slug=?',target);
+    const old=h.db.get<{id:number;reports_to:number|null;account_id:number|null;project_id:number|null}>('SELECT id,reports_to,account_id,project_id FROM positions WHERE slug=?',target);
     entityId=old?.id??null;intent=old?'update':'create';
     if (Object.hasOwn(args,'reports_to')) {
       if (old?.reports_to) role(h.position(old.reports_to).slug);
@@ -78,6 +82,13 @@ export function describeMutation(h: Harness, command: ManagedCommand): MutationS
     if (Object.hasOwn(args,'account')) {
       if (old?.account_id) account(h.account(old.account_id).name);
       if (args.account) account(args.account);
+    }
+    if (Object.hasOwn(args,'project')) {
+      // Canonical slug only, resolved in this company: the same value is what the tool later binds.
+      const from=old?.project_id ? h.db.get<{id:number;slug:string}>('SELECT id,slug FROM projects WHERE id=?',old.project_id) : undefined;
+      const key=args.project==='' ? null : slug(args.project);
+      const to=key===null ? null : Object.freeze({key,id:h.db.get<{id:number}>('SELECT id FROM projects WHERE slug=?',key)?.id??null});
+      project=Object.freeze({from:from?Object.freeze({key:from.slug,id:from.id}):null,to});
     }
   } else if (name === 'staff_hire' || name === 'staff_set') {
     target=handle(args.handle);
@@ -104,7 +115,8 @@ export function describeMutation(h: Harness, command: ManagedCommand): MutationS
   if (command.expect && (name !== 'position_define' || intent !== 'create' || entityId !== null)) throw new ManagementDenied();
   return Object.freeze({command:name,target,entityId,intent,
     fields:Object.freeze(Object.keys(args).sort()),
-    related:Object.freeze([...related.values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))))});
+    related:Object.freeze([...related.values()].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))),
+    ...(project ? {project} : {})});
 }
 export const sameMutation = (a: MutationScope,b: MutationScope) => JSON.stringify(a)===JSON.stringify(b);
 export type ManagedResult = {kind:'completed'}|{kind:'failed'}|{kind:'denied'}|{kind:'unknown'};
