@@ -14,7 +14,7 @@ import type { Account, MigrationOutcome, Position, Session, Spend, Staff, Switch
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
 import { awarenessNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
-import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
+import { CodexServer, accountProcessEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { enclosingCheckout, prepareSessionHome, workerEnv } from './home-bootstrap.ts';
@@ -1340,7 +1340,7 @@ export class Host {
       steer: async (text, urgent, asPrompt, convs) => { if (closed) return false; push(text, urgent ? 'now' : 'next', asPrompt, convs); return true; },
     });
 
-    const accountEnvironment = accountEnv(account);
+    const accountEnvironment = accountProcessEnv(this.h, account);   // T-311: Gemini key variables withheld
     // Claude serves the harness tools in-process, so its CLI and shell get no HARNESS_* at all (T-303).
     const env = workerEnv(accountEnvironment.env, home), envError = accountEnvironment.error;
     let error = envError, totals: Totals | undefined;
@@ -1432,7 +1432,7 @@ export class Host {
     const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     // Only the four variables the harness MCP child needs (env_vars below); its shells get none of them (T-303).
-    const env = workerEnv(accountEnv(account).env, home, {
+    const env = workerEnv(accountProcessEnv(h, account).env, home, {
       HARNESS_HOME: h.context.home, HARNESS_COMPANY: h.context.id, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
     // the sandbox cannot write the user's npm cache; give npm one inside the worker's home
     env.npm_config_cache ??= join(home, '.npm-cache');

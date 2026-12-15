@@ -1,5 +1,6 @@
 // Worker choices are observations, not estimates of dollars or independent credit pools.
 import type { Account } from './harness.ts';
+import { modelFits, noRuntimeReason } from './providers.ts';
 
 export const WORKER_USAGE_MAX_AGE_MS = 15 * 60_000;
 export const WEEK_MS = 7 * 86400_000;
@@ -14,7 +15,6 @@ const undated = (provider: string, key: unknown) => provider === 'claude' && typ
 // Claude model bucket name from a claude:model:<Name> key (lowercase), else null.
 const bucketOf = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && key.startsWith('claude:model:') ? key.slice(13).trim().toLowerCase() || null : null;
 const inBucket = (model: string, bucket: string) => model.toLowerCase().split(/[^a-z0-9]+/).includes(bucket);
-export const fits = (provider: string, model: string) => (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
 const object = (s: string | null): any => { try { const o = JSON.parse(s ?? 'null'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
 
 /**
@@ -46,10 +46,14 @@ export function knownExhaustion(account: Account, model: string | null, at = Dat
 
 export function selectWorker(models: (string | { account_id: number; model: string | null })[], accounts: Account[], active: Map<number, number>, at = Date.now(), requireAvailable = false) {
   const candidates: Reading[] = [], excluded: { account: string; model: string | null; reason: string }[] = [];
+  const noRuntime = new Set<number>();
   for (const account of accounts) for (const [order, entry] of models.entries()) {
     if (typeof entry !== 'string' && entry.account_id !== account.id) continue;
     const model = typeof entry === 'string' ? entry : entry.model;
-    if (model !== null && !fits(account.provider, model)) continue;
+    // T-311: an account no runtime can run (Gemini: catalogue and usage only) is never a candidate. Said once per account.
+    const why = noRuntimeReason(account.provider);
+    if (why) { if (!noRuntime.has(account.id)) excluded.push({ account: account.name, model: null, reason: why }); noRuntime.add(account.id); continue; }
+    if (model !== null && !modelFits(account.provider, model)) continue;
     const u = object(account.usage_json), windows: any[] = Array.isArray(u.windows) ? u.windows : [];
     const reject = (reason: string) => excluded.push({ account: account.name, model, reason });
     if (account.disabled_at) { reject('account disabled' + (account.disabled_reason ? `: ${account.disabled_reason}` : '')); continue; }

@@ -9,8 +9,10 @@ import { recordUsage, usageHistory, archivedUsage } from './usage.ts';
 import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
 import type { AccountUsage } from './accounts.ts';
-import { fits, freshReading, selectWorker } from './worker-selection.ts';
+import { freshReading, selectWorker } from './worker-selection.ts';
 type Selection = ReturnType<typeof selectWorker> & { explicit?: true };
+import { isRuntime, modelFits, noRuntimeReason, PROVIDERS, PROVIDER_LABEL, providerByName } from './providers.ts';
+import type { Provider, Runtime } from './providers.ts';
 import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink, reviewCriteriaSchema,
   snapshotCriteria, roundCriteria, criteriaProblem, criteriaChecklist, type ReviewCriterion, type RoundCriterion } from './reviews.ts';
 import type { PinnedHead, ReviewPacket, ReviewRound, ReviewVerdict, ReviewVerdictInput } from './reviews.ts';
@@ -44,12 +46,11 @@ export const MIGRATION_NOT_APPLIED = 'Not applied: this company runs turns throu
 export type MigrationOutcome = { outcome: 'swap' | 'handover'; to: string; session: number } | { outcome: 'wait'; reason: string } | { outcome: 'skip' };
 type WorkerModelPair = { account_id: number; account: string; model: string; effort?: string | null };
 type RoleWorkdir = { id: number; path: string };
-export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null; disabled_at?: string | null; disabled_reason?: string | null };
+export type Account = { id: number; name: string; provider: Provider; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null; disabled_at?: string | null; disabled_reason?: string | null };
 /** An undelivered notice as the host sees it (peekNotices / takeNotices). */
 export type PendingNotice = { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number; actor_id: number | null };
 export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; kind: 'decision' | 'assistance'; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
-/** Whether a model name belongs to a provider. Claude models are named claude-*; anything else is taken to be Codex's. */
-export const modelFits = (provider: string, model: string | null | undefined) => !model || (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
+export { modelFits };
 export type Staff = {
   id: number; handle: string; name: string; name_custom: number; kind: 'agent' | 'human';
   manager_id: number | null; status: 'active' | 'paused' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
@@ -504,10 +505,15 @@ export class Harness {
 
   accounts(): Account[] { return this.db.all<Account>('SELECT * FROM accounts ORDER BY name'); }
 
-  /** An account named as an explicit choice (a person's, a role's, a session target). A disabled account is refused, never substituted. */
+  /**
+   * An account named as an explicit choice (a person's, a role's, a session target). A disabled account is refused, never
+   * substituted; so is one that cannot run sessions (T-311: Gemini accounts are catalogue and usage only).
+   */
   enabledAccount(ref: string | number): Account {
     const a = this.account(ref);
     if (a.disabled_at) fail(`Account ${a.name} is disabled${a.disabled_reason ? ` (${a.disabled_reason})` : ''}. Choose an enabled account, or re-enable it with account_define disabled=false.`);
+    const noRuntime = noRuntimeReason(a.provider);
+    if (noRuntime) fail(`Account ${a.name} cannot run agent sessions: ${noRuntime}. Choose a Claude or Codex account.`);
     return a;
   }
 
@@ -552,20 +558,27 @@ export class Harness {
    */
   defineAccount(p: { name: string; kind?: Account['kind']; value?: string; note?: string; provider?: string; default_model?: string }): Account {
     const name = slugify(p.name), existing = this.db.get<Account>('SELECT * FROM accounts WHERE name=?', name);
-    const provider = p.provider ?? existing?.provider ?? 'claude';
-    if (provider !== 'claude' && provider !== 'codex') fail('provider is "claude" or "codex"');
-    const kind = p.kind ?? existing?.kind ?? 'default';
+    const provider = (p.provider ?? existing?.provider ?? 'claude') as Provider;
+    if (!PROVIDERS.includes(provider)) fail('provider is "claude", "codex" or "gemini"');
+    // T-311: an account cannot move between a runnable provider and a catalogue-only one. Staff, roles, sessions and
+    // usage history name it by ID, and none of them may silently become non-runnable (or start running). Register another.
+    if (existing && existing.provider !== provider && (!isRuntime(existing.provider) || !isRuntime(provider)))
+      fail(`Account ${existing.name} is a ${PROVIDER_LABEL[existing.provider] ?? existing.provider} account; register a new account for ${PROVIDER_LABEL[provider]}.`);
+    const kind = p.kind ?? existing?.kind ?? (provider === 'gemini' ? 'api_key_env' : 'default');
+    if (provider === 'gemini' && kind !== 'api_key_env')
+      fail('Gemini accounts use kind "api_key_env": the NAME of an environment variable holding a Gemini API key. Vertex AI and Gemini CLI sign-in are not supported yet.');
     let value = (p.value ?? (existing?.kind === kind ? existing.value : '')).trim();
     if (kind === 'default') value = '';
     if (kind === 'config_dir' && !value) value = join(this.context.accountsDir, name);
     if (kind === 'api_key_env') {
       if (provider === 'codex') fail('Codex accounts are a sign-in: use kind "default" or "config_dir". To use an API key, sign that profile in with it using the Codex CLI.');
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) fail('For api_key_env, give the NAME of an environment variable (e.g. ANTHROPIC_API_KEY_TEAM_B), not the key itself. Keys are never stored in the harness.');
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) fail(`For api_key_env, give the NAME of an environment variable (e.g. ${provider === 'gemini' ? 'GEMINI_API_KEY_TEAM_B' : 'ANTHROPIC_API_KEY_TEAM_B'}), not the key itself. Keys are never stored in the harness.`);
     }
     const defaultModel = p.default_model === undefined ? existing?.default_model ?? null : p.default_model.trim() || null;
     if (defaultModel && (defaultModel.length > 200 || !modelFits(provider, defaultModel))) {
       fail('Default model must belong to the selected runtime');
     }
+    if (defaultModel && provider === 'gemini') fail('Gemini accounts have no default model: no agent session runs on them.');
     if (kind === 'config_dir') mkdirSync(value, { recursive: true });
     if (existing) this.db.run('UPDATE accounts SET kind=?, value=?, note=?, provider=?, default_model=?, usage_json=CASE WHEN kind=? AND value=? AND provider=? THEN usage_json ELSE NULL END WHERE id=?',
       kind, value, p.note ?? existing.note, provider, defaultModel, kind, value, provider, existing.id);
@@ -591,7 +604,7 @@ export class Harness {
    */
   defaultAccount(): Account | null {
     const named = process.env.HARNESS_ACCOUNT;
-    return (named ? this.db.get<Account>('SELECT * FROM accounts WHERE name=? AND disabled_at IS NULL', named) : undefined)
+    return (named ? this.db.get<Account>(`SELECT * FROM accounts WHERE name=? AND disabled_at IS NULL AND provider IN ('claude','codex')`, named) : undefined)
       ?? this.db.get<Account>(`SELECT * FROM accounts WHERE provider='claude' AND kind='default' AND disabled_at IS NULL ORDER BY id LIMIT 1`) ?? null;
   }
 
@@ -602,6 +615,7 @@ export class Harness {
   runtimeAccountRefusal(s: Staff, position?: Position): string | null {
     const named = s.account_id ? this.account(s.account_id) : position?.account_id ? this.account(position.account_id) : null;
     if (named?.disabled_at) return `account ${named.name} is disabled${named.disabled_reason ? ` (${named.disabled_reason})` : ''}; choose an enabled account for @${s.handle}`;
+    if (named && !isRuntime(named.provider)) return `account ${named.name} cannot run agent sessions (${noRuntimeReason(named.provider)}); choose a Claude or Codex account for @${s.handle}`;
     if (named || this.defaultAccount()) return null;
     const disabledDefault = this.db.get<Account>(`SELECT * FROM accounts WHERE disabled_at IS NOT NULL AND (name=? OR (provider='claude' AND kind='default')) ORDER BY id LIMIT 1`, process.env.HARNESS_ACCOUNT ?? '');
     return disabledDefault ? `the default account ${disabledDefault.name} is disabled and no enabled default account exists; give @${s.handle} an enabled account` : null;
@@ -611,9 +625,9 @@ export class Harness {
   disabledDefaultAccountWarning(): string | null {
     const named = process.env.HARNESS_ACCOUNT;
     const a = named ? this.db.get<Account>('SELECT * FROM accounts WHERE name=?', named) : undefined;
-    if (!a?.disabled_at) return null;
+    if (!a || (!a.disabled_at && isRuntime(a.provider))) return null;
     const fallback = this.defaultAccount();
-    return `HARNESS_ACCOUNT names account ${a.name}, which is disabled${a.disabled_reason ? ` (${a.disabled_reason})` : ''}. ` +
+    return `HARNESS_ACCOUNT names account ${a.name}, which ${a.disabled_at ? `is disabled${a.disabled_reason ? ` (${a.disabled_reason})` : ''}` : `cannot run sessions (${noRuntimeReason(a.provider)})`}. ` +
       (fallback ? `Sessions with no account of their own use ${fallback.name} instead.` : 'No enabled default account exists, so sessions with no account of their own cannot start.');
   }
 
@@ -666,8 +680,10 @@ export class Harness {
   /** An account as shown to people and agents: where it points, how to sign it in, and its last usage reading. */
   accountView(a: Account) {
     const cli = a.provider === 'codex' ? 'codex login' : 'claude', variable = a.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
+    const noRuntime = noRuntimeReason(a.provider);
     return {
       id: a.id, name: a.name, provider: a.provider, kind: a.kind, value: a.value, note: a.note, default_model: a.default_model ?? null,
+      runnable: !noRuntime, ...(noRuntime ? { no_runtime_reason: noRuntime } : {}),
       disabled: !!a.disabled_at, disabled_at: a.disabled_at ?? null, disabled_reason: a.disabled_reason ?? null,
       sign_in: a.kind === 'config_dir' ? `$env:${variable}='${a.value}'; ${cli}` : a.kind === 'default' ? cli : `set ${a.value} where the host runs`,
       usage: a.usage_json ? JSON.parse(a.usage_json) as AccountUsage & Record<string, unknown> : null,
@@ -699,6 +715,7 @@ export class Harness {
       if (patch.name !== undefined && (!name || name.length > 120 || /[\u0000-\u001f\u007f-\u009f]/u.test(patch.name)))
         throw new HarnessError('Name must be 1–120 characters with no control characters.');
       if (patch.expertise) this.setTags('staff', s.id, patch.expertise);
+      if (patch.model) this.modelProvider(patch.model);   // T-311: refuses a model only Gemini offers
       const model = patch.model === undefined ? s.model : patch.model || null;
       const account_id = patch.account === undefined ? s.account_id : patch.account ? this.enabledAccount(patch.account).id : null;
       const changedPair = model !== s.model || account_id !== s.account_id;
@@ -714,11 +731,21 @@ export class Harness {
     });
   }
 
+  /**
+   * The runtime an account's sessions use. Explicit writes refuse non-runnable accounts (enabledAccount) and starts refuse
+   * them (runtimeAccountRefusal); this never turns one into a runtime silently, it fails.
+   */
+  runtimeOf(account: Account | null | undefined): Runtime {
+    if (!account) return 'claude';
+    const provider = account.provider;
+    return isRuntime(provider) ? provider : fail(`Account ${account.name} cannot run agent sessions: ${noRuntimeReason(provider)}.`);
+  }
+
   /** What a staff member's next session would run with: their own setting, else their position's, else the host default. */
-  runtimeFor(s: Staff, position?: Position): { model: string | null; account: Account | null; provider: 'claude' | 'codex' } {
+  runtimeFor(s: Staff, position?: Position): { model: string | null; account: Account | null; provider: Runtime } {
     const pos = position ?? this.seatsOf(s.id)[0];
     const accountId = s.account_id ?? pos?.account_id ?? null;
-    const account = accountId ? this.account(accountId) : null, provider = (account ?? this.defaultAccount())?.provider ?? 'claude';
+    const account = accountId ? this.account(accountId) : null, provider = this.runtimeOf(account ?? this.defaultAccount());
     // the account decides the runtime; a model inherited from elsewhere that belongs to the other provider is dropped
     const model = [s.model, pos?.model].find(m => m && modelFits(provider, m)) ?? null;
     return { model, account, provider };
@@ -731,7 +758,7 @@ export class Harness {
   explainRuntime(s?: Staff, position?: Position) {
     const pos = position ?? (s ? this.seatsOf(s.id)[0] : undefined);
     const own = s?.account_id ? this.account(s.account_id) : null, fromRole = !own && pos?.account_id ? this.account(pos.account_id) : null;
-    const account = own ?? fromRole ?? this.defaultAccount(), provider = account?.provider ?? 'claude';
+    const account = own ?? fromRole ?? this.defaultAccount(), provider = this.runtimeOf(account);
     const personModel = s?.model && modelFits(provider, s.model) ? s.model : null, roleModel = !personModel && pos?.model && modelFits(provider, pos.model) ? pos.model : null;
     const hostModel = provider === 'codex' ? process.env.HARNESS_CODEX_MODEL : process.env.HARNESS_MODEL;
     const accountDefault = account?.usage_json ? (JSON.parse(account.usage_json) as { default_model?: string }).default_model : undefined;
@@ -1033,7 +1060,7 @@ export class Harness {
       if (effort && !account) fail('Effort needs an account and model to apply to.');
       if (account && model) {
         const a = this.enabledAccount(account);
-        if (!fits(a.provider, model)) fail(`${model} is not a ${a.provider} model; choose a model ${a.name} offers.`);
+        if (!modelFits(a.provider, model)) fail(`${model} is not a ${a.provider} model; choose a model ${a.name} offers.`);
       }
       const id = this.db.insert(`INSERT INTO staff (handle,name,kind,manager_id,persona,created_at) VALUES (?,?,?,?,?,?)`,
         handle, p.name ?? handle, p.kind, p.manager ? this.staff(p.manager).id : null, p.persona ?? null, now());
@@ -2842,7 +2869,7 @@ export class Harness {
       if (s.start_error !== null) this.db.run('UPDATE staff SET start_error=NULL, start_error_at=NULL WHERE id=?', staffId);
       if (selection?.choice) {
         const c = selection.choice;
-        this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, c.account.provider, id);
+        this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, this.runtimeOf(c.account), id);
         if (c.model === null || selection.explicit)
           this.setSwitchState(id, { ...(c.model === null ? { backend_default: true as const } : {}), ...(selection.explicit ? { explicit: true as const } : {}) });
         this.emitSelected(id, staffId, selection);
@@ -2861,7 +2888,7 @@ export class Harness {
     const c = selection.choice!;
     this.emit({ type: 'session.selected', entity: ['session', id], actor: staffId,
       summary: `S-${id}: ${selection.explicit ? 'uses' : 'selected'} ${c.model ?? 'the provider default'} on ${c.account.name}. ${selection.reason}`,
-      payload: { account: c.account.name, account_id: c.account.id, model: c.model, runtime: c.account.provider, ...(selection.explicit ? { explicit: true } : {}),
+      payload: { account: c.account.name, account_id: c.account.id, model: c.model, runtime: this.runtimeOf(c.account), ...(selection.explicit ? { explicit: true } : {}),
         reason: selection.reason, quota: c.quota, used_pct: c.used_pct, resets_at: c.resets_at,
         pace: c.pace, reserve: c.reserve, weekly: c.weekly,
         checked_at: c.checked_at, compatibility: c.compatibility, excluded: selection.excluded, considered: selection.considered } });
@@ -2927,7 +2954,9 @@ export class Harness {
    */
   private explicitSelection(s: Staff, pos: Position, account: Account, model: string): Selection {
     const cannot = (why: string) => new RoleAccountUnavailableError(`cannot start @${s.handle} in ${pos.slug} on ${model} with ${account.name}: ${why}`);
-    if (!fits(account.provider, model)) throw cannot(`${model} is not a ${account.provider} model; choose a model this account offers`);
+    const noRuntime = noRuntimeReason(account.provider);
+    if (noRuntime) throw cannot(noRuntime);
+    if (!modelFits(account.provider, model)) throw cannot(`${model} is not a ${account.provider} model; choose a model this account offers`);
     // Only a current reading (successful or not) proves the pair cannot run; an old one may predate a sign-in or a new model.
     const u = freshReading(account) ?? {};
     if (u.ok === false && u.error === 'Not signed in') throw cannot(`account ${account.name} is not signed in; sign it in or choose another account`);
@@ -2986,18 +3015,29 @@ export class Harness {
   }
 
   /** The target of a switch or handover: an account (by name) and a model ("default" = the account's own default). */
-  private target(model?: string, account?: string): { model?: string | null; account_id?: number; provider?: 'claude' | 'codex'; described: string } {
+  private target(model?: string, account?: string): { model?: string | null; account_id?: number; provider?: Runtime; described: string } {
     const acct = account ? this.account(account) : undefined;
+    if (acct && !isRuntime(acct.provider)) fail(`Account ${acct.name} cannot run agent sessions: ${noRuntimeReason(acct.provider)}.`);
     const m = model === undefined ? undefined : model === '' || model === 'default' ? null : model;
     // Catalogued IDs need not follow a naming convention. Unknown IDs are not evidence of a provider.
-    const reported = m ? [...new Set(this.accounts().filter(a => this.accountView(a).usage?.models?.some(x => x.id === m)).map(a => a.provider))] : [];
-    const known = reported.length > 1 ? undefined : reported.length === 1 ? reported[0] : m && /^(claude|opus|sonnet|haiku|fable)/i.test(m) ? 'claude'
-      : m && /^(gpt|o\d|codex)/i.test(m) ? 'codex' : undefined;
+    const known = m ? this.modelProvider(m) : undefined;
     if (acct && known && acct.provider !== known) fail(`${m} is not a ${acct.provider} model.`);
     if (m && !acct && !known) fail(`The provider for ${m} is unknown; name an account explicitly.`);
-    const provider = acct?.provider ?? known;
+    const provider = (acct?.provider ?? known) as Runtime | undefined;
     return { ...(m !== undefined ? { model: m } : {}), ...(acct ? { account_id: acct.id } : {}), provider,
       described: [m === null ? 'the account default model' : m, acct ? `on ${acct.name}` : ''].filter(Boolean).join(' ') || 'the same model' };
+  }
+
+  /**
+   * The provider a model ID belongs to, from the account catalogues first, else its name; undefined when unknown or ambiguous.
+   * T-311: a model only a non-runnable (Gemini) catalogue lists is still evidence. It is refused, never read as Codex's.
+   */
+  private modelProvider(model: string): Runtime | undefined {
+    const reported = [...new Set(this.accounts().filter(a => this.accountView(a).usage?.models?.some(x => x.id === model)).map(a => a.provider))];
+    const runnable = reported.filter(isRuntime);
+    const known: Provider | undefined = runnable.length > 1 ? undefined : runnable.length === 1 ? runnable[0] : reported.length ? reported[0] : providerByName(model);
+    if (known && !isRuntime(known)) fail(`${model} is a ${PROVIDER_LABEL[known]} model; ${noRuntimeReason(known)}.`);
+    return known as Runtime | undefined;
   }
 
   /** Fixed settings of a source that ran, or the effective defaults of one still awaiting its first turn. */
@@ -3017,7 +3057,7 @@ export class Harness {
     // session itself finishes on its sign-in); a handover successor is reselected instead of inheriting it (handOver).
     if (explicit) this.enabledAccount(explicit.id);
     const account = explicit ?? (source.account_id ? this.account(source.account_id) : this.defaultAccount()) ?? null;
-    const runtime = account?.provider ?? source.runtime;
+    const runtime = account ? this.runtimeOf(account) : source.runtime;
     const model = target.model !== undefined ? target.model : runtime === source.runtime ? source.model : null;
     const resolved = this.target(model === null ? 'default' : model, account?.name);
     if (resolved.provider && resolved.provider !== runtime) fail(`${model} is not a ${runtime} model.`);
@@ -3157,7 +3197,7 @@ export class Harness {
           const c = reselected?.choice;
           const rt = c ? null : this.runtimeFor(me, pos), account = c?.account ?? rt!.account ?? this.defaultAccount();
           if (!account) throw new RoleAccountUnavailableError(`no enabled account for @${me.handle}`);
-          execution = { runtime: account.provider, model: c ? c.model : rt!.model, account_id: account.id };
+          execution = { runtime: this.runtimeOf(account), model: c ? c.model : rt!.model, account_id: account.id };
           const wanted = ho?.model ? this.target(ho.model, account.name) : undefined;   // a requested model must suit the new account
           if (wanted?.provider && wanted.provider !== account.provider) fail(`${ho!.model} is not a ${account.provider} model.`);
         }
