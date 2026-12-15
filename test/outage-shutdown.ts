@@ -1,7 +1,7 @@
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // Retry/shutdown composition: all runtime boundaries are scripted; DB/claims/scheduling are real.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const home = mkdtempSync(join(tmpdir(), 'retry-shutdown-'));
@@ -9,6 +9,7 @@ process.env.HARNESS_HOME = home;
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { Host, RESTART_RESUME, outageDelay } = await import('../src/host.ts');
+const { fixtureHostOwnership } = await import('../src/host-ownership.ts');   // T-283: in-process ownership of this disposable home
 function deferred<T = void>() { let resolve!: (v: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; }
 function fixture() {
   const h = new Harness(new DB(':memory:'));
@@ -62,7 +63,7 @@ for (const point of ['event', 'ack']) {
   const eventBefore = h.db.get<any>("SELECT * FROM events WHERE type='session.held'")!;
   const promptBefore = h.session(sid).prompt;
   const restarted = new Host(h, { maxConcurrent: 0, pollMs: 60_000, log: () => {} });
-  restarted['usageDue'] = Infinity; restarted.start();
+  restarted['usageDue'] = Infinity; restarted.start(fixtureHostOwnership(h.context));
   assert.equal(h.session(sid).prompt, promptBefore);
   const eventAfter = h.db.get<any>('SELECT * FROM events WHERE id=?', eventBefore.id)!;
   assert.equal(eventAfter.created_at, eventBefore.created_at);
@@ -123,10 +124,15 @@ for (const failQueue of [false, true]) {
     assert.equal(host['outageState'](sid).attempts, 0);
     // Simulate the old host disappearing, then recover through the actual startup reconciliation.
     host['running'].clear();
+    // T-283: the old owner died mid-turn, so its owner record carries no clean handoff (an earlier block's handoff is superseded).
+    const ownerPath = join(home, 'host.owner');
+    if (existsSync(ownerPath)) { const { released: _, ...record } = JSON.parse(readFileSync(ownerPath, 'utf8')); writeFileSync(ownerPath, JSON.stringify(record)); }
     const recovery = new Host(h, { maxConcurrent: 0, log: () => {} }); recovery['usageDue'] = Infinity;
-    recovery.start();
-    assert.equal(h.session(sid).status, 'queued'); assert.match(h.session(sid).prompt!, /original task/);
-    assert.equal(notice().claimed_session, null); assert.equal(notice().delivered_at, null);
+    recovery.start(fixtureHostOwnership(h.context));
+    // T-283: the old host left no clean handoff, so its runtime may still be alive: the row and claim are preserved and held.
+    assert.equal(h.session(sid).status, 'running'); assert.ok(h.session(sid).active_prompt);
+    assert.equal(notice().claimed_session, sid); assert.equal(notice().delivered_at, null);
+    assert.ok(h.db.get('SELECT 1 FROM host_recovery_holds WHERE session_id=?', sid));
     await recovery.stop();
   } else {
     await turn;

@@ -9,6 +9,7 @@ process.env.HARNESS_HOME = home;
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { Host, RESTART_RESUME, LIMIT_RESUME } = await import('../src/host.ts');
+const { fixtureHostOwnership } = await import('../src/host-ownership.ts');   // T-283: in-process ownership of this disposable home
 function signal() { let ready!: () => void; const promise = new Promise<void>(r => { ready = r; }); return { ready, promise }; }
 function fixture(hasSdk: boolean) {
   const h = new Harness(new DB(':memory:'));
@@ -96,7 +97,7 @@ for (const hasSdk of [false, true]) for (const explicit of [false, true]) {
 }
 {
   const { h, host } = fixture(false);
-  host.start();
+  host.start(fixtureHostOwnership(h.context));
   const closed = signal();
   const stopping = host.stop(0, 1000, [closed.promise]);
   let finished = false;

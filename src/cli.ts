@@ -42,6 +42,18 @@ if (cmd === 'company-register' || cmd === 'company-check') {
   } catch (error) {console.error(`error: ${(error as Error).message}`);process.exit(1);}
 }
 
+// T-283: the Host-bearing entries take exclusive OS ownership of the home before anything opens it (no DB open, migration,
+// default-account insert, marker, requeue or notice reset). A loser exits having written nothing to the home. Limitation: the
+// operator-pinned landing preflight (an --import preload) runs before this and serializes only with other preflighted serves
+// through its own lease; an older binary never takes this lock, so it is not excluded by it.
+let hostOwnership: import('./host-ownership.ts').HostOwnership | undefined;
+if (cmd === 'serve' || cmd === 'daemon') {
+  const { DEFAULT_COMPANY } = await import('./company.ts');
+  const { acquireHostOwnership } = await import('./host-ownership.ts');
+  try { hostOwnership = await acquireHostOwnership(DEFAULT_COMPANY); }
+  catch (error) { console.error(`error: ${(error as Error).message}`); process.exit(1); }
+}
+
 const { Harness, HarnessError, parseId } = await import('./harness.ts');
 const { TOOLS, callTool } = await import('./tools.ts');
 const { recordsFor } = await import('./records.ts');
@@ -282,7 +294,7 @@ async function main() {
           landingTick: () => { if (!stopping) void landings?.tick(); if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
         // T-307: before the first tick, which may already start gh; an unhandled SIGTERM there killed the host with no drain.
         handleSignals();
-        host.start();
+        host.start(hostOwnership!);
         console.log(`[host] running; data in ${h.context.home}. Ctrl+C to stop.`);
       }
       handleSignals();

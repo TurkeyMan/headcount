@@ -257,6 +257,14 @@ CREATE TABLE IF NOT EXISTS pr_behind (
 CREATE TABLE IF NOT EXISTS company_settings (
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by INTEGER REFERENCES staff(id), updated_at TEXT NOT NULL
 );
+-- T-283: sessions (and their notice claims) a Host owner found without terminal proof: the previous owner left no clean
+-- handoff bound to its nonce. Their rows and claims are preserved untouched, count against capacity, and no scheduling path
+-- runs, requeues or acknowledges them; later clean restarts keep them held. Releasing a hold is a separate, reviewed contract.
+-- No foreign key: the hold must outlive anything that rewrites the session row.
+CREATE TABLE IF NOT EXISTS host_recovery_holds (
+  session_id INTEGER PRIMARY KEY,
+  proof TEXT NOT NULL, reason TEXT NOT NULL, held_at TEXT NOT NULL, owner_nonce TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS github_deployments (
   id INTEGER PRIMARY KEY,
   base_id TEXT NOT NULL, candidate_id TEXT NOT NULL,

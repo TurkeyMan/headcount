@@ -14,6 +14,7 @@ const { DB, DATA_DIR } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
 const { hostState } = await import('../src/host-control.ts');
+const { fixtureHostOwnership } = await import('../src/host-ownership.ts');
 const { refreshAccount } = await import('../src/accounts.ts');
 const { identify } = await import('../src/mcp.ts');
 const homes = [new CompanyContext(join(root, 'a'), 'alpha'), new CompanyContext(join(root, 'b'), 'beta')];
@@ -76,7 +77,11 @@ try {
   assert.notEqual(companies[0].context.id, companies[1].context.id);
   assert.equal(legacy.db.all('SELECT * FROM staff').length, 0);
   assert.notEqual(readFileSync(companies[0].vaultPath(1), 'utf8'), readFileSync(companies[1].vaultPath(1), 'utf8'));
-  await new Host(companies[0], { log: () => {} }).stop();
+  // T-283: only an owning Host writes the heartbeat and its clean handoff; the fixture's restart file has no nonce and is ignored.
+  const owning = new Host(companies[0], { maxConcurrent: 0, log: () => {} });
+  owning['usageDue'] = Infinity;
+  owning.start(fixtureHostOwnership(companies[0].context));
+  await owning.stop();
   assert.equal(hostState(homes[0]), null, 'T-66 clean marker is offline');
   assert.equal(JSON.parse(readFileSync(homes[0].hostAlivePath, 'utf8')).clean, true);
   assert.ok(hostState(homes[1]), 'stopping one fixture must not alter another heartbeat');

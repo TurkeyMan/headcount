@@ -11,6 +11,9 @@ const { Harness } = await import('../src/harness.ts');
 const { Host, PAUSE_RESUME, RESTART_RESUME } = await import('../src/host.ts');
 const { callTool } = await import('../src/tools.ts');
 const { restartFile, hostState } = await import('../src/host-control.ts');
+const { fixtureHostOwnership } = await import('../src/host-ownership.ts');
+// T-283: every fixture here shares this disposable home, so its owner record carries from one block to the next.
+const own = (h: InstanceType<typeof Harness>) => fixtureHostOwnership(h.context);
 
 function fixture() {
   const h = new Harness(new DB(':memory:'));
@@ -38,6 +41,7 @@ for (const runtime of ['claude', 'codex'] as const) {
   const { h, host, sid } = fixture();
   const account = h.defineAccount({ name: 'fixture-runtime', provider: runtime, kind: 'default' });
   h.db.run("UPDATE sessions SET runtime=?, account_id=?, model=?, sdk_session_id=?, token='fixture-token' WHERE id=?", runtime, account.id, runtime === 'codex' ? 'gpt-6.1-sol' : 'claude-opus-5-5', `saved-${runtime}`, sid);
+  host.start(own(h));   // T-283: only an owning Host writes the heartbeat and the clean handoff (maxConcurrent 0: nothing starts by itself)
   let release!: (out: any) => void;
   const steers: string[] = [];
   const started = signal();
@@ -80,7 +84,7 @@ for (const runtime of ['claude', 'codex'] as const) {
   assert.ok(h.db.get<any>('SELECT * FROM notices WHERE id=?', claimed.id)!.delivered_at);
   assert.equal(JSON.parse(readFileSync(join(home, 'host.alive'), 'utf8')).clean, true);
   assert.equal(hostState(), null, 'clean marker is offline');
-  host.start();
+  host.start(own(h));
   assert.equal(h.session(sid).sdk_session_id, `saved-${runtime}`);
   assert.equal(hostState()?.clean, false);
   assert.equal(h.session(untouched).status, 'queued');
@@ -90,6 +94,8 @@ for (const runtime of ['claude', 'codex'] as const) {
 
 {
   const { h, host, sid } = fixture();
+  // T-283: requeue on startup needs the previous owner's clean handoff (an unproven exit holds instead: test/host-ownership.ts).
+  host.start(own(h)); await host.stop();
   const idle = h.queuePrompt(h.staff('sleeping').id, 'idle work');
   h.db.run("UPDATE sessions SET status='idle',prompt=NULL WHERE id=?", idle);
   h.db.run("UPDATE staff SET status='paused' WHERE handle='agent'");
@@ -102,10 +108,9 @@ for (const runtime of ['claude', 'codex'] as const) {
   h.db.run("UPDATE sessions SET status='running',prompt='later work', active_prompt=?,pause_now=1 WHERE id=?", JSON.stringify({ text: 'before sdk init', convs: [12] }), sid);
   const ev = h.emit({ type: 'test.input', entity: ['session', sid], actor: h.staff('boss').id, notify: [h.staff('agent').id], summary: 'claimed before crash' });
   h.takeNotices(h.staff('agent').id, sid);
-  writeFileSync(join(home, 'host.alive'), JSON.stringify({ pid: 99, at: new Date().toISOString(), clean: false }));
   const requests = h.db.all('SELECT * FROM requests');
   assert.equal(requests.length, 2);
-  host.start();
+  host.start(own(h));
   assert.equal(h.session(sid).status, 'queued');
   assert.ok(h.session(sid).prompt!.startsWith(PAUSE_RESUME));
   assert.match(h.session(sid).prompt!, /before sdk init\n\nlater work/);
@@ -115,17 +120,17 @@ for (const runtime of ['claude', 'codex'] as const) {
   assert.equal(h.db.get<any>('SELECT * FROM notices WHERE event_id=?', ev)!.claimed_session, null);
   assert.deepEqual(h.db.all('SELECT * FROM requests'), requests);
   const prompt = h.session(sid).prompt;
-  await host.stop(); host.start();
+  await host.stop(); host.start(own(h));
   assert.equal(h.session(sid).prompt, prompt, 'recovery itself is idempotent');
   assert.equal(h.session(idle).status, 'idle');
   await host.stop(); h.db.raw.close();
-  ok('unclean startup restores pre-init prompt, claims, paused state and attribution; idle stays idle');
+  ok('startup after a clean handoff restores pre-init prompt, claims, paused state and attribution; idle stays idle');
 }
 
 {
   const { h, host, sid } = fixture();
   h.db.run("UPDATE sessions SET status='running',active_prompt=? WHERE id=?", JSON.stringify({ text: 'active before crash', convs: [] }), sid);
-  host.start();
+  host.start(own(h));
   assert.ok(h.session(sid).prompt!.startsWith(RESTART_RESUME));
   let restarted = 0;
   host['opts'].onRestart = () => { restarted++; };
@@ -167,7 +172,7 @@ for (const consumed of [false, true]) {
   assert.equal(h.session(sid).prompt!.includes('result-boundary-steer'), !consumed);
   assert.equal(h.db.get<any>('SELECT COUNT(*) n FROM notices WHERE claimed_session IS NOT NULL').n, 0);
   const saved = h.session(sid).prompt;
-  host.start();
+  host.start(own(h));
   assert.equal(h.session(sid).prompt, saved, 'acknowledged notice is not delivered twice after startup');
   await host.stop(); h.db.raw.close();
   ok(`Claude error-result UUID ${consumed ? 'consumed → not requeued' : 'unlisted → requeued'} through actual input accounting`);
@@ -176,7 +181,7 @@ for (const consumed of [false, true]) {
 {
   const { h, host, sid } = fixture();
   h.db.run('UPDATE sessions SET sdk_session_id=? WHERE id=?', 'saved', sid);
-  host.start();
+  host.start(own(h));
   let finish!: () => void, finishPoll!: () => void;
   const started = signal();
   host['runClaude'] = async () => {
@@ -201,7 +206,7 @@ for (const consumed of [false, true]) {
 
 {
   const { h, host, sid } = fixture();
-  host.start();
+  host.start(own(h));
   let complete!: () => void;
   const started = signal();
   host['runClaude'] = async () => {
@@ -230,7 +235,7 @@ for (const consumed of [false, true]) {
   host['applySwitch'] = async () => { switching.ready(); await releaseSwitch.promise; return undefined; };
   host['runClaude'] = async () => { providerRuns++; return {}; };
   host['runCodex'] = async () => { providerRuns++; return {}; };
-  host.start();
+  host.start(own(h));
   const turn = host.runTurn(sid);
   await switching.promise;
   assert.deepEqual(JSON.parse(h.session(sid).active_prompt!), { text: 'initial work', convs: [12], wake: ['start'] });   // T-281: its wake causes ride along
@@ -256,7 +261,7 @@ for (const consumed of [false, true]) {
   assert.equal(notice.claimed_session, null);
   assert.equal(notice.delivered_at, null, 'no steer was accepted before runtime startup');
   const saved = row.prompt;
-  host.start();
+  host.start(own(h));
   assert.equal(h.session(sid).prompt, saved);
   assert.equal(providerRuns, 0);
   await host.stop(); h.db.raw.close();
