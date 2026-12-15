@@ -97,7 +97,9 @@ try {
   const current = render(); reply(payload); await current;
   assert.equal(paints, 1, 'current Settings route must render');
   const fixture = settingsView({ home: h.context.home, port: 48170, portSource: 'fixture', me: 'tester' });
-  assert.equal(fixture.rows.filter(r => Object.hasOwn(HOST_DEFAULTS, r.key)).length, 7);
+  assert.deepEqual(fixture.rows.filter(r => Object.hasOwn(HOST_DEFAULTS, r.key)).map(r => r.key), Object.keys(HOST_DEFAULTS));
+  assert.equal(row(fixture, 'batchMs').default, 5 * 60_000);
+  assert.equal(row(live, 'batchMs').observed, 5 * 60_000);
   const otherHome = settingsView({ home: h.context.home + '-other', host: host.settings(), port: 48170, portSource: 'fixture', me: 'tester' });
   assert.equal(row(otherHome, 'maxConcurrent').observed, null);
   assert.equal(otherHome.host_observed_at, null);

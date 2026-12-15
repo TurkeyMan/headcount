@@ -23,7 +23,7 @@ import type { CodexSandbox } from './codex-sandbox.ts';
 import { sharedWorkerWorkdirs } from './worker-workdirs.ts';
 import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
 import type { CodeRef, CodeRefFields } from './code-refs.ts';
-import { awarenessNoticeSql, QUIET_TYPES } from './notices.ts';
+import { awarenessNoticeSql, batchedNoticeSql, QUIET_TYPES } from './notices.ts';
 import { recordsFor } from './records.ts';
 import { nativeSegments, nativeTranscriptTargets, removeNativeTargets, removeTreeWithin } from './worker-delete.ts';
 import type { RecordLine } from './records.ts';
@@ -1367,17 +1367,19 @@ export class Harness {
   }
 
   /** Host side: a staff member's undelivered, unclaimed notices (broadcasts excluded), without marking anything. */
-  peekNotices(staffId: number): PendingNotice[] {
+  peekNotices(staffId: number, piggyback = false): PendingNotice[] {
+    const delivery = piggyback ? `AND (${batchedNoticeSql()} OR ${awarenessNoticeSql(QUIET_TYPES)})` : '';
     return this.db.all<PendingNotice>(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id, e.actor_id FROM notices n JOIN events e ON e.id=n.event_id
-      WHERE n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL AND e.type<>? ORDER BY n.urgent DESC, n.id`, staffId, BROADCAST_TYPE);
+      WHERE n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL AND e.type<>? ${delivery} ORDER BY n.urgent DESC, n.id`, staffId, BROADCAST_TYPE);
   }
 
   /** Host side: collect a staff member's undelivered notices and mark them delivered and read. */
-  takeNotices(staffId: number, claimSession?: number): PendingNotice[] {
+  takeNotices(staffId: number, claimSession?: number, piggyback = false): PendingNotice[] {
     return this.db.tx(() => {
       const pending = 'n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL';
-      const ordinary = 'NOT EXISTS (SELECT 1 FROM events e WHERE e.id=n.event_id AND e.type=?)';
-      const rows = this.peekNotices(staffId);
+      const delivery = piggyback ? `AND (${batchedNoticeSql()} OR ${awarenessNoticeSql(QUIET_TYPES)})` : '';
+      const ordinary = `EXISTS (SELECT 1 FROM events e WHERE e.id=n.event_id AND e.type<>? ${delivery})`;
+      const rows = this.peekNotices(staffId, piggyback);
       if (claimSession != null)
         this.db.run(`UPDATE notices AS n SET claimed_session=? WHERE ${pending} AND ${ordinary}`, claimSession, staffId, BROADCAST_TYPE);
       else this.db.run(`UPDATE notices AS n SET delivered_at=?, read_at=? WHERE ${pending} AND ${ordinary}`, now(), now(), staffId, BROADCAST_TYPE);

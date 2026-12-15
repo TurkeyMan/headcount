@@ -12,7 +12,7 @@ import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import { knownExhaustion } from './worker-selection.ts';
 import type { Account, MigrationOutcome, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
-import { awarenessNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
+import { awarenessNoticeSql, batchedNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 import { CodexServer, accountProcessEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
@@ -73,7 +73,7 @@ export type HostOptions = {
   /** T-8: the operator's network ceiling for Codex (default: HARNESS_CODEX_NETWORK is not off). Roles can only remove network. */
   codexNetwork?: boolean;
   sharedWorkdirs?: string[]; backends?: WorkerBackends;
-  maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number;
+  maxConcurrent?: number; pollMs?: number; debounceMs?: number; batchMs?: number; usageEveryMs?: number;
   idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
   onRestart?: () => void; restartAllowed?: () => boolean; landingTick?: () => void; coordinated?: CoordinatedProviderEntry;
   worktreeQueue?: WorktreeQueue;
@@ -205,7 +205,6 @@ const AWARENESS_TYPES = [...QUIET_TYPES, ...LAZY_TYPES, BROADCAST_TYPE];
 
 /** The prompt a session resumes on after a "Pause now" stopped it mid-turn (T-43, C-26). */
 export const PAUSE_RESUME = 'You were paused mid-turn and have now been resumed. Your last turn was stopped part-way, possibly in the middle of a tool call: check the state of anything you were changing, then carry on.';
-export const QUIET_BATCH = 8;
 /** T-221: at most this many notices not addressed to a reviving worker go in its first prompt; older ones wait unread in its inbox. */
 export const REVIVAL_TAIL = 20;
 /** D-4: temporary workers and reviewers idle this long are ended by the host (T-36). */
@@ -441,27 +440,28 @@ export class Host {
     // T-238: finish live handovers whose brief has reached its target, before this tick delivers what they pass on
     try { for (const line of this.h.completeLiveHandovers()) this.opts.log(`[host] ${line}`); }
     catch (e) { this.opts.log(`[host] live handover completion failed: ${(e as Error).message}`); }
-    const cutoff = new Date(Date.now() - this.opts.debounceMs).toISOString();
+    const time = Date.now();
+    const cutoff = new Date(time - this.opts.debounceMs).toISOString();
+    const batchCutoff = new Date(time - this.opts.batchMs).toISOString();
     // T-266 global pause: turns in progress run to the end; nothing new is delivered (no steering, wake-ups or announcements), no queued
     // session starts, and no nudge or idle sweep acts on agents that are idle only because of the hold. "Pause now" stops still apply.
     const hold = this.h.hostHold(), globalHold = !!hold;
     // Two-phase pause: the row stops new decisions at once; it is confirmed (reported in effect) only when no message that passed the
     // check is still on its way to a runtime. Every handoff checks the row synchronously before registering, so none can start after this.
     if (hold && !hold.confirmed_at && !this.handoffs.size && this.h.confirmHostHold()) this.opts.log('[host] global pause in effect');
-    // Quiet notices (QUIET_TYPES) never wake anyone on their own: they ride along with the next wake-up, or go as one batch once QUIET_BATCH pile up.
-    // Lazy event types and recipient-specific lazyFor records never wake or count towards a quiet batch.
-    const sqlList = (ts: string[]) => ts.map(t => `'${t}'`).join(',');
-    const quiet = sqlList(QUIET_TYPES), lazy = awarenessNoticeSql(), awareness = awarenessNoticeSql(QUIET_TYPES);
-    const pending = globalHold ? [] : this.h.db.all<{ staff_id: number; last: number; newest: string | null; urgent: number; loud: number; batch: number }>(
-      `SELECT n.staff_id, MAX(n.id) AS last, MAX(CASE WHEN NOT ${lazy} THEN n.created_at END) AS newest, MAX(n.urgent) AS urgent,
-              SUM(NOT ${awareness}) AS loud, SUM(e.type IN (${quiet}) AND NOT ${lazy}) AS batch
+    // Derive the deadline from durable notices so later arrivals and restarts cannot postpone a batched wake.
+    const awareness = awarenessNoticeSql(QUIET_TYPES), batched = batchedNoticeSql();
+    const pending = globalHold ? [] : this.h.db.all<{ staff_id: number; last: number; newest: string | null; oldest_batch: string | null; urgent: number }>(
+      `SELECT n.staff_id, MAX(n.id) AS last, MAX(n.urgent) AS urgent,
+              MAX(CASE WHEN NOT ${awareness} AND NOT ${batched} THEN n.created_at END) AS newest,
+              MIN(CASE WHEN ${batched} THEN n.created_at END) AS oldest_batch
          FROM notices n JOIN staff s ON s.id=n.staff_id JOIN events e ON e.id=n.event_id
         WHERE n.delivered_at IS NULL AND n.claimed_session IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active' GROUP BY n.staff_id`, BROADCAST_TYPE);
     for (const p of pending) {
-      if (!p.loud && p.batch < QUIET_BATCH) continue;
-      if (p.newest && p.newest > cutoff && !p.urgent) continue;   // let actionable bursts settle; lazy arrivals cannot delay them
+      const due = p.oldest_batch !== null && p.oldest_batch <= batchCutoff;
+      if (!p.urgent && !due && (p.newest === null || p.newest > cutoff)) continue;
       const live = this.h.activeSession(p.staff_id);
-      if (live?.status === 'queued') continue;                   // about to start: delivered right after
+      if (live?.status === 'queued') continue;                   // Batched and FYI notices join the turn at claim.
       if (live?.status === 'running') {
         const steer = this.running.get(live.id)?.steer;
         if (!steer) continue;                                    // still starting up
@@ -948,12 +948,19 @@ export class Host {
     }
     for (const diagnostic of repository?.diagnostics ?? []) this.opts.log(`${tag} ${diagnostic}`);
     const { taskPrompt: renderedTask } = prepareSessionHome(home, repository);   // AGENTS.md in a new home is a readable copy
-    const prompt = renderedTask ?? taskMessage + startingPoints;
-    const dispatch = renderedTask ?? given;
+    // Claim piggyback notices in the same transaction as the active prompt. The worker's first
+    // prompt already provides the current criteria, so omit a criteria snapshot for that same ticket.
+    const notices = h.takeNotices(s.staff_id, undefined, true);
+    const firstTicket = prepareFirstPrompt && s.ticket_id && h.ticket(s.ticket_id).assignee_id === me.id ? s.ticket_id : null;
+    const noticePrompt = deliveryText(notices.map(n => firstTicket !== null && n.entity_type === 'ticket' && n.entity_id === firstTicket
+      ? { ...n, body: n.body.split('\nReview criteria (')[0] } : n), false, s.id);
+    const prompt = [renderedTask ?? taskMessage + startingPoints, noticePrompt].filter(Boolean).join('\n\n');
+    const dispatch = [renderedTask ?? given, noticePrompt].filter(Boolean).join('\n\n') || null;
     const firstPromptState = renderedTask === undefined ? s.first_prompt_state ?? 0 : 1;
-    const startConvs: number[] = JSON.parse(s.prompt_convs || '[]');   // read before the UPDATE below clears it (s is re-read after)
+    const startConvs = [...new Set<number>([...JSON.parse(s.prompt_convs || '[]'), ...convsOf(notices)])];
     // T-281: why this turn runs. A queued prompt with no recorded cause predates T-281 or came another way: `other`.
-    const startWake = parseWake(mergeWake(s.prompt_wake, firstRun ? ['start'] : []));
+    const startWake = parseWake(mergeWake(s.prompt_wake, firstRun ? ['start'] : [],
+      notices.length ? noticeWake(notices, s.id, n => this.addressed(s.staff_id, n)) : []));
     if (!startWake.length) startWake.push('other');
     const startedAt = now();
     h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', prompt_wake='[]', first_prompt_state=?, pause_now=0, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: dispatch, convs: startConvs, wake: startWake }), firstPromptState, home, startedAt, s.id);

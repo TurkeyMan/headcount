@@ -429,7 +429,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
 
 // ── awareness, not review: experts hear in one quiet line what landed ──
 {
-  const { Host, QUIET_BATCH } = await import('../src/host.ts');
+  const { Host } = await import('../src/host.ts');
   const quinn = h.staff('quinn').id;
   h.setTags('staff', quinn, ['uploader-internals']);
   for (const st of h.staffList()) h.takeNotices(st.id);
@@ -448,12 +448,13 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   morgan('conv_open', { members: ['quinn'], message: 'quick question for you' });   // something that does wake quinn
   const woke = h.takeNotices(quinn);
   assert.ok(woke.some(n => n.type === 'ticket.landed') && woke.some(n => /quick question/.test(n.body)), 'the line rides along with a real wake-up');
-  for (let i = 0; i < QUIET_BATCH; i++) h.emit({ type: 'ticket.landed', entity: ['ticket', tid], summary: `Landed: filler ${i}`, notify: [quinn] });
+  for (let i = 0; i < 12; i++) h.emit({ type: 'ticket.landed', entity: ['ticket', tid], summary: `Landed: filler ${i}`, notify: [quinn] });
   host.tick();
-  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', quinn)!.n, 0, 'a full batch is delivered on its own');
+  assert.equal(h.peekNotices(quinn).length, 12, 'FYI notices never wake by count');
+  h.takeNotices(quinn);
   h.db.run(`UPDATE sessions SET status='done' WHERE staff_id=? AND status='queued'`, quinn);
   await host.stop();
-  ok('a signed-off ticket gives its subject experts one quiet "Landed" line that never wakes them alone; a full batch goes on its own');
+  ok('a landed ticket gives subject experts one FYI line and FYIs never wake by count');
 }
 
 // ── a usage limit pauses the account instead of failing the session ──
@@ -1467,7 +1468,7 @@ ok('runtime outages: durable backoff, preserved input, transactional history and
 // ── T-4: delegation awareness waits for managers, while work still wakes its recipient ──
 {
   const { DB } = await import('../src/db.ts');
-  const { Host, QUIET_TYPES, LAZY_TYPES, QUIET_BATCH } = await import('../src/host.ts');
+  const { Host, QUIET_TYPES, LAZY_TYPES } = await import('../src/host.ts');
   const nh = new Harness(new DB(join(dir, 'notice-policy.db')));
   seedModelCatalog(nh, 'claude', 'claude-opus-5-5');
   seedModelCatalog(nh, 'codex', 'gpt-6.1-sol');
@@ -1477,46 +1478,29 @@ ok('runtime outages: durable backoff, preserved input, transactional history and
   nh.hire({ handle: 'peer', kind: 'agent', position: 'coder', manager: 'boss' });
   nh.hire({ handle: 'worker', kind: 'agent', position: 'coder', manager: 'boss' });
   const boss = nh.staff('boss').id, peer = nh.staff('peer').id, worker = nh.staff('worker').id;
-  const tid = nh.createTicket({ by: boss, title: 'Delegation', assignee: 'worker' });
+  const tid = nh.createTicket({ by: boss, title: 'Delegation', assignee: 'worker', priority: 'urgent' });
   nh.subscribe(peer, 'ticket', String(tid));
-  nh.subscribe(boss, 'ticket', String(tid));
   nh.subscribe(boss, 'event_type', 'session.started');
   for (const s of nh.staffList()) nh.takeNotices(s.id);
-  const host = new Host(nh, { maxConcurrent: 0, debounceMs: 0, log: () => {} });
+  const host = new Host(nh, { maxConcurrent: 0, debounceMs: 0, batchMs: 0, log: () => {} });
   host['usageDue'] = Infinity;
   const idle = (id: number) => { const sid = nh.queuePrompt(id, 'work'); nh.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", sid); return sid; };
   const bs = idle(boss), ps = idle(peer), ws = idle(worker);
   nh.emit({ type: 'session.started', entity: ['session', ws], actor: worker, lazyForManagers: true, summary: 'started' });
   nh.updateTicket(tid, worker, { status: 'in_progress' });
-  callTool({ h: nh, staffId: worker }, 'ticket_update', { ticket: tid, result: 'implemented' });
-  const filed = callTool({ h: nh, staffId: worker }, 'issue_file', { title: 'Routine follow-up', found_in: tid });
-  const issue = Number(String(filed).match(/T-(\d+)/)![1]);
-  for (let i = 0; i < QUIET_BATCH + 1; i++) nh.updateTicket(tid, worker, { result: `progress ${i}` });
+  nh.noteTicket(tid, worker, 'routine progress');
   host.tick();
-  assert.equal(nh.session(bs).status, 'idle', 'routine notices never wake the manager, even in bulk');
-  assert.equal(nh.session(ps).status, 'queued', 'the same event still wakes a non-manager subscriber');
-  assert.match(nh.session(ps).prompt!, /implemented/);
-  assert.equal(nh.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', boss)!.n, QUIET_BATCH + 5);
-  nh.updateTicket(tid, worker, { status: 'review' });
-  host.tick();
-  assert.equal(nh.session(bs).status, 'queued', 'review wakes immediately');
-  assert.match(nh.session(bs).prompt!, /Routine follow-up/);
-  assert.match(nh.session(bs).prompt!, /implemented/);
-  assert.match(nh.session(bs).prompt!, /in_progress → review/);
-  assert.equal(nh.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', boss)!.n, 0, 'all retained awareness rides along');
-
+  assert.equal(nh.session(bs).status, 'idle', 'ownership does not route routine notices');
+  assert.equal(nh.session(ps).status, 'idle', 'subscribed progress is FYI');
+  assert.equal(nh.peekNotices(boss).length, 1, 'delegation session start still rides along');
+  assert.equal(nh.peekNotices(peer).length, 2, 'explicit ticket watch retains progress and start');
   const reset = () => { nh.takeNotices(boss); nh.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", bs); };
   const wakes = (act: () => void, why: string) => { reset(); act(); host.tick(); assert.equal(nh.session(bs).status, 'queued', why); };
-  for (const field of ['assignee', 'owner']) {
-    wakes(() => { callTool({ h: nh, staffId: worker }, 'ticket_create', {
-      kind: 'issue', title: `Explicit ${field} needs action`, [field]: 'boss'
-    }); }, `an issue explicitly naming a manager as ${field} wakes them`);
-    assert.match(nh.session(bs).prompt!, new RegExp(`Explicit ${field} needs action`));
-  }
-  wakes(() => nh.updateTicket(tid, worker, { status: 'blocked' }), 'blocked wakes');
-  wakes(() => nh.updateTicket(tid, worker, { result: 'changed', brief: 'new scope' }), 'combined structural update stays loud');
-  wakes(() => nh.updateTicket(tid, peer, { result: 'external edit' }), 'another actor editing the result stays loud');
-  wakes(() => nh.updateTicket(tid, worker, { assignee: 'peer' }), 'assignment stays loud');
+  wakes(() => nh.updateTicket(tid, worker, { status: 'blocked' }), 'a blocker on urgent work wakes its owner');
+  assert.match(nh.session(bs).prompt!, /URGENT.*blocked/);
+  const ownIssue = nh.createTicket({ by: worker, kind: 'issue', title: 'Owned issue', owner: 'boss' });
+  assert.equal(nh.peekNotices(boss).some(n => n.entity_id === ownIssue && n.type === 'ticket.created'), false,
+    'ownership alone does not subscribe to creation');
   wakes(() => nh.createTicket({ by: worker, kind: 'issue', title: 'Urgent follow-up', priority: 'urgent', origin_ticket: tid }), 'urgent issue wakes');
   for (const type of ['session.failed', 'decision.requested', 'escalation.raised', 'session.input']) {
     wakes(() => nh.emit({ type, entity: ['session', bs], actor: worker, notify: [boss], urgent: true, lazyForManagers: true, summary: type }), `${type} urgency overrides lazy metadata`);
@@ -1530,7 +1514,7 @@ ok('runtime outages: durable backoff, preserved input, transactional history and
   assert.equal(nh.session(bs).status, 'queued', 'conversation wakes and drains session end');
   assert.match(nh.session(bs).prompt!, /finished/);
   nh.takeNotices(boss);
-  nh.updateTicket(issue, boss, { result: 'self edit' });
+  nh.updateTicket(ownIssue, boss, { result: 'self edit' });
   assert.equal(nh.takeNotices(boss).length, 0, 'actor exclusion still prevents self notices');
 
   // An epic lead can be a temporary worker: awareness must not suppress its nudge or retirement.

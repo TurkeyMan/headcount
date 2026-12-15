@@ -7,7 +7,7 @@ import { CODEX_RATE_VERSION, CODEX_RATES } from './codex-cost.ts';
 import { WORKER_USAGE_MAX_AGE_MS, WEEKLY_RESERVE_RELAX_MS } from './worker-selection.ts';
 
 /** Shared with Host so displayed defaults cannot drift from constructor defaults. */
-export const HOST_DEFAULTS = Object.freeze({ maxConcurrent: 4, pollMs: 1500, debounceMs: 2000,
+export const HOST_DEFAULTS = Object.freeze({ maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, batchMs: 5 * 60_000,
   usageEveryMs: 10 * 60_000, idleSweepMs: 24 * 3_600_000, nudgeIdleMs: NUDGE_IDLE_MS, nudgeEveryMs: 60_000 });
 export type HostValues = { -readonly [K in keyof typeof HOST_DEFAULTS]: number };
 export type HostObservation = { values: HostValues; sources: Record<keyof HostValues, string>;
@@ -20,6 +20,7 @@ export type SettingRow = { key: string; group: string; description: string; defa
 const hostDescriptions: Record<keyof HostValues, string> = {
   maxConcurrent: 'Maximum simultaneous active turns in this host. A second home must not multiply machine capacity.',
   pollMs: 'Scheduler tick interval (ms)', debounceMs: 'Notice settling delay (ms)',
+  batchMs: 'Maximum batching interval from the oldest pending notice (ms)',
   usageEveryMs: 'Account usage polling interval (ms)', idleSweepMs: 'Idle temporary-worker retirement age (ms)',
   nudgeIdleMs: 'Idle worker nudge threshold (ms)', nudgeEveryMs: 'Idle nudge scan interval (ms)',
 };
@@ -69,7 +70,6 @@ export function settingsView(input: { home: string; host?: HostObservation; port
     key, group, description, default: value, observed: null, source: 'Source-defined policy in this build; running daemon value not observed',
     scope: 'Code policy / current home', applies: 'Code change and process restart; no config override exists', reference });
   const entries: [string, Value, string][] = [
-    ['QUIET_BATCH', 8, 'Quiet landed notices needed to wake an idle session'],
     ['idleSweepEveryMs', 600000, 'Idle retirement scan interval (ms)'],
     ['heartbeatEveryMs', 4000, 'Heartbeat minimum spacing (ms; checked per tick)'],
     ['limitFallbackMs', 900000, 'Account hold when reset time is unavailable (ms)'],
