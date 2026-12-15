@@ -94,7 +94,7 @@ type Pending = {
   deadline: number;
 };
 
-/** Host-local decisions. Callers must authenticate the principal before listing or deciding. */
+/** Host-local decisions. Callers must pass the separate operator-authority check before listing or deciding. */
 export class ConnectorApprovals {
   #pending = new Map<string, Pending>();
 

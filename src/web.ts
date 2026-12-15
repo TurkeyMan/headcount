@@ -5,6 +5,8 @@ import { AGY_PLANS, AGY_PLAN_CHECKED, AGY_PLAN_SOURCE } from './agy-quota.ts';
 import { commandFile, commandOutput, commandResults } from './command-results.ts';
 // Local web UI server. Company grants bind the authenticated user to a local human staff member. Changes go through the same
 // tools agents use (POST /api/tool/<name>) or a dedicated local settings endpoint.
+import { CONNECTOR_APPROVAL_PATH, serveConnectorApprovals } from './connector-approval-http.ts';
+import type { ConnectorApprovalAccess } from './connector-approval-http.ts';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -127,7 +129,7 @@ const MEMORY_IMPORT_ROUTES = new Set(['POST /api/session-import/memories', 'POST
 
 export function startWeb(primaryHarness: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
   companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService; githubForge?: GithubForge; sessionImports?: SessionImports;
-  authDb?: string; publicOrigin?: string;
+  authDb?: string; publicOrigin?: string; connectorApprovalAccess?: ConnectorApprovalAccess;
   /** The unfenced handle of a registered company this Serve schedules (its Host runs here); undefined for any other. */
   scheduled?: (companyId: string) => Harness | undefined;
   /** The GitHub forge of a registered company this Serve schedules, bound to its scheduling handle. */
@@ -690,6 +692,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const url = new URL(req.url, origin);
       if (url.origin !== origin) return send(res, 400, { ok: false, error: 'Invalid request origin' });
       const pathname = url.pathname;
+      const connectorApi = pathname === CONNECTOR_APPROVAL_PATH || pathname.startsWith(CONNECTOR_APPROVAL_PATH + '/');
+      const connectorPage = pathname === '/connector-approvals';
+      const connectorAccess = opts.connectorApprovalAccess;
+      if ((connectorApi || connectorPage) && !connectorAccess)
+        return send(res, 404, { error: 'Connector approvals are disabled' });
       const isApi = pathname === '/api' || pathname.startsWith('/api/');
       const login = pathname === '/api/auth/login' && req.method === 'POST';
       const hasAuthorization = req.headers.authorization !== undefined;
@@ -751,6 +758,24 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
           ? 'GitHub authorization received. Return to Company Settings to complete the connection.'
           : 'GitHub authorization could not be completed. Return to Company Settings and start again.', 'text/plain');
       }
+      if (connectorAccess && (connectorApi || connectorPage)) {
+        if ('pat_id' in actor) return send(res, 403, { error: 'Browser sign-in required' });
+        if (!actor.is_server_admin || !auth.staff(actor, primary))
+          return send(res, 403, { error: 'Serve administrator and primary company access required' });
+        const expectedHost = `127.0.0.1:${boundPort()}`;
+        if (connectorApi) return await serveConnectorApprovals({ req, res, url, expectedHost, company: primary.id,
+          access: { ...connectorAccess, verifyCapability: value => {
+            const current = auth.principal(req);
+            return !!current && current.session_id === actor.session_id && !!current.is_server_admin &&
+              !!auth.staff(current, primary) && connectorAccess.verifyCapability(value);
+          } },
+          readBody: () => readBody(req, 8_192) });
+        if (req.method !== 'GET') return send(res, 404, { error: 'Not found' });
+        if (req.socket.remoteAddress !== '127.0.0.1' || req.headers.host !== expectedHost || url.origin !== 'http://' + expectedHost)
+          return send(res, 403, { error: 'Local operator access required' });
+        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'");
+        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'connector-approval-local.html'), 'utf8'), 'text/html');
+      }
       const visible = () => auth.visible(actor).filter(c => registry.has(c.id));
       if (requestMethod === 'GET' && (pathname === '/api/companies' || pathname === '/api/company-registry')) {
         return send(res, 200, { companies: visible().map(c => ({ id: c.id, name: c.name })) });
@@ -804,6 +829,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         '/assets/shell.js': ['shell.js', 'text/javascript'],
         '/assets/panel-resizer.js': ['panel-resizer.js', 'text/javascript'],
         '/assets/attention-binding.js': ['attention-binding.js', 'text/javascript; charset=utf-8'],
+        '/assets/connector-approval-local.js': ['connector-approval-local.js', 'text/javascript'],
         '/assets/attention.js': ['attention.js', 'text/javascript; charset=utf-8'],
         '/assets/attention.css': ['attention.css', 'text/css; charset=utf-8'],
         '/assets/shell.css': ['shell.css', 'text/css'],
@@ -923,5 +949,3 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     })(),
   };
 }
-
-
