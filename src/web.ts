@@ -405,7 +405,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage, network: p.network ?? null, network_applies: !hasProviderEntry(h),
       worker_model_pairs: h.workerModelPairs(p), role_model_choices: h.roleModelChoices(p),
       workdirs: workdirs(h.positionWorkdirs(p.id)),
-      reports_to: p.reports_to ? h.position(p.reports_to).slug : '', account: p.account_id ? h.account(p.account_id).name : '', occupants: h.occupants(p.id).map(s => s.handle),
+      reports_to: p.reports_to ? h.position(p.reports_to).slug : '', project: h.roleProject(p), account: p.account_id ? h.account(p.account_id).name : '', occupants: h.occupants(p.id).map(s => s.handle),
       past: h.db.get<{ n: number }>(`SELECT COUNT(DISTINCT staff_id) n FROM seats WHERE position_id=?`, p.id)!.n,
       context: h.ctxList('position', p.id), expertise: h.tagsOf('position', p.id), resolved: h.explainRuntime(undefined, p),
       by_account: Object.fromEntries(h.accounts().map(a => [a.name, h.explainRuntime(undefined, { ...p, account_id: a.id, model: null })])),

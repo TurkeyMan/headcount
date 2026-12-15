@@ -379,6 +379,7 @@ export class DB {
         this.ensureColumn('positions', 'worker_model_pairs', 'TEXT'); // exact account/model choices for worker pools
         this.ensureColumn('positions', 'deleted_at', 'TEXT'); // retain historical seat/session foreign keys
         this.ensureColumn('positions', 'network', 'INTEGER'); // T-8: NULL inherits (on), 0 off, 1 on; HARNESS_CODEX_NETWORK=off still wins
+        this.ensureColumn('positions', 'project_id', 'INTEGER REFERENCES projects(id)'); // T-2: the role's project; NULL = company-wide
         this.ensureColumn('staff', 'model', 'TEXT');
         // D-16/T-83: future explicit names bypass legacy worker-name shortening. Prior intent is unknown.
         this.ensureColumn('staff', 'name_custom', 'INTEGER NOT NULL DEFAULT 0');
