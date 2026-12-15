@@ -17,6 +17,7 @@ import type { PinnedHead, ReviewPacket, ReviewRound, ReviewVerdict, ReviewVerdic
 import { ghPrHead, githubPrUrl } from './pr-heads.ts';
 import type { PrHeadReader } from './pr-heads.ts';
 import { renderEntry } from './startup-documents.ts';
+import type { CodexSandbox } from './codex-sandbox.ts';
 import { sharedWorkerWorkdirs } from './worker-workdirs.ts';
 import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
 import type { CodeRef, CodeRefFields } from './code-refs.ts';
@@ -33,6 +34,7 @@ export type Position = {
   reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null; worker_model_pairs: string | null;
   deleted_at: string | null; project_id: number | null;
   network?: number | null;   // T-8: NULL inherits (on), 0 off, 1 on
+  codex_sandbox?: CodexSandbox | null;
   exhaustion_migration?: ExhaustionMigration | null;   // NULL is off
 };
 /** What a role does with queued work whose account ran out: wait (off), move the session (swap), or start a fresh one (handover). */
@@ -370,7 +372,8 @@ export class Harness {
     kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[]; worker_models?: string[];
     worker_model_pairs?: Omit<WorkerModelPair, 'account'>[];
     network?: boolean | null;   // T-8: null returns the role to the default (on)
-    exhaustion_migration?: ExhaustionMigration | null;   // null returns the role to the default (off)
+    codex_sandbox?: CodexSandbox | null;
+  exhaustion_migration?: ExhaustionMigration | null;   // null returns the role to the default (off)
     project?: string;   // T-2: slug of the role's project; "" makes it company-wide; omitted leaves it unchanged
   }): Position {
     return this.db.tx(() => this.savePosition(p));
@@ -395,18 +398,20 @@ export class Harness {
     if (p.network !== undefined && p.network !== null && typeof p.network !== 'boolean') fail('network must be true, false or null');
     const network = p.network === undefined ? existing?.network ?? null : p.network === null ? null : p.network ? 1 : 0;
     if (p.exhaustion_migration != null && !EXHAUSTION_MIGRATIONS.includes(p.exhaustion_migration)) fail('exhaustion_migration must be off, swap, handover or null');
+    if (p.codex_sandbox != null && p.codex_sandbox !== 'confined' && p.codex_sandbox !== 'full') fail('codex_sandbox must be confined, full or null');
+    const sandbox = p.codex_sandbox === undefined ? existing?.codex_sandbox ?? null : p.codex_sandbox;
     const migration = p.exhaustion_migration === undefined ? existing?.exhaustion_migration ?? null
       : p.exhaustion_migration === null || p.exhaustion_migration === 'off' ? null : p.exhaustion_migration;
     if (!existing) {
       if (!p.title) fail('A new position needs a title');
-      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,exhaustion_migration,project_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, migration, projectId, now());
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,codex_sandbox,exhaustion_migration,project_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, sandbox, migration, projectId, now());
       if (p.expertise) this.setTags('position', this.position(slugify(p.slug)).id, p.expertise);
       return this.position(slugify(p.slug));
     }
-    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=?, network=?, exhaustion_migration=?, project_id=? WHERE id=?',
+    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=?, network=?, codex_sandbox=?, exhaustion_migration=?, project_id=? WHERE id=?',
       p.title ?? existing.title, p.description ?? existing.description, p.role_prompt ?? existing.role_prompt, parent, p.kind ?? existing.kind,
-      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, migration, projectId, existing.id);
+      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, sandbox, migration, projectId, existing.id);
     if (p.expertise) this.setTags('position', existing.id, p.expertise);
     return this.position(existing.id);
   }
@@ -1082,6 +1087,11 @@ export class Harness {
   }
 
   canManage(s: Staff): boolean { return s.kind === 'human' || this.seatsOf(s.id).some(p => p.can_manage === 1); }
+
+  /** Shell access can grant the host's OS privileges, so it requires an explicit management seat. */
+  canManageCodexSandbox(s: Staff): boolean {
+    return s.kind === 'human' && this.seatsOf(s.id).some(p => p.can_manage === 1);
+  }
 
   /** Who this person answers to: an explicit manager, else whoever sits in the positions above theirs. */
   managersOf(s: Staff): Staff[] {

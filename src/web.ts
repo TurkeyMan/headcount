@@ -23,7 +23,7 @@ export type HostObservationCallback = () => HostObservation;
 import { ticketPrLinks, type PrLink, type PrStatusCache } from './pr-status.ts';
 import { webDm, webConversation, webConversationAround, parseWebSessionLog } from './web-message-resources.ts';
 import type { WaitInputs } from './waiting.ts';
-import { codexSandbox } from './codex-sandbox.ts';
+import { codexSandbox, roleCodexSandbox } from './codex-sandbox.ts';
 import { effectiveNetwork } from './network.ts';
 import { hasProviderEntry } from './provider-entry.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
@@ -91,13 +91,16 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const meId = h.staff(me).id;
   const prStatuses = primary ? opts.prStatuses : undefined, hostSettings = primary ? opts.hostSettings : undefined;
   const sharedWorkdirs = workerWorkdirsFromEnv();
-  const codexMode = codexSandbox();
-  const workdirs = (grants: ReturnType<Harness['positionWorkdirs']>) => {
+  const codexMode = codexSandbox(hostSettings?.().sandbox ?? process.env.HARNESS_CODEX_SANDBOX);
+  const nativeCodexPolicy = !hasProviderEntry(h);
+  const canSetCodexSandbox = primary && nativeCodexPolicy && h.canManageCodexSandbox(h.staff(meId));
+  const workdirs = (grants: ReturnType<Harness['positionWorkdirs']>, roleOverride?: Parameters<typeof roleCodexSandbox>[0]) => {
+    const sandbox = roleCodexSandbox(nativeCodexPolicy ? roleOverride : null, codexMode);
     const configured = grants.map(grant => grant.path);
     const available = availableRoleWorkdirs(configured);
     const roots = [...new Set([...sharedWorkdirs, ...available])];
     return { configured, available, version: grants.map(grant => grant.id).join(','),
-      shared: sharedWorkdirs, claude: roots, codex: codexMode === 'full' ? null : roots };
+      shared: sharedWorkdirs, claude: roots, codex: sandbox === 'full' ? null : roots };
   };
 
   const activity = (s: Staff) => {
@@ -129,12 +132,13 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     const model = s.kind === 'human' ? null : live
       ? { name: live.model, runtime: live.runtime, source: 'session' }
       : (r => ({ name: r.model, runtime: r.provider, source: 'default' }))(h.explainRuntime(s));
+    const role = live?.position_id ? h.position(live.position_id) : h.seatsOf(s.id)[0];
     return { handle: s.handle, name: s.name, name_custom: !!s.name_custom, display: displayName(s), kind: s.kind, status: s.status, admin_retired: !!s.admin_retired_at, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, model, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w),
       // T-222: why the host last could not start this agent, until a session starts
       start_error: s.kind === 'agent' && s.start_error ? { reason: s.start_error, at: s.start_error_at } : null,
       // T-8: the network the next turn gets, by the same rule the host applies
-      network: s.kind === 'human' ? null : hasProviderEntry(h) ? 'Role setting not applied (coordinated provider)' : effectiveNetwork({ role: (live?.position_id ? h.position(live.position_id) : h.seatsOf(s.id)[0])?.network,
-        runtime: model?.runtime, codexSandbox: codexMode, codexNetworkEnv: process.env.HARNESS_CODEX_NETWORK !== 'off' }).label,
+      network: s.kind === 'human' ? null : hasProviderEntry(h) ? 'Role setting not applied (coordinated provider)' : effectiveNetwork({ role: role?.network,
+        runtime: model?.runtime, codexSandbox: roleCodexSandbox(role?.codex_sandbox, codexMode), codexNetworkEnv: process.env.HARNESS_CODEX_NETWORK !== 'off' }).label,
       // T-281: estimated prompt-cache warmth of the live (or, for a finished worker, the last) session
       warmth: s.kind === 'agent' && live ? h.cacheWarmth(live.id) : null };
   };
@@ -370,7 +374,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         active: (a => a ? { session: `S-${a.id}`, status: a.status, started: !!a.sdk_session_id, provider: a.runtime ?? 'claude', account: a.account_id ? h.account(a.account_id).name : null, model: a.model, effort: h.sessionEffort(a) } : null)(h.activeSession(s.id)),
         reports_to: h.managersOf(s).map(x => x.handle), reports: h.reportsOf(s).map(x => x.handle),
         context: { personal: h.ctxList('staff', s.id), positions: seats.map(p => ({ slug: p.slug, title: p.title, notes: h.ctxList('position', p.id) })) },
-        system_prompt: s.kind === 'agent' ? (() => { try { return buildSystemPrompt(h, current ?? ({ staff_id: s.id, position_id: null, ticket_id: null } as Session)); } catch (e) { return `(The system prompt cannot be rendered: ${(e as Error).message})`; } })() : null,
+        system_prompt: s.kind === 'agent' ? (() => { try { return buildSystemPrompt(h, current ?? ({ staff_id: s.id, position_id: null, ticket_id: null } as Session), sharedWorkdirs,
+          roleCodexSandbox((current?.position_id ? h.position(current.position_id) : h.seatsOf(s.id)[0])?.codex_sandbox, codexMode)); } catch (e) { return `(The system prompt cannot be rendered: ${(e as Error).message})`; } })() : null,
         sessions: sessions.map(sessionRow),
         tickets: h.findTickets({ assignee: s.handle, open_only: true }).map(ticketSummary), owned: h.findTickets({ owner: s.handle, open_only: true }).map(ticketSummary),
       };
@@ -422,7 +427,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['GET /api/positions', /^\/api\/positions$/, () => h.positions().map(p => ({
       slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage, network: p.network ?? null, network_applies: !hasProviderEntry(h), exhaustion_migration: p.exhaustion_migration ?? 'off',
       worker_model_pairs: h.workerModelPairs(p), role_model_choices: h.roleModelChoices(p),
-      workdirs: workdirs(h.positionWorkdirs(p.id)),
+      codex_sandbox: p.codex_sandbox ?? null, codex_sandbox_editable: canSetCodexSandbox, codex_sandbox_default: codexMode,
+      workdirs: workdirs(h.positionWorkdirs(p.id), p.codex_sandbox),
       reports_to: p.reports_to ? h.position(p.reports_to).slug : '', project: h.roleProject(p), account: p.account_id ? h.account(p.account_id).name : '', occupants: h.occupants(p.id).map(s => s.handle),
       past: h.db.get<{ n: number }>(`SELECT COUNT(DISTINCT staff_id) n FROM seats WHERE position_id=?`, p.id)!.n,
       context: h.ctxList('position', p.id), expertise: h.tagsOf('position', p.id), resolved: h.explainRuntime(undefined, p),
@@ -430,7 +436,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     }))],
     // The same loopback trust as other Roles writes. Agent MCP tools do not expose this operation.
     ['POST /api/positions/:slug/workdirs', /^\/api\/positions\/([\w-]+)\/workdirs$/, (m, body) =>
-      workdirs(h.savePositionWorkdirs(m[1], body?.folders, body?.version))],
+      workdirs(h.savePositionWorkdirs(m[1], body?.folders, body?.version), h.position(m[1]).codex_sandbox)],
     // T-36 (C-14): agents who have left, with what they worked and reviewed and when they ended
     ['GET /api/graveyard', /^\/api\/graveyard$/, () => h.graveyard()],
     // T-56: blocked tickets, agents silent after a nudge, stoppage reason counts (the manager view)

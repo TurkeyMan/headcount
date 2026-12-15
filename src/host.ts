@@ -20,7 +20,7 @@ import type { Ctx } from './tools.ts';
 import { enclosingCheckout, prepareSessionHome, workerEnv } from './home-bootstrap.ts';
 import { startupDocuments, StartupGuidanceError } from './startup-documents.ts';
 import { availableRoleWorkdirs, canonicalIfAvailable, sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
-import { codexSandbox, codexSandboxNotice } from './codex-sandbox.ts';
+import { codexSandbox, codexSandboxNotice, roleCodexSandbox } from './codex-sandbox.ts';
 import { CLAUDE_WEB_TOOLS, effectiveNetwork, networkNotice } from './network.ts';
 import type { NetworkAccess } from './network.ts';
 import { HOST_DEFAULTS, observeHostEnvironment } from './settings.ts';
@@ -50,15 +50,16 @@ const noBackground = (i: HookInput): HookJSONOutput =>
  * Rendered fresh for every turn, so it is current on resume and, being system text, survives compaction. The home's AGENTS.md is a
  * readable copy only. No standing guidance is hard-coded here.
  */
-export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs = workerWorkdirsFromEnv(), sandbox: CodexSandbox = codexSandbox()): string {
+export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs = workerWorkdirsFromEnv(), sandbox?: CodexSandbox): string {
   const me = h.staff(session.staff_id);
   const out: string[] = [];
-  const guidance = startupDocuments(h, session, me, session.position_id ? h.position(session.position_id) : h.seatsOf(me.id)[0])?.homeText.trim();
+  const role = executionRole(h, session);
+  const guidance = startupDocuments(h, session, me, role)?.homeText.trim();
   if (guidance) out.push(guidance);
   if (me.persona) out.push(`## You, specifically\n${me.persona}`);
   if (session.ticket_id && !h.isReviewer(me.id) && (session.position_id ? h.position(session.position_id) : h.seatsOf(me.id)[0])?.kind === 'worker')
     out.push('You may commit and push your ticket branch and open or update its pull request (fixes, rebases) without asking: use `git push` and `gh pr create --draft`. Open it as a draft as soon as the branch is pushed; the host marks it ready when its review passes. Record the PR URL in the ticket result. Never push master.');
-  if (session.runtime === 'codex') out.push(`## Shell access\n${codexSandboxNotice(sandbox)}`);
+  if (session.runtime === 'codex' && !hasProviderEntry(h)) out.push(`## Shell access\n${codexSandboxNotice(sandbox ?? roleCodexSandbox(role?.codex_sandbox, codexSandbox()))}`);
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
   const roleWorkdirs = availableRoleWorkdirs(h.sessionRoleWorkdirs(session));
   if (roleWorkdirs.length) out.push(`## Role work directories\nThe operator assigned these additional directories to your session's role: ${JSON.stringify(roleWorkdirs)}. Runtime and tool permissions still apply.`);
@@ -82,7 +83,11 @@ export type HostOptions = {
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
 type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
-type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess; effort?: string };
+function executionRole(h: Harness, s: Session) {
+  return s.position_id ? h.position(s.position_id) : h.seatsOf(s.staff_id)[0];
+}
+
+type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
 export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
@@ -821,15 +826,18 @@ export class Host {
   }
 
   /** T-8: the network this session gets on its next turn, from its role (the session's position, else the first seat) and the operator ceiling. */
-  network(session: Session): NetworkAccess {
-    const role = session.position_id ? this.h.position(session.position_id) : this.h.seatsOf(session.staff_id)[0];
-    return effectiveNetwork({ role: role?.network, runtime: session.runtime, codexSandbox: this.opts.codexSandbox, codexNetworkEnv: this.opts.codexNetwork });
+  network(session: Session, sandbox = this.sessionSandbox(session)): NetworkAccess {
+    return effectiveNetwork({ role: executionRole(this.h, session)?.network, runtime: session.runtime, codexSandbox: sandbox, codexNetworkEnv: this.opts.codexNetwork });
+  }
+
+  private sessionSandbox(session: Session): CodexSandbox {
+    return roleCodexSandbox(executionRole(this.h, session)?.codex_sandbox, this.opts.codexSandbox);
   }
 
   /** Operator diagnostics only: configured paths, not effective-policy attestation. */
-  workspaceView(sessionId: number) {
+  workspaceView(sessionId: number, sandbox?: CodexSandbox) {
     const s = this.h.session(sessionId);
-    return { backend: s.runtime ?? 'claude', ...(s.runtime === 'codex' ? { codexSandbox: this.opts.codexSandbox } : {}), sharedWorkdirs: [...this.opts.sharedWorkdirs],
+    return { backend: s.runtime ?? 'claude', ...(s.runtime === 'codex' && !hasProviderEntry(this.h) ? { codexSandbox: sandbox ?? this.sessionSandbox(s) } : {}), sharedWorkdirs: [...this.opts.sharedWorkdirs],
       ...this.workspace(s),
       status: 'configured' as const };
   }
@@ -1033,7 +1041,8 @@ export class Host {
     // T-8: enforced per turn on the host's own backends; the agent hears of a change once, appended to the turn it takes effect in
     // (like the broadcast hint). The coordinated provider contract carries no network setting, so such turns neither apply nor
     // announce it; the Roles editor, position_define and the person card say it is not applied (NETWORK_NOT_APPLIED).
-    const network = coordinated ? undefined : this.network(s);
+    const sandbox = this.sessionSandbox(s);
+    const network = coordinated ? undefined : this.network(s, sandbox);
     const networkLine = network && networkNotice(s.network_told, network);
     const providerPrompt = (hasUnreadBroadcast
       ? prompt + '\n\n[There are unread announcements in your Inbox. Use inbox(broadcasts_only=true, mark_read=true) to read them. No acknowledgement or reply is expected.]'
@@ -1041,12 +1050,12 @@ export class Host {
     this.opts.log(`${tag} turn ${s.turns + 1} (${s.runtime ?? 'claude'}${s.model ? ` ${s.model}` : ''}${account ? `, ${account.name}` : ''})${` ← ${prompt.split('\n')[0].slice(0, 120)}`}`);
     this.transcript(sessionId, `PROMPT ${providerPrompt}`);
     try {
-      const workspace = this.workspaceView(sessionId);
+      const workspace = this.workspaceView(sessionId, sandbox);
       this.opts.log(`${tag} ${workspace.backend} configured write roots: ${JSON.stringify(workspace.writableDirectories)}`);
       this.transcript(sessionId, `CONFIGURED WORKDIRS ${JSON.stringify(workspace)}`);
-      if (s.runtime === 'codex') {
-        this.opts.log(`${tag} ${codexSandboxNotice(this.opts.codexSandbox)}`);
-        this.transcript(sessionId, codexSandboxNotice(this.opts.codexSandbox));
+      if (s.runtime === 'codex' && !coordinated) {
+        this.opts.log(`${tag} ${codexSandboxNotice(sandbox)}`);
+        this.transcript(sessionId, codexSandboxNotice(sandbox));
       }
     } catch { this.opts.log(`${tag} configured workdir report unavailable`); } // diagnostics must not strand a running turn
 
@@ -1064,7 +1073,7 @@ export class Host {
         this.reportedEffortFallback.set(s.id, unsupported);
         this.opts.log(`${tag} effort "${unsupported}" unavailable for ${s.model ?? 'the active model'}; using runtime default`);
       } else if (!unsupported) this.reportedEffortFallback.delete(s.id);
-      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, network, effort: value ?? undefined };
+      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, network, sandbox, effort: value ?? undefined };
       if (coordinated) {
         // Retain the fully prepared input (including switch/start context), once.
         h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs, wake: startWake }), sessionId);
@@ -1270,7 +1279,7 @@ export class Host {
   }
 
   /** A turn in Claude Code, through the Agent SDK. The harness tools are served in-process. */
-  private async runClaude({ s, me, prompt, home, account, tag, effort, network = this.network(s) }: Turn): Promise<Outcome> {
+  private async runClaude({ s, me, prompt, home, account, tag, effort, sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, ac = new AbortController();
     const ctx: Ctx = { h, staffId: me.id, sessionId, home };
     const server = createSdkMcpServer({
@@ -1428,7 +1437,7 @@ export class Host {
   }
 
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
-  private async runCodex({ s, me, prompt, home, account, tag, effort, network = this.network(s) }: Turn): Promise<Outcome> {
+  private async runCodex({ s, me, prompt, home, account, tag, effort, sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     // Only the four variables the harness MCP child needs (env_vars below); its shells get none of them (T-303).
@@ -1447,10 +1456,10 @@ export class Host {
       // guidance comes in developerInstructions (buildSystemPrompt); don't also load the home's AGENTS.md copy natively (D-106)
       'project_doc_max_bytes=0',
       // the sandbox that confines shell commands to the session's directories; on Windows the variant that needs no administrator setup
-      ...(this.opts.codexSandbox === 'confined' && process.platform === 'win32' ? [`windows.sandbox=${toml(process.env.HARNESS_CODEX_WINDOWS_SANDBOX ?? 'unelevated')}`] : []),
+      ...(sandbox === 'confined' && process.platform === 'win32' ? [`windows.sandbox=${toml(process.env.HARNESS_CODEX_WINDOWS_SANDBOX ?? 'unelevated')}`] : []),
       // network for shell commands (package installs, docs, browsers): the role's setting under the operator ceiling (T-8), the same
       // value turn/start sends, so the launch config never contradicts the turn
-      ...(this.opts.codexSandbox === 'confined' ? [`sandbox_workspace_write.network_access=${network.on}`] : []),
+      ...(sandbox === 'confined' ? [`sandbox_workspace_write.network_access=${network.on}`] : []),
     ] });
     let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false, transient = false, limited: Outcome['limited'];
     let aborted = false, completed = false, succeeded = false, appServerExited = false;
@@ -1509,7 +1518,7 @@ export class Host {
       if (aborted) throw new Error('aborted by host');
       const backendDefault = h.switchState(s).backend_default;
       // Supply the pinned model on resume so Codex reloads its profile defaults instead of restoring prior reasoning settings.
-      const common = { cwd: home, approvalPolicy: 'never', sandbox: this.opts.codexSandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox), model: s.model ?? (backendDefault ? undefined : process.env.HARNESS_CODEX_MODEL) };
+      const common = { cwd: home, approvalPolicy: 'never', sandbox: sandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, sandbox), model: s.model ?? (backendDefault ? undefined : process.env.HARNESS_CODEX_MODEL) };
       type ThreadResult = { thread: { id: string; path?: string | null }; model?: string };
       const openThread = async (method: 'thread/start' | 'thread/resume', params: object) => {
         const result = await srv.request<ThreadResult>(method, params);
@@ -1562,7 +1571,7 @@ export class Host {
       const extra = this.workspace(s).additionalDirectories;
       if (aborted) throw new Error('aborted by host');
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }], effort: effort ?? null,
-        sandboxPolicy: this.opts.codexSandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, network.on) })).turn.id;
+        sandboxPolicy: sandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, network.on) })).turn.id;
       await done;
     } catch (e) {
       error ??= (e as Error).message;

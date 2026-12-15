@@ -208,13 +208,14 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   code_ref_update: 'record', context_delete: 'record', context_set: 'record', conv_conclude: 'record', conv_edit: 'record',
   conv_invite: 'record', conv_open: 'record', conv_post: 'record', decision_answer: 'record', decision_revise: 'record', decision_withdraw: 'record',
   escalate: 'record', expertise_set: 'record', issue_file: 'record', item_add: 'record', item_set: 'record',
-  kb_archive: 'record', kb_write: 'record', link_add: 'record', milestone_set: 'record', position_define: 'record',
+  kb_archive: 'record', kb_write: 'record', link_add: 'record', milestone_set: 'record',
   project_define: 'record', rest_note: 'record', review_submit: 'record', seat_assign: 'record',
   staff_set: 'record', startup_guidance_set: 'record', status_update: 'record', subscribe: 'record',
   unsubscribe: 'record', template_define: 'record', ticket_create: 'record', ticket_note: 'record', ticket_update: 'record',
   // Argument-dependent rules: anything outside the allowed arguments is refused like an unclassified tool.
   inbox: { class: 'record' as const, allow: () => true, note: 'read; mark_read=true writes read flags on the operator own notices' },
   broadcast_notice: { class: 'record' as const, allow: a => a?.delivery === undefined || a.delivery === 'next_turn', note: 'delivery omitted or next_turn only; wake_related_idle and wake_all_idle refused' },
+  position_define: { class: 'record' as const, allow: a => a?.codex_sandbox === undefined, note: 'Codex shell access is configured only on primary Serve' },
   position_delete: { class: 'record' as const, allow: a => !a?.expected_occupants?.length, note: 'vacant roles only; retiring occupants can close a session (T-183), so it is refused' },
   staff_hire: { class: 'record' as const, allow: a => a?.kind === 'human', note: 'humans only; agents are runtime staff' },
   // Not listed, so refused: staff_pause (writes sessions.pause_now on a live session); staff_retire (closes a session, T-236); staff_delete (removes homes and runtime files, T-237); staff_handover (queues a session, T-238); worker_spawn, session_input/switch/effort/handover/end, handover_give, review_request (queue sessions; reads PR heads through gh);
