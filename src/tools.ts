@@ -9,6 +9,7 @@ import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { requestRestart } from './host-control.ts';
+import { requestWorktree, worktreeStatus } from './worktree-requests.ts';
 import { approveLanding, assertLandingRebase, requestLanding, landingStatus } from './landing-queue.ts';
 import { reviewPacketSchema, reviewVerdictSchema, reviewCriteriaSchema } from './reviews.ts';
 import { backfillSessionInstructions } from './home-bootstrap.ts';
@@ -395,6 +396,12 @@ tool('ticket_list', 'List tickets, soonest due and highest priority first. With 
   const me = c.h.staff(c.staffId).handle;
   return c.h.listTickets({ ...a, assignee: a.mine ? me : a.assignee, owner: a.owned ? me : undefined, open_only: !a.include_closed && !a.status });
 });
+tool('worktree_request', 'Ask primary Serve to create this ticket’s Git worktree in a project destination within an existing write grant. Use the returned request number with worktree_status. An exact retry preserves a matching checkout and local changes. On Windows, Confined can edit checkout files, but Git add and commit hit the protected index.lock. Git publication is verified under Full access.', {
+  ticket: id('T-12'), path: z.string().min(1).max(1024).describe('Absolute destination directory'),
+}, (c, a) => requestWorktree(c.h, parseId(a.ticket), c.staffId, c.sessionId, a.path), true);
+tool('worktree_status', 'Read a worktree request. When ready, returns the actual path, topic branch, base ref and pinned base commit.', {
+  request: z.number().int().positive(),
+}, (c, a) => worktreeStatus(c.h, a.request, c.staffId), true);
 tool('ticket_update', 'Change a ticket. Keep `now` current: one line saying where the work is at this moment (it is overwritten, not appended). Moving to "review" or "done" requires every item to be done or struck (only a review check may stay open at "review"; prefer review_request for that). The assignee hands off with status "review" plus a result; the owner (or a manager/human) signs off with "done".', {
   ticket: id('e.g. T-12'), now: z.string().optional().describe('One line: where it is at right now'), status: z.enum(TICKET_STATUSES).optional(),
   result: z.string().optional().describe('Outcome and where the deliverable is (branch, PR, vault item, files)'), title: z.string().optional(),

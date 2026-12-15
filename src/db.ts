@@ -175,6 +175,16 @@ CREATE TABLE IF NOT EXISTS ticket_code_refs (
   updated_by INTEGER NOT NULL REFERENCES staff(id), updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ticket_code_refs_ticket ON ticket_code_refs(ticket_id, id);
+CREATE TABLE IF NOT EXISTS worktree_requests (
+  id INTEGER PRIMARY KEY, company_id TEXT NOT NULL, ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER, requested_path TEXT NOT NULL,
+  path TEXT, repo TEXT, base_ref TEXT, base TEXT, created_at TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','ready','failed')),
+  reused INTEGER NOT NULL DEFAULT 0, error TEXT
+);
+CREATE INDEX IF NOT EXISTS worktree_requests_pending ON worktree_requests(company_id, id) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS worktree_requests_ticket ON worktree_requests(company_id, ticket_id, id);
 -- structured state of a ticket or project: what is in scope, the risks and considerations, checklist entries.
 -- open -> done when addressed; struck when the assessment turned out wrong (kept, crossed out, with the reason).
 CREATE TABLE IF NOT EXISTS items (

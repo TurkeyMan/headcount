@@ -20,6 +20,7 @@ import type { Ctx } from './tools.ts';
 import { enclosingCheckout, prepareSessionHome, workerEnv } from './home-bootstrap.ts';
 import { startupDocuments, StartupGuidanceError } from './startup-documents.ts';
 import { availableRoleWorkdirs, canonicalIfAvailable, sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
+import type { WorktreeQueue } from './worktree-requests.ts';
 import { codexSandbox, codexSandboxNotice, roleCodexSandbox } from './codex-sandbox.ts';
 import { CLAUDE_WEB_TOOLS, effectiveNetwork, networkNotice } from './network.ts';
 import type { NetworkAccess } from './network.ts';
@@ -75,6 +76,7 @@ export type HostOptions = {
   maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number;
   idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
   onRestart?: () => void; restartAllowed?: () => boolean; landingTick?: () => void; coordinated?: CoordinatedProviderEntry;
+  worktreeQueue?: WorktreeQueue;
   /** Turns another host in this process holds against the same maxConcurrent (one Serve-wide cap). */
   otherLoad?: () => number;
   /** false: this host never probes accounts. */
@@ -230,7 +232,8 @@ export class Host {
   h: Harness;
   private running = new Map<number, Live>();
   private timer?: ReturnType<typeof setInterval>;
-  private opts: Required<Omit<HostOptions, 'onRestart' | 'coordinated' | 'backends' | 'otherLoad'>> & Pick<HostOptions, 'onRestart' | 'coordinated' | 'otherLoad'>;
+  private opts: Required<Omit<HostOptions, 'onRestart' | 'coordinated' | 'backends' | 'otherLoad' | 'worktreeQueue'>>
+    & Pick<HostOptions, 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue'>;
   private backends: WorkerBackends;
   private optionSources: Record<keyof HostValues, string>;
   private usageDue = 0;
@@ -290,11 +293,13 @@ export class Host {
 
   private marker(clean: boolean) {
     mkdirSync(this.h.context.home, { recursive: true });
-    writeFileSync(this.h.context.hostAlivePath, JSON.stringify({ pid: process.pid, at: now(), running: this.running.size, clean, restartable: !!this.opts.onRestart }));
+    writeFileSync(this.h.context.hostAlivePath, JSON.stringify({ pid: process.pid, at: now(), running: this.running.size, clean, restartable: !!this.opts.onRestart,
+      worktreeProjects: this.opts.worktreeQueue?.projects() }));
   }
 
   constructor(h: Harness, opts: HostOptions = {}) {
     if (opts.coordinated && opts.landingTick !== undefined) throw new HarnessError('Coordinated landing adapter is not qualified');
+    if (opts.coordinated && opts.worktreeQueue) throw new HarnessError('Worktree requests require primary Serve');
     this.h = h;
     if (opts.coordinated) installProviderEntry(h, opts.coordinated);
     else if (hasProviderEntry(h) || isProviderHome(h)) throw Error('Bound Harness requires its coordinated Host; no legacy fallback');
@@ -423,6 +428,14 @@ export class Host {
       }
     }
     if (!this.opts.coordinated) this.opts.landingTick();
+    try {
+      this.opts.worktreeQueue?.tick((session, staff) => {
+        const shared = [...this.opts.sharedWorkdirs, ...this.h.grantedDirs(staff)];
+        if (session === null) return shared;
+        const s = this.h.session(session);
+        return s.home_dir ? [s.home_dir, ...shared, ...availableRoleWorkdirs(this.h.sessionRoleWorkdirs(s))] : [];
+      });
+    } catch (error) { this.opts.log('[host] worktree request failed: ' + (error as Error).message); }
     // a heartbeat, so the web UI can tell people whether anything is actually running the agents
     if (Date.now() - this.beatAt > 4000) { this.beatAt = Date.now(); try { this.marker(false); } catch { /* not fatal */ } }
     // T-238: finish live handovers whose brief has reached its target, before this tick delivers what they pass on

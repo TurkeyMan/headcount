@@ -6,7 +6,9 @@ import { HarnessError } from './harness.ts';
 import type { Harness } from './harness.ts';
 
 export const restartFile = DEFAULT_COMPANY.hostRestartPath;
-export function hostState(context: CompanyContext = DEFAULT_COMPANY): { pid: number; at: string; clean?: boolean; restartable?: boolean } | null {
+export function hostState(context: CompanyContext = DEFAULT_COMPANY): {
+  pid: number; at: string; clean?: boolean; restartable?: boolean; worktreeProjects?: string[];
+} | null {
   try {
     const s = JSON.parse(readFileSync(context.hostAlivePath, 'utf8'));
     return !s.clean && Date.now() - Date.parse(s.at) < 15_000 ? s : null;
