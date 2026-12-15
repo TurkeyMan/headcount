@@ -217,7 +217,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   broadcast_notice: { class: 'record' as const, allow: a => a?.delivery === undefined || a.delivery === 'next_turn', note: 'delivery omitted or next_turn only; wake_related_idle and wake_all_idle refused' },
   position_delete: { class: 'record' as const, allow: a => !a?.expected_occupants?.length, note: 'vacant roles only; retiring occupants can close a session (T-183), so it is refused' },
   staff_hire: { class: 'record' as const, allow: a => a?.kind === 'human', note: 'humans only; agents are runtime staff' },
-  // Not listed, so refused: staff_pause (writes sessions.pause_now on a live session); staff_retire (closes a session, T-236); staff_delete (removes homes and runtime files, T-237); staff_handover (queues a session, T-238); worker_spawn, session_input/switch/handover/end, handover_give, review_request (queue sessions; reads PR heads through gh);
+  // Not listed, so refused: staff_pause (writes sessions.pause_now on a live session); staff_retire (closes a session, T-236); staff_delete (removes homes and runtime files, T-237); staff_handover (queues a session, T-238); worker_spawn, session_input/switch/effort/handover/end, handover_give, review_request (queue sessions; reads PR heads through gh);
   // review_rebase (reads PR heads through the host gh identity; T-219 secondaries have no runtime for GitHub actions);
   // pr_policy_set (T-247 rebase nudge limit; only a company's own host acts on it, so secondaries have nothing to configure);
   // host_restart; account_define/delete (provider config); land_* (Headcount host git); startup_homes_backfill,

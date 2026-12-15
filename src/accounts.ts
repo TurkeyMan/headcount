@@ -14,7 +14,7 @@ import { hasProviderEntry, isProviderHome, enterProviderProbe } from './provider
 export type UsageWindow = { key?: string; duration_ms?: number; label: string; used_pct: number | null; resets_at: string | null };
 export type AccountUsage = {
   ok: boolean; checked_at: string; identity?: string; plan?: string; windows: UsageWindow[];
-  models: { id: string; name?: string; default?: boolean }[]; model_first_seen?: Record<string, string | null>; default_model?: string; note?: string; error?: string;
+  models: { id: string; name?: string; default?: boolean; effort_levels?: string[]; default_effort?: string }[]; model_first_seen?: Record<string, string | null>; default_model?: string; note?: string; error?: string;
 };
 
 /** The environment a session of this account runs with. Secrets are read from the host's own environment, never stored. */
@@ -89,7 +89,10 @@ export class CodexServer {
 const iso = (seconds: number | null | undefined) => seconds ? new Date(seconds * 1000).toISOString() : null;
 const spanLabel = (mins: number | null | undefined) => !mins ? 'Limit' : mins === 300 ? '5-hour' : mins === 10080 ? 'Weekly' : mins % 1440 === 0 ? `${mins / 1440}-day` : `${Math.round(mins / 60)}-hour`;
 
-type CodexModel = { id?: string; model?: string; displayName?: string; isDefault?: boolean; hidden?: boolean };
+type CodexModel = {
+  id?: string; model?: string; displayName?: string; isDefault?: boolean; hidden?: boolean;
+  supportedReasoningEfforts?: { reasoningEffort: string }[]; defaultReasoningEffort?: string;
+};
 
 async function codexPickerModels(srv: CodexServer) {
   const models: CodexModel[] = [];
@@ -122,7 +125,8 @@ async function probeCodex(h: Harness, a: Account): Promise<AccountUsage> {
       if (l.credits?.hasCredits) notes.push(l.credits.unlimited ? 'unlimited credits' : `credits ${l.credits.balance}`);
     }
     return { ok: true, checked_at: now(), identity: acct.email ?? acct.type, plan: acct.planType ?? acct.type, windows,
-      models: models.flatMap(m => { const id = m.id ?? m.model; return id ? [{ id, name: m.displayName, default: !!m.isDefault }] : []; }),
+      models: models.flatMap(m => { const id = m.id ?? m.model; return id ? [{ id, name: m.displayName, default: !!m.isDefault,
+        effort_levels: m.supportedReasoningEfforts?.map(option => option.reasoningEffort), default_effort: m.defaultReasoningEffort }] : []; }),
       default_model: models.find(m => m.isDefault)?.id ?? models.find(m => m.isDefault)?.model, note: notes.join('; ') || undefined };
   } finally { srv.kill(); }
 }
@@ -149,7 +153,8 @@ async function probeClaude(h: Harness, a: Account): Promise<AccountUsage> {
       if (rl.extra_usage?.is_enabled) add('Extra usage', rl.extra_usage, 'extra_usage');
     }
     return { ok: true, checked_at: now(), identity: info?.email ?? info?.organization ?? undefined, plan: u.subscription_type ?? info?.subscriptionType ?? (info?.apiKeySource ? 'API key' : undefined), windows,
-      models: (models ?? []).filter(m => m.value !== 'default').map(m => ({ id: m.resolvedModel || m.value, name: m.displayName })).filter((m, i, all) => all.findIndex(x => x.id === m.id) === i),
+      models: (models ?? []).filter(m => m.value !== 'default').map(m => ({ id: m.resolvedModel || m.value, name: m.displayName,
+        effort_levels: m.supportsEffort === false ? undefined : m.supportedEffortLevels })).filter((m, i, all) => all.findIndex(x => x.id === m.id) === i),
       default_model: (d => d?.resolvedModel || d?.description?.replace(/\s*[·•|].*$/, '').trim() || undefined)((models ?? []).find(m => m.value === 'default')),
       note: u.rate_limits_available ? undefined : 'Plan limits do not apply to this account (API key or third-party provider)' };
   } finally { release(); ac.abort(); }

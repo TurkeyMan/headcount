@@ -31,7 +31,7 @@ export type Position = {
   deleted_at: string | null; project_id: number | null;
   network?: number | null;   // T-8: NULL inherits (on), 0 off, 1 on
 };
-type WorkerModelPair = { account_id: number; account: string; model: string };
+type WorkerModelPair = { account_id: number; account: string; model: string; effort?: string | null };
 type RoleWorkdir = { id: number; path: string };
 export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null; disabled_at?: string | null; disabled_reason?: string | null };
 /** An undelivered notice as the host sees it (peekNotices / takeNotices). */
@@ -42,6 +42,7 @@ export const modelFits = (provider: string, model: string | null | undefined) =>
 export type Staff = {
   id: number; handle: string; name: string; name_custom: number; kind: 'agent' | 'human';
   manager_id: number | null; status: 'active' | 'paused' | 'retired'; persona: string | null; model: string | null; account_id: number | null;
+  effort?: string | null;
   broadcast_wake: number;
   admin_retired_at: string | null;
   deleted_at: string | null;
@@ -57,6 +58,7 @@ export type Session = {
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
   usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
+  effort?: string | null;
   first_prompt_state?: 0 | 1 | 2;
   role_workdir_ids?: string;
   network_told?: string | null;
@@ -64,9 +66,9 @@ export type Session = {
 /** T-7: a session's pending model/account change or handover, and its lineage. Stored as sessions.switch_json. */
 export type SwitchState = {
   backend_default?: true;                                                             // defer model selection to the pinned account's backend
-  pending?: { model?: string | null; account_id?: number; by: number; at: string };   // applied by the host at the start of the next turn
+  pending?: { model?: string | null; account_id?: number; effort?: string | null; by: number; at: string };   // applied by the host at the start of the next turn
   seed?: { from_nid: string; mode: 'raw' | 'translated' };                           // Codex: seed the new thread from this recorded segment
-  handover?: { model?: string | null; account_id?: number; by: number; note?: string; failure?: string }; // a rejected target needs a fresh request
+  handover?: { model?: string | null; account_id?: number; effort?: string | null; by: number; note?: string; failure?: string }; // a rejected target needs a fresh request
   live_handover?: LiveHandover;                                                       // T-238: handing work over to another, live agent
   from_session?: number;                                                              // this session took over from that one
   to_session?: number;                                                                // this session handed over to that one
@@ -350,7 +352,7 @@ export class Harness {
   definePosition(p: {
     slug: string; title?: string; description?: string; role_prompt?: string; reports_to?: string;
     kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[]; worker_models?: string[];
-    worker_model_pairs?: Pick<WorkerModelPair, 'account_id' | 'model'>[];
+    worker_model_pairs?: Omit<WorkerModelPair, 'account'>[];
     network?: boolean | null;   // T-8: null returns the role to the default (on)
     project?: string;   // T-2: slug of the role's project; "" makes it company-wide; omitted leaves it unchanged
   }): Position {
@@ -442,7 +444,7 @@ export class Harness {
       || models.find(model => model.default)?.id || null;
   }
 
-  private validateWorkerModelPairs(input: Pick<WorkerModelPair, 'account_id' | 'model'>[], previous: WorkerModelPair[]): WorkerModelPair[] {
+  private validateWorkerModelPairs(input: Omit<WorkerModelPair, 'account'>[], previous: WorkerModelPair[]): WorkerModelPair[] {
     if (!Array.isArray(input) || input.length > Math.max(50, previous.length)) fail('worker_model_pairs must contain up to 50 account/model pairs');
     const pairs: WorkerModelPair[] = [];
     for (const pair of input) {
@@ -454,14 +456,20 @@ export class Harness {
       if (pairs.some(p => p.account_id === account_id && p.model === model)) continue;
       const saved = previous.find(p => p.account_id === account_id && p.model === model);
       if (saved) {
-        pairs.push(saved); // Keep existing choices editable if a catalogue changes or an account is deleted.
+        // Preserve effort when old callers omit it and keep unlisted pairs editable.
+        if (pair.effort != null && pair.effort !== saved.effort) {
+          const account = this.account(account_id);
+          this.checkEffort(account, model || this.roleAccountDefault(account), pair.effort);
+        }
+        pairs.push(pair.effort === undefined ? saved : { ...saved, effort: pair.effort });
       } else {
         if (!model.trim()) fail('A new account/model pair needs a model ID');
         const account = this.enabledAccount(account_id);
         if (!modelFits(account.provider, model) || !this.accountView(account).usage?.models?.some(m => m.id === model)) {
           fail(`Model ${model} is not listed for account ${account.name}`);
         }
-        pairs.push({ account_id, account: account.name, model });
+        this.checkEffort(account, model, pair.effort);
+        pairs.push({ account_id, account: account.name, model, ...(pair.effort != null ? { effort: pair.effort } : {}) });
       }
     }
     return pairs;
@@ -662,7 +670,7 @@ export class Harness {
   }
 
   /** Per-person overrides of the position's model and account, plus name/persona. Empty string clears an override. */
-  setStaff(handle: string, patch: { model?: string; account?: string; persona?: string; name?: string; expertise?: string[] }): Staff {
+  setStaff(handle: string, patch: { model?: string; account?: string; effort?: string | null; persona?: string; name?: string; expertise?: string[] }): Staff {
     // T-234: the enabled-account check and the write share one BEGIN IMMEDIATE transaction, serialized with
     // setAccountDisabled, so a concurrent disable either sees this reference and refuses, or wins and this refuses.
     return this.db.tx(() => {
@@ -671,8 +679,16 @@ export class Harness {
       if (patch.name !== undefined && (!name || name.length > 120 || /[\u0000-\u001f\u007f-\u009f]/u.test(patch.name)))
         throw new HarnessError('Name must be 1–120 characters with no control characters.');
       if (patch.expertise) this.setTags('staff', s.id, patch.expertise);
-      this.db.run('UPDATE staff SET model=?, account_id=?, persona=?, name=?, name_custom=? WHERE id=?',
-        patch.model === undefined ? s.model : patch.model || null, patch.account === undefined ? s.account_id : patch.account ? this.enabledAccount(patch.account).id : null,
+      const model = patch.model === undefined ? s.model : patch.model || null;
+      const account_id = patch.account === undefined ? s.account_id : patch.account ? this.enabledAccount(patch.account).id : null;
+      const changedPair = model !== s.model || account_id !== s.account_id;
+      const effort = patch.effort !== undefined ? patch.effort : changedPair ? null : s.effort ?? null;
+      if (effort && (effort !== s.effort || changedPair)) {
+        const rt = this.runtimeFor({ ...s, model, account_id });
+        this.checkEffort(rt.account ?? this.defaultAccount() ?? null, rt.model, effort, rt.provider);
+      }
+      this.db.run('UPDATE staff SET model=?, account_id=?, effort=?, persona=?, name=?, name_custom=? WHERE id=?',
+        model, account_id, effort,
         patch.persona === undefined ? s.persona : patch.persona || null, name, patch.name === undefined ? s.name_custom : 1, s.id);
       return this.staff(s.id);
     });
@@ -705,6 +721,57 @@ export class Harness {
       model: personModel ?? roleModel ?? hostModel ?? accountDefault ?? null,
       model_source: personModel ? 'set on this person' : roleModel ? `from the ${pos!.title} role` : hostModel ? 'set for the whole host' : `${account?.name ?? 'the account'}'s own default`,
     };
+  }
+
+  /** A provider default can still be named by the account catalogue. Never guess its capabilities. */
+  private effortModel(account: Account | null, model: string | null, runtime = account?.provider ?? 'claude', backendDefault = false) {
+    const usage = account ? this.accountView(account).usage : null;
+    const hostModel = runtime === 'codex' ? process.env.HARNESS_CODEX_MODEL : process.env.HARNESS_MODEL;
+    const id = model ?? (backendDefault ? undefined : hostModel) ?? usage?.default_model ?? usage?.models?.find(m => m.default)?.id;
+    return { id, entry: usage?.models?.find(m => m.id === id) };
+  }
+
+  private checkEffort(account: Account | null, model: string | null, effort: string | null | undefined, runtime = account?.provider ?? 'claude', backendDefault = false) {
+    if (effort == null) return;
+    const { id, entry } = this.effortModel(account, model, runtime, backendDefault);
+    if (!entry?.effort_levels?.includes(effort)) {
+      fail(`Effort "${effort}" is not reported for ${id ?? 'the current model'}${account ? ' on ' + account.name : ''}.`);
+    }
+  }
+
+  sessionEffort(s: Session) {
+    const person = this.staff(s.staff_id);
+    const execution = this.sourceExecution(s);
+    const account = execution.account_id ? this.account(execution.account_id) : null;
+    const position = s.position_id ? this.position(s.position_id) : this.seatsOf(s.staff_id)[0];
+    const { id, entry } = this.effortModel(account, execution.model, execution.runtime, this.switchState(s).backend_default);
+    const role = this.workerModelPairs(position).find(pair => pair.account_id === account?.id
+      && (pair.model || (account && this.roleAccountDefault(account))) === id);
+    const requested = s.effort ?? person.effort ?? role?.effort ?? null;
+    const levels = entry?.effort_levels ?? [];
+    const value = requested && levels.includes(requested) ? requested : null;
+    return {
+      value, levels, default_effort: entry?.default_effort ?? null, override: s.effort ?? null,
+      source: value === null ? 'runtime' : s.effort != null ? 'session' : person.effort != null ? 'person' : 'role',
+      unsupported: value === null ? requested : null,
+    };
+  }
+
+  setSessionEffort(by: number, ref: string | number, effort: string | null, expected?: { model: string | null; account: string | null }) {
+    return this.db.tx(() => {
+      const s = this.sessionRef(ref);
+      this.mayDirect(by, s);
+      if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can change effort.`);
+      if (this.switchState(s).pending) fail(`S-${s.id} already has a pending model swap. Set effort on the new model after the swap applies.`);
+      const { runtime, model, account_id } = this.sourceExecution(s);
+      const account = account_id ? this.account(account_id) : null;
+      if (expected && (expected.model !== s.model || expected.account !== (s.account_id ? account?.name ?? null : null))) {
+        fail(`S-${s.id} changed model or account. Refresh its details and retry.`);
+      }
+      this.checkEffort(account, model, effort, runtime, this.switchState(s).backend_default);
+      this.db.run('UPDATE sessions SET effort=? WHERE id=?', effort, s.id);
+      return this.sessionEffort(this.session(s.id));
+    });
   }
 
   // ───────────────────────────── decisions asked of someone ─────────────────────────────
@@ -2647,7 +2714,7 @@ export class Harness {
 
   /** Queue a prompt for an agent: continues their live session if there is one, else starts a new one. */
   /** conversations: those whose notices are in this prompt, so the turn that answers it is charged to them (T-41). */
-  queuePrompt(staffId: number, prompt: string, opts: { ticket_id?: number; position?: string; conversations?: number[] } = {}): number {
+  queuePrompt(staffId: number, prompt: string, opts: { ticket_id?: number; position?: string; conversations?: number[]; effort?: string | null } = {}): number {
     return this.db.tx(() => {
       const s = this.staff(staffId);
       if (s.kind !== 'agent') fail(`@${s.handle} is a human; message them in a conversation instead.`);
@@ -2672,6 +2739,12 @@ export class Harness {
         this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, c.account.provider, id);
         if (c.model === null) this.setSwitchState(id, { backend_default: true });
         this.emitSelected(id, staffId, selection);
+      }
+      if (opts.effort != null) {
+        const queued = this.session(id), execution = this.sourceExecution(queued);
+        const account = execution.account_id ? this.account(execution.account_id) : null;
+        this.checkEffort(account, execution.model, opts.effort, execution.runtime, this.switchState(queued).backend_default);
+        this.db.run('UPDATE sessions SET effort=? WHERE id=?', opts.effort, id);
       }
       return id;
     });
@@ -2833,15 +2906,16 @@ export class Harness {
    * model; across runtimes its visible history is translated (reasoning stays behind). The new model reads the whole context
    * uncached on its first turn: that is the price of fidelity. For a cheap fresh start use session_handover.
    */
-  requestSwitch(by: number, ref: string | number, opts: { model?: string; account?: string }): string {
+  requestSwitch(by: number, ref: string | number, opts: { model?: string; account?: string; effort?: string | null }): string {
     const s = this.sessionRef(ref);
     this.mayDirect(by, s);
     if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can switch.`);
     if (opts.model === undefined && !opts.account) fail('Name a model, an account, or both.');
     const t = this.target(opts.model, opts.account);
-    this.resolveSessionTarget(s, t);
+    const target = this.resolveSessionTarget(s, t);
+    this.checkEffort(target.account, target.model, opts.effort, target.runtime, t.model === null);
     const st = this.switchState(s);
-    st.pending = { ...(t.model !== undefined ? { model: t.model } : {}), ...(t.account_id ? { account_id: t.account_id } : {}), by, at: now() };
+    st.pending = { model: t.model, account_id: t.account_id, effort: opts.effort ?? null, by, at: now() };
     this.setSwitchState(s.id, st);
     const who = this.staff(s.staff_id), me = this.staff(by);
     this.emit({ type: 'session.switch_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
@@ -2854,14 +2928,15 @@ export class Harness {
    * asked to write the brief and give it with handover_give; the new session starts on the target model with that brief and can
    * read the old session's record for detail.
    */
-  requestHandover(by: number, ref: string | number, opts: { model?: string; account?: string; note?: string }): string {
+  requestHandover(by: number, ref: string | number, opts: { model?: string; account?: string; effort?: string | null; note?: string }): string {
     const s = this.sessionRef(ref);
     this.mayDirect(by, s);
     if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can hand over.`);
     const t = this.target(opts.model, opts.account), me = this.staff(by), who = this.staff(s.staff_id);
-    this.resolveSessionTarget(s, t);
+    const target = this.resolveSessionTarget(s, t);
+    this.checkEffort(target.account, target.model, opts.effort, target.runtime, t.model === null);
     const st = this.switchState(s);
-    st.handover = { ...(t.model !== undefined ? { model: t.model } : {}), ...(t.account_id ? { account_id: t.account_id } : {}), by, ...(opts.note ? { note: opts.note } : {}) };
+    st.handover = { model: t.model, account_id: t.account_id, effort: opts.effort ?? null, by, note: opts.note };
     this.setSwitchState(s.id, st);
     if (who.id !== by) this.queuePrompt(who.id, `[Handover requested by @${me.handle}] Hand your work over to a fresh session of yourself on ${t.described}. ${opts.note ? `Note: ${opts.note}\n` : ''}${HANDOVER_ASK}`);
     this.emit({ type: 'session.handover_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
@@ -2910,7 +2985,7 @@ export class Harness {
           summary: `S-${s.id} (@${me.handle}) could not hand over: ${reason} Request a fresh compatible target; the source and waiting work remain.` });
         return { error: rejected(reason) };
       }
-      const next: SwitchState = { from_session: s.id, backend_default: reselected ? (execution.model === null ? true : undefined) : st.backend_default, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), by: ho.by, at: now() } } : {}) };
+      const next: SwitchState = { from_session: s.id, backend_default: reselected ? (execution.model === null ? true : undefined) : st.backend_default, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), effort: ho.effort ?? null, by: ho.by, at: now() } } : {}) };
       const prompt = this.startupGuidance() ? renderEntry('handover', {
         'task.previousSession': `S-${s.id}`, 'task.brief': brief.trim(),
         'task.waitinginput': s.prompt ? `\n\n## Pending input\n\n${s.prompt}` : '',
@@ -2918,8 +2993,8 @@ export class Harness {
       // A fresh native session inherits the source's fixed execution settings, not today's staff/role defaults.
       // An already prepared first prompt still waiting in the source queue travels as literal text.
       const carriedFirstPrompt = s.status !== 'running' && s.first_prompt_state === 1 && !!s.prompt;
-      const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,first_prompt_state,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, carriedFirstPrompt ? 1 : 0,
+      const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,effort,first_prompt_state,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, ho ? ho.effort ?? null : reselected ? null : s.effort ?? null, carriedFirstPrompt ? 1 : 0,
         this.snapshotRoleWorkdirs(s.position_id), now(), now());
       if (reselected?.choice) this.emitSelected(to, me.id, reselected);
       this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
@@ -3203,7 +3278,7 @@ export class Harness {
   }
 
   /** Create a temporary worker in a worker-pool position, hand it a ticket and/or brief, and queue its session. */
-  spawnWorker(p: { by: number; position: string; ticket_id?: number; brief?: string; model?: string; account?: string }) {
+  spawnWorker(p: { by: number; position: string; ticket_id?: number; brief?: string; model?: string; account?: string; effort?: string | null }) {
     return this.db.tx(() => {
       const boss = this.staff(p.by), pos = this.position(p.position);
       // Managers may spawn for anything; an epic lead (owner or assignee of an epic) only for that epic's sub-tickets (T-47).
@@ -3235,7 +3310,7 @@ export class Harness {
         prompt = renderEntry('brief', { 'task.brief': prompt });
       }
       if (!prompt) fail('Give the worker a ticket_id, a brief, or both');
-      const sessionId = this.queuePrompt(worker.id, prompt, { ticket_id: p.ticket_id });
+      const sessionId = this.queuePrompt(worker.id, prompt, { ticket_id: p.ticket_id, effort: p.effort });
       const selected = this.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, sessionId);
       return { worker: '@' + worker.handle, session: `S-${sessionId}`, ticket: p.ticket_id ? `T-${p.ticket_id}` : null,
         ...(selected ? { selection: JSON.parse(selected.payload) } : {}) };

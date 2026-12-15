@@ -263,7 +263,8 @@ const html = readFileSync(new URL('../src/web/index.html', import.meta.url), 'ut
 const js = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/)![1];
 new Function(js.replace(/^import .*$/gm, ''));
 // Execute the actual picker function with small DOM stand-ins to verify preview text/state.
-const pickerSource = js.slice(js.indexOf('async function runtimePicker('), js.indexOf('// ── accounts ──', js.indexOf('async function runtimePicker(')));
+const effortSource = js.slice(js.indexOf('const CLAUDE_EFFORT_HINT'), js.indexOf('function liveEffortControl('));
+const pickerSource = effortSource + js.slice(js.indexOf('async function runtimePicker('), js.indexOf('// ── accounts ──', js.indexOf('async function runtimePicker(')));
 function node(tag: string, attrs: any = {}, ...children: any[]): any {
   const n: any = { tag, ...attrs, children: children.flat(), listeners: {}, value: attrs.value ?? '',
     addEventListener(k: string, fn: any) { this.listeners[k] = fn; },
@@ -298,10 +299,12 @@ fixed.setConfiguration([], fallback); assert.match(fixed.says.textContent, /Will
 console.log('PASS actual picker automatic, model-only, explicit-account and unchanged fixed preview states');
 
 const editorSource = js.slice(js.indexOf('function roleRuntimeEditor('), js.indexOf('async function viewRoles('));
-const editor = new Function('el', editorSource + '; return roleRuntimeEditor;')(node);
+const editor = new Function('el', effortSource + editorSource + '; return roleRuntimeEditor;')(node);
 const { element, settings } = editor({ role_model_choices: { pairs: [{ account_id: c.id, account: 'c', model: opus }], models: [model] } },
   [verify.accountView(verify.account('a')), verify.accountView(verify.account('b')), verify.accountView(verify.account('c'))]);
-const [box, remove] = element.children[1].children, [chooser, add] = element.children[2].children;
+const box = element.children[1], [chooser, add] = element.children[2].children;
+const roleEntries = (list: any) => list.children.map((row: any) => row.children[0].children[0]);
+const removeRoleEntry = (list: any, index: number) => list.children[index].children.at(-1).listeners.click();
 function modelPicker(panel: any, label: string) {
   return findNode(panel, n => n.tag === 'select' && n.options.some((option: any) => option.children[0] === label));
 }
@@ -311,14 +314,13 @@ function addModel(panel: any, button: any, label: string) {
   picker.listeners.change();
   button.listeners.click();
 }
-assert.deepEqual(box.options.map((option: any) => option.children[0]), [`c - ${opus}`, `Any compatible account - ${model}`]);
-assert.equal(remove.disabled, true);
+assert.deepEqual(roleEntries(box), [`c - ${opus}`, `Any compatible account - ${model}`]);
 assert.equal(modelPicker(chooser, `b - ${model}`), undefined);
-box.selectedIndex = 1; box.listeners.change(); remove.listeners.click();
+removeRoleEntry(box, 1);
 addModel(chooser, add, `b - ${model}`);
 assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [{ account_id: c.id, model: opus }, pair], account: '', model: '' });
 assert.equal(modelPicker(chooser, `b - ${model}`), undefined);
-remove.listeners.click();
+removeRoleEntry(box, 1);
 assert.deepEqual(settings(), { worker_models: [], worker_model_pairs: [{ account_id: c.id, model: opus }], account: '', model: '' });
 console.log('PASS one Roles list, add/remove, deduplication and editable legacy choices');
 
@@ -348,18 +350,14 @@ function findNode(root: any, matches: (candidate: any) => boolean): any {
   }
 }
 function currentForm() {
-  const editorRoot = findNode(main, n => n.children?.[0]?.for === 'role-model-list');
-  const [list, minus] = editorRoot.children[1].children;
+  const editorRoot = findNode(main, n => n.children?.[1]?.id === 'role-model-list');
+  const list = editorRoot.children[1];
   const [picker, plus] = editorRoot.children[2].children;
   const save = findNode(main, n => n.tag === 'button' && n.children[0] === 'Save');
   return {
-    entries: () => list.options.map((option: any) => option.children[0]),
+    entries: () => roleEntries(list),
     add: (label: string) => addModel(picker, plus, label),
-    removeFirst() {
-      list.selectedIndex = 0;
-      list.listeners.change();
-      minus.listeners.click();
-    },
+    removeFirst: () => removeRoleEntry(list, 0),
     save: () => save.onclick(),
   };
 }

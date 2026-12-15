@@ -24,6 +24,7 @@ export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: stri
 export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean; strict?: boolean };
 
 const id = (what: string) => z.union([z.string(), z.number()]).describe(what);
+const modelEffort = z.string().min(1).max(40).nullable().describe('A reasoning effort reported for the chosen account/model, or null to inherit effort.');
 const tags = z.array(z.string()).optional().describe('Relevance tags, lowercase (shared vocabulary across KB, conversations, tickets; see tags_list)');
 const handles = (what: string) => z.array(z.string()).describe(what);
 const defs: ToolDef[] = [];
@@ -193,7 +194,7 @@ tool('position_define', 'Create or update a position (role). Requires management
   slug: z.string(), title: z.string().optional(), description: z.string().optional().describe('What the role is responsible for'),
   role_prompt: z.string().optional().describe('Standing instructions given to any agent occupying this position'),
   worker_models: z.array(z.string()).max(50).optional().describe('Legacy model IDs eligible on any compatible account. Prefer exact account/model pairs.'),
-  worker_model_pairs: z.array(z.object({ account_id: z.number().int().positive(), model: z.string().max(200) })).optional()
+  worker_model_pairs: z.array(z.object({ account_id: z.number().int().positive(), model: z.string().max(200), effort: modelEffort.optional() })).optional()
     .describe('Exact account/model pairs eligible for new role sessions. Use the account ID and a model listed by account_list. With no role choices, each available account contributes its default model.'),
   reports_to: z.string().optional().describe('Slug of the position this one reports to'), kind: z.enum(['standing', 'worker']).optional(),
   model: z.string().optional().describe('Legacy role model entry. Prefer an exact account/model pair. "" clears it.'),
@@ -223,8 +224,8 @@ tool('seat_assign', 'Seat an existing staff member in a position, or end their s
   return `@${s.handle} seated in ${a.position}${a.until ? ` until ${a.until}` : ''}`;
 });
 
-tool('staff_set', 'Change a staff member\'s own settings: model and account (overriding their position\'s defaults; "" clears the override), persona, or name. Name changes display immediately; runtime settings apply from the next session. Explicit names are trimmed, must be 1–120 characters and contain no control characters; omit name to keep it. Handles never change. Requires management rights.', {
-  handle: z.string(), model: z.string().optional(), account: z.string().optional(), persona: z.string().optional(), name: z.string().optional(),
+tool('staff_set', 'Change a staff member\'s own settings: model and account (overriding their position\'s defaults; "" clears the override), persona, or name. Model and account apply from the next session. Effort applies from the next turn when the live session inherits it. Explicit names are trimmed, must be 1–120 characters and contain no control characters; omit name to keep it. Handles never change. Requires management rights.', {
+  handle: z.string(), model: z.string().optional(), account: z.string().optional(), effort: modelEffort.optional(), persona: z.string().optional(), name: z.string().optional(),
   expertise: z.array(z.string()).optional().describe('Topics this person holds context on'),
 }, (c, a) => { requireManager(c); return c.h.describeStaff(c.h.setStaff(a.handle, a)); });
 tool('staff_pause', 'Pause or resume an agent. Paused, nothing of theirs runs: no session starts, notices to them wait unread, and their session is kept to carry on when resumed. By default a turn in progress finishes first; now=true stops it at once (it may be cut off mid-tool, so prefer the default). Their manager gets a quiet notice. For humans and the agent\'s own managers.', {
@@ -238,7 +239,8 @@ tool('staff_delete', 'Delete a worker and their records for good (D-118), in one
 }, (c, a) => c.h.deleteWorker(c.staffId, a.handle));
 tool('account_list', 'The accounts agent sessions can run under, each with its provider (claude or codex), the models it offers and its current usage limits. An account is a named sign-in; secrets are never stored or shown.', {},
   c => c.h.accounts().map(a => { const v = c.h.accountView(a); return { id: v.id, name: v.name, provider: v.provider, kind: v.kind, note: v.note, ...(v.disabled ? { disabled: true, disabled_at: v.disabled_at, disabled_reason: v.disabled_reason } : {}), default_model: v.default_model || v.usage?.default_model || null, signed_in: v.usage?.ok ?? null,
-    limits: v.usage?.windows.map(w => `${w.label} ${w.used_pct ?? '?'}% used`) ?? [], models: v.usage?.models.map(m => m.id) ?? [] }; }));
+    limits: v.usage?.windows.map(w => `${w.label} ${w.used_pct ?? '?'}% used`) ?? [], models: v.usage?.models.map(m => m.id) ?? [],
+    model_effort: Object.fromEntries((v.usage?.models ?? []).filter(m => m.effort_levels?.length).map(m => [m.id, m.effort_levels])) }; }));
 tool('account_define', 'Register or update an account. provider "claude" or "codex" decides which agent runtime its sessions use. kind "default": the sign-in this machine already has for that provider. kind "config_dir": a separate profile directory (left empty, the harness creates one) that a person signs in to once. kind "api_key_env" (claude only): value is the NAME of an environment variable, set where the host runs, that holds an API key. Never put a key itself here. Requires management rights.', {
   name: z.string(), provider: z.enum(['claude', 'codex']).optional(), kind: z.enum(['default', 'config_dir', 'api_key_env']).optional(), value: z.string().optional(), note: z.string().optional(),
   default_model: z.string().max(200).optional().describe('The model to offer when a role has no configured pairs. Leave blank to use the provider default.'),
@@ -457,7 +459,8 @@ tool('worker_spawn', 'Spawn a temporary worker agent from a worker-pool position
   brief: z.string().optional().describe('Additional context for the ticket, or the task if there is no ticket'),
   model: z.string().optional().describe('Model for this worker, overriding the pool default (e.g. a stronger model for a hard ticket)'),
   account: z.string().optional().describe('Account for this worker (see account_list), overriding the pool default. The account decides the runtime, so pick a model that account offers'),
-}, (c, a) => c.h.spawnWorker({ by: c.staffId, position: a.position, ticket_id: a.ticket ? parseId(a.ticket) : undefined, brief: a.brief, model: a.model, account: a.account }));
+  effort: modelEffort.optional(),
+}, (c, a) => c.h.spawnWorker({ by: c.staffId, position: a.position, ticket_id: a.ticket ? parseId(a.ticket) : undefined, brief: a.brief, model: a.model, account: a.account, effort: a.effort }));
 tool('ask_decision', 'Ask one person for a decision you need before you can go on. Use this, not a chat message, whenever you are stopped on a choice that is theirs to make: it shows them a card and marks you as waiting on them. The reader has not seen your session and may not know what you are doing, so the card must stand on its own: what you are working on, why the decision is theirs and not yours, the context they need to decide well, the question, the options. If you are asking, the choice is not trivial, so give real substance in the context: facts, constraints and the trade-off, not a restatement of the question. Do not ask for decisions that are within your own remit. The answer arrives as a notice. For an open-ended problem or something that needs discussion, use escalate instead.', {
   working_on: z.string().describe('A brief of your session for someone who has not seen it, in one or two sentences: the task you are on, for whom, and how far along it is'),
   context: z.string().describe('Everything the decider needs in order to choose without opening your session. For a simple choice, two or three sentences. For a complex one, short paragraphs: what you found, the constraints, what each direction costs or risks, and what you would do if nobody answered. Up to 2500 characters; longer material goes in refs'),
@@ -573,12 +576,19 @@ tool('session_input', 'Humans only: type text straight into an agent\'s live ses
   session: id('e.g. S-4'), text: z.string().min(1),
 }, (c, a) => c.h.sessionInput(c.staffId, parseId(a.session), a.text));
 defs[defs.length - 1].humanOnly = true;
+tool('session_effort', 'Set a live session’s reasoning effort from its next turn, keeping its model and context. Pass null to clear the session override. For humans, the agent’s managers, or the agent itself.', {
+  session: id('S-n, or an agent handle for its live session'), effort: modelEffort,
+  expected: z.object({ model: z.string().nullable(), account: z.string().nullable() }).optional(),
+}, (c, a) => c.h.setSessionEffort(c.staffId, a.session, a.effort, a.expected));
+
 // T-7: changing how a live session runs, two ways, chosen by how much context must survive
 tool('session_switch', 'Move a live session to another model and/or account, keeping its entire history (expensive, full fidelity). Applied when its next turn starts. Same runtime (Claude to Claude, Codex to Codex): it resumes exactly as it was on the new model. Claude to Codex or back: the visible history (messages, tool calls and results) is translated and reasoning stays behind. Either way the first turn on the new model reads the whole context uncached. For a cheap fresh start from a brief, use session_handover. For humans, the agent\'s managers, or the agent itself.', {
   session: id('S-n, or an agent handle for its live session'), model: z.string().optional().describe('Model id, or "default" for the account\'s default'), account: z.string().optional().describe('Account name; needed to move to the other runtime'),
+  effort: modelEffort.optional(),
 }, (c, a) => c.h.requestSwitch(c.staffId, a.session, a));
 tool('session_handover', 'Ask a live session to hand over to a fresh session of the same agent (cheap, lower fidelity): the agent writes a brief, a new session starts from it on the target model/account (default: the same), and the old one closes. The new session can page the old one\'s record with record_read. Use it to change runtime cheaply, or to shed a long context. For humans, the agent\'s managers, or the agent itself.', {
   session: id('S-n, or an agent handle for its live session'), model: z.string().optional().describe('Model for the new session, or "default"'), account: z.string().optional().describe('Account for the new session'),
+  effort: modelEffort.optional(),
   note: z.string().optional().describe('Anything the agent should know or cover in its brief'),
 }, (c, a) => c.h.requestHandover(c.staffId, a.session, a));
 tool('handover_give', 'Hand your work over to a fresh session of yourself, with a brief, when asked to (or to start fresh when your context has grown long). A new session starts from the brief on the requested model; this session closes when the turn ends, so stop after calling it. When you were asked to hand over to another agent (staff_handover), the brief goes to them instead, and your work moves to them once they have received it. The brief must stand alone: where things stand, decisions and why, what failed, next steps, files/tickets/chats involved, promises and waits.', {

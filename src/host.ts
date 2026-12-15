@@ -75,7 +75,7 @@ export type HostOptions = {
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
 type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
-type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess };
+type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess; effort?: string };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
 export type Outcome = { error?: string; totals?: Totals; spend?: Spend; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
@@ -226,6 +226,7 @@ export class Host {
   private entryAttempts = new Map<number, symbol>();
   private background = new Set<Promise<unknown>>();
   private startFailures = new Map<number, string>();
+  private reportedEffortFallback = new Map<number, string>();
   /** Queued sessions whose startup guidance cannot be rendered: skipped until it renders again (T-210 review r2). */
   private guidanceBlocked = new Map<number, string>();
   /** T-221: per agent with no live session, the newest pending notice already found not to start it. Its backlog stays
@@ -630,9 +631,10 @@ export class Host {
     const nid = s.sdk_session_id;
     const say = (rt: string, m: string | null, a: Account | null) => `${m ?? 'its default model'} (${rt}${a ? `, account ${a.name}` : ''})`;
     const set = (cols: Record<string, string | number | null>, extra: Partial<SwitchState> = {}) => {
+      cols.effort = p.effort ?? null;
       const keys = Object.keys(cols);
       h.db.run(`UPDATE sessions SET ${keys.map(k => `${k}=?`).join(', ')} WHERE id=?`, ...keys.map(k => cols[k]), s.id);
-      h.setSwitchState(s.id, { ...st, pending: undefined, backend_default: p.model === undefined ? st.backend_default : undefined, ...extra });
+      h.setSwitchState(s.id, { ...st, pending: undefined, backend_default: p.model === null ? true : p.model === undefined && acct?.id === s.account_id ? st.backend_default : undefined, ...extra });
     };
     if (!nid && !st.seed) {   // nothing has run natively yet: just run on the target from the start
       set({ model, account_id: acct?.id ?? null, runtime: toRt });
@@ -941,7 +943,12 @@ export class Host {
       out = { error: invalidExecution, retryable: false, unanswered: [prompt], unansweredConvs: startConvs };
       initialCarried = true;
     } else try {
-      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, network };
+      const { value, unsupported } = h.sessionEffort(s);
+      if (unsupported && this.reportedEffortFallback.get(s.id) !== unsupported) {
+        this.reportedEffortFallback.set(s.id, unsupported);
+        this.opts.log(`${tag} effort "${unsupported}" unavailable for ${s.model ?? 'the active model'}; using runtime default`);
+      } else if (!unsupported) this.reportedEffortFallback.delete(s.id);
+      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, network, effort: value ?? undefined };
       if (coordinated) {
         // Retain the fully prepared input (including switch/start context), once.
         h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs }), sessionId);
@@ -950,7 +957,7 @@ export class Host {
         else result = await enterProviderTurn(h, {
           company: h.context.id, companyHome: h.context.home, request: `S-${s.id}:turn-${s.turns + 1}`,
           reason: 'turn', session: s.id, turn: s.turns + 1, account: account.id, runtime: s.runtime,
-          model: s.model, home, prompt: providerPrompt, workdirs: this.workspace(s).writableDirectories,
+          model: s.model, effort: turn.effort, home, prompt: providerPrompt, workdirs: this.workspace(s).writableDirectories,
         }, { signal: entryAbort.signal, onLive: live => {
           if (typeof live?.abort !== 'function' || (live.steer !== undefined && typeof live.steer !== 'function'))
             throw Error('Invalid coordinated runtime control');
@@ -1142,7 +1149,7 @@ export class Host {
   }
 
   /** A turn in Claude Code, through the Agent SDK. The harness tools are served in-process. */
-  private async runClaude({ s, me, prompt, home, account, tag, network = this.network(s) }: Turn): Promise<Outcome> {
+  private async runClaude({ s, me, prompt, home, account, tag, effort, network = this.network(s) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, ac = new AbortController();
     const ctx: Ctx = { h, staffId: me.id, sessionId, home };
     const server = createSdkMcpServer({
@@ -1233,6 +1240,7 @@ export class Host {
           ...(network.on ? {} : { disallowedTools: [...CLAUDE_WEB_TOOLS] }),
           settingSources: [],                   // isolated: no user/project settings, memory files or extra MCP servers leak in
           model: s.model ?? (h.switchState(s).backend_default ? undefined : process.env.HARNESS_MODEL),
+          effort: effort as import('@anthropic-ai/claude-agent-sdk').Options['effort'],
           env,
           resume: s.sdk_session_id ?? undefined,
           // T-7: the harness's record is the transcript's durable copy: every entry is mirrored into it, and a resume is served from it
@@ -1294,7 +1302,7 @@ export class Host {
   }
 
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
-  private async runCodex({ s, me, prompt, home, account, tag, network = this.network(s) }: Turn): Promise<Outcome> {
+  private async runCodex({ s, me, prompt, home, account, tag, effort, network = this.network(s) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     // Only the four variables the harness MCP child needs (env_vars below); its shells get none of them (T-303).
@@ -1373,12 +1381,13 @@ export class Host {
       await srv.init();
       if (aborted) throw new Error('aborted by host');
       const backendDefault = h.switchState(s).backend_default;
+      // Supply the pinned model on resume so Codex reloads its profile defaults instead of restoring prior reasoning settings.
       const common = { cwd: home, approvalPolicy: 'never', sandbox: this.opts.codexSandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox), model: s.model ?? (backendDefault ? undefined : process.env.HARNESS_CODEX_MODEL) };
       type ThreadResult = { thread: { id: string; path?: string | null }; model?: string };
       const openThread = async (method: 'thread/start' | 'thread/resume', params: object) => {
         const result = await srv.request<ThreadResult>(method, params);
         // App Server reports its effective model alongside the thread.
-        if (backendDefault && !common.model && typeof result.model === 'string' && result.model.trim()) {
+        if (!common.model && typeof result.model === 'string' && result.model.trim()) {
           common.model = result.model.trim();
         }
         return result.thread;
@@ -1400,7 +1409,7 @@ export class Host {
         this.captureRecord(s);
         try {
           thread = await openThread('thread/resume', { threadId, excludeTurns: true, ...common });
-          if (backendDefault && !s.model && common.model) {
+          if (!s.model && common.model) {
             h.db.run('UPDATE sessions SET model=COALESCE(model, ?) WHERE id=?', common.model, sessionId);
           }
         } catch (e) {
@@ -1425,7 +1434,7 @@ export class Host {
       if (thread?.path) this.codexPaths.set(threadId, thread.path);
       const extra = this.workspace(s).additionalDirectories;
       if (aborted) throw new Error('aborted by host');
-      turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }],
+      turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }], effort: effort ?? null,
         sandboxPolicy: this.opts.codexSandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, network.on) })).turn.id;
       await done;
     } catch (e) {
@@ -1447,6 +1456,7 @@ export class Host {
 
   /** Close a session for good: clean the home directory and retire temporary workers. */
   private finish(s: Session, summary?: string) {
+    this.reportedEffortFallback.delete(s.id);
     const home = this.h.db.tx(() => {
       const current = this.h.session(s.id);
       if (current.status !== s.status || (s.status === 'idle' && current.updated_at !== s.updated_at)) return;
