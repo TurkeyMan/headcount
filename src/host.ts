@@ -522,7 +522,7 @@ export class Host {
         const outage = this.outageState(s.id);
         if (outage.heldAt && Date.now() < Date.parse(outage.heldAt) + outageDelay(s.id, outage.attempts)) continue;
       }
-      const a = this.accountOf(s);
+      const a = this.dispatchAccount(s);
       if (a) {
         if (!held.has(a.id)) held.set(a.id, this.isHeld(a));
         if (held.get(a.id)) continue;                            // waits for the account's limit to reset
@@ -708,6 +708,16 @@ export class Host {
       this.opts.log(`[S-${s.id}] waiting: ${a.name} ${known.key} exhausted for ${s.model}${until}`);
     }
     return true;
+  }
+
+  /** The account a queued session would start its next turn on: a pending switch's target, resolved as applySwitch will. */
+  private dispatchAccount(s: Session): Account | null {
+    const pending = this.h.switchState(s).pending;
+    if (pending?.account_id) {
+      try { return this.h.resolveSessionTarget(s, pending).account; }
+      catch { /* an invalid target is reported by applySwitch when the turn starts */ }
+    }
+    return this.accountOf(s);
   }
 
   /** Is this account paused for a usage limit? A pause whose time has passed is lifted here, once. */
