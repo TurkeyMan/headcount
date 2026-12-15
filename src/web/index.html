@@ -7,10 +7,10 @@
 <style>
 :root {
   --bg: #f6f5f2; --panel: #ffffff; --ink: #1d1c1a; --muted: #6d6a63; --line: #e2dfd8; --accent: #2f5d50; --accent-ink: #ffffff;
-  --soft: #eeece6; --warn: #b4690e; --bad: #b3261e; --good: #2e7d4f; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --soft: #eeece6; --warn: #b4690e; --bad: #b3261e; --good: #2e7d4f; --cache-hot: #9c4204; --cache-warm: #75582a; --cache-cold: #2d5a8f; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #171716; --panel: #1f1f1d; --ink: #e9e6df; --muted: #9a968d; --line: #33322e; --accent: #7fbfa9; --accent-ink: #10201b; --soft: #2a2927; --warn: #e0a252; --bad: #ef8a80; --good: #7fcf9c; }
+  :root { --bg: #171716; --panel: #1f1f1d; --ink: #e9e6df; --muted: #9a968d; --line: #33322e; --accent: #7fbfa9; --accent-ink: #10201b; --soft: #2a2927; --warn: #e0a252; --bad: #ef8a80; --good: #7fcf9c; --cache-hot: #f2a35e; --cache-warm: #d2b58a; --cache-cold: #8fb6e6; }
 }
 * { box-sizing: border-box; }
 .model-dialog { width:min(600px,calc(100vw - 24px)); max-height:calc(100dvh - 24px); overflow:auto; background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:12px; padding:20px; }
@@ -244,7 +244,9 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 .tk .meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); }
 .tk .meta .chip, .tk .refs .chip { cursor: auto; display: inline-flex; gap: 4px; align-items: baseline; max-width: 100%; overflow-wrap: anywhere; }
 .tk .meta .chip b, .tk .refs .chip b { font-weight: 600; color: var(--muted); }
-.chip.warmth.warm, .chip.warmth.likely_warm { color: var(--good); } .chip.warmth.cold { color: var(--muted); } .person .chip.warmth { flex: none; font-size: 11px; padding: 0 6px; }
+.chip.warmth.warm, .chip.warmth.likely_warm { color: var(--good); } .chip.warmth.cold { color: var(--muted); }
+.warmth-text { flex: none; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; }
+.warmth-text.warm { color: var(--cache-hot); font-weight: 600; } .warmth-text.likely_warm { color: var(--cache-warm); } .warmth-text.cold { color: var(--cache-cold); }
 .chip.spend { cursor: help; display: inline-flex; gap: 4px; align-items: baseline; font-weight: 400; } .chip.spend b { font-weight: 600; color: var(--muted); } .tk a.chip { color: var(--ink); cursor: pointer; } .tk a.chip:hover { border-color: var(--accent); text-decoration: none; }
 .cacheline { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; margin-top: 6px; }
 .tk .now { margin: 12px 0 4px; padding: 8px 12px; border-left: 4px solid var(--accent); background: var(--panel); border-radius: 0 6px 6px 0; font-size: 15px; font-weight: 550; overflow-wrap: anywhere; }
@@ -493,15 +495,24 @@ function spendChip(sp, what) {
   return el('span', {}, el('span', { class: 'chip spend', title: tip }, el('b', {}, sp.estimate ? 'spend ≈' : 'spend'), [cost, tokens].filter(Boolean).join(' · ')), estimateLine(sp.api_estimate));
 }
 /** T-281: "warm 34m" / "cold" / "likely warm" from Harness.cacheWarmth. An estimate (last model call + the TTL the cache writes
- *  used), never a provider reading; the tooltip says so. null when there is nothing to show. `full` adds the last hit ratio. */
+ *  used), never a provider reading; the tooltip says so. null when there is nothing to show. `full` adds the last hit ratio;
+ *  'compact' is the sidebar form: unboxed "36m" / "warm" / "cold" text coloured by temperature. */
 function warmthChip(w, full) {
   if (!w || w.state === 'unknown') return null;
   const label = w.state === 'warm' ? `warm ${Math.max(1, Math.ceil((w.remaining_s || 0) / 60))}m` : w.state === 'likely_warm' ? 'likely warm' : 'cold';
   const tip = [w.state === 'warm' ? `Prompt cache probably warm until ${new Date(w.warm_until).toLocaleTimeString()} (${w.ttl} TTL, ${w.ttl_basis}).`
-      : w.state === 'cold' ? `Prompt cache probably expired at ${new Date(w.warm_until).toLocaleTimeString()} (${w.ttl} TTL, ${w.ttl_basis}).` : '',
+      : w.state === 'cold' ? `Prompt cache probably expired at ${new Date(w.warm_until).toLocaleTimeString()} (${w.ttl} TTL, ${w.ttl_basis}).`
+      : 'Prompt cache likely warm: a low-confidence guess with no expiry timer.',
     w.note, w.context_tokens ? `Waking it ${w.state === 'cold' ? 'will' : 'after expiry would'} re-read about ${tok(w.context_tokens)} tokens.` : '',
     w.last_hit_ratio != null ? `Last turn: ${Math.round(w.last_hit_ratio * 100)}% of input served from cache.` : '',
     'An estimate: no provider reports whether a prefix is still cached.'].filter(Boolean).join('\n');
+  if (full === 'compact') {
+    // Sidebar rows: unboxed text coloured by temperature. The words carry the state; the tooltip and label carry the confidence.
+    const short = w.state === 'warm' ? label.slice(5) : w.state === 'likely_warm' ? 'warm' : 'cold';
+    const spoken = w.state === 'warm' ? `probably warm for about ${short}, ${w.ttl} TTL ${w.ttl_basis}`
+      : w.state === 'likely_warm' ? 'likely warm, low confidence, no timer' : `probably cold, ${w.ttl} TTL ${w.ttl_basis}`;
+    return el('span', { class: 'warmth-text ' + w.state, title: tip, role: 'img', 'aria-label': `Prompt cache ${spoken} (estimate)` }, short);
+  }
   return el('span', { class: 'chip spend warmth ' + w.state, title: tip, 'aria-label': `Prompt cache ${label} (estimate)` }, full ? el('b', {}, 'cache') : null, label
     + (full && w.last_hit_ratio != null ? ` · last hit ${Math.round(w.last_hit_ratio * 100)}%` : ''));
 }
@@ -1312,7 +1323,7 @@ function teamTree(selected) {
       p.ticket ? el('a',{class:'row-ref',href:'#/tickets/'+p.ticket,title:[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')},p.ticket) : null,
       p.ticket ? prControl(p.pr_links,{current,choose:trigger=>openPrChoices(p.handle,p.ticket,trigger)}) : null,
       waits(p) ? waitIcon(p,0) : null,
-      p.kind === 'agent' && p.state !== 'running' ? warmthChip(p.warmth, false) : null,
+      p.kind === 'agent' && p.state !== 'running' ? warmthChip(p.warmth, 'compact') : null,
       el('button',{class:'row-info',type:'button','aria-label':'Details for @'+p.handle, title:'Details for @'+p.handle, onclick:e=>openPersonDetails(p.handle,e.currentTarget)},octicon('info')),
       p.kind === 'agent' && p.handle !== S.me && (p.status !== 'retired' || p.admin_retired) ? moreButton(p) : null);
   };

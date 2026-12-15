@@ -38,6 +38,7 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/roles-project-scoped.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/people-escape-layers.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/people-touch-layers.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/sidebar-warmth.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/message-panes-ordinary.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/message-links.ts
         env:
