@@ -1,0 +1,222 @@
+import { disposableHome } from './fixtures/disposable-home.ts';
+import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
+import { seedModelCatalog } from './fixtures/model-catalog.ts';
+
+const home = disposableHome('harness-forge-host-');
+process.env.HARNESS_HOME = home;
+const otherHome = disposableHome('harness-forge-host-other-');
+const { Harness } = await import('../src/harness.ts');
+const { DB } = await import('../src/db.ts');
+const { CompanyContext } = await import('../src/company.ts');
+const { Host } = await import('../src/host.ts');
+const { callTool } = await import('../src/tools.ts');
+const { ForgeScheduler, ForgeTransportError } = await import('../src/forge-host.ts');
+const { setForgeConnection } = await import('../src/forge-config.ts');
+type Company = InstanceType<typeof Harness>;
+type Transport = ConstructorParameters<typeof ForgeScheduler>[1];
+type PullReply = Awaited<ReturnType<Transport['pull']>>;
+
+const head = 'a'.repeat(40);
+const pr = (n: number) => `https://github.com/example/project/pull/${n}`;
+const link = 'https://github.com/example/project/actions/runs/7';
+const connectionArgs = {
+  installation_id: '99', credential_ref: 'broker:example',
+  repositories: [{ name: 'Example/Project', id: '42', base: 'main' }],
+};
+
+function seed(company: Company) {
+  seedModelCatalog(company, 'claude', 'claude-opus-5-5');
+  company.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
+  company.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker' });
+  company.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker' });
+  company.hire({ handle: 'owner', kind: 'human', position: 'manager' });
+  company.hire({ handle: 'author', kind: 'agent', position: 'coder', manager: 'owner' });
+  company.prHeadReader = () => ({ head, state: 'OPEN' });
+  const owner = company.staff('owner').id, author = company.staff('author').id;
+  const call = (staffId: number, name: string, args: Record<string, unknown> = {}) =>
+    callTool({ h: company, staffId, home: company.context.home }, name, args);
+  company.defineProject({ by: owner, slug: 'gated', name: 'Gated' });
+  const ticket = (n: number | number[], reviewed = false) => {
+    const prs = [n].flat().map(pr);
+    const id = company.createTicket({ by: owner, owner: 'owner', assignee: 'author', title: 'Change', project: 'gated' });
+    company.updateTicket(id, author, { status: 'in_progress' });
+    if (reviewed) {
+      call(author, 'review_request', { ticket: id, packet: { prs } });
+      const round = company.getReview(id);
+      call(company.staff(round.reviewer).id, 'review_submit', { ticket: id, round: round.round, source_id: round.source_id,
+        verdict: 'pass', summary: 'Passed', report: 'Reviewed.', findings: [] });
+    } else call(author, 'ticket_sign_off', { ticket: id, reason: 'Small change', prs });
+    return id;
+  };
+  return { owner, author, call, ticket };
+}
+
+const pullBody = (n: number, merged = false): PullReply => ({ status: 200, etag: `"${n}"`, body: {
+  number: n, head: { sha: head }, base: { ref: 'main', repo: { id: 42 } }, merged,
+  ...(merged ? { merged_at: '2026-01-01T00:00:00Z', merge_commit_sha: 'b'.repeat(40) } : {}),
+} });
+
+const staged = new Harness();
+const active = new Harness(new DB(new CompanyContext(otherHome)), true);
+try {
+  // Staged rows on a normal (unactivated) instance change nothing about sign-off.
+  const s = seed(staged);
+  assert.throws(() => s.call(s.author, 'forge_connection_set', connectionArgs), /Only a manager/);
+  assert.throws(() => s.call(s.author, 'forge_ci_policy_set', { project: 'gated', gate: true }), /Only a manager/);
+  assert.throws(() => s.call(s.owner, 'forge_connection_set', { ...connectionArgs, credential_ref: 'ghs_abcdef' }), /Never pass the credential/);
+  assert.throws(() => setForgeConnection(staged, s.owner, { ...connectionArgs, authority: 'https://evil.example' }), /Only GitHub/);
+  assert.throws(() => s.call(s.owner, 'forge_connection_set', { ...connectionArgs, repositories: [{ name: 'a/b', id: 'x', base: 'main' }] }), /numeric/);
+  s.call(s.owner, 'forge_connection_set', connectionArgs);
+  s.call(s.owner, 'forge_ci_policy_set', { repository: 'example/project', checks: [{ name: 'Tests', publisher: 'actions' }] });
+  s.call(s.owner, 'forge_ci_policy_set', { project: 'gated', gate: true });
+  const view = JSON.parse(s.call(s.author, 'forge_connection_get'));
+  assert.equal(JSON.stringify(view).includes('broker:example'), false, 'reads never show the credential reference');
+  assert.equal(view.connection.state, 'staged');
+  assert.equal(view.ci_gate.active, false);
+  assert.deepEqual(view.repositories[0].required_checks, [{ name: 'Tests', publisher: 'actions' }]);
+  const inert = s.ticket(1);
+  assert.equal(staged.ticket(inert).status, 'signed_off', 'staged policy does not gate normal sign-off');
+  const quiet = new Host(staged, { maxConcurrent: 0, log: () => {} });
+  quiet.tick();
+  await quiet.stop();
+
+  // Activated fixture instance in a second company DB whose local IDs collide with the first.
+  const a = seed(active);
+  a.call(a.owner, 'forge_connection_set', connectionArgs);
+  a.call(a.owner, 'forge_ci_policy_set', { repository: 'example/project', checks: [{ name: 'Tests', publisher: 'actions' }] });
+  a.call(a.owner, 'forge_ci_policy_set', { project: 'gated', gate: true });
+  const pending = a.ticket(1, true);
+  assert.equal(pending, inert, 'two companies have overlapping ticket IDs');
+  assert.equal(active.ticket(pending).status, 'review', 'an activated gate holds the PASS for CI');
+
+  let clock = Date.parse('2026-01-02T00:00:00Z');
+  const reads: string[] = [];
+  let pull: Transport['pull'] = async ({ key }) => pullBody(Number(key.change));
+  let checks: Transport['checks'] = async target => ({ key: target.key, testedSha: target.head, base: target.base,
+    checks: [{ name: 'Tests', publisher: 'actions', attempt: 1, state: 'running', url: link }] });
+  const transport: Transport = {
+    pull: request => { reads.push(`pull:${request.key.company}`); assert.equal(request.credentialRef, 'broker:example'); return pull(request); },
+    checks: (target, ref) => { reads.push(`checks:${target.key.company}`); return checks(target, ref); },
+  };
+  assert.throws(() => new Host(active, { maxConcurrent: 0, log: () => {}, forge: new ForgeScheduler(staged, transport) }), /host company/);
+  const scheduler = new ForgeScheduler(active, transport, () => clock);
+  const host = new Host(active, { maxConcurrent: 0, log: () => {}, forge: scheduler });
+  host.tick();
+  host.tick();
+  await scheduler.settled();
+  assert.equal(reads.filter(read => read.startsWith('checks')).length, 1, 'one cycle at a time');
+  assert.ok(reads.length > 0 && reads.every(read => read.endsWith(active.context.id)), 'only the host company is read');
+  assert.equal(staged.ticket(inert).status, 'signed_off');
+  const health = () => JSON.parse(a.call(a.owner, 'forge_connection_get')).connection;
+  assert.equal(health().state, 'ok', 'a successful broker read verifies the staged connection');
+  assert.equal(active.ticket(pending).status, 'review');
+
+  // Disconnect keeps the gate: the ticket waits and nothing is read.
+  a.call(a.owner, 'forge_connection_clear');
+  reads.length = 0;
+  assert.equal(scheduler.tick(), undefined);
+  assert.equal(reads.length, 0);
+  assert.equal(active.ticket(pending).status, 'review', 'losing the connection never skips required CI');
+  assert.equal(health().state, 'disconnected');
+  // Only an explicit gate disable resumes the ungated lifecycle.
+  const released = JSON.parse(a.call(a.owner, 'forge_ci_policy_set', { project: 'gated', gate: false }));
+  assert.deepEqual(released.released, [`T-${pending}`]);
+  assert.equal(active.ticket(pending).status, 'signed_off');
+  a.call(a.owner, 'forge_ci_policy_set', { project: 'gated', gate: true });
+
+  // A health write from a read that started before a replacement is ignored.
+  a.call(a.owner, 'forge_connection_set', connectionArgs);
+  const replaced = a.ticket(2);
+  pull = async () => {
+    a.call(a.owner, 'forge_connection_set', { ...connectionArgs, credential_ref: 'broker:rotated' });
+    return { status: 401 };
+  };
+  await scheduler.tick();
+  assert.equal(health().state, 'staged', 'a stale denial does not mark the replacement denied');
+  assert.equal(active.ticket(replaced).status, 'in_progress');
+
+  // Denied and rate-limited reads are recorded on the current generation, and a cooldown survives restart.
+  pull = async () => ({ status: 401 });
+  transport.pull = request => pull(request);
+  await scheduler.tick();
+  assert.equal(health().state, 'denied');
+  clock += 61_000;
+  pull = async () => ({ status: 429, retryAt: clock + 30_000 });
+  checks = async () => { throw new ForgeTransportError(429, clock + 30_000); };
+  await scheduler.tick();
+  assert.equal(health().state, 'rate_limited');
+  const restarted = new ForgeScheduler(active, transport, () => clock);
+  assert.equal(restarted.tick(), undefined, 'a restart respects the persisted cooldown');
+  clock += 31_000;
+  pull = async ({ key }) => pullBody(Number(key.change));
+  checks = async target => ({ key: target.key, testedSha: target.head, base: target.base,
+    checks: [{ name: 'Tests', publisher: 'actions', attempt: 1, state: 'success', url: link }] });
+  await restarted.tick();
+  assert.equal(health().state, 'ok');
+  assert.equal(active.ticket(replaced).status, 'signed_off', 'all required checks passing on the current head signs off');
+
+  // CI reads are spaced by the poll interval however often the host ticks, and resume once it has passed.
+  const ciReads = () => reads.filter(read => read.startsWith('checks')).length;
+  checks = async target => ({ key: target.key, testedSha: target.head, base: target.base,
+    checks: [{ name: 'Tests', publisher: 'actions', attempt: 1, state: 'running', url: link }] });
+  const waiting = a.ticket(7);
+  reads.length = 0;
+  for (let second = 0; second < 5; second++) {
+    host.tick();
+    await scheduler.settled();
+    clock += 1_000;
+  }
+  assert.equal(ciReads(), 1, 'no repeated CI read within the interval');
+  host.tick();
+  await scheduler.settled();
+  assert.equal(ciReads(), 2, 'CI polling resumes after the interval');
+  checks = async target => ({ key: target.key, testedSha: target.head, base: target.base,
+    checks: [{ name: 'Tests', publisher: 'actions', attempt: 1, state: 'success', url: link }] });
+  clock += 5_000;
+  host.tick();
+  await scheduler.settled();
+  assert.equal(active.ticket(waiting).status, 'signed_off');
+
+  // Merge completion does not depend on the CI gate. More three-PR tickets than one bounded read batch, whose PRs are read
+  // across different cycles, all complete.
+  a.call(a.owner, 'forge_ci_policy_set', { project: 'gated', gate: false });
+  const many = Array.from({ length: 20 }, (_, i) => a.ticket([100 + 3 * i, 101 + 3 * i, 102 + 3 * i]));
+  pull = async ({ key }) => pullBody(Number(key.change), true);
+  let pulls = 0;
+  transport.pull = request => { pulls++; return pull(request); };
+  // 63 PRs at 16 reads per cycle: four cycles, each PR read once, when no observation is discarded between batches.
+  for (let cycle = 0; cycle < 4; cycle++) {
+    host.tick();
+    await scheduler.settled();
+    clock += 1_000;
+  }
+  assert.deepEqual(many.filter(id => active.ticket(id).status !== 'done'), [], 'every merged multi-PR ticket completes');
+  assert.equal(pulls, 63, 'no PR is read twice');
+  // A ticket with more PRs than one read batch keeps its observations while another ticket is served.
+  const narrow = new ForgeScheduler(active, transport, () => clock, 1);
+  const wide = a.ticket(Array.from({ length: 20 }, (_, i) => 300 + i), true);
+  const single = a.ticket(400);
+  pulls = 0;
+  for (let cycle = 0; cycle < 2; cycle++) {
+    await narrow.tick();
+    clock += 1_000;
+  }
+  assert.equal(active.ticket(wide).status, 'done', 'a 20-PR ticket completes across two cycles');
+  assert.equal(active.ticket(single).status, 'done');
+  assert.equal(pulls, 21, 'no observation is discarded and read again');
+  for (const id of [replaced, pending, waiting]) assert.equal(active.ticket(id).status, 'done');
+  await host.stop();
+  reads.length = 0;
+  host.tick();
+  assert.equal(scheduler.tick(), undefined);
+  assert.equal(reads.length, 0);
+  console.log('Forge host fixtures passed');
+} catch (error) {
+  console.error(error);
+  process.exitCode = 1;
+} finally {
+  staged.db.raw.close();
+  active.db.raw.close();
+  for (const dir of [home, otherHome]) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+}

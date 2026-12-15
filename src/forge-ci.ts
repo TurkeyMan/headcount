@@ -20,19 +20,19 @@ interface Check extends RequiredCheck {
   state: 'queued' | 'running' | 'success' | 'failure' | 'other';
   url: string;
 }
-interface CheckObservation {
+export interface CheckObservation {
   key: PullKey;
   testedSha: string;
   base: string;
   checks: Check[];
 }
 /** The pull request as the forge reports it now. */
-interface PullState {
+export interface PullState {
   key: PullKey;
   head: string;
   base: string;
 }
-interface CiTransport {
+export interface CiTransport {
   checks(target: ForgeTarget, credentialRef: string): Promise<CheckObservation | undefined>;
   pull(target: ForgeTarget, credentialRef: string): Promise<PullState | undefined>;
 }

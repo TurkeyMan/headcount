@@ -221,6 +221,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   // Not listed, so refused: staff_pause (writes sessions.pause_now on a live session); staff_retire (closes a session, T-236); staff_delete (removes homes and runtime files, T-237); staff_handover (queues a session, T-238); worker_spawn, session_input/switch/effort/handover/end, handover_give, review_request (queue sessions; reads PR heads through gh);
   // review_rebase (reads PR heads through the host gh identity; T-219 secondaries have no runtime for GitHub actions);
   // pr_policy_set (T-247 rebase nudge limit; only a company's own host acts on it, so secondaries have nothing to configure);
+  // forge_connection_get/set/clear and forge_ci_policy_set (forge observation runs only on a primary host);
   // host_restart; account_define/delete (provider config); land_* (Headcount host git); startup_homes_backfill,
   // record_command, vault_store, vault_fetch (files outside the company DB); finalisation_* (unclassified).
 });

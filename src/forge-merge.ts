@@ -46,7 +46,7 @@ export interface ForgeTarget {
   head: string;
 }
 
-interface PullResponse {
+export interface PullResponse {
   status: number;
   etag?: string;
   retryAt?: number;
@@ -60,7 +60,7 @@ interface PullResponse {
   };
 }
 
-type ReadPull = (request: {
+export type ReadPull = (request: {
   key: Readonly<PullKey>; path: string; credentialRef: string; etag?: string;
 }) => Promise<PullResponse>;
 

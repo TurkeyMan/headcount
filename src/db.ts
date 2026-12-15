@@ -270,6 +270,27 @@ CREATE TABLE IF NOT EXISTS pr_behind (
 CREATE TABLE IF NOT EXISTS company_settings (
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by INTEGER REFERENCES staff(id), updated_at TEXT NOT NULL
 );
+-- The company's forge connection: at most one row, kept after disconnect so its generation only grows. Any change to the
+-- connection, its repositories or CI policy bumps the generation; health writes do not. credential_ref names a secret the
+-- operator's broker holds and is never a secret itself.
+CREATE TABLE IF NOT EXISTS forge_connections (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  provider TEXT, authority TEXT, installation_id TEXT, credential_ref TEXT,
+  generation INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('staged','ok','denied','rate_limited','disconnected')),
+  detail TEXT, paused_until INTEGER,
+  updated_by INTEGER REFERENCES staff(id), updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS forge_repositories (
+  repo_id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, base TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS forge_ci_requirements (
+  repo_id TEXT NOT NULL REFERENCES forge_repositories(repo_id) ON DELETE CASCADE,
+  name TEXT NOT NULL, publisher TEXT NOT NULL, UNIQUE (repo_id, name, publisher)
+);
+CREATE TABLE IF NOT EXISTS forge_ci_projects (
+  project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS github_deployments (
   id INTEGER PRIMARY KEY,
   base_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
