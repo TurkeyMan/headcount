@@ -112,10 +112,15 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     // held: queued, but its account is paused at a usage limit until the reset
     const pause = live?.status === 'queued' ? h.accountPause(live.account_id ? h.account(live.account_id) : h.runtimeFor(s).account ?? h.defaultAccount()) : null;
     // T-43: paused by a person (staff.status); pausing = paused, but the turn in progress is still finishing
-    const state = s.status === 'retired' ? 'retired' : s.status === 'paused' ? (live?.status === 'running' ? 'pausing' : 'paused')
+    // T-291: held by Host recovery (T-283). Its row may still read 'running', but no turn is running: never show it as working.
+    const recovery = h.db.get<{ session_id: number; held_at: string; reason: string; proof: string }>(
+      `SELECT r.session_id, r.held_at, r.reason, r.proof FROM host_recovery_holds r JOIN sessions s ON s.id=r.session_id
+       WHERE s.staff_id=? ORDER BY r.session_id DESC LIMIT 1`, s.id);
+    const state = s.status === 'retired' ? 'retired' : recovery ? 'recovery_held' : s.status === 'paused' ? (live?.status === 'running' ? 'pausing' : 'paused')
       : live?.status === 'running' ? 'working' : pause ? 'held' : live?.status === 'queued' ? 'queued' : asking ? 'needs_input'
       : !live && last?.status === 'failed' ? 'failed' : live && Date.now() - Date.parse(live.updated_at) < DEEP_SLEEP_MS ? 'stopped' : 'sleeping';
-    return { state, live: !!live, held_until: pause?.until ?? null, since: (live ?? last)?.updated_at ?? null, finished_at: s.status === 'retired' ? last?.ended_at ?? last?.updated_at ?? null : null, session: last ? `S-${last.id}` : null, ticket: work ? `T-${work.id}` : null,
+    return { state, live: !!live, held_until: pause?.until ?? null,
+      recovery_hold: recovery ? { session: `S-${recovery.session_id}`, held_at: recovery.held_at, reason: recovery.reason, proof: recovery.proof } : null, since: (live ?? last)?.updated_at ?? null, finished_at: s.status === 'retired' ? last?.ended_at ?? last?.updated_at ?? null : null, session: last ? `S-${last.id}` : null, ticket: work ? `T-${work.id}` : null,
       ticket_label: work ? shortLabel(work) : null, ticket_title: work?.title ?? null, now: work?.now ?? '' };
   };
   // Workers are named "Coder · T-37 <ticket title>" (older spawns) or "... <label>" (T-37 on): show the short form either way, without renaming anyone.
@@ -202,7 +207,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   }
 
   /** One session as the Session tab shows it; also served alone so the tab can keep it current while open (T-78). */
-  const sessionRow = (x: Session) => ({ id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
+  const sessionRow = (x: Session) => ({ id: `S-${x.id}`, status: x.status,
+          // T-291: Host recovery hold (T-283). A held row may still read 'running'; the UI shows it as held, never as a live turn.
+          recovery_hold: (r => r ? { held_at: r.held_at, reason: r.reason, proof: r.proof } : null)(h.db.get<{ held_at: string; reason: string; proof: string }>(
+            'SELECT held_at, reason, proof FROM host_recovery_holds WHERE session_id=?', x.id)),
+          turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
           selection: (r => r ? JSON.parse(r.payload) : null)(h.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, x.id)),
           cache: cacheView(h.db.get<LedgerTurn>('SELECT at, runtime, model, tokens_in, tokens_out, cache_read, cache_write FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', x.id)), resumable: resumability(x),
           warmth: h.cacheWarmth(x.id),   // T-281: an estimate from the ledger; no provider is asked

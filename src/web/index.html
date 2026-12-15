@@ -107,6 +107,8 @@ dialog.menu-dialog button.danger { background: var(--bad); color: #fff; border-c
 .model.working, .model.queued { color: var(--good); }
 .model.stopped { color: #6c8fb5; }
 .model.held, .model.paused, .model.pausing, .model.needs_input { color: var(--warn); }
+.model.recovery_held { color: var(--bad); }
+.dot.recovery_held { background: var(--bad); }
 .model.failed { color: var(--bad); }
 .model.working svg, .model.queued svg, .model.pausing svg { animation: model-pulse 1.2s ease-in-out infinite; }
 .model.needs_input svg { animation: model-nudge 2s ease-in-out infinite; }
@@ -155,7 +157,7 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; heigh
 .top { padding: 16px 24px 0; border-bottom: 1px solid var(--line); background: var(--panel); }
 .top .meta { color: var(--muted); margin: 2px 0 10px; }
 .pill { display: inline-block; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font-size: 12px; margin-right: 4px; background: var(--soft); }
-.pill.working, .pill.queued { color: var(--good); border-color: var(--good); } .pill.failed { color: var(--bad); border-color: var(--bad); } .pill.needs_input { color: #fff; background: var(--warn); border-color: var(--warn); font-weight: 600; }
+.pill.working, .pill.queued { color: var(--good); border-color: var(--good); } .pill.failed { color: var(--bad); border-color: var(--bad); } .pill.needs_input { color: #fff; background: var(--warn); border-color: var(--warn); font-weight: 600; } .pill.recovery_held { color: var(--bad); border-color: var(--bad); font-weight: 600; }
 .pill.paused, .pill.pausing { color: var(--warn); border-color: var(--warn); font-weight: 600; }
 .tabs { display: flex; gap: 2px; } .tabs a { padding: 6px 12px; color: var(--muted); border-bottom: 2px solid transparent; }
 .tabs a.on { color: var(--ink); border-color: var(--accent); font-weight: 600; text-decoration: none; }
@@ -1109,8 +1111,8 @@ function filterPeople() {
   for (const row of team.querySelectorAll('.person')) row.hidden = !!query && !row.dataset.search.includes(query);
 }
 
-const STATE_LABEL = { retired: 'finished', held: 'waiting for limit', working: 'working', queued: 'starting', needs_input: 'needs input', stopped: 'stopped', sleeping: 'asleep', failed: 'failed', human: 'human', paused: 'paused', pausing: 'pausing' };
-const STATE_HELP = { retired: 'Retired worker: a direct message, human or manager mention, or follow-up assignment starts a fresh session', retired_admin: 'Retired by a person from the menu: messages, mentions and assignments no longer start a session', paused: 'Paused by a person: nothing of theirs runs and notices wait until they are resumed', pausing: 'Paused: finishing the turn in progress, then waits until resumed', held: 'Paused: its account reached a usage limit. Resumes by itself when the limit resets', working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
+const STATE_LABEL = { retired: 'finished', recovery_held: 'held for recovery', held: 'waiting for limit', working: 'working', queued: 'starting', needs_input: 'needs input', stopped: 'stopped', sleeping: 'asleep', failed: 'failed', human: 'human', paused: 'paused', pausing: 'pausing' };
+const STATE_HELP = { recovery_held: 'Held for recovery: the host restarted without proof that this session\'s previous runtime stopped. Nothing of it runs until a human manager checks and releases it (harness hold-release S-n on the Serve machine)', retired: 'Retired worker: a direct message, human or manager mention, or follow-up assignment starts a fresh session', retired_admin: 'Retired by a person from the menu: messages, mentions and assignments no longer start a session', paused: 'Paused by a person: nothing of theirs runs and notices wait until they are resumed', pausing: 'Paused: finishing the turn in progress, then waits until resumed', held: 'Paused: its account reached a usage limit. Resumes by itself when the limit resets', working: 'Working now', queued: 'About to start a turn', needs_input: 'Waiting on a decision it asked for', stopped: 'Stopped after its last turn; wakes on the next message or notice', sleeping: 'Asleep: nothing for a long while, or no session yet', failed: 'Last session failed', human: 'Human' };
 function ago(at) { if (!at) return ''; const m = Math.round((Date.now() - Date.parse(at)) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; }
 function until(at) { if (!at) return ''; const m = Math.round((Date.parse(at) - Date.now()) / 60000); return m <= 0 ? 'resetting' : m < 60 ? `resets in ${m} min` : m < 1440 ? `resets in ${Math.round(m / 60)} h` : `resets in ${Math.round(m / 1440)} d`; }
 function meter(w) {
@@ -1316,7 +1318,7 @@ function teamTree(selected) {
     // Legacy generated worker labels repeat their ticket reference; custom names stay literal.
     const generated = !p.name_custom && /^.+? · T-\d+ (.+?)( \(#\d+\))?$/.exec(fullName);
     const name = generated ? generated[1] + (generated[2] || '') : fullName;
-    const status = ['needs_input','failed','paused','pausing','held'].includes(p.state) ? STATE_LABEL[p.state] : '';
+    const status = ['recovery_held','needs_input','failed','paused','pausing','held'].includes(p.state) ? STATE_LABEL[p.state] : '';
     return el('div', {class:'person' + (p.kind === 'agent' ? ' agent' : '') + (selected === p.handle ? ' on' : ''), style:pad(depth),
       'data-handle':p.handle, 'data-search':[name,p.display,p.handle,label,p.ticket,p.ticket_label].filter(Boolean).join(' ').toLowerCase()},
       p.kind === 'agent' ? modelIcon(p.model,p.state) : el('span',{class:'dot '+p.state, role:'img','aria-label':STATE_LABEL[p.state] || p.state}),
@@ -1371,6 +1373,7 @@ function personDetailContent(p) {
     pair('Task',p.ticket ? el('a',{href:'#/tickets/'+p.ticket},[p.ticket,p.ticket_label,p.ticket_title].filter(Boolean).join(' · ')) : 'No current task'),
     pair('Last active',p.since ? ago(p.since) : 'Unknown'),pair('Waiting',waitSummary(p) || 'No recorded wait'),
     p.network ? pair('Network',p.network) : [],
+    p.recovery_hold ? pair('Recovery hold',p.recovery_hold.session+' since '+ago(p.recovery_hold.held_at)+' ('+p.recovery_hold.proof+'): '+p.recovery_hold.reason+'. Release: harness hold-release '+p.recovery_hold.session) : [],
     p.start_error ? pair('Cannot start',startLine(p.start_error)) : []);
 }
 function refreshPersonDetails() {
@@ -2311,7 +2314,7 @@ async function viewStaff(handle, tab) {
     const log = el('div', { class: 'log' });
     const progress = workerProgressLine();
     const picker = el('select', { style: 'width:auto;max-width:100%', onchange: () => { current = picker.value; count = -1; progress.update(null); load(); } },
-      d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · ${sessionCostLabel(s)}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
+      d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.recovery_hold ? 'held for recovery' : s.status} · ${s.turns} turns · ${sessionCostLabel(s)}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
     const info = el('div', { class: 'muted', style: 'margin-top:8px' });
     // T-304: burn over time for the selected session and the whole worker; the session link follows the picker.
     const sessionBurn = burnLink(current, 'session burn');
@@ -2338,6 +2341,7 @@ async function viewStaff(handle, tab) {
         s.record_bytes ? `Record ${mb(s.record_bytes)}. ` : '', sw.from ? `Took over from ${sw.from}. ` : '', sw.to ? `Handed over to ${sw.to}. ` : '',
         sw.pending ? el('b', {}, `Switches to ${sw.pending.model || (sw.pending.model === null ? 'the default model' : s.model || 'the same model')}${sw.pending.account ? ' on ' + sw.pending.account : ''} at its next turn. `) : '',
         sw.handover ? el('b', {}, 'Handover asked for: waiting for the agent\'s brief. ') : '',
+        s.recovery_hold ? el('b', { class: 'err recovery-hold' }, `Held for recovery since ${ago(s.recovery_hold.held_at)} (${s.recovery_hold.proof}): ${s.recovery_hold.reason}. It does not run until a human manager releases it with harness hold-release ${s.id}. `) : '',
         s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '', cacheLine(s));
       const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
       if (wantView === 'record') {

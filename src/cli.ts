@@ -140,6 +140,8 @@ const HELP = `harness — agent cooperation harness
   company-check                            read-only existing DB company identity check
   serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional extra company databases in the selector
   restart [--dry-run]                       gracefully restart the running host (manager only)
+  hold-release [S-n] [--port 4780]          list recovery-held sessions, or preview and release one through the running
+                                              Serve (human manager; asks you to attest at the terminal)
   daemon [--max N]                          host agent sessions only
   web [--port 4780]                         web UI only (when a daemon is already running elsewhere)
 
@@ -166,6 +168,23 @@ async function main() {
     case 'help': case '--help': case '-h': console.log(HELP); break;
     case 'init': init(); break;
     case 'restart': call('host_restart', { dry_run: rest.includes('--dry-run') }); break;
+    case 'hold-release': {
+      // T-291: forwards to the Serve that owns this home; this process never changes recovery state itself.
+      const { holdRelease, serveTransport } = await import('./hold-release-cli.ts');
+      const { canonicalHomeKey } = await import('./company.ts');
+      const session = rest.find(a => /^S-?\d+$/i.test(a));
+      const port = Number(flag('port') ?? process.env.PORT ?? 4780);
+      let prompt: ((q: string) => Promise<string>) | undefined, rl: import('node:readline/promises').Interface | undefined;
+      if (process.stdin.isTTY) {
+        rl = (await import('node:readline/promises')).createInterface({ input: process.stdin, output: process.stdout });
+        prompt = q => rl!.question(q);
+      }
+      try {
+        await holdRelease({ session: session && `S-${session.replace(/^S-?/i, '')}`, localHome: canonicalHomeKey(h.context.home),
+          localCompany: h.context.id, transport: serveTransport(port), prompt, out: text => console.log(text) });
+      } finally { rl?.close(); }
+      break;
+    }
     case 'daemon': case 'serve': case 'web': {
       const { isProviderHome } = await import('./provider-entry.ts');
       if (isProviderHome(h)) throw new HarnessError('Coordinated homes require a qualified entry; ordinary serve/daemon/web is unavailable');

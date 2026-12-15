@@ -259,11 +259,23 @@ CREATE TABLE IF NOT EXISTS company_settings (
 );
 -- T-283: sessions (and their notice claims) a Host owner found without terminal proof: the previous owner left no clean
 -- handoff bound to its nonce. Their rows and claims are preserved untouched, count against capacity, and no scheduling path
--- runs, requeues or acknowledges them; later clean restarts keep them held. Releasing a hold is a separate, reviewed contract.
+-- runs, requeues or acknowledges them; later clean restarts keep them held. Only an attested operator release (T-291) ends one.
 -- No foreign key: the hold must outlive anything that rewrites the session row.
+-- owner_nonce: the owner that recorded the hold. prior_*: the previous owner record it found (diagnostics only; NULL if none).
 CREATE TABLE IF NOT EXISTS host_recovery_holds (
   session_id INTEGER PRIMARY KEY,
-  proof TEXT NOT NULL, reason TEXT NOT NULL, held_at TEXT NOT NULL, owner_nonce TEXT NOT NULL
+  proof TEXT NOT NULL, reason TEXT NOT NULL, held_at TEXT NOT NULL, owner_nonce TEXT NOT NULL,
+  prior_nonce TEXT, prior_pid INTEGER, prior_pid_started_at TEXT
+);
+-- T-291: one row per released hold, written in the release transaction with its audit event. (session_id, owner_nonce)
+-- identifies the hold, so a repeated release after a lost acknowledgement finds this row instead of releasing again.
+-- The attestation is an operator decision (D-151), never terminal proof.
+CREATE TABLE IF NOT EXISTS host_recovery_releases (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL, owner_nonce TEXT NOT NULL,
+  hold_json TEXT NOT NULL, actor_id INTEGER NOT NULL REFERENCES staff(id), released_at TEXT NOT NULL,
+  attestation_json TEXT NOT NULL, diagnostics_json TEXT NOT NULL, transition TEXT NOT NULL, event_id INTEGER,
+  UNIQUE (session_id, owner_nonce)
 );
 CREATE TABLE IF NOT EXISTS github_deployments (
   id INTEGER PRIMARY KEY,
@@ -386,6 +398,10 @@ export class DB {
         this.raw.exec(SCHEMA);
         // columns added after the first release
         this.ensureColumn('positions', 'account_id', 'INTEGER REFERENCES accounts(id)');
+        // T-291: prior-owner diagnostics on holds recorded by the unreleased T-283 schema (throwaway homes only).
+        this.ensureColumn('host_recovery_holds', 'prior_nonce', 'TEXT');
+        this.ensureColumn('host_recovery_holds', 'prior_pid', 'INTEGER');
+        this.ensureColumn('host_recovery_holds', 'prior_pid_started_at', 'TEXT');
         this.ensureColumn('positions', 'worker_models', 'TEXT'); // optional suitable-model list; inside serialized initialization
         this.ensureColumn('positions', 'worker_model_pairs', 'TEXT'); // exact account/model choices for worker pools
         this.ensureColumn('positions', 'deleted_at', 'TEXT'); // retain historical seat/session foreign keys
