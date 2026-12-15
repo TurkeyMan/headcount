@@ -582,7 +582,7 @@ export class Host {
     const groups = this.h.unreadGroups(staffId);
     return groups.length ? `
 
-[Unread in group chats, not addressed to you: ${groups.map(g => `C-${g.id} "${g.title}" (${g.unread})`).join(', ')}. Read them with conv_read only if they bear on your work.]` : '';
+[Unread in group chats, not addressed to you: ${groups.map(g => `C-${g.id} "${g.title}" (${g.unread})`).join(', ')}. Read them only if they bear on your work: conv_read with a limit of the unread count.]` : '';
   }
 
   /** The account a session runs on: fixed once it has run, otherwise the one it would get now. */

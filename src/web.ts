@@ -20,7 +20,7 @@ import { settingsView } from './settings.ts';
 import type { HostObservation } from './settings.ts';
 export type HostObservationCallback = () => HostObservation;
 import { ticketPrLinks, type PrLink, type PrStatusCache } from './pr-status.ts';
-import { webDm, webConversation, parseWebSessionLog } from './web-message-resources.ts';
+import { webDm, webConversation, webConversationAround, parseWebSessionLog } from './web-message-resources.ts';
 import type { WaitInputs } from './waiting.ts';
 import { codexSandbox } from './codex-sandbox.ts';
 import { effectiveNetwork } from './network.ts';
@@ -397,6 +397,20 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['GET /api/conversation/:id', /^\/api\/conversation\/C?-?(\d+)$/, (m, _b, url) => {
       const raw = url.searchParams.get('before_id');
       if (raw !== null && (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw)))) throw new HarnessError('Invalid before_id');
+      // T-314: a centered window; the counts and the anchor's conversation are checked by readConversation, as for conv_read.
+      const around = url.searchParams.get('around_id'), count = (name: string) => {
+        const v = url.searchParams.get(name);
+        if (v === null) return undefined;
+        if (!/^\d{1,3}$/.test(v)) throw new HarnessError(`Invalid ${name}`);
+        return Number(v);
+      };
+      if (around !== null) {
+        if (!/^[1-9]\d*$/.test(around) || !Number.isSafeInteger(Number(around))) throw new HarnessError('Invalid around_id');
+        if (raw !== null) throw new HarnessError('around_id cannot be combined with before_id');
+        const c = webConversationAround(h, meId, Number(m[1]), Number(around), count('before'), count('after'));
+        return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
+      }
+      if (url.searchParams.has('before') || url.searchParams.has('after')) throw new HarnessError('before and after counts need around_id');
       const c = webConversation(h, meId, Number(m[1]), raw === null ? undefined : Number(raw));
       return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
     }],

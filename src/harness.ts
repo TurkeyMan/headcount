@@ -166,6 +166,9 @@ export const HANDOVER_INTRO = '[Handover] You are taking over from your own prev
 export const LIVE_HANDOVER_ASK = 'Write a brief for the agent taking over your work and give it with handover_give, then stop and end your turn. They are already at work on their own tasks and know the harness and the org, but nothing of this session. Cover: where each of your tickets and reviews stands; decisions made and why; what you tried that failed; the next steps, in order; the files, branches, worktrees, chats and articles involved; promises you made to people and anything you are waiting on. Be specific (paths, ids, names). Your tickets and review checks move to them, and this session closes, once they have received the brief. Until then keep everything as it is and start nothing new.';
 /** An agent mentioned from outside a conversation sees this many messages before the mention, within this many characters. */
 export const MENTION_CONTEXT = 5, MENTION_CONTEXT_CHARS = 1500;
+/** T-314: a centered transcript read (conv_read C-n:m or around_id). By default just the post (C-748: the reader decides how much
+ *  context it needs and asks with before/after); at most AROUND_MAX either side. */
+export const AROUND_DEFAULT = 0, AROUND_MAX = 100;
 
 const excerpt = (s: string, n = 280) => { const t = s.replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 const day = (iso: string | null) => (iso ? iso.slice(0, 10) : '');
@@ -1299,10 +1302,11 @@ export class Harness {
     const from = before[before.length - lines.length]?.id ?? messageId;
     const older = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages WHERE conversation_id=? AND id<?', convId, from)!.n;
     return [
-      `@${this.staff(authorId).handle} mentioned you in C-${convId} "${title}", a conversation you are not in.`,
+      // T-314: the post itself is C-n:m, so the reader can choose its own window around it.
+      `@${this.staff(authorId).handle} mentioned you in C-${convId}:${messageId} "${title}", a conversation you are not in.`,
       ...(lines.length ? [`The ${lines.length} message${lines.length > 1 ? 's' : ''} before it:`, ...lines] : []),
       `→ @${this.staff(authorId).handle}: ${excerpt(body, 700)}`,
-      `You may answer once with conv_post in C-${convId}; you do not join it.` + (older ? ` ${older} earlier message${older > 1 ? 's are' : ' is'} not shown: only if you cannot answer without them, page back with conv_read C-${convId} before_id ${from}.` : ''),
+      `You may answer once with conv_post in C-${convId}; you do not join it.` + (older ? ` ${older} earlier message${older > 1 ? 's are' : ' is'} not shown: only if you cannot answer without them, read more around the post with conv_read C-${convId}:${messageId} and before (at most ${AROUND_MAX}), or page back with conv_read C-${convId} before_id ${from} and a limit.` : ''),
     ].join('\n');
   }
 
@@ -1472,7 +1476,7 @@ export class Harness {
       const members = this.members(convId), dm = c.kind === 'chat' && members.length === 2;
       const author = this.staff(authorId);
       for (const sid of new Set([...(dm ? members.map(m => m.id) : []), ...((author.kind === 'human' || this.canManage(author)) ? mentioned : [])])) {
-        if (sid !== authorId) this.reviveWorker(this.staff(sid), `a message in C-${convId}`, undefined, [convId]);
+        if (sid !== authorId) this.reviveWorker(this.staff(sid), `a message in C-${convId}:${id}`, undefined, [convId], true, `C-${convId}:${id}`);
       }
       // members (and humans, who join by posting) hear the message as usual; an agent mentioned from outside gets it with its own context window
       const guests = mentioned.filter(x => !this.isMember(convId, x) && this.staff(x).kind === 'agent');
@@ -1482,7 +1486,7 @@ export class Harness {
       this.emit({
         type: 'message.posted', entity: ['conversation', convId], actor: authorId, urgent, tags: this.tagsOf('conversation', convId), excludeNoticeFor: req ? req.asker_id : excludeNoticeFor,
         notify: [...this.messageAudience(convId, authorId, id), ...mentioned.filter(x => !guests.includes(x))],
-        summary: `@${this.staff(authorId).handle} in C-${convId} "${c.title}": ${excerpt(body, 700)}`,
+        summary: `@${this.staff(authorId).handle} in C-${convId}:${id} "${c.title}": ${excerpt(body, 700)}`,
       });
       if (req) this.emit({ type: `${req.kind === 'assistance' ? 'assistance' : 'decision'}.discussed`, entity: ['request', req.id], actor: authorId, urgent: true, notify: [req.asker_id], explicitOnly: true,
         summary: `@${author.handle} in C-${convId} about your D-${req.id}: ${excerpt(body, 700)}\nIf this changes what you are asking, revise the card with decision_revise (D-${req.id}, expected_card ${this.cardToken(req)}, a note saying what changed); otherwise reply in C-${convId} that it stands.` });
@@ -1499,7 +1503,7 @@ export class Harness {
       fail(`C-${convId} would have more than ${MAX_AGENT_CHAT} members. An agent cannot grow a chat past that; open a chat with just the people who must act, or ask a human.`);
     for (const s of added) this.joinConv(convId, s.id);
     if (added.length) this.emit({ type: 'conversation.invited', entity: ['conversation', convId], actor: by, notify: added.map(s => s.id),
-      summary: `@${this.staff(by).handle} invited you to C-${convId} "${c.title}". Catch up with conv_read.` });
+      summary: `@${this.staff(by).handle} invited you to C-${convId} "${c.title}". Catch up with conv_read C-${convId} and a limit of as many recent messages as you need.` });
     return added.map(s => '@' + s.handle);
   }
 
@@ -1511,7 +1515,16 @@ export class Harness {
     this.syncConvIndex(convId);
   }
 
-  readConversation(convId: number, readerId: number, opts: { after_id?: number; before_id?: number; limit?: number } = {}) {
+  /** T-314: a bounded transcript count (window side). Rejects anything but an integer in [0, max]; never reaches SQLite unchecked. */
+  static pageCount(value: unknown, name: string, fallback: number, max: number): number {
+    if (value === undefined || value === null) return fallback;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > max) return fail(`${name} must be a whole number from 0 to ${max}.`);
+    return value;
+  }
+
+  readConversation(convId: number, readerId: number, opts: { after_id?: number; before_id?: number; limit?: number; around_id?: number; before?: number; after?: number } = {}) {
+    if (opts.around_id !== undefined) return this.readConversationAround(convId, readerId, opts.around_id, opts);
+    if (opts.before !== undefined || opts.after !== undefined) fail('before and after counts need around_id (a message ID).');
     const c = this.conversation(convId);
     // signal for branching (T-40 design): an outsider mentioned here found its context window too short
     const reader = this.staff(readerId);
@@ -1524,12 +1537,41 @@ export class Harness {
       convId, opts.after_id ?? 0, opts.before_id ?? Number.MAX_SAFE_INTEGER, Math.min(opts.limit ?? 40, 200));
     if (!opts.after_id) msgs = msgs.reverse();
     if (msgs.length) this.db.run('UPDATE conversation_members SET last_read_id=MAX(last_read_id,?) WHERE conversation_id=? AND staff_id=?', msgs[msgs.length - 1].id, convId, readerId);
+    return { ...this.conversationHeader(c), messages: msgs };
+  }
+
+  private conversationHeader(c: { id: number; title: string; kind: string; status: string; agenda: string | null; summary: string | null }) {
     return {
       id: `C-${c.id}`, title: c.title, kind: c.kind, status: c.status, agenda: c.agenda || null, summary: c.summary,
-      tags: this.tagsOf('conversation', convId), members: this.members(convId).map(m => '@' + m.handle), about: this.linksOf('conversation', convId),
-      total_messages: this.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages WHERE conversation_id=?', convId)!.n,
-      messages: msgs,
+      tags: this.tagsOf('conversation', c.id), members: this.members(c.id).map(m => '@' + m.handle), about: this.linksOf('conversation', c.id),
+      total_messages: this.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages WHERE conversation_id=?', c.id)!.n,
     };
+  }
+
+  /** T-314: the target message plus at most `before` older and `after` newer messages of the same conversation, oldest first.
+   *  The target must belong to convId (in this company's database); otherwise nothing of the transcript is returned. */
+  private readConversationAround(convId: number, readerId: number, aroundId: number,
+      opts: { after_id?: number; before_id?: number; limit?: number; before?: number; after?: number }) {
+    if (opts.after_id !== undefined || opts.before_id !== undefined || opts.limit !== undefined)
+      fail('around_id reads a window by itself; use before and after counts instead of before_id, after_id or limit.');
+    if (!Number.isSafeInteger(aroundId) || aroundId < 1) fail('around_id must be a message ID (a positive whole number).');
+    const before = Harness.pageCount(opts.before, 'before', AROUND_DEFAULT, AROUND_MAX), after = Harness.pageCount(opts.after, 'after', AROUND_DEFAULT, AROUND_MAX);
+    const c = this.conversation(convId);
+    if (!this.db.get('SELECT 1 FROM messages WHERE id=? AND conversation_id=?', aroundId, convId))
+      fail(`Message ${aroundId} is not in C-${convId}. Check the conversation and message ID (conv_read returns "id"; search returns "message_id").`);
+    const reader = this.staff(readerId);
+    if (reader.kind === 'agent' && !this.isMember(convId, readerId) && this.everMentioned(convId, reader))
+      this.emit({ type: 'mention.paged', entity: ['conversation', convId], actor: readerId,
+        summary: `@${reader.handle}, mentioned in C-${convId} from outside, read around message ${aroundId}` });
+    type Row = { id: number; author: string; at: string; body: string };
+    const select = `SELECT m.id, '@'||s.handle AS author, m.created_at AS at, m.body FROM messages m JOIN staff s ON s.id=m.author_id WHERE m.conversation_id=? AND `;
+    // One extra row each side tells whether more exists, without counting the whole transcript.
+    const older = this.db.all<Row>(select + 'm.id<? ORDER BY m.id DESC LIMIT ?', convId, aroundId, before + 1);
+    const rest = this.db.all<Row>(select + 'm.id>=? ORDER BY m.id ASC LIMIT ?', convId, aroundId, after + 2);
+    const more_before = older.length > before, more_after = rest.length > after + 1;
+    const msgs = [...older.slice(0, before).reverse(), ...rest.slice(0, after + 1)];
+    // A jump to one post can skip unread history before the window, so a centered read never moves last_read_id (C-871).
+    return { ...this.conversationHeader(c), messages: msgs, window: { around_id: aroundId, before, after, more_before, more_after } };
   }
 
   listConversations(opts: { member?: number; kind?: string; status?: string; tags?: string[]; limit?: number }) {
@@ -3623,7 +3665,8 @@ export class Harness {
   }
 
   /** Retirement keeps identity and history; an intentional contact starts a fresh session, never an old native session. */
-  private reviveWorker(s: Staff, reason: string, ticketId?: number, conversations: number[] = [], queue = true) {
+  /** post (T-314): the C-n:m that woke them, so the prompt names the post rather than a whole conversation. */
+  private reviveWorker(s: Staff, reason: string, ticketId?: number, conversations: number[] = [], queue = true, post?: string) {
     if (s.status !== 'retired' || s.kind !== 'agent' || s.admin_retired_at) return;
     const role = this.lastWorkerPosition(s.id);
     if (!role || role.deleted_at) return;
@@ -3633,7 +3676,8 @@ export class Harness {
     if (queue) {
       const earlier = last ? `Earlier session: S-${last.id}. Read its record if needed; its home and native session have ended. ` : '';
       const followup = ticketId ? `Read T-${ticketId} with ticket_get and reassess the issue in light of the follow-up assignment.`
-        : `Read ${conversations.map(id => `C-${id}`).join(', ')} with conv_read and answer the new message.`;
+        : post ? `Read the new message with conv_read ${post} (add before to see what led up to it) and answer it.`
+        : `Read ${conversations.map(id => `C-${id}`).join(', ')} with conv_read and a limit, and answer the new message.`;
       const prompt = this.startupGuidance() ? renderEntry('revival', {
         'task.reason': reason, 'role.title': role.title, 'task.earlierSession': earlier, 'task.followup': followup,
       }) : `You have been revived for ${reason}. Your role is ${role.title}. ${earlier}${followup}`;
@@ -3962,6 +4006,16 @@ export class Harness {
 }
 
 /** Accepts 12, "12", "T-12", "C-12", "S-12", "V-12". */
+/** T-314: a conversation reference for reads. "C-14" names the conversation; "C-14:7619" also names one post in it.
+ *  Other conversation tools keep parseId, so the post form is only accepted where a read can centre on it. */
+export function parseConversationRef(ref: string | number): { conversation: number; message?: number } {
+  const m = typeof ref === 'string' ? /^\s*C-?([1-9]\d*):([1-9]\d*)\s*$/i.exec(ref) : null;
+  if (!m) return { conversation: parseId(ref) };
+  const conversation = Number(m[1]), message = Number(m[2]);
+  if (!Number.isSafeInteger(conversation) || !Number.isSafeInteger(message)) fail(`Bad reference: ${ref}`);
+  return { conversation, message };
+}
+
 export function parseId(ref: string | number): number {
   const n = typeof ref === 'number' ? ref : Number(String(ref).trim().replace(/^[A-Za-z]-?/, '').replace(/^#/, ''));
   return Number.isInteger(n) && n > 0 ? n : fail(`Bad reference: ${ref}`);

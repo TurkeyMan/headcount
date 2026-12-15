@@ -402,10 +402,11 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   morgan('conv_post', { conversation: `C-${c}`, message: '@extra0 what is the retry count?' });
   const brief = notices('extra0');
   assert.equal(brief.length, 1, 'one notice for the outsider');
-  assert.match(brief[0], /mentioned you in C-\d+ .*a conversation you are not in/);
+  const mentionPost = h.db.get<{ id: number }>('SELECT id FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 1', c)!.id;
+  assert.match(brief[0], new RegExp(`mentioned you in C-${c}:${mentionPost} .*a conversation you are not in`), 'T-314: the brief names the post itself');
   assert.match(brief[0], /The 5 messages before it:\n  @/, 'a short window of what led up to it');
   assert.match(brief[0], /→ @morgan: @extra0 what is the retry count\?/);
-  assert.match(brief[0], /earlier messages are not shown: .*conv_read C-\d+ before_id \d+/, 'and how to page back for more');
+  assert.match(brief[0], new RegExp(`earlier messages are not shown: .*conv_read C-${c}:${mentionPost} and before .*conv_read C-${c} before_id \\d+ and a limit`), 'and how to read more around it or page back');
   assert.ok(brief[0].length < 2600, 'kept small');
   guest('conv_post', { conversation: `C-${c}`, message: 'Three, fixed.' });
   assert.ok(!h.isMember(c, h.staff('extra0').id), 'answering does not make them a member');

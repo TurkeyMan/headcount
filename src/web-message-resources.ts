@@ -20,6 +20,10 @@ export function webDm(h: Harness, meId: number, other: number) {
 export function webConversation(h: Harness, meId: number, id: number, before_id?: number) {
   return { ...h.readConversation(id, meId, { limit: 200, before_id }), spend: h.spendOf('conversation', id) };
 }
+/** T-314: the permalink window; the same validation and read rules as conv_read with around_id. */
+export function webConversationAround(h: Harness, meId: number, id: number, around_id: number, before?: number, after?: number) {
+  return { ...h.readConversation(id, meId, { around_id, before, after }), spend: h.spendOf('conversation', id) };
+}
 export function parseWebSessionLog(text: string, tail: number) {
   const entries: { at: string; kind: string; text: string }[] = [];
   for (const line of text.split('\n')) {
