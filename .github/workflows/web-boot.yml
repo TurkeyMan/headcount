@@ -37,6 +37,7 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/people-escape-layers.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/people-touch-layers.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/message-panes-ordinary.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/message-links.ts
         env:
           FAILURE_DIR: ${{ runner.temp }}
       - if: failure()

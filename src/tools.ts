@@ -4,7 +4,7 @@ import { commandFile, commandLogPath, commandOutput, commandResult, recordComman
 import { cpSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { BROADCAST_DELIVERIES, Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId } from './harness.ts';
+import { BROADCAST_DELIVERIES, Harness, HarnessError, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId, parseConversationRef, AROUND_DEFAULT, AROUND_MAX } from './harness.ts';
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
@@ -286,9 +286,17 @@ tool('attachment_view', 'Look at an image someone posted in a conversation. Mess
   const x = c.h.attachment(parseId(a.attachment));
   return new ToolImage(`A-${x.id}: ${x.mime}, ${x.bytes < 1024 ? `${x.bytes} bytes` : `${Math.round(x.bytes / 1024)} KB`}, posted by ${x.author} in C-${x.conversation_id} at ${x.created_at}`, x.mime, readFileSync(x.file));
 });
-tool('conv_read', 'Read a conversation transcript (any conversation, including ones you were not part of). Returns the latest messages by default; page back with before_id.', {
-  conversation: id('e.g. C-5'), limit: z.number().optional(), before_id: z.number().optional(), after_id: z.number().optional(),
-}, (c, a) => c.h.readConversation(parseId(a.conversation), c.staffId, a));
+tool('conv_read', 'Read a conversation transcript (any conversation, including ones you were not part of). "C-5" returns the latest messages; page back with before_id. "C-5:812" names one post (message 812) and returns just that post; add before/after to include that many older/newer messages around it (oldest first; the reply says whether more exists either side). A message ID is "id" here, "message_id" in search, or the last number of a web link …/#/conversations/C-5/message/812.', {
+  conversation: id('e.g. C-5, or C-5:812 for one post and its surroundings'), limit: z.number().optional(), before_id: z.number().optional(), after_id: z.number().optional(),
+  around_id: z.number().optional().describe('Message ID to centre on (same as C-5:812); must belong to this conversation. Not combinable with limit, before_id or after_id.'),
+  before: z.number().optional().describe(`Centered read: older messages to include, 0-${AROUND_MAX} (default ${AROUND_DEFAULT})`),
+  after: z.number().optional().describe(`Centered read: newer messages to include, 0-${AROUND_MAX} (default ${AROUND_DEFAULT})`),
+}, (c, a) => {
+  const ref = parseConversationRef(a.conversation);
+  if (ref.message !== undefined && a.around_id !== undefined && a.around_id !== ref.message)
+    throw new HarnessError(`${a.conversation} already names message ${ref.message}; around_id ${a.around_id} conflicts with it. Give one anchor.`);
+  return c.h.readConversation(ref.conversation, c.staffId, { ...a, around_id: a.around_id ?? ref.message });
+});
 tool('conv_list', 'List conversations, most recently active first. Defaults to the ones you are in.', {
   mine: z.boolean().optional().describe('Default true; false lists the whole organisation'), kind: z.enum(['chat', 'escalation', 'decision']).optional(),
   status: z.enum(['open', 'concluded']).optional(), tags, limit: z.number().optional(),
