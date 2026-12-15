@@ -481,6 +481,8 @@ function sessionCostLabel(s) {
   return [sp?.cost_usd == null ? 'reported cost unknown' : `${usd(sp.cost_usd)} reported`,
     e?.turns ? `API eq. partial ${e.usd == null ? 'unavailable' : usd(e.usd)} (${e.covered_turns}/${e.turns} turns; writes excluded)` : ''].filter(Boolean).join(' · ');
 }
+/** T-304: a link to the burn page (#/burn/<ref>) for a ticket, session or worker. */
+const burnLink = (ref, text = 'burn') => el('a', { class: 'chip', href: '#/burn/' + encodeURIComponent(ref), title: 'Cost and tokens over time' }, text);
 function spendChip(sp, what) {
   if (!sp || !sp.turns) return el('span', { class: 'chip spend', title: `No turns recorded for this ${what} yet. Spend is counted from the ledger, per finished turn.` }, el('b', {}, 'spend'), '—');
   const priced = sp.turns - sp.unpriced, counted = sp.turns - sp.uncounted;
@@ -1889,6 +1891,7 @@ async function route() {
     else if (section === 'decisions') await viewDecisions();
     else if (section === 'graveyard') { location.hash = id ? '#/team/' + id : '#/team'; }
     else if (section === 'stoppages') await viewStoppages();
+    else if (section === 'burn') await viewBurn(id);
     // the landing view replaces the bare entry rather than adding one, so Back from it leaves the app instead of bouncing here again
     else location.replace('#/team/' + ((S.staff.find(s => s.kind === 'agent') || S.staff[0] || {}).handle || S.me));
   } catch (e) { if(epoch===contextEpoch&&sequence===routeEpoch&&(section!=='kb'||kbRenderEpoch===kbEpoch))main.replaceChildren(el('div', { class: 'empty err' }, e.message)); }
@@ -2289,6 +2292,10 @@ async function viewStaff(handle, tab) {
     const picker = el('select', { style: 'width:auto;max-width:100%', onchange: () => { current = picker.value; count = -1; progress.update(null); load(); } },
       d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · ${sessionCostLabel(s)}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
     const info = el('div', { class: 'muted', style: 'margin-top:8px' });
+    // T-304: burn over time for the selected session and the whole worker; the session link follows the picker.
+    const sessionBurn = burnLink(current, 'session burn');
+    sessionBurn.addEventListener('click', () => { sessionBurn.href = '#/burn/' + encodeURIComponent(current); });
+    const burnLinks = el('span', { style: 'margin-left:10px' }, sessionBurn, ' ', burnLink('@' + handle, 'worker burn'));
     const KIND = { PROMPT: 'received', STEER: 'received while working', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
     // T-7: the activity log (the harness's short notes) or the full record (every message, call and result, across runtimes)
     let view = 'log';
@@ -2364,7 +2371,7 @@ async function viewStaff(handle, tab) {
     const earlier = d.sessions.length > 1 ? el('div', { class: 'muted', style: 'margin:4px 0' }, `${d.sessions.length - 1} earlier session${d.sessions.length > 2 ? 's' : ''} for this agent: ${d.sessions.slice(1).map(x => `${x.id} (${x.turns} turns${x.error ? ', ' + x.error.slice(0, 40) : ''})`).join(', ')}. Pick one above to read it.`) : null;
     // Keep progress above the scroller so it is visible when the transcript opens at the latest entry.
     body.before(progress.node);
-    body.append(el('div', { class: 'sesshead' }, el('label', { style: 'font-weight:600;margin-right:6px' }, 'Session'), picker, views, earlier, info, moveBox), log); main.append(composer);
+    body.append(el('div', { class: 'sesshead' }, el('label', { style: 'font-weight:600;margin-right:6px' }, 'Session'), picker, views, burnLinks, earlier, info, moveBox), log); main.append(composer);
     try { await load(); }
     catch (e) { if (isCurrent()) throw e; }
     if (isCurrent()) { body.scrollTop = body.scrollHeight; every(load); }
@@ -2622,7 +2629,7 @@ function renderTicket(t) {
   const metadata=disclosure('metadata','Ticket details',
     el('div',{class:'meta'},t.label?el('span',{class:'lbl'},t.label):null,
       el('span',{class:'muted'},`Kind: ${t.kind}`),el('span',{class:'st '+t.priority,title:'Priority'},t.priority),
-      t.owner?metaChip('owner',t.owner):null,spendChip(t.spend,'ticket'),
+      t.owner?metaChip('owner',t.owner):null,spendChip(t.spend,'ticket'),burnLink(t.ref,'burn over time'),
       t.project?refChip(t.project,t.project+(t.milestone?' '+t.milestone:'')):null,
       t.parent?tChip(t.parent,'under'):null,t.origin?tChip(t.origin,'found in'):null,
       t.tags.map(x=>el('span',{class:'muted'},'#'+x))),
@@ -2964,6 +2971,35 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
         if (isNew) location.hash = destination; else route(); return 'Saved';
       }),
       isNew ? null : act('Remove', async () => { if (!current()) return ''; if (!confirm('Remove this account? Role model lists keep unavailable pairs until you remove them. The profile directory and its sign-in stay on disk.')) return ''; await tool('account_delete', { name: a.name }); if (!current()) return ''; location.hash = '#/accounts'; refresh(); return ''; }, ''))));
+}
+
+// ── burn (T-304): cost and token burn for the company, a project, a worker, a session or a ticket ──
+let burnPanel = null;
+async function viewBurn(ref, epoch = contextEpoch, sequence = routeEpoch) {
+  const current = () => epoch === contextEpoch && sequence === routeEpoch;
+  burnPanel?.dispose(); burnPanel = null;
+  const scopeOf = r => !r ? { scope: 'company', label: 'Company' } : r.startsWith('P:') ? { scope: 'project', id: r.slice(2), label: r }
+    : r[0] === '@' ? { scope: 'staff', id: r.slice(1), label: r } : /^T-\d+$/.test(r) ? { scope: 'ticket', id: r, label: r }
+    : /^S-\d+$/.test(r) ? { scope: 'session', id: r, label: r } : null;
+  const scope = scopeOf(ref);
+  if (!scope) throw Error('Unknown burn context: ' + ref);
+  const projects = await api('projects').catch(() => []);
+  if (!current()) return;
+  const { mountBurn } = await import('/assets/burn.js');
+  if (!current()) return;
+  const picker = el('select', { 'aria-label': 'Burn context', onchange: e => { location.hash = '#/burn' + (e.target.value ? '/' + encodeURIComponent(e.target.value) : ''); } },
+    el('option', { value: '' }, 'Company'), projects.map(p => el('option', { value: 'P:' + p.slug }, `Project: ${p.name}`)),
+    scope.scope !== 'company' && scope.scope !== 'project' ? el('option', { value: ref }, ref) : null);
+  picker.value = ref || '';
+  shell.setSidebar('burn', el('div', { class: 'list' }, el('a', { class: 'row' + (!ref ? ' on' : ''), href: '#/burn' }, 'Company'),
+    projects.map(p => el('a', { class: 'row' + (ref === 'P:' + p.slug ? ' on' : ''), href: '#/burn/' + encodeURIComponent('P:' + p.slug) }, p.name, el('div', { class: 'sub' }, 'Project')))));
+  const host = el('div');
+  const back = scope.scope === 'staff' ? el('a', { href: hrefFor(ref) }, 'Open ' + ref) : scope.scope === 'ticket' ? el('a', { href: hrefFor(ref) }, 'Open ' + ref) : null;
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Burn'), el('div', { class: 'meta' }, 'Cost and tokens from the ledger, one row per finished turn. ',
+    'Claude figures are the Claude SDK\'s estimates; Codex figures are partial API-equivalent estimates; providers without ledger rows are unknown, not zero.')),
+    el('div', { class: 'body' }, el('div', { class: 'bar', style: 'gap:8px;align-items:center' }, el('label', {}, 'Context ', picker), back), host));
+  burnPanel = mountBurn({ host, read: q => api('burn?' + q), scopes: [scope], hrefFor: r => r.startsWith('P:') ? '#/burn/' + encodeURIComponent(r) : hrefFor(r),
+    title: scope.scope === 'company' ? 'Company burn' : 'Burn' });
 }
 
 // ── stoppages (T-56): where work is stopped, for managers ──

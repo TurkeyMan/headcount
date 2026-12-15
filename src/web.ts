@@ -519,6 +519,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const assets: Record<string, [string, string]> = {
         '/assets/company-guidance.js': ['company-guidance.js', 'text/javascript; charset=utf-8'],
         '/assets/review-criteria.js': ['review-criteria.js', 'text/javascript; charset=utf-8'],
+        '/assets/burn.js': ['burn.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.js': ['member-activity.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],
         '/assets/octicons.js': ['octicons.js', 'text/javascript; charset=utf-8'],

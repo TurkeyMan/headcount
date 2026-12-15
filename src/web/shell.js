@@ -46,7 +46,7 @@ export function createShell({ root, onNavigate = () => {} }) {
     ['team', 'People', 'Messages'], ['conversations', 'Chats', 'Conversations'],
     ['decisions', 'Attention', 'Attention'], ['tickets', 'Tickets', 'Tickets'], ['kb', 'Find', 'Find'],
     ['inbox', 'Inbox', 'Inbox'], ['settings', 'Server', 'Server configuration'],
-    ['stoppages', 'Stopped', 'Stoppages'], ['projects','Projects','Projects'],
+    ['stoppages', 'Stopped', 'Stoppages'], ['burn', 'Burn', 'Cost and token burn'], ['projects','Projects','Projects'],
   ];
   const links = new Map(), sidebars = new Map(), routes = new Map();
   const sidebarKey = view => ['accounts','roles','company','projects'].includes(view) ? 'settings' : view;
