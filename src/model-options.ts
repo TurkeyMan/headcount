@@ -12,7 +12,7 @@ export function modelOptions(h: Harness, at = Date.now()) {
     const key = `${row.runtime}:${row.model}`;
     counts.set(key, (counts.get(key) ?? 0) + row.uses);
   }
-  const models = new Map<string, { id: string; name: string; provider: string; accounts: string[]; uses: number }>();
+  const models = new Map<string, { id: string; name: string; provider: string; accounts: string[]; uses: number; effort_by_account?: Record<string, string[]> }>();
   const accounts = h.accounts();
   const accountsById = new Map(accounts.map(account => [account.id, account]));
   for (const a of accounts) {
@@ -21,6 +21,7 @@ export function modelOptions(h: Harness, at = Date.now()) {
       const key = `${a.provider}:${m.id}`;
       const row = models.get(key) ?? { id: m.id, name: m.name || m.id, provider: a.provider, accounts: [], uses: counts.get(key) ?? 0 };
       if (!row.accounts.includes(a.name)) row.accounts.push(a.name);
+      if (m.effort_levels?.length) (row.effort_by_account ??= {})[a.name] = m.effort_levels;
       models.set(key, row);
     }
   }

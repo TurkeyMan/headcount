@@ -27,6 +27,13 @@
 .model-action-choice input { width:auto; margin:0; }
 
 .model-action { cursor:pointer; }
+.model-effort { width:auto; max-width:100%; margin-inline:4px; }
+.model-effort-status { margin-inline:4px; }
+.role-model-entries { list-style:none; margin:0 0 8px; padding:0; }
+.role-model-entry { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 0; border-bottom:1px solid var(--line); }
+.role-model-entry > span:first-child { flex:1 1 180px; overflow-wrap:anywhere; }
+.role-effort { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin:0; }
+.role-effort input { width:100px; margin:0; }
 html, body { height: 100%; margin: 0; }
 body { font: 14px/1.5 system-ui, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); display: grid; grid-template-columns: 264px 1fr; }
 a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
@@ -2019,18 +2026,27 @@ async function openModelDialog(d) {
     let selected = null;
     const account = el('select', { id: 'switch-account', 'aria-label': 'Target account' });
     const chosen = el('p');
+    const effort = el('select', { id: 'switch-effort', 'aria-label': 'Target reasoning effort' });
+    const effortWarning = el('span', { class: 'muted' });
+    const effortField = el('label', { hidden: true }, 'Reasoning effort ', effort, ' ', effortWarning);
+    const syncEffort = () => {
+      const levels = selected?.effort_by_account?.[account.value] ?? [];
+      effortField.hidden = !levels.length;
+      setEffortOptions(effort, levels, null, 'Inherit effort');
+      effortWarning.textContent = selected?.provider === 'claude' ? CLAUDE_EFFORT_HINT : '';
+    };
     const actions = el('fieldset', { class: 'model-action-choice' }, el('legend', {}, 'Action'));
     const swap = el('input', { type: 'radio', name: 'model-change-action', value: 'session_switch', checked: true });
     const handover = el('input', { type: 'radio', name: 'model-change-action', value: 'session_handover' });
     actions.append(el('label', {}, swap, 'Direct swap'), el('label', {}, handover, 'Hand over'));
     const ready = () => { commit.disabled = busy || committed || !selected || !account.value; };
     const edited = () => { if (busy || committed) return; status.className = ''; status.textContent = 'Selection is not applied until you choose Commit.'; ready(); };
-    account.addEventListener('change', edited); swap.addEventListener('change', edited); handover.addEventListener('change', edited);
+    account.addEventListener('change', () => { syncEffort(); edited(); }); effort.addEventListener('change', edited); swap.addEventListener('change', edited); handover.addEventListener('change', edited);
     commit.onclick = async () => {
       if (!dialogCurrent() || busy || committed || pendingModelCommits.has(commitKey) || !selected || !account.value) return;
       // Capture the complete draft before any asynchronous validation or request.
       const name = handover.checked ? 'session_handover' : 'session_switch';
-      const target = { session: session.session, model: selected.id, account: account.value };
+      const target = { session: session.session, model: selected.id, account: account.value, ...(effort.value ? { effort: effort.value } : {}) };
       const provider = selected.provider;
       busy = true; pendingModelCommits.add(commitKey); ready(); cancel.disabled = true;
       content.querySelectorAll('button, input, select').forEach(e => e.disabled = true);
@@ -2041,8 +2057,11 @@ async function openModelDialog(d) {
         const pending = current.sessions.find(s => s.id === target.session)?.switching;
         if (current.active?.session !== target.session || pending?.pending || pending?.handover)
           throw Error('This session changed or already has a pending request. Close and reopen the dialog.');
-        if (!catalogue.models.some(m => m.id === target.model && m.provider === provider && m.accounts.includes(target.account)))
+        const choice = catalogue.models.find(m => m.id === target.model && m.provider === provider && m.accounts.includes(target.account));
+        if (!choice)
           throw Error('This model/account choice is no longer reported as available. Choose another target or reopen the dialog.');
+        if (target.effort && !choice.effort_by_account?.[target.account]?.includes(target.effort))
+          throw Error('That effort is no longer reported for this model and account. Reopen the dialog to see the current levels.');
         const result = await tool(name, target);
         committed = true;
         if (dialogCurrent()) { status.textContent = String(result); cancel.textContent = 'Close'; }
@@ -2059,6 +2078,7 @@ async function openModelDialog(d) {
       if (busy || committed) return;
       selected = m; chosen.textContent = `Selected: ${m.id} (${m.provider})`;
       account.replaceChildren(...m.accounts.map(a => el('option', { value: a, selected: a === session.account }, a)));
+      syncEffort();
       edited();
     };
     const rows = models => models.map(m => el('button', { type: 'button', onclick: () => choose(m) }, `${m.name}${m.name !== m.id ? ' · ' + m.id : ''} · ${m.provider}${m.uses ? ' · ' + m.uses + ' completed turns' : ''}`));
@@ -2067,11 +2087,58 @@ async function openModelDialog(d) {
       el('div', { class: 'model-options' }, popular.length ? rows(popular) : el('p', {}, 'No available models have recorded turns in the last 7 days.')),
       el('details', {}, el('summary', {}, `All available models (${data.models.length})`), el('div', { class: 'model-options' }, rows(data.models))),
       el('p', { class: 'muted' }, 'Availability uses the last reported account catalogues; it may have changed. Popularity counts completed turns across this company. Unlisted or unreported models cannot be selected here.'),
-      chosen, el('label', { for: 'switch-account' }, 'Target account'), account,
+      chosen, el('label', { for: 'switch-account' }, 'Target account'), account, effortField,
       el('p', {}, 'Direct swap: keeps this session and applies at the next turn, after any turn in progress. Same runtime resumes its context; across runtimes, visible history is translated and reasoning stays behind. The new model may incur a full context read.'),
       el('p', {}, 'Hand over: asks this agent to write a brief, then starts a fresh session of the same agent and home. The brief and waiting prompt carry over; the earlier record remains available for detail. Full context is not replayed.'), actions);
     status.textContent = data.models.length ? 'Select a model and action, then choose Commit.' : 'No model catalogues are available. Check Accounts for model availability.';
   } catch (e) { if (dialogCurrent()) { status.className = 'err'; status.textContent = e.message; } }
+}
+
+const CLAUDE_EFFORT_HINT = 'Changing Claude effort may make the next turn read its context uncached.';
+const effortLabel = level => level === 'xhigh' ? 'Extra high' : level.charAt(0).toUpperCase() + level.slice(1);
+
+function setEffortOptions(select, levels, value, empty) {
+  select.replaceChildren(el('option', { value: '' }, empty),
+    ...levels.map(level => el('option', { value: level }, effortLabel(level))));
+  select.value = levels.includes(value) ? value : '';
+}
+
+function liveEffortControl(session, send) {
+  if (!session?.effort || (!session.effort.levels.length && session.effort.override == null)) return null;
+  const select = el('select', { class: 'model-effort', 'aria-label': 'Session reasoning effort' });
+  const status = el('span', { class: 'model-effort-status', role: 'status' });
+  let current = session.effort;
+  const sync = () => {
+    const source = { session: 'session', person: 'person', role: 'role', runtime: 'runtime default' }[current.source];
+    const inherited = current.override != null ? 'Reset to inherited effort'
+      : current.value ? `${effortLabel(current.value)} (${source})`
+      : current.default_effort ? `${effortLabel(current.default_effort)} (runtime default)` : 'Runtime default';
+    setEffortOptions(select, current.levels, current.source === 'session' ? current.value : null, inherited);
+    if (current.override != null && current.value === null) {
+      select.append(el('option', { value: 'unavailable', disabled: true }, 'Runtime default (override unavailable)'));
+      select.value = 'unavailable';
+    }
+    select.title = [`Effort source: ${source}. Applies from the next turn.`,
+      session.provider === 'claude' ? CLAUDE_EFFORT_HINT : ''].filter(Boolean).join(' ');
+  };
+  sync();
+  select.addEventListener('change', async () => {
+    select.disabled = true;
+    status.textContent = '';
+    try {
+      current = await send('session_effort', { session: session.session, effort: select.value || null,
+        expected: { model: session.model, account: session.account } });
+      status.className = 'model-effort-status muted';
+      status.textContent = session.provider === 'claude' ? 'Applies from the next turn. ' + CLAUDE_EFFORT_HINT : 'Applies from the next turn.';
+    } catch (e) {
+      status.className = 'model-effort-status err';
+      status.textContent = e.message;
+    } finally {
+      sync();
+      select.disabled = false;
+    }
+  });
+  return el('span', {}, select, status);
 }
 
 function workerProgressLine(withHistory = false) {
@@ -2139,7 +2206,7 @@ async function viewStaff(handle, tab) {
   const origin = location.hash;
   const top = el('div', { class: 'top' }, el('h1', { title: d.name !== d.display ? d.name : null }, linkify(d.display || d.name)),
     el('div', { class: 'meta' }, '@' + d.handle + ' · ' + (d.positions.map(p => p.title).join(', ') || 'no seat') + ' · ',
-      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('button', { class: 'pill model-action', disabled: !d.active, onclick: () => openModelDialog(d), title: d.active ? 'Change the model for this live session' : 'No live session. Change next-session defaults in Settings.' }, d.active && (d.active.started || d.active.model) ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`, d.active ? ' ▾' : '') : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
+      el('span', { class: 'pill ' + d.state, title: STATE_HELP[d.state] }, STATE_LABEL[d.state]), agent ? el('button', { class: 'pill model-action', disabled: !d.active, onclick: () => openModelDialog(d), title: d.active ? 'Change the model for this live session' : 'No live session. Change next-session defaults in Settings.' }, d.active && (d.active.started || d.active.model) ? (d.active.model || 'model not reported yet') : `next: ${d.resolved.model || 'account default'}`, d.active ? ' ▾' : '') : null, agent ? liveEffortControl(d.active, tool) : null, d.ticket ? ticketRef(d.ticket, d.ticket_label, d.ticket_title) : null, d.now ? [' · ', linkify(d.now)] : ''),
     el('div', { class: 'tabs' }, tabs.map(([k, label]) => el('a', { href: `#/team/${handle}/${k}`, class: tab === k ? 'on' : '' }, label)),
       typeof openBesideLink === 'function' && handle !== S.me ? openBesideLink({ kind: 'worker', id: handle }) : null));
   const body = el('div', { class: 'body' });
@@ -2251,14 +2318,14 @@ async function viewStaff(handle, tab) {
       const s = d.sessions.find(x => x.id === current);
       moveBox.hidden = !['running', 'idle', 'queued'].includes(s.status);
       if (moveBox.hidden) return;
-      const rt = await runtimePicker('', '', { account: s.account, account_source: 'as now', model: s.model, model_source: 'as now' }, [], api);
+      const rt = await runtimePicker('', '', { account: s.account, account_source: 'as now', model: s.model, model_source: 'as now', provider: s.runtime, sessionTarget: true }, [], api);
       const msg = el('div', { class: 'muted', style: 'margin-top:6px' });
       const go = (toolName, extra = {}) => async () => {
-        try { msg.className = 'muted'; msg.textContent = String(await tool(toolName, { session: s.id, ...(rt.account.value ? { account: rt.account.value } : {}), ...(rt.modelValue ? { model: rt.modelValue } : {}), ...extra })); setTimeout(route, 3000); }
+        try { msg.className = 'muted'; msg.textContent = String(await tool(toolName, { session: s.id, ...(rt.account.value ? { account: rt.account.value } : {}), ...(rt.modelValue ? { model: rt.modelValue } : {}), ...(rt.effortValue ? { effort: rt.effortValue } : {}), ...extra })); setTimeout(route, 3000); }
         catch (e) { msg.className = 'err'; msg.textContent = e.message; }
       };
       moveBox.replaceChildren(el('summary', {}, 'Change model or account…'),
-        el('div', { style: 'display:flex;gap:8px;margin-top:6px;flex-wrap:wrap' }, rt.account, rt.model), rt.says,
+        el('div', { style: 'display:flex;gap:8px;margin-top:6px;flex-wrap:wrap' }, rt.account, rt.model, rt.effortField), rt.says,
         el('div', { style: 'margin-top:6px;display:flex;gap:8px;flex-wrap:wrap' },
           el('button', { onclick: go('session_switch'), title: 'Keeps the whole history. Same runtime: resumes exactly. Claude ↔ Codex: history translated, reasoning left behind. The first turn on the new model reads all of it uncached.' }, 'Switch, keeping full history'),
           el('button', { onclick: go('session_handover'), title: 'The agent writes a brief; a fresh session starts from it on the new model and can page this one\'s record.' }, 'Hand over to a fresh session')),
@@ -2306,15 +2373,16 @@ async function viewStaff(handle, tab) {
       agent ? [el('h2', {}, 'Standing prompt for the next turn'), el('div', { class: 'card' }, el('pre', {}, d.system_prompt))] : null].flat(Infinity).filter(Boolean));
   } else if (tab === 'settings') {
     const name = el('input', { value: d.name });
-    const { account, model, says } = await runtimePicker(d.account, d.model, { ...d.fallback, by_account: d.by_account }, [], api);
+    const runtime = await runtimePicker(d.account, d.model, { ...d.fallback, by_account: d.by_account, savedEffort: d.effort }, [], api);
+    const { account, model, says, effortField } = runtime;
     const live = d.active && d.active.started ? d.active : null;
     const persona = el('textarea', { value: d.persona || '', style: 'min-height:120px' }), expertise = el('input', { value: d.expertise.join(', '), placeholder: 'repos, subsystems, domains (comma separated)' });
     body.append(live ? el('div', { class: 'card', style: 'border-left:4px solid var(--good)' }, el('strong', {}, `Running now: ${live.model || 'model not reported yet'}`),
         ` · ${live.provider === 'codex' ? 'Codex' : 'Claude Code'} on the ${live.account || 'default'} account · session ${live.session}`,
-        el('div', { class: 'muted' }, 'A session keeps the account and model it started with. What you set below applies from this agent\'s next session.')) : null,
-      el('div', { class: 'card' }, el('div', { class: 'grid2' }, field('Name', name), field('Account for the next session', account), field('Model for the next session', model), field('Expertise: what others should ask this person about', expertise)),
+        el('div', { class: 'muted' }, 'Account and model changes apply to the next session. If this session inherits the person\'s effort setting, an effort change applies on its next turn.')) : null,
+      el('div', { class: 'card' }, el('div', { class: 'grid2' }, field('Name', name), field('Account for the next session', account), field('Model for the next session', model), effortField, field('Expertise: what others should ask this person about', expertise)),
       says, field('Persona (individual character and working style, on top of the role prompt)', persona),
-      el('div', { class: 'actions' }, act('Save', async () => { await tool('staff_set', { handle, name: name.value, model: model.querySelector('input').value.trim(), account: account.value, persona: persona.value, expertise: list(expertise.value) }); refresh(); return 'Saved. Applies from the next session.'; }))),
+      el('div', { class: 'actions' }, act('Save', async () => { await tool('staff_set', { handle, name: name.value, model: model.querySelector('input').value.trim(), account: account.value, ...(runtime.effortValue !== undefined ? { effort: runtime.effortValue } : {}), persona: persona.value, expertise: list(expertise.value) }); refresh(); return 'Saved.'; }))),
       el('p', { class: 'muted' }, 'Roles, their prompts and default account and model are managed under ', el('a', { href: '#/roles/' + ((d.positions[0] || {}).slug || '') }, 'Roles'), '.'));
   }
 }
@@ -2715,6 +2783,24 @@ async function runtimePicker(accountName, modelName, fallback, suitableModels = 
     accounts.map(a => el('option', { value: a.name, selected: a.name === accountName }, `${a.name} · ${runs(a)}`)));
   const id = 'models-' + Math.random().toString(36).slice(2), options = el('datalist', { id }), model = el('input', { value: modelName || '', list: id });
   const says = el('div', { class: 'muted', style: 'font-size:12px;margin-top:3px' });
+  const effort = el('select', { 'aria-label': 'Reasoning effort' });
+  const effortField = el('label', { hidden: true }, 'Reasoning effort ', effort);
+  let effortKey, draftEffort = fallback?.savedEffort ?? null;
+  effort.addEventListener('change', () => { draftEffort = effort.value || null; });
+  const syncEffort = (a, id) => {
+    const key = JSON.stringify([a?.name, id]);
+    if (effortKey !== undefined && effortKey !== key) draftEffort = null;
+    effortKey = key;
+    const levels = a?.usage?.models?.find(m => m.id === id)?.effort_levels ?? [];
+    const unavailable = draftEffort !== null && !levels.includes(draftEffort);
+    effortField.hidden = !levels.length && !unavailable;
+    setEffortOptions(effort, levels, draftEffort, 'Inherit effort');
+    if (unavailable) {
+      effort.append(el('option', { value: draftEffort, disabled: true }, `${effortLabel(draftEffort)} (unavailable)`));
+      effort.value = draftEffort;
+    }
+    effort.title = a?.provider === 'claude' ? CLAUDE_EFFORT_HINT : '';
+  };
   const sync = () => {
     const chosen = accounts.find(x => x.name === account.value), a = chosen || accounts.find(x => x.name === fallback?.account);
     if (roleSelection) {
@@ -2722,12 +2808,14 @@ async function runtimePicker(accountName, modelName, fallback, suitableModels = 
         .map(a => a.default_model || a.usage?.default_model).filter(Boolean);
       options.replaceChildren(...[...new Set(advertised)].map(m => el('option', { value: m }, m)));
       model.placeholder = 'Automatic';
+      syncEffort(chosen, model.value.trim());
       says.textContent = 'The worker uses an eligible account and model from the role. Optional account or model choices narrow the selection.';
       return;
     }
     if (suitableModels.length && !chosen) {
       options.replaceChildren(...suitableModels.map(m => el('option', { value: m }, m)));
       model.placeholder = 'Automatic: from suitable models';
+      syncEffort();
       says.textContent = model.value.trim()
         ? `Account selected at worker creation for ${model.value.trim()} from the suitable-model list. No matching choice will fail visibly.`
         : 'Account and model selected at worker creation from the suitable-model list using observed quota. The selected pair and reason appear in the session.';
@@ -2736,6 +2824,7 @@ async function runtimePicker(accountName, modelName, fallback, suitableModels = 
     if (!chosen && !fallback) {
       options.replaceChildren();
       model.placeholder = 'Use saved role defaults';
+      syncEffort();
       says.textContent = fallback === undefined ? 'Loading saved defaults for the preview…'
         : 'Saved defaults could not be loaded for the preview. Reopen Roles to refresh it.';
       return;
@@ -2747,10 +2836,15 @@ async function runtimePicker(accountName, modelName, fallback, suitableModels = 
     const via = chosen && fallback?.by_account?.[chosen.name];
     const dflt = chosen ? (via ? { model: via.model, source: via.model_source } : { model: (chosen.usage && chosen.usage.default_model) || null, source: `${chosen.name}'s own default` }) : { model: fallback.model, source: fallback.model_source };
     model.placeholder = `Default: ${dflt.model || 'chosen by the account'} (${dflt.source})`;
+    const typed = model.value.trim();
+    const effortModel = typed === 'default' && fallback?.sessionTarget ? a?.usage?.default_model
+      : typed || (fallback?.sessionTarget && a?.provider === fallback.provider ? fallback.model : null) || dflt.model;
+    syncEffort(a, effortModel);
     says.textContent = `Will run in ${runs(a) || 'Claude Code'} on ${a ? a.name : 'the default account'}, model ${model.value.trim() || dflt.model || 'chosen by the account when it starts'}.`;
   };
   account.addEventListener('change', () => { model.value = ''; sync(); }); model.addEventListener('input', sync); sync();
-  return { account, model: el('span', {}, model, options), says, get modelValue() { return model.value.trim(); },
+  return { account, model: el('span', {}, model, options), says, effortField, get modelValue() { return model.value.trim(); },
+    get effortValue() { return effortField.hidden ? undefined : draftEffort; },
     setConfiguration(models, defaults) {
       suitableModels = models;
       fallback = defaults;
@@ -2954,28 +3048,60 @@ function roleRuntimeEditor(p, accounts, recentPairs = []) {
     ...(p.role_model_choices?.models ?? []).map(model => ({ model, legacy: true })),
   ];
   const pairLabel = entry => `${entry.account || 'Default account'} - ${entry.model || 'Default model'}`;
-  const selected = el('select', { size: 4, id: 'role-model-list' });
-  const remove = el('button', { type: 'button', 'aria-label': 'Remove selected account and model', title: 'Remove selected account and model' }, '−');
+  const selected = el('ul', { id: 'role-model-list', class: 'role-model-entries', 'aria-label': 'Accounts and models' });
   const add = el('button', { type: 'button', 'aria-label': 'Add account and model', title: 'Add account and model', disabled: true }, '+');
   const summary = el('summary', {}, 'Choose account and model');
   const choices = el('div', { class: 'role-model-choices' });
   const chooser = el('details', {}, summary, choices);
   const hint = el('div', { class: 'muted', 'aria-live': 'polite' });
-  const element = el('div', {}, el('label', { for: 'role-model-list' }, 'Accounts and models'),
-    el('div', { class: 'role-model-row' }, selected, remove),
+  const element = el('div', {}, el('label', {}, 'Accounts and models'), selected,
     el('div', { class: 'role-model-row' }, chooser, add), hint);
 
   let choice;
-  const syncRemove = () => { remove.disabled = selected.selectedIndex < 0; };
-  const draw = (index = -1) => {
+  const draw = () => {
     selected.replaceChildren(...entries.map((entry, i) => {
       const label = entry.legacy ? `Any compatible account - ${entry.model}` : pairLabel(entry);
       const unavailable = entry.account_id && (entry.model ? !catalogue.has(key(entry))
         : !accounts.some(account => account.id === entry.account_id));
-      return el('option', { value: i }, label + (unavailable ? ' (unlisted)' : ''));
+      const account = accounts.find(a => a.id === entry.account_id);
+      const model = entry.model || account?.default_model || account?.usage?.default_model;
+      const levels = account?.usage?.models?.find(m => m.id === model)?.effort_levels ?? [];
+      const remove = el('button', { type: 'button', 'aria-label': 'Remove ' + label }, '−');
+      let control;
+      if (levels.length || entry.effort != null) {
+        const slider = levels.length ? el('input', { type: 'range', min: 0, max: levels.length, step: 1,
+          'aria-label': 'Reasoning effort for ' + label }) : null;
+        const value = el('span');
+        const clear = el('button', { type: 'button', 'aria-label': 'Clear unavailable effort for ' + label }, 'Clear');
+        control = el('span', { class: 'role-effort', title: account?.provider === 'claude' ? CLAUDE_EFFORT_HINT : '' },
+          'Effort', slider, value, clear);
+        const sync = () => {
+          const index = levels.indexOf(entry.effort);
+          const unavailable = entry.effort != null && index === -1;
+          value.textContent = unavailable ? `${effortLabel(entry.effort)} (unavailable)`
+            : index === -1 ? 'Runtime default' : effortLabel(levels[index]);
+          if (slider) {
+            slider.value = String(index + 1);
+            slider.setAttribute('aria-valuetext', value.textContent);
+          }
+          clear.hidden = !unavailable;
+          control.hidden = !slider && !unavailable;
+        };
+        sync();
+        slider?.addEventListener('input', () => { entry.effort = levels[Number(slider.value) - 1] ?? null; sync(); });
+        clear.addEventListener('click', () => {
+          entry.effort = null;
+          sync();
+          (slider ?? remove).focus();
+        });
+      }
+      remove.addEventListener('click', () => {
+        entries.splice(i, 1);
+        draw();
+        summary.focus();
+      });
+      return el('li', { class: 'role-model-entry' }, el('span', {}, label + (unavailable ? ' (unlisted)' : '')), control, remove);
     }));
-    selected.selectedIndex = index;
-    syncRemove();
     choice = undefined;
     add.disabled = true;
     summary.textContent = 'Choose account and model';
@@ -3024,20 +3150,12 @@ function roleRuntimeEditor(p, accounts, recentPairs = []) {
     hint.textContent = atLimit ? 'Up to 50 account and model pairs per role.'
       : !entries.length ? 'Uses the default model from any eligible account.' : '';
   };
-  selected.addEventListener('change', syncRemove);
   add.addEventListener('click', () => {
     if (!choice) return;
-    const index = entries.push(choice) - 1;
+    entries.push({ ...choice });
     chooser.open = false;
-    draw(index);
-    selected.focus();
-  });
-  remove.addEventListener('click', () => {
-    if (remove.disabled) return;
-    const index = selected.selectedIndex;
-    entries.splice(index, 1);
-    draw(Math.min(index, entries.length - 1));
-    (entries.length ? selected : summary).focus();
+    draw();
+    summary.focus();
   });
   draw();
   return {
@@ -3045,7 +3163,7 @@ function roleRuntimeEditor(p, accounts, recentPairs = []) {
     settings() {
       return {
         worker_models: entries.filter(entry => entry.legacy).map(entry => entry.model),
-        worker_model_pairs: entries.filter(entry => !entry.legacy).map(({ account_id, model }) => ({ account_id, model })),
+        worker_model_pairs: entries.filter(entry => !entry.legacy).map(({ account_id, model, effort }) => ({ account_id, model, ...(effort !== undefined ? { effort } : {}) })),
         account: '', model: '',
       };
     },
@@ -3224,7 +3342,7 @@ async function viewRoles(slug, sub) {
         refresh();
         if ((kind !== p.kind || rebound) && detail.isConnected) route();   // T-2: regroup the list
       }
-      return 'Saved. Applies when a new session starts.';
+      return 'Saved. Effort applies from the next turn. Model choices apply to new sessions.';
     }))));
   if (isNew) return;
 
@@ -3239,9 +3357,9 @@ async function viewRoles(slug, sub) {
     const wr = await runtimePicker('', '', null, spawnModels(p.role_model_choices), api, true);
     spawnRuntime = wr;
     detail.append(el('h2', {}, 'Spawn a worker into this pool'), el('div', { class: 'card' }, field('Brief', brief),
-      el('div', { class: 'grid2' }, field('Account', wr.account), field('Model', wr.model), field('Ticket to hand over', ticket)), wr.says,
+      el('div', { class: 'grid2' }, field('Account', wr.account), field('Model', wr.model), wr.effortField, field('Ticket to hand over', ticket)), wr.says,
       el('div', { class: 'actions' }, act('Spawn', async () => {
-        const r = await tool('worker_spawn', { position: p.slug, brief: brief.value || undefined, ticket: ticket.value.trim() || undefined, model: wr.modelValue || undefined, account: wr.account.value || undefined });
+        const r = await tool('worker_spawn', { position: p.slug, brief: brief.value || undefined, ticket: ticket.value.trim() || undefined, model: wr.modelValue || undefined, account: wr.account.value || undefined, effort: wr.effortValue ?? undefined });
         await refresh(); location.hash = '#/team/' + r.worker.slice(1) + '/session'; return 'Spawned ' + r.worker;
       }), el('span', { class: 'muted' }, 'The worker reports to you, runs in its own home directory, and leaves when it is done.'))));
     }

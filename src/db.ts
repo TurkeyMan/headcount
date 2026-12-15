@@ -381,6 +381,7 @@ export class DB {
         this.ensureColumn('positions', 'network', 'INTEGER'); // T-8: NULL inherits (on), 0 off, 1 on; HARNESS_CODEX_NETWORK=off still wins
         this.ensureColumn('positions', 'project_id', 'INTEGER REFERENCES projects(id)'); // T-2: the role's project; NULL = company-wide
         this.ensureColumn('staff', 'model', 'TEXT');
+        this.ensureColumn('staff', 'effort', 'TEXT');
         // D-16/T-83: future explicit names bypass legacy worker-name shortening. Prior intent is unknown.
         this.ensureColumn('staff', 'name_custom', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('staff', 'account_id', 'INTEGER REFERENCES accounts(id)');
@@ -390,6 +391,7 @@ export class DB {
         this.ensureColumn('staff', 'start_error', 'TEXT');      // T-222: why the host last failed to start this agent; cleared by the next start
         this.ensureColumn('staff', 'start_error_at', 'TEXT');
         this.ensureColumn('sessions', 'model', 'TEXT');
+        this.ensureColumn('sessions', 'effort', 'TEXT');
         this.ensureColumn('sessions', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('accounts', 'usage_json', 'TEXT');   // last reading of identity, limits and models
         this.ensureColumn('accounts', 'usage_at', 'TEXT');

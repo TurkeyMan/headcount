@@ -202,7 +202,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const sessionRow = (x: Session) => ({ id: `S-${x.id}`, status: x.status, turns: x.turns, cost_usd: Math.round(x.cost_usd * 1000) / 1000, spend: h.spendOf('session', x.id),
           selection: (r => r ? JSON.parse(r.payload) : null)(h.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, x.id)),
           cache: cacheView(h.db.get<LedgerTurn>('SELECT at, runtime, model, tokens_in, tokens_out, cache_read, cache_write FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', x.id)), resumable: resumability(x),
-          ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null,
+          ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null, effort: h.sessionEffort(x),
           summary: x.summary, error: x.error,
           switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,
             handover: st.handover ? { model: st.handover.model, account: st.handover.account_id ? h.account(st.handover.account_id).name : null } : null,
@@ -358,12 +358,12 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const dm = dmWith(s.id);
       return {
         ...staffRow(s), persona: s.persona, dm: dm ? `C-${dm}` : null,
-        model: s.model ?? '', account: s.account_id ? h.account(s.account_id).name : '', expertise: h.tagsOf('staff', s.id),
+        model: s.model ?? '', account: s.account_id ? h.account(s.account_id).name : '', effort: s.effort ?? null, expertise: h.tagsOf('staff', s.id),
         runtime: (r => ({ model: r.model ?? '', account: (r.account ?? h.defaultAccount())?.name ?? '', provider: r.provider }))(h.runtimeFor(s)),
         asking: h.requests({ asker: s.id }),
         resolved: h.explainRuntime(s), fallback: h.explainRuntime({ ...s, account_id: null, model: null }),
         by_account: Object.fromEntries(h.accounts().map(a => [a.name, h.explainRuntime({ ...s, account_id: a.id, model: null })])),   // the model default if this account were picked   // what clearing this person's own choices would give
-        active: (a => a ? { session: `S-${a.id}`, status: a.status, started: !!a.sdk_session_id, provider: a.runtime ?? 'claude', account: a.account_id ? h.account(a.account_id).name : null, model: a.model } : null)(h.activeSession(s.id)),
+        active: (a => a ? { session: `S-${a.id}`, status: a.status, started: !!a.sdk_session_id, provider: a.runtime ?? 'claude', account: a.account_id ? h.account(a.account_id).name : null, model: a.model, effort: h.sessionEffort(a) } : null)(h.activeSession(s.id)),
         reports_to: h.managersOf(s).map(x => x.handle), reports: h.reportsOf(s).map(x => x.handle),
         context: { personal: h.ctxList('staff', s.id), positions: seats.map(p => ({ slug: p.slug, title: p.title, notes: h.ctxList('position', p.id) })) },
         system_prompt: s.kind === 'agent' ? (() => { try { return buildSystemPrompt(h, current ?? ({ staff_id: s.id, position_id: null, ticket_id: null } as Session)); } catch (e) { return `(The system prompt cannot be rendered: ${(e as Error).message})`; } })() : null,

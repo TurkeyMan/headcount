@@ -11,7 +11,7 @@ export type EntryResult<T> = { kind: 'denied'; reason: string } | { kind: 'uncer
   | { kind: 'completed'; value: T };
 export type ProviderPin = Readonly<{ company: string; companyHome: string; request: string;
   reason: 'turn' | 'probe'; account: number; runtime: 'claude' | 'codex'; model: string | null;
-  session?: number; turn?: number; home?: string; prompt?: string; workdirs?: readonly string[] }>;
+  session?: number; turn?: number; effort?: string; home?: string; prompt?: string; workdirs?: readonly string[] }>;
 export type EntryLive = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
 export type EntryControls = { signal: AbortSignal; onLive(live: EntryLive): void };
 /** Trusted injected adapter owns shared admission/canonical identity/fence and dispatch.

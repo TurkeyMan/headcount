@@ -73,7 +73,10 @@ console.log('PASS integration UI: Session selection and route races, overlapping
 const staffBegin = script[1].indexOf('async function viewStaff(');
 const staffEnd = script[1].indexOf('// ── conversations ──', staffBegin);
 assert.ok(staffBegin >= 0 && staffEnd > staffBegin);
-const staffView = new Script(`${script[1].slice(staffBegin, staffEnd)}\nviewStaff`);
+const effortBegin = script[1].indexOf('const CLAUDE_EFFORT_HINT');
+const effortEnd = script[1].indexOf('function workerProgressLine(', effortBegin);
+assert.ok(effortBegin >= 0 && effortEnd > effortBegin);
+const staffView = new Script(`${script[1].slice(effortBegin, effortEnd)}\n${script[1].slice(staffBegin, staffEnd)}\nviewStaff`);
 {
   const location = { hash: '' }, sessionRequests: { path: string; resolve: (value: unknown) => void }[] = [];
   const homes: string[] = [];
