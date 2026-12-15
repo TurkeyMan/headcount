@@ -3279,12 +3279,14 @@ async function viewRoles(slug, sub) {
   const ordinaryRuntime = !boundCompany ? await Promise.all([
     api('accounts'), api('model-options').catch(() => ({})), api('projects').catch(() => null),
   ]) : null;
+  // T-309: the scoped path lists the D65 Projects read; a failed or refused read keeps the binding read-only
+  const scopedProjects = boundCompany ? await api('projects').catch(() => null) : null;
   if (!isCurrent()) return;
   const rt = access ? scopedRoleRuntimePicker({ el, slug, access, read: api, isCurrent }) : null;
   if (boundCompany && !rt) return;
   // T-8: a company whose turns run through a coordinated provider stores the role network setting but cannot apply it
   const networkApplies = (p.network_applies ?? positions.find(x => x.network_applies !== undefined)?.network_applies) !== false;
-  const projectChoices = ordinaryRuntime ? ordinaryRuntime[2] : null;   // T-2: null = unavailable (scoped path, or the read failed)
+  const projectChoices = ordinaryRuntime ? ordinaryRuntime[2] : Array.isArray(scopedProjects) ? scopedProjects : null;   // null = the read failed
   const projectChanged = () => !!projectChoices && f.project.value !== (p.project?.slug || '');
   const f = {
     slug: el('input', { value: p.slug, disabled: !isNew, placeholder: 'short-id' }), title: el('input', { value: p.title }),
@@ -3298,8 +3300,7 @@ async function viewRoles(slug, sub) {
       el('option', { value: k, selected: (p.network == null ? '' : p.network ? 'on' : 'off') === k }, label))),
     // T-2: a complete project stays listed only while the role is still bound to it
     // A failed project read keeps the current binding on screen and read-only, so a save cannot clear it by accident.
-    project: el('select', { disabled: !projectChoices, title: boundCompany ? 'Project binding is read-only in this scoped checkpoint.'
-        : projectChoices ? '' : 'Projects could not be loaded; the current binding is kept.' },
+    project: el('select', { disabled: !projectChoices, title: projectChoices ? '' : 'Projects could not be loaded; the current binding is kept.' },
       el('option', { value: '' }, 'Company-wide (no project)'),
       [...(projectChoices || []).filter(x => x.status !== 'complete' || x.slug === p.project?.slug),
         ...(!projectChoices && p.project ? [p.project] : [])]

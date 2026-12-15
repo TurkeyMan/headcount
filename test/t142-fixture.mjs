@@ -1,10 +1,10 @@
 // Prepared exact-entry frontend on the actual V508 opt-in HTTP fixture. Never launches a browser.
-import {readFileSync} from 'node:fs';import {resolve,dirname} from 'node:path';import {fileURLToPath} from 'node:url';
+import {existsSync,readFileSync} from 'node:fs';import {resolve,dirname} from 'node:path';import {fileURLToPath} from 'node:url';
 import {startManagementBackend} from './t142-backend.mjs';
 const here=dirname(fileURLToPath(import.meta.url));
-export async function startT142Fixture(){
- const fixture=await startManagementBackend();
- const files=new Set(['shell.js','shell.css','company-binding.js','company-message-transport.js','company-context.js','company-selector.js','management-application.js','management-recovery.js','role-access.js','role-create.js','projects.js','projects.css','tickets.js','markdown.js','tickets.css','attention.js','attention.css','attention-binding.js','personal-conversations.js','personal-conversations.css','message-panes.js','message-panes.css','message-state.js','message-renderer.js','message-workspace.js']);
+export async function startT142Fixture(options){
+ const fixture=await startManagementBackend(options);
+ // Any current web asset by plain name; the page's import list moves with index.html.
  fixture.setFallback(async(req,res)=>{
   const url=new URL(req.url,fixture.url),json=(value,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));};
   try{
@@ -26,7 +26,7 @@ history.replaceState(null,'','#/projects');window.t142={binding:configureCompany
     html=html.replace('refresh().then(route);',bootstrap);res.writeHead(200,{'content-type':'text/html'});res.end(html);return true;
    }
    const file=url.pathname.startsWith('/assets/')?url.pathname.slice(8):null;
-   if(file&&files.has(file)){res.writeHead(200,{'content-type':file.endsWith('.css')?'text/css':'text/javascript'});res.end(readFileSync(resolve(here,'../src/web',file)));return true;}
+   if(file&&/^[\w-]+(?:\.[\w-]+)*\.(?:js|css)$/.test(file)&&existsSync(resolve(here,'../src/web',file))){res.writeHead(200,{'content-type':file.endsWith('.css')?'text/css':'text/javascript'});res.end(readFileSync(resolve(here,'../src/web',file)));return true;}
    return false;
   }catch(error){json({error:error.message},400);return true;}
  });
