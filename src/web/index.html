@@ -245,7 +245,7 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 .tk .meta .chip, .tk .refs .chip { cursor: auto; display: inline-flex; gap: 4px; align-items: baseline; max-width: 100%; overflow-wrap: anywhere; }
 .tk .meta .chip b, .tk .refs .chip b { font-weight: 600; color: var(--muted); }
 .chip.warmth.warm, .chip.warmth.likely_warm { color: var(--good); } .chip.warmth.cold { color: var(--muted); }
-.warmth-text { flex: none; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; }
+.warmth-text { flex: none; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; border: 1px solid var(--line); border-radius: 12px; padding: 0 6px; }
 .warmth-text.warm { color: var(--cache-hot); font-weight: 600; } .warmth-text.likely_warm { color: var(--cache-warm); } .warmth-text.cold { color: var(--cache-cold); }
 .chip.spend { cursor: help; display: inline-flex; gap: 4px; align-items: baseline; font-weight: 400; } .chip.spend b { font-weight: 600; color: var(--muted); } .tk a.chip { color: var(--ink); cursor: pointer; } .tk a.chip:hover { border-color: var(--accent); text-decoration: none; }
 .cacheline { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; margin-top: 6px; }

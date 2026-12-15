@@ -1,4 +1,4 @@
-// People sidebar cache warmth: compact coloured text, not a pill, in Chromium over a disposable home.
+// People sidebar cache warmth: compact coloured text in an outlined pill, in Chromium over a disposable home.
 // Four idle workers with long names cover a timer (warm), an untimed estimate (likely warm), an elapsed TTL (cold) and no
 // evidence (blank). Each state reads as words, so colour is never the only signal, and the tooltip and accessible name keep
 // the confidence. Checked at desktop width and in the 400px touch drawer, and for 4.5:1 text contrast on plain, hovered
@@ -60,10 +60,16 @@ async function check(page: Page, width: number) {
     assert.match(await text.getAttribute('class') ?? '', new RegExp(`\\b${want.state}\\b`));
     assert.match(await text.getAttribute('aria-label') ?? '', want.name, `@${handle} accessible name keeps the confidence`);
     assert.match(await text.getAttribute('title') ?? '', want.tip, `@${handle} tooltip keeps the estimate details`);
-    const s = await text.evaluate(n => { const c = getComputedStyle(n); return { color: c.color, bg: c.backgroundColor, border: c.borderTopWidth, pad: c.paddingLeft }; });
-    assert.equal(s.bg, 'rgba(0, 0, 0, 0)', 'unboxed: no background'); assert.equal(s.border, '0px', 'unboxed: no border'); assert.equal(s.pad, '0px');
+    const s = await text.evaluate(n => {
+      const c = getComputedStyle(n), probe = document.createElement('span'); probe.style.borderColor = 'var(--line)'; document.body.append(probe);
+      const line = getComputedStyle(probe).borderTopColor; probe.remove();
+      return { bg: c.backgroundColor, border: c.borderTopWidth, style: c.borderTopStyle, colour: c.borderTopColor, line, radius: parseFloat(c.borderTopLeftRadius), height: n.getBoundingClientRect().height };
+    });
+    assert.equal(s.bg, 'rgba(0, 0, 0, 0)', 'outline only: the row background shows through, so text contrast is measured against it');
+    assert.equal(s.border, '1px'); assert.equal(s.style, 'solid'); assert.equal(s.colour, s.line, `@${handle} outline uses the chip line colour`);
+    assert.ok(s.radius >= s.height / 2 - 0.5, `@${handle} outline is a pill (radius ${s.radius} for height ${s.height})`);
     const box = (await text.boundingBox())!, name = (await row.locator('.person-name').boundingBox())!;
-    assert.ok(box.width <= 40, `@${handle} indicator is compact (${box.width}px at ${width})`);
+    assert.ok(box.width <= 48, `@${handle} pill is compact (${box.width}px at ${width})`);
     assert.ok(box.x >= name.x + name.width - 0.5, `@${handle} indicator sits after the name, not over it`);
   }
   const colours = await Promise.all(['timer', 'likely', 'chilled'].map(hd => page.locator(`#team .person[data-handle="${hd}"] .warmth-text`).evaluate(n => getComputedStyle(n).color)));
@@ -125,7 +131,7 @@ try {
     if (width === 400) { await page.locator('.drawer-toggle').click(); await page.locator('.client-sidebar').waitFor({ state: 'visible' }); }
     await check(page, width);
     if (process.env.WARMTH_SHOTS) await page.locator('.client-sidebar').screenshot({ path: join(process.env.WARMTH_SHOTS, `sidebar-warmth-${width}.png`) });
-    pass(`${width}px: timer, likely warm, cold and blank rows; unboxed, compact, worded, confidence in tooltip and name`);
+    pass(`${width}px: timer, likely warm, cold and blank rows; outlined compact pill, worded, confidence in tooltip and name`);
     await context.close();
   }
   assert.deepEqual(errors, []);
