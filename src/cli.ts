@@ -178,7 +178,8 @@ async function main() {
         stopping = true;
         try {
           const closed = web?.close().finally(() => prStatuses?.dispose());
-          if (!closed) prStatuses?.dispose();
+          // T-307: a shutdown that won the race against Serve startup still owns what startup opened before the web took it.
+          if (!closed) { prStatuses?.dispose(); companies?.close(); }
           // T-247: no GitHub action starts after this; the pass in flight is drained (its gh killed) before the DB closes.
           const lifecycle = prLifecycle?.stop();
           await host?.stop(500, 20_000, [...(closed ? [closed] : []), ...(lifecycle ? [lifecycle] : [])]);
@@ -188,6 +189,13 @@ async function main() {
           h.db.raw.close();
           process.exit(0);
         } catch (e) { console.error('[host] shutdown failed:', e); process.exit(1); }
+      };
+      let signalsHandled = false;
+      const handleSignals = () => {
+        if (signalsHandled) return;
+        signalsHandled = true;
+        process.on('SIGINT', () => { void shutdown(); });
+        process.on('SIGTERM', () => { void shutdown(); });
       };
       // T-215: the replacement loads node_modules from disk; verify it before the old Serve stops.
       const { ServeDependencyGate } = await import('./serve-dependencies.ts');
@@ -272,15 +280,21 @@ async function main() {
         },
           restartAllowed: () => !preparingLandingRestart,
           landingTick: () => { if (!stopping) void landings?.tick(); if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
+        // T-307: before the first tick, which may already start gh; an unhandled SIGTERM there killed the host with no drain.
+        handleSignals();
         host.start();
         console.log(`[host] running; data in ${h.context.home}. Ctrl+C to stop.`);
       }
+      handleSignals();
+      // T-307: once signals are handled, a shutdown may win while startup awaits; allocate nothing after that.
       if (cmd !== 'daemon') {
         const { startWeb } = await import('./web.ts');
+        const { openStartupPrStatuses } = await import('./pr-status-startup.ts');
+        if (stopping) return await new Promise<never>(() => {});
         const portFlag = flag('port');
         const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
-        prStatuses = (await import('./pr-status-startup.ts')).openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
-        try { web = startWeb(h, { me: who, port, companies, prStatuses, onListening: () => landings?.markServeReady(),
+        prStatuses = openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
+        try { web = startWeb(h, { me: who, port, companies, prStatuses, onListening: () => { if (!stopping) landings?.markServeReady(); },
           portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',
           hostSettings: host ? () => {
             const snapshot = host!.settings();
@@ -290,8 +304,6 @@ async function main() {
         catch (error) { prStatuses?.dispose(); companies?.close(); throw error; }
         console.log(`[web] ${web.url} (acting as @${who}, loopback only)`);
       }
-      process.on('SIGINT', () => { void shutdown(); });
-      process.on('SIGTERM', () => { void shutdown(); });
       await new Promise(() => {});
       break;
     }
