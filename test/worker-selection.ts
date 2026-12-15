@@ -82,7 +82,7 @@ const outsidePair = h.spawnWorker({ by: boss, position: 'worker', brief: 'Outsid
 assert.equal(outsidePair.selection.account_id, b.id, 'explicit account and model outside the role list are used');
 const explicit = h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model: opus, account: 'c' });
 assert.equal(h.staff(explicit.worker.slice(1)).account_id, c.id);
-assert.equal(explicit.selection.account_id, c.id, 'explicit account narrows selection without bypassing eligibility');
+assert.equal(explicit.selection.account_id, c.id, 'an explicit account and model are used as chosen');
 const constrained = h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model: opus });
 assert.equal(constrained.selection.model, opus); assert.equal(constrained.selection.runtime, 'claude');
 // New-session selection is shared by independently hired/revived reviewers as well as worker_spawn.
@@ -123,6 +123,85 @@ h.queuePrompt(h.staff(switching.worker.slice(1)).id, 'Resume without a native ID
 await host.runTurn(switchingId);
 assert.equal(dispatched.account.id, c.id); assert.equal(dispatched.s.model, opus, 'token-first resume preserves explicit switch');
 console.log('PASS combined T-1/T-7 pinned first turn, explicit queued switch and no-SDK token resume');
+
+// An account|model pair given at hire is one explicit choice: saved atomically, used as chosen, and waited on when exhausted.
+const { knownExhaustion } = await import('../src/worker-selection.ts');
+const staffCount = () => h.db.get<any>('SELECT COUNT(*) n FROM staff').n;
+const refusedHire = (args: object, pattern: RegExp) => {
+  const n = staffCount();
+  assert.throws(() => h.hire({ kind: 'agent', position: 'worker', ...args } as any), pattern);
+  assert.equal(staffCount(), n, 'a refused hire leaves no staff');
+};
+refusedHire({ handle: 'half-account', account: 'b' }, /both an account and a model/);
+refusedHire({ handle: 'half-model', model }, /both an account and a model/);
+refusedHire({ handle: 'wrong-provider', account: 'b', model: opus }, /not a codex model/);
+refusedHire({ handle: 'effort-alone', effort: 'high' }, /Effort needs an account/);
+refusedHire({ handle: 'human-pair', kind: 'human', account: 'b', model }, /Only an agent/);
+const off = h.defineAccount({ name: 'off', provider: 'codex' }); h.setAccountUsage(off.id, usage(20)); h.setAccountDisabled(boss, 'off', true, 'retired');
+refusedHire({ handle: 'disabled-pair', account: 'off', model }, /disabled/);
+h.setAccountUsage(b.id, usage(100, model, { models: [{ id: model, effort_levels: ['low', 'high'] }] }));
+refusedHire({ handle: 'bad-effort', account: 'b', model, effort: 'max' }, /not reported/);
+const automatic = h.hire({ handle: 'automatic-agent', kind: 'agent', position: 'worker' });
+assert.equal(automatic.account_id, null); assert.equal(automatic.model, null); assert.equal(automatic.effort, null);
+assert.equal(h.switchState(h.session(h.queuePrompt(automatic.id, 'Automatic'))).explicit, undefined, 'automatic pins nothing');
+const pinned = h.hire({ handle: 'pinned-agent', kind: 'agent', position: 'worker', account: 'b', model, effort: 'high' });
+assert.deepEqual([pinned.account_id, pinned.model, pinned.effort], [b.id, model, 'high']);
+// The role lists only opus and b is at 100%: automatic selection would refuse it, the explicit pair queues on it.
+h.definePosition({ slug: 'worker', worker_models: [opus] });
+const pinnedId = h.queuePrompt(pinned.id, 'Work on my own pair');
+assert.deepEqual([h.session(pinnedId).account_id, h.session(pinnedId).model, h.session(pinnedId).runtime], [b.id, model, 'codex']);
+assert.equal(h.switchState(h.session(pinnedId)).explicit, true);
+const chosen = JSON.parse(h.db.get<any>(`SELECT payload FROM events WHERE type='session.selected' AND entity_id=?`, pinnedId).payload);
+assert.equal(chosen.explicit, true); assert.match(chosen.reason, /without automatic selection/);
+// Dispatch: a fresh 100% reading holds it without pausing the account; a refreshed reading releases it.
+const gate = new Host(h, { log: () => {} }); gate['usageDue'] = Infinity;
+const started: number[] = []; gate['runTurn'] = async (id: number) => { started.push(id); return undefined as any; };
+gate.tick(); gate.tick();
+assert.ok(!started.includes(pinnedId), 'no provider start while the pair is known exhausted');
+assert.equal(JSON.parse(h.account(b.id).usage_json!).paused_until, undefined, 'the wait sets no account pause');
+h.setAccountUsage(b.id, usage(100, model, { checked_at: '2001-01-01T00:00:00Z' }));
+gate.tick(); assert.ok(started.includes(pinnedId), 'a stale reading proves nothing and does not hold the pair');
+started.length = 0; h.setAccountUsage(b.id, usage(100));
+h.db.run(`UPDATE sessions SET status='queued' WHERE id=?`, pinnedId);
+gate.tick(); assert.ok(!started.includes(pinnedId));
+h.setAccountUsage(b.id, usage(40)); gate.tick(); assert.ok(started.includes(pinnedId), 'released once usage is refreshed below the limit');
+// An expired 100% window listed before a still-active one must not hide the active one.
+started.length = 0; h.db.run(`UPDATE sessions SET status='queued' WHERE id=?`, pinnedId);
+h.setAccountUsage(b.id, usage(20, model, { windows: [
+  { label: '5-hour', key: 'five-hour', used_pct: 100, duration_ms: 300 * 60_000, resets_at: new Date(Date.now() - 60_000).toISOString() },
+  { label: 'Weekly', key: 'codex:codex:secondary:10080', used_pct: 100, duration_ms: 7 * 86400_000, resets_at: reset }] }));
+gate.tick(); gate.tick();
+assert.ok(!started.includes(pinnedId), 'an active exhausted window behind an expired one still holds the pair');
+assert.equal(h.session(pinnedId).status, 'queued');
+h.setAccountUsage(b.id, usage(40)); gate.tick(); assert.ok(started.includes(pinnedId));
+// A held account (runtime limit pause) also holds it.
+started.length = 0; h.setAccountUsage(b.id, usage(40, model, { paused_until: reset }));
+gate.tick(); assert.ok(!started.includes(pinnedId), 'waits on a held account');
+h.pauseAccount(b.id, null); h.setAccountUsage(b.id, usage(20));
+// Window applicability: a Claude model bucket holds only its own models; an expired window holds nothing.
+const bucket = { ...h.account(c.id), usage_json: JSON.stringify(usage(10, opus, { windows: [{ key: 'claude:model:Fable', used_pct: 100, resets_at: reset }] })) };
+assert.ok(knownExhaustion(bucket, 'claude-fable-5-2')); assert.equal(knownExhaustion(bucket, opus), null);
+assert.equal(knownExhaustion({ ...bucket, usage_json: JSON.stringify(usage(100, opus, { windows: [{ key: 'claude:seven_day', used_pct: 100, resets_at: new Date(Date.now() - 1000).toISOString() }] })) }, opus), null);
+assert.equal(knownExhaustion({ ...bucket, usage_json: JSON.stringify(usage(100, opus, { ok: false })) }, opus), null);
+// Hard refusals at start: a known signed-out account, a model missing from a successful catalogue. Stale or missing data refuses nothing.
+const outsider = h.hire({ handle: 'catalogue-agent', kind: 'agent', position: 'worker', account: 'a', model });
+const old = '2001-01-01T00:00:00Z', endSession = () => h.db.run(`UPDATE sessions SET status='done' WHERE staff_id=?`, outsider.id);
+h.setAccountUsage(a.id, usage(20, 'gpt-other', { checked_at: old }));
+assert.equal(h.session(h.queuePrompt(outsider.id, 'Start')).account_id, a.id, 'a stale catalogue without the model keeps the exact pair'); endSession();
+h.setAccountUsage(a.id, usage(20, 'gpt-other'));
+assert.throws(() => h.queuePrompt(outsider.id, 'Start'), /current model list does not include/);
+h.setAccountUsage(a.id, { ok: false, checked_at: old, windows: [], models: [], error: 'Not signed in' } as any);
+assert.equal(h.session(h.queuePrompt(outsider.id, 'Start')).account_id, a.id, 'a stale signed-out reading keeps the exact pair'); endSession();
+h.setAccountUsage(a.id, { ok: false, checked_at: new Date().toISOString(), windows: [], models: [], error: 'Not signed in' } as any);
+assert.throws(() => h.queuePrompt(outsider.id, 'Start'), /not signed in/);
+h.setAccountUsage(a.id, { ok: false, checked_at: new Date().toISOString(), windows: [], models: [], error: 'probe timed out' } as any);
+assert.equal(h.session(h.queuePrompt(outsider.id, 'Start')).account_id, a.id, 'an unconfirmed account keeps the exact pair');
+// A seatless person with a pair keeps resolving at run time; nothing is pinned at queue time.
+const seatless = h.hire({ handle: 'seatless-agent', kind: 'agent', account: 'b', model });
+const seatlessSession = h.session(h.queuePrompt(seatless.id, 'No seat'));
+assert.equal(seatlessSession.account_id, null); assert.equal(h.switchState(seatlessSession).explicit, undefined);
+h.setAccountUsage(a.id, usage(20)); h.setAccountUsage(b.id, usage(60)); h.definePosition({ slug: 'worker', worker_models: [model] });
+console.log('PASS explicit pair at hire: atomic validation, exact use outside the role list, dispatch wait on held/known-exhausted, hard refusals, seatless unpinned');
 
 
 // Disposable old-schema copy, reopened twice: nullable migration preserves data and is idempotent.

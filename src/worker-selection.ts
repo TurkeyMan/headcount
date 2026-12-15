@@ -14,8 +14,35 @@ const undated = (provider: string, key: unknown) => provider === 'claude' && typ
 // Claude model bucket name from a claude:model:<Name> key (lowercase), else null.
 const bucketOf = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && key.startsWith('claude:model:') ? key.slice(13).trim().toLowerCase() || null : null;
 const inBucket = (model: string, bucket: string) => model.toLowerCase().split(/[^a-z0-9]+/).includes(bucket);
-const fits =(provider: string, model: string) => (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
+export const fits = (provider: string, model: string) => (provider === 'claude') === /^(claude|opus|sonnet|haiku|fable)/i.test(model);
 const object = (s: string | null): any => { try { const o = JSON.parse(s ?? 'null'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
+
+/**
+ * The first window at 100% that applies to this model on this account. A Claude model bucket guards only its own models; with
+ * the provider default it may apply, so it still guards. Given `unresetAt`, only a window whose reset has not passed by then.
+ */
+export function exhaustedWindow(account: Account, model: string | null, unresetAt?: number): { key?: string; resets_at?: string | null } | undefined {
+  const u = object(account.usage_json), windows: any[] = Array.isArray(u.windows) ? u.windows : [];
+  return windows.find(w => typeof w?.used_pct === 'number' && Number.isFinite(w.used_pct) && w.used_pct >= 100
+    && (bucketOf(account.provider, w.key) === null || model === null || inBucket(model, bucketOf(account.provider, w.key)!))
+    && (unresetAt === undefined || w.resets_at == null || Date.parse(w.resets_at) > unresetAt));
+}
+
+/** A successful usage reading no older than WORKER_USAGE_MAX_AGE_MS: the only kind that proves anything about an explicit pair. */
+export function freshReading(account: Account, at = Date.now()): any | null {
+  const u = object(account.usage_json), checked = Date.parse(u.checked_at);
+  return Number.isFinite(checked) && at - checked >= 0 && at - checked <= WORKER_USAGE_MAX_AGE_MS ? u : null;
+}
+
+/**
+ * Exhaustion a queued explicit pair waits on: an applicable window at 100% in a successful usage reading no older than
+ * WORKER_USAGE_MAX_AGE_MS, whose reset has not passed. Missing, failed or stale readings prove nothing, so they never hold it.
+ */
+export function knownExhaustion(account: Account, model: string | null, at = Date.now()): { key: string; resets_at: string | null } | null {
+  if (freshReading(account, at)?.ok !== true) return null;
+  const w = exhaustedWindow(account, model, at);
+  return w ? { key: String(w.key ?? 'unknown window'), resets_at: w.resets_at ?? null } : null;
+}
 
 export function selectWorker(models: (string | { account_id: number; model: string | null })[], accounts: Account[], active: Map<number, number>, at = Date.now(), requireAvailable = false) {
   const candidates: Reading[] = [], excluded: { account: string; model: string | null; reason: string }[] = [];
@@ -27,9 +54,7 @@ export function selectWorker(models: (string | { account_id: number; model: stri
     const reject = (reason: string) => excluded.push({ account: account.name, model, reason });
     if (account.disabled_at) { reject('account disabled' + (account.disabled_reason ? `: ${account.disabled_reason}` : '')); continue; }
     if (Date.parse(u.paused_until) > at) { reject('account held until ' + u.paused_until); continue; }
-    // A Claude model bucket guards only its own models; with the provider default it may apply, so it still guards.
-    const exhausted = windows.find(w => typeof w?.used_pct === 'number' && Number.isFinite(w.used_pct) && w.used_pct >= 100
-      && (bucketOf(account.provider, w.key) === null || model === null || inBucket(model, bucketOf(account.provider, w.key)!)));
+    const exhausted = exhaustedWindow(account, model);
     if (exhausted) {
       reject('observed exhausted quota' + (bucketOf(account.provider, exhausted.key) !== null ? ` (${exhausted.key}${model === null ? ' may apply to the provider default' : ''})` : '')
         + '; refresh usage before automatic selection'); continue;

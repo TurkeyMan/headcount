@@ -213,6 +213,9 @@ tool('position_delete', 'Remove a role while retaining historical records. Requi
 tool('staff_hire', 'Add a standing staff member (agent or human) and seat them in a position. Requires management rights. For temporary task workers use worker_spawn.', {
   handle: z.string(), name: z.string().optional(), kind: z.enum(['agent', 'human']), position: z.string().describe('Position slug'),
   persona: z.string().optional().describe('Individual character/working style, beyond the role prompt'),
+  account: z.string().optional().describe('Agents only, with model: an explicit account|model pair used exactly as chosen, outside the role\'s list. Its sessions wait while that account is held or out of quota. Omit both for automatic selection'),
+  model: z.string().optional().describe('Agents only, with account: the model of the explicit pair'),
+  effort: modelEffort.optional().describe('Reasoning effort saved for the explicit pair; needs account and model'),
 }, (c, a) => { requireManager(c); return c.h.describeStaff(c.h.hire({ ...a, by: c.staffId })); });
 tool('seat_assign', 'Seat an existing staff member in a position, or end their seat. A position can have several occupants and a person several seats. Requires management rights.', {
   handle: z.string(), position: z.string(), until: z.string().optional().describe('ISO date/time the seat ends (e.g. a human covering for a day)'), remove: z.boolean().optional(),

@@ -9,6 +9,7 @@ import { now } from './db.ts';
 import { BROADCAST_TYPE, Harness, HarnessError, RoleAccountUnavailableError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
 import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
+import { knownExhaustion } from './worker-selection.ts';
 import type { Account, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
 import { awarenessNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
@@ -239,6 +240,8 @@ export class Host {
   private entryAttempts = new Map<number, symbol>();
   private background = new Set<Promise<unknown>>();
   private startFailures = new Map<number, string>();
+  /** Queued explicit-pair sessions waiting on a known exhausted window, by the window they wait on: logged once per wait. */
+  private exhaustionWait = new Map<number, string>();
   private reportedEffortFallback = new Map<number, string>();
   /** Queued sessions whose startup guidance cannot be rendered: skipped until it renders again (T-210 review r2). */
   private guidanceBlocked = new Map<number, string>();
@@ -523,7 +526,9 @@ export class Host {
       if (a) {
         if (!held.has(a.id)) held.set(a.id, this.isHeld(a));
         if (held.get(a.id)) continue;                            // waits for the account's limit to reset
+        if (this.waitsOnExhaustion(s, a)) continue;
       }
+      this.exhaustionWait.delete(s.id);
       void this.runTurn(s.id);
     }
     for (const dir of [...this.leftovers.keys()]) this.removeHome(dir);
@@ -650,7 +655,8 @@ export class Host {
       cols.effort = p.effort ?? null;
       const keys = Object.keys(cols);
       h.db.run(`UPDATE sessions SET ${keys.map(k => `${k}=?`).join(', ')} WHERE id=?`, ...keys.map(k => cols[k]), s.id);
-      h.setSwitchState(s.id, { ...st, pending: undefined, backend_default: p.model === null ? true : p.model === undefined && acct?.id === s.account_id ? st.backend_default : undefined, ...extra });
+      // A requested switch replaces the person's own pair, so the session no longer waits on that pair's account.
+      h.setSwitchState(s.id, { ...st, pending: undefined, explicit: undefined, backend_default: p.model === null ? true : p.model === undefined && acct?.id === s.account_id ? st.backend_default : undefined, ...extra });
     };
     if (!nid && !st.seed) {   // nothing has run natively yet: just run on the target from the start
       set({ model, account_id: acct?.id ?? null, runtime: toRt });
@@ -683,6 +689,25 @@ export class Host {
       summary: `S-${s.id} (@${me.handle}) moved from ${from} to ${to}${mode === 'translated' ? ' (history translated)' : ''}` });
     this.transcript(s.id, `SWITCHED ${from} → ${to} (${mode})`);
     return note;
+  }
+
+  /**
+   * A person's own account|model pair is never moved to another account, so it must not start into a quota it is known to have
+   * used up: it waits while a fresh successful usage reading shows an applicable window at 100% that has not reset. Checked
+   * again every tick, so a reset or a refreshed reading releases it. Nothing is paused: one model's bucket says nothing about the
+   * account's other models.
+   */
+  private waitsOnExhaustion(s: Session, a: Account): boolean {
+    const st = this.h.switchState(s);
+    const known = st.explicit && !st.pending ? knownExhaustion(a, s.model) : null;
+    if (!known) return false;
+    if (this.exhaustionWait.get(s.id) !== known.key) {
+      this.exhaustionWait.set(s.id, known.key);
+      const until = known.resets_at ? ` until ${known.resets_at}` : ' until usage is refreshed';
+      this.transcript(s.id, `WAITING: ${a.name} has used all of ${known.key} for ${s.model}${until}`);
+      this.opts.log(`[S-${s.id}] waiting: ${a.name} ${known.key} exhausted for ${s.model}${until}`);
+    }
+    return true;
   }
 
   /** Is this account paused for a usage limit? A pause whose time has passed is lifted here, once. */
