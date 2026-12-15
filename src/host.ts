@@ -10,7 +10,7 @@ import { BROADCAST_TYPE, Harness, HarnessError, RoleAccountUnavailableError, NUD
 import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import { knownExhaustion } from './worker-selection.ts';
-import type { Account, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
+import type { Account, MigrationOutcome, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
 import { awarenessNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
@@ -525,10 +525,12 @@ export class Host {
       const a = this.dispatchAccount(s);
       if (a) {
         if (!held.has(a.id)) held.set(a.id, this.isHeld(a));
-        if (held.get(a.id)) continue;                            // waits for the account's limit to reset
+        if (held.get(a.id)) { this.onExhausted(s, a); continue; }   // waits for the reset, or its role moves the work
         if (this.waitsOnExhaustion(s, a)) continue;
+        if (this.movesOnKnownExhaustion(s, a)) continue;
       }
       this.exhaustionWait.delete(s.id);
+      this.migrationWait.delete(s.id);
       void this.runTurn(s.id);
     }
     for (const dir of [...this.leftovers.keys()]) this.removeHome(dir);
@@ -684,9 +686,10 @@ export class Host {
       note = `[Your session was moved from ${from} to ${to}. Your earlier history was carried over as text: past tool calls and results are written out, your earlier reasoning did not carry over, and your tools may be named differently now. Check the state of anything you were in the middle of before carrying on.]`;
       mode = 'translated';
     }
-    this.records.recordMark(s.id, { type: 'switch', mode, from: { runtime: fromRt, model: s.model, account: fromAcct?.name ?? null, nid }, to: { runtime: toRt, model, account: acct?.name ?? null }, by: p.by });
-    h.emit({ type: 'session.switched', entity: ['session', s.id], actor: p.by, notify: h.managersOf(me).map(m => m.id).filter(id => id !== p.by),
-      summary: `S-${s.id} (@${me.handle}) moved from ${from} to ${to}${mode === 'translated' ? ' (history translated)' : ''}` });
+    if (p.auto) note = `[Host] Your account ${p.auto.from} ran out of quota (${p.auto.reason}), and your role moves waiting work to another account. ${note}`;
+    this.records.recordMark(s.id, { type: 'switch', mode, from: { runtime: fromRt, model: s.model, account: fromAcct?.name ?? null, nid }, to: { runtime: toRt, model, account: acct?.name ?? null }, by: p.by, ...(p.auto ? { auto: p.auto } : {}) });
+    h.emit({ type: 'session.switched', entity: ['session', s.id], actor: p.by ?? undefined, notify: h.managersOf(me).map(m => m.id).filter(id => id !== p.by),
+      summary: `S-${s.id} (@${me.handle}) moved from ${from} to ${to}${mode === 'translated' ? ' (history translated)' : ''}${p.auto ? ` because ${p.auto.from} ran out` : ''}` });
     this.transcript(s.id, `SWITCHED ${from} → ${to} (${mode})`);
     return note;
   }
@@ -718,6 +721,50 @@ export class Host {
       catch { /* an invalid target is reported by applySwitch when the turn starts */ }
     }
     return this.accountOf(s);
+  }
+
+  /** Last reported reason each queued session is still waiting on an exhausted account, so it is reported once per reason. */
+  private migrationWait = new Map<number, string>();
+
+  /**
+   * Queued work on an exhausted account: its role may move it (Harness.migrateExhausted). A coordinated provider keeps its own
+   * account handling. A move takes effect from the next tick; a wait is reported once to the agent's managers. Without a given
+   * reason the account's hold supplies it.
+   */
+  private onExhausted(s: Session, a: Account, exhausted?: { reason: string; until?: string }): MigrationOutcome['outcome'] {
+    if (this.opts.coordinated || hasProviderEntry(this.h)) return 'skip';
+    const h = this.h, pause = h.accountPause(a);
+    const why = exhausted ?? { reason: pause?.reason ?? 'usage limit reached', until: pause?.until };
+    let r: MigrationOutcome;
+    try { r = h.migrateExhausted(s.id, { account_id: a.id, ...why }); }
+    catch (e) { r = { outcome: 'wait', reason: (e as Error).message }; }
+    if (r.outcome === 'skip') return r.outcome;
+    if (r.outcome !== 'wait') {
+      this.migrationWait.delete(s.id);
+      this.opts.log(`[S-${s.id}] ${a.name} ran out: ${r.outcome === 'swap' ? 'switching' : `handed over to S-${r.session}`} to ${r.to}`);
+      return r.outcome;
+    }
+    if (this.migrationWait.get(s.id) === r.reason) return r.outcome;
+    this.migrationWait.set(s.id, r.reason);
+    const me = h.staff(s.staff_id);
+    this.opts.log(`[S-${s.id}] ${a.name} ran out; waiting for it: ${r.reason}`);
+    h.emit({ type: 'session.migration_waiting', entity: ['session', s.id], notify: h.managersOf(me).map(m => m.id),
+      summary: `@${me.handle}'s account ${a.name} ran out and S-${s.id} waits for it${why.until ? ` (until ${new Date(why.until).toLocaleString()})` : ''}: ${r.reason}`,
+      payload: { account: a.name, reason: r.reason, until: why.until ?? null } });
+    return r.outcome;
+  }
+
+  /**
+   * A fresh successful usage reading shows the session's applicable window at 100% before any hold was set. When its role moves
+   * such work, it moves now rather than spending a turn to find out; otherwise it starts as before and a limit hit pauses the
+   * account. Pinned pairs are handled by waitsOnExhaustion; a pending switch dispatches toward its own target.
+   */
+  private movesOnKnownExhaustion(s: Session, a: Account): boolean {
+    const st = this.h.switchState(s);
+    if (st.explicit || st.pending || s.account_id !== a.id) return false;
+    const known = knownExhaustion(a, s.model);
+    if (!known) return false;
+    return this.onExhausted(s, a, { reason: `${known.key} used up`, until: known.resets_at ?? undefined }) !== 'skip';
   }
 
   /** Is this account paused for a usage limit? A pause whose time has passed is lifted here, once. */

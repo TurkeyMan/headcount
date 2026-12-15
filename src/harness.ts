@@ -33,7 +33,15 @@ export type Position = {
   reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null; worker_model_pairs: string | null;
   deleted_at: string | null; project_id: number | null;
   network?: number | null;   // T-8: NULL inherits (on), 0 off, 1 on
+  exhaustion_migration?: ExhaustionMigration | null;   // NULL is off
 };
+/** What a role does with queued work whose account ran out: wait (off), move the session (swap), or start a fresh one (handover). */
+export type ExhaustionMigration = 'off' | 'swap' | 'handover';
+export const EXHAUSTION_MIGRATIONS: readonly ExhaustionMigration[] = ['off', 'swap', 'handover'];
+/** A coordinated provider owns its own execution lifecycle; the host never moves its sessions between accounts. */
+export const MIGRATION_NOT_APPLIED = 'Not applied: this company runs turns through a coordinated provider, which keeps its own account handling.';
+/** What migrateExhausted did with a queued session on an exhausted account. */
+export type MigrationOutcome = { outcome: 'swap' | 'handover'; to: string; session: number } | { outcome: 'wait'; reason: string } | { outcome: 'skip' };
 type WorkerModelPair = { account_id: number; account: string; model: string; effort?: string | null };
 type RoleWorkdir = { id: number; path: string };
 export type Account = { id: number; name: string; provider: 'claude' | 'codex'; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null; disabled_at?: string | null; disabled_reason?: string | null };
@@ -70,9 +78,10 @@ export type Session = {
 export type SwitchState = {
   backend_default?: true;                                                             // defer model selection to the pinned account's backend
   explicit?: true;                                                                    // the person's own account|model pair, used as chosen: waits while that account is held or known exhausted
-  pending?: { model?: string | null; account_id?: number; effort?: string | null; by: number; at: string };   // applied by the host at the start of the next turn
+  // applied by the host at the start of the next turn; by is null when the host itself moved the session (auto says why)
+  pending?: { model?: string | null; account_id?: number; effort?: string | null; by: number | null; at: string; auto?: { reason: string; from: string } };
   seed?: { from_nid: string; mode: 'raw' | 'translated' };                           // Codex: seed the new thread from this recorded segment
-  handover?: { model?: string | null; account_id?: number; effort?: string | null; by: number; note?: string; failure?: string }; // a rejected target needs a fresh request
+  handover?: { model?: string | null; account_id?: number; effort?: string | null; by: number | null; note?: string; failure?: string }; // a rejected target needs a fresh request
   live_handover?: LiveHandover;                                                       // T-238: handing work over to another, live agent
   from_session?: number;                                                              // this session took over from that one
   to_session?: number;                                                                // this session handed over to that one
@@ -361,6 +370,7 @@ export class Harness {
     kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[]; worker_models?: string[];
     worker_model_pairs?: Omit<WorkerModelPair, 'account'>[];
     network?: boolean | null;   // T-8: null returns the role to the default (on)
+    exhaustion_migration?: ExhaustionMigration | null;   // null returns the role to the default (off)
     project?: string;   // T-2: slug of the role's project; "" makes it company-wide; omitted leaves it unchanged
   }): Position {
     return this.db.tx(() => this.savePosition(p));
@@ -384,16 +394,19 @@ export class Harness {
     const storedPairs = p.worker_model_pairs === undefined ? existing?.worker_model_pairs ?? null : JSON.stringify(pairs);
     if (p.network !== undefined && p.network !== null && typeof p.network !== 'boolean') fail('network must be true, false or null');
     const network = p.network === undefined ? existing?.network ?? null : p.network === null ? null : p.network ? 1 : 0;
+    if (p.exhaustion_migration != null && !EXHAUSTION_MIGRATIONS.includes(p.exhaustion_migration)) fail('exhaustion_migration must be off, swap, handover or null');
+    const migration = p.exhaustion_migration === undefined ? existing?.exhaustion_migration ?? null
+      : p.exhaustion_migration === null || p.exhaustion_migration === 'off' ? null : p.exhaustion_migration;
     if (!existing) {
       if (!p.title) fail('A new position needs a title');
-      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,project_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, projectId, now());
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,exhaustion_migration,project_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, migration, projectId, now());
       if (p.expertise) this.setTags('position', this.position(slugify(p.slug)).id, p.expertise);
       return this.position(slugify(p.slug));
     }
-    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=?, network=?, project_id=? WHERE id=?',
+    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=?, network=?, exhaustion_migration=?, project_id=? WHERE id=?',
       p.title ?? existing.title, p.description ?? existing.description, p.role_prompt ?? existing.role_prompt, parent, p.kind ?? existing.kind,
-      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, projectId, existing.id);
+      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, migration, projectId, existing.id);
     if (p.expertise) this.setTags('position', existing.id, p.expertise);
     return this.position(existing.id);
   }
@@ -2859,7 +2872,7 @@ export class Harness {
    * a seated person, nothing (resolved at run time) for a seatless one. Throws RoleAccountUnavailableError when nothing eligible
    * remains or the pair cannot run.
    */
-  private selectForNewSession(s: Staff, pos: Position | undefined): Selection | undefined {
+  private selectForNewSession(s: Staff, pos: Position | undefined, excludeAccount?: number): Selection | undefined {
       let selection: Selection | undefined;
       // T-234: a disabled account is never selected; an explicit setting naming one fails visibly instead of being remapped.
       const refusal = this.runtimeAccountRefusal(s, pos);
@@ -2867,7 +2880,7 @@ export class Harness {
       if (pos && s.account_id && s.model) return this.explicitSelection(s, pos, this.account(s.account_id), s.model);
       if (pos) {
         const { pairs, models } = this.roleModelChoices(pos);
-        const accounts = this.accounts().filter(account => !s.account_id || account.id === s.account_id);
+        const accounts = this.accounts().filter(account => (!s.account_id || account.id === s.account_id) && account.id !== excludeAccount);
         const defaultPair = (account: Account) => ({ account_id: account.id, model: this.roleAccountDefault(account) });
         const explicitPairs = pairs.flatMap<{ account_id: number; model: string | null }>(pair => {
           if (pair.model) return [pair];
@@ -3065,6 +3078,60 @@ export class Harness {
   }
 
   /**
+   * Queued work whose account ran out follows its role's exhaustion setting. The host calls this at dispatch, only for a queued
+   * session it is not running, so a turn is never cut. The work waits on its account when the role is off, when the person set
+   * their own account, when the account and model are pinned, or when someone already asked for a switch or handover. Otherwise
+   * the role's normal selection runs without the exhausted account, and with nothing eligible the work waits. swap queues a
+   * switch that applySwitch makes at the next turn start. handover starts a fresh session of the same agent from a host-written
+   * brief and closes this one in the same transaction, so the two can never both run.
+   */
+  migrateExhausted(sessionId: number, exhausted: { account_id: number; reason: string; until?: string }): MigrationOutcome {
+    return this.db.tx((): MigrationOutcome => {
+      const s = this.session(sessionId);
+      if (s.status !== 'queued' || s.end_requested || s.account_id !== exhausted.account_id) return { outcome: 'skip' };
+      const pos = s.position_id ? this.position(s.position_id) : this.seatsOf(s.staff_id)[0];
+      const mode = pos?.exhaustion_migration;
+      if (!pos || (mode !== 'swap' && mode !== 'handover')) return { outcome: 'skip' };
+      const me = this.staff(s.staff_id), st = this.switchState(s);
+      if (st.pending || st.handover || st.live_handover || st.to_session) return { outcome: 'skip' };
+      if (st.explicit) return { outcome: 'wait', reason: 'its account and model are pinned' };
+      if (me.account_id) return { outcome: 'wait', reason: 'the agent\'s own account setting is kept' };
+      const from = this.account(exhausted.account_id);
+      let selection: Selection | undefined;
+      try { selection = this.selectForNewSession(me, pos, from.id); }
+      catch (e) { if (e instanceof RoleAccountUnavailableError) return { outcome: 'wait', reason: e.message }; throw e; }
+      const c = selection?.choice;
+      if (!selection || !c) return { outcome: 'wait', reason: `no eligible alternative (${selection?.excluded.map(x => `${x.account}${x.model ? ` ${x.model}` : ''}: ${x.reason}`).join('; ') || 'the role lists none'})` };
+      const target = { model: c.model, account_id: c.account.id }, to = `${c.model ?? 'its default model'} on ${c.account.name}`;
+      try { this.resolveSessionTarget(s, target); }
+      catch (e) { if (e instanceof HarnessError) return { outcome: 'wait', reason: `${to} was refused: ${e.message}` }; throw e; }
+      let next = s.id;
+      if (mode === 'swap') {
+        this.setSwitchState(s.id, { ...st, pending: { ...target, effort: null, by: null, at: now(), auto: { reason: exhausted.reason, from: from.name } } });
+      } else {
+        this.setSwitchState(s.id, { ...st, handover: { ...target, effort: null, by: null } });
+        next = this.handOver(s.id, this.exhaustionBrief(s, from, exhausted, to)).to;
+      }
+      this.emitSelected(next, me.id, selection);
+      this.emit({ type: 'session.migrated', entity: ['session', s.id], notify: this.managersOf(me).map(m => m.id),
+        summary: `@${me.handle}'s account ${from.name} ran out (${exhausted.reason}). ${mode === 'swap' ? `S-${s.id} moves to ${to} at its next turn, keeping its history.` : `S-${s.id} handed over to S-${next} on ${to} with a host-written brief.`}`,
+        payload: { mode, from_account: from.name, to_account: c.account.name, model: c.model, from_session: s.id, to_session: next, reason: exhausted.reason, until: exhausted.until ?? null } });
+      return { outcome: mode, to, session: next };
+    });
+  }
+
+  /** The brief for an automatic handover: the old session cannot write one, since its account has no quota left. Facts only. */
+  private exhaustionBrief(s: Session, from: Account, exhausted: { reason: string; until?: string }, to: string): string {
+    const t = s.ticket_id ? this.ticket(s.ticket_id) : null;
+    return [
+      `[Host-written brief. Your previous session S-${s.id} could not write its own: its account ${from.name} ran out of quota (${exhausted.reason})${exhausted.until ? `, until ${exhausted.until}` : ''}. Your role moves waiting work to another account when that happens, so you continue on ${to}.]`,
+      t ? `Ticket: T-${t.id} "${t.title}" (${t.status})${t.now ? `. Now: ${t.now}` : ''}` : 'No ticket was attached to that session.',
+      s.summary ? `Its last summary: ${s.summary}` : '',
+      `Before acting, read the end of S-${s.id}'s record with record_read to see where it stopped, and check the state of anything it was in the middle of. Anything that was waiting for it follows.`,
+    ].filter(Boolean).join('\n\n');
+  }
+
+  /**
    * The agent gives its handover brief: a new session of the same agent starts on the target with that brief (and anything
    * still waiting for the old one); the old session closes when its turn ends. The home directory carries over. Without a
    * requested handover this is a fresh start on the same model: a way to shed a long context.
@@ -3122,8 +3189,11 @@ export class Harness {
       // a session that is not mid-turn has no turn end to close it: close it now
       if (s.status !== 'running') this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
       this.setSwitchState(s.id, { ...st, handover: undefined, pending: undefined, to_session: to });
-      this.emit({ type: 'session.handover', entity: ['session', s.id], actor: me.id, notify: this.managersOf(me).map(m => m.id),
-        summary: `@${me.handle} handed S-${s.id} over to S-${to}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}` });
+      // A handover the host made (by null: the account ran out) is the host's in the audit, not the agent's.
+      const byHost = ho?.by === null;
+      this.emit({ type: 'session.handover', entity: ['session', s.id], actor: byHost ? undefined : me.id, notify: this.managersOf(me).map(m => m.id),
+        summary: `${byHost ? `The host handed @${me.handle}'s` : `@${me.handle} handed`} S-${s.id} over to S-${to}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}`,
+        payload: { by: byHost ? 'host' : 'agent', from_session: s.id, to_session: to } });
       return { from: s.id, to };
     });
     if ('error' in result) return fail(result.error);

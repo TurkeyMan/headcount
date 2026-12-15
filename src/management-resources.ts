@@ -80,7 +80,7 @@ export function managementValue(h: Harness, staffId: number, read: ManagementRea
     accounts: h.accounts().map(account => ({ name: account.name, provider: account.provider, usage: models(account.usage_json) })) };
   const position = h.position(read.role!);
   if (read.resource === 'role-editor') return { slug: position.slug, description: position.description,
-    role_prompt: position.role_prompt, expertise: h.tagsOf('position', position.id), network: position.network ?? null, network_applies: !hasProviderEntry(h),
+    role_prompt: position.role_prompt, expertise: h.tagsOf('position', position.id), network: position.network ?? null, network_applies: !hasProviderEntry(h), exhaustion_migration: position.exhaustion_migration ?? 'off',
     context: h.ctxList('position', position.id).map(note => ({ key: note.key, value: note.value })) };
   if (read.resource === 'role-runtime') {
     const workerModels: unknown = JSON.parse(position.worker_models ?? '[]');
