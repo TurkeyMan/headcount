@@ -11,7 +11,7 @@ export interface ForgeLandingSnapshot {
   result: string | null;
 }
 
-interface PullKey {
+export interface PullKey {
   company: string;
   connection: string;
   generation: number;
@@ -30,7 +30,7 @@ export interface VerifiedMerge {
   mergeCommit: string;
 }
 
-interface Connection {
+export interface ForgeConnection {
   company: string;
   id: string;
   generation: number;
@@ -38,7 +38,7 @@ interface Connection {
   repositories: ReadonlyMap<string, { id: string; base: string }>;
 }
 
-interface Target {
+export interface ForgeTarget {
   key: PullKey;
   pr: string;
   base: string;
@@ -75,10 +75,10 @@ const OID = /^[a-f0-9]{40}$/;
 const INTERVAL = 5_000;
 const MAX_READS = 16;
 
-function targets(snapshot: ForgeLandingSnapshot, connection: Connection): Target[] | undefined {
-  const result: Target[] = [];
+export function forgeTargets(heads: readonly PinnedHead[], connection: ForgeConnection): ForgeTarget[] | undefined {
+  const result: ForgeTarget[] = [];
   const seen = new Set<string>();
-  for (const head of snapshot.heads) {
+  for (const head of heads) {
     const match = PULL.exec(head.pr);
     if (!match || !OID.test(head.head)) return;
     const [, name, change] = match;
@@ -97,7 +97,7 @@ function targets(snapshot: ForgeLandingSnapshot, connection: Connection): Target
   return result;
 }
 
-function normalizeMerge(target: Target, body: PullResponse['body'], now: number): VerifiedMerge | undefined {
+function normalizeMerge(target: ForgeTarget, body: PullResponse['body'], now: number): VerifiedMerge | undefined {
   if (body?.merged !== true || String(body.number) !== target.key.change
     || String(body.base?.repo?.id) !== target.key.repository || body.base?.ref !== target.base
     || !body.head?.sha || !OID.test(body.head.sha) || !body.merge_commit_sha || !OID.test(body.merge_commit_sha)
@@ -113,18 +113,18 @@ export class ForgeMergePoller {
   private pausedUntil = 0;
   private polling = false;
   private readonly h: Harness;
-  private readonly connection: () => Connection | undefined;
+  private readonly connection: () => ForgeConnection | undefined;
   private readonly read: ReadPull;
   private readonly clock: () => number;
 
-  constructor(h: Harness, connection: () => Connection | undefined, read: ReadPull, clock: () => number) {
+  constructor(h: Harness, connection: () => ForgeConnection | undefined, read: ReadPull, clock: () => number) {
     this.h = h;
     this.connection = connection;
     this.read = read;
     this.clock = clock;
   }
 
-  private key(target: Target) {
+  private key(target: ForgeTarget) {
     return JSON.stringify([target.key, target.path, target.base]);
   }
 
@@ -148,11 +148,11 @@ export class ForgeMergePoller {
     }
     if (!connection || connection.company !== this.h.context.id || this.clock() < this.pausedUntil) return;
 
-    const candidates: { snapshot: ForgeLandingSnapshot; targets: Target[] }[] = [];
-    const distinct = new Map<string, Target>();
+    const candidates: { snapshot: ForgeLandingSnapshot; targets: ForgeTarget[] }[] = [];
+    const distinct = new Map<string, ForgeTarget>();
     for (const id of new Set(ticketIds)) {
       const snapshot = this.h.forgeLandingSnapshot(id);
-      const pullTargets = snapshot && targets(snapshot, connection);
+      const pullTargets = snapshot && forgeTargets(snapshot.heads, connection);
       if (!snapshot || !pullTargets) continue;
       candidates.push({ snapshot, targets: pullTargets });
       for (const target of pullTargets) distinct.set(this.key(target), target);
@@ -204,7 +204,7 @@ export class ForgeMergePoller {
       this.h.completeFromForge(candidate.snapshot, merges, () => {
         const current = this.connection();
         return !!current && current.company === connection.company
-          && JSON.stringify(targets(candidate.snapshot, current)) === JSON.stringify(candidate.targets);
+          && JSON.stringify(forgeTargets(candidate.snapshot.heads, current)) === JSON.stringify(candidate.targets);
       });
     }
   }
