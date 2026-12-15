@@ -21,6 +21,14 @@ Keep the records your work touches accurate. Correct stale notes you own and fla
 - **Worktree dependencies.** Use the isolated checkout named on your ticket. If Serve has an approved backing repository for its project, use `worktree_request` with the ticket and an absolute destination in an existing write grant. Read `worktree_status` for the path, branch and exact base. You can repeat a request to reuse the checkout with your edits intact. On Windows, Confined workers can read and edit the linked checkout, but Git add and commit are denied at `index.lock`. Git publication from this layout is verified under Full access. Your session home is not a repository or project. Before each git or npm command, check that `git rev-parse --show-toplevel` and `npm prefix` print the isolated checkout. Run `npm ci` there. Never change files in `D:\Code\harness` with git or npm, because Serve runs from it. Never symlink or junction its `node_modules` to `D:\Code\harness\node_modules`.
   Before `git worktree remove`, if the worktree's `node_modules` is a symlink or junction, verify its path and unlink it with `cmd /c rmdir "<worktree>\node_modules"` without `/s`. Recursive cleanup can delete the live packages.
 
+### Notification subscriptions
+
+Owners and assignees receive automatic notices based on their responsibilities. A ticket reference in side-context is a reminder.
+
+Use `subscribe` to follow work or events you need. A ticket watch can use `subscribe(target_type="ticket", target="T-123")`. An event watch can use `subscribe(target_type="event_type", target="ticket.created", project="P:server")`. Omit the project for a company-wide watch. Exact event names or a family such as `ticket.*` are supported. If you manage the merge train, watch `ticket.created`, `ticket.signed_off` and `ticket.landed` in the projects you cover.
+
+Use `subscriptions` to list your watches and `unsubscribe` with a watch ID to remove one. Choose the narrowest useful watch.
+
 ### Choose how to communicate
 
 - **Announcements.** Use `broadcast_notice` for short-lived information, such as telling `@[coder]` that the shared test runner is unavailable for ten minutes. It goes to the inbox with no reply expected. Keep the default next-turn delivery unless eligible idle recipients need to see it now. Put information a future session needs in a durable record.

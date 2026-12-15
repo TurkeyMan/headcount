@@ -136,7 +136,7 @@ coder('item_set', { item: 6, state: 'done', outcome: 'request id in error log li
 coder('item_set', { item: 7, state: 'done', outcome: 'grep cache in diff: nothing left from the cache theory' });
 coder('ticket_update', { ticket: 'T-1', status: 'review', result: 'Branch fix/uploader-retry, 2 commits' });
 throws(() => coder('ticket_update', { ticket: 'T-1', status: 'done' }), /Only the owner or a manager/);
-assert.match(notices('morgan').join('\n'), /in_progress → review/);
+assert.equal(notices('morgan').length, 0, 'review phase entry is not a sign-off notice');
 morgan('ticket_update', { ticket: 'T-1', status: 'done' });
 // a late assignee update on a signed-off ticket applies the result but cannot reopen it
 const late = coder('ticket_update', { ticket: 'T-1', status: 'review', result: 'Branch fix/uploader-retry, 3 commits' });
@@ -144,7 +144,7 @@ assert.match(late, /status unchanged: T-1 is already signed off/);
 assert.equal(h.ticket(1).status, 'done'); assert.equal(h.ticket(1).result, 'Branch fix/uploader-retry, 3 commits');
 const lateHeard = notices('morgan');
 assert.equal(lateHeard.filter(n => /done → review/.test(n)).length, 0, 'no status event for the dropped status');
-assert.match(lateHeard.join('\n'), /result: Branch fix\/uploader-retry, 3 commits/);
+assert.equal(lateHeard.length, 0, 'late incremental result does not notify the owner');
 assert.match(coder('ticket_update', { ticket: 'T-1', status: 'done' }), /No changes/);   // same status: no-op
 morgan('ticket_update', { ticket: 'T-1', status: 'in_progress' }); assert.equal(h.ticket(1).status, 'in_progress');   // owner reopens
 morgan('ticket_update', { ticket: 'T-1', status: 'done' });

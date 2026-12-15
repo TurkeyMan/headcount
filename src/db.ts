@@ -8,6 +8,13 @@ import { validateMetadataHash } from './finalisation-metadata-format.ts';
 // Compatibility export; runtime consumers use their owning Harness context.
 export const DATA_DIR = DEFAULT_COMPANY.home;
 
+const SUBSCRIPTIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS subscriptions (
+  id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id),
+  target_type TEXT NOT NULL,                   -- ticket | conversation | kb_article | project | tag | event_type | staff
+  target TEXT NOT NULL, created_at TEXT NOT NULL,
+  project_id INTEGER REFERENCES projects(id) CHECK (project_id IS NULL OR target_type='event_type')
+);`;
+
 const SCHEMA = `
 -- Empty until explicitly registered after the local owner exists. Not launch configuration or grants.
 CREATE TABLE IF NOT EXISTS company (
@@ -215,11 +222,7 @@ CREATE INDEX IF NOT EXISTS events_progress_actor ON events(actor_id, id)
   WHERE type='worker.progress' OR type='ticket.progress' OR type='ticket.status';
 CREATE INDEX IF NOT EXISTS events_collaboration_actor ON events(actor_id, id)
   WHERE type='collaboration.requested';
-CREATE TABLE IF NOT EXISTS subscriptions (
-  id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id),
-  target_type TEXT NOT NULL,                   -- ticket | conversation | kb_article | project | tag | event_type | staff
-  target TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (staff_id, target_type, target)
-);
+${SUBSCRIPTIONS_SCHEMA}
 CREATE TABLE IF NOT EXISTS notices (
   id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), event_id INTEGER NOT NULL REFERENCES events(id),
   urgent INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL, created_at TEXT NOT NULL, delivered_at TEXT, read_at TEXT
@@ -386,6 +389,17 @@ export class DB {
       // observe the previous initializer's committed migrations, not stale columns.
       this.tx(() => {
         this.raw.exec(SCHEMA);
+        if (!this.all<{ name: string }>('PRAGMA table_info(subscriptions)').some(c => c.name === 'project_id')) {
+          this.raw.exec('ALTER TABLE subscriptions RENAME TO subscriptions_legacy');
+          this.raw.exec(SUBSCRIPTIONS_SCHEMA);
+          this.raw.exec(`INSERT INTO subscriptions (id, staff_id, target_type, target, created_at)
+            SELECT id, staff_id, target_type, target, created_at FROM subscriptions_legacy;
+            DROP TABLE subscriptions_legacy;`);
+        }
+        this.raw.exec(`CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_global
+          ON subscriptions(target_type, target, staff_id) WHERE project_id IS NULL;
+          CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_project
+          ON subscriptions(target_type, target, project_id, staff_id) WHERE project_id IS NOT NULL;`);
         // columns added after the first release
         this.ensureColumn('positions', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('positions', 'worker_models', 'TEXT'); // optional suitable-model list; inside serialized initialization

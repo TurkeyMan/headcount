@@ -1234,8 +1234,16 @@ export class Harness {
     for (const t of e.tags ?? []) targets.push(['tag', normTag(t)]);
     const recipients = new Set<number>();
     for (const n of e.notify ?? []) if (n) recipients.add(n);
-    for (const [tt, tv] of e.explicitOnly ? [] : targets)
-      for (const r of this.db.all<{ staff_id: number }>('SELECT staff_id FROM subscriptions WHERE target_type=? AND target=?', tt, tv)) recipients.add(r.staff_id);
+    if (!e.explicitOnly) {
+      const eventProject = e.project_id ?? (etype === 'ticket'
+        ? this.db.get<{ project_id: number | null }>('SELECT project_id FROM tickets WHERE id=?', eid)?.project_id : null) ?? null;
+      for (const [targetType, target] of targets) {
+        for (const row of this.db.all<{ staff_id: number }>(`SELECT staff_id FROM subscriptions
+          WHERE target_type=? AND target=? AND (project_id IS NULL OR project_id=?)`, targetType, target, eventProject)) {
+          recipients.add(row.staff_id);
+        }
+      }
+    }
     const fyi = (e.fyiNotify ?? []).filter(id => !recipients.has(id));
     for (const id of fyi) recipients.add(id);
     if (e.actor) recipients.delete(e.actor);
@@ -1300,7 +1308,9 @@ export class Harness {
     return enabled;
   }
 
-  subscribe(staffId: number, targetType: string, target: string): string {
+  subscribe(staffId: number, targetType: string, target: string, project?: string): string {
+    if (project !== undefined && targetType !== 'event_type') fail('A project filter is only available for event_type subscriptions.');
+    const projectId = project === undefined ? null : this.project(project).id;
     let key: string;
     switch (targetType) {
       case 'ticket': case 'conversation': case 'kb_article': case 'project': {
@@ -1314,8 +1324,9 @@ export class Harness {
       case 'event_type': key = target; break;
       default: return fail(`Unknown subscription target type: ${targetType}`);
     }
-    this.db.run('INSERT OR IGNORE INTO subscriptions (staff_id,target_type,target,created_at) VALUES (?,?,?,?)', staffId, targetType, key, now());
-    return `Subscribed to ${targetType} ${target}`;
+    this.db.run('INSERT OR IGNORE INTO subscriptions (staff_id,target_type,target,created_at,project_id) VALUES (?,?,?,?,?)',
+      staffId, targetType, key, now(), projectId);
+    return `Subscribed to ${targetType} ${target}${projectId === null ? '' : ' in ' + this.refString(['project', projectId])}`;
   }
 
   unsubscribe(staffId: number, subscriptionId: number) {
@@ -1323,8 +1334,10 @@ export class Harness {
   }
 
   subscriptions(staffId: number) {
-    return this.db.all<{ id: number; target_type: string; target: string }>('SELECT id, target_type, target FROM subscriptions WHERE staff_id=? ORDER BY id', staffId)
+    return this.db.all<{ id: number; target_type: string; target: string; project_id: number | null }>(
+      'SELECT id, target_type, target, project_id FROM subscriptions WHERE staff_id=? ORDER BY id', staffId)
       .map(s => ({ id: s.id, target_type: s.target_type,
+        ...(s.project_id === null ? {} : { project: this.refString(['project', s.project_id]) }),
         target: ['ticket', 'conversation', 'kb_article', 'project'].includes(s.target_type) ? this.refString([s.target_type, Number(s.target)])
           : s.target_type === 'staff' ? '@' + this.staff(Number(s.target)).handle : s.target }));
   }
@@ -2141,7 +2154,7 @@ export class Harness {
         + (t.assignee_id ? `, assigned to ${this.handleOf(t.assignee_id)}` : '') + (origin ? ` (found while working T-${origin.id})` : '') + (parent ? ` (under T-${parent.id})` : '');
       this.emit({ type: `ticket.created`, entity: ['ticket', id], actor: p.by, tags, project_id: projectId,
         lazyForManagers: kind === 'issue' && !t.assignee_id && !t.owner_id && this.staff(p.by).kind === 'agent', urgent: kind === 'issue' && p.priority === 'urgent',
-        notify: [...this.watchers(t), ...(kind === 'issue' ? [origin?.owner_id, lead] : [])],
+        delivery: 'batched', notify: [t.assignee_id, ...(kind === 'issue' ? [origin?.owner_id, lead] : [])],
         noticeBodyFor: this.assignmentCriteriaNotice(null, t, summary), summary });
       return id;
     });
@@ -2192,7 +2205,7 @@ export class Harness {
     const t = this.ticket(ticketId);
     this.db.run('UPDATE tickets SET updated_at=? WHERE id=?', now(), ticketId);
     this.logTicket(ticketId, by, 'change', `Code reference ${row.id} v${row.version} ${action}`);
-    this.emit({ type: 'ticket.code_ref', entity: ['ticket', ticketId], actor: by,
+    this.emit({ type: 'ticket.code_ref', entity: ['ticket', ticketId], actor: by, notify: [this.ticket(ticketId).assignee_id],
       project_id: t.project_id, tags: this.tagsOf('ticket', ticketId), payload: { action, reference: row },
       summary: `T-${ticketId} — @${this.staff(by).handle} ${action} code reference ${row.id} (declared pointer)` });
   }
@@ -2284,7 +2297,7 @@ export class Harness {
         changes.push(`${before.status} → ${patch.status}`);
         if (!quietStart) loud = true;
         type = patch.status === 'signed_off' ? 'ticket.signed_off' : patch.status === 'done' ? 'ticket.landed' : 'ticket.status';
-        urgent = patch.status === 'blocked';
+        urgent = patch.status === 'blocked' && this.ticket(id).priority === 'urgent';
         // items elsewhere that were farmed out to this ticket follow its state
         const outcome = this.ticket(id).result;
         if (patch.status === 'done') this.db.run(`UPDATE items SET state='done', outcome=COALESCE(?,outcome), updated_by=?, updated_at=? WHERE sub_ticket_id=? AND state='open'`, outcome ? excerpt(outcome, LINE) : null, by, now(), id);
@@ -2297,6 +2310,11 @@ export class Harness {
       const after = this.ticket(id), parent = after.parent_id ? this.ticket(after.parent_id) : undefined;
       const transitioned = before.status !== after.status;
       const landed = type === 'ticket.landed', signedOff = type === 'ticket.signed_off';
+      const changedAssignment = before.assignee_id !== after.assignee_id;
+      const exception = transitioned && ['blocked', 'cancelled'].includes(after.status);
+      const ownRoutine = by === before.assignee_id && Object.entries(patch).every(([key, value]) => value === undefined || ['status', 'now', 'result'].includes(key))
+        && (!transitioned || after.status === 'in_progress');
+      const substantive = !ownRoutine && (loud || changes.some(change => !change.startsWith('now:')));
       const summary = landed
         ? `Landed: T-${id} "${after.title}" — ${excerpt(after.result ?? '(no result recorded)', 240)}`
         : signedOff
@@ -2307,11 +2325,14 @@ export class Harness {
           `${summary}. Stop work on this ticket. Record what you completed and retain anything others may need. Clean up your ticket workspace safely, then move to other assigned work or call session_end if nothing remains.`]))
         : this.assignmentCriteriaNotice(before.assignee_id, after, summary);
       this.emit({ type, entity: ['ticket', id], actor: by, urgent, tags: this.tagsOf('ticket', id), project_id: after.project_id,
-        statusTransition: transitioned,
+        statusTransition: transitioned, delivery: substantive ? 'batched' : 'fyi',
         payload: transitioned ? { from: before.status, to: after.status, ...(signedOff ? { signoff } : {}) } : undefined,
         noticeBodyFor: assigneeBody,
-        notify: signedOff || landed ? [after.owner_id, after.assignee_id]
-          : loud ? [...this.watchers(before), ...this.watchers(after), ...(transitioned && parent ? [parent.owner_id, parent.assignee_id] : [])] : [],
+        notify: [
+          substantive ? after.assignee_id : null, changedAssignment ? before.assignee_id : null,
+          exception || signedOff || landed ? after.owner_id : null,
+          transitioned ? parent?.assignee_id : null, exception ? parent?.owner_id : null,
+        ],
         fyiNotify: landed ? [...this.landingExperts(after, by), ...this.reviewersOf(id)] : undefined, summary });
       return dropped ? `${body}; ${dropped}` : body;
     });
@@ -2410,7 +2431,7 @@ export class Harness {
   noteTicket(id: number, by: number, text: string) {
     const t = this.ticket(id);
     this.logTicket(id, by, 'note', terse(text, LOG_LINE, 'Log note'));
-    this.emit({ type: 'ticket.progress', entity: ['ticket', id], actor: by, tags: this.tagsOf('ticket', id), project_id: t.project_id, summary: `T-${id} "${t.title}" — @${this.staff(by).handle} noted: ${text}` });
+    this.emit({ type: 'ticket.progress', entity: ['ticket', id], actor: by, tags: this.tagsOf('ticket', id), project_id: t.project_id, delivery: 'fyi', summary: `T-${id} "${t.title}" — @${this.staff(by).handle} noted: ${text}` });
   }
 
   // ───────────────────────────── items (scope / risks / considerations / checklist) ─────────────────────────────
@@ -2481,7 +2502,8 @@ export class Harness {
       // changes the assignee's brief under them, so it is delivered to them (and the other watchers).
       const revised = by !== t.assignee_id;
       this.emit({ type: revised ? 'ticket.revised' : struck ? 'ticket.misdirection' : 'ticket.progress', entity: owner, actor: by, tags: this.tagsOf('ticket', t.id), project_id: t.project_id,
-        notify: revised || struck ? this.watchers(t) : [],
+        delivery: revised || struck ? 'batched' : 'fyi',
+        notify: revised ? [t.assignee_id] : struck ? [t.owner_id] : [],
         summary: `T-${t.id} "${t.title}" — @${this.staff(by).handle}${revised ? ' revised the ticket' : ''}: ${line}${revised && t.assignee_id ? ' — re-read it with ticket_get and adjust your work. If the change does not make sense to you, say so in a conversation with them before acting on it.' : ''}` });
     } else {
       const p = this.project(owner[1]);
