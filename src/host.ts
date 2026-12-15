@@ -826,6 +826,9 @@ export class Host {
         known.people.length ? `People with context: ${known.people.map(p => `${p.who} (${p.because.slice(0, 2).join(', ')})`).join('; ')}` : '',
       ].filter(Boolean);
       if (lines.length) startingPoints = `\n\n[Starting points the harness found for this ticket. Read and ask before exploring from scratch.]\n${lines.join('\n')}`;
+      // T-315: the author meets the review criteria while choosing an approach, not first in a review verdict. Reviewers get their round's snapshot instead.
+      const criteria = t.assignee_id === me.id ? h.renderReviewCriteria(t) : [];
+      if (criteria.length) startingPoints += `\n\n[Review criteria for this ticket. Every review round checks each by id, so let them shape your approach; ticket_get shows the current list.]\n${criteria.slice(1).join('\n')}`;
     }
     let home = s.home_dir ?? join(h.context.homesDir, `S-${s.id}-${me.handle}`);
     const role = s.position_id ? h.position(s.position_id) : h.seatsOf(me.id)[0];

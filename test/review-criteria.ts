@@ -120,6 +120,107 @@ try {
   assert.doesNotMatch(prompt(none), /Additional review criteria/);
   assert.match(submit(none, {}) as string, /PASS/);
   ok('no project means company criteria only; with none configured the round and verdict are unchanged');
+
+  // T-315: the author sees the same criteria in ticket_get before review, derived live and never stored as items.
+  const section = (ticket: number) => (call(coder, 'ticket_get', { ticket: `T-${ticket}` }) as string).match(/^Review criteria \(\d+; .*(?:\n  .*)*/m)?.[0];
+  call(boss, 'project_define', { slug: 'side', name: 'Side' });
+  call(boss, 'startup_guidance_set', { review_criteria: { company: [minimal], projects: [{ slug: 'side', criteria: [{ id: 'docs', text: 'Docs updated.' }] }] } });
+  call(boss, 'ticket_create', { title: 'author view', assignee: 'coder', project: 'core' });
+  const a = h.db.get<{ id: number }>('SELECT id FROM tickets WHERE title=?', 'author view')!.id;
+  call(coder, 'ticket_update', { ticket: `T-${a}`, status: 'in_progress' });
+  const items = h.db.get<{ n: number }>("SELECT COUNT(*) n FROM items WHERE owner_type='ticket' AND owner_id=?", a)!.n;
+  assert.equal(section(a), 'Review criteria (2; every review round checks each by id. Self-check them and note evidence or gaps in the result before review_request)\n'
+    + '  - minimal-patch (company): The patch is minimal for the result, with no bloat.\n  - core:tests (project core): Tests cover the change.');
+  ok('an in-progress ticket shows company then project criteria, with ids and text, before any review');
+
+  call(coder, 'ticket_update', { ticket: `T-${a}`, project: 'side' });
+  assert.match(section(a)!, /minimal-patch[\s\S]*side:docs \(project side\): Docs updated\./);
+  assert.doesNotMatch(section(a)!, /core:tests/);
+  call(coder, 'review_request', { ticket: `T-${a}`, packet: { commit: 'c'.repeat(40) } });
+  assert.deepEqual(h.getReview(a).criteria.map(c => `  - ${c.id} (${c.scope}): ${c.text}`), section(a)!.split('\n').slice(1));
+  ok('a project change shows on the next read, and the round snapshots exactly the ids and text the author saw');
+
+  call(boss, 'startup_guidance_set', { review_criteria: { company: [series] } });
+  assert.match(section(a)!, /clean-series[\s\S]*side:docs[\s\S]*Changed since round 1, which keeps its own snapshot/);
+  assert.deepEqual(h.getReview(a).criteria.map(c => c.id), ['minimal-patch', 'side:docs']);
+  assert.equal(h.db.get<{ n: number }>("SELECT COUNT(*) n FROM items WHERE owner_type='ticket' AND owner_id=?", a)!.n, items + 1);   // only the review check
+  ok('a policy edit shows at once and is flagged against the last round, whose snapshot is unchanged; no criteria items are stored');
+
+  // A new assignee's first prompt carries the current criteria, so they shape the approach before any work.
+  const { Host } = await import('../src/host.ts');
+  h.defineAccount({ name: 'claude', provider: 'claude', kind: 'default' });
+  const prompts: string[] = [];
+  const host = new Host(h, { log: () => {}, backends: { query: ((args: any) => (async function* () {
+    const next = await args.prompt.next(); prompts.push(JSON.stringify(next.value.message.content));
+    yield { ...next.value, isReplay: true };
+    yield { type: 'result', subtype: 'success', is_error: false, result: '', user_message_uuids: [next.value.uuid] };
+  })()) as any } });
+  call(boss, 'ticket_create', { title: 'fresh assignment', assignee: 'coder', project: 'side' });
+  const fresh = h.db.get<{ id: number }>('SELECT id FROM tickets WHERE title=?', 'fresh assignment')!.id;
+  const sid = h.queuePrompt(coder, `You have been assigned ticket T-${fresh}.`, { ticket_id: fresh });
+  h.db.run('UPDATE sessions SET runtime=?,account_id=?,model=? WHERE id=?', 'claude', h.account('claude').id, 'claude-opus-5-5', sid);
+  await host.runTurn(sid);
+  const first = JSON.parse(prompts.at(-1)!) as string;
+  assert.match(first, /\[Review criteria for this ticket\. Every review round checks each by id, so let them shape your approach[^\]]*\]\n  - clean-series \(company\): The commit series is minimal and consolidated\.\n  - side:docs \(project side\): Docs updated\./);
+  call(coder, 'review_request', { ticket: `T-${fresh}`, packet: { commit: 'd'.repeat(40) } });
+  assert.deepEqual(h.getReview(fresh).criteria.map(c => `  - ${c.id} (${c.scope}): ${c.text}`), first.split('\n').filter(l => l.startsWith('  - ')));
+  ok('a new assignee gets the current criteria in its first prompt, matching the snapshot when settings are unchanged');
+
+  // Assignment to an agent whose session has already run: the assignment notice carries the criteria into its next turn.
+  h.hire({ handle: 'lead', kind: 'agent', position: 'coder', manager: 'boss' });
+  const lead = h.staff('lead').id;
+  call(boss, 'ticket_create', { title: 'later assignment', project: 'side', owner: 'lead' });
+  const later = h.db.get<{ id: number }>('SELECT id FROM tickets WHERE title=?', 'later assignment')!.id;
+  h.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", sid);
+  h.db.run("UPDATE sessions SET status='done' WHERE id<>?", sid);   // reviewer sessions queued by earlier cases would otherwise take the turns
+  call(boss, 'ticket_update', { ticket: `T-${later}`, assignee: 'coder' });
+  assert.doesNotMatch(h.db.get<{ body: string }>('SELECT body FROM notices WHERE staff_id=? ORDER BY id DESC LIMIT 1', lead)!.body, /Review criteria/);
+  const criteriaLines = '\\nReview criteria \\(2; [^\\n]*\\n  - clean-series \\(company\\)[^\\n]*\\n  - side:docs \\(project side\\): Docs updated\\.';
+  const wake = async (title: string, who = coder) => {
+    const find = () => prompts.map(p => JSON.parse(p) as string).find(p => p.includes(title.startsWith('assigned') ? title : `"${title}"`));
+    // The host lets a fresh burst of notices settle before waking; age them so one tick delivers.
+    h.db.run("UPDATE notices SET created_at='2000-01-01T00:00:00.000Z' WHERE staff_id=? AND delivered_at IS NULL", who);
+    host.tick();
+    for (let i = 0; i < 100 && !find(); i++) await new Promise(r => setTimeout(r, 20));
+    return find() ?? '';
+  };
+  assert.match(await wake('later assignment'), new RegExp(`T-${later} "later assignment" — @boss: assigned to @coder${criteriaLines}`));
+  ok('assignment to an already-started session delivers the criteria in its next turn; other watchers get the plain notice');
+
+  h.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", sid);
+  call(boss, 'ticket_create', { title: 'created assigned', project: 'side', owner: 'lead', assignee: 'coder' });
+  const created = h.db.get<{ id: number }>('SELECT id FROM tickets WHERE title=?', 'created assigned')!.id;
+  assert.doesNotMatch(h.db.get<{ body: string }>('SELECT body FROM notices WHERE staff_id=? ORDER BY id DESC LIMIT 1', lead)!.body, /Review criteria/);
+  assert.match(await wake('created assigned'), new RegExp(`Ticket T-${created} "created assigned" filed by @boss, assigned to @coder${criteriaLines}`));
+  ok('a ticket created with an already-started assignee delivers the criteria the same way');
+
+  // Agents with no session yet: their next session is not bound to the ticket, so the notice carries the criteria.
+  h.definePosition({ slug: 'standing', title: 'Standing' });
+  h.hire({ handle: 'standing-agent', kind: 'agent', position: 'standing', manager: 'boss' });
+  call(boss, 'ticket_create', { title: 'first standing', project: 'side', assignee: 'standing-agent' });
+  const firstStanding = h.db.get<{ id: number }>('SELECT id FROM tickets WHERE title=?', 'first standing')!.id;
+  assert.equal(h.activeSession(h.staff('standing-agent').id), undefined);
+  assert.match(await wake('first standing', h.staff('standing-agent').id),
+    new RegExp(`Ticket T-${firstStanding} "first standing" filed by @boss, assigned to @standing-agent${criteriaLines}`));
+  // A worker-pool agent is not woken by ticket traffic; its pending notice, criteria included, goes out with whatever starts it next.
+  h.hire({ handle: 'newcomer', kind: 'agent', position: 'coder', manager: 'boss' });
+  call(boss, 'ticket_update', { ticket: `T-${firstStanding}`, assignee: 'newcomer' });
+  call(boss, 'conv_open', { members: ['newcomer'], message: 'Please pick this up.' });
+  assert.match(await wake('assigned to @newcomer', h.staff('newcomer').id), new RegExp(`T-${firstStanding} "first standing" — @boss: assigned to @newcomer${criteriaLines}`));
+  ok('agents assigned before they have any session get the criteria on their first host turn, ticket-bound or not');
+
+  // A fresh spawn gets them once, in its first prompt, not again in the assignment notice.
+  const spawned = JSON.parse(call(boss, 'worker_spawn', { position: 'coder', ticket: `T-${later}` }) as string).worker.slice(1);
+  assert.doesNotMatch(h.db.get<{ body: string }>("SELECT body FROM notices WHERE staff_id=? ORDER BY id DESC LIMIT 1", h.staff(spawned).id)?.body ?? '', /Review criteria/);
+  ok('a spawned worker is not sent the criteria twice');
+  await host.stop(0);
+
+  submit(a, { criteria: [{ id: 'minimal-patch', met: true }, { id: 'side:docs', met: true }] });
+  call(boss, 'ticket_update', { ticket: `T-${a}`, status: 'done' });
+  assert.equal(section(a), undefined);
+  call(boss, 'startup_guidance_set', { review_criteria: { company: [], projects: [{ slug: 'core', criteria: [] }] } });
+  assert.equal(section(make('bare', 'core')), undefined);
+  ok('closed tickets and tickets with no applicable criteria show no section');
 } finally {
   h.db.raw.close(); rmSync(dir, { recursive: true, force: true });
 }

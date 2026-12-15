@@ -1158,7 +1158,7 @@ export class Harness {
   emit(e: {
     type: string; entity: EntityRef; actor?: number; summary: string; notify?: (number | null | undefined)[];
     urgent?: boolean; tags?: string[]; project_id?: number | null; payload?: Record<string, unknown>; explicitOnly?: boolean; lazyForManagers?: boolean;
-    noticeBody?: string; excludeNoticeFor?: number;
+    noticeBody?: string; excludeNoticeFor?: number; noticeBodyFor?: Record<number, string>;
   }): number {
     const [etype, eid] = e.entity;
     const targets: [string, string][] = [[etype, String(eid)], ['event_type', e.type], ['event_type', e.type.split('.')[0] + '.*'], ['event_type', '*']];
@@ -1179,7 +1179,7 @@ export class Harness {
     for (const sid of recipients) {
       if (this.db.get<Staff>('SELECT status FROM staff WHERE id=?', sid)?.status === 'retired') continue;   // a paused agent's notices wait for them (T-43)
       this.db.run('INSERT INTO notices (staff_id,event_id,urgent,body,created_at,broadcast_pending) VALUES (?,?,?,?,?,?)',
-        sid, eventId, e.urgent ? 1 : 0, e.noticeBody ?? e.summary, now(),
+        sid, eventId, e.urgent ? 1 : 0, e.noticeBodyFor?.[sid] ?? e.noticeBody ?? e.summary, now(),
         e.type === BROADCAST_TYPE && (e.payload?.delivery === 'wake_related_idle' || e.payload?.delivery === 'wake_all_idle') ? 1 : 0);
     }
     return eventId;
@@ -2065,11 +2065,12 @@ export class Harness {
         this.db.run(`INSERT INTO items (owner_type,owner_id,kind,text,sub_ticket_id,created_by,created_at,updated_at) VALUES ('ticket',?,?,?,?,?,?,?)`, parent.id, 'scope', t.title, id, p.by, now(), now());
       const origin = p.origin_ticket ? this.ticket(p.origin_ticket) : undefined;
       const lead = projectId ? this.project(projectId).lead_id : null;
+      const summary = `${kind === 'issue' ? 'Issue' : kind === 'epic' ? 'Epic' : 'Ticket'} T-${id} "${t.title}" filed by @${this.staff(p.by).handle}`
+        + (t.assignee_id ? `, assigned to ${this.handleOf(t.assignee_id)}` : '') + (origin ? ` (found while working T-${origin.id})` : '') + (parent ? ` (under T-${parent.id})` : '');
       this.emit({ type: `ticket.created`, entity: ['ticket', id], actor: p.by, tags, project_id: projectId,
         lazyForManagers: kind === 'issue' && !t.assignee_id && !t.owner_id && this.staff(p.by).kind === 'agent', urgent: kind === 'issue' && p.priority === 'urgent',
         notify: [...this.watchers(t), ...(kind === 'issue' ? [origin?.owner_id, lead] : [])],
-        summary: `${kind === 'issue' ? 'Issue' : kind === 'epic' ? 'Epic' : 'Ticket'} T-${id} "${t.title}" filed by @${this.staff(p.by).handle}`
-          + (t.assignee_id ? `, assigned to ${this.handleOf(t.assignee_id)}` : '') + (origin ? ` (found while working T-${origin.id})` : '') + (parent ? ` (under T-${parent.id})` : '') });
+        noticeBodyFor: this.assignmentCriteriaNotice(null, t, summary), summary });
       return id;
     });
   }
@@ -2218,11 +2219,13 @@ export class Harness {
       const body = changes.join('; ');
       if (changes.some(c => !c.startsWith('now:'))) this.logTicket(id, by, 'change', changes.filter(c => !c.startsWith('now:')).join('; '));
       const after = this.ticket(id), parent = after.parent_id ? this.ticket(after.parent_id) : undefined;
+      const summary = `T-${id} "${after.title}" — @${this.staff(by).handle}: ${body}`;
       this.emit({ type, entity: ['ticket', id], actor: by, urgent, tags: this.tagsOf('ticket', id), project_id: after.project_id,
+        noticeBodyFor: this.assignmentCriteriaNotice(before.assignee_id, after, summary),
         lazyForManagers: by === before.assignee_id && Object.entries(patch).every(([k, v]) => v === undefined || ['now', 'result', 'status'].includes(k))
           && (!patch.status || ['open', 'backlog', 'in_progress'].includes(patch.status)),
         notify: loud ? [...this.watchers(before), ...this.watchers(after), ...(type === 'ticket.status' && parent ? [parent.owner_id, parent.assignee_id] : [])] : [],
-        summary: `T-${id} "${after.title}" — @${this.staff(by).handle}: ${body}` });
+        summary });
       if (type === 'ticket.status' && after.status === 'done' && before.status !== 'done') this.announceLanded(after, by);
       return dropped ? `${body}; ${dropped}` : body;
     });
@@ -2382,6 +2385,30 @@ export class Harness {
     return out;
   }
 
+  /** T-315: the criteria the next review round will snapshot, derived from current settings on every read (never stored as
+   *  items, so a policy edit or project change shows at once). The author self-checks them; verdicts stay with each round. */
+  renderReviewCriteria(t: Ticket, last?: ReviewRound): string[] {
+    if (t.status === 'done' || t.status === 'cancelled') return [];
+    const criteria = this.roundCriteriaFor(t);
+    if (!criteria.length) return [];
+    const out = [`Review criteria (${criteria.length}; every review round checks each by id. Self-check them and note evidence or gaps in the result before review_request)`,
+      ...criteria.map(c => `  - ${c.id} (${c.scope}): ${c.text.replace(/\r?\n/g, '\n    ')}`)];
+    const key = (list: RoundCriterion[]) => JSON.stringify(list.map(c => [c.id, c.text]));
+    if (last?.criteria_json && key(roundCriteria(last)) !== key(criteria))
+      out.push(`  (Changed since round ${last.round}, which keeps its own snapshot; the next round uses this list.)`);
+    return out;
+  }
+
+  /** T-315: a new assignee's notice carries the current criteria. A session that has not started on this ticket (a spawn or
+   *  revival) is skipped: the host puts them in its first prompt instead. */
+  private assignmentCriteriaNotice(previous: number | null, after: Ticket, summary: string): Record<number, string> | undefined {
+    if (!after.assignee_id || after.assignee_id === previous) return;
+    if (this.db.get(`SELECT 1 FROM sessions WHERE staff_id=? AND ticket_id=? AND token IS NULL AND status IN ('queued','running','idle')`,
+      after.assignee_id, after.id)) return;
+    const criteria = this.renderReviewCriteria(after);
+    if (criteria.length) return { [after.assignee_id]: `${summary}\n${criteria.join('\n')}` };
+  }
+
   /** One-line ticket summary. */
   ticketLine(t: Ticket): string {
     const bits = [t.status, t.priority !== 'normal' ? t.priority : '', this.handleOf(t.assignee_id) ?? 'unassigned', t.due_at ? `due ${day(t.due_at)}` : ''].filter(Boolean);
@@ -2400,12 +2427,13 @@ export class Harness {
     if (t.origin_ticket_id) out.push(`Found while working T-${t.origin_ticket_id}`);
     if (opts.brief !== false && t.brief) out.push('Brief:', ...t.brief.split('\n').map(l => '  ' + l));
     out.push(...this.renderItems('ticket', id));
+    const review = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', id);
+    out.push(...this.renderReviewCriteria(t, review));
     const deps = this.db.all<{ id: number; status: string }>('SELECT t.id, t.status FROM ticket_deps d JOIN tickets t ON t.id=d.depends_on WHERE d.ticket_id=?', id);
     if (deps.length) out.push('Depends on: ' + deps.map(d => `T-${d.id} (${d.status})`).join(', '));
     const workdirs = JSON.parse(t.workdirs) as string[];
     if (workdirs.length) out.push('Workdirs: ' + workdirs.join(', '));
     const links = this.linksOf('ticket', id);
-    const review = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', id);
     if (review) out.push(`Review: round ${review.round}${this.getReview(id, review.round).superseded ? ' (superseded)' : ''}, @${this.staff(review.reviewer_id).handle}, source ${review.source_id}; review_get(ticket=T-${id}, round=${review.round})`,
       review.result_json ? reviewResultText(id, review.round, JSON.parse(review.result_json), roundCriteria(review)) : 'Review verdict pending.');
     if (links.length) out.push('Linked: ' + links.join('; '));
@@ -3370,7 +3398,6 @@ export class Harness {
       if (p.model || p.account) this.setStaff(worker.handle, { model: p.model, account: p.account });
       let prompt = p.brief ?? '';
       if (p.ticket_id) {
-        this.updateTicket(p.ticket_id, p.by, { assignee: worker.handle });
         prompt = this.startupGuidance() ? renderEntry('assignment', {
           'task.ticket': `T-${p.ticket_id}`, 'task.additionalbrief': prompt ? `\n\n${prompt}` : '',
         }) : `You have been assigned ticket T-${p.ticket_id}. Read it with ticket_get and assess the underlying issue before choosing an approach.\n\n${prompt}`.trim();
@@ -3379,6 +3406,8 @@ export class Harness {
       }
       if (!prompt) fail('Give the worker a ticket_id, a brief, or both');
       const sessionId = this.queuePrompt(worker.id, prompt, { ticket_id: p.ticket_id, effort: p.effort });
+      // Assigned after the session is queued, so its first prompt (not the assignment notice too) carries the review criteria.
+      if (p.ticket_id) this.updateTicket(p.ticket_id, p.by, { assignee: worker.handle });
       const selected = this.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_type='session' AND entity_id=? ORDER BY id DESC LIMIT 1`, sessionId);
       return { worker: '@' + worker.handle, session: `S-${sessionId}`, ticket: p.ticket_id ? `T-${p.ticket_id}` : null,
         ...(selected ? { selection: JSON.parse(selected.payload) } : {}) };
