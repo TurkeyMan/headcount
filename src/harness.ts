@@ -2990,7 +2990,7 @@ export class Harness {
     const acct = account ? this.account(account) : undefined;
     const m = model === undefined ? undefined : model === '' || model === 'default' ? null : model;
     // Catalogued IDs need not follow a naming convention. Unknown IDs are not evidence of a provider.
-    const reported = m ? [...new Set(this.accounts().filter(a => this.accountView(a).usage?.models.some(x => x.id === m)).map(a => a.provider))] : [];
+    const reported = m ? [...new Set(this.accounts().filter(a => this.accountView(a).usage?.models?.some(x => x.id === m)).map(a => a.provider))] : [];
     const known = reported.length > 1 ? undefined : reported.length === 1 ? reported[0] : m && /^(claude|opus|sonnet|haiku|fable)/i.test(m) ? 'claude'
       : m && /^(gpt|o\d|codex)/i.test(m) ? 'codex' : undefined;
     if (acct && known && acct.provider !== known) fail(`${m} is not a ${acct.provider} model.`);

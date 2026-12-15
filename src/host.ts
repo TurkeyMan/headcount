@@ -74,6 +74,10 @@ export type HostOptions = {
   maxConcurrent?: number; pollMs?: number; debounceMs?: number; usageEveryMs?: number;
   idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
   onRestart?: () => void; restartAllowed?: () => boolean; landingTick?: () => void; coordinated?: CoordinatedProviderEntry;
+  /** Turns another host in this process holds against the same maxConcurrent (one Serve-wide cap). */
+  otherLoad?: () => number;
+  /** false: this host never probes accounts. */
+  accountProbes?: boolean;
 };
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
@@ -81,7 +85,7 @@ type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: str
 type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess; effort?: string };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
-export type Outcome = { error?: string; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
+export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
 
 /** A runtime's running totals for a whole session (T-41). Token fields are absent when the runtime gave none. */
 export type Totals = { cost: number; in?: number; out?: number; cache_read?: number; cache_write?: number };
@@ -221,7 +225,7 @@ export class Host {
   h: Harness;
   private running = new Map<number, Live>();
   private timer?: ReturnType<typeof setInterval>;
-  private opts: Required<Omit<HostOptions, 'onRestart' | 'coordinated' | 'backends'>> & Pick<HostOptions, 'onRestart' | 'coordinated'>;
+  private opts: Required<Omit<HostOptions, 'onRestart' | 'coordinated' | 'backends' | 'otherLoad'>> & Pick<HostOptions, 'onRestart' | 'coordinated' | 'otherLoad'>;
   private backends: WorkerBackends;
   private optionSources: Record<keyof HostValues, string>;
   private usageDue = 0;
@@ -290,7 +294,7 @@ export class Host {
     if (opts.coordinated) installProviderEntry(h, opts.coordinated);
     else if (hasProviderEntry(h) || isProviderHome(h)) throw Error('Bound Harness requires its coordinated Host; no legacy fallback');
     this.backends = opts.backends ?? {};
-    this.opts = { ...HOST_DEFAULTS, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, ...opts,
+    this.opts = { ...HOST_DEFAULTS, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, accountProbes: true, ...opts,
       sharedWorkdirs: opts.sharedWorkdirs === undefined ? workerWorkdirsFromEnv() : sharedWorkerWorkdirs(opts.sharedWorkdirs),
       codexSandbox: codexSandbox(opts.codexSandbox ?? process.env.HARNESS_CODEX_SANDBOX), codexNetwork: opts.codexNetwork ?? CODEX_NETWORK };
     this.optionSources = Object.fromEntries(Object.keys(HOST_DEFAULTS).map(k => [k,
@@ -514,7 +518,7 @@ export class Host {
     const held = new Map<number, boolean>();
     // a paused agent's queued session waits, including a worker's first one (T-43)
     for (const s of globalHold ? [] : this.h.db.all<Session>(`SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at`)) {
-      if (this.running.size >= this.opts.maxConcurrent) break;
+      if (this.running.size + (this.opts.otherLoad?.() ?? 0) >= this.opts.maxConcurrent) break;
       if (this.running.has(s.id)) continue;
       if (this.guidanceBlocked.has(s.id) && this.guidanceProblem(s)) continue;   // waits for its guidance to be corrected
       this.guidanceBlocked.delete(s.id);
@@ -541,7 +545,7 @@ export class Host {
       this.h.db.tx(() => { for (const e of clockScan(this.h)) this.h.emit(e); });
       this.clockDue = Date.now() + CLOCK_SCAN_MS;
     }
-    if (Date.now() >= this.usageDue) {
+    if (this.opts.accountProbes && Date.now() >= this.usageDue) {
       this.usageDue = Date.now() + this.opts.usageEveryMs;
       this.track(refreshAccounts(this.h).catch(e => this.opts.log(`[host] usage check failed: ${e}`)));
     }
@@ -792,7 +796,7 @@ export class Host {
         notify: h.staffList().filter(x => x.kind === 'human' && x.status === 'active').map(x => x.id),
         summary: `The ${a.name} account reached its usage limit (${limited.reason}). Its agents are paused until ${new Date(until).toLocaleString()} and resume by themselves.` });
     }
-    if (!limited.until) this.track(refreshAccount(h, a).then(() => {
+    if (!limited.until && this.opts.accountProbes) this.track(refreshAccount(h, a).then(() => {
       const u = h.accountView(h.account(a.id)).usage, out = (u?.windows ?? []).filter(w => (w.used_pct ?? 0) >= 99 && w.resets_at && Date.parse(w.resets_at) > Date.now());
       if (out.length) h.pauseAccount(a.id, out.map(w => w.resets_at!).sort().pop()!, limited.reason);
     }).catch(() => { /* keep the provisional pause */ }));
@@ -878,13 +882,13 @@ export class Host {
   }
 
   /** Run one turn of a session: deliver its pending prompt and let the agent work until it stops. */
-  runTurn(sessionId: number): Promise<void> {
+  runTurn(sessionId: number, onCompleted?: () => void): Promise<void> {
     if (this.stopping || this.running.has(sessionId)) return Promise.resolve();
     if (hasProviderEntry(this.h)) {
       const current = this.h.session(sessionId);
       if (current.status !== 'queued' || current.active_prompt) return Promise.resolve();
     }
-    const task = this.doRunTurn(sessionId);
+    const task = this.doRunTurn(sessionId, onCompleted);
     this.tasks.add(task);
     void task.finally(() => this.tasks.delete(task)).catch(e => this.opts.log(`[host] turn failed: ${e}`));
     return task;
@@ -935,7 +939,7 @@ export class Host {
     return { home, prompt, dispatch, firstPromptState, firstRun, startConvs, startWake, startedAt };
   }
 
-  private async doRunTurn(sessionId: number): Promise<void> {
+  private async doRunTurn(sessionId: number, onCompleted?: () => void): Promise<void> {
     const h = this.h;
     let aborted = false;
     const coordinated = hasProviderEntry(h), entryAbort = new AbortController();
@@ -1242,6 +1246,8 @@ export class Host {
         this.finish(h.session(sessionId));
         this.opts.log(`${tag} ended: ${s.summary ?? ''}`);
       } else if (kind === 'idle') this.opts.log(`${tag} ${status}${cost ? ` ($${cost.toFixed(3)})` : ''}`);
+      // A completed application turn is enough to settle the dormant pilot fixture. It is not process-tree proof.
+      if (!this.stopping && out.completedNormally && !out.error && !out.limited) onCompleted?.();
     } catch (e) {
       this.opts.log(`${tag} bookkeeping after the turn failed: ${(e as Error).stack}`);
       // The same decision, re-applied if the session row was never moved on. If no decision was reached, the state can't be
@@ -1305,6 +1311,7 @@ export class Host {
     // is in flight until the SDK takes it; the host does not confirm a pause while any handoff is in flight (see tick), so a pause is
     // never reported in effect while a message can still reach an agent.
     const withheld = new Set<string>();
+    let completedNormally = false;
     let settled = false;   // a successful result arrived while messages were still unread
     const held = () => !!this.h.hostHold();
     const handoffs = this.handoffs, mine = new Set<object>();
@@ -1389,6 +1396,7 @@ export class Host {
           // interrupted result, so steeredOff below would not match and the turn would be handled as an error (one retry, then failed).
           for (const u of m.user_message_uuids ?? replayed) answered.add(u);
           const failed = m.subtype !== 'success' || m.is_error;
+          if (!failed && unread === 0) completedNormally = true;
           // An urgent ('now') message interrupts the turn in progress. If it lands before the model has produced anything, Claude Code
           // reports the interrupted turn as error_during_execution "[ede_diagnostic] result_type=user ... stop_reason=null"
           // (terminal_reason aborted_streaming/aborted_tools), then runs the message as a new turn. That is a steer, not a failure (T-33).
@@ -1416,7 +1424,7 @@ export class Host {
       until: rejected?.resetsAt ? new Date(rejected.resetsAt < 1e12 ? rejected.resetsAt * 1000 : rejected.resetsAt).toISOString() : undefined,
       reason: rejected?.rateLimitType ? `${LIMIT_NAMES[rejected.rateLimitType] ?? rejected.rateLimitType} limit` : error.replace(/^.*?(you'?ve hit|usage limit|rate limit)/i, '$1').slice(0, 160),
     } : undefined;
-    return { error, ...(isTransientError(error) ? { transient: true as const } : {}), totals, cache: cacheTap.done(), unanswered, unansweredConvs, answeredConvs, ...(envError ? { retryable: false as const } : {}), ...(limited ? { limited } : {}) };
+    return { error, ...(completedNormally ? { completedNormally: true as const } : {}), ...(isTransientError(error) ? { transient: true as const } : {}), totals, cache: cacheTap.done(), unanswered, unansweredConvs, answeredConvs, ...(envError ? { retryable: false as const } : {}), ...(limited ? { limited } : {}) };
   }
 
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
@@ -1445,7 +1453,7 @@ export class Host {
       ...(this.opts.codexSandbox === 'confined' ? [`sandbox_workspace_write.network_access=${network.on}`] : []),
     ] });
     let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false, transient = false, limited: Outcome['limited'];
-    let aborted = false, completed = false, succeeded = false;
+    let aborted = false, completed = false, succeeded = false, appServerExited = false;
     // Codex acknowledges acceptance, not an answer to each input. Keep accepted steers until this turn succeeds (T-46).
     // Entries are allocated before the RPC so concurrent replies cannot reorder distinct, even identical, inputs.
     const steers: { asPrompt: string; convs: number[]; accepted: boolean }[] = [], pending = new Set<Promise<boolean>>();
@@ -1561,14 +1569,14 @@ export class Host {
     } finally {
       stopped = true;
       srv.kill();
-      await Promise.race([srv.exited, new Promise(r => setTimeout(r, 5000))]);   // let it release the home directory before anything cleans up
+      await Promise.race([srv.exited.then(() => { appServerExited = true; }), new Promise(r => setTimeout(r, 5000).unref())]);   // let it release the home directory before anything cleans up
       await Promise.all(pending);   // an acceptance racing completion/abort must be accounted for before returning
       if (threadId) this.captureRecord(h.session(sessionId));   // T-7: the turn's rollout lines into the record
     }
     if (aborted) { error = 'aborted by host'; limited = undefined; transient = false; }   // a late failed completion must not replace the host stop
     const accepted = steers.filter(x => x.accepted), answered = succeeded && !error;
     void tag;
-    return { error, ...((transient || isTransientError(error)) ? { transient: true as const } : {}), spend: codexTurnSpend(usageFirst, usageLatest), cache: codexTurnCache(usageFirst, usageLatest, usageAt),
+    return { error, ...(answered && appServerExited ? { completedNormally: true as const } : {}), ...((transient || isTransientError(error)) ? { transient: true as const } : {}), spend: codexTurnSpend(usageFirst, usageLatest), cache: codexTurnCache(usageFirst, usageLatest, usageAt),
       unanswered: answered ? [] : accepted.map(x => x.asPrompt), unansweredConvs: answered ? [] : accepted.flatMap(x => x.convs),
       answeredConvs: answered ? accepted.flatMap(x => x.convs) : [], ...(limited ? { limited } : {}) };
   }
