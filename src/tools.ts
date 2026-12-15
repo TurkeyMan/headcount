@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { BROADCAST_DELIVERIES, Harness, HarnessError, MIGRATION_NOT_APPLIED, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId, parseConversationRef, AROUND_DEFAULT, AROUND_MAX } from './harness.ts';
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
+import { clearForgeConnection, forgeConnectionView, setForgeCiPolicy, setForgeConnection } from './forge-config.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { requestRestart } from './host-control.ts';
 import { requestWorktree, worktreeStatus } from './worktree-requests.ts';
@@ -454,6 +455,23 @@ tool('pr_policy_set', 'Managers: set how far behind its default branch an open t
   behind_limit: z.number().int().min(0).max(1000).nullable().describe('Commits behind the default branch before the nudge; 0 = off; null clears (project: inherit company; company: back to 5)'),
   project: z.string().optional().describe('P:slug or slug; omit for the company value'),
 }, (c, a) => c.h.setPrPolicy(c.staffId, a));
+tool('forge_connection_get', 'Show the company forge connection: health, approved repositories, required CI checks and gated projects. Never shows the credential reference.', {},
+  c => forgeConnectionView(c.h));
+tool('forge_connection_set', 'Managers: stage the company GitHub connection, a read-only GitHub App installation limited to the listed repositories. credential_ref names the credential the operator broker holds; never pass a key or token. Replaces the repository list. A different installation drops every earlier approval and CI rule. The connection stays unverified until a read through the broker succeeds.', {
+  installation_id: z.string().describe('Numeric GitHub App installation ID'),
+  credential_ref: z.string().describe('Opaque broker reference for the installation credential, not the credential'),
+  repositories: z.array(z.object({
+    name: z.string().describe('owner/repo'), id: z.string().describe("GitHub's numeric repository ID"), base: z.string().describe('Base branch PRs merge into'),
+  })).min(1).max(100),
+}, (c, a) => setForgeConnection(c.h, c.staffId, a));
+tool('forge_connection_clear', 'Managers: disconnect the company forge. Observation stops and nothing completes from forge evidence until a new connection is set. Tickets in gated projects wait.', {},
+  c => clearForgeConnection(c.h, c.staffId));
+tool('forge_ci_policy_set', 'Managers: set the required CI checks for one approved repository (repository + checks; [] clears), and/or turn the CI sign-off gate on or off for one project (project + gate). Turning a gate off signs off any ticket that was only waiting on CI.', {
+  repository: z.string().optional().describe('owner/repo on the connection'),
+  checks: z.array(z.object({ name: z.string().describe('Check name'), publisher: z.string().describe('Trusted publisher, e.g. the GitHub App slug') })).max(50).optional(),
+  project: z.string().optional().describe('P:slug or slug'),
+  gate: z.boolean().optional(),
+}, (c, a) => setForgeCiPolicy(c.h, c.staffId, a));
 
 tool('ticket_sign_off', 'As the assignee, record why independent review is unnecessary and send the finished work to the owner for landing. Finish all checklist items first. Include PR links so the current heads are recorded. This creates no review verdict.', {
   ticket: id('T-n'), reason: z.string().trim().min(1), prs: z.array(z.string()).max(12).optional(),

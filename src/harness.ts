@@ -214,11 +214,20 @@ export class Harness {
   db: DB;
   /** T-243: how a PR-link review packet learns each PR's head. Tests replace it; production asks gh as the operator. */
   prHeadReader: PrHeadReader = ghPrHead;
-  private readonly ticketCiEnabled?: (ticket: Ticket) => boolean;
-  constructor(db: DB = new DB(), ticketCiEnabled?: (ticket: Ticket) => boolean) {
+  /** Whether this instance applies the CI gate. Stored gate rows are staged policy only: normal Serve and MCP never pass
+   *  activation, so they keep the ungated lifecycle until a trusted activation path exists. */
+  readonly ciActivated: boolean;
+  constructor(db: DB = new DB(), ciActivated = false) {
     this.db = db;
-    this.ticketCiEnabled = ticketCiEnabled;
+    this.ciActivated = ciActivated;
     this.ensureDefaultAccounts();
+  }
+
+  /** Gated: an activated instance and a project with the gate on. Connection health does not matter, so a lost
+   *  connection leaves sign-off pending rather than skipping checks. */
+  private ticketCiEnabled(ticket: Ticket) {
+    return this.ciActivated && ticket.project_id !== null
+      && !!this.db.get('SELECT 1 FROM forge_ci_projects WHERE project_id=?', ticket.project_id);
   }
 
   get context() { return this.db.context; }
@@ -2387,7 +2396,7 @@ export class Harness {
     const ticket = this.ticket(ticketId);
     const hasPr = !!signoff.heads?.length || this.codeRefs(ticketId).some(ref => ref.pr_url)
       || !!ticket.result?.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/);
-    if (!this.ticketCiEnabled?.(ticket) || !hasPr) return this.updateTicket(ticketId, by, { status: 'signed_off' }, signoff);
+    if (!this.ticketCiEnabled(ticket) || !hasPr) return this.updateTicket(ticketId, by, { status: 'signed_off' }, signoff);
     const binding = this.ciSignoffBinding(ticket);
     const previous = this.latestForgeSignoff(ticketId);
     if (previous?.candidate.binding === binding && previous.candidate.by === by
@@ -2428,9 +2437,9 @@ export class Harness {
     return afterFailure ? latest?.type !== 'ticket.status' || latest.failedCandidate !== candidateId : !!latest;
   }
 
-  private currentCiSignoff(ticketId: number, candidate: SignoffCandidate) {
+  private currentCiSignoff(ticketId: number, candidate: SignoffCandidate, gated = true) {
     const ticket = this.ticket(ticketId), signoff = candidate.signoff;
-    if (!this.ticketCiEnabled?.(ticket) || this.ciSignoffBinding(ticket) !== candidate.binding
+    if ((gated && !this.ticketCiEnabled(ticket)) || this.ciSignoffBinding(ticket) !== candidate.binding
       || this.staff(candidate.by).status !== 'active' || this.itemsOf('ticket', ticketId).some(item => item.state === 'open')) return false;
     const declared = [...this.codeRefs(ticketId).map(ref => ref.pr_url).filter(Boolean),
       ...(ticket.result?.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/g) ?? [])];
@@ -2443,11 +2452,35 @@ export class Harness {
     return JSON.stringify(this.roundHeads(round).current_heads) === JSON.stringify(signoff.heads);
   }
 
-  pendingForgeSignoff(ticketId: number): PendingForgeSignoff | undefined {
+  pendingForgeSignoff(ticketId: number, gated = true): PendingForgeSignoff | undefined {
     const pending = this.latestForgeSignoff(ticketId);
-    if (!pending || this.ciSignoffStatusChanged(ticketId, pending.id) || !this.currentCiSignoff(ticketId, pending.candidate)) return;
+    if (!pending || this.ciSignoffStatusChanged(ticketId, pending.id) || !this.currentCiSignoff(ticketId, pending.candidate, gated)) return;
     const status = this.ticket(ticketId).status;
     if (status === 'in_progress' || (status === 'review' && pending.candidate.signoff.mode === 'review')) return pending;
+  }
+
+  /** Tickets waiting on CI, oldest candidate first, for the host poller. */
+  pendingForgeSignoffTickets(): number[] {
+    return this.db.all<{ id: number }>(`SELECT t.id FROM tickets t JOIN forge_ci_projects g ON g.project_id=t.project_id
+      WHERE t.status IN ('in_progress','review') AND EXISTS (SELECT 1 FROM events e WHERE e.entity_type='ticket' AND e.entity_id=t.id
+        AND e.type='ticket.ci_pending') ORDER BY t.id`).map(row => row.id).filter(id => this.pendingForgeSignoff(id));
+  }
+
+  /** Signed-off tickets the merge poller may complete. Independent of the CI gate. */
+  forgeLandingTickets(): number[] {
+    return this.db.all<{ id: number }>(`SELECT id FROM tickets WHERE status='signed_off' ORDER BY id`).map(row => row.id);
+  }
+
+  /** An explicit gate disable resumes the ungated lifecycle: candidates still valid on their own evidence sign off now. */
+  releaseCiCandidates(projectId: number) {
+    const released: number[] = [];
+    for (const { id } of this.db.all<{ id: number }>(`SELECT id FROM tickets WHERE project_id=? AND status IN ('in_progress','review')`, projectId)) {
+      const pending = this.pendingForgeSignoff(id, false);
+      if (!pending) continue;
+      this.applyTicketUpdate(id, pending.candidate.by, { status: 'signed_off' }, pending.candidate.signoff);
+      released.push(id);
+    }
+    return released;
   }
 
   /** A failed candidate cannot promote until the assignee explicitly retries with the same exact evidence. */

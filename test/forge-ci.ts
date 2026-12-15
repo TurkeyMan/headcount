@@ -12,7 +12,7 @@ const { callTool } = await import('../src/tools.ts');
 type CiRead = Parameters<typeof pollForgeCi>[3];
 type CiReply = NonNullable<Awaited<ReturnType<CiRead['checks']>>>;
 type Check = CiReply['checks'][number];
-const h = new Harness(new DB(), () => true);
+const h = new Harness(new DB(), true);
 
 try {
   seedModelCatalog(h, 'claude', 'claude-opus-5-5');
@@ -27,14 +27,16 @@ try {
   h.prHeadReader = () => ({ head: liveHead, state: 'OPEN' });
   const pr = (n: number) => `https://github.com/example/project/pull/${n}`;
   const call = (staffId: number, name: string, args: Record<string, unknown>) => callTool({ h, staffId, home }, name, args);
-  const review = (ticket: number, numbers: number[]) => {
+  h.defineProject({ by: owner, slug: 'gated', name: 'Gated' });
+  call(owner, 'forge_ci_policy_set', { project: 'P:gated', gate: true });
+  const review =(ticket: number, numbers: number[]) => {
     call(author, 'review_request', { ticket, packet: { prs: numbers.map(pr) } });
     const round = h.getReview(ticket);
     call(h.staff(round.reviewer).id, 'review_submit', { ticket, round: round.round, source_id: round.source_id,
       verdict: 'pass', summary: 'Review passed', report: 'Reviewed.', findings: [] });
   };
   const newTicket = (numbers: number[], reviewed: boolean) => {
-    const ticket = h.createTicket({ by: owner, owner: 'owner', assignee: 'author', title: 'Test workflow' });
+    const ticket = h.createTicket({ by: owner, owner: 'owner', assignee: 'author', title: 'Test workflow', project: 'gated' });
     h.updateTicket(ticket, author, { status: 'in_progress' });
     if (reviewed) review(ticket, numbers);
     else call(author, 'ticket_sign_off', { ticket, reason: 'Small change', prs: numbers.map(pr) });
