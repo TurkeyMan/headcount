@@ -2537,7 +2537,7 @@ function editTicket(t) {
     ['brief', 'Brief', values.brief, { multi: true }], ['assignee', 'Assignee handle (blank for unassigned)', values.assignee], ['owner', 'Owner handle (defaults to you)', values.owner],
     ['project', 'Project (P:slug)', values.project], ['due_at', 'Due date (YYYY-MM-DD)', values.due_at], ['tags', 'Tags (comma separated)', values.tags?.join(', ')]];
   if (fresh) for (const [k, cap] of ITEM_KINDS) fields.push([k, cap + ' (one item per line)', '', { multi: true }]);
-  else fields.push(['status', 'Status', t.status, { choices: ['backlog', 'open', 'in_progress', 'blocked', 'review', 'done', 'cancelled'] }],
+  else fields.push(['status', 'Status', t.status, { choices: ['backlog', 'open', 'in_progress', 'blocked', 'review', 'done', 'cancelled', ...(t.status === 'signed_off' ? ['signed_off'] : [])] }],
     ['now', 'Now', t.now, { max: 160 }], ['result', 'Result', t.result, { multi: true }]);
   ticketForm(fresh ? 'New ticket' : 'Edit ' + t.ref, fields, async v => {
     const args = fresh ? {} : { ticket: t.ref };
@@ -2567,9 +2567,9 @@ function editTicketItem(t, i) {
   });
 }
 function signOffTicket(t) {
-  ticketForm('Sign off ' + t.ref, [['result', 'Result', t.result, { multi: true }]], async v => {
+  ticketForm('Mark ' + t.ref + ' complete', [['result', 'Result', t.result, { multi: true }]], async v => {
     await tool('ticket_update', { ticket: t.ref, status: 'done', result: v.result }); await route();
-  }, 'Sign off');
+  }, 'Mark complete');
 }
 // Code reference editors live outside polled ticket DOM so typed values and errors survive refreshes.
 function editCodeRef(t, r) {
@@ -2672,7 +2672,7 @@ function renderTicket(t) {
     [...t.log.entries].reverse().map(l => el('div', { class: 'logrow' }, el('span', { class: 'when' }, when(l.at)), el('a', { href: hrefFor(l.by) }, l.by), el('span', { class: 'lb' }, linkify(l.body)))));
   const node=el('div', { class: 'tk','data-ticket':t.ref }, head,
     ticketActions(el('button', { onclick: () => editTicket(t) }, 'Edit ticket'), el('button', { onclick: () => editTicketItem(t) }, 'Add item'),
-      !['done', 'cancelled'].includes(t.status) ? el('button', { onclick: () => signOffTicket(t) }, 'Sign off') : null),
+      !['done', 'cancelled'].includes(t.status) ? el('button', { onclick: () => signOffTicket(t) }, 'Mark complete') : null),
     metadata,
     items.map(x => [sections[x.k] = el('h2', {}, x.name, el('span', { class: 'n' }, `${x.done}/${x.total}${x.g.length > x.total ? ` · ${x.g.length - x.total} struck` : ''}`)),
       el('div', { class: 'card items', style: 'padding:0' }, x.g.filter(i=>!['done','struck'].includes(i.state)).map(itemRow),

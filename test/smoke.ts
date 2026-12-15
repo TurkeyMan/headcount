@@ -135,7 +135,7 @@ coder('item_set', { item: 5, state: 'done', outcome: 'grep backoff|jitter in src
 coder('item_set', { item: 6, state: 'done', outcome: 'request id in error log line' });
 coder('item_set', { item: 7, state: 'done', outcome: 'grep cache in diff: nothing left from the cache theory' });
 coder('ticket_update', { ticket: 'T-1', status: 'review', result: 'Branch fix/uploader-retry, 2 commits' });
-throws(() => coder('ticket_update', { ticket: 'T-1', status: 'done' }), /Sign-off is not yours/);
+throws(() => coder('ticket_update', { ticket: 'T-1', status: 'done' }), /Only the owner or a manager/);
 assert.match(notices('morgan').join('\n'), /in_progress → review/);
 morgan('ticket_update', { ticket: 'T-1', status: 'done' });
 // a late assignee update on a signed-off ticket applies the result but cannot reopen it
@@ -438,7 +438,6 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   const got = h.db.all<{ body: string; type: string }>(`SELECT n.body, e.type FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.delivered_at IS NULL`, quinn);
   assert.deepEqual(got.map(g => g.type), ['ticket.landed'], 'the expert gets exactly one landed line');
   assert.match(got[0].body, /^Landed: T-\d+ "Tidy upload retry" — Retry is a fixed 3x/);
-  assert.match(got[0].body, /\(FYI, because it matches your expertise; no action or reply needed\.\)$/);
   assert.equal(h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM notices n JOIN events e ON e.id=n.event_id WHERE e.type='ticket.landed' AND n.staff_id=?`, h.staff('morgan').id)!.n, 0, 'not the person who signed it off');
   const host = new Host(h, { log: () => {}, maxConcurrent: 0, debounceMs: 0 });   // maxConcurrent 0: nothing can launch
   host['usageDue'] = Infinity;
@@ -963,7 +962,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   reviewer('item_set', { item: check.id, state: 'done', outcome: 'fixed, verified' });
   assert.match(notices('morgan').join('\n'), /fixed, verified/);
   morgan('ticket_update', { ticket: `T-${A}`, status: 'done' });
-  assert.ok(notices(rev.handle).some(n => /review → done/.test(n)), 'the reviewer hears the close (#147)');
+  assert.ok(notices(rev.handle).some(n => /^Landed:/.test(n)), 'the reviewer hears the close as FYI (#147)');
   // related work lands on the same reviewer; then the same area; else a fresh one
   morgan('ticket_create', { title: 'Affinity B', depends_on: [`T-${A}`] });
   assert.match(morgan('review_request', { ticket: `T-${tid('Affinity B')}` }), /→ @reviewer-t\d+ \(reviewer of a related ticket\)/);

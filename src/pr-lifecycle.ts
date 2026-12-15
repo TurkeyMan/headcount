@@ -209,7 +209,7 @@ export class PrLifecycle {
   private ticketPrs(): { ticket: number; assignee: number | null; prs: string[] }[] {
     const out = [];
     for (const t of this.h.db.all<{ id: number; assignee_id: number | null; result: string | null }>(
-      `SELECT id,assignee_id,result FROM tickets WHERE status IN ('open','in_progress','blocked','review')`)) {
+      `SELECT id,assignee_id,result FROM tickets WHERE status IN ('open','in_progress','blocked','review','signed_off')`)) {
       const prs = new Set((t.result ?? '').match(PR_IN_TEXT) ?? []);
       const r = this.h.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', t.id);
       for (const c of r ? this.h.roundHeads(r).current_heads ?? [] : []) prs.add(c.pr);

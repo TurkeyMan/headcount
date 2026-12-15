@@ -157,7 +157,7 @@ CREATE TABLE IF NOT EXISTS tickets (
   parent_id INTEGER REFERENCES tickets(id), template_id INTEGER REFERENCES ticket_templates(id),
   title TEXT NOT NULL, brief TEXT NOT NULL DEFAULT '',
   now TEXT NOT NULL DEFAULT '',                -- one line: where the work is at right now (overwritten, not appended)
-  status TEXT NOT NULL DEFAULT 'open',         -- backlog | open | in_progress | blocked | review | done | cancelled
+  status TEXT NOT NULL DEFAULT 'open',         -- backlog | open | in_progress | blocked | review | signed_off | done | cancelled
   priority TEXT NOT NULL DEFAULT 'normal',     -- low | normal | high | urgent
   created_by INTEGER NOT NULL REFERENCES staff(id),
   owner_id INTEGER REFERENCES staff(id),       -- the manager responsible for it

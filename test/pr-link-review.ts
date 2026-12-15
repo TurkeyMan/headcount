@@ -81,7 +81,7 @@ try {
   assert.deepEqual(r1b.current_heads, [{ pr: PR, head: 'c'.repeat(40) }]);
   assert.equal(r1b.rebases!.length, 1); assert.equal(r1b.rebases![0].by, '@coder');
   assert.equal(h.itemsOf('ticket', t).find(i => i.id === r1.check)!.state, 'done');
-  assert.equal(h.ticket(t).status, 'review');
+  assert.equal(h.ticket(t).status, 'signed_off');
   const notices = h.db.all<{ staff_id: number; urgent: number }>(`SELECT n.staff_id, n.urgent FROM notices n WHERE n.event_id=?`, out.recorded);
   assert.deepEqual(notices.map(x => x.staff_id), [reviewer]); assert.equal(notices[0].urgent, 0);
   assert.ok(QUIET_TYPES.includes('review.rebased'));

@@ -131,7 +131,7 @@ const markerName = (name: string, ext: string) => name.replace(/[\[\]\r\n\t]/g, 
 export const MARKER_RE = /\[image A-(\d+): [^\]\n]*\]/g;
 
 export const TICKET_KINDS = ['task', 'epic', 'issue'] as const;
-export const TICKET_STATUSES = ['backlog', 'open', 'in_progress', 'blocked', 'review', 'done', 'cancelled'] as const;
+export const TICKET_STATUSES = ['backlog', 'open', 'in_progress', 'blocked', 'review', 'signed_off', 'done', 'cancelled'] as const;
 export const PRIORITIES = ['low', 'normal', 'high', 'urgent'] as const;
 export const ITEM_KINDS = ['scope', 'risk', 'consideration', 'check'] as const;
 const ITEM_HEADINGS: Record<string, string> = { scope: 'Scope', risk: 'Risks', consideration: 'Considerations', check: 'Checklist' };
@@ -1224,9 +1224,11 @@ export class Harness {
     type: string; entity: EntityRef; actor?: number; summary: string; notify?: (number | null | undefined)[];
     urgent?: boolean; tags?: string[]; project_id?: number | null; payload?: Record<string, unknown>; explicitOnly?: boolean; lazyForManagers?: boolean;
     noticeBody?: string; excludeNoticeFor?: number; noticeBodyFor?: Record<number, string>;
+    delivery?: 'batched' | 'fyi'; fyiNotify?: number[]; statusTransition?: boolean;
   }): number {
     const [etype, eid] = e.entity;
     const targets: [string, string][] = [[etype, String(eid)], ['event_type', e.type], ['event_type', e.type.split('.')[0] + '.*'], ['event_type', '*']];
+    if (e.statusTransition) targets.push(['event_type', 'ticket.status']);
     if (e.actor) targets.push(['staff', String(e.actor)]);
     if (e.project_id) targets.push(['project', String(e.project_id)]);
     for (const t of e.tags ?? []) targets.push(['tag', normTag(t)]);
@@ -1234,13 +1236,18 @@ export class Harness {
     for (const n of e.notify ?? []) if (n) recipients.add(n);
     for (const [tt, tv] of e.explicitOnly ? [] : targets)
       for (const r of this.db.all<{ staff_id: number }>('SELECT staff_id FROM subscriptions WHERE target_type=? AND target=?', tt, tv)) recipients.add(r.staff_id);
+    const fyi = (e.fyiNotify ?? []).filter(id => !recipients.has(id));
+    for (const id of fyi) recipients.add(id);
     if (e.actor) recipients.delete(e.actor);
     if (e.excludeNoticeFor !== undefined) recipients.delete(e.excludeNoticeFor);
     // Managers and epic leads need the record of routine delegation activity, without an extra turn.
     const managers = e.lazyForManagers && e.actor ? this.managersOf(this.staff(e.actor)).map(s => s.id) : [];
-    const lazyFor = e.lazyForManagers ? [...recipients].filter(id => managers.includes(id) || this.canManage(this.staff(id))) : [];
+    const lazyFor = new Set(fyi);
+    if (e.lazyForManagers) {
+      for (const id of recipients) if (managers.includes(id) || this.canManage(this.staff(id))) lazyFor.add(id);
+    }
     const eventId = this.db.insert('INSERT INTO events (type,entity_type,entity_id,actor_id,summary,payload,created_at) VALUES (?,?,?,?,?,?,?)',
-      e.type, etype, eid, e.actor ?? null, e.summary, JSON.stringify({ ...e.payload, tags: e.tags ?? [], ...(lazyFor.length ? { lazyFor } : {}) }), now());
+      e.type, etype, eid, e.actor ?? null, e.summary, JSON.stringify({ ...e.payload, tags: e.tags ?? [], ...(e.delivery ? { delivery: e.delivery } : {}), ...(lazyFor.size ? { lazyFor: [...lazyFor] } : {}) }), now());
     for (const sid of recipients) {
       if (this.db.get<Staff>('SELECT status FROM staff WHERE id=?', sid)?.status === 'retired') continue;   // a paused agent's notices wait for them (T-43)
       this.db.run('INSERT INTO notices (staff_id,event_id,urgent,body,created_at,broadcast_pending) VALUES (?,?,?,?,?,?)',
@@ -2198,7 +2205,7 @@ export class Harness {
   updateTicket(id: number, by: number, patch: Partial<{
     status: string; title: string; label: string; brief: string; kind: string; priority: string; due_at: string; owner: string; assignee: string;
     now: string; result: string; workdirs: string[]; tags: string[]; add_depends_on: number[]; project: string; milestone: number;
-  }>): string {
+  }>, signoff?: { mode: 'author' | 'review' | 'legacy'; reason?: string; heads?: PinnedHead[]; review_event_id?: number }): string {
     return this.db.tx(() => {
       const before = this.ticket(id), changes: string[] = [];
       // Who leads an epic carries the right to spawn workers for its sub-tickets (T-47), so only a manager may change it.
@@ -2251,7 +2258,8 @@ export class Harness {
         patch = { ...patch, status: undefined };
       }
       if (patch.status && patch.status !== before.status) {
-        if (patch.status === 'review' || patch.status === 'done') {
+        if (patch.status === 'signed_off' && !signoff) fail('Use ticket_sign_off or submit an approving review.');
+        if (patch.status === 'review' || patch.status === 'signed_off' || patch.status === 'done') {
           // completion is proven against the checklist: nothing may still be open. A review check (reviewer_id set, T-36) is the one
           // item a ticket may carry into "review", since the reviewer ticks it there; it still blocks "done".
           const open = this.itemsOf('ticket', id).filter(i => i.state === 'open' && !(patch.status === 'review' && i.reviewer_id));
@@ -2259,11 +2267,11 @@ export class Harness {
         }
         if (patch.status === 'done') {
           const actor = this.staff(by);
-          if (by === before.assignee_id && by !== before.owner_id && !this.canManage(actor))
-            fail(`Sign-off is not yours to give. Set status to "review" and put the result on the ticket; ${this.handleOf(before.owner_id) ?? 'the owner'} signs it off.`);
+          if (by !== before.owner_id && !this.canManage(actor))
+            fail('Only the owner or a manager records completion. Use review_request or ticket_sign_off to hand off your work.');
         }
         set('status', patch.status);
-        if (patch.status !== 'review' && !closed(patch.status)) {
+        if (patch.status !== 'review' && patch.status !== 'signed_off' && !closed(patch.status)) {
           this.db.run('UPDATE review_rounds SET superseded_at=? WHERE ticket_id=? AND superseded_at IS NULL', now(), id);
           for (const r of this.db.all<{ item_id: number }>('SELECT DISTINCT item_id FROM review_rounds WHERE ticket_id=?', id)) {
             this.db.run(`UPDATE items SET state='open', outcome=NULL, updated_by=?, updated_at=? WHERE id=? AND state<>'struck'`, by, now(), r.item_id);
@@ -2273,7 +2281,10 @@ export class Harness {
         this.db.run('UPDATE tickets SET closed_at=? WHERE id=?', closed(patch.status) ? now() : null, id);
         // the assignee starting work needs no action from anyone: quiet (subscribers only)
         const quietStart = patch.status === 'in_progress' && (before.status === 'open' || before.status === 'backlog') && by === before.assignee_id;
-        changes.push(`${before.status} → ${patch.status}`); if (!quietStart) loud = true; type = 'ticket.status'; urgent = patch.status === 'blocked';
+        changes.push(`${before.status} → ${patch.status}`);
+        if (!quietStart) loud = true;
+        type = patch.status === 'signed_off' ? 'ticket.signed_off' : patch.status === 'done' ? 'ticket.landed' : 'ticket.status';
+        urgent = patch.status === 'blocked';
         // items elsewhere that were farmed out to this ticket follow its state
         const outcome = this.ticket(id).result;
         if (patch.status === 'done') this.db.run(`UPDATE items SET state='done', outcome=COALESCE(?,outcome), updated_by=?, updated_at=? WHERE sub_ticket_id=? AND state='open'`, outcome ? excerpt(outcome, LINE) : null, by, now(), id);
@@ -2284,36 +2295,79 @@ export class Harness {
       const body = changes.join('; ');
       if (changes.some(c => !c.startsWith('now:'))) this.logTicket(id, by, 'change', changes.filter(c => !c.startsWith('now:')).join('; '));
       const after = this.ticket(id), parent = after.parent_id ? this.ticket(after.parent_id) : undefined;
-      const summary = `T-${id} "${after.title}" — @${this.staff(by).handle}: ${body}`;
+      const transitioned = before.status !== after.status;
+      const landed = type === 'ticket.landed', signedOff = type === 'ticket.signed_off';
+      const summary = landed
+        ? `Landed: T-${id} "${after.title}" — ${excerpt(after.result ?? '(no result recorded)', 240)}`
+        : signedOff
+          ? `Signed off: T-${id} "${after.title}"${signoff?.reason ? ' — ' + signoff.reason : ''}`
+          : `T-${id} "${after.title}" — @${this.staff(by).handle}: ${body}`;
+      const assigneeBody = transitioned && after.status === 'cancelled'
+        ? Object.fromEntries([before.assignee_id, after.assignee_id].filter(id => id !== null).map(id => [id,
+          `${summary}. Stop work on this ticket. Record what you completed and retain anything others may need. Clean up your ticket workspace safely, then move to other assigned work or call session_end if nothing remains.`]))
+        : this.assignmentCriteriaNotice(before.assignee_id, after, summary);
       this.emit({ type, entity: ['ticket', id], actor: by, urgent, tags: this.tagsOf('ticket', id), project_id: after.project_id,
-        noticeBodyFor: this.assignmentCriteriaNotice(before.assignee_id, after, summary),
-        lazyForManagers: by === before.assignee_id && Object.entries(patch).every(([k, v]) => v === undefined || ['now', 'result', 'status'].includes(k))
-          && (!patch.status || ['open', 'backlog', 'in_progress'].includes(patch.status)),
-        notify: loud ? [...this.watchers(before), ...this.watchers(after), ...(type === 'ticket.status' && parent ? [parent.owner_id, parent.assignee_id] : [])] : [],
-        summary });
-      if (type === 'ticket.status' && after.status === 'done' && before.status !== 'done') this.announceLanded(after, by);
+        statusTransition: transitioned,
+        payload: transitioned ? { from: before.status, to: after.status, ...(signedOff ? { signoff } : {}) } : undefined,
+        noticeBodyFor: assigneeBody,
+        notify: signedOff || landed ? [after.owner_id, after.assignee_id]
+          : loud ? [...this.watchers(before), ...this.watchers(after), ...(transitioned && parent ? [parent.owner_id, parent.assignee_id] : [])] : [],
+        fyiNotify: landed ? [...this.landingExperts(after, by), ...this.reviewersOf(id)] : undefined, summary });
       return dropped ? `${body}; ${dropped}` : body;
     });
   }
 
-  /**
-   * Awareness, not review. When a ticket is signed off, the standing experts on its subject (expertise tags on their seat or on
-   * themselves matching the ticket's tags) get one line: what landed and its result. It is a quiet notice: it never wakes anyone, it
-   * rides along with their next wake-up (or arrives as one batch once several pile up). Reviewing the change is the reviewers' job.
-   */
-  private announceLanded(t: Ticket, by: number) {
+  /** Author sign-off is an attestation about the deliverable, never a review verdict. */
+  signOffTicket(by: number, ticketId: number, reason: string, prs: string[] = []) {
+    const why = terse(reason, LINE, 'Reason independent review is unnecessary');
+    const eligible = () => {
+      const t = this.ticket(ticketId);
+      if (t.assignee_id !== by || this.staff(by).status !== 'active') fail('Only the active assignee can sign off without independent review.');
+      if (t.status !== 'in_progress') fail('Author sign-off requires an in-progress ticket. Move back to in_progress before signing off changed work.');
+      const latest = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', ticketId);
+      if (latest && (!latest.superseded_at || (latest.result_json && JSON.parse(latest.result_json).verdict === 'changes_requested')))
+        fail('An active review or unresolved review findings require a review verdict.');
+      const recorded = [...this.codeRefs(ticketId).map(r => r.pr_url).filter((url): url is string => !!url),
+        ...(t.result?.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/g) ?? [])];
+      return [...new Set([...prs, ...recorded])].sort();
+    };
+    const links = eligible();
+    const heads = links.length ? this.readPrHeads(links, 'sign-off') : undefined;
+    return this.db.tx(() => {
+      if (JSON.stringify(eligible()) !== JSON.stringify(links)) fail('The ticket PR links changed while being read. Retry sign-off.');
+      return this.updateTicket(ticketId, by, { status: 'signed_off' }, { mode: 'author', reason: why, heads });
+    });
+  }
+
+  ticketSignOff(ticketId: number) {
+    const t = this.ticket(ticketId);
+    if (t.status !== 'signed_off' && t.status !== 'done') return null;
+    if (t.status === 'done') {
+      const landed = this.db.get<{ previous: string }>(`SELECT json_extract(payload, '$.from') previous FROM events
+        WHERE entity_type='ticket' AND entity_id=? AND type='ticket.landed' ORDER BY id DESC LIMIT 1`, ticketId);
+      if (landed?.previous !== 'signed_off') return null;
+    }
+    const event = this.db.get<{ actor_id: number; created_at: string; payload: string }>(`SELECT actor_id, created_at, payload FROM events
+      WHERE entity_type='ticket' AND entity_id=? AND type='ticket.signed_off' ORDER BY id DESC LIMIT 1`, ticketId);
+    if (!event) return null;
+    const evidence: { mode: string; reason?: string; heads?: PinnedHead[]; review_event_id?: number } = JSON.parse(event.payload).signoff;
+    const round = evidence.review_event_id && this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE result_event_id=?', evidence.review_event_id);
+    const heads = round ? this.roundHeads(round).current_heads : evidence.heads;
+    return { mode: evidence.mode, reason: evidence.reason, heads, by: this.handleOf(event.actor_id), at: event.created_at };
+  }
+
+  /** Implicit expertise recipients receive landings as FYI. An explicit watch can opt them into regular delivery. */
+  private landingExperts(t: Ticket, by: number) {
     const tags = this.tagsOf('ticket', t.id);
-    if (!tags.length) return;
+    if (!tags.length) return [];
     const marks = tags.map(() => '?').join(','), at = now();
-    const experts = this.db.all<{ id: number }>(
+    return this.db.all<{ id: number }>(
       `SELECT DISTINCT s.id FROM staff s JOIN seats st ON st.staff_id=s.id AND (st.until IS NULL OR st.until>?) JOIN positions p ON p.id=st.position_id AND p.kind='standing'
         WHERE s.status<>'retired' AND s.kind='agent' AND (
           EXISTS (SELECT 1 FROM taggings x JOIN tags g ON g.id=x.tag_id WHERE x.entity_type='position' AND x.entity_id=p.id AND g.name IN (${marks}))
           OR EXISTS (SELECT 1 FROM taggings x JOIN tags g ON g.id=x.tag_id WHERE x.entity_type='staff' AND x.entity_id=s.id AND g.name IN (${marks})))`,
       at, ...tags, ...tags).map(r => r.id).filter(x => x !== by && x !== t.owner_id && x !== t.assignee_id);
-    if (!experts.length) return;
-    this.emit({ type: 'ticket.landed', entity: ['ticket', t.id], actor: by, project_id: t.project_id, notify: experts,
-      summary: `Landed: T-${t.id} "${t.title}" — ${excerpt(t.result ?? '(no result recorded)', 240)} (FYI, because it matches your expertise; no action or reply needed.)` });
+
   }
 
   /** Self-attributed activity, independent of ticket state and ticket logs. */
@@ -2405,6 +2459,10 @@ export class Harness {
       // A reviewer setting its own review check gives its verdict: the outcome is the reason (T-36).
       const verdict = by === it.reviewer_id ? outcome ?? 'review verdict' : undefined;
       this.itemEvent([it.owner_type, it.owner_id], by, `${mark} ${it.kind} #${itemId}: ${text}${outcome ? ` — ${outcome}` : ''}${added}`, newlyStruck, patch.reason ?? verdict ?? (newlyStruck ? outcome ?? undefined : undefined));
+      if (it.owner_type === 'ticket' && it.reviewer_id === by && state === 'done' && this.ticket(it.owner_id).status === 'review'
+        && !this.itemsOf('ticket', it.owner_id).some(i => i.state === 'open')) {
+        this.updateTicket(it.owner_id, by, { status: 'signed_off' }, { mode: 'legacy', reason: outcome ?? undefined });
+      }
       return `${mark} #${itemId} ${state}${added}`;
     });
   }
@@ -2499,6 +2557,11 @@ export class Harness {
     const workdirs = JSON.parse(t.workdirs) as string[];
     if (workdirs.length) out.push('Workdirs: ' + workdirs.join(', '));
     const links = this.linksOf('ticket', id);
+    const signoff = this.ticketSignOff(id);
+    if (signoff) {
+      out.push(`Signed off: ${signoff.by} · ${signoff.at} · ${signoff.mode === 'author' ? 'independent review skipped' : 'independent approval'}${signoff.reason ? ' — ' + signoff.reason : ''}`);
+      if (signoff.heads?.length) out.push(...signoff.heads.map(h => `  ${h.pr} @ ${h.head}`));
+    }
     if (review) out.push(`Review: round ${review.round}${this.getReview(id, review.round).superseded ? ' (superseded)' : ''}, @${this.staff(review.reviewer_id).handle}, source ${review.source_id}; review_get(ticket=T-${id}, round=${review.round})`,
       review.result_json ? reviewResultText(id, review.round, JSON.parse(review.result_json), roundCriteria(review)) : 'Review verdict pending.');
     if (links.length) out.push('Linked: ' + links.join('; '));
@@ -3728,7 +3791,7 @@ export class Harness {
   }
 
   /** Reads every PR's head; refuses non-GitHub links, closed PRs and unreadable ones with one clear message. */
-  private readPrHeads(prs: string[], purpose: 'review' | 'rebase'): PinnedHead[] {
+  private readPrHeads(prs: string[], purpose: 'review' | 'rebase' | 'sign-off'): PinnedHead[] {
     if (!prs.length) fail('Give the PR link(s) to review, or for work with no PR an exact commit or artifact.');
     const bad = prs.filter(u => !githubPrUrl(u));
     if (bad.length) fail(`Not a GitHub pull request URL: ${bad.join(', ')}. Use https://github.com/<owner>/<repo>/pull/<n>, or give an exact commit.`);
@@ -3736,7 +3799,7 @@ export class Harness {
       let read;
       try { read = this.prHeadReader(pr); }
       catch (e) { return fail(`Could not read the head of ${pr}: ${(e as Error).message}. ${purpose === 'review' ? 'Retry, or give the exact commit in the packet.' : 'Retry shortly.'}`); }
-      if (read.state !== 'OPEN') fail(`${pr} is ${read.state.toLowerCase()}; only an open PR can be ${purpose === 'review' ? 'reviewed by link' : 'rebased onto a review'}.`);
+      if (read.state !== 'OPEN') fail(`${pr} is ${read.state.toLowerCase()}; ${purpose} requires an open PR.`);
       return { pr, head: read.head };
     });
   }
@@ -3841,20 +3904,26 @@ export class Harness {
       if (t.status !== 'review' || item.state !== 'open') fail('Ticket/check is no longer pending review. Request a new round after rework.');
       const problem = criteriaProblem(criteria, result.criteria);
       if (problem) fail(problem);
+      if (result.verdict === 'pass' && this.itemsOf('ticket', ticketId).some(i => i.state === 'open' && i.id !== item.id))
+        fail('Other checklist items reopened during review. Complete them before submitting a PASS.');
       const tally = criteria.length ? ` [criteria ${result.criteria.filter(c => c.met).length}/${criteria.length} met]` : '';
       const outcome = `${result.verdict === 'pass' ? 'PASS' : 'CHANGES'}${tally}: ${result.summary}`.slice(0, LINE);
       this.db.run('UPDATE items SET state=?, outcome=?, updated_by=?, updated_at=? WHERE id=?', result.verdict === 'pass' ? 'done' : 'open', outcome, by, now(), item.id);
       this.clearReviewApproval(item.id);
       const text = reviewResultText(ticketId, round, result, criteria);
       const event = this.emit({ type: 'review.completed', entity: ['ticket', ticketId], actor: by,
-        notify: [r.requester_id], explicitOnly: true, urgent: true, summary: text,
+        notify: [r.requester_id, t.assignee_id], excludeNoticeFor: result.verdict === 'pass' ? t.owner_id ?? undefined : undefined,
+        explicitOnly: true, delivery: 'batched', summary: text,
         payload: { request_event_id: r.request_event_id, round, source_id: sourceId, reviewer: by, check: item.id,
           verdict: result.verdict, summary: result.summary, findings: result.findings, criteria: result.criteria, report: reviewReportLink(ticketId, round) } });
       this.db.run('UPDATE review_rounds SET result_json=?, result_event_id=?, submitted_at=? WHERE request_event_id=?', json, event, now(), r.request_event_id);
       this.logTicket(ticketId, by, 'note', `Review round ${round}: ${outcome}; report ${reviewReportLink(ticketId, round)}`);
       // T-247: the host, not the reviewer, marks the reviewed PR(s) ready. A failure there shows on the ticket; the verdict stands.
-      const prs = result.verdict === 'pass' ? this.roundHeads(r).current_heads : undefined;
-      if (prs?.length) this.queuePrActions(ticketId, r.request_event_id, 'ready', prs.map(h => h.pr), by);
+      if (result.verdict === 'pass') {
+        const heads = this.roundHeads(r).current_heads;
+        this.updateTicket(ticketId, by, { status: 'signed_off' }, { mode: 'review', heads, review_event_id: event });
+        if (heads?.length) this.queuePrActions(ticketId, r.request_event_id, 'ready', heads.map(h => h.pr), by);
+      }
       return text;
     });
   }

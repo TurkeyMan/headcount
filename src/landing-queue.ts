@@ -35,7 +35,7 @@ function assignedReview(h: Harness, itemId: number): Review {
     JOIN events e ON e.id=(SELECT MAX(id) FROM events
       WHERE entity_type='ticket' AND entity_id=t.id AND type='review.requested')
     WHERE i.id=? AND i.id=(SELECT MAX(id) FROM items WHERE owner_type='ticket' AND owner_id=t.id AND reviewer_id IS NOT NULL)`, itemId);
-  if (!review || review.kind !== 'check' || !['review', 'done'].includes(review.ticket_status) ||
+  if (!review || review.kind !== 'check' || !['review', 'signed_off', 'done'].includes(review.ticket_status) ||
       !review.reviewer_id || review.round_reviewer !== review.reviewer_id || !Number.isSafeInteger(review.round) ||
       review.reviewer_id === review.owner_id || review.reviewer_id === review.assignee_id)
     throw new HarnessError('This check does not have a current independent review round.');
@@ -72,7 +72,7 @@ export function approveLanding(h: Harness, by: number, a: Request & { round: num
     const review = assignedReview(h, a.review_item);
     if (review.reviewer_id !== by || h.staff(by).status !== 'active')
       throw new HarnessError('Only the active assigned reviewer can approve a landing.');
-    if (review.round !== a.round || review.ticket_status !== 'review' || review.state === 'struck')
+    if (review.round !== a.round || !['review', 'signed_off'].includes(review.ticket_status) || review.state === 'struck')
       throw new HarnessError('This approval must name the current requested review round.');
     const verdict = `PASS land master ${a.commit} ${a.base} ${a.tree}`;
     if (structuredReview(h, review, a.commit)) {

@@ -177,6 +177,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     const total = h.db.get<{ n: number }>('SELECT COUNT(*) n FROM ticket_log WHERE ticket_id=?', id)!.n;
     return {
       ...ticketSummary(t), brief: t.brief, result: t.result, spend: h.spendOf('ticket', id), tags: h.tagsOf('ticket', id), created_at: t.created_at,
+      sign_off: h.ticketSignOff(id),
       review: h.db.get('SELECT 1 FROM review_rounds WHERE ticket_id=? LIMIT 1', id) ? h.getReview(id) : null,
       project: t.project_id ? 'P:' + h.project(t.project_id).slug : null, milestone: t.milestone_id ? `M-${t.milestone_id}` : null,
       parent: t.parent_id ? ticketSummary(h.ticket(t.parent_id)) : null, origin: t.origin_ticket_id ? ticketSummary(h.ticket(t.origin_ticket_id)) : null,
@@ -223,7 +224,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     'worker.progress': 'Progress', 'ticket.created': 'Filed ticket', 'ticket.updated': 'Updated ticket',
     'ticket.revised': 'Revised ticket', 'ticket.progress': 'Ticket progress', 'ticket.misdirection': 'Changed ticket',
     'ticket.status': 'Changed ticket status', 'ticket.assigned': 'Changed ticket assignment',
-    'ticket.landed': 'Completed ticket', 'review.requested': 'Requested review',
+    'ticket.landed': 'Completed ticket', 'ticket.signed_off': 'Signed off ticket', 'review.requested': 'Requested review',
     'kb.created': 'Wrote article', 'kb.updated': 'Updated article', 'kb.archived': 'Archived article',
     'conversation.opened': 'Opened conversation', 'conversation.invited': 'Invited participants',
     'conversation.concluded': 'Concluded conversation',
@@ -283,7 +284,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       // Only approved progress text and summaries of readable tickets/articles carry content.
       const readableEntity = !!entity && refs.has(entity);
       const textAllowed = e.type === 'worker.progress' && (e.entity_type === 'staff' && e.entity_id === member.id || e.entity_type === 'ticket' && readableEntity)
-        || /^ticket\.(created|updated|revised|progress|misdirection|landed|status|assigned)$/.test(e.type) && e.entity_type === 'ticket' && readableEntity
+        || /^ticket\.(created|updated|revised|progress|misdirection|landed|signed_off|status|assigned)$/.test(e.type) && e.entity_type === 'ticket' && readableEntity
         || /^kb\.(created|updated|archived)$/.test(e.type) && e.entity_type === 'kb_article' && readableEntity;
       let summary = textAllowed ? conciseActivity(e,member.handle) : activityLabels[e.type];
       if(e.type==='rest.noted') {

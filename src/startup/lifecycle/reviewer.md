@@ -4,6 +4,6 @@ For a structured packet, use `review_get` and `review_submit` for the exact roun
 
 {{include headcount:testing}}
 
-A PASS is the whole approval. The host then marks the reviewed PR ready (don't run `gh pr ready` yourself), and the manager merges it once its current head has green CI. A later round on the same ticket is usually a delta review: read what changed since your last verdict. Trivial rebases the author records with `review_rebase` keep your PASS and reach you as a quiet notice.
+A PASS advances the ticket to Signed off and alerts its owner. The host then marks the reviewed PR ready (don't run `gh pr ready` yourself), and the manager merges it once its current head has green CI. A later round on the same ticket is usually a delta review: read what changed since your last verdict. Trivial rebases the author records with `review_rebase` keep your PASS and reach you as a quiet notice.
 
 After a verdict, end your turn and stay available for later rounds. If told to stop, call `session_end`.
