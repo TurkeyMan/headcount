@@ -270,6 +270,15 @@ async function main() {
         // T-247: PR ready/draft transitions and the behind-master nudge, through this host's own gh identity, on the host tick.
         prLifecycle = process.env.HARNESS_PR_LIFECYCLE === 'off' ? undefined
           : new (await import('./pr-lifecycle.ts')).PrLifecycle(h, { log: console.error });
+        let worktreeQueue: import('./worktree-requests.ts').WorktreeQueue | undefined;
+        const worktreeRepos = process.env.HARNESS_WORKTREE_REPOS;
+        if (cmd === 'serve' && worktreeRepos !== undefined) {
+          try {
+            const { WorktreeQueue } = await import('./worktree-requests.ts');
+            worktreeQueue = new WorktreeQueue(h, [checkoutDir, realpathSync(h.context.home),
+              ...(companies?.list.map(c => realpathSync(c.h.context.home)) ?? [])], worktreeRepos);
+          } catch (error) { console.error('[host] worktree requests disabled: ' + (error as Error).message); }
+        }
         const maxFlag = flag('max');
         host = new Host(h, { ...(maxFlag === undefined ? {} : { maxConcurrent: Number(maxFlag) }), onRestart: () => {
           if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
@@ -278,7 +287,7 @@ async function main() {
             cwd: process.cwd(), env: h.context.childEnv(process.env) }, join(h.context.home, 'host.log'))
             .catch(error => console.error('[host] restart handoff failed:', error));
         },
-          restartAllowed: () => !preparingLandingRestart,
+          restartAllowed: () => !preparingLandingRestart, worktreeQueue,
           landingTick: () => { if (!stopping) void landings?.tick(); if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
         // T-307: before the first tick, which may already start gh; an unhandled SIGTERM there killed the host with no drain.
         handleSignals();
