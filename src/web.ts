@@ -29,6 +29,7 @@ import { hasProviderEntry } from './provider-entry.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
 import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
+import { isRuntime } from './providers.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
 
@@ -351,7 +352,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       host: hostAlive(), can_restart: h.canManage(h.staff(meId)), host_paused: h.hostHold() ?? null,
       running_turns: h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n, waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
-      accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
+      accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, runnable: v.runnable, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], unavailable: v.usage?.unavailable ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
       staff: stateRows(),
       // The position tree org_chart walks; occupants come from each staff row's `positions`. Sidebar team list (T-19).
       org: (ps => ps.map(p => ({ slug: p.slug, title: p.title, kind: p.kind, reports_to: ps.find(x => x.id === p.reports_to)?.slug ?? null })))(h.positions()),
@@ -370,7 +371,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         runtime: (r => ({ model: r.model ?? '', account: (r.account ?? h.defaultAccount())?.name ?? '', provider: r.provider }))(h.runtimeFor(s)),
         asking: h.requests({ asker: s.id }),
         resolved: h.explainRuntime(s), fallback: h.explainRuntime({ ...s, account_id: null, model: null }),
-        by_account: Object.fromEntries(h.accounts().map(a => [a.name, h.explainRuntime({ ...s, account_id: a.id, model: null })])),   // the model default if this account were picked   // what clearing this person's own choices would give
+        by_account: Object.fromEntries(h.accounts().filter(a => isRuntime(a.provider)).map(a => [a.name, h.explainRuntime({ ...s, account_id: a.id, model: null })])),   // the model default if this account were picked   // what clearing this person's own choices would give
         active: (a => a ? { session: `S-${a.id}`, status: a.status, started: !!a.sdk_session_id, provider: a.runtime ?? 'claude', account: a.account_id ? h.account(a.account_id).name : null, model: a.model, effort: h.sessionEffort(a) } : null)(h.activeSession(s.id)),
         reports_to: h.managersOf(s).map(x => x.handle), reports: h.reportsOf(s).map(x => x.handle),
         context: { personal: h.ctxList('staff', s.id), positions: seats.map(p => ({ slug: p.slug, title: p.title, notes: h.ctxList('position', p.id) })) },
@@ -432,7 +433,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       reports_to: p.reports_to ? h.position(p.reports_to).slug : '', project: h.roleProject(p), account: p.account_id ? h.account(p.account_id).name : '', occupants: h.occupants(p.id).map(s => s.handle),
       past: h.db.get<{ n: number }>(`SELECT COUNT(DISTINCT staff_id) n FROM seats WHERE position_id=?`, p.id)!.n,
       context: h.ctxList('position', p.id), expertise: h.tagsOf('position', p.id), resolved: h.explainRuntime(undefined, p),
-      by_account: Object.fromEntries(h.accounts().map(a => [a.name, h.explainRuntime(undefined, { ...p, account_id: a.id, model: null })])),
+      by_account: Object.fromEntries(h.accounts().filter(a => isRuntime(a.provider)).map(a => [a.name, h.explainRuntime(undefined, { ...p, account_id: a.id, model: null })])),
     }))],
     // The same loopback trust as other Roles writes. Agent MCP tools do not expose this operation.
     ['POST /api/positions/:slug/workdirs', /^\/api\/positions\/([\w-]+)\/workdirs$/, (m, body) =>

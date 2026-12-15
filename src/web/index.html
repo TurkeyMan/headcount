@@ -1260,7 +1260,7 @@ function renderSide() {
   document.getElementById('limits').replaceChildren(el('a', { href: '#/accounts' }, el('h2', { style: 'margin:4px 0 0' }, 'Usage limits'),
     Array.isArray(S.accounts)?S.accounts.map(a => [el('div', { class: 'acct' }, el('span', {}, a.name), el('span', { class: 'muted', style: 'font-weight:400' }, a.provider)),
       a.paused_until ? el('div', { class: 'err', style: 'font-size:12px;margin:2px 0', title: a.paused_reason || '' }, `Paused until ${new Date(a.paused_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}: ${a.paused_reason || 'usage limit reached'}`) : null,
-      a.ok === null ? el('div', { class: 'muted', style: 'font-size:12px' }, 'not checked yet') : a.ok ? (a.windows.length ? a.windows.map(meter) : el('div', { class: 'muted', style: 'font-size:12px' }, 'no plan limits')) : el('div', { class: 'err', style: 'font-size:12px;margin:0' }, a.error || 'unavailable')]):el('div',{class:'muted'},'Account usage unavailable.')));
+      a.ok === null ? el('div', { class: 'muted', style: 'font-size:12px' }, 'not checked yet') : a.ok ? (a.windows.length ? a.windows.map(meter) : (a.unavailable || []).length ? unavailableUsage(a.unavailable, true) : el('div', { class: 'muted', style: 'font-size:12px' }, 'no plan limits')) : el('div', { class: 'err', style: 'font-size:12px;margin:0' }, a.error || 'unavailable')]):el('div',{class:'muted'},'Account usage unavailable.')));
   const focused = team.contains(document.activeElement) ? document.activeElement : null;
   const focusedHandle = focused?.closest('.person')?.dataset.handle;
   const focusedClass = ['person-name','row-info','row-ref','row-pr','more','wait'].find(c=>focused?.classList.contains(c));
@@ -2813,11 +2813,20 @@ async function viewKb(slug) {
   } else detail.append(el('div', { class: 'muted' }, 'Pick an article, search, or write a new one.'));
 }
 
+// T-311: an account's provider names its credential and catalogue; only Claude and Codex accounts run sessions.
+const providerLabel = provider => ({ codex: 'Codex', gemini: 'Gemini' })[provider] || 'Claude Code';
+const unavailableLabel = { quota: 'Quota', credits: 'Credit balance', tokens: 'Token usage' };
+/** Usage the credential cannot read: shown as unavailable with the reason, never as zero. */
+const unavailableUsage = (list, compact) => (list || []).length ? (compact
+  ? el('div', { class: 'muted', style: 'font-size:12px', title: list.map(x => `${unavailableLabel[x.field] || x.field}: ${x.reason}`).join('\n') }, 'usage unavailable')
+  : el('dl', {}, list.flatMap(x => [el('dt', {}, unavailableLabel[x.field] || x.field), el('dd', {}, el('strong', {}, 'Unavailable'), ' · ', el('span', { class: 'muted' }, x.reason))]))) : null;
+
 // ── account + model picker: the account decides the runtime, and offers the models to choose from ──
 /** `fallback` says what leaving both on default comes to: { account, model, account_source, model_source }. */
 // roleSelection 'pair': blank is automatic selection per session; otherwise account and model are one explicit pair, used as chosen.
 async function runtimePicker(accountName, modelName, fallback, suitableModels = [], read = api, roleSelection = false) {
-  const { accounts } = await read('accounts');
+  // T-311: only accounts sessions can run on are offered (Gemini accounts list models and usage only).
+  const accounts = (await read('accounts')).accounts.filter(a => a.runnable !== false && a.provider !== 'gemini');
   const runs = a => a ? (a.provider === 'codex' ? 'Codex' : 'Claude Code') : '';
   const defaultAccountLabel = () => {
     if (roleSelection === 'pair') return 'Automatic: chosen when each session starts';
@@ -2938,10 +2947,10 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
   const listEl = el('div', { class: 'list' }, el('div', { class: 'bar' }, el('a', { href: '#/accounts/new' }, el('button', { class: 'primary' }, 'Register account')),
       act('Check all now', async () => { if (!current()) return ''; await api('accounts/refresh', {}); if (current()) route(); return ''; }, '')),
     accounts.map(a => el('a', { class: 'row' + (a.name === name ? ' on' : ''), href: '#/accounts/' + a.name }, a.name + (a.name === dflt ? ' (default)' : ''),
-      el('div', { class: 'sub' }, `${a.provider === 'codex' ? 'Codex' : 'Claude Code'} · ${a.usage ? (a.usage.ok ? [a.usage.plan, a.usage.identity].filter(Boolean).join(' · ') || 'signed in' : a.usage.error || 'unavailable') : 'not checked yet'}`),
-      a.usage && a.usage.ok ? a.usage.windows.map(meter) : null)));
+      el('div', { class: 'sub' }, `${providerLabel(a.provider)}${a.runnable === false ? ' (models and usage only)' : ''} · ${a.usage ? (a.usage.ok ? [a.usage.plan, a.usage.identity].filter(Boolean).join(' · ') || 'signed in' : a.usage.error || 'unavailable') : 'not checked yet'}`),
+      a.usage && a.usage.ok ? (a.usage.windows.length ? a.usage.windows.map(meter) : unavailableUsage(a.usage.unavailable, true)) : null)));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px;overflow:auto' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Accounts'), el('div', { class: 'meta' }, 'The sign-ins agent sessions run under. Each account belongs to Claude Code or Codex, which decides the runtime; several can be signed in at once. Pick account and model per role, per person, or per spawned worker.')),
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Accounts'), el('div', { class: 'meta' }, 'The sign-ins agent sessions run under. Each account belongs to Claude Code or Codex, which decides the runtime; several can be signed in at once. Pick account and model per role, per person, or per spawned worker. Gemini accounts show their models and usage only; no sessions run on them yet.')),
     el('div', { class: 'body flush configuration-detail' }, detail));
   shell.setConfigurationAccounts(listEl);
   if (!name) {
@@ -2956,12 +2965,14 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
   if (!isNew && !a.name) return detail.append(el('div', { class: 'err' }, 'No such account.'));
   if (!isNew) {
     const u = a.usage;
-    detail.append(el('div', { class: 'card' }, el('h1', {}, a.name), el('div', { class: 'muted' }, `${a.provider === 'codex' ? 'Codex' : 'Claude Code'} · ${{ default: 'this machine\'s own sign-in', config_dir: 'separate profile', api_key_env: 'API key from the environment' }[a.kind]}${a.checked_at ? ' · checked ' + ago(a.checked_at) : ''}`),
+    detail.append(el('div', { class: 'card' }, el('h1', {}, a.name), el('div', { class: 'muted' }, `${providerLabel(a.provider)} · ${{ default: 'this machine\'s own sign-in', config_dir: 'separate profile', api_key_env: 'API key from the environment' }[a.kind]}${a.checked_at ? ' · checked ' + ago(a.checked_at) : ''}`),
       !u ? el('p', { class: 'muted' }, 'Not checked yet.') : !u.ok ? el('p', { class: 'err' }, u.error || 'Unavailable') : [
         el('dl', {}, el('dt', {}, 'Signed in as'), el('dd', {}, u.identity || 'unknown'), el('dt', {}, 'Plan'), el('dd', {}, u.plan || 'unknown')),
-        u.windows.length ? el('div', { style: 'max-width:420px' }, u.windows.map(meter)) : el('p', { class: 'muted' }, u.note || 'No plan limits reported.'),
-        u.note && u.windows.length ? el('p', { class: 'muted' }, u.note) : null,
-        u.models.length ? el('p', { class: 'muted' }, 'Models: ' + u.models.map(m => m.id + (m.default ? ' (default)' : '')).join(', ')) : null],
+        u.windows.length ? el('div', { style: 'max-width:420px' }, u.windows.map(meter)) : (u.unavailable || []).length ? null : el('p', { class: 'muted' }, u.note || 'No plan limits reported.'),
+        unavailableUsage(u.unavailable),
+        u.note && (u.windows.length || (u.unavailable || []).length) ? el('p', { class: 'muted' }, u.note) : null,
+        u.models.length ? el('p', { class: 'muted' }, 'Models: ' + u.models.map(m => m.id + (m.default ? ' (default)' : '')).join(', ')) : el('p', { class: 'muted' }, 'The account reported no models.')],
+      a.runnable === false ? el('p', { class: 'muted' }, (a.no_runtime_reason || 'No agent sessions run on this account') + '. It is not offered for roles, people or workers.') : null,
       el('div', { class: 'actions' }, act('Check now', async () => { if (!current()) return ''; await api('accounts/refresh', { name: a.name }); if (current()) route(); return ''; }, ''))));
     const history = await usagePanel(a.name);
     if (!current()) return;
@@ -2971,8 +2982,8 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
       el('code', { class: 'cmd' }, a.sign_in)));
   }
   const nameIn = el('input', { value: a.name, disabled: !isNew, placeholder: 'e.g. team-b' }), value = el('input', { value: a.kind === 'default' ? '' : a.value }), note = el('input', { value: a.note });
-  const provider = el('select', {}, [['claude', 'Claude Code (Anthropic)'], ['codex', 'Codex (OpenAI)']].map(([k, label]) => el('option', { value: k, selected: a.provider === k }, label)));
-  const kind = el('select', {}, [['config_dir', 'Its own sign-in, kept in a separate profile'], ['default', 'The sign-in this machine already has'], ['api_key_env', 'An API key held in an environment variable (Claude only)']].map(([k, label]) => el('option', { value: k, selected: a.kind === k }, label)));
+  const provider = el('select', { disabled: !isNew && a.provider === 'gemini' }, [['claude', 'Claude Code (Anthropic)'], ['codex', 'Codex (OpenAI)'], ['gemini', 'Gemini (Google): models and usage only']].filter(([k]) => isNew || (a.provider === 'gemini') === (k === 'gemini')).map(([k, label]) => el('option', { value: k, selected: a.provider === k }, label)));
+  const kind = el('select', {}, [['config_dir', 'Its own sign-in, kept in a separate profile'], ['default', 'The sign-in this machine already has'], ['api_key_env', 'An API key held in an environment variable (Claude or Gemini)']].map(([k, label]) => el('option', { value: k, selected: a.kind === k }, label)));
   const defaultModels = el('datalist', { id: 'account-default-models' });
   const defaultModel = el('input', { value: a.default_model || '', list: defaultModels.id, 'aria-label': 'Default model', placeholder: 'Provider default' });
   const updateModels = () => {
@@ -2980,17 +2991,26 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
       ? a.usage.models : accounts.filter(account => account.provider === provider.value).flatMap(account => account.usage?.models ?? []);
     defaultModels.replaceChildren(...[...new Set(source.map(model => model.id))].map(id => el('option', { value: id })));
   };
-  provider.addEventListener('change', () => { defaultModel.value = ''; updateModels(); });
+  // A Gemini account is an API key variable with no default model: nothing runs on it.
+  const syncProvider = () => {
+    const gemini = provider.value === 'gemini';
+    for (const option of kind.options) option.disabled = gemini && option.value !== 'api_key_env';
+    if (gemini) kind.value = 'api_key_env';
+    defaultModelField.style.display = gemini ? 'none' : '';
+    showHint();
+  };
+  provider.addEventListener('change', () => { defaultModel.value = ''; updateModels(); syncProvider(); });
   updateModels();
   const hint = el('div', { class: 'muted', style: 'margin-top:4px' }), valueField = field('Value', value);
   const showHint = () => {
     valueField.style.display = kind.value === 'default' ? 'none' : '';
     valueField.firstChild.textContent = kind.value === 'api_key_env' ? 'Environment variable name' : 'Profile directory (leave empty and one is created)';
-    hint.textContent = { default: 'Nothing else to set.', config_dir: 'After saving you get the one command to sign this profile in. That is how several Anthropic or OpenAI accounts stay signed in side by side.', api_key_env: 'The NAME of a variable set where the host runs. The key itself is never stored here.' }[kind.value];
+    hint.textContent = provider.value === 'gemini' ? 'The NAME of a variable, set where the host runs, holding a Gemini API key from Google AI Studio. The key itself is never stored here. The harness reads only the model list with it.' : { default: 'Nothing else to set.', config_dir: 'After saving you get the one command to sign this profile in. That is how several Anthropic or OpenAI accounts stay signed in side by side.', api_key_env: 'The NAME of a variable set where the host runs. The key itself is never stored here.' }[kind.value];
   };
-  kind.addEventListener('change', showHint); showHint();
+  const defaultModelField = field('Default model', defaultModel);
+  kind.addEventListener('change', showHint); syncProvider();
   detail.append(el('h2', {}, isNew ? 'Register an account' : 'Settings'), el('div', { class: 'card' },
-    el('div', { class: 'grid2' }, field('Account name', nameIn), field('Runs in', provider), field('Sign-in', kind), valueField), hint, field('Default model', defaultModel), defaultModels, field('Note', note),
+    el('div', { class: 'grid2' }, field('Account name', nameIn), field('Runs in', provider), field('Sign-in', kind), valueField), hint, defaultModelField, defaultModels, field('Note', note),
     el('div', { class: 'actions' }, act('Save', async () => {
         if (!current()) return '';
         const r = await tool('account_define', { name: nameIn.value, provider: provider.value, kind: kind.value, value: value.value, default_model: defaultModel.value, note: note.value });
@@ -3403,7 +3423,7 @@ async function viewRoles(slug, sub) {
   let networkLoaded = f.network.value;   // the stored value as far as this editor knows; moves on each successful save
   let migrationLoaded = isNew ? 'off' : p.exhaustion_migration === undefined ? null : f.migration.value;   // null: the read did not include it, so never send it
   if (rt) f.kind.disabled = true;
-  const runtime = ordinaryRuntime ? roleRuntimeEditor(p, ordinaryRuntime[0].accounts, ordinaryRuntime[1].recentPairs) : null;
+  const runtime = ordinaryRuntime ? roleRuntimeEditor(p, ordinaryRuntime[0].accounts.filter(a => a.runnable !== false && a.provider !== 'gemini'), ordinaryRuntime[1].recentPairs) : null;
   const runtimeElement = rt ? el('div', {}, el('div', { class: 'grid2' }, field('Account', rt.account), field('Model', rt.model)), rt.says) : runtime.element;
   const roleAct = (label, run) => {
     const action = act(label, run, 'primary', () => !rt || rt.valid !== false);

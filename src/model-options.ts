@@ -1,6 +1,7 @@
 import type { Harness } from './harness.ts';
+import { isRuntime } from './providers.ts';
 
-/** Cached account catalogues only: opening the picker never probes a provider. */
+/** Cached account catalogues only: opening the picker never probes a provider. Only accounts sessions can run on are offered (T-311). */
 export function modelOptions(h: Harness, at = Date.now()) {
   const since = new Date(at - 7 * 86400_000).toISOString();
   const usage = h.db.all<{ runtime: string; model: string; account_id: number | null; uses: number }>(
@@ -13,7 +14,7 @@ export function modelOptions(h: Harness, at = Date.now()) {
     counts.set(key, (counts.get(key) ?? 0) + row.uses);
   }
   const models = new Map<string, { id: string; name: string; provider: string; accounts: string[]; uses: number; effort_by_account?: Record<string, string[]> }>();
-  const accounts = h.accounts();
+  const accounts = h.accounts().filter(account => isRuntime(account.provider));
   const accountsById = new Map(accounts.map(account => [account.id, account]));
   for (const a of accounts) {
     for (const m of h.accountView(a).usage?.models ?? []) {

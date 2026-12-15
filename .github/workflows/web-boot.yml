@@ -29,6 +29,7 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/web-companies.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/worker-delete.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/start-failure.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/gemini-accounts.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/pool-add.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/host-pause.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/markdown.ts
