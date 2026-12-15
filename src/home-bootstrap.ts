@@ -40,6 +40,16 @@ export function withHomeGitCeiling(env: NodeJS.ProcessEnv, home: string): NodeJS
   return { ...env, GIT_CEILING_DIRECTORIES: prior ? `${ceiling}${delimiter}${prior}` : ceiling };
 }
 
+/**
+ * T-303 (C-848): the environment of a worker runtime process. Inherited HARNESS_* variables are dropped: they describe the host's
+ * own company (after the data move, the live HARNESS_HOME), and a worker's test that forgets to set its own would open the live
+ * database. The caller adds back only what it passes deliberately.
+ */
+export function workerEnv(env: NodeJS.ProcessEnv, home: string, deliberate: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !/^HARNESS_/i.test(key)));
+  return withHomeGitCeiling({ ...kept, ...deliberate }, home);
+}
+
 /** The nearest folder at or above `dir` holding `.git` (a Git working tree), if any. Pure filesystem; runs no git. */
 export function enclosingCheckout(dir: string): string | undefined {
   for (let p = resolve(dir); ; p = dirname(p)) {

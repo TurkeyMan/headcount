@@ -16,7 +16,7 @@ export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
-import { enclosingCheckout, prepareSessionHome, withHomeGitCeiling } from './home-bootstrap.ts';
+import { enclosingCheckout, prepareSessionHome, workerEnv } from './home-bootstrap.ts';
 import { startupDocuments, StartupGuidanceError } from './startup-documents.ts';
 import { availableRoleWorkdirs, canonicalIfAvailable, sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
 import { codexSandbox, codexSandboxNotice } from './codex-sandbox.ts';
@@ -1212,7 +1212,8 @@ export class Host {
     });
 
     const accountEnvironment = accountEnv(account);
-    const env = withHomeGitCeiling(this.h.context.childEnv(accountEnvironment.env), home), envError = accountEnvironment.error;
+    // Claude serves the harness tools in-process, so its CLI and shell get no HARNESS_* at all (T-303).
+    const env = workerEnv(accountEnvironment.env, home), envError = accountEnvironment.error;
     let error = envError, totals: Totals | undefined;
     try {
       if (error) throw new Error(error);
@@ -1295,9 +1296,10 @@ export class Host {
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
   private async runCodex({ s, me, prompt, home, account, tag, network = this.network(s) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
-    const env = withHomeGitCeiling(this.h.context.childEnv(accountEnv(account).env), home);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
-    Object.assign(env, { HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
+    // Only the four variables the harness MCP child needs (env_vars below); its shells get none of them (T-303).
+    const env = workerEnv(accountEnv(account).env, home, {
+      HARNESS_HOME: h.context.home, HARNESS_COMPANY: h.context.id, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
     // the sandbox cannot write the user's npm cache; give npm one inside the worker's home
     env.npm_config_cache ??= join(home, '.npm-cache');
     const srv = (this.backends.codex ?? (options => new CodexServer(options)))({ env, config: [
@@ -1306,6 +1308,8 @@ export class Host {
       `mcp_servers.harness.env_vars=${toml(['HARNESS_HOME', 'HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN'])}`,
       'mcp_servers.harness.default_tools_approval_mode="approve"',
       'mcp_servers.harness.startup_timeout_sec=60',
+      // T-303: shell commands never see the company selection or session credentials the MCP child is given
+      `shell_environment_policy.exclude=${toml(['HARNESS_*'])}`,
       // guidance comes in developerInstructions (buildSystemPrompt); don't also load the home's AGENTS.md copy natively (D-106)
       'project_doc_max_bytes=0',
       // the sandbox that confines shell commands to the session's directories; on Windows the variant that needs no administrator setup

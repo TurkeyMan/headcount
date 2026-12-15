@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CompanyContext } from '../src/company.ts';
-import { CLAUDE_HOME_IMPORT, HOME_MANIFEST, HOME_PENDING, enclosingCheckout, prepareSessionHome, withHomeGitCeiling } from '../src/home-bootstrap.ts';
+import { CLAUDE_HOME_IMPORT, HOME_MANIFEST, HOME_PENDING, enclosingCheckout, prepareSessionHome, withHomeGitCeiling, workerEnv } from '../src/home-bootstrap.ts';
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 
 const root = fs.mkdtempSync(join(tmpdir(), 'harness-home-bootstrap-'));
@@ -80,6 +80,8 @@ function fixture(runtime: 'claude' | 'codex' = 'claude') {
   prepareSessionHome(linked);
   prepareSessionHome(linked, docs);
   assert.deepEqual(fs.readdirSync(target), [], 'nothing is created in the link target');
+  const leaked = workerEnv({ HARNESS_HOME: 'X:\\live', harness_company: 'live', HARNESS_TOKEN: 'inherited', PATH: 'p' }, f.home, { HARNESS_SESSION: '7' });
+  assert.deepEqual(Object.keys(leaked).sort(), ['GIT_CEILING_DIRECTORIES', 'HARNESS_SESSION', 'PATH'], 'inherited HARNESS_* go (any case); deliberate ones stay');
 
   assert.equal(enclosingCheckout(join(repo, 'a', 'b')), repo);
   assert.equal(enclosingCheckout(f.home), undefined);
@@ -119,7 +121,7 @@ function fixture(runtime: 'claude' | 'codex' = 'claude') {
     : 'bash';
   const shell = (script: string, env: NodeJS.ProcessEnv) => spawnSync(bash, ['-c', script], { cwd: home, encoding: 'utf8',
     env: { ...env, TREE: tree.replace(/\\/g, '/'), CHECKOUT: checkout.replace(/\\/g, '/') } });
-  const fencedEnv = withHomeGitCeiling(process.env, home);
+  const fencedEnv = workerEnv(process.env, home);
   const unfenced = shell('git rev-parse --show-toplevel', process.env);
   assert.equal(fs.realpathSync(unfenced.stdout.trim()), fs.realpathSync(checkout), `precondition: ${bash} in a home finds the checkout without the ceiling`);
   const inHome = shell('git rev-parse --show-toplevel', fencedEnv);
@@ -157,6 +159,7 @@ for (const runtime of ['claude', 'codex'] as const) {
   else f.host['claudeQuery'] = (({ prompt, options }: any) => (async function* () {
     assert.deepEqual(options.settingSources, []);
     assert.equal(options.env.GIT_CEILING_DIRECTORIES?.split(delimiter)[0], join(f.base, 'homes'), 'T-303: Claude workers get the git ceiling');
+    assert.deepEqual(Object.keys(options.env).filter(k => /^HARNESS_/i.test(k)), [], 'T-303: and no inherited HARNESS_* (tools are in-process)');
     assert.equal(options.resume, calls ? 'fixture-claude' : undefined);
     const sent = await prompt.next();
     const content = sent.value.message.content;
@@ -177,6 +180,9 @@ for (const runtime of ['claude', 'codex'] as const) {
     assert.equal(launch.cwd, home);
     assert.equal(launch.gitCeiling?.split(delimiter)[0], join(f.base, 'homes'), 'T-303: Codex workers get the git ceiling');
     assert.ok(fs.existsSync(join(home, 'package.json')), 'and a fenced home');
+    assert.deepEqual(launch.harnessKeys, ['HARNESS_COMPANY', 'HARNESS_HOME', 'HARNESS_SESSION', 'HARNESS_TOKEN'],
+      'T-303: Codex gets only the MCP child variables, not the inherited HARNESS_HOME or HARNESS_CODEX_BIN');
+    assert.ok(launch.argv.includes('shell_environment_policy.exclude=["HARNESS_*"]'), 'and its shell commands exclude them');
     assert.match(launch.agents, /Company launch marker/);
     assert.match(launch.input, /Literal note/);
     assert.doesNotMatch(launch.input, /Company launch marker/);

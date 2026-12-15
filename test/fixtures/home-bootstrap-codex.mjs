@@ -9,7 +9,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   let result = {};
   if (m.method === 'thread/start' || m.method === 'thread/resume') { cwd = m.params.cwd; developer = m.params.developerInstructions; result = { thread: { id: 'fixture-thread' } }; }
   if (m.method === 'turn/start') {
-    writeFileSync(process.env.HOME_BOOTSTRAP_TEST_PROOF, JSON.stringify({ cwd, agents: readFileSync(join(cwd, 'AGENTS.md'), 'utf8'), claude: readFileSync(join(cwd, 'CLAUDE.md'), 'utf8'), input: m.params.input[0].text, developer, argv: process.argv.slice(2), gitCeiling: process.env.GIT_CEILING_DIRECTORIES }));
+    writeFileSync(process.env.HOME_BOOTSTRAP_TEST_PROOF, JSON.stringify({ cwd, agents: readFileSync(join(cwd, 'AGENTS.md'), 'utf8'), claude: readFileSync(join(cwd, 'CLAUDE.md'), 'utf8'), input: m.params.input[0].text, developer, argv: process.argv.slice(2), gitCeiling: process.env.GIT_CEILING_DIRECTORIES, harnessKeys: Object.keys(process.env).filter(k => /^HARNESS_/i.test(k)).sort() }));
     send({ method: 'turn/started', params: { threadId: 'fixture-thread', turn: { id: 'fixture-turn' } } });
     result = { turn: { id: 'fixture-turn' } };
   }
