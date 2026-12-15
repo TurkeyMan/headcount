@@ -13,6 +13,7 @@ const home = mkdtempSync(join(tmpdir(), `harness-live-${runtime}-`));
 process.env.HARNESS_HOME = home;
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
+const { fixtureHostOwnership } = await import('../src/host-ownership.ts');   // T-283: in-process ownership of this disposable home
 const h = new Harness();
 h.defineAccount({ name: 'fixture-default', provider: runtime, kind: 'default' });
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
@@ -25,7 +26,7 @@ let host = new Host(h, { maxConcurrent: 0, debounceMs: 0 });
 host['usageDue'] = Infinity;
 let watchdog: ReturnType<typeof setTimeout> | undefined;
 try {
-  host.start();
+  host.start(fixtureHostOwnership(h.context));
   watchdog = setTimeout(() => { console.error(`LIVE TEST TIMEOUT data=${home}`); process.exit(1); }, 120_000);
   const running = host.runTurn(sid);
   const deadline = Date.now() + 60_000;
@@ -55,7 +56,7 @@ try {
   h.db.run('UPDATE sessions SET prompt=? WHERE id=?', 'The shutdown test has resumed. Cancel the previous sleep task. Reply only RESTORED, with no tools, then stop.', sid);
   host = new Host(h, { maxConcurrent: 0, debounceMs: 0 });
   host['usageDue'] = Infinity;
-  host.start();
+  host.start(fixtureHostOwnership(h.context));
   await host.runTurn(sid);
   assert.equal(h.session(sid).status, 'idle', h.session(sid).error ?? 'resume should finish');
   assert.equal(h.session(sid).sdk_session_id, native);

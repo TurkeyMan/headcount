@@ -3274,6 +3274,8 @@ export class Harness {
       return;
     }
     if (!notice.delivered_at && notice.claimed_session !== receiving.id) return;   // not received yet (a paused target waits here)
+    // T-283: a claim held by recovery is not proof of receipt (its runtime may be gone); wait for a reviewed release.
+    if (!notice.delivered_at && this.db.get('SELECT 1 FROM host_recovery_holds WHERE session_id=?', receiving.id)) return;
     if (s.status === 'running' || this.db.get('SELECT 1 FROM notices WHERE staff_id=? AND claimed_session IS NOT NULL AND delivered_at IS NULL', source.id)) return;
     const blocker = this.liveHandoverBlocker(source, target, false);
     if (blocker) { this.failLiveHandover(s, st, blocker); return; }

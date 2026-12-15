@@ -12,13 +12,17 @@ delete process.env.HARNESS_TOKEN;
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
 const { callTool } = await import('../src/tools.ts');
+const { fixtureHostOwnership } = await import('../src/host-ownership.ts');
 
 const h = new Harness();
+// T-283: in-process fixture ownership (no OS endpoint), so this fixture's existing scope is unchanged. The OS primitive's
+// own process cases live in the held test/held/host-ownership-process.ts.
+const ownership = fixtureHostOwnership(h.context);
 const host = new Host(h, { maxConcurrent: 0, debounceMs: 0, log: () => {} });
 host['usageDue'] = Infinity;
 if (process.argv[2] === 'recover') {
-  host.start();
-  process.send?.({ company: h.context.id, home: h.context.home, sessions: h.db.all('SELECT id,status,prompt,active_prompt,sdk_session_id FROM sessions'), requests: h.db.all('SELECT * FROM requests'), notices: h.db.all('SELECT * FROM notices') });
+  host.start(ownership);
+  process.send?.({ company: h.context.id, home: h.context.home, sessions: h.db.all('SELECT id,status,prompt,active_prompt,sdk_session_id FROM sessions'), requests: h.db.all('SELECT * FROM requests'), notices: h.db.all('SELECT * FROM notices'), holds: h.db.all('SELECT * FROM host_recovery_holds') });
   await host.stop(); h.db.raw.close();
   process.exit(0);
 }
@@ -51,7 +55,7 @@ host[runtime === 'claude' ? 'runClaude' : 'runCodex'] = async () => await new Pr
   });
   signalStarted();
 });
-host.start();
+host.start(ownership);
 const turn = host.runTurn(sid);
 await Promise.race([started, turn.then(() => { throw new Error('Fixture turn ended before stub runtime startup'); })]);
 h.emit({ type: 'test.input', entity: ['session', sid], actor: h.staff('boss').id, notify: [h.staff('agent').id], summary: 'child queued steer' });

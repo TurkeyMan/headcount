@@ -30,6 +30,8 @@ import { hasProviderEntry, hasUnprovenProviderEntry, isProviderHome, installProv
 import type { CoordinatedProviderEntry, EntryResult } from './provider-entry.ts';
 import { ClaudeCacheTap, codexTurnCache, mergeWake, parseWake } from './cache-warmth.ts';
 import type { TurnCache, WakeCause } from './cache-warmth.ts';
+import { readPriorOwner, writeCleanHandoff, writeOwnerRecord } from './host-ownership.ts';
+import type { HostOwnership, OwnerRecord } from './host-ownership.ts';
 
 const inside = containsPath;
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -279,9 +281,23 @@ export class Host {
     for (const id of ids) this.h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE id=?', now(), now(), id);
   }
 
+  /** T-283: set by start() for the incarnation holding OS ownership of this home. Only that incarnation writes the heartbeat,
+   *  consumes restart requests addressed to its nonce, and records the clean handoff. */
+  private ownership?: HostOwnership;
+  private owner?: OwnerRecord;
+  private get owns() { return !!this.owner && !!this.ownership?.covers(this.h.context); }
+
+  /** The UI heartbeat. Diagnostic only: never proof of ownership or of child exit. A Host without ownership writes none. */
   private marker(clean: boolean) {
+    if (!this.owns) return;
     mkdirSync(this.h.context.home, { recursive: true });
-    writeFileSync(this.h.context.hostAlivePath, JSON.stringify({ pid: process.pid, at: now(), running: this.running.size, clean, restartable: !!this.opts.onRestart }));
+    writeFileSync(this.h.context.hostAlivePath, JSON.stringify({ pid: process.pid, at: now(), running: this.running.size, clean,
+      restartable: !!this.opts.onRestart, nonce: this.owner!.nonce }));
+  }
+
+  /** T-283: sessions held after recovery without terminal proof. Inert to every scheduling path; they keep their capacity. */
+  private recoveryHolds(): Set<number> {
+    return new Set(this.h.db.all<{ session_id: number }>('SELECT session_id FROM host_recovery_holds').map(r => r.session_id));
   }
 
   constructor(h: Harness, opts: HostOptions = {}) {
@@ -326,33 +342,69 @@ export class Host {
     } catch (e) { this.opts.log(`[host] homes location check failed: ${(e as Error).message}`); }
   }
 
-  start() {
+  /**
+   * T-283: start as the owner of this home. `ownership` must be held for this exact home (acquireHostOwnership, taken before the
+   * home was opened). Without it start refuses before writing anything. Recovery requeues interrupted sessions and replays notice
+   * claims only on a clean handoff bound to the immediately prior owner's nonce; otherwise those rows and claims are preserved,
+   * held (host_recovery_holds) and reported. Ownership proves the previous Host process is gone, not that its children are.
+   */
+  start(ownership?: HostOwnership) {
     if (this.timer || this.tasks.size) throw new Error('Host already started or still draining');
+    if (!ownership?.covers(this.h.context))
+      throw new HarnessError(`Host.start requires exclusive Host ownership of ${this.h.context.home}; nothing was written`);
     if (hasProviderEntry(this.h) && (hasUnprovenProviderEntry(this.h) || this.h.db.get<{ n: number }>(
       `SELECT (SELECT COUNT(*) FROM sessions WHERE status='running' OR active_prompt IS NOT NULL)
        + (SELECT COUNT(*) FROM notices WHERE claimed_session IS NOT NULL) n`)!.n))
       throw Error('Coordinated recovery requires trusted reconciliation; original work retained');
+    // Classify what the previous owner left, then supersede its record with ours before any recovery DB write, so its clean
+    // handoff can be used once only. (Opening the DB, migrations and default accounts already ran under the OS lock: the CLI
+    // acquires it before constructing Harness.) If our record cannot be written, refuse before recovery touches the DB.
+    if (!ownership.attach(this)) throw new HarnessError('This Host ownership handle is already attached to another Host instance');
+    const prior = readPriorOwner(this.h.context);
+    this.owner = writeOwnerRecord(this.h.context, ownership);
+    this.ownership = ownership;
     this.stopping = false;
     this.stopTask = undefined;
     // T-234 (C-741): never a silent substitute default. Logged once per host start.
     const disabledDefault = this.h.disabledDefaultAccountWarning();
     if (disabledDefault) this.opts.log(`[host] WARNING: ${disabledDefault}`);
     this.warnHomesInCheckout();
-    let clean = false;
-    try { clean = JSON.parse(readFileSync(this.h.context.hostAlivePath, 'utf8')).clean === true; } catch { /* first or unclean start */ }
-    this.opts.log(`[host] previous exit: ${clean ? 'clean' : 'unclean or first start'}`);
-    this.h.db.tx(() => {
-      for (const s of this.h.db.all<Session>(`SELECT * FROM sessions WHERE status='running'`)) {
-        const active: { text: string; convs: number[]; wake?: string[] } | null = s.active_prompt ? JSON.parse(s.active_prompt) : null;
-        const prompt = [s.pause_now ? PAUSE_RESUME : RESTART_RESUME, active?.text, s.prompt].filter(Boolean).join('\n\n');
-        const convs = [...new Set([...(active?.convs ?? []), ...JSON.parse(s.prompt_convs || '[]')])];
-        // T-281: the interrupted turn's causes stay, plus why it runs again
-        const wake = mergeWake([s.pause_now ? 'pause_resume' : 'restart_resume'], active?.wake ?? [], s.prompt ? s.prompt_wake : null);
-        this.h.db.run(`UPDATE sessions SET status='queued', prompt=?, prompt_convs=?, prompt_wake=?, active_prompt=NULL, pause_now=0, updated_at=? WHERE id=?`, prompt, JSON.stringify(convs), wake, now(), s.id);
+    const clean = prior.proof === 'clean';
+    this.opts.log(`[host] owner ${this.owner.nonce.slice(0, 8)}; previous exit: ${prior.proof} (${prior.detail})`);
+    const newlyHeld = this.h.db.tx(() => {
+      const holds = this.recoveryHolds(), added: number[] = [];
+      const hold = (id: number) => {
+        if (holds.has(id)) return;
+        holds.add(id); added.push(id);
+        this.h.db.run('INSERT INTO host_recovery_holds (session_id, proof, reason, held_at, owner_nonce) VALUES (?,?,?,?,?)',
+          id, prior.proof, prior.detail, now(), this.owner!.nonce);
+      };
+      if (clean) {
+        // The previous owner drained and saw its own runtimes exit before recording the handoff: requeue as before.
+        for (const s of this.h.db.all<Session>(`SELECT * FROM sessions WHERE status='running'`)) {
+          if (holds.has(s.id)) continue;   // still unproven from an earlier unclean exit
+          const active: { text: string; convs: number[]; wake?: string[] } | null = s.active_prompt ? JSON.parse(s.active_prompt) : null;
+          const prompt = [s.pause_now ? PAUSE_RESUME : RESTART_RESUME, active?.text, s.prompt].filter(Boolean).join('\n\n');
+          const convs = [...new Set([...(active?.convs ?? []), ...JSON.parse(s.prompt_convs || '[]')])];
+          // T-281: the interrupted turn's causes stay, plus why it runs again
+          const wake = mergeWake([s.pause_now ? 'pause_resume' : 'restart_resume'], active?.wake ?? [], s.prompt ? s.prompt_wake : null);
+          this.h.db.run(`UPDATE sessions SET status='queued', prompt=?, prompt_convs=?, prompt_wake=?, active_prompt=NULL, pause_now=0, updated_at=? WHERE id=?`, prompt, JSON.stringify(convs), wake, now(), s.id);
+        }
+        // Replay only notices whose outcome was not committed, except those claimed by a held session.
+        this.h.db.run('UPDATE notices SET claimed_session=NULL WHERE claimed_session IS NOT NULL AND claimed_session NOT IN (SELECT session_id FROM host_recovery_holds)');
+      } else {
+        // No terminal proof: a runtime child may still be working. Preserve every running row and every claim, and hold them.
+        for (const { id } of this.h.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status='running'
+            UNION SELECT DISTINCT claimed_session FROM notices WHERE claimed_session IS NOT NULL ORDER BY 1`)) hold(id);
       }
-      // All previous runtimes are gone: replay only notices whose outcome was not committed.
-      this.h.db.run('UPDATE notices SET claimed_session=NULL WHERE claimed_session IS NOT NULL');
+      if (added.length) {
+        const notify = this.h.staffList().filter(s => s.status !== 'retired' && this.h.canManage(s)).map(s => s.id);
+        this.h.emit({ type: 'host.recovery_held', entity: ['host', process.pid], notify, urgent: true,
+          summary: `Host recovery held ${added.map(id => `S-${id}`).join(', ')}: ${prior.detail}. Their sessions and notice claims are preserved untouched and will not run until a reviewed release; a runtime child of the previous host may still be alive.` });
+      }
+      return added;
     });
+    if (newlyHeld.length) this.opts.log(`[host] recovery held ${newlyHeld.map(id => `S-${id}`).join(', ')} (${prior.proof})`);
     this.marker(false);
     this.timer = setInterval(() => { try { this.tick(); } catch (e) { this.opts.log(`[host] tick failed: ${e}`); } }, this.opts.pollMs);
     this.tick();
@@ -378,12 +430,17 @@ export class Host {
         for (const live of this.running.values()) live.abort();
         if (!await wait(timeoutMs)) throw new Error('Host drain timed out; startup will recover unfinished work');
       }
-      if (this.h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n)
+      // Held sessions were never run by this owner: they stay held (and listed in the handoff) rather than blocking it.
+      if (this.h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running' AND id NOT IN (SELECT session_id FROM host_recovery_holds)`)!.n)
         throw new Error('Host drain left running sessions; refusing clean marker');
       if (hasUnprovenProviderEntry(this.h)) throw new Error('Provider whole-tree outcome unproven; refusing clean marker');
+      const held = [...this.recoveryHolds()].sort((a, b) => a - b);
       const checkpoint = this.h.db.get<{ busy: number }>('PRAGMA wal_checkpoint(TRUNCATE)');
       if (checkpoint?.busy) throw new Error('WAL checkpoint busy; refusing clean marker');
       this.marker(true);
+      // T-283: the clean handoff, bound to this owner's nonce, written last: after the verified drain and checkpoint, before the
+      // caller releases ownership (or the process exits). Only an owner records it; the next owner accepts it once.
+      if (this.owns) writeCleanHandoff(this.h.context, this.ownership!, this.owner!, held);
     })();
     return this.stopTask;
   }
@@ -404,11 +461,13 @@ export class Host {
   /** One scheduling pass: launch queued sessions, turn pending notices into wake-ups or mid-turn messages, keep usage readings fresh. */
   tick() {
     if (this.stopping) return;
-    let restart: { pid: number } | undefined;
-    try { restart = JSON.parse(readFileSync(this.h.context.hostRestartPath, 'utf8')); } catch { /* no request */ }
-    if (restart && (restart.pid !== process.pid || this.opts.restartAllowed())) {
+    // T-283: only the owner consumes a restart request, and only one addressed to its own nonce. A foreign or nonce-less
+    // request (another incarnation, an older binary, a fixture) is ignored and left in place, never deleted.
+    let restart: { pid?: number; nonce?: string } | undefined;
+    if (this.owns) try { restart = JSON.parse(readFileSync(this.h.context.hostRestartPath, 'utf8')); } catch { /* no request */ }
+    if (restart && this.owner && restart.nonce === this.owner.nonce && this.opts.restartAllowed()) {
       rmSync(this.h.context.hostRestartPath, { force: true });
-      if (restart.pid === process.pid && this.opts.onRestart) {
+      if (this.opts.onRestart) {
         this.opts.onRestart();
         return;
       }
@@ -430,6 +489,7 @@ export class Host {
     // Lazy event types and recipient-specific lazyFor records never wake or count towards a quiet batch.
     const sqlList = (ts: string[]) => ts.map(t => `'${t}'`).join(',');
     const quiet = sqlList(QUIET_TYPES), lazy = awarenessNoticeSql(), awareness = awarenessNoticeSql(QUIET_TYPES);
+    const recoveryHeld = this.recoveryHolds();
     const pending = globalHold ? [] : this.h.db.all<{ staff_id: number; last: number; newest: string | null; urgent: number; loud: number; batch: number }>(
       `SELECT n.staff_id, MAX(n.id) AS last, MAX(CASE WHEN NOT ${lazy} THEN n.created_at END) AS newest, MAX(n.urgent) AS urgent,
               SUM(NOT ${awareness}) AS loud, SUM(e.type IN (${quiet}) AND NOT ${lazy}) AS batch
@@ -439,6 +499,7 @@ export class Host {
       if (!p.loud && p.batch < QUIET_BATCH) continue;
       if (p.newest && p.newest > cutoff && !p.urgent) continue;   // let actionable bursts settle; lazy arrivals cannot delay them
       const live = this.h.activeSession(p.staff_id);
+      if (live && recoveryHeld.has(live.id)) continue;           // T-283: held: take, acknowledge and queue nothing for it
       if (live?.status === 'queued') continue;                   // about to start: delivered right after
       if (live?.status === 'running') {
         const steer = this.running.get(live.id)?.steer;
@@ -500,7 +561,7 @@ export class Host {
         this.reportStartFailure(p.staff_id, error.message);
       }
     }
-    if (!globalHold) this.routeBroadcasts();
+    if (!globalHold) this.routeBroadcasts(recoveryHeld);
     // T-43 "Pause now": stop the running turn; afterTurn requeues it (a host abort, not an error) to carry on when resumed
     for (const { id } of this.h.db.all<{ id: number }>(`SELECT id FROM sessions WHERE status='running' AND pause_now=1`)) {
       const live = this.running.get(id);
@@ -512,10 +573,12 @@ export class Host {
       live.abort();
     }
     const held = new Map<number, boolean>();
+    // T-283: a recovery-held session never starts, and its possibly-live child keeps a slot.
+    const recoveryHolds = this.recoveryHolds();
     // a paused agent's queued session waits, including a worker's first one (T-43)
     for (const s of globalHold ? [] : this.h.db.all<Session>(`SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at`)) {
-      if (this.running.size >= this.opts.maxConcurrent) break;
-      if (this.running.has(s.id)) continue;
+      if (this.running.size + recoveryHolds.size >= this.opts.maxConcurrent) break;
+      if (this.running.has(s.id) || recoveryHolds.has(s.id)) continue;
       if (this.guidanceBlocked.has(s.id) && this.guidanceProblem(s)) continue;   // waits for its guidance to be corrected
       this.guidanceBlocked.delete(s.id);
       if (s.error) {
@@ -545,13 +608,15 @@ export class Host {
     }
   }
 
-  private routeBroadcasts() {
+  private routeBroadcasts(recoveryHeld = this.recoveryHolds()) {
     const { db } = this.h;
     for (const { staff_id } of db.all<{ staff_id: number }>('SELECT DISTINCT staff_id FROM notices WHERE broadcast_pending=1')) {
       db.tx(() => {
         if (this.h.hostHold()) return;   // T-266: paused since the tick's first read
         const recipient = this.h.staff(staff_id);
         const live = recipient.kind === 'agent' && recipient.status === 'active' ? this.h.activeSession(staff_id) : undefined;
+        // T-283: a recovery-held session is neither woken nor resolved: its broadcasts keep their pending routing for after release.
+        if (live && recoveryHeld.has(live.id)) return;
         if (live?.status === 'idle' && !live.end_requested) {
           const notices = db.all<{ id: number; body: string }>(`
             SELECT n.id, n.body FROM notices n JOIN events e ON e.id=n.event_id
@@ -823,6 +888,7 @@ export class Host {
   /** Run one turn of a session: deliver its pending prompt and let the agent work until it stops. */
   runTurn(sessionId: number): Promise<void> {
     if (this.stopping || this.running.has(sessionId)) return Promise.resolve();
+    if (this.h.db.get('SELECT 1 FROM host_recovery_holds WHERE session_id=?', sessionId)) return Promise.resolve();   // T-283: held, inert
     if (hasProviderEntry(this.h)) {
       const current = this.h.session(sessionId);
       if (current.status !== 'queued' || current.active_prompt) return Promise.resolve();
@@ -1542,7 +1608,9 @@ export class Host {
     const w = waitInputs(this.h), awarenessTypes = AWARENESS_TYPES;
     // waiting is checked again inside nudgeStep's transaction, against fresh records: anything written meanwhile holds the nudge off
     const waiting = (me: Staff) => waitingOn(me, 'stopped', waitInputs(this.h)).length > 0;
+    const recoveryHolds = this.recoveryHolds();
     for (const x of candidates) {
+      if (recoveryHolds.has(x.id)) continue;   // T-283: held sessions are inert
       const me = w.staff.get(x.staff_id);
       if (!me || waitingOn(me, 'stopped', w).length) continue;
       try {
@@ -1562,8 +1630,9 @@ export class Host {
     if (Date.now() < this.compressDue) return;
     this.compressDue = Date.now() + 60 * 60_000;
     let n = 0, before = 0, after = 0;
+    const recoveryHolds = this.recoveryHolds();
     for (const id of this.records.dormantRecords(RECORD_DORMANT_MS)) {
-      if (this.running.has(id)) continue;
+      if (this.running.has(id) || recoveryHolds.has(id)) continue;
       try { const r = this.records.compressRecord(id); if (r) { n++; before += r.before; after += r.after; } }
       catch (e) { this.opts.log(`[S-${id}] could not compress its record: ${(e as Error).message}`); }
     }
@@ -1575,8 +1644,9 @@ export class Host {
   private sweep() {
     if (Date.now() < this.sweepDue) return;
     this.sweepDue = Date.now() + 10 * 60_000;
+    const recoveryHolds = this.recoveryHolds();
     for (const s of this.h.sweepable(this.opts.idleSweepMs, AWARENESS_TYPES)) {
-      if (this.running.has(s.id)) continue;
+      if (this.running.has(s.id) || recoveryHolds.has(s.id)) continue;
       const hours = Math.round(this.opts.idleSweepMs / 3_600_000);
       this.finish(s, `${SWEEP_SUMMARY} ${hours}h without work${s.summary ? `. Last summary: ${s.summary}` : ''}`);
       this.transcript(s.id, `SWEPT idle for over ${hours}h`);

@@ -8,6 +8,7 @@ const home = mkdtempSync(join(tmpdir(), 'harness-browser-restart-'));
 process.env.HARNESS_HOME = home;
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
+const { fixtureHostOwnership } = await import('../src/host-ownership.ts');   // T-283: in-process ownership of this disposable home
 const { startWeb } = await import('../src/web.ts');
 const h = new Harness();
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
@@ -23,13 +24,13 @@ let restarts = 0;
 const proof = join(home, 'restart-proof.json');
 const save = () => writeFileSync(proof, JSON.stringify({ restarts, sessions: h.db.all('SELECT id,status,prompt FROM sessions'), staff: h.db.all('SELECT handle,status FROM staff') }, null, 2));
 const host = new Host(h, { maxConcurrent: 0, debounceMs: 0, onRestart: () => {
-  void (async () => { await host.stop(0); restarts++; host.start(); save(); console.log(`RESTARTED ${restarts} proof=${proof}`); })().catch(e => { console.error(e); process.exitCode = 1; });
+  void (async () => { await host.stop(0); restarts++; host.start(fixtureHostOwnership(h.context)); save(); console.log(`RESTARTED ${restarts} proof=${proof}`); })().catch(e => { console.error(e); process.exitCode = 1; });
 } });
 host['usageDue'] = Infinity;
 host['runClaude'] = async () => await new Promise<any>(resolve => {
   host['running'].set(ids.active, { abort: () => { resolve({ error: 'aborted by host' }); } });
 });
-host.start();
+host.start(fixtureHostOwnership(h.context));
 void host.runTurn(ids.active);
 save();
 const port = Number(process.argv[2] ?? 4799);

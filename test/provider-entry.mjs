@@ -10,6 +10,7 @@ let unexpectedProcessCalls=0;
 for(const name of processMethods)childProcess[name]=()=>{unexpectedProcessCalls++;throw Error('Process execution forbidden in this fixture');};
 syncBuiltinESMExports();
 const { Host }=await import('../src/host.ts');
+const { fixtureHostOwnership }=await import('../src/host-ownership.ts');
 const { Harness }=await import('../src/harness.ts');
 const { DB }=await import('../src/db.ts');
 const { CompanyContext }=await import('../src/company.ts');
@@ -106,7 +107,7 @@ try{
     assert.ok(claims.length);assert.ok(claims.every(n=>n.delivered_at===null));
     assert.equal(before.status,'running');assert.equal(before.turns,0);assert.ok(before.active_prompt.includes('original alpha'));
     await host.runTurn(sid);assert.deepEqual(h.session(sid),before);assert.equal(f.calls.length,1);
-    assert.throws(()=>host.start(),/reconciliation/);
+    assert.throws(()=>host.start(fixtureHostOwnership(h.context)),/reconciliation/);
     assert.throws(()=>new Host(h),/no legacy fallback/);
     assert.throws(()=>new Host(h,{coordinated:f.entry}),/enrollment|enrolled/);
     await assert.rejects(host.stop(0,20),/running sessions/);

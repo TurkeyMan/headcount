@@ -6,7 +6,8 @@ import { HarnessError } from './harness.ts';
 import type { Harness } from './harness.ts';
 
 export const restartFile = DEFAULT_COMPANY.hostRestartPath;
-export function hostState(context: CompanyContext = DEFAULT_COMPANY): { pid: number; at: string; clean?: boolean; restartable?: boolean } | null {
+/** The UI heartbeat: advisory liveness only. `nonce` names the owning incarnation (T-283); a heartbeat without one is from an older binary. */
+export function hostState(context: CompanyContext = DEFAULT_COMPANY): { pid: number; at: string; clean?: boolean; restartable?: boolean; nonce?: string } | null {
   try {
     const s = JSON.parse(readFileSync(context.hostAlivePath, 'utf8'));
     return !s.clean && Date.now() - Date.parse(s.at) < 15_000 ? s : null;
@@ -21,7 +22,8 @@ export function requestRestart(h: Harness, by: number, dryRun = true) {
   if (!dryRun) {
     if (!state?.restartable) throw new HarnessError('No restart-capable host is running. Start harness serve or daemon first.');
     const temporary = `${restartFile}.${randomUUID()}`;
-    writeFileSync(temporary, JSON.stringify({ pid: state.pid, by, at: new Date().toISOString() }));
+    // T-283: addressed to the owner's nonce; an owning Host consumes only its own. pid is kept for older Hosts and diagnostics.
+    writeFileSync(temporary, JSON.stringify({ pid: state.pid, nonce: state.nonce, by, at: new Date().toISOString() }));
     renameSync(temporary, restartFile);
   }
   return { dry_run: dryRun, host: state, interrupted: sessions.filter(s => s.status === 'running'), queued: sessions.filter(s => s.status === 'queued'), requested: !dryRun };

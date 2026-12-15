@@ -400,7 +400,7 @@ try {
       assert.equal(alivePid(), p.pid, output);
       // Partial damage before the restart: the gate in the running Serve reinstalls the package, then restarts.
       rmSync(entry);
-      writeFileSync(join(fixture.home, 'host.restart'), JSON.stringify({ pid: p.pid }));
+      writeFileSync(join(fixture.home, 'host.restart'), JSON.stringify({ pid: p.pid, nonce: JSON.parse(readFileSync(markerFile, 'utf8')).nonce }));   // T-283: addressed to the owner
       assert.equal((await exited)[0], 0, output);
       const second = await replacedBy(p.pid!);
       assert.match(output, /fixture-dep is missing index\.js[\s\S]*reinstalling damaged fixture-dep[\s\S]*repaired and verified/, output);
@@ -408,7 +408,7 @@ try {
       assert.match(readFileSync(hostLog, 'utf8'), /Old PID exited\. Starting replacement serve\./);
       // Damage after the gate passed: the replacement dies at startup, the waiter repairs, verifies and starts it again.
       writeFileSync(damageFlag, entry);
-      writeFileSync(join(fixture.home, 'host.restart'), JSON.stringify({ pid: second }));
+      writeFileSync(join(fixture.home, 'host.restart'), JSON.stringify({ pid: second, nonce: JSON.parse(readFileSync(markerFile, 'utf8')).nonce }));
       await replacedBy(second);
       assert.equal(existsSync(damageFlag), false, 'the hook ran');
       assert.match(readFileSync(hostLog, 'utf8'), /Replacement serve exited: 1[\s\S]*fixture-dep is missing index\.js[\s\S]*repaired and verified\. Starting the replacement again/);

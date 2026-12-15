@@ -54,11 +54,21 @@ try {
     assert.equal(recovered.home, home);
     assert.equal(recovered.company, ready.company);
     const s = recovered.sessions.find((s: any) => s.id === ready.sid);
-    assert.equal(s.status, 'queued');
     assert.equal(s.sdk_session_id, `native-${runtime}`);
-    assert.match(s.prompt, /original child work/);
-    const copies = (s.prompt.match(/child queued steer/g) ?? []).length + recovered.notices.filter((n: any) => n.body.includes('child queued steer') && !n.delivered_at && !n.claimed_session).length;
-    assert.equal(copies, 1, 'steer exists in queued text or unclaimed notice, once');
+    if (graceful) {
+      // T-283: a clean handoff bound to the previous owner's nonce: requeued as before.
+      assert.equal(s.status, 'queued');
+      assert.match(s.prompt, /original child work/);
+      const copies = (s.prompt.match(/child queued steer/g) ?? []).length + recovered.notices.filter((n: any) => n.body.includes('child queued steer') && !n.delivered_at && !n.claimed_session).length;
+      assert.equal(copies, 1, 'steer exists in queued text or unclaimed notice, once');
+      assert.deepEqual(recovered.holds, []);
+    } else {
+      // T-283: without a clean handoff from the killed owner, the row and claims are held untouched.
+      assert.equal(s.status, 'running');
+      assert.match(s.active_prompt, /original child work/);
+      assert.ok(recovered.notices.some((n: any) => n.body.includes('child queued steer') && n.claimed_session === ready.sid && !n.delivered_at), 'claim preserved');
+      assert.deepEqual(recovered.holds.map((x: any) => [x.session_id, x.proof]), [[ready.sid, 'unclean']]);
+    }
     assert.equal(recovered.sessions.find((s: any) => s.id === ready.idle).status, 'idle');
     assert.equal(recovered.sessions.find((s: any) => s.id === ready.paused).status, 'queued');
     assert.deepEqual(recovered.requests, ready.requests);

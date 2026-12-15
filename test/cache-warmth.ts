@@ -10,6 +10,9 @@ const dir = mkdtempSync(join(tmpdir(), 'harness-t281-'));
 process.env.HARNESS_HOME = dir;
 const { Harness } = await import('../src/harness.ts');
 const { Host, noticeWake } = await import('../src/host.ts');
+const { fixtureHostOwnership } = await import('../src/host-ownership.ts');
+/** Host ownership: a restart requeues interrupted turns only after the previous owner's clean handoff, so record one first. */
+const cleanHandoff = async () => { const x = new Host(h, { log: () => {}, maxConcurrent: 0 }); x['usageDue'] = Infinity; x.start(fixtureHostOwnership(h.context)); await x.stop(); };
 const { mergeWake, parseWake, ClaudeCacheTap, codexTurnCache, estimateWarmth, idleGapSeconds, warmthLabel, WAKE_CAUSES } = await import('../src/cache-warmth.ts');
 
 let step = 0;
@@ -136,11 +139,12 @@ ok('host turns: wake causes travel queue → claim → ledger; idle gap, 5m/1h s
 
 // a restart mid-turn keeps the interrupted turn's causes and adds restart_resume
 await host.stop();
-// as an unclean exit leaves it: the turn was claimed (causes in active_prompt) when the host died
+// as a clean handoff leaves an interrupted turn: claimed (causes in active_prompt) when the previous owner stopped
+await cleanHandoff();
 h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_wake='[]' WHERE id=?`, JSON.stringify({ text: 'mid', convs: [], wake: ['addressed'] }), sid);
 const host2 = new Host(h, { log: () => {}, maxConcurrent: 0 });
 host2['usageDue'] = Infinity;
-host2.start();
+host2.start(fixtureHostOwnership(h.context));
 assert.equal(h.session(sid).prompt_wake, '["addressed","restart_resume"]', 'restart requeue keeps the causes and says why it runs again');
 await host2.stop();
 ok('restart requeue: original causes kept plus restart_resume (pause_resume for Pause now)');
@@ -193,11 +197,12 @@ ok('failed no-call turns: recorded, but never refresh or create warmth');
   await host6.runTurn(sid);
   assert.deepEqual(JSON.parse(seen!).wake, ['addressed', 'switch'], 'switch is in active_prompt when the provider starts (direct path)');
   await host6.stop();
-  // the host dies at that point: startup recovery requeues with the switch cause intact
+  // the host stops at that point: after its clean handoff, startup recovery requeues with the switch cause intact
+  await cleanHandoff();
   h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_wake='[]' WHERE id=?`, seen, sid);
   const host7 = new Host(h, { log: () => {}, maxConcurrent: 0 });
   host7['usageDue'] = Infinity;
-  host7.start();
+  host7.start(fixtureHostOwnership(h.context));
   assert.equal(h.session(sid).prompt_wake, '["addressed","restart_resume","switch"]');
   await host7.stop();
 }
