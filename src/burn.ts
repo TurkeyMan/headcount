@@ -3,8 +3,9 @@
 //
 // Cost is never one number. Every Claude figure is the Claude SDK's own estimate (`total_cost_usd`), split only by the basis of the
 // account's *current* kind: an API-key account spends real money, a sign-in is covered by its plan. Codex reports no cost; the
-// partial T-8 API-equivalent estimate stands beside it. Providers that write no ledger rows (Gemini, T-311) are listed as unavailable.
+// partial T-8 API-equivalent estimate stands beside it. Accounts that run no sessions (Gemini API keys) are listed as unavailable; Gemini sign-ins write tokens with no cost.
 import { codexCostEstimate, type CostGroup } from './codex-cost.ts';
+import { isRunnable } from './providers.ts';
 import { HarnessError, type Harness } from './harness.ts';
 
 export const BURN_WINDOWS = ['1h', '24h', '7d', '30d', 'all'] as const;
@@ -17,8 +18,6 @@ const SPAN: Record<Exclude<BurnWindow, 'all'>, number> = { '1h': HOUR, '24h': DA
 const BUCKET: Record<Exclude<BurnWindow, 'all'>, number> = { '1h': 300, '24h': HOUR, '7d': 6 * HOUR, '30d': DAY };
 /** The chart never draws more than this many buckets; all-time history coarsens to fit, its totals stay exact. */
 export const MAX_BUCKETS = 120;
-/** Runtimes whose turns the host writes to the ledger. An account of any other provider has no burn data at all. */
-const LEDGER_PROVIDERS = new Set(['claude', 'codex']);
 
 type Filter = { where: string; params: (string | number)[]; label: string; ref: string | null };
 
@@ -184,11 +183,12 @@ export function burnOf(h: Harness, scope: BurnScope, id: string | undefined, win
     start: window === 'all' && !first ? null : isoAt(start), first_turn_at: first, bucket_s: bucket,
     totals, quick, series, breakdowns,
     split_available: split,
-    unavailable: h.accounts().filter(a => !LEDGER_PROVIDERS.has(a.provider)).map(a => ({ account: a.name, provider: a.provider,
+    unavailable: h.accounts().filter(a => !isRunnable(a)).map(a => ({ account: a.name, provider: a.provider,
       reason: 'This provider records no turns in the ledger, so its cost, credits and tokens are unknown (not zero).' })),
     notes: {
       claude: 'Claude cost is the Claude SDK estimate (total_cost_usd), not an invoice. The basis comes from the account\'s current kind: API-key accounts spend money; sign-in accounts draw on a subscription. Turns with no account or a deleted one have an unknown basis.',
       codex: 'Codex reports no cost. Its figure is the partial API-equivalent estimate (T-8): hypothetical, not a bill.',
+      gemini: 'Gemini turns run through Antigravity, which reports tokens but no cost or credits; they count as unpriced, never as zero.',
       ...(scope === 'project' || scope === 'company' ? { attribution: 'Project totals use each turn\'s ticket and that ticket\'s current project; moving a ticket moves its history. Turns with no ticket belong to no project.' } : {}),
       time: 'Turns are counted when they finish. Buckets are aligned to UTC.',
     },

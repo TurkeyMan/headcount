@@ -33,6 +33,8 @@ export function effectiveNetwork(o: { role: number | null | undefined; runtime: 
       ? { role, on: false, enforced: 'sandbox', label: 'Network off (role)' }
       : { role, on: true, enforced: 'sandbox', label: 'Network on' };
   }
+  // Gemini (agy over ACP): no sandbox. The harness refuses Antigravity's own tools by permission, which is not a network policy.
+  if (o.runtime === 'gemini') return { role, on: role !== false, enforced: 'none', label: 'Network not enforced on Gemini: Antigravity\'s own tools are refused; the role setting is not applied' };
   return role === false
     ? { role, on: false, enforced: 'web-tools', label: 'Web tools off (role); shell network not enforced on Claude' }
     : { role, on: true, enforced: 'web-tools', label: 'Network on' };

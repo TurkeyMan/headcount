@@ -1,6 +1,6 @@
 // Session host: runs agent sessions in Claude Code or Codex, gives each one the harness tools bound to
 // its identity, confines it to a home directory, and wakes it when notices arrive.
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
@@ -15,7 +15,9 @@ import type { Account, MigrationOutcome, Position, Session, Spend, Staff, Switch
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
 import { awarenessNoticeSql, batchedNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
-import { CodexServer, accountProcessEnv, refreshAccount, refreshAccounts } from './accounts.ts';
+import { CodexServer, accountProcessEnv, agyCommand, refreshAccount, refreshAccounts } from './accounts.ts';
+import { GEMINI_RUNTIME_LIMITS, runAcpTurn, spawnAgyAcp } from './gemini-runtime.ts';
+import type { AcpProcess, AcpTurnResult } from './gemini-runtime.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { enclosingCheckout, prepareSessionHome, workerEnv } from './home-bootstrap.ts';
@@ -62,13 +64,14 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
   if (session.ticket_id && !h.isReviewer(me.id) && (session.position_id ? h.position(session.position_id) : h.seatsOf(me.id)[0])?.kind === 'worker')
     out.push('You may commit and push your ticket branch and open or update its pull request (fixes, rebases) without asking: use `git push` and `gh pr create --draft`. Open it as a draft as soon as the branch is pushed; the host marks it ready when its review passes. Record the PR URL in the ticket result. Never push master.');
   if (session.runtime === 'codex' && !hasProviderEntry(h)) out.push(`## Shell access\n${codexSandboxNotice(sandbox ?? roleCodexSandbox(role?.codex_sandbox, codexSandbox()))}`);
+  if (session.runtime === 'gemini') out.push(`## Tools\n${GEMINI_RUNTIME_LIMITS}`);
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
   const roleWorkdirs = availableRoleWorkdirs(h.sessionRoleWorkdirs(session));
   if (roleWorkdirs.length) out.push(`## Role work directories\nThe operator assigned these additional directories to your session's role: ${JSON.stringify(roleWorkdirs)}. Runtime and tool permissions still apply.`);
   return out.join('\n\n');
 }
 
-export type WorkerBackends = { query?: typeof query; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer };
+export type WorkerBackends = { query?: typeof query; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer; gemini?: (env: NodeJS.ProcessEnv, cwd: string) => AcpProcess };
 export type HostOptions = {
   codexSandbox?: CodexSandbox;
   /** T-8: the operator's network ceiling for Codex (default: HARNESS_CODEX_NETWORK is not off). Roles can only remove network. */
@@ -99,6 +102,8 @@ export type Outcome = { error?: string; completedNormally?: true; totals?: Total
 
 /** A runtime's running totals for a whole session (T-41). Token fields are absent when the runtime gave none. */
 export type Totals = { cost: number; in?: number; out?: number; cache_read?: number; cache_write?: number };
+/** A reported token count, or null (unreported is not zero). */
+const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
 export const NO_SPEND: Spend = { cost_usd: null, tokens_in: null, tokens_out: null, cache_read: null, cache_write: null };
 
 /** Claude's running totals from a result message: total_cost_usd, and modelUsage summed over models (it covers subagents and compaction too). */
@@ -355,6 +360,12 @@ export class Host {
     // T-234 (C-741): never a silent substitute default. Logged once per host start.
     const disabledDefault = this.h.disabledDefaultAccountWarning();
     if (disabledDefault) this.opts.log(`[host] WARNING: ${disabledDefault}`);
+    if (this.opts.accountProbes && !hasProviderEntry(this.h)) {
+      let agy = false;
+      try { agyCommand(); agy = true; } catch { /* not installed: nothing to register */ }
+      const added = agy ? this.h.ensureAgyAccount() : null;
+      if (added) this.opts.log(`[host] registered this machine's Antigravity CLI sign-in as account ${added}`);
+    }
     this.warnHomesInCheckout();
     let clean = false;
     try { clean = JSON.parse(readFileSync(this.h.context.hostAlivePath, 'utf8')).clean === true; } catch { /* first or unclean start */ }
@@ -666,7 +677,7 @@ export class Host {
    */
   captureRecord(s: Session) {
     const nid = s.sdk_session_id;
-    if (!nid) return;
+    if (!nid || s.runtime === 'gemini') return;   // Antigravity keeps its own conversations; the record holds transcript lines only
     try {
       const { file } = this.records.captureSession(s, this.profileDir(s), this.codexPaths.get(nid));
       if (file) this.codexPaths.set(nid, file);
@@ -1110,6 +1121,7 @@ export class Host {
         h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs, wake: startWake }), sessionId);
         let result: EntryResult<Outcome>;
         if (aborted || !account || !s.runtime || !s.model) result = { kind: 'denied', reason: 'Stopped or unresolved execution tuple' };
+        else if (s.runtime === 'gemini') result = { kind: 'denied', reason: 'The coordinated provider contract has no Gemini runtime' };
         else result = await enterProviderTurn(h, {
           company: h.context.id, companyHome: h.context.home, request: `S-${s.id}:turn-${s.turns + 1}`,
           reason: 'turn', session: s.id, turn: s.turns + 1, account: account.id, runtime: s.runtime,
@@ -1141,7 +1153,7 @@ export class Host {
           return; // No turn ledger, count increment, acknowledgement or capacity release.
         }
         out = result.value; // Application result only; authority release is absent here.
-      } else out = aborted ? { error: 'aborted by host' } : await (s.runtime === 'codex' ? this.runCodex(turn) : this.runClaude(turn));
+      } else out = aborted ? { error: 'aborted by host' } : await (s.runtime === 'codex' ? this.runCodex(turn) : s.runtime === 'gemini' ? this.runGemini(turn) : this.runClaude(turn));
     } catch (e) {
       if (coordinated) {
         // Any failure after entering this boundary is uncertain, not a retry or acknowledgement.
@@ -1206,7 +1218,7 @@ export class Host {
     try {
       const cur = h.session(sessionId);
       let spend = NO_SPEND, mark: Totals | null = cur.usage_mark ? JSON.parse(cur.usage_mark) : null;
-      if (cur.runtime === 'codex') spend = out.spend ?? NO_SPEND;
+      if (cur.runtime === 'codex' || cur.runtime === 'gemini') spend = out.spend ?? NO_SPEND;
       else ({ spend, mark } = claudeTurnSpend(out.totals, mark, cur.cost_usd));
       cost = spend.cost_usd ?? 0;
       h.db.tx(() => {
@@ -1619,6 +1631,54 @@ export class Host {
     return { error, ...(answered && appServerExited ? { completedNormally: true as const } : {}), ...((transient || isTransientError(error)) ? { transient: true as const } : {}), spend: codexTurnSpend(usageFirst, usageLatest), cache: codexTurnCache(usageFirst, usageLatest, usageAt),
       unanswered: answered ? [] : accepted.map(x => x.asPrompt), unansweredConvs: answered ? [] : accepted.flatMap(x => x.convs),
       answeredConvs: answered ? accepted.flatMap(x => x.convs) : [], ...(limited ? { limited } : {}) };
+  }
+
+  /**
+   * A turn on Gemini, through the Antigravity CLI's ACP server (gemini-runtime.ts). agy holds the Google sign-in; the harness
+   * tools come from the same session-scoped MCP child Codex uses, whose credentials go only to that child. The ACP session ID is
+   * kept bound to this session's account and home: a session never resumes on another profile (applySwitch refuses it).
+   */
+  private async runGemini({ s, prompt, home, account, effort }: Turn): Promise<Outcome> {
+    const h = this.h, sessionId = s.id;
+    const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
+    const { env: accountEnvironment, error: envError } = accountProcessEnv(h, account);
+    if (envError) return { error: envError, retryable: false };
+    const env = workerEnv(accountEnvironment, home);
+    let proc: AcpProcess;
+    try { proc = (this.backends.gemini ?? spawnAgyAcp)(env, home); }
+    catch (e) { return { error: (e as Error).message, retryable: false }; }
+    const ctl = new AbortController();
+    let aborted = false;
+    this.running.set(sessionId, { abort: () => { aborted = true; ctl.abort(); setTimeout(() => proc.kill(), 1500).unref(); } });
+    let result: AcpTurnResult;
+    try {
+      result = await Promise.race([
+        runAcpTurn({ proc, cwd: home, prompt, resumeId: s.sdk_session_id, model: s.model, effort: effort ?? null, signal: ctl.signal,
+          systemPrompt: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox),
+          // A name no other configured server can share (stable per session, so agy's per-server cache does not grow per turn),
+          // and the exact tools the bridge serves this staff member: the only calls the turn approves (gemini-runtime bridgeCall).
+          mcp: { name: `harness_${createHash('sha256').update(token).digest('hex').slice(0, 12)}`, tools: toolsFor(h, s.staff_id).map(t => t.name), command: process.execPath, args: ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'],
+            env: Object.entries({ HARNESS_HOME: h.context.home, HARNESS_COMPANY: h.context.id, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token }).map(([name, value]) => ({ name, value })) },
+          onSession: (nid, how) => {
+            if (nid !== h.session(sessionId).sdk_session_id) h.db.run('UPDATE sessions SET sdk_session_id=? WHERE id=?', nid, sessionId);
+            if (how !== 'resume' && how !== 'load') try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'gemini', nid, model: s.model ?? null, account: account?.name ?? null, cwd: home }); } catch { /* bookkeeping */ }
+          },
+          onTranscript: line => this.transcript(sessionId, line) }),
+        proc.exited.then((): AcpTurnResult => ({ sessionId: null, error: `Antigravity exited unexpectedly: ${proc.stderr().replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').pop()?.slice(0, 300) ?? ''}` })),
+      ]);
+    } finally {
+      proc.kill();
+      await Promise.race([proc.exited, new Promise(r => setTimeout(r, 5000).unref())]);
+    }
+    if (aborted) return { error: 'aborted by host' };
+    const u = result.usage;
+    const spend: Spend = u ? { cost_usd: null, tokens_in: num(u.inputTokens), tokens_out: num(u.outputTokens), cache_read: num(u.cachedReadTokens), cache_write: num(u.cachedWriteTokens) } : NO_SPEND;
+    let error = result.error;
+    if (!error && result.stopReason !== 'end_turn') error = result.stopReason === 'cancelled' ? 'turn interrupted' : `Antigravity stopped the turn: ${result.stopReason}`;
+    if (result.authRequired) return { error: `Account ${account?.name ?? 'default'} is not signed in to Antigravity (run agy in its profile to sign in)`, retryable: false, spend };
+    const limited = error && isLimitError(error) ? { reason: error.slice(0, 160) } : undefined;
+    if (!error) this.usageSoon();
+    return { error, ...(!error ? { completedNormally: true as const } : {}), ...(isTransientError(error) ? { transient: true as const } : {}), spend, ...(limited ? { limited } : {}) };
   }
 
   /** Close a session for good: clean the home directory and retire temporary workers. */

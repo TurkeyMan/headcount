@@ -1,0 +1,275 @@
+// Gemini agent sessions through the Antigravity CLI's ACP server. Disposable fixtures only: the agent is an in-process fake
+// built with the same ACP library, so no agy binary, sign-in or network is used.
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { agent, methods } from '@agentclientprotocol/sdk';
+
+const dir = mkdtempSync(join(tmpdir(), 'harness-gemini-runtime-'));
+process.env.HARNESS_HOME = dir;
+delete process.env.HARNESS_COMPANY; delete process.env.HARNESS_SESSION; delete process.env.HARNESS_TOKEN; delete process.env.HARNESS_ACCOUNT;
+const { Harness } = await import('../src/harness.ts');
+const { noRuntimeReason } = await import('../src/providers.ts');
+const { DB } = await import('../src/db.ts');
+const { accountProcessEnv, parseAgyModels, parseAgyUsage } = await import('../src/accounts.ts');
+const { Host } = await import('../src/host.ts');
+const { modelConfig, GEMINI_RUNTIME_LIMITS } = await import('../src/gemini-runtime.ts');
+const { agyWindowCovers, selectWorker } = await import('../src/worker-selection.ts');
+const { effectiveNetwork } = await import('../src/network.ts');
+import type { WorkerBackends } from '../src/host.ts';
+
+// ── agy output parsing: catalogue and quota ──
+const MODELS = ['gemini-4-neon-high\tGemini 4 Neon (High)', 'gemini-4-neon-low\tGemini 4 Neon (Low)', 'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+  'claude-opus-5-5-high\tClaude Opus 5.5 (High)', 'Fetching available models...'].join('\n');
+const models = parseAgyModels(MODELS);
+assert.deepEqual(models.map(m => m.id), ['gemini-4-neon-high', 'gemini-4-neon-low', 'gemini-pro-orchestrator', 'claude-opus-5-5-high', 'gemini-4-neon', 'claude-opus-5-5']);
+assert.deepEqual(models.find(m => m.id === 'gemini-4-neon')!.effort_levels, ['low', 'high'], 'levels only where agy offered them');
+assert.equal(models.find(m => m.id === 'gemini-pro-orchestrator')!.effort_levels, undefined, 'no levels invented');
+const usageJson = (buckets: object[]) => JSON.stringify({ status: 'SUCCESS', command: { data: { groups: [
+  { name: 'Gemini Models', description: 'Models within this group: Gemini 4 Neon, Orchestrator (Carbon)', buckets },
+  { name: 'Claude and GPT models', description: 'Models within this group: Claude Opus 5.5', buckets: [{ id: '3p-weekly', window: 'weekly', remaining_fraction: 1 }] },
+] } } });
+const quota = parseAgyUsage(usageJson([
+  { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.25, reset_time: '2030-01-08T00:00:00Z' },
+  { id: 'gemini-weekly', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1.5 },
+  { id: 'odd', window: 'weekly', remaining_fraction: 'lots' },
+]));
+assert.equal(quota.windows[0].used_pct, 75); assert.equal(quota.windows[0].resets_at, '2030-01-08T00:00:00.000Z');
+assert.equal(quota.windows[0].key, 'gemini:gemini-weekly:weekly');
+assert.equal(quota.windows[1].key, 'gemini:gemini-weekly:5h', 'one bucket ID in two windows keeps two keys');
+assert.equal(quota.windows[1].used_pct, null, 'a fraction above 1 is unknown, not zero');
+assert.equal(quota.windows[1].resets_at, null, 'no reset time stays unknown');
+assert.equal(quota.windows[2].used_pct, null, 'a non-number fraction is unknown');
+assert.equal(quota.windows[3].resets_at, null);
+assert.match(parseAgyUsage('not json').error!, /unreadable/);
+console.log('PASS agy parsing: exact catalogue IDs, levels where offered, fractions validated, unknowns kept, window in key');
+
+// ── model selection inside an agy session ──
+const CONFIG: any = [{ id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }, { value: 'gemini-4-carbon' }, { value: 'claude-opus-5-5' }] },
+  { id: 'thought_level', category: 'thought_level', currentValue: 'high', options: [{ value: 'low' }, { value: 'high' }] }];
+assert.deepEqual(modelConfig(CONFIG, 'gemini-4-carbon', null).writes, [{ configId: 'model', value: 'gemini-4-carbon' }]);
+assert.deepEqual(modelConfig(CONFIG, 'gemini-4-carbon-low', null).writes, [{ configId: 'model', value: 'gemini-4-carbon' }, { configId: 'thought_level', value: 'low' }]);
+assert.deepEqual(modelConfig(CONFIG, 'gemini-4-neon', 'low').writes, [{ configId: 'thought_level', value: 'low' }]);
+assert.deepEqual(modelConfig(CONFIG, null, 'xhigh').writes, [], 'an effort the session lacks is not sent');
+assert.match(modelConfig(CONFIG, 'gemini-9', null).error!, /not offered/, 'never a silent fallback');
+console.log('PASS session model config: base or combined IDs, effort only where offered, unknown model refused');
+
+const h = new Harness(new DB(join(dir, 'test.db')));
+try {
+  h.ensureDefaultAccounts();
+  h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
+  h.definePosition({ slug: 'worker', title: 'Worker' });
+  h.hire({ handle: 'boss', kind: 'human', position: 'manager' });
+  const boss = h.staff('boss').id;
+
+  // ── accounts: agy sign-ins run agents, API keys list models only, no crossing, no implicit default ──
+  const profile = join(dir, 'profiles', 'gem-b');
+  const gem = h.defineAccount({ name: 'gem-b', provider: 'gemini', kind: 'default' });
+  const gemProfile = h.defineAccount({ name: 'gem-p', provider: 'gemini', kind: 'config_dir', value: profile });
+  const keyOnly = h.defineAccount({ name: 'gem-key', provider: 'gemini', value: 'GEMINI_KEY_FIXTURE' });
+  assert.equal(h.accountView(gem).runnable, true); assert.equal(h.accountView(keyOnly).runnable, false);
+  // A separate agy profile lists models and usage but runs nothing until two different sign-ins are shown isolated.
+  assert.equal(h.accountView(gemProfile).runnable, false);
+  assert.match(noRuntimeReason(gemProfile) ?? '', /separate Antigravity profiles .* not yet qualified/);
+  h.setAccountUsage(gemProfile.id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [{ id: 'gemini-4-neon-high' }] });
+  assert.equal(selectWorker(['gemini-4-neon-high', { account_id: gemProfile.id, model: 'gemini-4-neon-high' }], [h.account('gem-p')], new Map()).choice ?? null, null, 'a profile is never selected');
+  assert.throws(() => (h as any).target('gemini-4-neon-high', 'gem-p'), /cannot run agent sessions/);
+  assert.throws(() => h.defineAccount({ name: 'gem-p', kind: 'default' }), /register a new account/);
+  assert.throws(() => h.defineAccount({ name: 'gem-key', kind: 'config_dir' }), /register a new account/);
+  assert.throws(() => h.defineAccount({ name: 'gem-b', provider: 'claude' }), /register a new account/);
+  assert.equal(h.defaultAccount()?.provider, 'claude', 'a Gemini profile is never the implicit default');
+  process.env.GEMINI_API_KEY = 'fixture-env-key'; process.env.GOOGLE_APPLICATION_CREDENTIALS = 'fixture.json';
+  assert.match(accountProcessEnv(h, gemProfile).error ?? '', /cannot run agent sessions/, 'no worker environment for a profile');
+  const env = accountProcessEnv(h, gemProfile, true).env;
+  assert.equal(env.HOME, profile); assert.equal(env.USERPROFILE, profile);
+  assert.equal('GEMINI_API_KEY' in env, false, 'no API key switches agy away from its own sign-in');
+  assert.equal('GOOGLE_APPLICATION_CREDENTIALS' in env, false);
+  assert.notEqual(accountProcessEnv(h, gem).env.HOME, profile, 'the machine sign-in keeps the machine home');
+  assert.equal('GEMINI_API_KEY' in accountProcessEnv(h, gem).env, false);
+  delete process.env.GEMINI_API_KEY; delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  console.log('PASS accounts: the machine agy sign-in runs; separate profiles and API keys list only; no crossing, never the implicit default, Google keys withheld');
+
+  // ── catalogue is authoritative: a Claude ID on a Gemini account belongs to that account ──
+  const reading = (u: object) => ({ ok: true, checked_at: new Date().toISOString(), models, ...u });
+  h.setAccountUsage(gem.id, reading({ windows: quota.windows, quota_groups: quota.groups }));
+  assert.equal(h.offers(h.account('gem-b'), 'claude-opus-5-5-high'), true, 'the exact catalogue ID is offered');
+  assert.equal(h.offers(h.account('gem-b'), 'claude-sonnet-5-5'), false, 'a name it does not list is not');
+  h.hire({ handle: 'gw', kind: 'agent', position: 'worker' });
+  h.setStaff('gw', { account: 'gem-b', model: 'claude-opus-5-5-high' });
+  assert.equal(h.runtimeFor(h.staff('gw')).provider, 'gemini');
+  assert.equal(h.runtimeFor(h.staff('gw')).model, 'claude-opus-5-5-high', 'the account decides the route, not the name');
+  // Quota groups apply only where verified: Neon is in the Gemini group, the orchestrator by display name, an unknown ID nowhere.
+  const u = JSON.parse(h.account('gem-b').usage_json!);
+  assert.equal(agyWindowCovers(u, 'gemini:gemini-weekly:weekly', 'gemini-4-neon-high'), true);
+  assert.equal(agyWindowCovers(u, 'gemini:gemini-weekly:weekly', 'claude-opus-5-5-high'), false);
+  assert.equal(agyWindowCovers(u, 'gemini:nope:weekly', 'gemini-4-neon-high'), null, 'unmatched group: unknown');
+  h.setAccountUsage(gem.id, reading({ windows: [{ key: 'gemini:gemini-weekly:weekly', label: 'w', used_pct: 100, resets_at: '2030-01-08T00:00:00.000Z', duration_ms: 7 * 86400_000 },
+    { key: 'gemini:mystery:weekly', label: 'm', used_pct: 100, resets_at: '2030-01-08T00:00:00.000Z', duration_ms: 7 * 86400_000 }], quota_groups: quota.groups }));
+  const pick = (model: string) => selectWorker([{ account_id: gem.id, model }], [h.account('gem-b')], new Map());
+  assert.match(pick('gemini-4-neon-high').excluded[0]?.reason ?? '', /exhausted/, 'a verified exhausted group excludes its model');
+  assert.equal(pick('claude-opus-5-5-high').choice?.model, 'claude-opus-5-5-high', 'another group, and an unmatched one, never exclude');
+  // A model named without an account reaches agy only when it is a Gemini model; the pair above uses the whole catalogue.
+  assert.equal(selectWorker(['claude-opus-5-5-high'], [h.account('gem-b')], new Map()).choice ?? null, null, "a Claude name alone never lands on agy");
+  h.setAccountUsage(gem.id, reading({ windows: quota.windows, quota_groups: quota.groups }));
+  assert.equal(selectWorker(['gemini-4-neon-high'], [h.account('gem-b')], new Map()).choice?.account.id, gem.id, 'a Gemini name alone does');
+  // An agy catalogue listing a Claude ID never makes it ambiguous for a named Claude or Codex account.
+  h.setAccountUsage(h.account('claude').id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [{ id: 'claude-opus-5-5-high' }] });
+  assert.throws(() => (h as any).target('claude-opus-5-5-high', 'codex'), /is not a codex model/);
+  assert.equal((h as any).target('claude-opus-5-5-high', 'claude').provider, 'claude');
+  assert.equal((h as any).target('claude-opus-5-5-high', 'gem-b').provider, 'gemini');
+  assert.throws(() => (h as any).target('unreported-model', 'gem-b'), /not a model gem-b offers/);
+  console.log('PASS catalogue routing and quota groups: exact IDs, verified group mapping only, Claude names alone stay off agy');
+
+  // ── an installed agy registers its own sign-in once, like Claude and Codex, and never as the default account ──
+  const fresh = new Harness(new DB(':memory:'));
+  fresh.ensureAgyAccount(); fresh.ensureAgyAccount();
+  const seeded = fresh.db.all<{ name: string; kind: string }>(`SELECT name, kind FROM accounts WHERE provider='gemini'`);
+  assert.deepEqual(seeded.map(r => ({ ...r })), [{ name: 'gemini', kind: 'default' }]);
+  assert.equal(fresh.accountView(fresh.account('gemini')).runnable, true);
+  assert.equal(fresh.defaultAccount()?.provider, 'claude');
+  assert.equal(h.ensureAgyAccount(), null);
+  assert.equal(h.db.all(`SELECT 1 FROM accounts WHERE provider='gemini' AND kind='default'`).length, 1, 'an existing agy sign-in account is kept, none added');
+  // Upgrade: an API-key account already named "gemini" stays as it is; Host.start registers the sign-in under a free name, once.
+  const upgraded = new Harness(new DB(join(dir, 'upgrade.db')));
+  const keyAcct = upgraded.defineAccount({ name: 'gemini', provider: 'gemini', value: 'GEMINI_KEY_UPGRADE' });
+  process.env.HARNESS_AGY_BIN = process.execPath;   // "installed" for the lookup; nothing runs it here
+  const logs: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const starter = new Host(upgraded, { log: line => logs.push(line), accountProbes: true });
+    (starter as any).usageDue = Infinity; (starter as any).clockDue = Infinity;
+    try { starter.start(); } finally { await starter.stop(0); }
+  }
+  delete process.env.HARNESS_AGY_BIN;
+  const after = upgraded.db.all<{ name: string; kind: string; value: string }>(`SELECT name, kind, value FROM accounts WHERE provider='gemini' ORDER BY id`).map(r => ({ ...r }));
+  assert.deepEqual(after, [{ name: 'gemini', kind: 'api_key_env', value: 'GEMINI_KEY_UPGRADE' }, { name: 'agy', kind: 'default', value: '' }]);
+  assert.equal(upgraded.account('gemini').id, keyAcct.id);
+  assert.equal(logs.filter(l => /registered this machine's Antigravity CLI sign-in as account agy/.test(l)).length, 1, 'registered once across restarts');
+  console.log('PASS agy sign-in registered once when installed, under a free name beside an existing "gemini" account, never the implicit default');
+
+  // ── turns through a fake ACP agent ──
+  type Seen = { method: string; params: any };
+  const seen: Seen[] = [];
+  let script: (ctx: any, sessionId: string) => Promise<any> = async () => ({ stopReason: 'end_turn' });
+  let exitNow: (() => void) | undefined;
+  let appendCap = true;
+  const fakeAgent = () => {
+    let n = 0;
+    return agent({ name: 'fake-agy' })
+      .onRequest(methods.agent.initialize, ({ params }) => { seen.push({ method: 'initialize', params }); return { protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} }, ...(appendCap ? { _meta: { antigravity: { systemPrompt: { append: true } } } } : {}) }, authMethods: [] }; })
+      .onRequest(methods.agent.session.new, ({ params }) => { seen.push({ method: 'session/new', params }); return { sessionId: `acp-${++n}`, configOptions: CONFIG }; })
+      .onRequest(methods.agent.session.resume, ({ params }) => { seen.push({ method: 'session/resume', params }); return { configOptions: CONFIG }; })
+      .onRequest(methods.agent.session.setConfigOption, ({ params }) => { seen.push({ method: 'set_config', params }); return { configOptions: CONFIG }; })
+      .onNotification(methods.agent.session.cancel, ({ params }) => { seen.push({ method: 'cancel', params }); })
+      .onRequest(methods.agent.session.prompt, async ctx => { seen.push({ method: 'session/prompt', params: ctx.params }); return script(ctx.client, ctx.params.sessionId); });
+  };
+  const envs: NodeJS.ProcessEnv[] = [];
+  const backends: WorkerBackends = { gemini: (e) => {
+    envs.push(e);
+    let exit!: () => void;
+    const exited = new Promise<void>(r => { exit = r; });
+    exitNow = exit;
+    return { target: fakeAgent(), kill: () => exit(), exited, stderr: () => 'fatal: fixture crash' };
+  } };
+  const host = new Host(h, { backends, log: () => {} });
+  const turn = async (prompt: string) => {
+    const id = h.queuePrompt(h.staff('gw').id, prompt, { position: 'worker' });
+    const s = h.session(id);
+    if (!s.home_dir) { const home = join(dir, `home-${id}`); mkdirSync(home, { recursive: true }); h.db.run('UPDATE sessions SET home_dir=? WHERE id=?', home, id); }
+    h.db.run(`UPDATE sessions SET runtime='gemini', account_id=?, model=?, token=COALESCE(token,'fixture-token') WHERE id=?`, gem.id, 'gemini-4-neon-low', id);
+    await host.runTurn(id);
+    return h.session(id);
+  };
+  // The shapes agy 1.5.30 sends (observed): MCP calls as its call_mcp_tool tool routed by ServerName; native tools by their own name.
+  const permission = async (client: any, sessionId: string, rawInput: object, title: string, name = 'call_mcp_tool') => client.request(methods.client.session.requestPermission, {
+    sessionId, toolCall: { toolCallId: title, title, name, kind: 'execute', status: 'pending', rawInput },
+    options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] });
+  const decisions: any[] = [];
+  script = async (client, sid) => {
+    const bridge = seen.find(x => x.method === 'session/new')!.params.mcpServers[0].name;
+    decisions.push(await permission(client, sid, { ServerName: bridge, ToolName: 'inbox', Arguments: {} }, 'MCP Tool inbox'));
+    decisions.push(await permission(client, sid, { CommandLine: 'rm -rf /' }, 'Run command', 'run_command'));
+    decisions.push(await permission(client, sid, { CommandLine: 'rm -rf /', ServerName: bridge, ToolName: 'inbox' }, 'Native tool posing as the bridge', 'run_command'));
+    decisions.push(await permission(client, sid, { ServerName: 'evil', ToolName: 'inbox' }, 'MCP Tool other server'));
+    decisions.push(await permission(client, sid, { ServerName: 'harness', ToolName: 'inbox' }, 'MCP Tool on a user server named harness'));
+    decisions.push(await permission(client, sid, { ServerName: bridge, ToolName: 'nonexistent_tool' }, 'MCP Tool unknown'));
+    decisions.push(await permission(client, 'acp-other', { ServerName: bridge, ToolName: 'inbox' }, 'MCP Tool wrong session'));
+    await client.notify(methods.client.session.update, { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } } });
+    return { stopReason: 'end_turn', usage: { inputTokens: 1200, outputTokens: 80, cachedReadTokens: 900, cachedWriteTokens: 0, thoughtTokens: 30, totalTokens: 2180 } };
+  };
+  const first = await turn('First task');
+  assert.equal(first.error, null, String(first.error));
+  assert.equal(first.sdk_session_id, 'acp-1', 'the ACP session is kept for resume');
+  const init = seen.find(x => x.method === 'initialize')!.params;
+  assert.deepEqual(init.clientCapabilities.fs, { readTextFile: false, writeTextFile: false }, 'no host file capability');
+  assert.equal(init.clientCapabilities.terminal, false, 'no host terminal capability');
+  const opened = seen.find(x => x.method === 'session/new')!.params;
+  assert.equal(opened.mcpServers.length, 1); assert.match(opened.mcpServers[0].name, /^harness_[0-9a-f]{12}$/, 'an unguessable per-session bridge name');
+  const mcpEnv = Object.fromEntries(opened.mcpServers[0].env.map((e: any) => [e.name, e.value]));
+  assert.equal(mcpEnv.HARNESS_SESSION, String(first.id)); assert.equal(mcpEnv.HARNESS_TOKEN, 'fixture-token');
+  assert.match(opened._meta.antigravity.systemPrompt.append, /Antigravity's own shell/, 'guidance and the enforced limits reach agy');
+  assert.equal(Object.keys(envs[0]).some(k => /^HARNESS_/.test(k)), false, 'agy itself gets no harness credentials');
+  assert.deepEqual(seen.filter(x => x.method === 'set_config').map(x => x.params.value), ['low'], 'the pinned level is selected; the model is already current');
+  assert.deepEqual(decisions.map(d => d.outcome.optionId ?? d.outcome.outcome), ['allow', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny'], 'only known tools on this session\'s bridge are allowed');
+  const row = h.db.get<any>('SELECT * FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', first.id);
+  assert.deepEqual([row.tokens_in, row.tokens_out, row.cache_read, row.cache_write, row.cost_usd], [1200, 80, 900, 0, null], 'reported tokens recorded once; cost unreported, not zero');
+  assert.equal(h.db.all('SELECT 1 FROM ledger WHERE session_id=?', first.id).length, 1, 'one ledger row for one turn');
+  console.log('PASS turn: harness MCP only, default-deny permissions, no fs/terminal, model pinned, tokens recorded once');
+
+  // Resume on the same profile.
+  seen.length = 0;
+  script = async () => ({ stopReason: 'end_turn' });
+  h.queuePrompt(h.staff('gw').id, 'Second task', { position: 'worker' });
+  await host.runTurn(first.id);
+  assert.equal(seen.filter(x => x.method === 'session/resume').length, 1, 'resumed, not a new session');
+  assert.equal(seen.find(x => x.method === 'session/resume')!.params.sessionId, 'acp-1');
+  assert.equal(seen.some(x => x.method === 'session/new'), false);
+  console.log('PASS resume: same profile continues its ACP session');
+
+  // In-place moves across runtime or profile are refused at request time, with a handover hint.
+  const gem2 = h.defineAccount({ name: 'gem-c', provider: 'gemini', kind: 'default' });
+  h.setAccountUsage(gem2.id, reading({ windows: [] }));
+  assert.throws(() => h.requestSwitch(boss, `S-${first.id}`, { account: 'claude', model: 'claude-opus-5-5' }), /session_handover/);
+  assert.throws(() => h.requestSwitch(boss, `S-${first.id}`, { account: 'gem-c', model: 'gemini-4-neon' }), /session_handover/);
+  assert.match(h.requestSwitch(boss, `S-${first.id}`, { account: 'gem-b', model: 'gemini-4-neon' }), /switches to/, 'a model change on the same profile is fine');
+  assert.ok(h.requestHandover(boss, `S-${first.id}`, { account: 'claude', model: 'claude-opus-5-5' }), 'handover to another runtime is allowed');
+  console.log('PASS swaps: cross-runtime and cross-profile refused in place with a handover hint; same-profile switch allowed');
+
+  // Abort mid-prompt: the agent is told to cancel, the outcome is the host's.
+  script = async (_client, sid) => { await new Promise(r => setTimeout(r, 300)); return { stopReason: seen.some(x => x.method === 'cancel' && x.params.sessionId === sid) ? 'cancelled' : 'end_turn' }; };
+  seen.length = 0;
+  const rowsBefore = h.db.all('SELECT 1 FROM ledger').length;
+  const running = turn('Abortable task');
+  for (let i = 0; i < 50 && !seen.some(x => x.method === 'session/prompt'); i++) await new Promise(r => setTimeout(r, 10));
+  for (const live of (host as any).running.values()) live.abort();
+  const aborted = await running;
+  assert.ok(seen.some(x => x.method === 'cancel'), 'session/cancel sent');
+  assert.ok(h.db.all('SELECT 1 FROM ledger').length - rowsBefore <= 1, 'never two ledger rows for one turn');
+  assert.ok(aborted.id);
+  console.log('PASS abort: cancel reaches the agent; one outcome');
+
+  // The agent process dies mid-turn.
+  script = async () => { exitNow!(); return new Promise(() => {}); };
+  const crashed = await turn('Crash task');
+  assert.match(crashed.error ?? '', /Antigravity exited unexpectedly: fatal: fixture crash/);
+  assert.match(crashed.prompt ?? '', /ended with an error in the runtime/, 'the agent is told on its next turn');
+  console.log('PASS child exit: reported, not hung');
+
+  // An agy that cannot take the harness guidance runs no prompt at all.
+  appendCap = false; seen.length = 0;
+  script = async () => { throw new Error('no prompt may run without guidance'); };
+  const unguided = await turn('Unguided task');
+  assert.match(unguided.error ?? '', /does not accept harness guidance/);
+  assert.deepEqual(seen.map(x => x.method), ['initialize'], 'no session opened and no prompt sent');
+  appendCap = true;
+  console.log('PASS guidance: a turn fails before any session or prompt when the system-prompt append is not offered');
+
+  // Effective limits are stated, not implied.
+  assert.match(effectiveNetwork({ role: 0, runtime: 'gemini', codexSandbox: 'confined', codexNetworkEnv: true }).label, /not enforced/);
+  assert.match(GEMINI_RUNTIME_LIMITS, /refuses them/);
+  console.log('PASS diagnostics: Gemini network and tool limits are stated as not enforced');
+} finally {
+  try { (h.db as any).raw?.close?.(); } catch { /* closing */ }
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may hold files briefly */ }
+}
