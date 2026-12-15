@@ -165,6 +165,7 @@ for (const runtime of ['claude', 'codex'] as const) {
     const content = sent.value.message.content;
     assert.match(options.systemPrompt.append, /Company launch marker/, 'standing guidance is in the system prompt (D-106)');
     assert.match(options.systemPrompt.append, /When opening human collaboration.*supply a stable `collaboration_id`/, 'Claude receives the explicit alert opt-in route');
+    assert.match(options.systemPrompt.append, /keep its process handle or object, PID, creation time and fixture identity.*terminate only that retained process.*Never stop processes by name.*leave the process running and report.*Do not force, elevate or switch/, 'Claude receives the owned-process cleanup rule');
     assert.doesNotMatch(content, /Company launch marker/, 'and not pasted into the user message');
     assert.match(content, calls ? /next turn$/ : /Literal note$/);
     calls++;
@@ -188,6 +189,7 @@ for (const runtime of ['claude', 'codex'] as const) {
     assert.doesNotMatch(launch.input, /Company launch marker/);
     assert.match(launch.developer, /Company launch marker/, 'standing guidance is in developerInstructions (D-106)');
     assert.match(launch.developer, /When opening human collaboration.*supply a stable `collaboration_id`/, 'Codex receives the explicit alert opt-in route');
+    assert.match(launch.developer, /keep its process handle or object, PID, creation time and fixture identity.*terminate only that retained process.*Never stop processes by name.*leave the process running and report.*Do not force, elevate or switch/, 'Codex receives the owned-process cleanup rule');
     assert.ok(launch.argv.includes('project_doc_max_bytes=0'), 'native AGENTS.md loading is off so the guidance is not doubled');
   }
   f.h.queuePrompt(worker.id, 'next turn');
