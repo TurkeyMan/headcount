@@ -307,6 +307,9 @@ CREATE TABLE IF NOT EXISTS usage_resets (
 );
 CREATE INDEX IF NOT EXISTS usage_resets_window ON usage_resets(account_id,window_key,id);
 CREATE INDEX IF NOT EXISTS ledger_account_time ON ledger(account_id,at);
+-- T-304: burn views filter company and worker windows on raw at (C-875).
+CREATE INDEX IF NOT EXISTS ledger_at ON ledger(at);
+CREATE INDEX IF NOT EXISTS ledger_staff_time ON ledger(staff_id,at);
 -- ── retained session output ──
 CREATE TABLE IF NOT EXISTS vault (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', rel_path TEXT NOT NULL,

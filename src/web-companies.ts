@@ -191,7 +191,7 @@ export const SECONDARY_ROUTES: Readonly<Record<string, ActionClass>> = Object.fr
   'GET /api/conversations': 'read', 'GET /api/conversation/:id': 'read', 'GET /api/positions': 'read',
   'POST /api/positions/:slug/workdirs': 'record', 'GET /api/graveyard': 'read', 'GET /api/stoppages': 'read',
   'GET /api/ticket/:id': 'read', 'GET /api/tickets/:id/reviews/:round/report': 'read', 'GET /api/tickets': 'read',
-  'GET /api/accounts': 'read', 'GET /api/usage-history': 'read', 'GET /api/accounts/:name/history': 'read',
+  'GET /api/accounts': 'read', 'GET /api/usage-history': 'read', 'GET /api/accounts/:name/history': 'read', 'GET /api/burn': 'read',
   'GET /api/command-result/:id/:file': 'read', 'GET /api/attachment/:id': 'read', 'GET /api/inbox': 'read',
   'POST /api/inbox/read': 'record', 'POST /api/tool/:name': 'record',
   // Not listed, so refused: POST /api/accounts/refresh (provider probe).
