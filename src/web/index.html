@@ -3384,6 +3384,9 @@ async function viewRoles(slug, sub) {
     // T-8: null inherits the default (on); the operator's HARNESS_CODEX_NETWORK=off still wins
     network: el('select', { 'aria-label': 'Network access', disabled: !networkApplies }, [['', 'On (default)'], ['on', 'On (set for this role)'], ['off', 'Off']].map(([k, label]) =>
       el('option', { value: k, selected: (p.network == null ? '' : p.network ? 'on' : 'off') === k }, label))),
+    // Off keeps today's behaviour: queued work waits for its exhausted account. Not applied by a coordinated provider either.
+    migration: el('select', { 'aria-label': 'When an account runs out', disabled: !networkApplies }, [['off', 'Wait for the account (default)'], ['swap', 'Move the session to another account, keeping its history'], ['handover', 'Hand over to a fresh session on another account']].map(([k, label]) =>
+      el('option', { value: k, selected: (p.exhaustion_migration || 'off') === k }, label))),
     // T-2: a complete project stays listed only while the role is still bound to it
     // A failed project read keeps the current binding on screen and read-only, so a save cannot clear it by accident.
     project: el('select', { disabled: !projectChoices, title: projectChoices ? '' : 'Projects could not be loaded; the current binding is kept.' },
@@ -3393,6 +3396,7 @@ async function viewRoles(slug, sub) {
         .map(x => el('option', { value: x.slug, selected: x.slug === p.project?.slug }, x.name))),
   };
   let networkLoaded = f.network.value;   // the stored value as far as this editor knows; moves on each successful save
+  let migrationLoaded = isNew ? 'off' : p.exhaustion_migration === undefined ? null : f.migration.value;   // null: the read did not include it, so never send it
   if (rt) f.kind.disabled = true;
   const runtime = ordinaryRuntime ? roleRuntimeEditor(p, ordinaryRuntime[0].accounts, ordinaryRuntime[1].recentPairs) : null;
   const runtimeElement = rt ? el('div', {}, el('div', { class: 'grid2' }, field('Account', rt.account), field('Model', rt.model)), rt.says) : runtime.element;
@@ -3412,14 +3416,18 @@ async function viewRoles(slug, sub) {
     el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
     field(networkApplies ? 'Network access for agents in this role (Codex: shell sandbox; Claude: web tools only, shell not enforced on Windows). Applies from the next turn.'
       : 'Network access for agents in this role. Not applied: this company runs turns through a coordinated provider, which does not take the role network setting.', f.network),
+    field(networkApplies ? 'When an agent\'s account runs out of quota. Agents with their own account, or a pinned account and model, always wait, and so does work with no eligible account left.'
+      : 'When an account runs out of quota. Not applied: this company runs turns through a coordinated provider, which keeps its own account handling.', f.migration),
     el('div', { class: 'actions' }, roleAct(isNew ? 'Create role' : 'Save', async () => {
       if (!isCurrent()) throw Error('Obsolete company action');
       if (rt?.valid === false) throw Error('Role runtime selection unavailable');
       const kind = f.kind.value, rebound = projectChanged(), settings = rt ? { account: rt.account.value, model: rt.modelValue } : runtime.settings();
       // sent only when changed, so a save never resets a setting the page could not load
       const network = f.network.value === networkLoaded ? {} : { network: f.network.value === '' ? null : f.network.value === 'on' };
-      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, ...settings, can_manage: f.can_manage.checked, expertise: list(f.expertise.value), ...network, ...(rebound ? { project: f.project.value } : {}) });
+      const migration = migrationLoaded === null || f.migration.value === migrationLoaded ? {} : { exhaustion_migration: f.migration.value };
+      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, ...settings, can_manage: f.can_manage.checked, expertise: list(f.expertise.value), ...network, ...migration, ...(rebound ? { project: f.project.value } : {}) });
       networkLoaded = f.network.value;
+      if (migrationLoaded !== null) migrationLoaded = f.migration.value;
       if (!isCurrent()) return 'Saved';
       if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
       else {
