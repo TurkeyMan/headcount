@@ -24,6 +24,8 @@ import { recordsFor } from './records.ts';
 import { nativeSegments, nativeTranscriptTargets, removeNativeTargets, removeTreeWithin } from './worker-delete.ts';
 import type { RecordLine } from './records.ts';
 import type { NativeTarget } from './worker-delete.ts';
+import { mergeWake, idleGapSeconds, estimateWarmth, NO_TURN_CACHE } from './cache-warmth.ts';
+import type { WakeCause, TurnCache, Warmth, WarmthRow } from './cache-warmth.ts';
 
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
@@ -57,7 +59,7 @@ export type Session = {
   private_broadcast: number;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
-  usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
+  usage_mark: string | null; prompt_convs: string; prompt_wake?: string; pause_now: number; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
   effort?: string | null;
   first_prompt_state?: 0 | 1 | 2;
   role_workdir_ids?: string;
@@ -2760,23 +2762,25 @@ export class Harness {
 
   /** Queue a prompt for an agent: continues their live session if there is one, else starts a new one. */
   /** conversations: those whose notices are in this prompt, so the turn that answers it is charged to them (T-41). */
-  queuePrompt(staffId: number, prompt: string, opts: { ticket_id?: number; position?: string; conversations?: number[]; effort?: string | null } = {}): number {
+  /** wake (T-281): why, merged into the pending prompt's causes and recorded on the ledger row of the turn that answers it. */
+  queuePrompt(staffId: number, prompt: string, opts: { ticket_id?: number; position?: string; conversations?: number[]; effort?: string | null; wake?: WakeCause[] } = {}): number {
     return this.db.tx(() => {
       const s = this.staff(staffId);
       if (s.kind !== 'agent') fail(`@${s.handle} is a human; message them in a conversation instead.`);
       if (s.status === 'retired') fail(`@${s.handle} is retired and cannot queue a session.`);
       const live = this.activeSession(staffId);
+      const wake: WakeCause[] = opts.wake?.length ? opts.wake : ['other'];
       if (live) {
         // a running session keeps running: the prompt waits on it and is delivered as its next turn
         const convs = [...new Set([...JSON.parse(live.prompt_convs || '[]') as number[], ...(opts.conversations ?? [])])];
-        this.db.run(`UPDATE sessions SET status=CASE WHEN status='running' THEN 'running' ELSE 'queued' END, prompt=?, prompt_convs=?, updated_at=? WHERE id=?`,
-          live.prompt ? `${live.prompt}\n\n${prompt}` : prompt, JSON.stringify(convs), now(), live.id);
+        this.db.run(`UPDATE sessions SET status=CASE WHEN status='running' THEN 'running' ELSE 'queued' END, prompt=?, prompt_convs=?, prompt_wake=?, updated_at=? WHERE id=?`,
+          live.prompt ? `${live.prompt}\n\n${prompt}` : prompt, JSON.stringify(convs), mergeWake(live.prompt ? live.prompt_wake : null, wake), now(), live.id);
         return live.id;
       }
       const pos = opts.position ? this.position(opts.position) : this.seatsOf(staffId)[0];
       const selection = this.selectForNewSession(s, pos);
-      const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-        staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), opts.ticket_id ?? null,
+      const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,prompt_wake,ticket_id,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+        staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), mergeWake(['start'], opts.wake ?? []), opts.ticket_id ?? null,
         this.snapshotRoleWorkdirs(pos?.id ?? null), now(), now());
       // T-222: a session was queued, so any earlier start failure no longer applies (rolls back with the caller's transaction).
       if (s.start_error !== null) this.db.run('UPDATE staff SET start_error=NULL, start_error_at=NULL WHERE id=?', staffId);
@@ -2984,7 +2988,7 @@ export class Harness {
     const st = this.switchState(s);
     st.handover = { model: t.model, account_id: t.account_id, effort: opts.effort ?? null, by, note: opts.note };
     this.setSwitchState(s.id, st);
-    if (who.id !== by) this.queuePrompt(who.id, `[Handover requested by @${me.handle}] Hand your work over to a fresh session of yourself on ${t.described}. ${opts.note ? `Note: ${opts.note}\n` : ''}${HANDOVER_ASK}`);
+    if (who.id !== by) this.queuePrompt(who.id, `[Handover requested by @${me.handle}] Hand your work over to a fresh session of yourself on ${t.described}. ${opts.note ? `Note: ${opts.note}\n` : ''}${HANDOVER_ASK}`, { wake: ['handover'] });
     this.emit({ type: 'session.handover_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
       summary: `@${me.handle} asked @${who.handle} (S-${s.id}) to hand over to ${t.described}` });
     return who.id === by ? `Write your brief and call handover_give. ${HANDOVER_ASK}` : `Asked @${who.handle} to hand over S-${s.id} to ${t.described}. A new session starts when they give their brief.`;
@@ -3039,11 +3043,11 @@ export class Harness {
       // A fresh native session inherits the source's fixed execution settings, not today's staff/role defaults.
       // An already prepared first prompt still waiting in the source queue travels as literal text.
       const carriedFirstPrompt = s.status !== 'running' && s.first_prompt_state === 1 && !!s.prompt;
-      const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,ticket_id,home_dir,switch_json,runtime,model,account_id,effort,first_prompt_state,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, ho ? ho.effort ?? null : reselected ? null : s.effort ?? null, carriedFirstPrompt ? 1 : 0,
+      const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,prompt_wake,ticket_id,home_dir,switch_json,runtime,model,account_id,effort,first_prompt_state,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', mergeWake(['start', 'handover'], s.prompt ? s.prompt_wake : null), s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, ho ? ho.effort ?? null : reselected ? null : s.effort ?? null, carriedFirstPrompt ? 1 : 0,
         this.snapshotRoleWorkdirs(s.position_id), now(), now());
       if (reselected?.choice) this.emitSelected(to, me.id, reselected);
-      this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
+      this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', prompt_wake='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
       // a session that is not mid-turn has no turn end to close it: close it now
       if (s.status !== 'running') this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
       this.setSwitchState(s.id, { ...st, handover: undefined, pending: undefined, to_session: to });
@@ -3124,7 +3128,7 @@ export class Harness {
       if (blocker) fail(blocker);
       const text = note?.trim() ? note.trim().slice(0, 2000) : undefined;
       this.setSwitchState(s.id, { ...st, live_handover: { to: target.id, by, at: now(), ...(text ? { note: text } : {}) } });
-      this.queuePrompt(source.id, `[Handover requested by @${me.handle}] Hand all your work over to @${target.handle} (${target.name}). ${text ? `Note: ${text}\n` : ''}${LIVE_HANDOVER_ASK}`);
+      this.queuePrompt(source.id, `[Handover requested by @${me.handle}] Hand all your work over to @${target.handle} (${target.name}). ${text ? `Note: ${text}\n` : ''}${LIVE_HANDOVER_ASK}`, { wake: ['handover'] });
       this.emit({ type: 'session.live_handover_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(source).map(m => m.id).filter(id => id !== by),
         summary: `@${me.handle} asked @${source.handle} (S-${s.id}) to hand their work over to @${target.handle}` });
       return `Asked @${source.handle} to write a brief for @${target.handle}. Their tickets and review checks move, and S-${s.id} closes, once @${target.handle} has received it.`;
@@ -3236,7 +3240,7 @@ export class Harness {
     }
     this.db.run('UPDATE notices SET delivered_at=?, read_at=COALESCE(read_at,?), broadcast_pending=0 WHERE staff_id=? AND delivered_at IS NULL', at, at, source.id);
 
-    this.db.run(`UPDATE sessions SET keep_home=1, prompt=NULL, prompt_convs='[]', updated_at=? WHERE id=?`, at, s.id);
+    this.db.run(`UPDATE sessions SET keep_home=1, prompt=NULL, prompt_convs='[]', prompt_wake='[]', updated_at=? WHERE id=?`, at, s.id);
     this.setSwitchState(s.id, { ...st, live_handover: { ...lh, completed_at: at } });
     this.closeSession(s.id, `Handed over to @${target.handle} (S-${receiving.id}).`, lh.by);
     this.retire(source.id);
@@ -3263,10 +3267,28 @@ export class Harness {
   // ───────────────────────────── spend (T-41) ─────────────────────────────
 
   /** Host side: one ledger row for a finished turn. The session's ticket at this moment is the one charged. */
-  recordTurn(s: Session, spend: Spend, conversations: number[]) {
-    this.db.insert(`INSERT INTO ledger (session_id,staff_id,ticket_id,conversation_ids,runtime,model,account_id,cost_usd,tokens_in,tokens_out,cache_read,cache_write,at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, s.id, s.staff_id, s.ticket_id, JSON.stringify([...new Set(conversations)]), s.runtime ?? 'claude', s.model, s.account_id,
-      spend.cost_usd, spend.tokens_in, spend.tokens_out, spend.cache_read, spend.cache_write, now());
+  /** T-281: `turn` adds the cache telemetry: when it started, why, and what its model calls said about the cache. */
+  recordTurn(s: Session, spend: Spend, conversations: number[], turn?: { started_at: string; wake: WakeCause[]; cache?: TurnCache }) {
+    const c = turn?.cache ?? NO_TURN_CACHE;
+    const previous = turn ? this.db.get<{ at: string }>('SELECT at FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', s.id) : undefined;
+    this.db.insert(`INSERT INTO ledger (session_id,staff_id,ticket_id,conversation_ids,runtime,model,account_id,cost_usd,tokens_in,tokens_out,cache_read,cache_write,at,
+        started_at,idle_gap_s,wake,cache_write_5m,cache_write_1h,first_cache_read,first_cache_write,context_tokens,last_call_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, s.id, s.staff_id, s.ticket_id, JSON.stringify([...new Set(conversations)]), s.runtime ?? 'claude', s.model, s.account_id,
+      spend.cost_usd, spend.tokens_in, spend.tokens_out, spend.cache_read, spend.cache_write, now(),
+      turn?.started_at ?? null, turn ? idleGapSeconds(previous?.at, turn.started_at) : null, turn ? mergeWake(turn.wake) : null,
+      c.cache_write_5m, c.cache_write_1h, c.first_cache_read, c.first_cache_write, c.context_tokens, c.last_call_at);
+  }
+
+  /**
+   * T-281: an estimate of whether a session's prompt cache is still warm, from its ledger (no provider can be asked). Claude:
+   * last model call + the TTL its cache writes used; Codex: "likely warm" briefly after a turn that read cache. null = no turns yet.
+   */
+  cacheWarmth(sessionId: number, nowMs = Date.now()): Warmth | null {
+    const s = this.session(sessionId);
+    const rows = this.db.all<WarmthRow>(`SELECT runtime, at, started_at, last_call_at, tokens_in, tokens_out, cache_read, cache_write, cache_write_5m, cache_write_1h, context_tokens
+      FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 20`, sessionId);
+    const account = s.account_id ? this.db.get<{ kind: string }>('SELECT kind FROM accounts WHERE id=?', s.account_id) : undefined;
+    return estimateWarmth(rows, account?.kind ?? null, nowMs);
   }
 
   /**
@@ -3479,7 +3501,7 @@ export class Harness {
           event, t.id, round, by, reviewer.id, item.id, source.id, source.json, now(), JSON.stringify(criteria));
         // T-247: a new round on a PR link puts the PR back to draft (the host skips one already in draft).
         if (heads?.length) this.queuePrActions(t.id, event, 'draft', heads.map(h => h.pr), by);
-        if (!live) this.queuePrompt(reviewer.id, ask, { ticket_id: t.id, position: REVIEW_POOL });
+        if (!live) this.queuePrompt(reviewer.id, ask, { ticket_id: t.id, position: REVIEW_POOL, wake: ['review'] });
         this.logTicket(t.id, by, 'note', `Review round ${round} → @${reviewer.handle} (${how}); check #${item.id}; structured source ${source.id}`);
         return `Review round ${round} of T-${t.id} → @${reviewer.handle} (${how}). Source ${source.id}; use review_get for packet/report. One result notice will return to @${me.handle}.`;
       }
@@ -3504,7 +3526,7 @@ export class Harness {
           'task.reviewnote': note?.trim() ? `\n\n${note.trim()}` : '', 'task.reviewer': reviewer.handle,
           'task.revisioncue': round > 1 ? ' and what changed since your last round' : '', 'task.check': String(item.id),
         }) : `${earlier}You have been asked to review T-${t.id} (C-${convId}).\n\n${ask}`;
-        this.queuePrompt(reviewer.id, queued, { ticket_id: t.id, position: REVIEW_POOL, conversations: [convId] });
+        this.queuePrompt(reviewer.id, queued, { ticket_id: t.id, position: REVIEW_POOL, conversations: [convId], wake: ['review'] });
       }
       this.emit({ type: 'review.requested', entity: ['ticket', t.id], actor: by, project_id: t.project_id, payload: { reviewer: reviewer.id, round, conversation: convId, reason: how, revived: !!revived, skipped: [...new Set(skipped)] },
         summary: `T-${t.id} review round ${round} → @${reviewer.handle} (${revived ? 'revived ' : ''}${how}), C-${convId}` });
@@ -3791,7 +3813,7 @@ export class Harness {
       const prompt = this.startupGuidance() ? renderEntry('revival', {
         'task.reason': reason, 'role.title': role.title, 'task.earlierSession': earlier, 'task.followup': followup,
       }) : `You have been revived for ${reason}. Your role is ${role.title}. ${earlier}${followup}`;
-      this.queuePrompt(s.id, prompt, { ticket_id: ticketId, position: role.slug, conversations });
+      this.queuePrompt(s.id, prompt, { ticket_id: ticketId, position: role.slug, conversations, wake: ['revival'] });
     }
     this.emit({ type: 'staff.revived', entity: ['staff', s.id], summary: `@${s.handle} is back for ${reason}` });
   }

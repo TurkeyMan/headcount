@@ -440,6 +440,17 @@ export class DB {
             provider=COALESCE((SELECT provider FROM accounts a WHERE a.id=${t}.account_id), provider) WHERE account_name='' OR provider=''`);
         }
         this.ensureColumn('usage_resets', 'awaiting_schedule', 'INTEGER NOT NULL DEFAULT 0');
+        // T-281: per-turn cache telemetry, for studying cache writes against idle gaps and wake causes. NULL = not reported / before T-281.
+        this.ensureColumn('ledger', 'started_at', 'TEXT');          // when the host claimed the turn (`at` is when it finished)
+        this.ensureColumn('ledger', 'idle_gap_s', 'INTEGER');       // started_at minus the session's previous ledger `at`; NULL on its first row
+        this.ensureColumn('ledger', 'wake', 'TEXT');                // JSON array of wake-cause tags (WAKE_CAUSES); queued prompts merge, so several
+        this.ensureColumn('ledger', 'cache_write_5m', 'INTEGER');   // Claude main loop only (result.usage.cache_creation); NULL for Codex
+        this.ensureColumn('ledger', 'cache_write_1h', 'INTEGER');
+        this.ensureColumn('ledger', 'first_cache_read', 'INTEGER'); // the turn's first main-thread model call: the honest warm/cold probe on wake
+        this.ensureColumn('ledger', 'first_cache_write', 'INTEGER');
+        this.ensureColumn('ledger', 'context_tokens', 'INTEGER');   // the last main-thread call's whole prompt + output: what a resume re-sends
+        this.ensureColumn('ledger', 'last_call_at', 'TEXT');        // when the last main-thread model response arrived: the cache-expiry anchor
+        this.ensureColumn('sessions', 'prompt_wake', "TEXT NOT NULL DEFAULT '[]'");   // T-281: wake causes of the pending prompt, merged like prompt_convs
         // Early T-57 tables required account_id. Archive detachment needs NULL; SQLite cannot relax a column in place.
         this.tx(() => {
           for (const table of ['usage_samples', 'usage_resets']) {
