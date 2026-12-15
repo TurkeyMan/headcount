@@ -9,7 +9,8 @@ import { recordUsage, usageHistory, archivedUsage } from './usage.ts';
 import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
 import type { AccountUsage } from './accounts.ts';
-import { selectWorker } from './worker-selection.ts';
+import { fits, freshReading, selectWorker } from './worker-selection.ts';
+type Selection = ReturnType<typeof selectWorker> & { explicit?: true };
 import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink, reviewCriteriaSchema,
   snapshotCriteria, roundCriteria, criteriaProblem, criteriaChecklist, type ReviewCriterion, type RoundCriterion } from './reviews.ts';
 import type { PinnedHead, ReviewPacket, ReviewRound, ReviewVerdict, ReviewVerdictInput } from './reviews.ts';
@@ -68,6 +69,7 @@ export type Session = {
 /** T-7: a session's pending model/account change or handover, and its lineage. Stored as sessions.switch_json. */
 export type SwitchState = {
   backend_default?: true;                                                             // defer model selection to the pinned account's backend
+  explicit?: true;                                                                    // the person's own account|model pair, used as chosen: waits while that account is held or known exhausted
   pending?: { model?: string | null; account_id?: number; effort?: string | null; by: number; at: string };   // applied by the host at the start of the next turn
   seed?: { from_nid: string; mode: 'raw' | 'translated' };                           // Codex: seed the new thread from this recorded segment
   handover?: { model?: string | null; account_id?: number; effort?: string | null; by: number; note?: string; failure?: string }; // a rejected target needs a fresh request
@@ -1002,14 +1004,27 @@ export class Harness {
     return this.db.all<Staff>(`SELECT * FROM staff WHERE deleted_at IS NULL ${includeRetired ? '' : "AND status<>'retired'"} ORDER BY id`);   // paused staff are still staff (T-43)
   }
 
-  hire(p: { handle: string; name?: string; kind: 'agent' | 'human'; position?: string; persona?: string; manager?: string; by?: number }): Staff {
+  /**
+   * account and model (agents only) are one explicit pair, given together or not at all; effort applies to that pair. They are
+   * validated like staff_set inside the hire's transaction, so a rejected pair leaves no staff, seat or hire event.
+   */
+  hire(p: { handle: string; name?: string; kind: 'agent' | 'human'; position?: string; persona?: string; manager?: string; by?: number; account?: string; model?: string; effort?: string | null }): Staff {
     return this.db.tx(() => {
       const handle = p.handle.replace(/^@/, '').toLowerCase();
       if (!/^[a-z0-9][a-z0-9_-]*$/.test(handle)) fail('Handle must be lowercase letters, digits, - or _');
       if (handle.startsWith(DELETED_HANDLE_PREFIX)) fail(`Handles starting with ${DELETED_HANDLE_PREFIX} are reserved for deleted workers`);
       if (this.handleTaken(handle)) fail(`Handle @${handle} is taken`);
+      const account = p.account?.trim() || undefined, model = p.model?.trim() || undefined, effort = p.effort || undefined;
+      if ((account || model || effort) && p.kind !== 'agent') fail('Only an agent can be hired with an account, model or effort.');
+      if (!account !== !model) fail('Give both an account and a model, or neither for automatic selection.');
+      if (effort && !account) fail('Effort needs an account and model to apply to.');
+      if (account && model) {
+        const a = this.enabledAccount(account);
+        if (!fits(a.provider, model)) fail(`${model} is not a ${a.provider} model; choose a model ${a.name} offers.`);
+      }
       const id = this.db.insert(`INSERT INTO staff (handle,name,kind,manager_id,persona,created_at) VALUES (?,?,?,?,?,?)`,
         handle, p.name ?? handle, p.kind, p.manager ? this.staff(p.manager).id : null, p.persona ?? null, now());
+      if (account && model) this.setStaff(handle, { account, model, ...(effort ? { effort } : {}) });
       if (p.position) this.seat(id, p.position);
       this.emit({ type: 'staff.hired', entity: ['staff', id], actor: p.by, summary: `@${handle} joined${p.position ? ` as ${this.position(p.position).title}` : ''}` });
       return this.staff(id);
@@ -2815,7 +2830,8 @@ export class Harness {
       if (selection?.choice) {
         const c = selection.choice;
         this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, c.account.provider, id);
-        if (c.model === null) this.setSwitchState(id, { backend_default: true });
+        if (c.model === null || selection.explicit)
+          this.setSwitchState(id, { ...(c.model === null ? { backend_default: true as const } : {}), ...(selection.explicit ? { explicit: true as const } : {}) });
         this.emitSelected(id, staffId, selection);
       }
       if (opts.effort != null) {
@@ -2828,25 +2844,27 @@ export class Harness {
     });
   }
 
-  private emitSelected(id: number, staffId: number, selection: ReturnType<typeof selectWorker>) {
+  private emitSelected(id: number, staffId: number, selection: Selection) {
     const c = selection.choice!;
     this.emit({ type: 'session.selected', entity: ['session', id], actor: staffId,
-      summary: `S-${id}: selected ${c.model ?? 'the provider default'} on ${c.account.name}. ${selection.reason}`,
-      payload: { account: c.account.name, account_id: c.account.id, model: c.model, runtime: c.account.provider,
+      summary: `S-${id}: ${selection.explicit ? 'uses' : 'selected'} ${c.model ?? 'the provider default'} on ${c.account.name}. ${selection.reason}`,
+      payload: { account: c.account.name, account_id: c.account.id, model: c.model, runtime: c.account.provider, ...(selection.explicit ? { explicit: true } : {}),
         reason: selection.reason, quota: c.quota, used_pct: c.used_pct, resets_at: c.resets_at,
         pace: c.pace, reserve: c.reserve, weekly: c.weekly,
         checked_at: c.checked_at, compatibility: c.compatibility, excluded: selection.excluded, considered: selection.considered } });
   }
 
   /**
-   * The account/model a new session of this person would get: role selection for a seated person, nothing (resolved at run
-   * time) for a seatless one. Throws RoleAccountUnavailableError when nothing eligible remains.
+   * The account/model a new session of this person would get: their own account|model pair as chosen, else role selection for
+   * a seated person, nothing (resolved at run time) for a seatless one. Throws RoleAccountUnavailableError when nothing eligible
+   * remains or the pair cannot run.
    */
-  private selectForNewSession(s: Staff, pos: Position | undefined): ReturnType<typeof selectWorker> | undefined {
-      let selection: ReturnType<typeof selectWorker> | undefined;
+  private selectForNewSession(s: Staff, pos: Position | undefined): Selection | undefined {
+      let selection: Selection | undefined;
       // T-234: a disabled account is never selected; an explicit setting naming one fails visibly instead of being remapped.
       const refusal = this.runtimeAccountRefusal(s, pos);
       if (refusal && (!pos || s.account_id)) throw new RoleAccountUnavailableError(`cannot start @${s.handle}${pos ? ` in ${pos.slug}` : ''}: ${refusal}`);
+      if (pos && s.account_id && s.model) return this.explicitSelection(s, pos, this.account(s.account_id), s.model);
       if (pos) {
         const { pairs, models } = this.roleModelChoices(pos);
         const accounts = this.accounts().filter(account => !s.account_id || account.id === s.account_id);
@@ -2886,6 +2904,30 @@ export class Harness {
         }
       }
       return selection;
+  }
+
+  /**
+   * A seated person's own account|model pair is one explicit choice: used exactly as chosen, outside the role's list and without
+   * quota ranking. A held or exhausted account is not a reason to refuse it; the host waits on that account (Host.tick). Only what
+   * proves the pair cannot run refuses it: a model of another provider, or a reading no older than WORKER_USAGE_MAX_AGE_MS that
+   * shows the account signed out or a successful model list without the model. Missing or stale readings never refuse.
+   */
+  private explicitSelection(s: Staff, pos: Position, account: Account, model: string): Selection {
+    const cannot = (why: string) => new RoleAccountUnavailableError(`cannot start @${s.handle} in ${pos.slug} on ${model} with ${account.name}: ${why}`);
+    if (!fits(account.provider, model)) throw cannot(`${model} is not a ${account.provider} model; choose a model this account offers`);
+    // Only a current reading (successful or not) proves the pair cannot run; an old one may predate a sign-in or a new model.
+    const u = freshReading(account) ?? {};
+    if (u.ok === false && u.error === 'Not signed in') throw cannot(`account ${account.name} is not signed in; sign it in or choose another account`);
+    if (u.ok === true && Array.isArray(u.models) && u.models.length && !u.models.some((m: any) => m?.id === model))
+      throw cannot(`${account.name}'s current model list does not include ${model}; choose a model it offers`);
+    const reason = `Account and model chosen for @${s.handle}; used as chosen, without automatic selection. A held or exhausted account makes it wait`;
+    let last: any = {};
+    try { last = JSON.parse(account.usage_json ?? 'null') ?? {}; } catch { /* unread usage proves nothing */ }
+    const checked = Date.parse(last.checked_at);
+    return { explicit: true, reason, excluded: [], considered: [],
+      choice: { account, model, order: 0, compatibility: last.ok === true && Array.isArray(last.models) && last.models.some((m: any) => m?.id === model) ? 'reported' : 'unknown',
+        quota: 'unknown', note: 'explicit choice', used_pct: null, resets_at: null, checked_at: Number.isFinite(checked) ? new Date(checked).toISOString() : null,
+        active: 0, pace: null, reserve: false, weekly: [] } };
   }
 
   /** T-222: record why the host could not start an agent, for the agent page. Cleared by queuePrompt's next new session. */
@@ -3034,7 +3076,7 @@ export class Harness {
       if (st.live_handover) return this.giveLiveHandover(s, st, brief);
       if (brief.trim().length < 80) fail('The brief is too short to work from. Cover where things stand, decisions and why, next steps, and the files and chats involved.');
       const ho = st.handover;
-      let execution = this.sourceExecution(s), reselected: ReturnType<typeof selectWorker> | undefined;
+      let execution = this.sourceExecution(s), reselected: Selection | undefined;
       const rejected = (reason: string) => `Handover target rejected: ${reason} Request a fresh compatible target with session_handover before trying again; S-${s.id} stays active.`;
       if (ho?.failure) return { error: rejected(ho.failure) };
       try {
@@ -3063,7 +3105,8 @@ export class Harness {
           summary: `S-${s.id} (@${me.handle}) could not hand over: ${reason} Request a fresh compatible target; the source and waiting work remain.` });
         return { error: rejected(reason) };
       }
-      const next: SwitchState = { from_session: s.id, backend_default: reselected ? (execution.model === null ? true : undefined) : st.backend_default, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), effort: ho.effort ?? null, by: ho.by, at: now() } } : {}) };
+      const next: SwitchState = { from_session: s.id, backend_default: reselected ? (execution.model === null ? true : undefined) : st.backend_default,
+        explicit: reselected ? reselected.explicit : st.explicit, ...(ho && (ho.model !== undefined || ho.account_id) ? { pending: { ...(ho.model !== undefined ? { model: ho.model } : {}), ...(ho.account_id ? { account_id: ho.account_id } : {}), effort: ho.effort ?? null, by: ho.by, at: now() } } : {}) };
       const prompt = this.startupGuidance() ? renderEntry('handover', {
         'task.previousSession': `S-${s.id}`, 'task.brief': brief.trim(),
         'task.waitinginput': s.prompt ? `\n\n## Pending input\n\n${s.prompt}` : '',
