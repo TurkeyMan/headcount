@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CLAUDE_HOME_IMPORT, HOME_PENDING, prepareSessionHome } from '../src/home-bootstrap.ts';
+import { CompanyContext } from '../src/company.ts';
+import { CLAUDE_HOME_IMPORT, HOME_MANIFEST, HOME_PENDING, enclosingCheckout, prepareSessionHome, withHomeGitCeiling } from '../src/home-bootstrap.ts';
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 
 const root = fs.mkdtempSync(join(tmpdir(), 'harness-home-bootstrap-'));
@@ -49,9 +51,100 @@ function fixture(runtime: 'claude' | 'codex' = 'claude') {
   const blank = join(f.base, 'existing-blank');
   fs.mkdirSync(blank);
   assert.equal(prepareSessionHome(blank, docs).snapshot, undefined);
-  assert.deepEqual(fs.readdirSync(blank), []);
+  assert.deepEqual(fs.readdirSync(blank), ['package.json'], 'a reused home gains only the npm fence, never instruction files');
   f.h.db.raw.close();
   ok('fresh homes publish exclusively; automatic reuse preserves existing files and refuses a partial scaffold');
+}
+
+{
+  // T-303 (C-843): homes inside a checkout must not let git or npm reach that checkout.
+  const f = fixture(), docs = { homeText: '# Fence fixture\n' };
+  prepareSessionHome(f.home, docs);
+  assert.equal(fs.readFileSync(join(f.home, 'package.json'), 'utf8'), HOME_MANIFEST, 'a new home gets the stub manifest');
+  const own = join(f.base, 'own-manifest');
+  fs.mkdirSync(own);
+  fs.writeFileSync(join(own, 'package.json'), '{"name":"mine"}');
+  prepareSessionHome(own, docs);
+  assert.equal(fs.readFileSync(join(own, 'package.json'), 'utf8'), '{"name":"mine"}', 'an existing manifest is never overwritten');
+  const repo = join(f.base, 'repo-home');
+  fs.mkdirSync(join(repo, '.git'), { recursive: true });
+  prepareSessionHome(repo, docs);
+  assert.equal(fs.existsSync(join(repo, 'package.json')), false, 'a home that is its own repository is left alone');
+  const bare = join(f.base, 'homes', 'S-9-bare');
+  prepareSessionHome(bare);
+  assert.ok(fs.existsSync(join(bare, 'package.json')), 'homes without startup guidance are fenced too');
+  // Review T-303 r1: a linked home (symlink or Windows junction) is never written through, with or without guidance.
+  const target = join(f.base, 'link-target'), linked = join(f.base, 'homes', 'S-10-linked');
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, linked, 'junction');
+  prepareSessionHome(linked);
+  prepareSessionHome(linked, docs);
+  assert.deepEqual(fs.readdirSync(target), [], 'nothing is created in the link target');
+
+  assert.equal(enclosingCheckout(join(repo, 'a', 'b')), repo);
+  assert.equal(enclosingCheckout(f.home), undefined);
+  const env = withHomeGitCeiling({ GIT_CEILING_DIRECTORIES: 'X:\\prior' }, f.home);
+  assert.equal(env.GIT_CEILING_DIRECTORIES, `${join(f.base, 'homes')}${delimiter}X:\\prior`, 'the homes folder leads; an inherited list is kept');
+  assert.equal(withHomeGitCeiling({}, f.home).GIT_CEILING_DIRECTORIES, join(f.base, 'homes'));
+
+  // End to end against real git and npm: a checkout with a lockfile and node_modules, and a home inside it.
+  const checkout = join(f.base, 'checkout'), home = join(checkout, 'data', 'homes', 'S-1-worker');
+  fs.mkdirSync(join(checkout, 'node_modules', 'keep'), { recursive: true });
+  fs.writeFileSync(join(checkout, 'node_modules', 'keep', 'index.js'), '');
+  fs.writeFileSync(join(checkout, 'package.json'), '{"name":"checkout","version":"1.0.0"}');
+  fs.writeFileSync(join(checkout, 'package-lock.json'), '{"name":"checkout","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"checkout","version":"1.0.0"}}}');
+  execFileSync('git', ['init', '-q', checkout]);
+  prepareSessionHome(home, docs);
+  const run = (file: string, args: string[], extra: NodeJS.ProcessEnv = {}) => {
+    const viaCmd = process.platform === 'win32' && file === 'npm';   // npm is a .cmd shim on Windows
+    return spawnSync(viaCmd ? 'cmd.exe' : file, viaCmd ? ['/d', '/c', 'npm', ...args] : args, { cwd: home, encoding: 'utf8', env: { ...process.env, ...extra } });
+  };
+  const top = run('git', ['rev-parse', '--show-toplevel']);
+  assert.equal(fs.realpathSync(top.stdout.trim()), fs.realpathSync(checkout), 'precondition: without the ceiling git in a home finds the checkout');
+  const fenced = run('git', ['rev-parse', '--show-toplevel'], withHomeGitCeiling({}, home));
+  assert.notEqual(fenced.status, 0);
+  assert.match(fenced.stderr, /not a git repository/i, 'with the ceiling git in a home refuses');
+  assert.equal(run('git', ['-C', checkout, 'rev-parse', '--show-toplevel'], withHomeGitCeiling({}, home)).status, 0, 'an explicit repository still works');
+  assert.equal(fs.realpathSync(run('npm', ['prefix']).stdout.trim()), fs.realpathSync(home), 'npm prefix in a home is the home');
+  assert.notEqual(run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--offline']).status, 0, 'npm ci in a home fails');
+  assert.ok(fs.existsSync(join(checkout, 'node_modules', 'keep', 'index.js')), 'and leaves the checkout node_modules intact');
+
+  // Review T-303 r1: the same through the worker's shell. On Windows that is Git Bash (MSYS), which must pass the Windows-form
+  // ceiling through to git unchanged; a separate worktree and an explicit -C still work from the home.
+  execFileSync('git', ['-C', checkout, '-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', 'commit', '-q', '--allow-empty', '-m', 'init']);
+  const tree = join(f.base, 'separate-worktree');
+  execFileSync('git', ['-C', checkout, 'worktree', 'add', '-q', '-b', 'fixture', tree]);
+  const bash = process.platform === 'win32'
+    ? join(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '..', '..', '..', 'bin', 'bash.exe')
+    : 'bash';
+  const shell = (script: string, env: NodeJS.ProcessEnv) => spawnSync(bash, ['-c', script], { cwd: home, encoding: 'utf8',
+    env: { ...env, TREE: tree.replace(/\\/g, '/'), CHECKOUT: checkout.replace(/\\/g, '/') } });
+  const fencedEnv = withHomeGitCeiling(process.env, home);
+  const unfenced = shell('git rev-parse --show-toplevel', process.env);
+  assert.equal(fs.realpathSync(unfenced.stdout.trim()), fs.realpathSync(checkout), `precondition: ${bash} in a home finds the checkout without the ceiling`);
+  const inHome = shell('git rev-parse --show-toplevel', fencedEnv);
+  assert.notEqual(inHome.status, 0);
+  assert.match(inHome.stderr, /not a git repository/i, `${bash}: git in a home refuses under the worker env`);
+  const inTree = shell('cd "$TREE" && git rev-parse --show-toplevel', fencedEnv);
+  assert.equal(inTree.status, 0, inTree.stderr);
+  assert.equal(fs.realpathSync(inTree.stdout.trim()), fs.realpathSync(tree), 'a separate worktree still works from the worker shell');
+  assert.equal(shell('git -C "$CHECKOUT" status --short', fencedEnv).status, 0, 'and so does an explicit -C');
+  f.h.db.raw.close();
+
+  // The host reports, but does not refuse, a homes folder inside a checkout.
+  const logs: string[] = [];
+  const inside = new Harness(new DB(new CompanyContext(join(checkout, 'data'))));
+  const warned = new Host(inside, { maxConcurrent: 0, debounceMs: 0, log: line => logs.push(line), sharedWorkdirs: [] });
+  warned['warnHomesInCheckout']();
+  assert.equal(logs.filter(l => /WARNING: Session homes .* are inside the Git checkout/.test(l)).length, 1, 'logged loudly');
+  assert.equal(inside.db.get<{ n: number }>("SELECT count(*) n FROM events WHERE type='host.homes_in_checkout'")!.n, 1, 'and recorded as an event');
+  inside.db.raw.close();
+  const outside = new Harness(new DB(new CompanyContext(join(f.base, 'elsewhere')))), quiet: string[] = [];
+  new Host(outside, { maxConcurrent: 0, debounceMs: 0, log: line => quiet.push(line), sharedWorkdirs: [] })['warnHomesInCheckout']();
+  assert.deepEqual(quiet, []);
+  assert.equal(outside.db.get<{ n: number }>("SELECT count(*) n FROM events WHERE type='host.homes_in_checkout'")!.n, 0);
+  outside.db.raw.close();
+  ok('session homes are fenced from an enclosing checkout: stub manifest, git ceiling, real git and npm refuse in the home');
 }
 
 for (const runtime of ['claude', 'codex'] as const) {
@@ -63,6 +156,7 @@ for (const runtime of ['claude', 'codex'] as const) {
   if (runtime === 'codex') process.env.HOME_BOOTSTRAP_TEST_PROOF = proof;
   else f.host['claudeQuery'] = (({ prompt, options }: any) => (async function* () {
     assert.deepEqual(options.settingSources, []);
+    assert.equal(options.env.GIT_CEILING_DIRECTORIES?.split(delimiter)[0], join(f.base, 'homes'), 'T-303: Claude workers get the git ceiling');
     assert.equal(options.resume, calls ? 'fixture-claude' : undefined);
     const sent = await prompt.next();
     const content = sent.value.message.content;
@@ -81,6 +175,8 @@ for (const runtime of ['claude', 'codex'] as const) {
   if (runtime === 'codex') {
     const launch = JSON.parse(fs.readFileSync(proof, 'utf8'));
     assert.equal(launch.cwd, home);
+    assert.equal(launch.gitCeiling?.split(delimiter)[0], join(f.base, 'homes'), 'T-303: Codex workers get the git ceiling');
+    assert.ok(fs.existsSync(join(home, 'package.json')), 'and a fenced home');
     assert.match(launch.agents, /Company launch marker/);
     assert.match(launch.input, /Literal note/);
     assert.doesNotMatch(launch.input, /Company launch marker/);

@@ -16,7 +16,7 @@ export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 import { CodexServer, accountEnv, refreshAccount, refreshAccounts } from './accounts.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
-import { prepareSessionHome } from './home-bootstrap.ts';
+import { enclosingCheckout, prepareSessionHome, withHomeGitCeiling } from './home-bootstrap.ts';
 import { startupDocuments, StartupGuidanceError } from './startup-documents.ts';
 import { availableRoleWorkdirs, canonicalIfAvailable, sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
 import { codexSandbox, codexSandboxNotice } from './codex-sandbox.ts';
@@ -293,6 +293,22 @@ export class Host {
       sandbox: this.opts.codexSandbox, sharedWorkdirCount: this.opts.sharedWorkdirs.length, coordinated: !!this.opts.coordinated };
   }
 
+  /**
+   * T-303 (C-843): homes inside a Git working tree let git and npm run in a home act on that checkout. Fail-soft by design: homes
+   * sit inside the live checkout until the operator moves the data (HARNESS_HOME), and a refusal here would stop every session
+   * and could take Serve down on its follower restart. Sessions are fenced meanwhile (git ceiling, stub manifest); this reports it.
+   */
+  private warnHomesInCheckout() {
+    try {
+      const checkout = enclosingCheckout(this.h.context.homesDir);
+      if (!checkout) return;
+      const summary = `Session homes (${this.h.context.homesDir}) are inside the Git checkout ${checkout}. Workers are fenced (git ceiling, stub package.json), `
+        + 'but the homes should move outside any checkout: set HARNESS_HOME to a folder outside it (T-303).';
+      this.opts.log(`[host] WARNING: ${summary}`);
+      this.h.emit({ type: 'host.homes_in_checkout', entity: ['host', process.pid], summary, payload: { homes: this.h.context.homesDir, checkout } });
+    } catch (e) { this.opts.log(`[host] homes location check failed: ${(e as Error).message}`); }
+  }
+
   start() {
     if (this.timer || this.tasks.size) throw new Error('Host already started or still draining');
     if (hasProviderEntry(this.h) && (hasUnprovenProviderEntry(this.h) || this.h.db.get<{ n: number }>(
@@ -304,6 +320,7 @@ export class Host {
     // T-234 (C-741): never a silent substitute default. Logged once per host start.
     const disabledDefault = this.h.disabledDefaultAccountWarning();
     if (disabledDefault) this.opts.log(`[host] WARNING: ${disabledDefault}`);
+    this.warnHomesInCheckout();
     let clean = false;
     try { clean = JSON.parse(readFileSync(this.h.context.hostAlivePath, 'utf8')).clean === true; } catch { /* first or unclean start */ }
     this.opts.log(`[host] previous exit: ${clean ? 'clean' : 'unclean or first start'}`);
@@ -1195,7 +1212,7 @@ export class Host {
     });
 
     const accountEnvironment = accountEnv(account);
-    const env = this.h.context.childEnv(accountEnvironment.env), envError = accountEnvironment.error;
+    const env = withHomeGitCeiling(this.h.context.childEnv(accountEnvironment.env), home), envError = accountEnvironment.error;
     let error = envError, totals: Totals | undefined;
     try {
       if (error) throw new Error(error);
@@ -1278,7 +1295,7 @@ export class Host {
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
   private async runCodex({ s, me, prompt, home, account, tag, network = this.network(s) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
-    const env = this.h.context.childEnv(accountEnv(account).env);
+    const env = withHomeGitCeiling(this.h.context.childEnv(accountEnv(account).env), home);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     Object.assign(env, { HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
     // the sandbox cannot write the user's npm cache; give npm one inside the worker's home
