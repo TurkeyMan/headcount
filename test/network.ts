@@ -41,11 +41,12 @@ async function test(name: string, fn: () => void | Promise<void>) { await fn(); 
     const path = join(fixture, 'old.db');
     const old = new DB(path);
     old.run("INSERT INTO positions (slug,title,created_at) VALUES ('legacy','Legacy','2026-01-01')");
-    old.raw.exec('ALTER TABLE positions DROP COLUMN network; ALTER TABLE sessions DROP COLUMN network_told;');
+    old.raw.exec('ALTER TABLE positions DROP COLUMN network; ALTER TABLE positions DROP COLUMN codex_sandbox; ALTER TABLE sessions DROP COLUMN network_told;');
     old.raw.close();
     const reopened = new DB(path);
     const cols = (t: string) => reopened.all<{ name: string }>(`PRAGMA table_info(${t})`).map(c => c.name);
     assert.ok(cols('positions').includes('network'));
+    assert.equal(reopened.get<{codex_sandbox: string | null}>("SELECT codex_sandbox FROM positions WHERE slug='legacy'")?.codex_sandbox, null);
     assert.ok(cols('sessions').includes('network_told'));
     assert.deepEqual({ ...reopened.get<object>('SELECT slug,title,network FROM positions WHERE slug=?', 'legacy') }, { slug: 'legacy', title: 'Legacy', network: null });
     reopened.raw.close();
@@ -53,7 +54,8 @@ async function test(name: string, fn: () => void | Promise<void>) { await fn(); 
   });
 
   const h = new Harness(new DB(join(fixture, 'main.db')));
-  const boss = h.hire({ handle: 'boss', kind: 'human' });
+  h.definePosition({ slug: 'operator-role', title: 'Operator', can_manage: true });
+  const boss = h.hire({ handle: 'boss', kind: 'human', position: 'operator-role' });
 
   await test('position_define sets, keeps and clears the knob; the managed (company) write path accepts it', () => {
     h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker' });
@@ -127,6 +129,47 @@ async function test(name: string, fn: () => void | Promise<void>) { await fn(); 
     assert.equal(h.session(id).network_told, 'Network off (role)');
   });
 
+  await test('Codex sandbox override persists on resume and inherits the Serve setting when cleared', async () => {
+    const manager = h.hire({ handle: 'agent-manager', kind: 'agent', position: h.definePosition({
+      slug: 'managers', title: 'Managers', can_manage: true,
+    }).slug });
+    assert.throws(() => callTool({ h, staffId: manager.id }, 'position_define', { slug: 'coder', codex_sandbox: 'full' }), /human manager/);
+    const member = h.hire({ handle: 'member', kind: 'human' });
+    for (const value of ['full', null])
+      assert.throws(() => callTool({ h, staffId: member.id }, 'position_define', { slug: 'coder', codex_sandbox: value }), /human manager/);
+    callTool({ h, staffId: boss.id }, 'position_define', { slug: 'coder', codex_sandbox: 'full' });
+    h.definePosition({ slug: 'coder', description: 'An unrelated edit', network: false });
+    assert.equal(h.position('coder').codex_sandbox, 'full');
+
+    const id = session('codex');
+    const verify = (method: string, mode: string, notice: RegExp) => {
+      const launch = calls.findLast(c => c.method === method)!.params;
+      assert.equal(launch.sandbox, mode);
+      assert.match(launch.developerInstructions, notice);
+      assert.equal(host.workspaceView(id).codexSandbox, mode === 'danger-full-access' ? 'full' : 'confined');
+    };
+    await turn(id);
+    verify('thread/start', 'danger-full-access', /Codex sandbox: full/);
+    assert.deepEqual(calls.findLast(c => c.method === 'turn/start')!.params.sandboxPolicy, { type: 'dangerFullAccess' });
+    assert.ok(!configs.at(-1)!.some(option => option.startsWith('sandbox_workspace_write.network_access=')));
+
+    await turn(id);
+    verify('thread/resume', 'danger-full-access', /Codex sandbox: full/);
+    assert.deepEqual(calls.findLast(c => c.method === 'turn/start')!.params.sandboxPolicy, { type: 'dangerFullAccess' });
+
+    callTool({ h, staffId: boss.id }, 'position_define', { slug: 'coder', codex_sandbox: null });
+    await turn(id);
+    verify('thread/resume', 'workspace-write', /Codex sandbox: confined/);
+    assert.equal(calls.findLast(c => c.method === 'turn/start')!.params.sandboxPolicy.type, 'workspaceWrite');
+    assert.ok(configs.at(-1)!.includes('sandbox_workspace_write.network_access=false'));
+
+    const fullByDefault = new Host(h, { codexSandbox: 'full', backends, log: () => {} });
+    assert.equal(fullByDefault.workspaceView(id).codexSandbox, 'full');
+    h.definePosition({ slug: 'coder', codex_sandbox: 'confined' });
+    assert.equal(fullByDefault.workspaceView(id).codexSandbox, 'confined');
+    h.definePosition({ slug: 'coder', codex_sandbox: null });
+  });
+
   await test('Codex: operator ceiling off keeps network off even for a role set on', async () => {
     h.definePosition({ slug: 'coder', network: true });
     const ceiling = new Host(h, { codexSandbox: 'confined', codexNetwork: false, backends, log: () => {} });
@@ -169,7 +212,7 @@ async function test(name: string, fn: () => void | Promise<void>) { await fn(); 
     const parent = join(fixture, 'coordinated'); mkdirSync(parent);
     const ch = createFreshProviderHarness(realpathSync.native(parent), 'netco', 'netco');
     ch.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
-    ch.definePosition({ slug: 'worker', title: 'Worker', reports_to: 'manager', network: false });
+    ch.definePosition({ slug: 'worker', title: 'Worker', reports_to: 'manager', network: false, codex_sandbox: 'full' });
     const op = ch.hire({ handle: 'operator', kind: 'human', position: 'manager' });
     const a = ch.defineAccount({ name: 'fixture', provider: 'codex', kind: 'default' });
     ch.setAccountUsage(a.id, { ok: true, checked_at: new Date().toISOString(), models: [{ id: 'gpt-6-sol' }], windows: [] });
@@ -189,6 +232,25 @@ async function test(name: string, fn: () => void | Promise<void>) { await fn(); 
     assert.equal(ch.position('worker').network, 0, 'stored');
     assert.equal(callTool({ h: ch, staffId: op.id }, 'position_define', { slug: 'worker', network: false }), `Position worker "Worker" saved. Network: ${NETWORK_NOT_APPLIED}`);
     assert.equal(callTool({ h: ch, staffId: op.id }, 'position_define', { slug: 'worker', description: 'x' }), 'Position worker "Worker" saved', 'no note when network is not touched');
+    for (const value of ['confined', null])
+      assert.throws(() => callTool({ h: ch, staffId: op.id }, 'position_define', { slug: 'worker', codex_sandbox: value }), /local Host/);
+    assert.equal(ch.position('worker').codex_sandbox, 'full');
+    const { startWeb } = await import('../src/web.ts');
+    const web = await new Promise<ReturnType<typeof startWeb>>(resolve => {
+      const instance = startWeb(ch, { me: 'operator', port: 0, onListening: () => resolve(instance) });
+    });
+    try {
+      const roles = await (await fetch(web.url + '/api/positions')).json();
+      const role = roles.find((p: { slug: string }) => p.slug === 'worker');
+      assert.equal(role.codex_sandbox_editable, false);
+      assert.deepEqual(role.workdirs.codex, [], 'a stored full override does not change the coordinated workdir display');
+      const reply = await fetch(web.url + '/api/positions/worker/workdirs', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Origin: web.url },
+        body: JSON.stringify({ folders: [], version: role.workdirs.version }),
+      });
+      assert.equal(reply.status, 200);
+      assert.deepEqual((await reply.json()).codex, [], 'workdir saves use the same display policy');
+    } finally { await web.close(); }
     assert.equal((managementValue(ch, op.id, { resource: 'role-editor', target: 'role-editor/worker', role: 'worker' }) as any).network_applies, false);
     assert.equal((managementValue(h, boss.id, { resource: 'role-editor', target: 'role-editor/coder', role: 'coder' }) as any).network_applies, true);
     assert.equal(callTool({ h, staffId: boss.id }, 'position_define', { slug: 'coder', network: null }), 'Position coder "Coder" saved', 'ordinary company: no note');

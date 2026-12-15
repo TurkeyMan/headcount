@@ -3372,6 +3372,8 @@ async function viewRoles(slug, sub) {
   if (boundCompany && !rt) return;
   // T-8: a company whose turns run through a coordinated provider stores the role network setting but cannot apply it
   const networkApplies = (p.network_applies ?? positions.find(x => x.network_applies !== undefined)?.network_applies) !== false;
+  const codexSettings = positions.find(role => role.codex_sandbox_editable);
+  const editCodexSandbox = !boundCompany && (p.codex_sandbox_editable ?? (isNew && !!codexSettings));
   const projectChoices = ordinaryRuntime ? ordinaryRuntime[2] : Array.isArray(scopedProjects) ? scopedProjects : null;   // null = the read failed
   const projectChanged = () => !!projectChoices && f.project.value !== (p.project?.slug || '');
   const f = {
@@ -3384,6 +3386,8 @@ async function viewRoles(slug, sub) {
     // T-8: null inherits the default (on); the operator's HARNESS_CODEX_NETWORK=off still wins
     network: el('select', { 'aria-label': 'Network access', disabled: !networkApplies }, [['', 'On (default)'], ['on', 'On (set for this role)'], ['off', 'Off']].map(([k, label]) =>
       el('option', { value: k, selected: (p.network == null ? '' : p.network ? 'on' : 'off') === k }, label))),
+    codexSandbox: el('select', { 'aria-label': 'Codex shell access' }, [['', 'Inherit Headcount default'], ['confined', 'Confined to permitted directories'], ['full', 'Full host-account access']].map(([k, label]) =>
+      el('option', { value: k, selected: (p.codex_sandbox ?? '') === k }, label))),
     // Off keeps today's behaviour: queued work waits for its exhausted account. Not applied by a coordinated provider either.
     migration: el('select', { 'aria-label': 'When an account runs out', disabled: !networkApplies }, [['off', 'Wait for the account (default)'], ['swap', 'Move the session to another account, keeping its history'], ['handover', 'Hand over to a fresh session on another account']].map(([k, label]) =>
       el('option', { value: k, selected: (p.exhaustion_migration || 'off') === k }, label))),
@@ -3395,6 +3399,7 @@ async function viewRoles(slug, sub) {
         ...(!projectChoices && p.project ? [p.project] : [])]
         .map(x => el('option', { value: x.slug, selected: x.slug === p.project?.slug }, x.name))),
   };
+  let codexSandboxLoaded = f.codexSandbox.value;
   let networkLoaded = f.network.value;   // the stored value as far as this editor knows; moves on each successful save
   let migrationLoaded = isNew ? 'off' : p.exhaustion_migration === undefined ? null : f.migration.value;   // null: the read did not include it, so never send it
   if (rt) f.kind.disabled = true;
@@ -3414,6 +3419,7 @@ async function viewRoles(slug, sub) {
       field('Project: its guidance is this role\'s default context', f.project)), runtimeElement,
     field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
     el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
+    editCodexSandbox ? field(`Codex shell access from the next turn. Headcount default: ${p.codex_sandbox_default ?? codexSettings?.codex_sandbox_default}. Full access also disables the shell network restriction.`, f.codexSandbox) : null,
     field(networkApplies ? 'Network access for agents in this role (Codex: shell sandbox; Claude: web tools only, shell not enforced on Windows). Applies from the next turn.'
       : 'Network access for agents in this role. Not applied: this company runs turns through a coordinated provider, which does not take the role network setting.', f.network),
     field(networkApplies ? 'When an agent\'s account runs out of quota. Agents with their own account, or a pinned account and model, always wait, and so does work with no eligible account left.'
@@ -3424,9 +3430,11 @@ async function viewRoles(slug, sub) {
       const kind = f.kind.value, rebound = projectChanged(), settings = rt ? { account: rt.account.value, model: rt.modelValue } : runtime.settings();
       // sent only when changed, so a save never resets a setting the page could not load
       const network = f.network.value === networkLoaded ? {} : { network: f.network.value === '' ? null : f.network.value === 'on' };
+      const sandbox = editCodexSandbox && f.codexSandbox.value !== codexSandboxLoaded ? { codex_sandbox: f.codexSandbox.value || null } : {};
       const migration = migrationLoaded === null || f.migration.value === migrationLoaded ? {} : { exhaustion_migration: f.migration.value };
-      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, ...settings, can_manage: f.can_manage.checked, expertise: list(f.expertise.value), ...network, ...migration, ...(rebound ? { project: f.project.value } : {}) });
+      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, ...settings, can_manage: f.can_manage.checked, expertise: list(f.expertise.value), ...network, ...sandbox, ...migration, ...(rebound ? { project: f.project.value } : {}) });
       networkLoaded = f.network.value;
+      codexSandboxLoaded = f.codexSandbox.value;
       if (migrationLoaded !== null) migrationLoaded = f.migration.value;
       if (!isCurrent()) return 'Saved';
       if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');

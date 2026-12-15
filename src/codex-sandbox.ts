@@ -1,9 +1,13 @@
-/** Operator choice, fixed when the Host is constructed. Full access is never inferred from roots. */
+/** The launcher supplies the default. A role can explicitly override it. */
 export type CodexSandbox = 'confined' | 'full';
 export function codexSandbox(value: unknown = process.env.HARNESS_CODEX_SANDBOX): CodexSandbox {
   if (value === undefined || value === '' || value === 'confined') return 'confined';
   if (value === 'full') return 'full';
   throw new Error('HARNESS_CODEX_SANDBOX must be confined or full');
+}
+
+export function roleCodexSandbox(role: CodexSandbox | null | undefined, fallback: CodexSandbox): CodexSandbox {
+  return role ?? fallback;
 }
 
 export function codexSandboxNotice(mode: CodexSandbox): string {

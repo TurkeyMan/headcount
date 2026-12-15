@@ -383,6 +383,7 @@ export class DB {
         this.ensureColumn('positions', 'deleted_at', 'TEXT'); // retain historical seat/session foreign keys
         this.ensureColumn('positions', 'network', 'INTEGER'); // T-8: NULL inherits (on), 0 off, 1 on; HARNESS_CODEX_NETWORK=off still wins
         this.ensureColumn('positions', 'project_id', 'INTEGER REFERENCES projects(id)'); // T-2: the role's project; NULL = company-wide
+        this.ensureColumn('positions', 'codex_sandbox', 'TEXT'); // NULL inherits the Serve default
         this.ensureColumn('positions', 'exhaustion_migration', 'TEXT'); // NULL/off: wait on an exhausted account; 'swap' or 'handover' moves queued work
         this.ensureColumn('staff', 'model', 'TEXT');
         this.ensureColumn('staff', 'effort', 'TEXT');

@@ -165,6 +165,14 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   assert.throws(() => attach('openwatt').setPaused(attach('openwatt').staff('operator').id, 'busy', true, { now: true }), /unavailable/);
   assert.equal(sessionRows(attach('openwatt')), sessionsBefore);
   assert.equal(sessions(attach('openwatt')), before);
+  const roleEdit = '/api/company/openwatt/tool/position_define';
+  attach('openwatt').definePosition({ slug: 'manager', codex_sandbox: 'confined' });
+  for (const value of ['full', null]) {
+    assert.equal((await call(roleEdit, { slug: 'manager', codex_sandbox: value })).status, 403);
+    assert.equal(attach('openwatt').position('manager').codex_sandbox, 'confined');
+  }
+  assert.equal((await call(roleEdit, { slug: 'manager', description: 'Ordinary role edit' })).status, 200);
+  assert.equal(attach('openwatt').position('manager').description, 'Ordinary role edit');
   assert.equal((await call('/api/company/openwatt/tool/staff_hire', { handle: 'person', kind: 'human', position: 'manager' })).status, 200);
   assert.equal((await call('/api/company/openwatt/tool/broadcast_notice', { recipients: ['@person'], message: 'hello' })).status, 200);
   // The fence behind the table: any indirect path that would create a session throws and the tool's transaction rolls back.
