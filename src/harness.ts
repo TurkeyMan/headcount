@@ -28,7 +28,7 @@ import type { NativeTarget } from './worker-delete.ts';
 export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
   reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null; worker_model_pairs: string | null;
-  deleted_at: string | null;
+  deleted_at: string | null; project_id: number | null;
   network?: number | null;   // T-8: NULL inherits (on), 0 off, 1 on
 };
 type WorkerModelPair = { account_id: number; account: string; model: string };
@@ -352,6 +352,7 @@ export class Harness {
     kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[]; worker_models?: string[];
     worker_model_pairs?: Pick<WorkerModelPair, 'account_id' | 'model'>[];
     network?: boolean | null;   // T-8: null returns the role to the default (on)
+    project?: string;   // T-2: slug of the role's project; "" makes it company-wide; omitted leaves it unchanged
   }): Position {
     return this.db.tx(() => this.savePosition(p));
   }
@@ -362,6 +363,7 @@ export class Harness {
     const existing = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', p.slug);
     const accountId = p.account === undefined ? existing?.account_id ?? null : p.account ? this.enabledAccount(p.account).id : null;
     const parent = p.reports_to === undefined ? existing?.reports_to ?? null : p.reports_to ? this.position(p.reports_to).id : null;
+    const projectId = p.project === undefined ? existing?.project_id ?? null : p.project ? this.roleProjectChoice(p.project, existing?.project_id ?? null) : null;
     const models = p.worker_models === undefined ? JSON.parse(existing?.worker_models ?? '[]') as string[] : p.worker_models;
     if (!Array.isArray(models) || models.length > 50 || models.some(m => typeof m !== 'string' || !m.trim() || m.length > 200)) fail('worker_models must contain up to 50 nonempty model IDs');
     const workerModels = [...new Set(models.map(m => m.trim()))];
@@ -375,16 +377,43 @@ export class Harness {
     const network = p.network === undefined ? existing?.network ?? null : p.network === null ? null : p.network ? 1 : 0;
     if (!existing) {
       if (!p.title) fail('A new position needs a title');
-      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, now());
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,project_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, projectId, now());
       if (p.expertise) this.setTags('position', this.position(slugify(p.slug)).id, p.expertise);
       return this.position(slugify(p.slug));
     }
-    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=?, network=? WHERE id=?',
+    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=?, network=?, project_id=? WHERE id=?',
       p.title ?? existing.title, p.description ?? existing.description, p.role_prompt ?? existing.role_prompt, parent, p.kind ?? existing.kind,
-      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, existing.id);
+      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, projectId, existing.id);
     if (p.expertise) this.setTags('position', existing.id, p.expertise);
     return this.position(existing.id);
+  }
+
+  /** A project named for a role (T-2). A complete project may stay bound but cannot be newly chosen; paused is fine. */
+  private roleProjectChoice(ref: string, current: number | null): number {
+    const project = this.project(ref);
+    if (project.status === 'complete' && project.id !== current) fail(`P:${project.slug} is complete; choose an active or paused project, or "" for company-wide`);
+    return project.id;
+  }
+
+  /**
+   * The project a role binds its agent to by default (T-2): the position the session runs under; with no session (CLI),
+   * the one project all of the agent's current seats share. Several projects, or none, give null (company-wide).
+   * Agents only: a human's tickets never take a project from their seats.
+   */
+  roleProjectOf(staffId: number, sessionId?: number | null): number | null {
+    if (this.staff(staffId).kind !== 'agent') return null;
+    const session = sessionId ? this.db.get<{ position_id: number | null; staff_id: number }>('SELECT position_id,staff_id FROM sessions WHERE id=?', sessionId) : undefined;
+    if (session && session.staff_id === staffId) return session.position_id ? this.position(session.position_id).project_id ?? null : null;
+    const projects = new Set(this.seatsOf(staffId).map(position => position.project_id ?? null));
+    return projects.size === 1 ? [...projects][0] : null;
+  }
+
+  /** A role's project as the web UI shows it (T-2); null = company-wide. */
+  roleProject(position: Position): { slug: string; name: string } | null {
+    if (!position.project_id) return null;
+    const { slug, name } = this.project(position.project_id);
+    return { slug, name };
   }
 
   workerModelPairs(position?: Position): WorkerModelPair[] {
@@ -1889,13 +1918,15 @@ export class Harness {
   createTicket(p: {
     by: number; title: string; label?: string; kind?: string; brief?: string; template?: string; owner?: string; assignee?: string; project?: string;
     milestone?: number; parent?: number; priority?: string; due_at?: string; tags?: string[]; workdirs?: string[]; depends_on?: number[];
-    items?: { kind: string; text: string }[]; origin_ticket?: number; origin_session?: number;
+    items?: { kind: string; text: string }[]; origin_ticket?: number; origin_session?: number; session?: number;
   }): number {
     return this.db.tx(() => {
       const tpl = p.template ? this.db.get<any>('SELECT * FROM ticket_templates WHERE slug=?', p.template) ?? fail(`No such ticket template: ${p.template}. See template_list.`) : undefined;
       const kind = p.kind ?? tpl?.kind ?? 'task';
       const parent = p.parent ? this.ticket(p.parent) : undefined;
-      const projectId = p.project ? this.project(p.project).id : parent?.project_id ?? (p.origin_ticket ? this.ticket(p.origin_ticket).project_id : null);
+      // T-2: with no project named or inherited, a ticket lands in its filer's role project
+      const projectId = p.project ? this.project(p.project).id : parent?.project_id ?? (p.origin_ticket ? this.ticket(p.origin_ticket).project_id : null)
+        ?? this.roleProjectOf(p.by, p.session ?? p.origin_session);
       // issues land in the backlog unowned, waiting for triage; everything else is owned by its creator unless told otherwise
       const owner = p.owner ? this.staff(p.owner) : kind === 'issue' ? null : this.staff(p.by);
       const assignee = p.assignee ? this.staff(p.assignee) : null;

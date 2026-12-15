@@ -200,6 +200,7 @@ tool('position_define', 'Create or update a position (role). Requires management
   account: z.string().optional().describe('Legacy account for the role model entry. Prefer an exact account/model pair. "" clears it.'), can_manage: z.boolean().optional(),
   expertise: z.array(z.string()).optional().describe('Topics this role is the authority on (repos, subsystems, domains), so others can find its occupants with who_knows'),
   network: z.boolean().nullable().optional().describe('Network access for agents in this role: false removes it, true or null (the default) leaves it on. The operator setting HARNESS_CODEX_NETWORK=off still wins. Applies from each session\'s next turn, except in a company whose turns run through a coordinated provider, where it is stored but not applied.'),
+  project: z.string().optional().describe('Slug of the project this role works in: its guidance is the default prompt context and the default project for tickets its agents file. "" makes the role company-wide.'),
 }, (c, a) => {
   requireManager(c); const p = c.h.definePosition(a);
   return `Position ${p.slug} "${p.title}" saved${a.network !== undefined && hasProviderEntry(c.h) ? `. Network: ${NETWORK_NOT_APPLIED}` : ''}`;
@@ -326,6 +327,13 @@ tool('link_add', 'Cross-reference two records, e.g. a ticket and the conversatio
 }, (c, a) => c.h.addLink(a.from, a.to, c.staffId, a.note));
 
 // ── tickets ──
+/** T-2: say when a new ticket's project came from the filer's role, so the agent can see it and correct it. */
+function roleProjectNote(c: Ctx, ticketId: number, defaulted: boolean, lead = ''): string {
+  const projectId = c.h.ticket(ticketId).project_id;
+  if (!defaulted || !projectId || projectId !== c.h.roleProjectOf(c.staffId, c.sessionId)) return '';
+  const line = `project: P:${c.h.project(projectId).slug} (from role)`;
+  return lead ? `${lead}(${line})` : line + '\n';
+}
 const itemSpec = z.array(z.object({ kind: z.enum(ITEM_KINDS), text: z.string() })).optional()
   .describe('Initial items: scope (what is in), risk, consideration, check (completion checklist). One terse line each.');
 const labelArg = z.string().optional().describe('Short label of 1–2 words (max 24 chars), e.g. "back-nav": shown as "T-n label" wherever the ticket appears beside a person. Without one the UI trims the title.');
@@ -337,8 +345,8 @@ tool('ticket_create', 'Create a ticket: a task, an epic (whose scope items are s
   workdirs: z.array(z.string()).optional().describe('Absolute directories outside the session home the assignee may modify (e.g. a repo checkout)'),
   depends_on: z.array(id('ticket')).optional(),
 }, (c, a) => {
-  const tid = c.h.createTicket({ ...a, by: c.staffId, parent: a.parent ? parseId(a.parent) : undefined, depends_on: a.depends_on?.map(parseId) });
-  return c.h.renderTicket(tid, { log: 0 });
+  const tid = c.h.createTicket({ ...a, by: c.staffId, session: c.sessionId, parent: a.parent ? parseId(a.parent) : undefined, depends_on: a.depends_on?.map(parseId) });
+  return roleProjectNote(c, tid, !a.project && !(a.parent && c.h.ticket(parseId(a.parent)).project_id)) + c.h.renderTicket(tid, { log: 0 });
 });
 tool('issue_file', 'File something outside your current charter so it is not lost: a bug you noticed, a todo, future work. It lands in the backlog for triage; you carry on with your own task. Cheap: use it freely instead of expanding your scope or leaving a note nobody will find.', {
   title: z.string().describe('One terse line'), label: labelArg, detail: z.string().optional().describe('Enough for someone else to act on it'), priority: z.enum(PRIORITIES).optional(),
@@ -346,7 +354,7 @@ tool('issue_file', 'File something outside your current charter so it is not los
 }, (c, a) => {
   const origin = a.found_in ? parseId(a.found_in) : c.sessionId ? c.h.session(c.sessionId).ticket_id ?? undefined : undefined;
   const tid = c.h.createTicket({ by: c.staffId, kind: 'issue', title: a.title, label: a.label, brief: a.detail, priority: a.priority, project: a.project, tags: a.tags, origin_ticket: origin, origin_session: c.sessionId });
-  return `Filed T-${tid} in the backlog`;
+  return `Filed T-${tid} in the backlog` + roleProjectNote(c, tid, !a.project && !(origin && c.h.ticket(origin).project_id), ' ');
 });
 tool('ticket_get', 'The at-a-glance state of a ticket: header, where it is right now, scope/risk/consideration/checklist items (struck ones shown crossed out with why), links, and recent log.', {
   ticket: id('e.g. T-12'), log: z.number().optional().describe('How many log lines (default 8)'),

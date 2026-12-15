@@ -213,6 +213,7 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 .log .entry .k { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .entry.PROMPT, .entry.STEER { border-color: #6c8fb5; } .entry.STEER { border-left-style: dashed; } .entry.TOOL { border-color: var(--accent); } .entry.USES { border-color: var(--warn); } .entry.THINKS .text { font-style: italic; }
 .entry .text { white-space: pre-wrap; overflow-wrap: anywhere; } .entry.TOOL .text, .entry.USES .text { font: 12.5px/1.5 var(--mono); }
+.role-group-title { padding: 12px 16px 4px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
 .tree a { display: block; padding: 6px 16px; color: var(--ink); } .tree a:hover { background: var(--soft); text-decoration: none; } .tree a.on { background: var(--soft); font-weight: 600; }
 .chips { display: flex; flex-wrap: wrap; gap: 5px; } .chip { border: 1px solid var(--line); border-radius: 12px; padding: 0 9px; font-size: 12px; cursor: pointer; background: var(--panel); }
 .chip.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
@@ -3058,11 +3059,32 @@ async function viewRoles(slug, sub) {
   catch(error){if(isCurrent())shell.setSidebar('roles',el('div',{class:'err'},'Roles unavailable.'));throw error;}
   if(!isCurrent())return;
 
-  const depth = p => { let d = 0; for (let x = p; x && x.reports_to && d < 20; x = positions.find(y => y.slug === x.reports_to)) d++; return d; };
-  const ordered = []; const walk = parent => positions.filter(p => (p.reports_to??'') === parent).forEach(p => { ordered.push(p); walk(p.slug); }); walk('');
+  /** T-2: roles grouped by project (company-wide first, then projects by name), each group in reporting-tree order. */
+  function roleGroups(positions) {
+    const groups = new Map();
+    for (const p of positions) {
+      const key = p.project?.slug || '';
+      if (!groups.has(key)) groups.set(key, { slug: key, title: p.project?.name || 'Company-wide', members: [] });
+      groups.get(key).members.push(p);
+    }
+    return [...groups.values()].sort((a, b) => !a.slug ? -1 : !b.slug ? 1 : a.title.localeCompare(b.title)).map(g => {
+      const inGroup = new Set(g.members.map(p => p.slug)), roles = [], seen = new Set();
+      const walk = (parent, depth) => g.members.filter(p => !seen.has(p.slug) && (parent ? p.reports_to === parent : !inGroup.has(p.reports_to || '')))
+        .forEach(p => { seen.add(p.slug); roles.push({ role: p, depth }); if (depth < 20) walk(p.slug, depth + 1); });
+      walk('', 0);
+      for (const p of g.members) if (!seen.has(p.slug)) roles.push({ role: p, depth: 0 });   // a reporting cycle still lists every role
+      return { slug: g.slug, title: g.title, roles };
+    });
+  }
+  // T-2: roles sit under their project's heading, company-wide roles first; each group keeps its own reporting tree,
+  // so a role whose manager is in another group starts a tree of its own.
+  const groups = roleGroups(positions);
+  const roleLink = (p, depth) => el('a', { href: '#/roles/' + p.slug, class: slug === p.slug ? 'on' : '', style: `padding-left:${16 + depth * 16}px` }, p.title,
+    p.kind === 'worker' ? el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, 'worker pool') : null);
   const listEl = el('div', { class: 'list tree' }, el('div', { class: 'bar' }, boundCompany?(boundCompany.createRoleHint?el('a',{href:'#/create-role'},el('button',{class:'primary'},'Create role')):el('span',{class:'muted'},'Role creation unavailable in this scoped checkpoint.')):el('a', { href: '#/roles/new' }, el('button', { class: 'primary' }, 'New role'))),
-    ordered.map(p => el('a', { href: '#/roles/' + p.slug, class: slug === p.slug ? 'on' : '', style: `padding-left:${16 + depth(p) * 16}px` }, p.title,
-      p.kind === 'worker' ? el('div', { class: 'sub muted', style: 'font-weight:400;font-size:12px' }, 'worker pool') : null)));
+    groups.map(g => el('div', { class: 'role-group', 'data-project': g.slug },
+      groups.length > 1 || g.slug ? el('div', { class: 'role-group-title' }, g.title) : null,
+      g.roles.map(({ role, depth }) => roleLink(role, depth)))));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px' });
   shell.setSidebar('roles',listEl);
   main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Roles'), el('div', { class: 'meta' }, 'Positions define the role an agent assumes: its prompt, reporting line, and the account and model it runs on.')), el('div', { class: 'body flush' },detail));
@@ -3077,13 +3099,15 @@ async function viewRoles(slug, sub) {
   if (!isNew && !p.slug) return detail.append(el('div', { class: 'err' }, 'No such role.'));
   if (access) Object.assign(p, access.editor, access.runtime);
   const ordinaryRuntime = !boundCompany ? await Promise.all([
-    api('accounts'), api('model-options').catch(() => ({})),
+    api('accounts'), api('model-options').catch(() => ({})), api('projects').catch(() => null),
   ]) : null;
   if (!isCurrent()) return;
   const rt = access ? scopedRoleRuntimePicker({ el, slug, access, read: api, isCurrent }) : null;
   if (boundCompany && !rt) return;
   // T-8: a company whose turns run through a coordinated provider stores the role network setting but cannot apply it
   const networkApplies = (p.network_applies ?? positions.find(x => x.network_applies !== undefined)?.network_applies) !== false;
+  const projectChoices = ordinaryRuntime ? ordinaryRuntime[2] : null;   // T-2: null = unavailable (scoped path, or the read failed)
+  const projectChanged = () => !!projectChoices && f.project.value !== (p.project?.slug || '');
   const f = {
     slug: el('input', { value: p.slug, disabled: !isNew, placeholder: 'short-id' }), title: el('input', { value: p.title }),
     kind: el('select', {}, [['standing', 'Standing role (persistent)'], ['worker', 'Worker pool (temporary agents per task)']].map(([k, label]) => el('option', { value: k, selected: p.kind === k }, label))),
@@ -3094,6 +3118,14 @@ async function viewRoles(slug, sub) {
     // T-8: null inherits the default (on); the operator's HARNESS_CODEX_NETWORK=off still wins
     network: el('select', { 'aria-label': 'Network access', disabled: !networkApplies }, [['', 'On (default)'], ['on', 'On (set for this role)'], ['off', 'Off']].map(([k, label]) =>
       el('option', { value: k, selected: (p.network == null ? '' : p.network ? 'on' : 'off') === k }, label))),
+    // T-2: a complete project stays listed only while the role is still bound to it
+    // A failed project read keeps the current binding on screen and read-only, so a save cannot clear it by accident.
+    project: el('select', { disabled: !projectChoices, title: boundCompany ? 'Project binding is read-only in this scoped checkpoint.'
+        : projectChoices ? '' : 'Projects could not be loaded; the current binding is kept.' },
+      el('option', { value: '' }, 'Company-wide (no project)'),
+      [...(projectChoices || []).filter(x => x.status !== 'complete' || x.slug === p.project?.slug),
+        ...(!projectChoices && p.project ? [p.project] : [])]
+        .map(x => el('option', { value: x.slug, selected: x.slug === p.project?.slug }, x.name))),
   };
   let networkLoaded = f.network.value;   // the stored value as far as this editor knows; moves on each successful save
   if (rt) f.kind.disabled = true;
@@ -3109,7 +3141,8 @@ async function viewRoles(slug, sub) {
   ])];
   let spawnRuntime;
   detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New role' : p.title),
-    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to)), runtimeElement,
+    el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to),
+      field('Project: its guidance is this role\'s default context', f.project)), runtimeElement,
     field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
     el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
     field(networkApplies ? 'Network access for agents in this role (Codex: shell sandbox; Claude: web tools only, shell not enforced on Windows). Applies from the next turn.'
@@ -3117,10 +3150,10 @@ async function viewRoles(slug, sub) {
     el('div', { class: 'actions' }, roleAct(isNew ? 'Create role' : 'Save', async () => {
       if (!isCurrent()) throw Error('Obsolete company action');
       if (rt?.valid === false) throw Error('Role runtime selection unavailable');
-      const kind = f.kind.value, settings = rt ? { account: rt.account.value, model: rt.modelValue } : runtime.settings();
+      const kind = f.kind.value, rebound = projectChanged(), settings = rt ? { account: rt.account.value, model: rt.modelValue } : runtime.settings();
       // sent only when changed, so a save never resets a setting the page could not load
       const network = f.network.value === networkLoaded ? {} : { network: f.network.value === '' ? null : f.network.value === 'on' };
-      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, ...settings, can_manage: f.can_manage.checked, expertise: list(f.expertise.value), ...network });
+      await tool('position_define', { slug: f.slug.value.trim(), title: f.title.value, kind, reports_to: f.reports_to.value, description: f.description.value, role_prompt: f.role_prompt.value, ...settings, can_manage: f.can_manage.checked, expertise: list(f.expertise.value), ...network, ...(rebound ? { project: f.project.value } : {}) });
       networkLoaded = f.network.value;
       if (!isCurrent()) return 'Saved';
       if (isNew) location.hash = '#/roles/' + f.slug.value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -3129,7 +3162,7 @@ async function viewRoles(slug, sub) {
           spawnRuntime.setConfiguration(spawnModels({ pairs: settings.worker_model_pairs, models: settings.worker_models }));
         }
         refresh();
-        if (kind !== p.kind && detail.isConnected) route();
+        if ((kind !== p.kind || rebound) && detail.isConnected) route();   // T-2: regroup the list
       }
       return 'Saved. Applies when a new session starts.';
     }))));

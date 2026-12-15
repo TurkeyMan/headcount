@@ -70,7 +70,8 @@ export function managementValue(h: Harness, staffId: number, read: ManagementRea
     const positions = h.positions();
     return positions.map(position => ({ slug: position.slug, title: position.title, kind: position.kind,
       reports_to: positions.find(parent => parent.id === position.reports_to)?.slug ?? null,
-      occupants: h.occupants(position.id).map(staff => staff.handle), can_manage: !!position.can_manage }));
+      occupants: h.occupants(position.id).map(staff => staff.handle), can_manage: !!position.can_manage,
+      project: h.roleProject(position) }));
   }
   if (read.resource === 'projects') {
     return projectSummary(h);

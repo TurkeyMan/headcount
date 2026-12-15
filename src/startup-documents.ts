@@ -98,7 +98,9 @@ export function startupDocuments(h: Harness, session: Session, staff: Staff, rol
   const config = h.startupGuidance();
   if (!config) return;
   const ticket = session.ticket_id ? h.ticket(session.ticket_id) : undefined;
-  const project = ticket?.project_id ? h.project(ticket.project_id) : undefined;
+  // T-2: the ticket's project wins; without one, the role's project is the default context.
+  const projectId = ticket?.project_id ?? role?.project_id ?? null;
+  const project = projectId ? h.project(projectId) : undefined;
   const managers = h.managersOf(staff).map(person => '@' + person.handle);
   const lifecycle = ticket
     ? ticket.assignee_id === staff.id ? 'ticket'
