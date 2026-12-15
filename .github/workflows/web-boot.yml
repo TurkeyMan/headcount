@@ -31,6 +31,7 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/start-failure.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/pool-add.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/host-pause.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/recovery-hold.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/markdown.ts
       - run: node --disable-warning=ExperimentalWarning test/burn.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/burn.ts

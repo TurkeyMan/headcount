@@ -9,6 +9,7 @@ import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { requestRestart } from './host-control.ts';
+import { holdsOverview, previewRelease, releaseHold } from './recovery-release.ts';
 import { approveLanding, assertLandingRebase, requestLanding, landingStatus } from './landing-queue.ts';
 import { reviewPacketSchema, reviewVerdictSchema, reviewCriteriaSchema } from './reviews.ts';
 import { backfillSessionInstructions } from './home-bootstrap.ts';
@@ -110,6 +111,27 @@ const inside = (root: string, p: string) => { const r = relative(root, p); retur
 tool('host_restart', 'Gracefully restart the host. Active sessions resume; idle sessions stay idle. Requires management rights. dry_run defaults to true and lists turns that would be interrupted and sessions already queued.', {
   dry_run: z.boolean().optional(),
 }, (c, a) => { requireManager(c); return requestRestart(c.h, c.staffId, a.dry_run ?? true); });
+// T-291 (V-884, D-151): the only supported way to end a T-283 recovery hold. Human managers only, and only in the Serve whose
+// Host owns this home (recovery-release.ts refuses anywhere else). Agents never see it; secondary companies are refused.
+tool('host_hold_release', 'Humans with management rights: list recovery-held sessions, preview releasing one, or release it. A session is held when the host restarted without proof that its previous runtime stopped. Without session: list holds. With session only: preview (diagnostics, effect, duplicate-work risk and a token); nothing changes. With confirm: release exactly that hold, once, recording your attestation. Runs only in the Serve that owns the host (from a terminal: harness hold-release S-n).', {
+  session: id('S-n').optional(),
+  confirm: z.object({
+    owner_nonce: z.string().min(1).describe('hold.owner_nonce from the preview'),
+    token: z.string().regex(/^[0-9a-f]{64}$/).describe('token from the preview'),
+    method: z.enum(['checked', 'rebooted']).describe('How you established that no prior runtime survives: you checked, or the machine was rebooted'),
+    no_surviving_runtime_known: z.literal(true).describe('Your attestation: you know of no surviving runtime of the previous host for this session'),
+    note: z.string().max(500).optional(),
+  }).strict().optional(),
+}, (c, a) => {
+  requireManager(c);
+  if (a.session === undefined) {
+    if (a.confirm) throw new HarnessError('confirm needs the session it releases.');
+    return holdsOverview(c.h, c.staffId);
+  }
+  const sessionId = parseId(a.session);
+  return a.confirm ? releaseHold(c.h, c.staffId, sessionId, a.confirm) : previewRelease(c.h, c.staffId, sessionId);
+}, true);
+defs[defs.length - 1].humanOnly = true;
 tool('host_pause', 'Pause or resume all agents at once (humans and managers). Paused: turns in progress finish, then nothing new is delivered or started; notices, messages and queued work wait and go out on resume. Survives host restarts. Agents paused individually with staff_pause stay paused after a global resume.', {
   paused: z.boolean(),
 }, (c, a) => c.h.setHostPaused(c.staffId, a.paused));
