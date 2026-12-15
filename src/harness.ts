@@ -16,6 +16,7 @@ import type { Provider, Runtime } from './providers.ts';
 import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink, reviewCriteriaSchema,
   snapshotCriteria, roundCriteria, criteriaProblem, criteriaChecklist, type ReviewCriterion, type RoundCriterion } from './reviews.ts';
 import type { PinnedHead, ReviewPacket, ReviewRound, ReviewVerdict, ReviewVerdictInput } from './reviews.ts';
+import type { ForgeLandingSnapshot, VerifiedMerge } from './forge-merge.ts';
 import { ghPrHead, githubPrUrl } from './pr-heads.ts';
 import type { PrHeadReader } from './pr-heads.ts';
 import { renderEntry } from './startup-documents.ts';
@@ -102,6 +103,11 @@ export type Ticket = {
   due_at: string | null; workdirs: string; result: string | null; created_at: string; updated_at: string;
 };
 export type TicketQuery = { status?: string; kind?: string; assignee?: string; owner?: string; project?: string; tags?: string[]; open_only?: boolean; unassigned?: boolean; query?: string; limit?: number };
+type TicketPatch = Partial<{
+  status: string; title: string; label: string; brief: string; kind: string; priority: string; due_at: string; owner: string; assignee: string;
+  now: string; result: string; workdirs: string[]; tags: string[]; add_depends_on: number[]; project: string; milestone: number;
+}>;
+type TicketSignoff = { mode: 'author' | 'review' | 'legacy'; reason?: string; heads?: PinnedHead[]; review_event_id?: number };
 export type Item = {
   id: number; owner_type: string; owner_id: number; kind: string; text: string; state: string;
   outcome: string | null; sub_ticket_id: number | null; reviewer_id: number | null;
@@ -2217,17 +2223,19 @@ export class Harness {
     return rows.length ? 'Code references (declared pointers; not merge evidence):\n' + rows.map(r => '  ' + codeRefText(r)).join('\n') : '';
   }
 
-  updateTicket(id: number, by: number, patch: Partial<{
-    status: string; title: string; label: string; brief: string; kind: string; priority: string; due_at: string; owner: string; assignee: string;
-    now: string; result: string; workdirs: string[]; tags: string[]; add_depends_on: number[]; project: string; milestone: number;
-  }>, signoff?: { mode: 'author' | 'review' | 'legacy'; reason?: string; heads?: PinnedHead[]; review_event_id?: number }): string {
+  updateTicket(id: number, by: number, patch: TicketPatch, signoff?: TicketSignoff): string {
+    return this.applyTicketUpdate(id, by, patch, signoff);
+  }
+
+  private applyTicketUpdate(id: number, by: number | null, patch: TicketPatch, signoff?: TicketSignoff,
+    forge?: { signoffEventId: number; merges: VerifiedMerge[] }): string {
     return this.db.tx(() => {
       const before = this.ticket(id), changes: string[] = [];
       // Who leads an epic carries the right to spawn workers for its sub-tickets (T-47), so only a manager may change it.
       const leadChange = (patch.kind !== undefined && patch.kind !== before.kind && (patch.kind === 'epic' || before.kind === 'epic'))
         || (before.kind === 'epic' && ((patch.owner && this.staff(patch.owner).id !== before.owner_id)
           || (patch.assignee !== undefined && ((patch.assignee ? this.staff(patch.assignee).id : null) !== before.assignee_id))));
-      if (leadChange && !this.canManage(this.staff(by))) fail(`Only a manager can change an epic's owner, assignee or kind: its lead may spawn workers for its sub-tickets. Ask ${this.handleOf(before.owner_id) ?? 'your manager'}.`);
+      if (leadChange && (by === null || !this.canManage(this.staff(by)))) fail(`Only a manager can change an epic's owner, assignee or kind: its lead may spawn workers for its sub-tickets. Ask ${this.handleOf(before.owner_id) ?? 'your manager'}.`);
       const set = (col: string, v: string | number | null) => this.db.run(`UPDATE tickets SET ${col}=?, updated_at=? WHERE id=?`, v, now(), id);
       let type = 'ticket.progress', loud = false, urgent = false;   // quiet progress reaches explicit subscribers only; loud changes also notify owner/assignee/creator
       if (patch.now !== undefined && patch.now !== before.now) { set('now', patch.now ? terse(patch.now, LINE, 'now') : ''); changes.push(`now: ${patch.now}`); }
@@ -2268,7 +2276,7 @@ export class Harness {
       }
       // A signed-off ticket stays signed off: a late status from the assignee (who cannot know it was closed) is dropped, the rest of the update applies.
       let dropped = '';
-      if (patch.status && patch.status !== before.status && closed(before.status) && by !== before.owner_id && !this.canManage(this.staff(by))) {
+      if (patch.status && patch.status !== before.status && closed(before.status) && by !== before.owner_id && (by === null || !this.canManage(this.staff(by)))) {
         dropped = `status unchanged: T-${id} is already signed off; ask the owner to reopen it`;
         patch = { ...patch, status: undefined };
       }
@@ -2280,9 +2288,8 @@ export class Harness {
           const open = this.itemsOf('ticket', id).filter(i => i.state === 'open' && !(patch.status === 'review' && i.reviewer_id));
           if (open.length) fail(`T-${id} cannot move to ${patch.status} with open items: ${open.map(i => `#${i.id} ${i.text}`).join('; ')}. Mark each done (with its outcome) or strike it (with the reason).`);
         }
-        if (patch.status === 'done') {
-          const actor = this.staff(by);
-          if (by !== before.owner_id && !this.canManage(actor))
+        if (patch.status === 'done' && !forge) {
+          if (by === null || (by !== before.owner_id && !this.canManage(this.staff(by))))
             fail('Only the owner or a manager records completion. Use review_request or ticket_sign_off to hand off your work.');
         }
         set('status', patch.status);
@@ -2308,7 +2315,7 @@ export class Harness {
       }
       if (!changes.length) return dropped || 'No changes';
       const body = changes.join('; ');
-      if (changes.some(c => !c.startsWith('now:'))) this.logTicket(id, by, 'change', changes.filter(c => !c.startsWith('now:')).join('; '));
+      if (by !== null && changes.some(c => !c.startsWith('now:'))) this.logTicket(id, by, 'change', changes.filter(c => !c.startsWith('now:')).join('; '));
       const after = this.ticket(id), parent = after.parent_id ? this.ticket(after.parent_id) : undefined;
       const transitioned = before.status !== after.status;
       const landed = type === 'ticket.landed', signedOff = type === 'ticket.signed_off';
@@ -2321,14 +2328,14 @@ export class Harness {
         ? `Landed: T-${id} "${after.title}" — ${excerpt(after.result ?? '(no result recorded)', 240)}`
         : signedOff
           ? `Signed off: T-${id} "${after.title}"${signoff?.reason ? ' — ' + signoff.reason : ''}`
-          : `T-${id} "${after.title}" — @${this.staff(by).handle}: ${body}`;
+          : `T-${id} "${after.title}" — ${this.handleOf(by)}: ${body}`;
       const assigneeBody = transitioned && after.status === 'cancelled'
         ? Object.fromEntries([before.assignee_id, after.assignee_id].filter(id => id !== null).map(id => [id,
           `${summary}. Stop work on this ticket. Record what you completed and retain anything others may need. Clean up your ticket workspace safely, then move to other assigned work or call session_end if nothing remains.`]))
         : this.assignmentCriteriaNotice(before.assignee_id, after, summary);
-      this.emit({ type, entity: ['ticket', id], actor: by, urgent, tags: this.tagsOf('ticket', id), project_id: after.project_id,
+      this.emit({ type, entity: ['ticket', id], actor: by ?? undefined, urgent, tags: this.tagsOf('ticket', id), project_id: after.project_id,
         statusTransition: transitioned, delivery: substantive ? 'batched' : 'fyi',
-        payload: transitioned ? { from: before.status, to: after.status, ...(signedOff ? { signoff } : {}) } : undefined,
+        payload: transitioned ? { from: before.status, to: after.status, ...(signedOff ? { signoff } : {}), ...(forge ? { forge } : {}) } : undefined,
         noticeBodyFor: assigneeBody,
         notify: [
           substantive ? after.assignee_id : null, changedAssignment ? before.assignee_id : null,
@@ -2370,17 +2377,43 @@ export class Harness {
         WHERE entity_type='ticket' AND entity_id=? AND type='ticket.landed' ORDER BY id DESC LIMIT 1`, ticketId);
       if (landed?.previous !== 'signed_off') return null;
     }
-    const event = this.db.get<{ actor_id: number; created_at: string; payload: string }>(`SELECT actor_id, created_at, payload FROM events
+    const event = this.db.get<{ id: number; actor_id: number; created_at: string; payload: string }>(`SELECT id, actor_id, created_at, payload FROM events
       WHERE entity_type='ticket' AND entity_id=? AND type='ticket.signed_off' ORDER BY id DESC LIMIT 1`, ticketId);
     if (!event) return null;
     const evidence: { mode: string; reason?: string; heads?: PinnedHead[]; review_event_id?: number } = JSON.parse(event.payload).signoff;
     const round = evidence.review_event_id && this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE result_event_id=?', evidence.review_event_id);
     const heads = round ? this.roundHeads(round).current_heads : evidence.heads;
-    return { mode: evidence.mode, reason: evidence.reason, heads, by: this.handleOf(event.actor_id), at: event.created_at };
+    return { eventId: event.id, mode: evidence.mode, reason: evidence.reason, heads, by: this.handleOf(event.actor_id), at: event.created_at };
+  }
+
+  forgeLandingSnapshot(id: number): ForgeLandingSnapshot | undefined {
+    const ticket = this.ticket(id);
+    if (ticket.status !== 'signed_off') return;
+    const signoff = this.ticketSignOff(id);
+    if (!signoff?.heads?.length) return;
+    const refs = this.codeRefs(id);
+    const declared = [...refs.map(ref => ref.pr_url).filter(Boolean),
+      ...(ticket.result?.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/g) ?? [])];
+    if (declared.some(pr => !signoff.heads!.some(head => head.pr === pr))) return;
+    return { company: this.context.id, ticket: id, eventId: signoff.eventId, heads: signoff.heads,
+      refs: refs.map(ref => [ref.id, ref.version]), project: ticket.project_id, result: ticket.result };
+  }
+
+  /** Internal only. The poller supplies evidence and a synchronous check of the live connection mapping. */
+  completeFromForge(snapshot: ForgeLandingSnapshot, merges: VerifiedMerge[], connectionIsCurrent: () => boolean): boolean {
+    return this.db.tx(() => {
+      if (snapshot.company !== this.context.id || !connectionIsCurrent()
+        || JSON.stringify(this.forgeLandingSnapshot(snapshot.ticket)) !== JSON.stringify(snapshot)
+        || this.itemsOf('ticket', snapshot.ticket).some(item => item.state === 'open')) return false;
+      if (merges.length !== snapshot.heads.length || snapshot.heads.some(head => !merges.some(merge =>
+        merge.key.company === snapshot.company && merge.pr === head.pr && merge.head === head.head))) return false;
+      this.applyTicketUpdate(snapshot.ticket, null, { status: 'done' }, undefined, { signoffEventId: snapshot.eventId, merges });
+      return true;
+    });
   }
 
   /** Implicit expertise recipients receive landings as FYI. An explicit watch can opt them into regular delivery. */
-  private landingExperts(t: Ticket, by: number) {
+  private landingExperts(t: Ticket, by: number | null) {
     const tags = this.tagsOf('ticket', t.id);
     if (!tags.length) return [];
     const marks = tags.map(() => '?').join(','), at = now();
