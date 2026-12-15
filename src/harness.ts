@@ -17,6 +17,7 @@ import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultTe
   snapshotCriteria, roundCriteria, criteriaProblem, criteriaChecklist, type ReviewCriterion, type RoundCriterion } from './reviews.ts';
 import type { PinnedHead, ReviewPacket, ReviewRound, ReviewVerdict, ReviewVerdictInput } from './reviews.ts';
 import type { ForgeLandingSnapshot, VerifiedMerge } from './forge-merge.ts';
+import type { CiOutcome, SignoffCandidate } from './forge-ci.ts';
 import { ghPrHead, githubPrUrl } from './pr-heads.ts';
 import type { PrHeadReader } from './pr-heads.ts';
 import { renderEntry } from './startup-documents.ts';
@@ -108,6 +109,8 @@ type TicketPatch = Partial<{
   now: string; result: string; workdirs: string[]; tags: string[]; add_depends_on: number[]; project: string; milestone: number;
 }>;
 type TicketSignoff = { mode: 'author' | 'review' | 'legacy'; reason?: string; heads?: PinnedHead[]; review_event_id?: number };
+type PendingForgeSignoff = { id: number; candidate: SignoffCandidate };
+type CiTransition = CiOutcome & { candidateId: number };
 export type Item = {
   id: number; owner_type: string; owner_id: number; kind: string; text: string; state: string;
   outcome: string | null; sub_ticket_id: number | null; reviewer_id: number | null;
@@ -211,7 +214,12 @@ export class Harness {
   db: DB;
   /** T-243: how a PR-link review packet learns each PR's head. Tests replace it; production asks gh as the operator. */
   prHeadReader: PrHeadReader = ghPrHead;
-  constructor(db: DB = new DB()) { this.db = db; this.ensureDefaultAccounts(); }
+  private readonly ticketCiEnabled?: (ticket: Ticket) => boolean;
+  constructor(db: DB = new DB(), ticketCiEnabled?: (ticket: Ticket) => boolean) {
+    this.db = db;
+    this.ticketCiEnabled = ticketCiEnabled;
+    this.ensureDefaultAccounts();
+  }
 
   get context() { return this.db.context; }
 
@@ -2228,7 +2236,7 @@ export class Harness {
   }
 
   private applyTicketUpdate(id: number, by: number | null, patch: TicketPatch, signoff?: TicketSignoff,
-    forge?: { signoffEventId: number; merges: VerifiedMerge[] }): string {
+    forge?: { signoffEventId: number; merges: VerifiedMerge[] }, ci?: CiTransition): string {
     return this.db.tx(() => {
       const before = this.ticket(id), changes: string[] = [];
       // Who leads an epic carries the right to spawn workers for its sub-tickets (T-47), so only a manager may change it.
@@ -2293,7 +2301,7 @@ export class Harness {
             fail('Only the owner or a manager records completion. Use review_request or ticket_sign_off to hand off your work.');
         }
         set('status', patch.status);
-        if (patch.status !== 'review' && patch.status !== 'signed_off' && !closed(patch.status)) {
+        if (patch.status !== 'review' && patch.status !== 'signed_off' && !closed(patch.status) && ci?.state !== 'fail') {
           this.db.run('UPDATE review_rounds SET superseded_at=? WHERE ticket_id=? AND superseded_at IS NULL', now(), id);
           for (const r of this.db.all<{ item_id: number }>('SELECT DISTINCT item_id FROM review_rounds WHERE ticket_id=?', id)) {
             this.db.run(`UPDATE items SET state='open', outcome=NULL, updated_by=?, updated_at=? WHERE id=? AND state<>'struck'`, by, now(), r.item_id);
@@ -2328,14 +2336,16 @@ export class Harness {
         ? `Landed: T-${id} "${after.title}" — ${excerpt(after.result ?? '(no result recorded)', 240)}`
         : signedOff
           ? `Signed off: T-${id} "${after.title}"${signoff?.reason ? ' — ' + signoff.reason : ''}`
-          : `T-${id} "${after.title}" — ${this.handleOf(by)}: ${body}`;
+          : ci?.state === 'fail'
+            ? `CI failed for T-${id} "${after.title}". Address the failing checks and resubmit: ${ci.checks.filter(check => check.state === 'failure').map(check => check.url).join(', ')}`
+            : `T-${id} "${after.title}" — ${this.handleOf(by)}: ${body}`;
       const assigneeBody = transitioned && after.status === 'cancelled'
         ? Object.fromEntries([before.assignee_id, after.assignee_id].filter(id => id !== null).map(id => [id,
           `${summary}. Stop work on this ticket. Record what you completed and retain anything others may need. Clean up your ticket workspace safely, then move to other assigned work or call session_end if nothing remains.`]))
         : this.assignmentCriteriaNotice(before.assignee_id, after, summary);
       this.emit({ type, entity: ['ticket', id], actor: by ?? undefined, urgent, tags: this.tagsOf('ticket', id), project_id: after.project_id,
         statusTransition: transitioned, delivery: substantive ? 'batched' : 'fyi',
-        payload: transitioned ? { from: before.status, to: after.status, ...(signedOff ? { signoff } : {}), ...(forge ? { forge } : {}) } : undefined,
+        payload: transitioned ? { from: before.status, to: after.status, ...(signedOff ? { signoff } : {}), ...(forge ? { forge } : {}), ...(ci ? { ci } : {}) } : undefined,
         noticeBodyFor: assigneeBody,
         notify: [
           substantive ? after.assignee_id : null, changedAssignment ? before.assignee_id : null,
@@ -2365,7 +2375,117 @@ export class Harness {
     const heads = links.length ? this.readPrHeads(links, 'sign-off') : undefined;
     return this.db.tx(() => {
       if (JSON.stringify(eligible()) !== JSON.stringify(links)) fail('The ticket PR links changed while being read. Retry sign-off.');
-      return this.updateTicket(ticketId, by, { status: 'signed_off' }, { mode: 'author', reason: why, heads });
+      return this.offerTicketSignoff(ticketId, by, { mode: 'author', reason: why, heads });
+    });
+  }
+
+  private ciSignoffBinding(ticket: Ticket) {
+    return JSON.stringify([ticket.assignee_id, ticket.project_id, ticket.result, this.codeRefs(ticket.id).map(ref => [ref.id, ref.version])]);
+  }
+
+  private offerTicketSignoff(ticketId: number, by: number, signoff: TicketSignoff) {
+    const ticket = this.ticket(ticketId);
+    const hasPr = !!signoff.heads?.length || this.codeRefs(ticketId).some(ref => ref.pr_url)
+      || !!ticket.result?.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/);
+    if (!this.ticketCiEnabled?.(ticket) || !hasPr) return this.updateTicket(ticketId, by, { status: 'signed_off' }, signoff);
+    const binding = this.ciSignoffBinding(ticket);
+    const previous = this.latestForgeSignoff(ticketId);
+    if (previous?.candidate.binding === binding && previous.candidate.by === by
+      && JSON.stringify(previous.candidate.signoff.heads) === JSON.stringify(signoff.heads)) {
+      const failed = this.recordedCiFailure(ticketId, previous.id);
+      if (failed && !this.ciSignoffStatusChanged(ticketId, previous.id, true)) {
+        this.recordPendingForgeSignoff(ticketId, { by, signoff, binding, retryAfter: failed });
+        return 'Resubmitted. Waiting for a newer CI attempt.';
+      }
+      if (!this.ciSignoffStatusChanged(ticketId, previous.id)) return 'Sign-off is already waiting for required CI.';
+    }
+    this.recordPendingForgeSignoff(ticketId, { by, signoff, binding });
+    return 'Sign-off recorded. Waiting for required CI on the exact pull request heads.';
+  }
+
+  private recordPendingForgeSignoff(ticketId: number, candidate: SignoffCandidate) {
+    this.emit({ type: 'ticket.ci_pending', entity: ['ticket', ticketId], actor: candidate.by, explicitOnly: true,
+      summary: 'Waiting for required CI.', payload: { candidate } });
+  }
+
+  private latestForgeSignoff(ticketId: number) {
+    const row = this.db.get<{ id: number; payload: string }>(`SELECT id,payload FROM events WHERE entity_type='ticket'
+      AND entity_id=? AND type='ticket.ci_pending' ORDER BY id DESC LIMIT 1`, ticketId);
+    return row && { id: row.id, candidate: JSON.parse(row.payload).candidate as SignoffCandidate };
+  }
+
+  private recordedCiFailure(ticketId: number, candidateId: number) {
+    const row = this.db.get<{ checks: string }>(`SELECT json_extract(payload, '$.ci.checks') checks FROM events
+      WHERE entity_type='ticket' AND entity_id=? AND type='ticket.status'
+      AND json_extract(payload, '$.ci.candidateId')=? AND json_extract(payload, '$.ci.state')='fail'`, ticketId, candidateId);
+    return row && (JSON.parse(row.checks) as CiOutcome['checks']).filter(check => check.state === 'failure');
+  }
+
+  private ciSignoffStatusChanged(ticketId: number, candidateId: number, afterFailure = false) {
+    const latest = this.db.get<{ type: string; failedCandidate: number | null }>(`SELECT type, json_extract(payload, '$.ci.candidateId') failedCandidate
+      FROM events WHERE entity_type='ticket' AND entity_id=? AND id>? AND type IN ('ticket.status','ticket.signed_off','ticket.landed')
+        AND json_extract(payload, '$.to') IS NOT NULL ORDER BY id DESC LIMIT 1`, ticketId, candidateId);
+    return afterFailure ? latest?.type !== 'ticket.status' || latest.failedCandidate !== candidateId : !!latest;
+  }
+
+  private currentCiSignoff(ticketId: number, candidate: SignoffCandidate) {
+    const ticket = this.ticket(ticketId), signoff = candidate.signoff;
+    if (!this.ticketCiEnabled?.(ticket) || this.ciSignoffBinding(ticket) !== candidate.binding
+      || this.staff(candidate.by).status !== 'active' || this.itemsOf('ticket', ticketId).some(item => item.state === 'open')) return false;
+    const declared = [...this.codeRefs(ticketId).map(ref => ref.pr_url).filter(Boolean),
+      ...(ticket.result?.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/g) ?? [])];
+    if (declared.some(pr => !signoff.heads?.some(head => head.pr === pr))) return false;
+    const round = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', ticketId);
+    if (signoff.mode === 'author') return ticket.assignee_id === candidate.by
+      && (!round || (!!round.superseded_at && (!round.result_json || JSON.parse(round.result_json).verdict !== 'changes_requested')));
+    if (signoff.mode !== 'review' || !round || round.superseded_at || round.result_event_id !== signoff.review_event_id
+      || !round.result_json || JSON.parse(round.result_json).verdict !== 'pass') return false;
+    return JSON.stringify(this.roundHeads(round).current_heads) === JSON.stringify(signoff.heads);
+  }
+
+  pendingForgeSignoff(ticketId: number): PendingForgeSignoff | undefined {
+    const pending = this.latestForgeSignoff(ticketId);
+    if (!pending || this.ciSignoffStatusChanged(ticketId, pending.id) || !this.currentCiSignoff(ticketId, pending.candidate)) return;
+    const status = this.ticket(ticketId).status;
+    if (status === 'in_progress' || (status === 'review' && pending.candidate.signoff.mode === 'review')) return pending;
+  }
+
+  /** A failed candidate cannot promote until the assignee explicitly retries with the same exact evidence. */
+  resubmitForgeSignoff(ticketId: number, by: number): boolean {
+    const retry = () => {
+      const pending = this.latestForgeSignoff(ticketId), ticket = this.ticket(ticketId);
+      if (!pending || ticket.status !== 'in_progress' || ticket.assignee_id !== by || this.staff(by).status !== 'active'
+        || this.ciSignoffStatusChanged(ticketId, pending.id, true) || !this.recordedCiFailure(ticketId, pending.id)
+        || !this.currentCiSignoff(ticketId, pending.candidate)) return;
+      return pending;
+    };
+    const pending = retry(), heads = pending?.candidate.signoff.heads;
+    if (!pending || !heads?.length) return false;
+    const liveHeads = this.readPrHeads(heads.map(head => head.pr), 'sign-off');
+    if (JSON.stringify(liveHeads) !== JSON.stringify(heads)) return false;
+    return this.db.tx(() => {
+      if (retry()?.id !== pending.id) return false;
+      this.recordPendingForgeSignoff(ticketId, { ...pending.candidate, retryAfter: this.recordedCiFailure(ticketId, pending.id) });
+      return true;
+    });
+  }
+
+  applyForgeCi(ticketId: number, pending: PendingForgeSignoff, outcome: CiOutcome, policyIsCurrent: () => boolean): boolean {
+    return this.db.tx(() => {
+      const current = this.pendingForgeSignoff(ticketId);
+      if (!current || current.id !== pending.id || !policyIsCurrent()) return false;
+      const ci = { ...outcome, candidateId: pending.id };
+      if (ci.state === 'pass') {
+        this.applyTicketUpdate(ticketId, current.candidate.by, { status: 'signed_off' }, current.candidate.signoff, undefined, ci);
+      } else if (this.ticket(ticketId).status === 'in_progress') {
+        // Author sign-off waited in In progress, so handback needs its own event here.
+        this.emit({ type: 'ticket.status', entity: ['ticket', ticketId], notify: [this.ticket(ticketId).assignee_id], delivery: 'batched',
+          summary: `CI failed for T-${ticketId}. Address the failing checks and resubmit: ${ci.checks.filter(check => check.state === 'failure').map(check => check.url).join(', ')}`,
+          payload: { from: 'in_progress', to: 'in_progress', ci } });
+      } else {
+        this.applyTicketUpdate(ticketId, null, { status: 'in_progress' }, undefined, undefined, ci);
+      }
+      return true;
     });
   }
 
@@ -3978,7 +4098,7 @@ export class Harness {
       // T-247: the host, not the reviewer, marks the reviewed PR(s) ready. A failure there shows on the ticket; the verdict stands.
       if (result.verdict === 'pass') {
         const heads = this.roundHeads(r).current_heads;
-        this.updateTicket(ticketId, by, { status: 'signed_off' }, { mode: 'review', heads, review_event_id: event });
+        this.offerTicketSignoff(ticketId, by, { mode: 'review', heads, review_event_id: event });
         if (heads?.length) this.queuePrActions(ticketId, r.request_event_id, 'ready', heads.map(h => h.pr), by);
       }
       return text;
