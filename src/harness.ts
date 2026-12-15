@@ -1621,6 +1621,10 @@ export class Harness {
   readConversation(convId: number, readerId: number, opts: { after_id?: number; before_id?: number; limit?: number; around_id?: number; before?: number; after?: number } = {}) {
     if (opts.around_id !== undefined) return this.readConversationAround(convId, readerId, opts.around_id, opts);
     if (opts.before !== undefined || opts.after !== undefined) fail('before and after counts need around_id (a message ID).');
+    // T-313: every page bound is checked here, so no caller can hand SQLite a negative (unbounded) LIMIT. limit 0 is a metadata-only read.
+    const limit = Harness.pageCount(opts.limit, 'limit', 40, 200);
+    for (const [name, v] of [['before_id', opts.before_id], ['after_id', opts.after_id]] as const)
+      if (v !== undefined && (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1)) fail(`${name} must be a message ID (a positive whole number).`);
     const c = this.conversation(convId);
     // signal for branching (T-40 design): an outsider mentioned here found its context window too short
     const reader = this.staff(readerId);
@@ -1630,7 +1634,7 @@ export class Harness {
     let msgs = this.db.all<{ id: number; author: string; at: string; body: string }>(
       `SELECT m.id, '@'||s.handle AS author, m.created_at AS at, m.body FROM messages m JOIN staff s ON s.id=m.author_id
        WHERE m.conversation_id=? AND m.id>? AND m.id<? ORDER BY m.id ${opts.after_id ? 'ASC' : 'DESC'} LIMIT ?`,
-      convId, opts.after_id ?? 0, opts.before_id ?? Number.MAX_SAFE_INTEGER, Math.min(opts.limit ?? 40, 200));
+      convId, opts.after_id ?? 0, opts.before_id ?? Number.MAX_SAFE_INTEGER, limit);
     if (!opts.after_id) msgs = msgs.reverse();
     if (msgs.length) this.db.run('UPDATE conversation_members SET last_read_id=MAX(last_read_id,?) WHERE conversation_id=? AND staff_id=?', msgs[msgs.length - 1].id, convId, readerId);
     return { ...this.conversationHeader(c), messages: msgs };

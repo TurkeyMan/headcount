@@ -414,9 +414,10 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   throws(() => guest('conv_post', { conversation: `C-${c}`, message: 'and another thing' }), /already answered the mention/);
   const signals = (t: string) => h.db.get<{ n: number }>('SELECT COUNT(*) n FROM events WHERE type=? AND entity_id=?', t, c)!.n;
   assert.equal(signals('mention.refused'), 1, 'a refused second post is counted');
-  guest('conv_read', { conversation: `C-${c}`, before_id: 5 });
+  throws(() => guest('conv_read', { conversation: `C-${c}` }), /Say how much of C-\d+ to read/);   // T-313: agents choose the amount
+  guest('conv_read', { conversation: `C-${c}`, before_id: 5, limit: 10 });
   assert.equal(signals('mention.paged'), 1, 'an outsider paging back is counted');
-  morgan('conv_read', { conversation: `C-${c}` });
+  morgan('conv_read', { conversation: `C-${c}`, limit: 5 });
   assert.equal(signals('mention.paged'), 1, 'members reading are not');
   as('sam')('conv_post', { conversation: `C-${c}`, message: 'Thanks, noted.' });
   assert.equal(notices('extra0').length, 0, 'a reply to the guest does not draw them back in');

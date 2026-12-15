@@ -288,8 +288,10 @@ tool('attachment_view', 'Look at an image someone posted in a conversation. Mess
   const x = c.h.attachment(parseId(a.attachment));
   return new ToolImage(`A-${x.id}: ${x.mime}, ${x.bytes < 1024 ? `${x.bytes} bytes` : `${Math.round(x.bytes / 1024)} KB`}, posted by ${x.author} in C-${x.conversation_id} at ${x.created_at}`, x.mime, readFileSync(x.file));
 });
-tool('conv_read', 'Read a conversation transcript (any conversation, including ones you were not part of). "C-5" returns the latest messages; page back with before_id. "C-5:812" names one post (message 812) and returns just that post; add before/after to include that many older/newer messages around it (oldest first; the reply says whether more exists either side). A message ID is "id" here, "message_id" in search, or the last number of a web link …/#/conversations/C-5/message/812.', {
-  conversation: id('e.g. C-5, or C-5:812 for one post and its surroundings'), limit: z.number().optional(), before_id: z.number().optional(), after_id: z.number().optional(),
+tool('conv_read', 'Read a conversation transcript (any conversation, including ones you were not part of). Say how much you need. "C-5:812" names one post (message 812) and returns just that post; add before/after to include that many older/newer messages around it (oldest first; the reply says whether more exists either side). Or give limit for the latest N messages of "C-5", paging back with before_id (or forward with after_id) and the same limit; limit 0 returns only the header. A message ID is "id" here, "message_id" in search, or the last number of a web link …/#/conversations/C-5/message/812.', {
+  conversation: id('e.g. C-5, or C-5:812 for one post and its surroundings'),
+  limit: z.number().optional().describe('How many messages, 0-200: the latest, or the next page from before_id/after_id. Agents must give this unless they name a post.'),
+  before_id: z.number().optional(), after_id: z.number().optional(),
   around_id: z.number().optional().describe('Message ID to centre on (same as C-5:812); must belong to this conversation. Not combinable with limit, before_id or after_id.'),
   before: z.number().optional().describe(`Centered read: older messages to include, 0-${AROUND_MAX} (default ${AROUND_DEFAULT})`),
   after: z.number().optional().describe(`Centered read: newer messages to include, 0-${AROUND_MAX} (default ${AROUND_DEFAULT})`),
@@ -297,6 +299,11 @@ tool('conv_read', 'Read a conversation transcript (any conversation, including o
   const ref = parseConversationRef(a.conversation);
   if (ref.message !== undefined && a.around_id !== undefined && a.around_id !== ref.message)
     throw new HarnessError(`${a.conversation} already names message ${ref.message}; around_id ${a.around_id} conflicts with it. Give one anchor.`);
+  // T-313 (C-748): an agent chooses how much transcript enters its context. Humans (CLI, web) keep the default page.
+  // (before/after without an anchor fall through to readConversation's more specific error)
+  if (ref.message === undefined && a.around_id === undefined && a.limit === undefined && a.before === undefined && a.after === undefined
+      && c.h.staff(c.staffId).kind === 'agent')
+    throw new HarnessError(`Say how much of C-${ref.conversation} to read: name a post (C-${ref.conversation}:<message id>, with before/after for context), or give limit (1-200) for the latest messages, or with before_id/after_id to page.`);
   return c.h.readConversation(ref.conversation, c.staffId, { ...a, around_id: a.around_id ?? ref.message });
 });
 tool('conv_list', 'List conversations, most recently active first. Defaults to the ones you are in.', {
