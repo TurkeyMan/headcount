@@ -36,3 +36,11 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/people-escape-layers.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/people-touch-layers.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/message-panes-ordinary.ts
+        env:
+          FAILURE_DIR: ${{ runner.temp }}
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-boot-failure
+          path: ${{ runner.temp }}/*-failure.png
+          if-no-files-found: ignore

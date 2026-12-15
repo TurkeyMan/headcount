@@ -40,7 +40,7 @@ const messages = (h: Harness, conv: number) => h.db.all<{ body: string }>('SELEC
 
 const h = home('headcount', true);
 const browser = await chromium.launch({ executablePath: process.env.WEB_BOOT_CHROMIUM });
-const issues: string[] = [];
+const issues: string[] = [], consoleLines: string[] = [];
 let page!: Page;
 try {
   const web = await listen(h, openWebCompanies(h, 'operator', undefined));
@@ -48,11 +48,23 @@ try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   page = await context.newPage();
   page.on('pageerror', error => issues.push(error.message));
+  page.on('console', message => consoleLines.push(`${message.type()}: ${message.text()}`));
+  page.on('requestfailed', request => consoleLines.push(`requestfailed: ${request.method()} ${new URL(request.url()).pathname} ${request.failure()?.errorText}`));
+  page.on('response', async response => {
+    if (response.status() < 400) return;
+    let body = ''; try { body = (await response.text()).slice(0, 500); } catch {}
+    consoleLines.push(`response ${response.status()}: ${response.request().method()} ${new URL(response.url()).pathname} ${body}`);
+  });
   page.on('request', request => {
     const path = new URL(request.url()).pathname;
     if (request.method() === 'POST') posts.push(path); else if (path.startsWith('/api/')) reads.push(path);
   });
   await page.route('**/*', route => new URL(route.request().url()).origin === web.url ? route.continue() : route.abort());
+  // T-305: hold the entry's first state read so a member page is shown before the panes can install (S.me unknown),
+  // the order a fast hash navigation after load can produce. Its "Open beside" must still appear once state arrives.
+  let releaseState!: () => void;
+  const stateHeld = new Promise<void>(ok => { releaseState = ok; });
+  await page.route('**/api/company/*/state', async (route: Route) => { await stateHeld; await route.continue(); }, { times: 1 });
   await page.goto(web.url + '/');
   await page.waitForURL(/\/c\/[^/]+\//);
   const company = /\/c\/([^/]+)\//.exec(new URL(page.url()).pathname)![1];
@@ -65,7 +77,10 @@ try {
     // Canonical routes keep their single views; "Open beside" is an explicit, separate gesture.
     await page.goto(base + '#/team/alex/activity');
     const beside = page.locator('.tabs .open-beside');
-    await beside.waitFor();
+    await page.locator('.tabs').getByText('Activity').waitFor();   // member page shown while state is still held
+    assert.equal(await beside.count(), 0, 'no panes before state arrives');
+    releaseState();
+    await beside.waitFor({ timeout: 10_000 });
     assert.equal(await paneHost.isHidden(), true, 'Activity does not show panes');
     assert.equal(await beside.getAttribute('href'), '#/team/alex/pane');
     await page.goto(base + '#/team/alex/chat');   // a human's Chat tab stays the single view
@@ -359,7 +374,17 @@ try {
     pass('legacy unregistered page: no panes, /pane routes fall back to the canonical single views');
   }
 } catch (error) {
-  try { await page?.screenshot({ path: join(root, 'failure.png'), fullPage: true }); console.error(`screenshot: ${join(root, 'failure.png')}`); } catch {}
+  const shot = join(process.env.FAILURE_DIR || root, 'message-panes-ordinary-failure.png');
+  try { await page?.screenshot({ path: shot, fullPage: true }); console.error(`screenshot: ${shot}`); } catch {}
+  try {
+    console.error('page state:', JSON.stringify(await page?.evaluate(() => ({
+      url: location.href, title: document.title, bodyClass: document.body.className,
+      tabs: document.querySelector('.tabs')?.outerHTML ?? null,
+      view: (document.querySelector('#view-host') as HTMLElement | null)?.innerText?.slice(0, 2000) ?? null,
+    })), null, 1));
+  } catch (e) { console.error('page state unavailable:', e); }
+  console.error('console:', consoleLines.join('\n'));
+  console.error('page errors:', issues.join('\n'));
   throw error;
 } finally {
   await browser.close();

@@ -1786,7 +1786,8 @@ async function route() {
   const kbRenderEpoch=kbEpoch;
   if(injectedContext===null)return;
   // T-302: install once the registry and state (S.me) are known; the guard refuses legacy, unknown and injected pages.
-  if(typeof ensureOrdinaryPanes==='function'&&S.me)ensureOrdinaryPanes();
+  // T-305: a member page shown before the panes installed lacks "Open beside"; a fresh install rebuilds it below.
+  const panesInstalled=typeof ensureOrdinaryPanes==='function'&&S.me?!!ensureOrdinaryPanes():false;
   if (modelDialog && location.hash !== modelDialogHash) modelDialog.close();
   let [nextSection,nextHandle,nextTab]=parts();
   const nextMember=S.staff.find(s=>s.handle===nextHandle);
@@ -1794,7 +1795,7 @@ async function route() {
     nextTab='activity';history.replaceState(history.state,'',`#/team/${encodeURIComponent(nextHandle)}/activity`);
   }
   if(nextSection==='team'&&(['activity','chat','context'].includes(nextTab)||nextMember?.kind==='agent'&&['session','settings'].includes(nextTab)))local.set('member-tab',nextTab);
-  if(!messageWorkspace&&memberPresentation?.handle===nextHandle&&nextSection==='team'&&['activity','chat'].includes(nextTab)&&memberPresentation.isCurrent()){
+  if(!messageWorkspace&&!panesInstalled&&memberPresentation?.handle===nextHandle&&nextSection==='team'&&['activity','chat'].includes(nextTab)&&memberPresentation.isCurrent()){
     renderSide();memberPresentation.show(nextTab);return;
   }
   memberPresentation?.dispose();memberPresentation=null;
