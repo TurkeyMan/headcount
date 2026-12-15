@@ -43,7 +43,8 @@ function response(request){
 async function drain(){for(const request of pending.filter(p=>!p.done))reply(request,response(request));await flush();}
 async function select(key){const node=byKey(key);assert.ok(node&&!node.hidden&&!node.disabled,'available control '+key);node.click();await drain();}
 const initial=control.viewTickets('T-1');await flush();assert.equal(pending[0].url,'/api/tickets?filters=1');await drain();await initial;
-assert.deepEqual(shown(),['T-1','T-2','T-3']);assert.equal(root.querySelectorAll('[data-filter-key]').filter(n=>n.getAttribute('data-filter-key').startsWith('state:')).length,7);
+assert.deepEqual(shown(),['T-1','T-2','T-3']);assert.equal(root.querySelectorAll('[data-filter-key]').filter(n=>n.getAttribute('data-filter-key').startsWith('state:')).length,8);
+assert.ok(byKey('state:signed_off'));
 assert.equal(root.querySelectorAll('input').filter(n=>n.getAttribute('type')==='search').length,0);
 const selected=renders[0],draft=selected.nodes.find(n=>n.tag==='input');
 await select('state:done');assert.deepEqual(shown(),['T-2']);assert.equal(renders.length,1);assert.equal(draft.value,'unsaved selected detail');assert.ok(main.textContent.includes('Selected ticket is outside these filters'));

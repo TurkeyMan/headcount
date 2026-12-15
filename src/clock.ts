@@ -33,7 +33,8 @@ export function clockScan(h: Harness, at = Date.now()): ClockEvent[] {
     if (assignee?.status === 'paused') continue;
     const notify = (t.owner_id ? [t.owner_id] : assignee ? h.managersOf(assignee).map(s => s.id) : []).filter(active);
     if (!notify.length) continue;
-    const base = { entity: ['ticket', t.id] as ['ticket', number], notify, project_id: t.project_id, tags: h.tagsOf('ticket', t.id) };
+    const base = { entity: ['ticket', t.id] as ['ticket', number], notify, project_id: t.project_id,
+      tags: h.tagsOf('ticket', t.id), delivery: 'batched' as const };
     if (t.due_at && due('clock.ticket_overdue', 'ticket', t.id, Date.parse(t.due_at)))
       out.push({ ...base, type: 'clock.ticket_overdue', summary: `T-${t.id} "${t.title}" is overdue (due ${t.due_at}). Check its priority and next step.` });
     const changed = Math.max(Date.parse(t.updated_at), activity.get(t.id) ?? 0);

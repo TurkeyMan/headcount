@@ -150,7 +150,7 @@ try {
   const { Host } = await import('../src/host.ts');
   h.defineAccount({ name: 'claude', provider: 'claude', kind: 'default' });
   const prompts: string[] = [];
-  const host = new Host(h, { log: () => {}, backends: { query: ((args: any) => (async function* () {
+  const host = new Host(h, { log: () => {}, accountProbes: false, backends: { query: ((args: any) => (async function* () {
     const next = await args.prompt.next(); prompts.push(JSON.stringify(next.value.message.content));
     yield { ...next.value, isReplay: true };
     yield { type: 'result', subtype: 'success', is_error: false, result: '', user_message_uuids: [next.value.uuid] };
@@ -163,12 +163,15 @@ try {
   const first = JSON.parse(prompts.at(-1)!) as string;
   assert.match(first, /\[Review criteria for this ticket\. Every review round checks each by id, so let them shape your approach[^\]]*\]\n  - clean-series \(company\): The commit series is minimal and consolidated\.\n  - side:docs \(project side\): Docs updated\./);
   call(coder, 'review_request', { ticket: `T-${fresh}`, packet: { commit: 'd'.repeat(40) } });
-  assert.deepEqual(h.getReview(fresh).criteria.map(c => `  - ${c.id} (${c.scope}): ${c.text}`), first.split('\n').filter(l => l.startsWith('  - ')));
+  const startupCriteria = first.match(/\[Review criteria for this ticket[^\]]*\]\n((?:  - [^\n]+\n?)+)/)![1].trimEnd().split('\n');
+  assert.deepEqual(h.getReview(fresh).criteria.map(c => `  - ${c.id} (${c.scope}): ${c.text}`), startupCriteria);
+  assert.doesNotMatch(first, /"fresh assignment" filed by[^\n]*\nReview criteria/, 'the current ticket criteria appear only in the startup section');
   ok('a new assignee gets the current criteria in its first prompt, matching the snapshot when settings are unchanged');
 
   // Assignment to an agent whose session has already run: the assignment notice carries the criteria into its next turn.
   h.hire({ handle: 'lead', kind: 'agent', position: 'coder', manager: 'boss' });
   const lead = h.staff('lead').id;
+  h.subscribe(lead, 'event_type', 'ticket.*');
   call(boss, 'ticket_create', { title: 'later assignment', project: 'side', owner: 'lead' });
   const later = h.db.get<{ id: number }>('SELECT id FROM tickets WHERE title=?', 'later assignment')!.id;
   h.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", sid);

@@ -211,7 +211,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   kb_archive: 'record', kb_write: 'record', link_add: 'record', milestone_set: 'record',
   project_define: 'record', rest_note: 'record', review_submit: 'record', seat_assign: 'record',
   staff_set: 'record', startup_guidance_set: 'record', status_update: 'record', subscribe: 'record',
-  unsubscribe: 'record', template_define: 'record', ticket_create: 'record', ticket_note: 'record', ticket_update: 'record',
+  unsubscribe: 'record', template_define: 'record', ticket_create: 'record', ticket_note: 'record', ticket_update: 'record', ticket_sign_off: 'record',
   // Argument-dependent rules: anything outside the allowed arguments is refused like an unclassified tool.
   inbox: { class: 'record' as const, allow: () => true, note: 'read; mark_read=true writes read flags on the operator own notices' },
   broadcast_notice: { class: 'record' as const, allow: a => a?.delivery === undefined || a.delivery === 'next_turn', note: 'delivery omitted or next_turn only; wake_related_idle and wake_all_idle refused' },

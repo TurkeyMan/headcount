@@ -1,5 +1,5 @@
 // One model/controller for ordinary Tickets and optional future shell adapters.
-export const TICKET_STATES=Object.freeze(['backlog','open','in_progress','blocked','review','done','cancelled']);
+export const TICKET_STATES=Object.freeze(['backlog','open','in_progress','blocked','review','signed_off','done','cancelled']);
 const unique=values=>[...new Set(Array.isArray(values)?values:[])];
 export function ticketFilterState(value={}) {
   return Object.freeze({states:Object.freeze(unique(value.states).filter(s=>TICKET_STATES.includes(s))),

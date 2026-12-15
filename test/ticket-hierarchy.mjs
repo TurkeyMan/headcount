@@ -23,7 +23,7 @@ const doc={body:new Node('body'),activeElement:null,getElementById:id=>all(doc.b
 const el=(tag,attrs={},...children)=>{const n=new Node(tag);for(const[k,v]of Object.entries(attrs)){if(k==='class')n.className=v;else if(k.startsWith('on'))n.addEventListener(k.slice(2),v);else if(v!=null)n[k]=v;}n.append(...children);return n;};
 const html=readFileSync(new URL('../src/web/index.html',import.meta.url),'utf8');
 const editors=html.slice(html.indexOf('function ticketForm('),html.indexOf('const ticketUi ='));
-assert.equal(createHash('sha256').update(editors.replaceAll('\r\n','\n')).digest('hex'),'ccef43af9fbed85990b294ce72c8307d4c45df1d00371327005de1a3fdfa3c13','canonical ticket/item/signoff/code-reference editor block changed');
+assert.equal(createHash('sha256').update(editors.replaceAll('\r\n','\n')).digest('hex'),'6378713d869d856365c62532b451243756cf4abeea4fdfefc2da4835ad645d55','canonical ticket/item/signoff/code-reference editor block changed');
 const cost=html.slice(html.indexOf('const tok ='),html.indexOf('/** T-78:',html.indexOf('const tok =')));
 const renderer=html.slice(html.indexOf('const ticketUi ='),html.indexOf('async function viewTickets('));
 const calls=[],API='/api/company/alpha/';
@@ -39,7 +39,7 @@ const make=(ref,kind,status)=>({ref,kind,status,title:'Specific current ticket',
   command_results:[{id:7,item_id:1,exit_code:0,command:'synthetic command',by:'@worker',session_id:3,started_at:'start',ended_at:'end',cwd:'D:/synthetic',retained_bytes:10,original_bytes:20,tail:'<script>literal tail</script>',screenshot_mime:'image/png'}],
   log:{total:1,entries:[{at:'2030-01-01',by:'@worker',body:'Retained log reason'}]},
   spend:{turns:2,unpriced:1,uncounted:1,cost_usd:.1,tokens_in:100,tokens_out:50,cache_read:40,cache_write:20,api_estimate:{scope:ref,turns:2,usd:.04,covered_turns:1,assumptions:'Rates only estimate',rate_version:'v1',unsupported_turns:1,missing_token_turns:0,omitted_write_tokens:20,models:[],subscription_source:'https://example.test/rates'}}});
-for(const [index,kind,status]of [[1,'task','open'],[2,'epic','in_progress'],[3,'task','blocked'],[4,'task','done']]){
+for(const [index,kind,status]of [[1,'task','open'],[2,'epic','in_progress'],[3,'task','blocked'],[4,'task','done'],[5,'task','signed_off']]){
   const t=make('T-'+index,kind,status),root=render(t);doc.body.replaceChildren(root);
   let text=visible(root);assert.ok(text.includes(t.ref)&&text.includes(t.title)&&text.includes(status));
   for(const phrase of ['Current step visible','Required action must stay visible','Open outcome','BLOCKER MUST STAY VISIBLE','Blocking reason','Unknown nonterminal remains visible','Required review finding','Declared branch/main PR#11'])assert.ok(text.includes(phrase),phrase);
@@ -47,7 +47,7 @@ for(const [index,kind,status]of [[1,'task','open'],[2,'epic','in_progress'],[3,'
   const metadata=all(root).find(n=>has(n,'ticket-secondary')),history=all(root).find(n=>has(n,'ticket-history'));
   assert.equal(metadata.open,false);assert.equal(history.open,false);assert.ok(root.children.indexOf(metadata)>root.children.findIndex(n=>has(n,'ticket-actions')));
   const headings=all(root).filter(n=>n.tag==='h2').map(n=>n.textContent);assert.ok(headings.indexOf('Brief')>headings.findIndex(n=>n.startsWith('Risks')));
-  assert.equal(all(root).some(n=>n.tag==='button'&&n.textContent==='Sign off'),status!=='done');if(status==='done')assert.ok(text.includes('Completed result saved'));
+  assert.equal(all(root).some(n=>n.tag==='button'&&n.textContent==='Mark complete'),status!=='done');if(status==='done')assert.ok(text.includes('Completed result saved'));
   all(root).find(n=>n.tag==='button'&&n.textContent==='Edit ticket').emit('click');assert.deepEqual(calls.at(-1),['edit',t.ref]);
   const evidence=all(root).find(n=>n.id==='command-result-7');all(root).find(n=>n.tag==='a'&&n.textContent==='R-7').emit('click');assert.equal(evidence.open,true);assert.equal(evidence.scrolled,true);
   assert.equal(all(root).find(n=>n.download==='R-7.txt').href,API+'command-result/7/log');assert.equal(all(root).find(n=>n.tag==='img').src,API+'command-result/7/screenshot');

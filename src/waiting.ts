@@ -66,8 +66,8 @@ export function waitingOn(s: Staff, state: string, w: WaitInputs): Wait[] {
   if (!live || (live.ticket_id && !w.openIds.has(live.ticket_id))) return out;
   // Its ticket: the one it is assigned, or the one its session works. Until T-36, spawning a reviewer makes the reviewer the
   // assignee (T-25), so the author is found by its live session on the ticket, and reviewers by their seat in a reviewer pool.
-  for (const t of w.tickets.filter(t => t.status === 'review' && (t.assignee_id === s.id || t.id === live.ticket_id))) {
-    if (!w.reviewers.has(s.id))
+  for (const t of w.tickets.filter(t => ['review', 'signed_off'].includes(t.status) && (t.assignee_id === s.id || t.id === live.ticket_id))) {
+    if (t.status === 'review' && !w.reviewers.has(s.id))
       for (const x of w.onTicket.get(t.id) ?? []) if (w.reviewers.has(x.staff_id)) add(x.staff_id, { why: 'review', ...tref(t) });
     if (t.owner_id) add(t.owner_id, { why: 'signoff', ...tref(t) });
   }

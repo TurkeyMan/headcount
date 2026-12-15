@@ -150,7 +150,7 @@ function editTicket(t) {
     ['brief', 'Brief', values.brief, { multi: true }], ['assignee', 'Assignee handle (blank for unassigned)', values.assignee], ['owner', 'Owner handle (defaults to you)', values.owner],
     ['project', 'Project (P:slug)', values.project], ['due_at', 'Due date (YYYY-MM-DD)', values.due_at], ['tags', 'Tags (comma separated)', values.tags?.join(', ')]];
   if (fresh) for (const [k, cap] of ITEM_KINDS) fields.push([k, cap + ' (one item per line)', '', { multi: true }]);
-  else fields.push(['status', 'Status', t.status, { choices: ['backlog', 'open', 'in_progress', 'blocked', 'review', 'done', 'cancelled'] }],
+  else fields.push(['status', 'Status', t.status, { choices: ['backlog', 'open', 'in_progress', 'blocked', 'review', 'done', 'cancelled', ...(t.status === 'signed_off' ? ['signed_off'] : [])] }],
     ['now', 'Now', t.now, { max: 160 }], ['result', 'Result', t.result, { multi: true }]);
   ticketForm(fresh ? 'New ticket' : 'Edit ' + t.ref, fields, async v => {
     const args = fresh ? {} : { ticket: t.ref };
@@ -180,9 +180,9 @@ function editTicketItem(t, i) {
   });
 }
 function signOffTicket(t) {
-  ticketForm('Sign off ' + t.ref, [['result', 'Result', t.result, { multi: true }]], async v => {
+  ticketForm('Mark ' + t.ref + ' complete', [['result', 'Result', t.result, { multi: true }]], async v => {
     await tool('ticket_update', { ticket: t.ref, status: 'done', result: v.result }); await route();
-  }, 'Sign off');
+  }, 'Mark complete');
 }
 
   return {editTicket,editTicketItem,signOffTicket,editCodeRef,codeReferenceRow};
@@ -313,11 +313,14 @@ export function createTicketsView({sidebarHost,detailHost,context,api,tool,repor
       el('div',{class:'ticket-assignee'},t.assignee?refChip(t.assignee):'unassigned',t.due_at?' · due '+t.due_at.slice(0,10):''),
       t.now?el('div',{class:'ticket-now'},el('span',{class:'muted'},'Now '),linkify(t.now)):null,
       t.result?el('div',{class:'ticket-result'},el('strong',{},'Result '),md(t.result,true)):null,
+      t.sign_off?el('section',{class:'ticket-review'},el('h3',{},'Signed off'),
+        el('p',{},[t.sign_off.by,t.sign_off.mode==='author'?'Independent review skipped':'Independent approval',t.sign_off.reason].filter(Boolean).join(' · ')),
+        ...(t.sign_off.heads||[]).map(h=>el('p',{},el('a',{href:h.pr},h.pr),el('code',{},' '+h.head)))):null,
       t.review?el('section',{class:'ticket-review'},el('h3',{},`Review round ${t.review.round}${t.review.superseded?' · superseded':''}`),md(t.review.outcome)):null,
       sourceRefs,
       el('div',{class:'ticket-actions'},canEdit?action('Edit ticket',()=>editorFor().editTicket(t)):null,
         canItems?action('Add item',()=>editorFor().editTicketItem(t)):null,
-        t.can_sign_off!==false&&canEdit&&!['done','cancelled'].includes(t.status)?action('Sign off',()=>editorFor().signOffTicket(t)):null)),
+        t.can_sign_off!==false&&canEdit&&!['done','cancelled'].includes(t.status)?action('Mark complete',()=>editorFor().signOffTicket(t)):null)),
       groups,
       t.brief?.trim()?disclosure(ticketState,'brief','Brief',el('div',{class:'ticket-brief'},md(t.brief.trim()))):null,metadata,results,log);
     // Native disclosure state and keyboard focus survive data-driven polling replacements.

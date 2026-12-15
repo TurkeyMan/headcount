@@ -95,7 +95,7 @@ tool('land_review', 'Record a PASS for an exact reviewed master landing, bound t
   round: z.number().int().positive().describe('Exact round number from the review request'),
   ...landingObjects,
 }, (c, a) => approveLanding(c.h, c.staffId, { ...a, review_item: parseId(a.review_item) }));
-tool('land_request', 'Queue a reviewed head as manager using its exact land_review tuple. The host checks a clean merge into current master and publishes that commit. For an explicitly rebased head, supply the land_assert_rebase ID and tuple from events_recent(type="landing.rebase_asserted").', {
+tool('land_request', 'In legacy host landing mode only, queue a reviewed head as manager using its exact land_review tuple. In GitHub follower mode, merge the reviewed PR on GitHub. The host checks a clean merge into current master and publishes that commit. For an explicitly rebased head, supply the land_assert_rebase ID and tuple from events_recent(type="landing.rebase_asserted").', {
   review_item: id('Reviewer-owned check ID, e.g. 601'),
   rebase_assertion: z.number().int().positive().optional().describe('Assertion ID returned by land_assert_rebase for this exact tuple'),
   ...landingObjects,
@@ -402,7 +402,7 @@ tool('worktree_request', 'Ask primary Serve to create this ticket’s Git worktr
 tool('worktree_status', 'Read a worktree request. When ready, returns the actual path, topic branch, base ref and pinned base commit.', {
   request: z.number().int().positive(),
 }, (c, a) => worktreeStatus(c.h, a.request, c.staffId), true);
-tool('ticket_update', 'Change a ticket. Keep `now` current: one line saying where the work is at this moment (it is overwritten, not appended). Moving to "review" or "done" requires every item to be done or struck (only a review check may stay open at "review"; prefer review_request for that). The assignee hands off with status "review" plus a result; the owner (or a manager/human) signs off with "done".', {
+tool('ticket_update', 'Change a ticket. Keep `now` current: one line saying where the work is at this moment (it is overwritten, not appended). Use review_request for independent review or ticket_sign_off when review is unnecessary. Approval moves the ticket to signed_off. The owner or a manager records done after landing.', {
   ticket: id('e.g. T-12'), now: z.string().optional().describe('One line: where it is at right now'), status: z.enum(TICKET_STATUSES).optional(),
   result: z.string().optional().describe('Outcome and where the deliverable is (branch, PR, vault item, files)'), title: z.string().optional(),
   label: z.string().optional().describe('Short label of 1–2 words (max 24 chars) shown beside people in the UI; "" clears it'), brief: z.string().optional(),
@@ -455,11 +455,15 @@ tool('pr_policy_set', 'Managers: set how far behind its default branch an open t
   project: z.string().optional().describe('P:slug or slug; omit for the company value'),
 }, (c, a) => c.h.setPrPolicy(c.staffId, a));
 
+tool('ticket_sign_off', 'As the assignee, record why independent review is unnecessary and send the finished work to the owner for landing. Finish all checklist items first. Include PR links so the current heads are recorded. This creates no review verdict.', {
+  ticket: id('T-n'), reason: z.string().trim().min(1), prs: z.array(z.string()).max(12).optional(),
+}, (c, a) => c.h.signOffTicket(c.staffId, parseId(a.ticket), a.reason, a.prs));
+
 tool('review_get', 'Read the immutable source packet and full structured review report for a ticket/round. Same all-staff read access as ticket_get. Legacy rounds remain in their linked chat. Reports remain available after sign-off; no automatic expiry.', {
   ticket: id('T-n'), round: z.number().int().positive().optional(),
 }, (c, a) => c.h.getReview(parseId(a.ticket), a.round));
 
-tool('review_submit', 'Assigned reviewer only: submit one independent verdict for the exact current structured round/source_id from review_get. Include every actionable finding with P1/P2/P3, location and requested change, plus the full supporting report. If review_get lists criteria for the round (company/project review criteria), answer every one by id in criteria [{id, met, note}]; PASS needs all met, and an unmet one counts as a P2 finding and needs a note. PASS allows only optional P3 findings; changes_requested needs findings or an unmet criterion. One result notice goes only to the requester. Exact retries are idempotent; changed verdicts require rework/new review_request. This does not approve Git publication.', {
+tool('review_submit', 'Assigned reviewer only: submit one independent verdict for the exact current structured round/source_id from review_get. Include every actionable finding with P1/P2/P3, location and requested change, plus the full supporting report. If review_get lists criteria for the round (company/project review criteria), answer every one by id in criteria [{id, met, note}]; PASS needs all met, and an unmet one counts as a P2 finding and needs a note. PASS allows only optional P3 findings; changes_requested needs findings or an unmet criterion. The requester and assignee get actionable results. A PASS signs off the ticket and alerts the owner. Exact retries are idempotent; changed verdicts require rework/new review_request. This does not approve Git publication.', {
   ticket: id('T-n'), round: z.number().int().positive(), source_id: z.string().regex(/^[a-f0-9]{64}$/),
   ...reviewVerdictSchema.shape,
 }, (c, a) => c.h.submitReview(c.staffId, parseId(a.ticket), a.round, a.source_id,
@@ -543,9 +547,10 @@ tool('escalate', 'Raise a question, concern or problem you cannot or should not 
 }, (c, a) => c.h.escalate({ ...a, by: c.staffId, ticket_id: a.ticket ? parseId(a.ticket) : undefined }));
 
 // ── events ──
-tool('subscribe', 'Get notices automatically when something happens. target_type: ticket (T-12), conversation (C-5), kb_article (kb:slug), project (P:slug), tag (any record carrying it, e.g. a knowledge topic), staff (anything a person does), event_type (e.g. "ticket.status", "kb.*"). You are already notified about tickets you own/are assigned and conversations you are in.', {
+tool('subscribe', 'Get notices automatically when something happens. target_type: ticket (T-12), conversation (C-5), kb_article (kb:slug), project (P:slug), tag (any record carrying it, e.g. a knowledge topic), staff (anything a person does), event_type (e.g. "ticket.status", "kb.*"). Add project to an event_type watch to match only that project. Ownership, assignment and conversation membership already provide automatic notices.', {
   target_type: z.enum(['ticket', 'conversation', 'kb_article', 'project', 'tag', 'staff', 'event_type']), target: z.string(),
-}, (c, a) => c.h.subscribe(c.staffId, a.target_type, a.target));
+  project: z.string().optional().describe('Project filter for event_type only, e.g. P:server'),
+}, (c, a) => c.h.subscribe(c.staffId, a.target_type, a.target, a.project));
 tool('unsubscribe', 'Remove a subscription by its id (see subscriptions).', { id: z.number() }, (c, a) => { c.h.unsubscribe(c.staffId, a.id); return 'Unsubscribed'; });
 tool('subscriptions', 'Your current subscriptions.', {}, c => c.h.subscriptions(c.staffId));
 const broadcastTicket = z.union([z.string().trim().regex(/^(?:T-)?[0-9]+$/i), z.number().int().positive()]);

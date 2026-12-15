@@ -384,7 +384,9 @@ for (const runtime of ['claude', 'codex'] as const) {
   f.h.ctxSet(owner, 'standing', 'latest', 'Changed shared note');
   f.h.whoKnows = () => { throw new Error('A prepared successor must not rediscover'); };
   f.host['runClaude'] = async ({ prompt }) => {
-    assert.equal(prompt, replay);
+    assert.ok(prompt.startsWith(replay + '\n\n[Harness notices'), 'prepared input is preserved ahead of queued FYI');
+    assert.match(prompt.slice(replay.length), /side-context/i);
+    assert.doesNotMatch(prompt, /Changed personal note|Changed shared note/, 'a notice never includes the note values');
     assert.equal(f.h.session(successor.id).sdk_session_id, null);
     return {};
   };
