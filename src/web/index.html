@@ -1441,12 +1441,18 @@ function handleFromName(name) {
   return name.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, '').slice(0, 40).replace(/[-_]+$/, '');
 }
-/** T-193: "+" on a worker pool heading. Asks for a name, then hires an agent into the pool through staff_hire (management rights
- *  are checked server-side). The agent waits idle until someone gives it work. Cancel or Escape creates nothing. */
-function openPoolAdd(pos, trigger) {
+/** T-193: "+" on a worker pool heading. Asks for a name and, optionally, an explicit account|model pair (plus effort where the
+ *  account reports levels), then hires an agent into the pool through one staff_hire (management rights are checked server-side).
+ *  Automatic saves no pair. The agent waits idle until someone gives it work. Cancel or Escape creates nothing. */
+async function openPoolAdd(pos, trigger) {
   document.querySelector('dialog.pool-add-dialog')?.close();
   const epochAtOpen = contextEpoch;
   let busy = false;
+  // The pool's own choices only suggest models while the account is Automatic; a failed read leaves the list empty.
+  const choices = await api('positions').then(list => list.find(p => p.slug === pos.slug)?.role_model_choices, () => null);
+  const rt = await runtimePicker('', '', null, [...new Set([...(choices?.models ?? []), ...(choices?.pairs ?? []).map(p => p.model).filter(Boolean)])], api, 'pair');
+  if (epochAtOpen !== contextEpoch) return;
+  document.querySelector('dialog.pool-add-dialog')?.close();
   const name = el('input', { id: 'pool-add-name', autocomplete: 'off', maxlength: 80, placeholder: 'e.g. Ada', 'aria-describedby': 'pool-add-handle pool-add-error' });
   const handleLine = el('div', { id: 'pool-add-handle', class: 'muted' });
   const error = el('div', { id: 'pool-add-error', class: 'err', role: 'alert' });
@@ -1457,25 +1463,28 @@ function openPoolAdd(pos, trigger) {
     if (!n) return { problem: 'Enter a name.' };
     if (!h) return { problem: 'The name needs at least one letter or digit (a–z, 0–9) to make a handle.' };
     if (S.staff.some(s => s.handle === h)) return { h, problem: `@${h} is already taken. Choose a different name.` };
-    return { n, h };
+    const account = rt.account.value, model = rt.modelValue;
+    if (!account !== !model) return { h, pairProblem: true, problem: account ? 'Choose a model for this account, or set the account back to Automatic.' : 'Choose an account for this model, or clear the model for automatic selection.' };
+    return { n, h, pair: account ? { account, model, ...(rt.effortValue ? { effort: rt.effortValue } : {}) } : {} };
   };
   const preview = () => { const h = handleFromName(name.value.trim()); handleLine.textContent = h ? `Handle: @${h}` : 'Handle: derived from the name'; error.textContent = ''; };
   name.addEventListener('input', preview);
   const form = el('form', { onsubmit: async e => {
     e.preventDefault();
     const c = check();
-    if (c.problem) { error.textContent = c.problem; name.focus(); return; }
-    create.disabled = cancel.disabled = name.disabled = busy = true; error.textContent = '';
+    if (c.problem) { error.textContent = c.problem; (c.pairProblem ? rt.account : name).focus(); return; }
+    const inputs = [name, rt.account, rt.model.querySelector('input'), rt.effortField.querySelector('select')];
+    create.disabled = cancel.disabled = busy = true; inputs.forEach(x => { x.disabled = true; }); error.textContent = '';
     // The dialog stays open (busy) until the hire and the sidebar refresh settle. A navigation or company switch meanwhile
     // closes it; then the hire still completes, but nothing here redirects the user or writes into the removed dialog.
     const current = () => epochAtOpen === contextEpoch && dialog.open;
     try {
-      await tool('staff_hire', { handle: c.h, name: c.n, kind: 'agent', position: pos.slug });
+      await tool('staff_hire', { handle: c.h, name: c.n, kind: 'agent', position: pos.slug, ...c.pair });
     } catch (err) {
       if (!current()) return;
       const taken = /Handle @(\S+) is taken/.exec(err.message);
       error.textContent = taken ? `@${taken[1]} is already taken. Choose a different name.` : err.message;
-      create.disabled = cancel.disabled = name.disabled = busy = false; name.focus();
+      create.disabled = cancel.disabled = busy = false; inputs.forEach(x => { x.disabled = false; }); (taken ? name : rt.account).focus();
       return;
     }
     let refreshError = null;
@@ -1492,7 +1501,8 @@ function openPoolAdd(pos, trigger) {
         el('button', { type: 'button', onclick: () => dialog.close() }, 'Close')));
     form.querySelector('button')?.focus();
   } },
-    el('label', { for: 'pool-add-name' }, 'Name'), name, handleLine, error,
+    el('label', { for: 'pool-add-name' }, 'Name'), name, handleLine,
+    el('div', { class: 'grid2' }, field('Account', rt.account), field('Model', rt.model), rt.effortField), rt.says, error,
     el('p', { class: 'muted' }, 'The agent joins the pool and waits until you message it or give it a ticket.'),
     el('div', { class: 'actions' }, create, cancel));
   const dialog = el('dialog', { class: 'pool-add-dialog', 'aria-labelledby': 'pool-add-title' },
@@ -2787,10 +2797,12 @@ async function viewKb(slug) {
 
 // ── account + model picker: the account decides the runtime, and offers the models to choose from ──
 /** `fallback` says what leaving both on default comes to: { account, model, account_source, model_source }. */
+// roleSelection 'pair': blank is automatic selection per session; otherwise account and model are one explicit pair, used as chosen.
 async function runtimePicker(accountName, modelName, fallback, suitableModels = [], read = api, roleSelection = false) {
   const { accounts } = await read('accounts');
   const runs = a => a ? (a.provider === 'codex' ? 'Codex' : 'Claude Code') : '';
   const defaultAccountLabel = () => {
+    if (roleSelection === 'pair') return 'Automatic: chosen when each session starts';
     if (roleSelection || suitableModels.length) return 'Automatic: selected at worker creation';
     return fallback ? `Default: ${fallback.account || 'none'} (${fallback.account_source})` : 'Use saved role defaults';
   };
@@ -2818,6 +2830,18 @@ async function runtimePicker(accountName, modelName, fallback, suitableModels = 
   };
   const sync = () => {
     const chosen = accounts.find(x => x.name === account.value), a = chosen || accounts.find(x => x.name === fallback?.account);
+    if (roleSelection === 'pair') {
+      const typed = model.value.trim();
+      const offered = chosen ? (chosen.usage?.models ?? []).map(m => m.id) : suitableModels;
+      options.replaceChildren(...[...new Set(offered)].map(m => el('option', { value: m }, m)));
+      model.placeholder = chosen ? 'Choose a model this account offers' : 'Automatic';
+      syncEffort(chosen, typed);
+      says.textContent = chosen && typed ? `Uses ${typed} on ${chosen.name} exactly as chosen. If that account is held or out of quota, the agent waits for it.`
+        : chosen ? 'Choose a model for this account, or set the account back to Automatic.'
+          : typed ? 'Choose an account for this model, or clear the model for automatic selection.'
+            : 'Each new session gets an eligible account and model from the pool’s choices. Nothing is saved on the agent.';
+      return;
+    }
     if (roleSelection) {
       const advertised = suitableModels.length ? suitableModels : (chosen ? [chosen] : accounts)
         .map(a => a.default_model || a.usage?.default_model).filter(Boolean);

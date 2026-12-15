@@ -376,6 +376,20 @@ assert.match(fixed.says.textContent, /Will run in Claude Code on claude/);
 fixed.setConfiguration([model], fallback); assert.match(fixed.says.textContent, /Account and model selected at worker creation/);
 fixed.setConfiguration([], fallback); assert.match(fixed.says.textContent, /Will run in Claude Code on claude/);
 console.log('PASS actual picker automatic, model-only, explicit-account and unchanged fixed preview states');
+// Pool "+" picker: blank is automatic; otherwise the account offers its own models and the pair is described as used as chosen.
+const pairPicker = await picker('', '', null, [opus], undefined, 'pair');
+assert.match(pairPicker.account.children[0].children[0], /Automatic: chosen when each session starts/);
+assert.match(pairPicker.says.textContent, /Nothing is saved on the agent/);
+assert.deepEqual(pairPicker.model.children[1].children.map((o: any) => o.value), [opus], 'automatic suggests the pool’s models');
+pairPicker.account.value = 'a'; pairPicker.account.listeners.change();
+assert.match(pairPicker.says.textContent, /Choose a model for this account/);
+assert.deepEqual(pairPicker.model.children[1].children.map((o: any) => o.value), [model], 'an account offers its own models');
+pairPicker.model.children[0].value = model; pairPicker.model.children[0].listeners.input();
+assert.match(pairPicker.says.textContent, /Uses gpt-6.1-sol on a exactly as chosen\. If that account is held or out of quota, the agent waits/);
+assert.equal(pairPicker.modelValue, model); assert.equal(pairPicker.account.value, 'a');
+pairPicker.account.value = ''; pairPicker.account.listeners.change();
+assert.equal(pairPicker.modelValue, '', 'changing the account clears the model'); assert.match(pairPicker.says.textContent, /Nothing is saved/);
+console.log('PASS pool add picker: automatic and explicit pair states');
 
 const editorSource = js.slice(js.indexOf('function roleRuntimeEditor('), js.indexOf('async function viewRoles('));
 const editor = new Function('el', effortSource + editorSource + '; return roleRuntimeEditor;')(node);
