@@ -1,5 +1,6 @@
 import {createTicketPageQuery} from './ticket-page.ts';
 import {projectSummary} from './project-summary.ts';
+import { burnOf, type BurnScope, type BurnWindow } from './burn.ts';
 import { commandFile, commandOutput, commandResults } from './command-results.ts';
 // Local web UI server. The browser acts as one human staff member; every change goes through the same
 // tools agents use (POST /api/tool/<name>) or a dedicated local settings endpoint.
@@ -445,6 +446,9 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     // T-57: bounded reset detail, all-time/monthly waste summaries and account ledger spend.
     ['GET /api/usage-history', /^\/api\/usage-history$/, () => h.archivedUsage()],
     ['GET /api/accounts/:name/history', /^\/api\/accounts\/([^/]+)\/history$/, m => h.usageHistory(h.account(decodeURIComponent(m[1])).id)],
+    // T-304: cost and token burn for one context over a window (src/burn.ts); read-only over the ledger.
+    ['GET /api/burn', /^\/api\/burn$/, (_m, _b, url) => burnOf(h, (url.searchParams.get('scope') ?? 'company') as BurnScope,
+      url.searchParams.get('id') ?? undefined, (url.searchParams.get('window') ?? '7d') as BurnWindow)],
     ['POST /api/accounts/refresh', /^\/api\/accounts\/refresh$/, async (_m, body) => { await refreshAccounts(h, body?.name); return { ok: true }; }],
     ['GET /api/command-result/:id/:file', /^\/api\/command-result\/R?-?(\d+)\/(log|screenshot)$/, m => {
       const f = commandFile(h, Number(m[1]), m[2] === 'screenshot'); return new FileReply(f.mime, readFileSync(f.file));
