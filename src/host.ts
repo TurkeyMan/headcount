@@ -3,6 +3,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { HOME_SWEEP_BUDGET_MS, HOME_SWEEP_MS, sweepHomes, tearDownHome, type Teardown, type TeardownOptions } from './home-cleanup.ts';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { ForgeScheduler } from './forge-host.ts';
@@ -37,6 +38,8 @@ import type { NetworkAccess } from './network.ts';
 import { HOST_DEFAULTS, observeHostEnvironment } from './settings.ts';
 import type { HostObservation, HostValues } from './settings.ts';
 import type { CodexSandbox } from './codex-sandbox.ts';
+import { connectorApprovalQuestion, githubPullRequestAction, MCP_APPROVAL_POLICY } from './connector-approvals.ts';
+import type { ConnectorAction, ConnectorApprovalOptions } from './connector-approvals.ts';
 import { hasProviderEntry, hasUnprovenProviderEntry, isProviderHome, installProviderEntry, enterProviderTurn } from './provider-entry.ts';
 import type { CoordinatedProviderEntry, EntryResult } from './provider-entry.ts';
 import { ClaudeCacheTap, codexTurnCache, mergeWake, parseWake } from './cache-warmth.ts';
@@ -95,6 +98,7 @@ export type HostOptions = {
   codexSandbox?: CodexSandbox;
   /** T-8: the operator's network ceiling for Codex (default: HARNESS_CODEX_NETWORK is not off). Roles can only remove network. */
   codexNetwork?: boolean;
+  connectorApprovals?: ConnectorApprovalOptions;
   sharedWorkdirs?: string[]; backends?: WorkerBackends;
   /** Wait after an Antigravity sign-in's last turn before its after-probe, for quota that lags (default 0). */
   agySettleMs?: number;
@@ -131,10 +135,10 @@ export type HostOptions = {
 };
 
 type OptionalHostOption = 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'managedWorktrees' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs'
-  | 'serveHold' | 'othersInFlight' | 'onAccountLimited' | 'refreshUsage' | 'readSlots' | 'slotQueue' | 'serveCompany' | 'syncShared';
+  | 'serveHold' | 'othersInFlight' | 'onAccountLimited' | 'refreshUsage' | 'readSlots' | 'slotQueue' | 'serveCompany' | 'syncShared' | 'connectorApprovals';
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
-type Live = { interruptedBy?: string; abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
+type Live = { interruptedBy?: string; abort(): void; cancelApprovals?(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
 function executionRole(h: Harness, s: Session) {
   return s.position_id ? h.position(s.position_id) : h.seatsOf(s.staff_id)[0];
 }
@@ -465,6 +469,7 @@ export class Host {
   stop(graceMs = 500, timeoutMs = 20_000, pending: Promise<unknown>[] = []): Promise<void> {
     if (this.stopTask) return this.stopTask;
     this.stopping = true;
+    for (const live of this.running.values()) live.cancelApprovals?.();
     for (const task of pending) this.track(task);
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
@@ -1694,12 +1699,16 @@ export class Host {
       HARNESS_HOME: h.context.home, HARNESS_COMPANY: h.context.id, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
     // the sandbox cannot write the user's npm cache; give npm one inside the worker's home
     env.npm_config_cache ??= join(home, '.npm-cache');
+    // Connector calls run through the provider, so the shell sandbox cannot enforce its network restriction there.
+    const approvals = network.enforced === 'sandbox' && network.on ? this.opts.connectorApprovals : undefined;
+    const approvalPolicy = approvals ? MCP_APPROVAL_POLICY : 'never';
     const srv = (this.backends.codex ?? (options => new CodexServer(options)))({ env, config: [
       `mcp_servers.harness.command=${toml(process.execPath)}`,
       `mcp_servers.harness.args=${toml(['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'])}`,
       `mcp_servers.harness.env_vars=${toml(['HARNESS_HOME', 'HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN'])}`,
       'mcp_servers.harness.default_tools_approval_mode="approve"',
       'mcp_servers.harness.startup_timeout_sec=60',
+      ...(approvals ? ['features.tool_call_mcp_elicitation=false'] : []),
       // T-303: shell commands never see the company selection or session credentials the MCP child is given
       `shell_environment_policy.exclude=${toml(['HARNESS_*'])}`,
       // guidance comes in developerInstructions (buildSystemPrompt); don't also load the home's AGENTS.md copy natively (D-106)
@@ -1719,9 +1728,48 @@ export class Host {
     let usageAt: string | null = null;
     let ended!: () => void;
     const done = new Promise<void>(r => { ended = r; });
+    const approvalTurn = new AbortController();
+    const connectorCalls = new Map<string, ConnectorAction | null>();
+    if (approvals) srv.onConnectorApproval = async (id, params, signal) => {
+      if (stopped || this.stopping || !threadId || !turnId) return;
+      const question = connectorApprovalQuestion(params, threadId, turnId);
+      if (!question) return;
+      const action = connectorCalls.get(question.itemId);
+      if (!action) return;
+      // A provider call may only be presented once. Repeated wire messages never create another grant.
+      connectorCalls.set(question.itemId, null);
+      const active = AbortSignal.any([signal, approvalTurn.signal]);
+      const current = h.session(sessionId);
+      const seats = h.seatsOf(me.id);
+      const role = current.position_id === null ? seats[0]?.id ?? null : seats.find(seat => seat.id === current.position_id)?.id ?? null;
+      const ticket = current.ticket_id === null ? undefined : h.ticket(current.ticket_id);
+      const project = ticket?.assignee_id === me.id && !['done', 'cancelled'].includes(ticket.status) ? ticket.project_id : null;
+      const outcome = await approvals.broker.request({
+        company: h.context.id, session: sessionId, role, project, agent: me.handle, ticket: ticket?.id ?? null, thread: threadId, turn: turnId,
+        providerRequest: id, item: question.itemId, reason: question.reason, action,
+      }, active, (card, decision, grantId) => {
+        this.records.recordMark(sessionId, { type: 'connector-approval', approvalId: card.id, turnId: card.turn,
+          itemId: card.item, requestId: card.providerRequest, connectorId: card.action.connectorId, tool: card.action.tool, decision, ...(grantId === undefined ? {} : { grantId }) });
+      });
+      if (outcome === 'timeout' && !active.aborted && !this.stopping) {
+        // The connector reply only has an answer label. Queue the explanation before cancelling the held call
+        // so Codex's next model request can distinguish the timeout from a principal's explicit denial.
+        h.db.tx(() => {
+          if (!h.hostHold()) void srv.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{
+            type: 'text', text: 'Headcount approval timed out. The pending GitHub connector action was declined.',
+          }] }, 15_000).catch(() => {});
+        });
+      }
+      const answer = outcome === 'allow' && !active.aborted && !this.stopping ? 'Allow' : 'Cancel';
+      return { answers: { [question.questionId]: { answers: [answer] } } };
+    };
     srv.onNotify = (method, p) => {
-      if (method === 'item/completed') {
+      if (method === 'item/started' && approvals && !stopped && turnId && p.threadId === threadId && p.turnId === turnId) {
+        const action = githubPullRequestAction(p.item, approvals.github);
+        if (action && !connectorCalls.has(p.item.id)) connectorCalls.set(p.item.id, action);
+      } else if (method === 'item/completed') {
         const it = p.item;
+        if (p.threadId === threadId && p.turnId === turnId && connectorCalls.has(it.id)) connectorCalls.set(it.id, null);
         if (it.type === 'agentMessage' && it.text?.trim()) this.transcript(sessionId, `THINKS ${it.text.trim()}`);
         else if (it.type === 'commandExecution') this.transcript(sessionId, `USES shell ${String(it.command).slice(0, 400)}${it.status === 'failed' || it.status === 'declined' ? ` → ${it.status}` : ''}`);
         else if (it.type === 'fileChange') this.transcript(sessionId, `USES edit ${JSON.stringify((it.changes ?? []).map((c: { path: string }) => c.path)).slice(0, 400)}${it.status === 'failed' || it.status === 'declined' ? ` → ${it.status}` : ''}`);
@@ -1731,6 +1779,7 @@ export class Host {
       else if (method === 'turn/completed') {
         if (p.threadId !== threadId || p.turn.id !== turnId || completed) return;
         completed = true; stopped = true;
+        approvalTurn.abort();
         succeeded = p.turn.status === 'completed';
         if (p.turn.status === 'failed') {
           error = codexError(p.turn.error?.message);
@@ -1745,7 +1794,8 @@ export class Host {
     };
     void srv.exited.then(() => { if (!error && !stopped) error = `Codex exited unexpectedly: ${srv.stderr.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').pop()?.slice(0, 300) ?? ''}`; ended(); });
     this.running.set(sessionId, {
-      abort: () => { aborted = true; stopped = true; error = 'aborted by host'; if (threadId && turnId) void srv.request('turn/interrupt', { threadId, turnId }).catch(() => {}); setTimeout(() => { srv.kill(); ended(); }, 1500); },
+      cancelApprovals: () => approvalTurn.abort(),
+      abort: () => { aborted = true; stopped = true; approvalTurn.abort(); error = 'aborted by host'; if (threadId && turnId) void srv.request('turn/interrupt', { threadId, turnId }).catch(() => {}); setTimeout(() => { srv.kill(); ended(); }, 1500); },
       steer: async (text, _urgent, asPrompt, convs) => {
         if (!threadId || !turnId || stopped) return false;
         // T-266: the hold is checked and the request written to Codex's stdin (synchronously, in srv.request) inside one BEGIN IMMEDIATE
@@ -1763,15 +1813,17 @@ export class Host {
       },
     });
     try {
-      await srv.init();
+      await srv.init(!!approvals);
       if (aborted) throw new Error('aborted by host');
       const backendDefault = h.switchState(s).backend_default;
       // Supply the pinned model on resume so Codex reloads its profile defaults instead of restoring prior reasoning settings.
-      const common = { cwd, approvalPolicy: 'never', sandbox: sandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, sandbox, workspace.additionalWorkdirs), model: s.model ?? (backendDefault ? undefined : process.env.HARNESS_CODEX_MODEL) };
-      type ThreadResult = { thread: { id: string; path?: string | null }; model?: string; reasoningEffort?: string | null };
+      const common = { cwd, approvalPolicy, ...(approvals ? { approvalsReviewer: 'user' } : {}), sandbox: sandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, sandbox, workspace.additionalWorkdirs), model: s.model ?? (backendDefault ? undefined : process.env.HARNESS_CODEX_MODEL) };
+      type ThreadResult = { thread: { id: string; path?: string | null }; model?: string; reasoningEffort?: string | null; approvalPolicy?: unknown; approvalsReviewer?: string };
       let nativeEffort = effort;
       const openThread = async (method: 'thread/start' | 'thread/resume' | 'thread/fork', params: object) => {
         const result = await srv.request<ThreadResult>(method, params);
+        if (approvals && (result.approvalsReviewer !== 'user' || !isDeepStrictEqual(result.approvalPolicy, approvalPolicy)))
+          throw new Error('Codex did not confirm the configured connector-only manual approval policy');
         // App Server reports its effective model alongside the thread.
         if (!common.model && typeof result.model === 'string' && result.model.trim()) {
           common.model = result.model.trim();
@@ -1837,13 +1889,14 @@ export class Host {
       if (thread?.path) this.codexPaths.set(threadId, thread.path);
       const extra = cwd === home ? workspace.additionalDirectories : [...workspace.additionalDirectories, home];
       if (aborted) throw new Error('aborted by host');
-      turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }], effort: nativeEffort ?? null,
+      turnId = (await srv.request('turn/start', { threadId, approvalPolicy, ...(approvals ? { approvalsReviewer: 'user' } : {}), input: [{ type: 'text', text: prompt }], effort: nativeEffort ?? null,
         sandboxPolicy: sandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, network.on) })).turn.id;
       await done;
     } catch (e) {
       error ??= (e as Error).message;
     } finally {
       stopped = true;
+      approvalTurn.abort();
       srv.kill();
       await Promise.race([srv.exited.then(() => { appServerExited = true; }), new Promise(r => setTimeout(r, 5000).unref())]);   // let it release the home directory before anything cleans up
       await Promise.all(pending);   // an acceptance racing completion/abort must be accounted for before returning
