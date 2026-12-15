@@ -29,6 +29,7 @@ export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string;
   reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null; worker_model_pairs: string | null;
   deleted_at: string | null;
+  network?: number | null;   // T-8: NULL inherits (on), 0 off, 1 on
 };
 type WorkerModelPair = { account_id: number; account: string; model: string };
 type RoleWorkdir = { id: number; path: string };
@@ -58,6 +59,7 @@ export type Session = {
   usage_mark: string | null; prompt_convs: string; pause_now: number; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
   first_prompt_state?: 0 | 1 | 2;
   role_workdir_ids?: string;
+  network_told?: string | null;
 };
 /** T-7: a session's pending model/account change or handover, and its lineage. Stored as sessions.switch_json. */
 export type SwitchState = {
@@ -349,6 +351,7 @@ export class Harness {
     slug: string; title?: string; description?: string; role_prompt?: string; reports_to?: string;
     kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[]; worker_models?: string[];
     worker_model_pairs?: Pick<WorkerModelPair, 'account_id' | 'model'>[];
+    network?: boolean | null;   // T-8: null returns the role to the default (on)
   }): Position {
     return this.db.tx(() => this.savePosition(p));
   }
@@ -368,16 +371,18 @@ export class Harness {
     if (workerModels.length && (accountId || (p.model === undefined ? existing?.model : p.model))) fail('Clear the fixed role account and model to use suitable models');
     const storedModels = workerModels.length ? JSON.stringify(workerModels) : null;
     const storedPairs = p.worker_model_pairs === undefined ? existing?.worker_model_pairs ?? null : JSON.stringify(pairs);
+    if (p.network !== undefined && p.network !== null && typeof p.network !== 'boolean') fail('network must be true, false or null');
+    const network = p.network === undefined ? existing?.network ?? null : p.network === null ? null : p.network ? 1 : 0;
     if (!existing) {
       if (!p.title) fail('A new position needs a title');
-      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, now());
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, now());
       if (p.expertise) this.setTags('position', this.position(slugify(p.slug)).id, p.expertise);
       return this.position(slugify(p.slug));
     }
-    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=? WHERE id=?',
+    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=?, network=? WHERE id=?',
       p.title ?? existing.title, p.description ?? existing.description, p.role_prompt ?? existing.role_prompt, parent, p.kind ?? existing.kind,
-      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, existing.id);
+      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, existing.id);
     if (p.expertise) this.setTags('position', existing.id, p.expertise);
     return this.position(existing.id);
   }

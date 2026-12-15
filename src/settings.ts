@@ -28,7 +28,7 @@ const environmentDefaults: Record<string, string> = {
   HARNESS_ACCOUNT: 'First registered Claude default sign-in, else none',
   HARNESS_CODEX_BIN: 'Discover Codex on PATH (cached after first resolution)',
   HARNESS_CODEX_WINDOWS_SANDBOX: 'unelevated (Windows only)',
-  HARNESS_CODEX_NETWORK: 'Enabled unless exact value off (read once at host module load)',
+  HARNESS_CODEX_NETWORK: 'Enabled unless exact value off (read once at host module load); the ceiling: a role can turn network off, never on past this',
   HARNESS_CODEX_SANDBOX: 'confined (workspace-write); full is explicit operator opt-in',
   HARNESS_WORKER_WORKDIRS: '[] (operator shared write roots; values withheld)',
   HARNESS_FOLLOW_GITHUB: 'Disabled unless 1; serve preflight required',

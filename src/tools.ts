@@ -15,6 +15,8 @@ import { backfillSessionInstructions } from './home-bootstrap.ts';
 import { startupDocuments } from './startup-documents.ts';
 import type { Session } from './harness.ts';
 import { recordsFor } from './records.ts';
+import { hasProviderEntry } from './provider-entry.ts';
+import { NETWORK_NOT_APPLIED } from './network.ts';
 import { artifactInputSchema, planInputSchema, stepInputSchema } from './finalisation-metadata-format.ts';
 import { recordFinalisationArtifact, recordFinalisationPlan, recordFinalisationObservation, readFinalisationMetadata } from './finalisation-metadata.ts';
 
@@ -197,7 +199,11 @@ tool('position_define', 'Create or update a position (role). Requires management
   model: z.string().optional().describe('Legacy role model entry. Prefer an exact account/model pair. "" clears it.'),
   account: z.string().optional().describe('Legacy account for the role model entry. Prefer an exact account/model pair. "" clears it.'), can_manage: z.boolean().optional(),
   expertise: z.array(z.string()).optional().describe('Topics this role is the authority on (repos, subsystems, domains), so others can find its occupants with who_knows'),
-}, (c, a) => { requireManager(c); const p = c.h.definePosition(a); return `Position ${p.slug} "${p.title}" saved`; });
+  network: z.boolean().nullable().optional().describe('Network access for agents in this role: false removes it, true or null (the default) leaves it on. The operator setting HARNESS_CODEX_NETWORK=off still wins. Applies from each session\'s next turn, except in a company whose turns run through a coordinated provider, where it is stored but not applied.'),
+}, (c, a) => {
+  requireManager(c); const p = c.h.definePosition(a);
+  return `Position ${p.slug} "${p.title}" saved${a.network !== undefined && hasProviderEntry(c.h) ? `. Network: ${NETWORK_NOT_APPLIED}` : ''}`;
+});
 tool('position_delete', 'Remove a role while retaining historical records. Requires management rights. Supply the exact current occupants to retire an occupied worker pool. Agents with pending work or sessions that are not quiescent prevent removal.', {
   slug: z.string(),
   expected_occupants: z.array(z.string()).default([]).describe('Exact current occupant handles. Omit for a vacant role.'),

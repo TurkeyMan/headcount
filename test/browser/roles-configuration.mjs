@@ -46,6 +46,16 @@ try{
    await ordinaryTitle().fill('Saved coder '+width);await page.getByRole('button',{name:'Save',exact:true}).click();
    await page.waitForFunction(()=>document.querySelector('#main .actions')?.textContent.includes('Saved.'));
    assert.equal(fixture.ordinary.position('coder').title,'Saved coder '+width);
+   // T-8: an untouched Network control is not sent; Off and back to the default persist through the real tool path
+   assert.equal(fixture.ordinary.position('coder').network??null,null);
+   const network=page.getByRole('combobox',{name:'Network access',exact:true});
+   for(const [value,stored] of [['off',0],['',null]]){
+    // act() clears its note on click and sets .okmsg only once the save handler has finished
+    await network.selectOption(value);await page.getByRole('button',{name:'Save',exact:true}).click();
+    await page.waitForFunction(()=>document.querySelector('#main .actions .okmsg'));
+    assert.equal(fixture.ordinary.position('coder').network??null,stored);
+    await page.waitForFunction(v=>document.querySelector('#main select[aria-label="Network access"]')?.value===v,value);
+   }
    await page.goto(fixture.url+'/#/roles/new');await ordinaryTitle().waitFor();assert.equal(await page.getByRole('button',{name:'Create role',exact:true}).count(),1);
    assert.equal(await page.locator('#main .split').count(),0);
   });
