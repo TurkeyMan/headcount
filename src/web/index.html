@@ -1167,7 +1167,7 @@ function decisionCard(r, canAnswer, { prior = null, onConflict = () => {} } = {}
   const revisions = r.revisions || [];
   const previous = p => el('div', { class: 'muted' }, linkify(p.question || ''), el('ol', { type: 'a', style: 'margin:2px 0 6px' }, (p.options || []).map(o => el('li', {}, o))));
   const revised = revisions.length ? el('div', { class: 'part revised' }, el('div', { class: 'lab' }, `Revised${revisions.length > 1 ? ` ${revisions.length} times` : ''} · ${ago(r.revised_at)}`),
-    el('div', {}, linkify(revisions.at(-1).note)),
+    el('div', {}, md(revisions.at(-1).note, true)),
     el('details', {}, el('summary', {}, revisions.length > 1 ? 'Previous versions' : 'Previous version'),
       revisions.slice().reverse().map(v => el('div', {}, el('div', { class: 'muted' }, `Before ${ago(v.at)}${v.by ? ' · revised by ' + v.by : ''}: ${v.note}`), previous(v.previous))))) : null;
   // Shown when this card replaced one the reader had open: the earlier choices are gone and their click (if any) was refused.
@@ -2403,7 +2403,7 @@ async function viewStaff(handle, tab) {
     const contextRoute = routeEpoch;
     const session = sessionId ? await api(`session/${sessionId}`) : null;
     if (!isCurrent() || routeEpoch !== contextRoute) return;
-    const notes = rows => rows.length ? el('dl', {}, rows.map(n => [el('dt', {}, n.key), el('dd', {}, linkify(n.value), el('span', { class: 'muted' }, `  (${n.updated_by}, ${when(n.updated_at)})`))])) : el('div', { class: 'muted' }, 'Nothing pinned.');
+    const notes = rows => rows.length ? el('dl', {}, rows.map(n => [el('dt', {}, n.key), el('dd', {}, md(n.value, true), el('span', { class: 'muted' }, `  (${n.updated_by}, ${when(n.updated_at)})`))])) : el('div', { class: 'muted' }, 'Nothing pinned.');
     body.append(...[
       el('div', { class: 'card' }, el('dl', {}, el('dt', {}, 'Reports to'), el('dd', {}, linkify(d.reports_to.map(x => '@' + x).join(', ') || 'nobody')),
         el('dt', {}, 'Reports'), el('dd', {}, linkify(d.reports.map(x => '@' + x).join(', ') || 'none')),
@@ -2479,7 +2479,7 @@ async function viewConversations(id, messageParam) {
     }
     detail.append(el('div', { class: 'bar', style: 'flex-wrap:wrap' }, el('div', { style: 'flex:1;min-width:240px' }, el('strong', {}, linkify(c.title)),' ', c.kind === 'chat' ? null : el('span', { class: 'pill' }, c.kind), el('span', { class: 'pill' }, c.status), ' ', spendChip(c.spend, 'conversation'),
         el('div', { class: 'muted' }, linkify(c.members.join(' ')), c.tags.length ? ' · #' + c.tags.join(' #') : '', c.about.length ? [' · about ', linkify(c.about.join('; '))] : ''),
-        c.agenda ? el('div', {}, el('span', { class: 'muted' }, 'Agenda: '), linkify(c.agenda)) : null, c.summary ? el('div', {}, el('span', { class: 'muted' }, 'Outcome: '), linkify(c.summary)) : null),
+        c.agenda ? el('div', {}, el('span', { class: 'muted' }, 'Agenda: '), md(c.agenda, true)) : null, c.summary ? el('div', {}, el('span', { class: 'muted' }, 'Outcome: '), md(c.summary, true)) : null),
       typeof openBesideLink === 'function' ? openBesideLink({ kind: 'conversation', id }) : null,
       el('button', { onclick: async () => { const who = prompt('Handles to invite (comma separated)'); if (who) { await tool('conv_invite', { conversation: id, members: list(who) }).catch(e => alert(e.message)); route(); } } }, 'Invite'),
       el('button', { onclick: async () => { const t = prompt('Tags (comma separated)', c.tags.join(', ')); if (t != null) { await tool('conv_edit', { conversation: id, tags: list(t) }).catch(e => alert(e.message)); route(); } } }, 'Tags'),
@@ -2662,7 +2662,7 @@ function renderTicket(t) {
     el('span', { class: 'box', title: i.state }), el('div', {}, el('span', { class: 'num' }, '#' + i.id), el('span', { class: 'txt' }, linkify(i.text)),
       (t.command_results || []).filter(r => r.item_id === i.id).map(r => el('a', { href: '#', class: 'chip', onclick: e => { e.preventDefault(); const row = document.getElementById(`command-result-${r.id}`); row.open = true; row.scrollIntoView({ block: 'nearest' }); } }, `R-${r.id}`)),
       i.sub ? [' → ', ticketRef(i.sub.ref, i.sub.short, i.sub.title), ' ', statusChip(i.sub.status), i.sub.assignee ? ` ${i.sub.assignee}` : ''] : null),
-    i.outcome ? el('div', { class: 'out' }, linkify(i.outcome)) : null,
+    i.outcome ? el('div', { class: 'out' }, md(i.outcome, true)) : null,
     el('button', { class: 'link item-edit', onclick: () => editTicketItem(t, i), 'aria-label': 'Edit item #' + i.id }, 'Edit'));
   const refs = [
     t.depends_on.length ? ['Depends on', t.depends_on.map(d => tChip(d))] : null,
@@ -3501,7 +3501,7 @@ async function viewRoles(slug, sub) {
         el('div', { class: 'actions' }, act('Seat', async () => { await tool('seat_assign', { handle: who.value, position: p.slug, until: until.value ? new Date(until.value + 'T23:59:59').toISOString() : undefined }); await refresh(); route(); return 'Seated'; }, ''),
           p.occupants.length ? [leaver, act('Remove from role', async () => { await tool('seat_assign', { handle: leaver.value, position: p.slug, remove: true }); await refresh(); route(); return 'Removed'; }, '')] : null)));
   }
-  detail.append(el('h2', {}, 'Side-context shared by this role'), el('div', { class: 'card' }, p.context.length ? el('dl', {}, p.context.map(n => [el('dt', {}, n.key), el('dd', {}, linkify(n.value))])) : el('span', { class: 'muted' }, 'Nothing pinned. Occupants maintain this themselves.')));
+  detail.append(el('h2', {}, 'Side-context shared by this role'), el('div', { class: 'card' }, p.context.length ? el('dl', {}, p.context.map(n => [el('dt', {}, n.key), el('dd', {}, md(n.value, true))])) : el('span', { class: 'muted' }, 'Nothing pinned. Occupants maintain this themselves.')));
 }
 
 // ── inbox ──
