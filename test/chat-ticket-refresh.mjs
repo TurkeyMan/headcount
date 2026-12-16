@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { renderMarkdown } from '../src/web/markdown.js';
 const html = readFileSync(process.env.T95_HTML || new URL('../src/web/index.html',import.meta.url),'utf8');
 class Node {
   constructor(tag='fragment',valueText='') { Object.assign(this,{tag,valueText,nodeType:1,children:[],attrs:{},isConnected:true,style:{},listeners:{},scrollHeight:100,scrollTop:0,clientHeight:100,value:''}); }
@@ -13,7 +14,9 @@ class Node {
   get textContent() { return this.valueText+this.children.map(n=>n.textContent).join(''); }
 }
 const requests=[],timers=[];
-const context=vm.createContext({contextReadAbort:new AbortController(),document:{createElement:t=>new Node(t),createTextNode:t=>new Node('#text',t),createDocumentFragment:()=>new Node()},
+const doc={createElement:t=>new Node(t),createTextNode:t=>new Node('#text',t),createDocumentFragment:()=>new Node()};
+globalThis.document=doc;   // the real markdown renderer builds nodes on the global document
+const context=vm.createContext({renderMarkdown,contextReadAbort:new AbortController(),document:doc,
  api:path=>new Promise(resolve=>requests.push({path,resolve})),location:{hash:'#/conversations/C-1'},S:{me:'tester'},when:()=>'',
  keepDraft(){},chatDraft:()=>({}),watchDraft(){},imageTray:()=>({strip:new Node()}),postDraft:async()=>({}),refresh(){},
  sendsOnEnter:()=>false,setInterval:fn=>{timers.push(fn);return timers.length;},clearInterval(){}});

@@ -47,7 +47,7 @@ try {
     h.hire({ handle: 'md-tester', name: 'Markdown tester', kind: 'human', position: 'operator' });
     const by = h.staff('md-tester').id;
     h.kbWrite({ by, slug: 'kb:md-article', title: 'Markdown article', body: BODY, tags: ['test'] });
-    const ticket = h.createTicket({ by, title: 'Markdown ticket', brief: '## Problem\n- point **one**\n- point two\n\nSee kb:md-article.' });
+    const ticket = h.createTicket({ by, title: 'Markdown ticket', brief: '## Problem\n- point **one**\n- point two\n\nSee kb:md-article and [the post](C-1:5).' });
     h.updateTicket(ticket, by, { result: 'Done in `src/web/markdown.js`, see T-' + ticket + '.' });
     h.definePosition({ slug: 'asker', title: 'Asker', reports_to: 'operator' });
     h.hire({ handle: 'md-asker', name: 'Markdown asker', kind: 'human', position: 'asker' });
@@ -116,11 +116,11 @@ try {
           const tk = await page.evaluate(() => {
             const b = document.querySelector('.tk .brief .md')!, r = document.querySelector('.tk .result')!;
             return { heading: b.querySelector('h3')?.textContent, items: [...b.querySelectorAll('li')].map(li => li.textContent),
-              strong: b.querySelector('li strong')?.textContent, kb: b.querySelector('a[href="#/kb/md-article"]')?.textContent,
+              strong: b.querySelector('li strong')?.textContent, kb: b.querySelector('a[href="#/kb/md-article"]')?.textContent, post: b.querySelector('a[href="#/conversations/C-1/message/5"]')?.textContent,
               resultInline: !!r.querySelector('span.md-inline code'), resultBlock: !!r.querySelector('div.md'), resultText: r.textContent };
           });
           assert.equal(tk.heading, 'Problem'); assert.deepEqual(tk.items, ['point one', 'point two']); assert.equal(tk.strong, 'one');
-          assert.equal(tk.kb, 'kb:md-article');
+          assert.equal(tk.kb, 'kb:md-article'); assert.equal(tk.post, 'the post', 'a markdown link to one message routes to it');
           assert.ok(tk.resultInline && !tk.resultBlock, 'a one-paragraph result stays inline beside its caption');
           assert.match(tk.resultText ?? '', /Done in src\/web\/markdown\.js, see T-\d+\./);
           const review = await page.evaluate(() => { const s = [...document.querySelectorAll('.tk section')].find(n => n.querySelector('h3')?.textContent?.startsWith('Review round'));
@@ -147,13 +147,13 @@ try {
             await view.navigate({ ticketId: 'T-' + ticket, includeClosed: false });
             for (let n = 0; n < 100 && !detailHost.querySelector('.ticket-review'); n++) await new Promise(r => setTimeout(r, 50));
             const brief = detailHost.querySelector('.ticket-brief .md'), result = detailHost.querySelector('.ticket-result'), rv = detailHost.querySelector('.ticket-review');
-            const out = { briefHeading: brief?.querySelector('h3')?.textContent, briefItems: [...(brief?.querySelectorAll('li') ?? [])].map(li => li.textContent),
+            const out = { briefPost: brief?.querySelector('a[href="#/conversations/C-1/message/5"]')?.textContent, briefHeading: brief?.querySelector('h3')?.textContent, briefItems: [...(brief?.querySelectorAll('li') ?? [])].map(li => li.textContent),
               resultCode: result?.querySelector('span.md-inline code')?.textContent, reviewTitle: rv?.querySelector('h3')?.textContent,
               reviewItems: [...(rv?.querySelectorAll('.md ol > li') ?? [])].map(li => li.textContent) };
             view.dispose(); sidebarHost.remove(); detailHost.remove();
             return out;
           }, { ticket, review: REVIEW });
-          assert.deepEqual(standalone, { briefHeading: 'Problem', briefItems: ['point one', 'point two'], resultCode: 'src/web/markdown.js',
+          assert.deepEqual(standalone, { briefPost: 'the post', briefHeading: 'Problem', briefItems: ['point one', 'point two'], resultCode: 'src/web/markdown.js',
             reviewTitle: 'Review round 1', reviewItems: ['Fix parens in markdown.js', 'Add tests'] }, 'standalone ticket view');
           await page.close();
         }

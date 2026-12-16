@@ -1,6 +1,6 @@
 // Markdown for long-form text (KB article bodies, ticket briefs and results, decision context).
 // Builds DOM nodes only, never innerHTML: stored text comes from agents and is untrusted. Raw HTML stays literal text,
-// links are limited to http(s), mailto, in-page (#…) and harness refs (T-n, C-n, D-n, kb:slug, @handle), and images
+// links are limited to http(s), mailto, in-page (#…) and harness refs (T-n, C-n, C-n:m, D-n, kb:slug, @handle), and images
 // are shown as links (no remote loads). Single newlines inside a paragraph are kept as line breaks, as the plain
 // pre-wrap rendering did, because briefs are often written line by line.
 //
@@ -22,7 +22,7 @@ const HR = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const QUOTE = /^ {0,3}> ?/;
 const MARKER = /^( *)([-*+]|\d{1,9}[.)])(?: +(.*)|$)/;
 const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
-const REF = /^(?:T-\d+|C-\d+|D-\d+|kb:[a-z0-9-]+|@[a-z0-9][a-z0-9_-]*)$/;
+const REF = /^(?:T-\d+|C-\d+(?::[1-9]\d*)?|D-\d+|kb:[a-z0-9-]+|@[a-z0-9][a-z0-9_-]*)$/;
 
 const indentOf = line => line.match(/^ */)[0].length;
 const blank = line => !line.trim();

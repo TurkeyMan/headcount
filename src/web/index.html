@@ -568,18 +568,20 @@ function tickRefsIn(text) {
   for (const m of String(text).matchAll(/\bT-\d+\b/g)) { frag.append(text.slice(last, m.index), ticketRef(m[0], null, null, true)); last = m.index + m[0].length; }
   frag.append(text.slice(last)); return frag;
 }
-/** Message text: markers "[image A-n: name]" become the image (T-22), the rest is linkified. */
+/** Message text: markers "[image A-n: name]" become the image (T-22); the text between them is markdown with refs linked.
+ *  Every marker becomes an image, in order, so viewer keys match chatImages(). */
 function richText(text, ticketRefs, imageContext, messageId) {
   const frag = document.createDocumentFragment(); let last = 0; text = String(text);
   let occurrence = 0;
+  const prose = s => { if (s.trim()) frag.append(renderMarkdown(s, { inline: run => linkify(run, ticketRefs), refHref: hrefFor })); };
   for (const m of text.matchAll(/\[image A-(\d+): ([^\]\n]*)\]\n?/g)) {
     const key = `${messageId}:${occurrence++}`;
     const button = el('button', { type: 'button', class: 'att-open', 'data-image-key': key, title: `View A-${m[1]}: ${m[2]}`, 'aria-label': `View image: ${m[2] || 'A-' + m[1]}`,
       onclick: () => openChatImage(imageContext || { messages: [{ id: messageId, body: text }] }, key, button) }, el('img', { class: 'att', src: API + 'attachment/' + m[1], alt: m[2], loading: 'lazy' }));
-    frag.append(linkify(text.slice(last, m.index), ticketRefs), button);
+    prose(text.slice(last, m.index)); frag.append(button);
     last = m.index + m[0].length;
   }
-  frag.append(linkify(text.slice(last), ticketRefs)); return frag;
+  prose(text.slice(last)); return frag;
 }
 // Viewer state is independent of transcript polling, composers and draft ownership.
 function chatImages(messages) {
