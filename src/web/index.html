@@ -763,12 +763,14 @@ async function viewCompany() {
   if(!COMPANY||!companyNames.has(COMPANY)||companyBinding)throw Error('Company settings unavailable');
   const epoch=contextEpoch,sequence=routeEpoch;
   const current=()=>epoch===contextEpoch&&sequence===routeEpoch&&injectedContext===undefined&&!companyBinding;
-  const host=el('section'),criteriaHost=el('section');main.replaceChildren(host,criteriaHost);
-  const [{mountCompanySettings},{mountReviewCriteria}]=await Promise.all([import('/assets/company-guidance.js'),import('/assets/review-criteria.js')]);
+  const host=el('section'),criteriaHost=el('section'),forgeHost=el('section');main.replaceChildren(host,criteriaHost,forgeHost);
+  const [{mountCompanySettings},{mountReviewCriteria},{mountForgeAccounts}]=await Promise.all([
+    import('/assets/company-guidance.js'),import('/assets/review-criteria.js'),import('/assets/forge-admin.js')]);
   if(!current())return;
   const guidance=mountCompanySettings({host,company:Object.freeze({id:COMPANY,name:companyNames.get(COMPANY)}),
     read:()=>api('company-guidance'),write:args=>tool('startup_guidance_set',args),isCurrent:current});
   const criteria=mountReviewCriteria({host:criteriaHost,read:()=>api('review-criteria'),write:args=>tool('startup_guidance_set',args),isCurrent:current});
+  mountForgeAccounts({host:forgeHost,read:()=>api('forge/accounts'),write:(name,args)=>tool(name,args),current});
   companySettingsView={dispose(){guidance.dispose();criteria.dispose();}};
 }
 let normalProjects;
@@ -777,7 +779,14 @@ function mountNormalProjects(company) {
   const host=el('section',{hidden:true}),sidebar=el('section');
   const epoch=contextEpoch;
   const current=()=>epoch===contextEpoch&&injectedContext===undefined&&!companyBinding;
-  const view=mountProjects({host,sidebarHost:sidebar,scope:()=>({
+  const view=mountProjects({host,sidebarHost:sidebar,async mountForge(forgeHost,slug,isSelected){
+    const {mountProjectForge}=await import('/assets/forge-admin.js');
+    const isCurrent=()=>current()&&isSelected();
+    if(!isCurrent())return;
+    const path='project/'+encodeURIComponent(slug)+'/forge';
+    mountProjectForge({host:forgeHost,slug,read:()=>api(path),
+      write:(name,args)=>tool(name,args,'#/projects/'+encodeURIComponent(slug)),current:isCurrent});
+  },scope:()=>({
     read(path){if(!current()||path!=='projects')throw Error('Project read unavailable');return api('projects');},
     async tool(name,args){
       if(!current()||name!=='project_define')throw Error('Project action unavailable');

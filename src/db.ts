@@ -270,23 +270,35 @@ CREATE TABLE IF NOT EXISTS pr_behind (
 CREATE TABLE IF NOT EXISTS company_settings (
   key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by INTEGER REFERENCES staff(id), updated_at TEXT NOT NULL
 );
--- The company's forge connection: at most one row, kept after disconnect so its generation only grows. Any change to the
--- connection, its repositories or CI policy bumps the generation; health writes do not. credential_ref names a secret the
--- operator's broker holds and is never a secret itself.
-CREATE TABLE IF NOT EXISTS forge_connections (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  provider TEXT, authority TEXT, installation_id TEXT, credential_ref TEXT,
+-- Read accounts own their repository inventories and CI check policy.
+CREATE TABLE IF NOT EXISTS forge_accounts (
+  id INTEGER PRIMARY KEY,
+  provider TEXT NOT NULL, authority TEXT NOT NULL, installation_id TEXT NOT NULL, owner_id TEXT, credential_ref TEXT,
   generation INTEGER NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('staged','ok','denied','rate_limited','disconnected')),
   detail TEXT, paused_until INTEGER,
-  updated_by INTEGER REFERENCES staff(id), updated_at TEXT NOT NULL
+  updated_by INTEGER REFERENCES staff(id), updated_at TEXT NOT NULL,
+  UNIQUE (provider, authority, installation_id)
 );
-CREATE TABLE IF NOT EXISTS forge_repositories (
-  repo_id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, base TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS forge_account_repositories (
+  account_id INTEGER NOT NULL REFERENCES forge_accounts(id),
+  repo_id TEXT NOT NULL, name TEXT NOT NULL, base TEXT NOT NULL,
+  PRIMARY KEY (account_id, repo_id), UNIQUE (account_id, name)
 );
-CREATE TABLE IF NOT EXISTS forge_ci_requirements (
-  repo_id TEXT NOT NULL REFERENCES forge_repositories(repo_id) ON DELETE CASCADE,
-  name TEXT NOT NULL, publisher TEXT NOT NULL, UNIQUE (repo_id, name, publisher)
+CREATE TABLE IF NOT EXISTS forge_account_ci_requirements (
+  account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, name TEXT NOT NULL, publisher TEXT NOT NULL,
+  PRIMARY KEY (account_id, repo_id, name, publisher),
+  FOREIGN KEY (account_id, repo_id) REFERENCES forge_account_repositories(account_id, repo_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS forge_project_revisions (
+  project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS forge_project_repositories (
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, base TEXT NOT NULL,
+  PRIMARY KEY (project_id, repo_id),
+  FOREIGN KEY (account_id, repo_id) REFERENCES forge_account_repositories(account_id, repo_id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS forge_ci_projects (
   project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
@@ -428,6 +440,22 @@ export class DB {
       // observe the previous initializer's committed migrations, not stale columns.
       this.tx(() => {
         this.raw.exec(SCHEMA);
+        if (this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='forge_connections'")) {
+          // The singleton recorded company approvals, but had no evidence of project ownership.
+          this.raw.exec(`INSERT INTO forge_accounts
+            (id,provider,authority,installation_id,credential_ref,generation,state,detail,updated_by,updated_at)
+            SELECT id,provider,authority,installation_id,credential_ref,generation+1,
+              CASE WHEN credential_ref IS NULL THEN 'disconnected' ELSE 'staged' END,
+              CASE WHEN credential_ref IS NULL THEN 'Disconnected by a manager.' ELSE 'Awaiting broker verification.' END,
+              updated_by,updated_at FROM forge_connections WHERE installation_id IS NOT NULL;
+            INSERT INTO forge_account_repositories (account_id,repo_id,name,base)
+              SELECT a.id,r.repo_id,r.name,r.base FROM forge_repositories r JOIN forge_accounts a ON a.id=1;
+            INSERT INTO forge_account_ci_requirements (account_id,repo_id,name,publisher)
+              SELECT a.id,r.repo_id,r.name,r.publisher FROM forge_ci_requirements r JOIN forge_accounts a ON a.id=1;
+            DROP TABLE forge_ci_requirements;
+            DROP TABLE forge_repositories;
+            DROP TABLE forge_connections;`);
+        }
         if (!this.all<{ name: string }>('PRAGMA table_info(subscriptions)').some(c => c.name === 'project_id')) {
           this.raw.exec('ALTER TABLE subscriptions RENAME TO subscriptions_legacy');
           this.raw.exec(SUBSCRIPTIONS_SCHEMA);

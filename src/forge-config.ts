@@ -1,184 +1,246 @@
 import { HarnessError, type Harness } from './harness.ts';
 import { now } from './db.ts';
-import type { ForgeConnection } from './forge-merge.ts';
-
-/** Company forge configuration. Managers stage it; nothing here holds a credential or turns the CI gate on. */
+import type { ForgeConnection, PullKey } from './forge-merge.ts';
 
 export const GITHUB_API = 'https://api.github.com';
 export type ForgeState = 'staged' | 'ok' | 'denied' | 'rate_limited' | 'disconnected';
-
-interface ConnectionRow {
-  provider: string | null; authority: string | null; installation_id: string | null; credential_ref: string | null;
-  generation: number; state: ForgeState; detail: string | null; paused_until: number | null;
+interface AccountRow {
+  id: number; provider: string; authority: string; installation_id: string; owner_id: string | null;
+  credential_ref: string | null; generation: number; state: ForgeState; detail: string | null; paused_until: number | null;
 }
+interface RepositoryRow { account_id: number; repo_id: string; name: string; base: string }
 export interface RepositoryInput { name: string; id: string; base: string }
 export interface RequiredCheck { name: string; publisher: string }
-export interface CiPolicy { connection: ForgeConnection; requirements: ReadonlyMap<string, RequiredCheck[]> }
 
 const REPO = /^[A-Za-z0-9-]+\/[\w.-]+$/;
 const ID = /^[1-9]\d{0,18}$/;
 const REF = /^(?!.*\.\.)(?!\/)(?!.*\/$)[\w./-]{1,200}$/;
 const CREDENTIAL_REF = /^[A-Za-z0-9][\w.:/-]{0,199}$/;
-// Shapes of real GitHub secrets: a reference that looks like one is refused so a secret never lands in the company DB.
 const SECRET = /^(gh[pousr]_|github_pat_)|-----BEGIN/;
 
 const fail = (message: string): never => { throw new HarnessError(message); };
 
 function requireManager(h: Harness, by: number) {
-  if (!h.canManage(h.staff(by))) fail('Only a manager or human can change the forge connection or CI policy.');
+  if (!h.canManage(h.staff(by))) fail('Only a manager or human can change forge configuration.');
 }
 
-function row(h: Harness) {
-  return h.db.get<ConnectionRow>('SELECT * FROM forge_connections WHERE id=1');
+function account(h: Harness, id: number) {
+  return h.db.get<AccountRow>('SELECT * FROM forge_accounts WHERE id=?', id);
 }
 
-/** Every effective change bumps the generation in the caller's transaction, so in-flight observations become stale. */
-function bump(h: Harness, by: number, fields: Partial<ConnectionRow> = {}) {
-  const current = row(h);
-  const next = { provider: null, authority: null, installation_id: null, credential_ref: null, state: 'disconnected' as ForgeState,
-    detail: null, paused_until: null, ...current, ...fields, generation: (current?.generation ?? 0) + 1 };
-  h.db.run(`INSERT INTO forge_connections (id,provider,authority,installation_id,credential_ref,generation,state,detail,paused_until,updated_by,updated_at)
-    VALUES (1,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, authority=excluded.authority,
-    installation_id=excluded.installation_id, credential_ref=excluded.credential_ref, generation=excluded.generation, state=excluded.state,
-    detail=excluded.detail, paused_until=excluded.paused_until, updated_by=excluded.updated_by, updated_at=excluded.updated_at`,
-  next.provider, next.authority, next.installation_id, next.credential_ref, next.generation, next.state, next.detail,
-  next.paused_until, by, now());
-  return next.generation;
+function projectId(h: Harness, project: string) {
+  return h.db.get<{ id: number }>('SELECT id FROM projects WHERE slug=?', project.replace(/^P:/i, ''))?.id
+    ?? fail('No such project.');
 }
 
-function validRepositories(repositories: RepositoryInput[]) {
+function repositories(h: Harness, id: number) {
+  return h.db.all<RepositoryRow>('SELECT * FROM forge_account_repositories WHERE account_id=? ORDER BY name', id);
+}
+
+function requirements(h: Harness, id: number, repoId: string) {
+  return h.db.all<RequiredCheck>('SELECT name,publisher FROM forge_account_ci_requirements WHERE account_id=? AND repo_id=? ORDER BY name,publisher', id, repoId);
+}
+
+function validRepositories(repos: RepositoryInput[]) {
   const names = new Set<string>(), ids = new Set<string>();
-  return repositories.map(repo => {
+  return repos.map(repo => {
     const name = repo.name.trim().toLowerCase();
-    if (!REPO.test(name) || name.endsWith('/.') || name.endsWith('/..')) fail(`Repository ${repo.name} must be owner/name.`);
-    if (!ID.test(repo.id)) fail(`Repository ${repo.name} needs GitHub's numeric repository ID.`);
-    if (!REF.test(repo.base)) fail(`Repository ${repo.name} needs a valid base branch.`);
-    if (names.has(name) || ids.has(repo.id)) fail(`Repository ${repo.name} is listed twice.`);
+    if (!REPO.test(name) || name.endsWith('/.') || name.endsWith('/..')) fail('Repository names must be owner/name.');
+    if (!ID.test(repo.id)) fail('Repositories need a numeric GitHub repository ID.');
+    if (!REF.test(repo.base)) fail('Repositories need a valid base branch.');
+    if (names.has(name) || ids.has(repo.id)) fail('A repository is listed twice.');
     names.add(name);
     ids.add(repo.id);
     return { name, id: repo.id, base: repo.base };
   });
 }
 
-/** Stage a connection. It stays unverified until a read through the operator's broker succeeds. */
+function bumpProject(h: Harness, id: number) {
+  h.db.run('INSERT INTO forge_project_revisions VALUES (?,1) ON CONFLICT(project_id) DO UPDATE SET revision=revision+1', id);
+}
+
+/** Stage account identity and inventory with an operator-provided reference. Ordinary Serve leaves them unverified. */
 export function setForgeConnection(h: Harness, by: number, input: {
-  installation_id: string; credential_ref: string; repositories: RepositoryInput[]; authority?: string;
+  account_id?: number; expected_generation?: number; installation_id: string; credential_ref: string;
+  repositories: RepositoryInput[]; authority?: string;
 }) {
   requireManager(h, by);
   const authority = input.authority ?? GITHUB_API;
-  if (authority !== GITHUB_API) fail(`Only GitHub's API (${GITHUB_API}) is supported.`);
+  if (authority !== GITHUB_API) fail('Only GitHub is supported.');
   if (!ID.test(input.installation_id)) fail('installation_id is the numeric GitHub App installation ID.');
   if (!CREDENTIAL_REF.test(input.credential_ref) || SECRET.test(input.credential_ref))
     fail('credential_ref names a credential the operator broker holds. Never pass the credential itself.');
-  const repositories = validRepositories(input.repositories);
-  if (!repositories.length) fail('Approve at least one repository.');
+  const repos = validRepositories(input.repositories);
+  if (!repos.length) fail('Approve at least one repository.');
   return h.db.tx(() => {
-    const current = row(h);
-    // A different installation is a replacement: nothing approved for the old one carries over.
-    if (current?.installation_id !== input.installation_id) h.db.run('DELETE FROM forge_repositories');
-    const keep = new Set(repositories.map(repo => repo.id));
-    for (const old of h.db.all<{ repo_id: string; name: string }>('SELECT repo_id,name FROM forge_repositories')) {
-      // A name now mapped to another repository ID is a different repository, so its CI rules are dropped with it.
-      if (!keep.has(old.repo_id)) h.db.run('DELETE FROM forge_repositories WHERE repo_id=?', old.repo_id);
+    const matching = h.db.get<AccountRow>('SELECT * FROM forge_accounts WHERE provider=? AND authority=? AND installation_id=?',
+      'github', authority, input.installation_id);
+    const current = input.account_id === undefined ? matching : account(h, input.account_id) ?? fail('No such forge account.');
+    if (matching && matching.id !== current?.id) fail('This installation already has a company forge account.');
+    if (input.expected_generation !== undefined && input.expected_generation !== (current?.generation ?? 0))
+      fail('The forge account changed. Reload and try again.');
+
+    const id = current?.id ?? Number(h.db.run(
+      "INSERT INTO forge_accounts (provider,authority,installation_id,generation,state,updated_at) VALUES ('github',?,?,0,'staged',?)",
+      authority, input.installation_id, now()).lastInsertRowid);
+    const sameInstallation = current?.installation_id === input.installation_id;
+    const keep = new Set(sameInstallation ? repos.map(repo => repo.id) : []);
+    for (const old of repositories(h, id)) {
+      if (keep.has(old.repo_id)) continue;
+      for (const project of h.db.all<{ project_id: number }>('SELECT project_id FROM forge_project_repositories WHERE account_id=? AND repo_id=?',
+        id, old.repo_id)) bumpProject(h, project.project_id);
+      h.db.run('DELETE FROM forge_account_repositories WHERE account_id=? AND repo_id=?', id, old.repo_id);
     }
-    for (const repo of repositories) {
-      h.db.run(`INSERT INTO forge_repositories (repo_id,name,base) VALUES (?,?,?)
-        ON CONFLICT(repo_id) DO UPDATE SET name=excluded.name, base=excluded.base`, repo.id, repo.name, repo.base);
+    // Safe even when two approved repository IDs exchange display names.
+    h.db.run("UPDATE forge_account_repositories SET name=':' || repo_id WHERE account_id=?", id);
+    for (const repo of repos) {
+      h.db.run(`INSERT INTO forge_account_repositories (account_id,repo_id,name,base) VALUES (?,?,?,?)
+        ON CONFLICT(account_id,repo_id) DO UPDATE SET name=excluded.name,base=excluded.base`, id, repo.id, repo.name, repo.base);
     }
-    bump(h, by, { provider: 'github', authority, installation_id: input.installation_id, credential_ref: input.credential_ref,
-      state: 'staged', detail: 'Not yet verified through the broker.', paused_until: null });
-    return forgeConnectionView(h);
+    h.db.run(`UPDATE forge_accounts SET installation_id=?, owner_id=?, credential_ref=?, generation=generation+1,
+      state='staged', detail='Awaiting broker verification.', paused_until=NULL, updated_by=?, updated_at=? WHERE id=?`,
+    input.installation_id, sameInstallation ? current?.owner_id ?? null : null, input.credential_ref, by, now(), id);
+    return forgeConnectionView(h, id);
   });
 }
 
-/** Disconnect. The row and its generation remain, so outstanding observations from the old connection stay invalid. */
-export function clearForgeConnection(h: Harness, by: number) {
+export function stageForgeAccount(h: Harness, by: number, input: {
+  account_id?: number; expected_generation: number; installation_id: string; enrollment_alias: string; repositories: RepositoryInput[];
+}) {
+  requireManager(h, by);
+  if (!/^[A-Za-z0-9][\w-]{0,79}$/.test(input.enrollment_alias) || SECRET.test(input.enrollment_alias))
+    fail('Use the non-secret enrollment alias issued by the operator.');
+  return setForgeConnection(h, by, { ...input, credential_ref: 'enrollment:' + input.enrollment_alias });
+}
+
+export function clearForgeConnection(h: Harness, by: number, id = 1, expectedGeneration?: number) {
   requireManager(h, by);
   return h.db.tx(() => {
-    bump(h, by, { credential_ref: null, state: 'disconnected', detail: 'Disconnected by a manager.', paused_until: null });
-    return forgeConnectionView(h);
+    const current = account(h, id);
+    if (!current) {
+      if (expectedGeneration !== undefined) fail('No such forge account.');
+      return forgeConnectionView(h, id);
+    }
+    if (expectedGeneration !== undefined && expectedGeneration !== current.generation)
+      fail('The forge account changed. Reload and try again.');
+    h.db.run(`UPDATE forge_accounts SET credential_ref=NULL, generation=generation+1,
+      state='disconnected', detail='Disconnected by a manager.', paused_until=NULL, updated_by=?, updated_at=? WHERE id=?`, by, now(), id);
+    return forgeConnectionView(h, id);
   });
 }
 
-/** Required checks for one approved repository, and/or the CI gate for one project. */
+/** A project may opt in regardless of account or repository connectivity. */
 export function setForgeCiPolicy(h: Harness, by: number, input: {
-  repository?: string; checks?: RequiredCheck[]; project?: string; gate?: boolean;
+  account_id?: number; repository?: string; checks?: RequiredCheck[]; project?: string; gate?: boolean;
 }) {
   requireManager(h, by);
   if ((input.repository === undefined) !== (input.checks === undefined)) fail('Give repository and checks together.');
   if ((input.project === undefined) !== (input.gate === undefined)) fail('Give project and gate together.');
   if (input.repository === undefined && input.project === undefined) fail('Nothing to change.');
+  const id = input.account_id ?? 1;
   return h.db.tx(() => {
     let released: number[] = [];
     if (input.repository !== undefined) {
-      const name = input.repository.trim().toLowerCase();
-      const repo = h.db.get<{ repo_id: string }>('SELECT repo_id FROM forge_repositories WHERE name=?', name)
-        ?? fail(`${input.repository} is not an approved repository on the connection.`);
+      const repo = h.db.get<RepositoryRow>('SELECT * FROM forge_account_repositories WHERE account_id=? AND name=?',
+        id, input.repository.trim().toLowerCase()) ?? fail('Select an approved repository on this account.');
       const checks = input.checks!.map(check => ({ name: check.name.trim(), publisher: check.publisher.trim() }));
       if (checks.some(check => !check.name || !check.publisher || check.name.length > 200 || check.publisher.length > 200))
         fail('Each check needs a name and a trusted publisher.');
-      h.db.run('DELETE FROM forge_ci_requirements WHERE repo_id=?', repo.repo_id);
+      h.db.run('DELETE FROM forge_account_ci_requirements WHERE account_id=? AND repo_id=?', id, repo.repo_id);
       for (const check of checks) {
-        h.db.run('INSERT OR IGNORE INTO forge_ci_requirements (repo_id,name,publisher) VALUES (?,?,?)', repo.repo_id, check.name, check.publisher);
+        h.db.run('INSERT OR IGNORE INTO forge_account_ci_requirements VALUES (?,?,?,?)', id, repo.repo_id, check.name, check.publisher);
       }
+      h.db.run('UPDATE forge_accounts SET generation=generation+1, updated_by=?, updated_at=? WHERE id=?', by, now(), id);
     }
     if (input.project !== undefined) {
-      const project = h.db.get<{ id: number }>('SELECT id FROM projects WHERE slug=?', input.project.replace(/^P:/i, ''))
-        ?? fail(`No project ${input.project}.`);
-      if (input.gate) h.db.run('INSERT OR IGNORE INTO forge_ci_projects (project_id) VALUES (?)', project.id);
-      else if (h.db.run('DELETE FROM forge_ci_projects WHERE project_id=?', project.id).changes) released = h.releaseCiCandidates(project.id);
+      const project = projectId(h, input.project);
+      if (input.gate) h.db.run('INSERT OR IGNORE INTO forge_ci_projects VALUES (?)', project);
+      else if (h.db.run('DELETE FROM forge_ci_projects WHERE project_id=?', project).changes) released = h.releaseCiCandidates(project);
     }
-    bump(h, by);
-    return { ...forgeConnectionView(h), ...(released.length ? { released: released.map(id => `T-${id}`) } : {}) };
+    return { ...forgeConnectionView(h, id), ...(released.length ? { released: released.map(ticket => 'T-' + ticket) } : {}) };
   });
 }
 
-/** What any member may read: health, mapping and policy. Never the credential reference or raw provider errors. */
-export function forgeConnectionView(h: Harness) {
-  const current = row(h);
-  const repositories = h.db.all<{ repo_id: string; name: string; base: string }>('SELECT repo_id,name,base FROM forge_repositories ORDER BY name')
-    .map(repo => ({ name: repo.name, id: repo.repo_id, base: repo.base,
-      required_checks: h.db.all<RequiredCheck>('SELECT name,publisher FROM forge_ci_requirements WHERE repo_id=? ORDER BY name,publisher', repo.repo_id) }));
+export function setProjectForgeRepository(h: Harness, by: number, input: {
+  project: string; account_id: number; repository_id: string; base: string | null;
+}) {
+  requireManager(h, by);
+  if (input.base !== null && !REF.test(input.base)) fail('Enter a valid base branch.');
+  return h.db.tx(() => {
+    const project = projectId(h, input.project);
+    const current = h.db.get<{ account_id: number; base: string }>(
+      'SELECT account_id,base FROM forge_project_repositories WHERE project_id=? AND repo_id=?', project, input.repository_id);
+    if (input.base === null) {
+      if (current?.account_id !== input.account_id) fail('The project repository has changed. Reload and try again.');
+      h.db.run('DELETE FROM forge_project_repositories WHERE project_id=? AND repo_id=?', project, input.repository_id);
+    } else {
+      if (!h.db.get('SELECT 1 FROM forge_account_repositories WHERE account_id=? AND repo_id=?', input.account_id, input.repository_id))
+        fail('Select an approved repository on this account.');
+      if (current?.account_id === input.account_id && current.base === input.base) return projectForgeRepositories(h, project);
+      h.db.run(`INSERT INTO forge_project_repositories (project_id,account_id,repo_id,base) VALUES (?,?,?,?)
+        ON CONFLICT(project_id,repo_id) DO UPDATE SET account_id=excluded.account_id,base=excluded.base`,
+      project, input.account_id, input.repository_id, input.base);
+    }
+    bumpProject(h, project);
+    return projectForgeRepositories(h, project);
+  });
+}
+
+export function projectForgeRepositories(h: Harness, project: number | string) {
+  const id = typeof project === 'string' ? projectId(h, project) : project;
+  return h.db.all<RepositoryRow>(`SELECT p.account_id,p.repo_id,r.name,p.base FROM forge_project_repositories p
+    JOIN forge_account_repositories r USING (account_id,repo_id) WHERE p.project_id=? ORDER BY r.name,p.repo_id`, id);
+}
+
+export function forgeConnectionView(h: Harness, id = 1) {
+  const accounts = h.db.all<AccountRow>('SELECT * FROM forge_accounts ORDER BY id').map(row => ({
+    id: row.id, provider: row.provider, authority: row.authority, installation_id: row.installation_id,
+    state: row.state, detail: row.detail, paused_until: row.paused_until === null ? null : new Date(row.paused_until).toISOString(),
+    generation: row.generation,
+    repositories: repositories(h, row.id).map(repo => ({ name: repo.name, id: repo.repo_id, base: repo.base,
+      required_checks: requirements(h, row.id, repo.repo_id) })),
+  }));
+  const selected = accounts.find(row => row.id === id);
   const gated = h.db.all<{ slug: string }>('SELECT p.slug FROM forge_ci_projects g JOIN projects p ON p.id=g.project_id ORDER BY p.slug')
-    .map(project => `P:${project.slug}`);
-  return {
-    connection: current ? { provider: current.provider, authority: current.authority, installation_id: current.installation_id,
-      state: current.state, detail: current.detail, paused_until: current.paused_until && new Date(current.paused_until).toISOString(),
-      generation: current.generation } : { state: 'disconnected' as const },
-    repositories,
-    ci_gate: { projects: gated, active: h.ciActivated,
-      note: h.ciActivated ? 'Gated projects hold sign-off until required checks pass.' : 'Staged only: sign-off is not gated until activation.' },
-  };
+    .map(project => 'P:' + project.slug);
+  return { accounts, connection: selected ?? { state: 'disconnected' as const }, repositories: selected?.repositories ?? [],
+    ci_gate: { projects: gated, active: h.ciActivated } };
 }
 
-/** The usable connection for pollers, or nothing when disconnected. */
-export function forgeConnection(h: Harness): ForgeConnection | undefined {
-  const current = row(h);
-  if (!current || current.state === 'disconnected' || !current.credential_ref || !current.installation_id) return;
-  const repositories = new Map(h.db.all<{ repo_id: string; name: string; base: string }>('SELECT repo_id,name,base FROM forge_repositories')
-    .map(repo => [repo.name, { id: repo.repo_id, base: repo.base }]));
-  return { company: h.context.id, id: `github:${current.installation_id}`, generation: current.generation,
-    credentialRef: current.credential_ref, repositories };
+export function forgeProjectConnections(h: Harness, project: number | null): ForgeConnection[] {
+  if (project === null) return [];
+  const revision = h.db.get<{ revision: number }>('SELECT revision FROM forge_project_revisions WHERE project_id=?', project)?.revision ?? 0;
+  const bindings = projectForgeRepositories(h, project);
+  const counts = new Map<string, number>();
+  for (const binding of bindings) counts.set(binding.name, (counts.get(binding.name) ?? 0) + 1);
+  return [...new Set(bindings.map(binding => binding.account_id))].flatMap(id => {
+    const row = account(h, id);
+    if (!row?.credential_ref || row.state === 'disconnected') return [];
+    const repos = bindings.filter(repo => repo.account_id === id && counts.get(repo.name) === 1);
+    return [{ company: h.context.id, id: String(id), generation: row.generation, credentialRef: row.credential_ref,
+      bindingRevision: revision, repositories: new Map(repos.map(repo => [repo.name, { id: repo.repo_id, base: repo.base }])) }];
+  });
 }
 
-export function forgeCiPolicy(h: Harness): CiPolicy | undefined {
-  const connection = forgeConnection(h);
-  if (!connection) return;
-  const requirements = new Map<string, RequiredCheck[]>();
-  for (const rule of h.db.all<RequiredCheck & { repo_id: string }>('SELECT repo_id,name,publisher FROM forge_ci_requirements ORDER BY name,publisher')) {
-    requirements.set(rule.repo_id, [...requirements.get(rule.repo_id) ?? [], { name: rule.name, publisher: rule.publisher }]);
-  }
-  return { connection, requirements };
+export function forgeCiRules(h: Harness, key: PullKey) {
+  return requirements(h, Number(key.connection), key.repository);
 }
 
-export function forgePausedUntil(h: Harness) {
-  return row(h)?.paused_until ?? 0;
+export function hasReadyForgeAccount(h: Harness, at: number) {
+  return !!h.db.get("SELECT 1 FROM forge_accounts WHERE state<>'disconnected' AND credential_ref IS NOT NULL AND coalesce(paused_until,0)<=? LIMIT 1", at);
 }
 
-/** Health from a read made under `generation`. Ignored once the connection has changed, and never bumps the generation. */
-export function recordForgeHealth(h: Harness, generation: number, state: Exclude<ForgeState, 'staged' | 'disconnected'>,
+export function canReadForgeAccount(h: Harness, key: PullKey, at: number) {
+  if (key.company !== h.context.id) return false;
+  const row = account(h, Number(key.connection));
+  return !!row?.credential_ref && row.state !== 'disconnected' && row.generation === key.generation && (row.paused_until ?? 0) <= at;
+}
+
+/** Health belongs to the specific account and generation that made the read. */
+export function recordForgeHealth(h: Harness, key: PullKey, state: Exclude<ForgeState, 'staged' | 'disconnected'>,
   detail: string | null, pausedUntil: number | null = null) {
-  return h.db.run(`UPDATE forge_connections SET state=?, detail=?, paused_until=? WHERE id=1 AND generation=? AND state<>'disconnected'
+  if (key.company !== h.context.id) return;
+  h.db.run(`UPDATE forge_accounts SET state=?, detail=?, paused_until=? WHERE id=? AND generation=? AND state<>'disconnected'
     AND (state<>? OR detail IS NOT ? OR paused_until IS NOT ?)`,
-  state, detail, pausedUntil, generation, state, detail, pausedUntil).changes > 0;
+  state, detail, pausedUntil, Number(key.connection), key.generation, state, detail, pausedUntil);
 }

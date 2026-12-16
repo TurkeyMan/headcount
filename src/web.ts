@@ -29,6 +29,7 @@ import { effectiveNetwork } from './network.ts';
 import { hasProviderEntry } from './provider-entry.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
+import { forgeConnectionView, projectForgeRepositories } from './forge-config.ts';
 import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
 import { isRunnable } from './providers.ts';
 
@@ -337,6 +338,14 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
 
   // Each key ("METHOD /api/path/:param") names the route in the secondary action table (web-companies.ts).
   const routes: [key: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
+    ['GET /api/forge/accounts', /^\/api\/forge\/accounts$/, () => {
+      if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer forge accounts');
+      return { accounts: forgeConnectionView(h).accounts };
+    }],
+    ['GET /api/project/:slug/forge', /^\/api\/project\/([a-z0-9-]+)\/forge$/, m => {
+      if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer project forge repositories');
+      return { accounts: forgeConnectionView(h).accounts, repositories: projectForgeRepositories(h, m[1]) };
+    }],
     ['GET /api/company-guidance', /^\/api\/company-guidance$/, () => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can read company startup guidance');
       const guidance = h.startupGuidance();
@@ -527,6 +536,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'knowledge-base.mjs'), 'utf8'), 'text/javascript');
       // Explicit no-build asset allowlist; never use a request path as a filesystem path.
       const assets: Record<string, [string, string]> = {
+        '/assets/forge-admin.js': ['forge-admin.js', 'text/javascript; charset=utf-8'],
         '/assets/company-guidance.js': ['company-guidance.js', 'text/javascript; charset=utf-8'],
         '/assets/review-criteria.js': ['review-criteria.js', 'text/javascript; charset=utf-8'],
         '/assets/burn.js': ['burn.js', 'text/javascript; charset=utf-8'],

@@ -6,6 +6,7 @@ import { seedModelCatalog } from './fixtures/model-catalog.ts';
 const home = disposableHome('harness-forge-host-');
 process.env.HARNESS_HOME = home;
 const otherHome = disposableHome('harness-forge-host-other-');
+const legacyHome = disposableHome('harness-forge-legacy-');
 const { Harness } = await import('../src/harness.ts');
 const { DB } = await import('../src/db.ts');
 const { CompanyContext } = await import('../src/company.ts');
@@ -37,8 +38,8 @@ function seed(company: Company) {
   const call = (staffId: number, name: string, args: Record<string, unknown> = {}) =>
     callTool({ h: company, staffId, home: company.context.home }, name, args);
   company.defineProject({ by: owner, slug: 'gated', name: 'Gated' });
-  const ticket = (n: number | number[], reviewed = false) => {
-    const prs = [n].flat().map(pr);
+  const ticket = (n: number | (number | string)[], reviewed = false) => {
+    const prs = [n].flat().map(value => typeof value === 'number' ? pr(value) : value);
     const id = company.createTicket({ by: owner, owner: 'owner', assignee: 'author', title: 'Change', project: 'gated' });
     company.updateTicket(id, author, { status: 'in_progress' });
     if (reviewed) {
@@ -84,6 +85,9 @@ try {
   // Activated fixture instance in a second company DB whose local IDs collide with the first.
   const a = seed(active);
   a.call(a.owner, 'forge_connection_set', connectionArgs);
+  const bind = (account_id: number, repository_id: string, base: string | null = 'main') =>
+    a.call(a.owner, 'forge_project_repository_set', { project: 'gated', account_id, repository_id, base });
+  bind(1, '42');
   a.call(a.owner, 'forge_ci_policy_set', { repository: 'example/project', checks: [{ name: 'Tests', publisher: 'actions' }] });
   a.call(a.owner, 'forge_ci_policy_set', { project: 'gated', gate: true });
   const pending = a.ticket(1, true);
@@ -128,6 +132,7 @@ try {
   // A health write from a read that started before a replacement is ignored.
   a.call(a.owner, 'forge_connection_set', connectionArgs);
   const replaced = a.ticket(2);
+  checks = async () => { throw new Error('Fixture isolates the stale pull response.'); };
   pull = async () => {
     a.call(a.owner, 'forge_connection_set', { ...connectionArgs, credential_ref: 'broker:rotated' });
     return { status: 401 };
@@ -184,15 +189,15 @@ try {
   const many = Array.from({ length: 20 }, (_, i) => a.ticket([100 + 3 * i, 101 + 3 * i, 102 + 3 * i]));
   pull = async ({ key }) => pullBody(Number(key.change), true);
   let pulls = 0;
-  transport.pull = request => { pulls++; return pull(request); };
-  // 63 PRs at 16 reads per cycle: four cycles, each PR read once, when no observation is discarded between batches.
+  transport.pull = request => { if (Number(request.key.change) >= 100) pulls++; return pull(request); };
+  // 60 new PRs at 16 reads per cycle: four cycles, each PR read once, when no observation is discarded between batches.
   for (let cycle = 0; cycle < 4; cycle++) {
     host.tick();
     await scheduler.settled();
     clock += 1_000;
   }
   assert.deepEqual(many.filter(id => active.ticket(id).status !== 'done'), [], 'every merged multi-PR ticket completes');
-  assert.equal(pulls, 63, 'no PR is read twice');
+  assert.equal(pulls, 60, 'each new PR is read once');
   // A ticket with more PRs than one read batch keeps its observations while another ticket is served.
   const narrow = new ForgeScheduler(active, transport, () => clock, 1);
   const wide = a.ticket(Array.from({ length: 20 }, (_, i) => 300 + i), true);
@@ -206,11 +211,89 @@ try {
   assert.equal(active.ticket(single).status, 'done');
   assert.equal(pulls, 21, 'no observation is discarded and read again');
   for (const id of [replaced, pending, waiting]) assert.equal(active.ticket(id).status, 'done');
+  // Both installations may see repo 42. One project selects one account per immutable repository.
+  const second = { installation_id: '100', enrollment_alias: 'other', expected_generation: 0, repositories: [
+    { name: 'example/project', id: '42', base: 'main' }, { name: 'other/second', id: '43', base: 'main' },
+  ] };
+  assert.throws(() => a.call(a.author, 'forge_account_stage', second), /Only a manager/);
+  a.call(a.owner, 'forge_account_stage', second);
+  bind(2, '43');
+  assert.throws(() => bind(1, '43'), /approved repository/);
+  a.call(a.owner, 'forge_ci_policy_set', { account_id: 2, repository: 'other/second', checks: [{ name: 'Other', publisher: 'broker' }] });
+  a.call(a.owner, 'forge_ci_policy_set', { project: 'gated', gate: true });
+  const cross = a.ticket([500, 'https://github.com/other/second/pull/501'], true);
+  const secondOnly = a.ticket(['https://github.com/other/second/pull/502'], true);
+  const observedAccounts = new Map<string, string>();
+  let rebind = false, throttled = true;
+  checks = async (target, ref) => {
+    observedAccounts.set(target.key.change, ref);
+    if (target.key.connection === '1' && throttled) throw new ForgeTransportError(429, clock + 30_000);
+    if (target.key.change === '501' && rebind) {
+      bind(2, '42');
+      bind(1, '42');
+    }
+    const identity = target.key.repository === '42' ? { name: 'Tests', publisher: 'actions' } : { name: 'Other', publisher: 'broker' };
+    return { key: target.key, testedSha: target.head, base: target.base,
+      checks: [{ ...identity, attempt: 1, state: 'success', url: link }] };
+  };
+  transport.pull = async ({ key }) => {
+    const response = pullBody(Number(key.change), true);
+    response.body!.base!.repo!.id = Number(key.repository);
+    return response;
+  };
+  const multi = new ForgeScheduler(active, transport, () => clock);
+  await multi.tick();
+  assert.equal(active.ticket(secondOnly).status, 'signed_off', 'the other account passes while one is rate-limited');
+  assert.equal(active.ticket(cross).status, 'review', 'every account on the ticket must pass');
+  assert.equal(observedAccounts.get('500'), 'broker:rotated');
+  assert.equal(observedAccounts.get('501'), 'enrollment:other');
+  let accounts = JSON.parse(a.call(a.owner, 'forge_connection_get')).accounts;
+  assert.deepEqual(accounts.map((row: { state: string }) => row.state), ['rate_limited', 'ok']);
+
+  clock += 31_000;
+  throttled = false;
+  rebind = true;
+  await multi.tick();
+  assert.equal(active.ticket(cross).status, 'review', 'rebind and restore during a read invalidates the binding snapshot');
+  rebind = false;
+  clock += 5_000;
+  await multi.tick();
+  assert.equal(active.ticket(cross).status, 'signed_off');
+  clock += 5_000;
+  await multi.tick();
+  assert.equal(active.ticket(cross).status, 'done', 'merge completion also requires both selected accounts');
+  a.call(a.owner, 'forge_connection_clear', { account_id: 1 });
+  accounts = JSON.parse(a.call(a.owner, 'forge_connection_get')).accounts;
+  assert.deepEqual(accounts.map((row: { state: string }) => row.state), ['disconnected', 'ok']);
+  assert.deepEqual(accounts[1].repositories[1].required_checks, [{ name: 'Other', publisher: 'broker' }]);
+
   await host.stop();
   reads.length = 0;
   host.tick();
   assert.equal(scheduler.tick(), undefined);
   assert.equal(reads.length, 0);
+  const legacyContext = new CompanyContext(legacyHome);
+  const legacy = new Harness(new DB(legacyContext));
+  const l = seed(legacy);
+  legacy.db.raw.exec(`CREATE TABLE forge_connections (id,provider,authority,installation_id,credential_ref,generation,state,detail,paused_until,updated_by,updated_at);
+    CREATE TABLE forge_repositories (repo_id,name,base);
+    CREATE TABLE forge_ci_requirements (repo_id,name,publisher);
+    INSERT INTO forge_connections VALUES (1,'github','https://api.github.com','77','broker:legacy',9,'ok',NULL,NULL,NULL,'2026-01-01');
+    INSERT INTO forge_repositories VALUES ('42','example/project','main');
+    INSERT INTO forge_ci_requirements VALUES ('42','Legacy CI','actions');
+    INSERT INTO forge_ci_projects SELECT id FROM projects WHERE slug='gated';`);
+  legacy.db.raw.close();
+  for (let restart = 0; restart < 2; restart++) {
+    const migrated = new Harness(new DB(legacyContext), true);
+    try {
+      const result = JSON.parse(callTool({ h: migrated, staffId: l.owner }, 'forge_connection_get', {}));
+      assert.equal(result.accounts[0].generation, 10, 'migration runs once across restart');
+      assert.equal(result.accounts[0].state, 'staged');
+      assert.deepEqual(result.accounts[0].repositories[0].required_checks, [{ name: 'Legacy CI', publisher: 'actions' }]);
+      assert.deepEqual(result.ci_gate.projects, ['P:gated']);
+      assert.equal(migrated.db.get('SELECT 1 FROM forge_project_repositories'), undefined, 'migration never guesses project ownership');
+    } finally { migrated.db.raw.close(); }
+  }
   console.log('Forge host fixtures passed');
 } catch (error) {
   console.error(error);
@@ -218,5 +301,5 @@ try {
 } finally {
   staged.db.raw.close();
   active.db.raw.close();
-  for (const dir of [home, otherHome]) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  for (const dir of [home, otherHome, legacyHome]) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 }

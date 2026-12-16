@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { BROADCAST_DELIVERIES, Harness, HarnessError, MIGRATION_NOT_APPLIED, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId, parseConversationRef, AROUND_DEFAULT, AROUND_MAX } from './harness.ts';
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
-import { clearForgeConnection, forgeConnectionView, setForgeCiPolicy, setForgeConnection } from './forge-config.ts';
+import { clearForgeConnection, forgeConnectionView, setForgeCiPolicy, setForgeConnection, setProjectForgeRepository, stageForgeAccount } from './forge-config.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { requestRestart } from './host-control.ts';
 import { requestWorktree, worktreeStatus } from './worktree-requests.ts';
@@ -460,19 +460,40 @@ tool('pr_policy_set', 'Managers: set how far behind its default branch an open t
   behind_limit: z.number().int().min(0).max(1000).nullable().describe('Commits behind the default branch before the nudge; 0 = off; null clears (project: inherit company; company: back to 5)'),
   project: z.string().optional().describe('P:slug or slug; omit for the company value'),
 }, (c, a) => c.h.setPrPolicy(c.staffId, a));
-tool('forge_connection_get', 'Show the company forge connection: health, approved repositories, required CI checks and gated projects. Never shows the credential reference.', {},
+tool('forge_connection_get', 'Show company forge accounts, approved repositories, required checks and gated projects.', {},
   c => forgeConnectionView(c.h));
-tool('forge_connection_set', 'Managers: stage the company GitHub connection, a read-only GitHub App installation limited to the listed repositories. credential_ref names the credential the operator broker holds; never pass a key or token. Replaces the repository list. A different installation drops every earlier approval and CI rule. The connection stays unverified until a read through the broker succeeds.', {
+const forgeRepositoryList = z.array(z.object({
+  name: z.string().describe('owner/repo'), id: z.string().describe("GitHub's numeric repository ID"), base: z.string().describe('Default base branch'),
+})).min(1).max(100);
+const forgeAccountId = z.number().int().positive();
+const forgeGeneration = z.number().int().nonnegative();
+tool('forge_account_stage', 'Managers: stage or reconnect a read-only GitHub App installation using a non-secret operator enrollment alias.', {
+  account_id: forgeAccountId.optional(),
+  expected_generation: forgeGeneration.describe('Zero for a new account, or the current generation to reconnect'),
+  installation_id: z.string(),
+  enrollment_alias: z.string(),
+  repositories: forgeRepositoryList,
+}, (c, a) => stageForgeAccount(c.h, c.staffId, a));
+tool('forge_connection_set', 'Managers: stage a GitHub installation and its approved repositories. Use a broker reference. Specify account_id to replace its installation.', {
+  account_id: forgeAccountId.optional(),
+  expected_generation: forgeGeneration.optional(),
   installation_id: z.string().describe('Numeric GitHub App installation ID'),
-  credential_ref: z.string().describe('Opaque broker reference for the installation credential, not the credential'),
-  repositories: z.array(z.object({
-    name: z.string().describe('owner/repo'), id: z.string().describe("GitHub's numeric repository ID"), base: z.string().describe('Base branch PRs merge into'),
-  })).min(1).max(100),
+  credential_ref: z.string().describe('Opaque operator broker reference'),
+  repositories: forgeRepositoryList,
 }, (c, a) => setForgeConnection(c.h, c.staffId, a));
-tool('forge_connection_clear', 'Managers: disconnect the company forge. Observation stops and nothing completes from forge evidence until a new connection is set. Tickets in gated projects wait.', {},
-  c => clearForgeConnection(c.h, c.staffId));
+tool('forge_connection_clear', 'Managers: disconnect one company forge account. Projects retain their bindings and any gated tickets wait.', {
+  account_id: forgeAccountId.optional(),
+  expected_generation: forgeGeneration.optional(),
+}, (c, a) => clearForgeConnection(c.h, c.staffId, a.account_id, a.expected_generation));
+tool('forge_project_repository_set', 'Managers: bind an approved repository and base to a project, or remove its link with a null base.', {
+  project: z.string(),
+  account_id: forgeAccountId,
+  repository_id: z.string(),
+  base: z.string().nullable(),
+}, (c, a) => setProjectForgeRepository(c.h, c.staffId, a));
 tool('forge_ci_policy_set', 'Managers: set the required CI checks for one approved repository (repository + checks; [] clears), and/or turn the CI sign-off gate on or off for one project (project + gate). Turning a gate off signs off any ticket that was only waiting on CI.', {
-  repository: z.string().optional().describe('owner/repo on the connection'),
+  account_id: forgeAccountId.optional(),
+  repository: z.string().optional().describe('owner/repo on the selected account'),
   checks: z.array(z.object({ name: z.string().describe('Check name'), publisher: z.string().describe('Trusted publisher, e.g. the GitHub App slug') })).max(50).optional(),
   project: z.string().optional().describe('P:slug or slug'),
   gate: z.boolean().optional(),
