@@ -3,7 +3,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -20,6 +20,7 @@ const sha256 = (file: string) => createHash('sha256').update(readFileSync(file))
 
 export type Bootstrap = {
   checkout: string; home: string; staging: string; preflight: string; manager: string;
+  operator: string; operatorLauncher: string;
   port: number; max?: number; companies?: string;
 };
 type CiPassed = Extract<GithubMasterCiResult, { status: 'passed' }>;
@@ -116,18 +117,34 @@ export function loadBootstrap(file: string): Bootstrap {
     || !outside(p.staging, p.home) || statSync(p.checkout).dev !== statSync(p.staging).dev)
     throw new Error('Stage outside the checkout and company home, on the checkout volume.');
   if (!isAbsolute(p.preflight) || !outside(p.checkout, realpathSync(p.preflight))
-    || !/^[a-z0-9][a-z0-9_-]*$/.test(p.manager) || !Number.isSafeInteger(p.port) || p.port < 1 || p.port > 65535
+    || !validHandle(p.manager) || !validHandle(p.operator) || !Number.isSafeInteger(p.port) || p.port < 1 || p.port > 65535
     || (p.max !== undefined && (!Number.isSafeInteger(p.max) || p.max < 0))
     || (p.companies !== undefined && !isAbsolute(p.companies))) throw new Error('Invalid operator invocation.');
-  return p;
+  if (typeof p.operatorLauncher !== 'string' || !isAbsolute(p.operatorLauncher)
+    || extname(p.operatorLauncher).toLowerCase() !== '.ps1')
+    throw new Error('Configure the normal operator PowerShell launcher.');
+  const launcher = realpathSync(p.operatorLauncher);
+  if (!lstatSync(launcher).isFile() || [p.checkout, p.home, p.staging].some(dir => !outside(dir, launcher)))
+    throw new Error('Keep the normal operator launcher outside the checkout, company home and stage.');
+  return { ...p, operatorLauncher: launcher };
+}
+
+function validHandle(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9_-]*$/.test(value);
+}
+
+function requireOperator(cfg: Bootstrap) {
+  const db = openDb(join(cfg.home, 'harness.db'), true);
+  try {
+    if (!db.prepare("SELECT 1 FROM staff WHERE handle=? AND kind='human' AND status='active'").get(cfg.operator))
+      throw new Error('The configured Serve operator must be an active local human.');
+  } finally { db.close(); }
 }
 
 function invocation(cfg: Bootstrap) {
-  const env = { ...process.env, HARNESS_HOME: cfg.home, HARNESS_FOLLOW_GITHUB: '1' };
-  return { cwd: cfg.checkout, env, windowsHide: true,
-    argv: ['--import', pathToFileURL(cfg.preflight).href, join(cfg.checkout, 'src', 'cli.ts'), 'serve', '--as', cfg.manager,
-      '--port', String(cfg.port), ...(cfg.max === undefined ? [] : ['--max', String(cfg.max)]),
-      ...(cfg.companies === undefined ? [] : ['--companies', cfg.companies])] };
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !/^HARNESS_(USER|SESSION)$/i.test(key)));
+  return { cwd: cfg.checkout, env: { ...env, HARNESS_HOME: cfg.home, HARNESS_FOLLOW_GITHUB: '1' }, windowsHide: true };
 }
 
 function requestRestart(cfg: Bootstrap, dryRun: boolean) {
@@ -242,6 +259,52 @@ async function promote(cfg: Bootstrap, plan: Plan, id: number, runtime: Runtime)
   }
 }
 
+async function waitForSuccessor(cfg: Bootstrap, id: number, expectedPid: (pid: number) => boolean, exited: () => boolean) {
+  for (let deadline = Date.now() + 60_000; Date.now() < deadline && !exited(); await delay(250)) {
+    const marker = readHeartbeat(cfg.home);
+    if (!restartable(marker) || !expectedPid(marker.pid)) continue;
+    const db = openDb(join(cfg.home, 'harness.db'), true);
+    let state;
+    try { state = db.prepare('SELECT state FROM github_deployments WHERE id=?').get(id)?.state; }
+    finally { db.close(); }
+    if (state === 'succeeded' && await listenerReady(cfg.port) && readHeartbeat(cfg.home)?.pid === marker.pid)
+      return true;
+  }
+  return false;
+}
+
+async function startSuccessor(cfg: Bootstrap, id: number, oldPid: number, log: string) {
+  const fd = openSync(log, 'a');
+  try {
+    const options = { ...invocation(cfg), detached: true, stdio: ['ignore', fd, fd] as ['ignore', number, number] };
+    const child = spawn(process.execPath, ['--import', pathToFileURL(cfg.preflight).href,
+      join(cfg.checkout, 'src', 'cli.ts'), 'serve', '--as', cfg.operator, '--port', String(cfg.port),
+      ...(cfg.max === undefined ? [] : ['--max', String(cfg.max)]),
+      ...(cfg.companies === undefined ? [] : ['--companies', cfg.companies])], options);
+    let startError: Error | undefined;
+    child.on('error', error => { startError = error; });
+    const exited = () => !!startError || child.exitCode !== null || child.signalCode !== null;
+    child.unref();
+    if (await waitForSuccessor(cfg, id, pid => pid === child.pid, exited)) return;
+    // Let the ordinary Serve leases arbitrate launches. Hold if the child is
+    // still alive or another listener has already appeared.
+    if (!exited() || await listenerReady(cfg.port))
+      throw new Error('Successor readiness is unresolved. Check the running process before relaunching.');
+    console.warn('The bootstrap successor exited before readiness. Starting the normal operator launcher once.');
+    // Windows PowerShell can exit without running -File when started detached.
+    // The runner is already detached. Let the normal launcher start its child.
+    const fallback = spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ['-NoProfile', '-NonInteractive', '-File', cfg.operatorLauncher], { ...options, detached: false });
+    let fallbackError: Error | undefined;
+    fallback.on('error', error => { fallbackError = error; });
+    fallback.unref();
+    // The operator launcher may exit after spawning its Serve process.
+    if (await waitForSuccessor(cfg, id, pid => pid !== oldPid && pid !== child.pid,
+      () => !!fallbackError || (fallback.exitCode !== null && fallback.exitCode !== 0))) return;
+    throw new Error('The normal operator launcher did not produce a ready successor.', { cause: fallbackError });
+  } finally { closeSync(fd); }
+}
+
 /** The runner's caller owns the Windows session and the installed bootstrap. */
 export async function deployDependencies(cfg: Bootstrap, candidate: string, runtime: Runtime, apply: boolean) {
   const old = readHeartbeat(cfg.home);
@@ -250,6 +313,7 @@ export async function deployDependencies(cfg: Bootstrap, candidate: string, runt
   const entry = join(cfg.checkout, 'src', 'cli.ts').toLowerCase().replaceAll('\\', '/');
   if (!runtime.processes().some(p => p.pid === old.pid && p.command.toLowerCase().replaceAll('\\', '/').includes(entry)))
     throw new Error('The heartbeat is not from the expected Serve entry point.');
+  requireOperator(cfg);
   requestRestart(cfg, true);
   const plan = await verifyPlan(cfg, candidate, runtime);
   console.log(JSON.stringify({ base: plan.base, candidate, lock: plan.lock, ci: plan.ci, stage: plan.stage, apply }));
@@ -261,35 +325,18 @@ export async function deployDependencies(cfg: Bootstrap, candidate: string, runt
   if (ci.status !== 'passed' || ci.sha !== candidate || ci.runId !== plan.ci.runId || ci.attempt !== plan.ci.attempt)
     throw new Error('The verified master run changed during staging.');
   requestRestart(cfg, true);
+  requireOperator(cfg);
   recheckStage(cfg, plan, runtime);
   protectUntracked(cfg.checkout, plan.base, plan.candidate);
   const log = join(cfg.home, 'logs', 'host-serve.out.log');
   const offset = existsSync(log) ? statSync(log).size : 0;
-  const id = journal(cfg, plan, old), options = invocation(cfg);
+  const id = journal(cfg, plan, old);
   try {
     requestRestart(cfg, false);
     await waitForDrain(cfg, old, log, offset, runtime);
     await promote(cfg, plan, id, runtime);
-    const fd = openSync(log, 'a');
-    try {
-      const child = spawn(process.execPath, options.argv, { ...options, detached: true, stdio: ['ignore', fd, fd] });
-      await new Promise<void>((ok, fail) => { child.once('spawn', ok); child.once('error', fail); });
-      child.unref();
-      const deadline = Date.now() + 60_000;
-      let ready = false;
-      while (Date.now() < deadline) {
-        const marker = readHeartbeat(cfg.home);
-        const db = openDb(join(cfg.home, 'harness.db'), true);
-        let state;
-        try { state = db.prepare('SELECT state FROM github_deployments WHERE id=?').get(id)?.state; }
-        finally { db.close(); }
-        if (state === 'succeeded' && marker?.pid === child.pid && !marker?.clean && await listenerReady(cfg.port)) { ready = true; break; }
-        if (child.exitCode !== null || child.signalCode !== null) break;
-        await delay(250);
-      }
-      if (!ready) throw new Error(`Expected successor readiness not observed. Inspect deployment ${id} and ${log}.`);
-      console.log(`Serve is listening on deployment ${id} at ${candidate}.`);
-    } finally { closeSync(fd); }
+    await startSuccessor(cfg, id, old.pid, log);
+    console.log(`Serve is listening on deployment ${id} at ${candidate}.`);
   } catch (error) {
     throw new Error(`Deployment ${id} requires operator reconciliation. State and files retained in ${plan.stage}.`, { cause: error });
   }
