@@ -18,7 +18,7 @@ export type UsageWindow = { key?: string; duration_ms?: number; label: string; u
 export type UnavailableUsage = { field: 'quota' | 'credits' | 'tokens'; reason: string };
 export type AccountUsage = {
   ok: boolean; checked_at: string; identity?: string; plan?: string; windows: UsageWindow[]; unavailable?: UnavailableUsage[];
-  models: { id: string; name?: string; default?: boolean; effort_levels?: string[]; default_effort?: string }[]; model_first_seen?: Record<string, string | null>; default_model?: string; note?: string; error?: string;
+  models: { id: string; name?: string; default?: boolean; effort_levels?: string[]; default_effort?: string; alias_of?: { model: string; effort: string } }[]; model_first_seen?: Record<string, string | null>; default_model?: string; note?: string; error?: string;
 };
 
 /** The environment a session of this account runs with. Secrets are read from the host's own environment, never stored. */

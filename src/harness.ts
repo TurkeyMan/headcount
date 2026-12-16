@@ -9,6 +9,7 @@ import { recordUsage, usageHistory, archivedUsage } from './usage.ts';
 import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
 import type { AccountUsage } from './accounts.ts';
+import { isAgySignIn, markAgyAliases } from './model-options.ts';
 import { freshReading, selectWorker } from './worker-selection.ts';
 type Selection = ReturnType<typeof selectWorker> & { explicit?: true };
 import { isRunnable, isRuntime, modelFits, noRuntimeReason, PROVIDERS, PROVIDER_LABEL, providerByName } from './providers.ts';
@@ -121,6 +122,9 @@ export type EntityRef = [type: string, id: number];
 
 export class HarnessError extends Error {}
 const fail = (msg: string): never => { throw new HarnessError(msg); };
+/** An agy sign-in's catalogue as pickers read it: combined model-effort IDs it also offers as base model plus effort are marked. */
+const agyCatalogue = <U extends AccountUsage>(a: Account, u: U): U =>
+  isAgySignIn(a) && Array.isArray(u.models) ? { ...u, models: markAgyAliases(u.models) } : u;
 
 // ── image attachments (T-22, decided in D-2) ──
 export const IMAGE_MAX_BYTES = 5 * 1024 * 1024, IMAGES_PER_MESSAGE = 4;
@@ -734,7 +738,7 @@ export class Harness {
         // agy keeps its sign-in under the home directory; a profile is a home of its own (accounts.ts agyProfileEnv)
         ? (a.kind === 'config_dir' ? `$env:USERPROFILE='${a.value}'; $env:HOME='${a.value}'; agy login` : 'agy login')
         : a.kind === 'config_dir' ? `$env:${variable}='${a.value}'; ${cli}` : a.kind === 'default' ? cli : `set ${a.value} where the host runs`,
-      usage: a.usage_json ? JSON.parse(a.usage_json) as AccountUsage & Record<string, unknown> : null,
+      usage: a.usage_json ? agyCatalogue(a, JSON.parse(a.usage_json) as AccountUsage & Record<string, unknown>) : null,
     };
   }
 
