@@ -35,10 +35,12 @@ export interface ForgeConnection {
   id: string;
   generation: number;
   credentialRef: string;
+  bindingRevision?: number;
   repositories: ReadonlyMap<string, { id: string; base: string }>;
 }
 
 export interface ForgeTarget {
+  bindingRevision?: number;
   key: PullKey;
   pr: string;
   base: string;
@@ -75,7 +77,14 @@ const OID = /^[a-f0-9]{40}$/;
 const INTERVAL = 5_000;
 const MAX_READS = 16;
 
-export function forgeTargets(heads: readonly PinnedHead[], connection: ForgeConnection): ForgeTarget[] | undefined {
+export type ForgeConnections = ForgeConnection | readonly ForgeConnection[];
+
+export function forgeConnectionForTarget(connections: ForgeConnections | undefined, key: PullKey) {
+  return [connections ?? []].flat().find(connection => connection.company === key.company
+    && connection.id === key.connection && connection.generation === key.generation);
+}
+
+export function forgeTargets(heads: readonly PinnedHead[], connections: ForgeConnections): ForgeTarget[] | undefined {
   const result: ForgeTarget[] = [];
   const seen = new Set<string>();
   for (const head of heads) {
@@ -83,12 +92,16 @@ export function forgeTargets(heads: readonly PinnedHead[], connection: ForgeConn
     if (!match || !OID.test(head.head)) return;
     const [, name, change] = match;
     if (name.endsWith('/.') || name.endsWith('/..')) return;
+    const matches = [connections].flat().filter(connection => connection.repositories.has(name.toLowerCase()));
+    if (matches.length !== 1) return;
+    const connection = matches[0];
     const repo = connection.repositories.get(name.toLowerCase());
     if (!repo || !repo.base || !/^[1-9]\d*$/.test(repo.id) || !Number.isSafeInteger(Number(change))) return;
     const locator = `${repo.id}/${change}`;
     if (seen.has(locator)) return;
     seen.add(locator);
     result.push({
+      bindingRevision: connection.bindingRevision,
       key: { company: connection.company, connection: connection.id, generation: connection.generation,
         forge: 'github', authority: 'https://api.github.com', repository: repo.id, change },
       pr: head.pr, head: head.head, base: repo.base, path: `/repos/${name}/pulls/${change}`,
@@ -109,23 +122,25 @@ function normalizeMerge(target: ForgeTarget, body: PullResponse['body'], now: nu
 /** A bounded poll step with injected connection, transport and clock. No Serve entry point. */
 export class ForgeMergePoller {
   private readonly observations = new Map<string, Observation>();
-  private generation?: string;
-  private pausedUntil = 0;
+  private readonly paused = new Map<string, { generation: number; until: number }>();
   private polling = false;
   private readonly h: Harness;
-  private readonly connection: () => ForgeConnection | undefined;
+  private readonly connection: (project: number | null) => ForgeConnections | undefined;
+  private readonly canRead: (key: PullKey) => boolean;
   private readonly read: ReadPull;
   private readonly clock: () => number;
 
-  constructor(h: Harness, connection: () => ForgeConnection | undefined, read: ReadPull, clock: () => number) {
+  constructor(h: Harness, connection: (project: number | null) => ForgeConnections | undefined, read: ReadPull,
+    clock: () => number, canRead: (key: PullKey) => boolean = () => true) {
     this.h = h;
     this.connection = connection;
     this.read = read;
     this.clock = clock;
+    this.canRead = canRead;
   }
 
   private key(target: ForgeTarget) {
-    return JSON.stringify([target.key, target.path, target.base]);
+    return JSON.stringify([target.key, target.path, target.base, target.bindingRevision]);
   }
 
   async poll(ticketIds: readonly number[]): Promise<void> {
@@ -139,34 +154,29 @@ export class ForgeMergePoller {
   }
 
   private async pollOnce(ticketIds: readonly number[]) {
-    const connection = this.connection();
-    const generation = connection && JSON.stringify([connection.company, connection.id, connection.generation]);
-    if (this.generation !== generation) {
-      this.observations.clear();
-      this.pausedUntil = 0;
-      this.generation = generation;
-    }
-    if (!connection || connection.company !== this.h.context.id || this.clock() < this.pausedUntil) return;
-
     const candidates: { snapshot: ForgeLandingSnapshot; targets: ForgeTarget[] }[] = [];
-    const distinct = new Map<string, ForgeTarget>();
+    const distinct = new Map<string, { target: ForgeTarget; project: number | null }>();
     for (const id of new Set(ticketIds)) {
       const snapshot = this.h.forgeLandingSnapshot(id);
-      const pullTargets = snapshot && forgeTargets(snapshot.heads, connection);
-      if (!snapshot || !pullTargets) continue;
+      const connections = snapshot && this.connection(snapshot.project);
+      const pullTargets = snapshot && connections && forgeTargets(snapshot.heads, connections);
+      if (!snapshot || !pullTargets?.every(target => target.key.company === this.h.context.id)) continue;
       candidates.push({ snapshot, targets: pullTargets });
-      for (const target of pullTargets) distinct.set(this.key(target), target);
+      for (const target of pullTargets) distinct.set(this.key(target), { target, project: snapshot.project });
     }
     for (const key of this.observations.keys()) {
       if (!distinct.has(key)) this.observations.delete(key);
     }
     const dueAt = (key: string) => this.observations.get(key)?.dueAt ?? 0;
-    const due = [...distinct].filter(([key]) => dueAt(key) <= this.clock())
+    const available = (key: PullKey) => {
+      const pause = this.paused.get(key.connection);
+      return this.canRead(key) && (pause?.generation !== key.generation || pause.until <= this.clock());
+    };
+    const due = [...distinct].filter(([key, entry]) => dueAt(key) <= this.clock() && available(entry.target.key))
       .sort(([a], [b]) => dueAt(a) - dueAt(b)).slice(0, MAX_READS);
-    for (const [key, target] of due) {
-      const current = this.connection();
-      if (!current || current.company !== connection.company || current.id !== connection.id
-        || current.generation !== connection.generation) return;
+    for (const [key, { target, project }] of due) {
+      const current = forgeConnectionForTarget(this.connection(project), target.key);
+      if (!current || current.bindingRevision !== target.bindingRevision || !available(target.key)) continue;
       const previous = this.observations.get(key);
       let response: PullResponse;
       try {
@@ -188,9 +198,11 @@ export class ForgeMergePoller {
         this.observations.set(key, { dueAt: next });
         if (response.status === 429 || response.status === 401 || response.status === 403) {
           const retryAt = response.retryAt;
-          this.pausedUntil = retryAt !== undefined && Number.isFinite(retryAt) && retryAt > now ? retryAt : now + 60_000;
-          this.observations.clear();
-          return;
+          this.paused.set(target.key.connection, { generation: target.key.generation,
+            until: retryAt !== undefined && Number.isFinite(retryAt) && retryAt > now ? retryAt : now + 60_000 });
+          for (const [cached, entry] of distinct) {
+            if (entry.target.key.connection === target.key.connection) this.observations.delete(cached);
+          }
         }
       }
     }
@@ -198,13 +210,12 @@ export class ForgeMergePoller {
       const merges: VerifiedMerge[] = [];
       for (const target of candidate.targets) {
         const merge = this.observations.get(this.key(target))?.merge;
-        if (merge?.head === target.head) merges.push({ ...merge, pr: target.pr });
+        if (merge?.head === target.head && available(target.key)) merges.push({ ...merge, pr: target.pr });
       }
       if (merges.length !== candidate.targets.length) continue;
       this.h.completeFromForge(candidate.snapshot, merges, () => {
-        const current = this.connection();
-        return !!current && current.company === connection.company
-          && JSON.stringify(forgeTargets(candidate.snapshot.heads, current)) === JSON.stringify(candidate.targets);
+        const current = this.connection(candidate.snapshot.project);
+        return !!current && JSON.stringify(forgeTargets(candidate.snapshot.heads, current)) === JSON.stringify(candidate.targets);
       });
     }
   }

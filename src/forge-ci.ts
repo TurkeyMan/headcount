@@ -1,6 +1,6 @@
 import type { Harness } from './harness.ts';
 import type { PinnedHead } from './reviews.ts';
-import { forgeTargets, type ForgeConnection, type ForgeTarget, type PullKey } from './forge-merge.ts';
+import { forgeConnectionForTarget, forgeTargets, type ForgeConnections, type ForgeTarget, type PullKey } from './forge-merge.ts';
 
 export interface SignoffCandidate {
   signoff: { mode: 'author' | 'review' | 'legacy'; reason?: string; heads?: PinnedHead[]; review_event_id?: number };
@@ -37,8 +37,8 @@ export interface CiTransport {
   pull(target: ForgeTarget, credentialRef: string): Promise<PullState | undefined>;
 }
 interface CiPolicy {
-  connection: ForgeConnection;
-  requirements: ReadonlyMap<string, RequiredCheck[]>;
+  connection: ForgeConnections;
+  requirements: ReadonlyMap<string, RequiredCheck[]> | ((key: PullKey) => RequiredCheck[]);
 }
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -53,11 +53,15 @@ function resultsUrl(link: string) {
 }
 
 function configuredTargets(heads: PinnedHead[], company: string, policy?: CiPolicy) {
-  if (!policy || policy.connection.company !== company) return;
+  if (!policy) return;
+  const requirements = policy.requirements;
   const targets = forgeTargets(heads, policy.connection)?.map(target => ({
-    target, required: policy.requirements.get(target.key.repository)?.map(rule => ({ ...rule })),
+    target,
+    credentialRef: forgeConnectionForTarget(policy.connection, target.key)?.credentialRef,
+    required: (typeof requirements === 'function' ? requirements(target.key) : requirements.get(target.key.repository))
+      ?.map(rule => ({ ...rule })),
   }));
-  if (!targets?.every(target => target.required?.length)) return;
+  if (!targets?.every(row => row.target.key.company === company && row.credentialRef && row.required?.length)) return;
   return targets;
 }
 
@@ -85,29 +89,31 @@ export async function pollForgeCi(h: Harness, ticket: number, policy: () => CiPo
   const targets = configuredTargets(heads, h.context.id, config);
   if (!config || !targets) return;
   const checks: CiOutcome['checks'] = [];
-  for (const { target, required } of targets) {
+  let complete = true;
+  for (const { target, required, credentialRef } of targets) {
     let observation: CheckObservation | undefined;
     try {
-      observation = await read.checks(structuredClone(target), config.connection.credentialRef);
+      observation = await read.checks(structuredClone(target), credentialRef!);
     } catch {
-      return;
+      // A denied or paused account leaves this target pending while other accounts can still be read.
     }
     const observed = observation && required && checkResults(target, required, observation);
-    if (!observed) return;
-    checks.push(...observed);
+    if (observed) checks.push(...observed);
+    else complete = false;
   }
+  if (!complete) return;
   for (const failed of pending.candidate.retryAfter ?? []) {
     const retest = checks.find(check => check.key.forge === failed.key.forge && check.key.authority === failed.key.authority
-      && check.key.repository === failed.key.repository && check.key.change === failed.key.change
+      && check.key.connection === failed.key.connection && check.key.repository === failed.key.repository && check.key.change === failed.key.change
       && check.name === failed.name && check.publisher === failed.publisher);
     if (retest && retest.attempt <= failed.attempt) return;
   }
   if (!checks.some(check => check.state === 'failure') && !checks.every(check => check.state === 'success')) return;
   // Checks on the signed-off SHA count only while every PR still points at it, so a push during CI blocks the outcome.
-  for (const { target } of targets) {
+  for (const { target, credentialRef } of targets) {
     let pull: PullState | undefined;
     try {
-      pull = await read.pull(structuredClone(target), config.connection.credentialRef);
+      pull = await read.pull(structuredClone(target), credentialRef!);
     } catch {
       return;
     }

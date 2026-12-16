@@ -1,7 +1,7 @@
 import type { Harness } from './harness.ts';
-import { ForgeMergePoller, type ForgeTarget, type PullResponse, type ReadPull } from './forge-merge.ts';
+import { ForgeMergePoller, type ForgeTarget, type PullKey, type PullResponse, type ReadPull } from './forge-merge.ts';
 import { pollForgeCi, type CheckObservation, type CiTransport, type PullState } from './forge-ci.ts';
-import { forgeCiPolicy, forgeConnection, forgePausedUntil, recordForgeHealth } from './forge-config.ts';
+import { canReadForgeAccount, forgeCiRules, forgeProjectConnections, hasReadyForgeAccount, recordForgeHealth } from './forge-config.ts';
 
 /**
  * What the operator's broker provides. The broker holds the App key and installation tokens under its own identity; this
@@ -40,22 +40,18 @@ export class ForgeScheduler {
   private stopped = false;
   /** When each CI-pending ticket may next be read. In memory: a restart reads each one again. */
   private readonly ciDue = new Map<number, number>();
-  /** The generation the current cycle started under; health from its reads is recorded against it. */
-  private generation = 0;
 
   constructor(h: Harness, transport: ForgeTransport, clock: () => number = Date.now, batch = BATCH) {
     this.h = h;
     this.transport = transport;
     this.clock = clock;
     this.batch = batch;
-    this.merge = new ForgeMergePoller(h, () => this.stopped ? undefined : forgeConnection(h), request => this.readPull(request), clock);
+    this.merge = new ForgeMergePoller(h, project => this.stopped ? undefined : forgeProjectConnections(h, project),
+      request => this.readPull(request), clock, key => this.canRead(key));
   }
 
   tick(): Promise<void> | undefined {
-    if (this.stopped || this.inflight) return;
-    const connection = forgeConnection(this.h);
-    if (!connection || this.clock() < forgePausedUntil(this.h)) return;
-    this.generation = connection.generation;
+    if (this.stopped || this.inflight || !hasReadyForgeAccount(this.h, this.clock())) return;
     this.inflight = this.cycle().finally(() => { this.inflight = undefined; });
     return this.inflight;
   }
@@ -83,32 +79,34 @@ export class ForgeScheduler {
     // Every eligible ticket goes to the merge poller, which keeps each PR's observation, reads at most one bounded batch of
     // due PRs per cycle and spaces each PR's reads by the poll interval, so a multi-PR ticket completes across cycles.
     await this.merge.poll(this.h.forgeLandingTickets());
-    const policy = () => this.stopped ? undefined : forgeCiPolicy(this.h);
     const ci: CiTransport = {
       checks: async (target, credentialRef) => {
         try {
-          if (this.stopped) throw new Error('Forge observation stopped');
+          if (!this.canRead(target.key)) return;
           const observation = await this.transport.checks(target, credentialRef);
-          this.health(200);
+          this.health(target.key, 200);
           return observation;
         } catch (error) {
-          if (error instanceof ForgeTransportError) this.health(error.status, error.retryAt);
+          if (error instanceof ForgeTransportError) this.health(target.key, error.status, error.retryAt);
           throw error;
         }
       },
       pull: (target, credentialRef) => this.currentPull(target, credentialRef),
     };
     for (const ticket of this.dueCi()) {
-      if (this.stopped || this.clock() < forgePausedUntil(this.h)) return;
+      if (this.stopped) return;
       this.ciDue.set(ticket, this.clock() + INTERVAL);
-      await pollForgeCi(this.h, ticket, policy, ci);
+      await pollForgeCi(this.h, ticket, () => this.stopped ? undefined : {
+        connection: forgeProjectConnections(this.h, this.h.ticket(ticket).project_id),
+        requirements: key => forgeCiRules(this.h, key),
+      }, ci);
     }
   }
 
   private async readPull(request: Parameters<ReadPull>[0]): Promise<PullResponse> {
-    if (this.stopped) throw new Error('Forge observation stopped');
+    if (!this.canRead(request.key)) throw new Error('Forge account is unavailable');
     const response = await this.transport.pull(request);
-    this.health(response.status, response.retryAt);
+    this.health(request.key, response.status, response.retryAt);
     return response;
   }
 
@@ -121,13 +119,17 @@ export class ForgeScheduler {
     return { key: target.key, head: body.head.sha, base: body.base.ref };
   }
 
-  private health(status: number, retryAt?: number) {
+  private canRead(key: PullKey) {
+    return !this.stopped && canReadForgeAccount(this.h, key, this.clock());
+  }
+
+  private health(key: PullKey, status: number, retryAt?: number) {
     const now = this.clock();
     const until = retryAt !== undefined && Number.isFinite(retryAt) && retryAt > now ? retryAt : now + BACKOFF;
-    if (status === 200 || status === 304) recordForgeHealth(this.h, this.generation, 'ok', null);
+    if (status === 200 || status === 304) recordForgeHealth(this.h, key, 'ok', null);
     else if (status === 429 || (status === 403 && retryAt !== undefined))
-      recordForgeHealth(this.h, this.generation, 'rate_limited', 'GitHub rate limit; waiting before the next read.', until);
+      recordForgeHealth(this.h, key, 'rate_limited', 'GitHub rate limit; waiting before the next read.', until);
     else if (status === 401 || status === 403)
-      recordForgeHealth(this.h, this.generation, 'denied', 'GitHub refused access for this connection.', now + BACKOFF);
+      recordForgeHealth(this.h, key, 'denied', 'GitHub refused access for this connection.', now + BACKOFF);
   }
 }
