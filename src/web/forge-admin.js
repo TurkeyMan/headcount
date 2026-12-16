@@ -75,7 +75,7 @@ async function mount({host, read, write, current}, title, render) {
     if (!current()) return;
     host.hidden = false;
     editor.replaceChildren();
-    render(editor, data, save);
+    render(editor, data, save, refresh);
   }
   try {
     await refresh();
@@ -85,7 +85,7 @@ async function mount({host, read, write, current}, title, render) {
 }
 
 export function mountForgeAccounts(options) {
-  return mount(options, 'Forge accounts', (host, {accounts}, save) => {
+  return mount(options, 'Forge accounts', (host, {accounts,can_connect}, save, refresh) => {
     const chooser = el(host, 'select');
     chooser.append(option(host, '', 'Add an account'));
     for (const account of accounts) chooser.append(option(host, String(account.id), accountName(account) + ' · ' + account.state));
@@ -93,42 +93,15 @@ export function mountForgeAccounts(options) {
     host.append(label(host, 'Forge account', chooser), editor);
     function edit() {
       const account = accounts.find(row => String(row.id) === chooser.value);
-      const form = el(host, 'form');
-      const installation = input(host, account?.installation_id, true);
-      const alias = input(host);
-      alias.autocomplete = 'off';
-      form.append(label(host, 'GitHub App installation ID', installation), label(host, 'Operator enrollment alias', alias));
-      const inventory = el(host, 'fieldset');
-      inventory.append(el(host, 'legend', 'Approved repositories'));
-      const rows = new Set();
-      function addRepository(repo = {}) {
-        const row = el(host, 'div');
-        const fields = {name: input(host, repo.name), id: input(host, repo.id, true), base: input(host, repo.base ?? 'main')};
-        rows.add(fields);
-        row.append(label(host, 'Repository owner/name', fields.name), label(host, 'GitHub repository ID', fields.id),
-          label(host, 'Default base branch', fields.base), button(host, 'Remove from inventory', () => {
-            rows.delete(fields);
-            row.remove();
-          }));
-        inventory.append(row);
-      }
-      for (const repo of account?.repositories ?? [{}]) addRepository(repo);
-      const submit = el(host, 'button', account ? 'Stage reconnect' : 'Stage account');
-      submit.type = 'submit';
-      form.append(inventory, button(host, 'Add approved repository', () => addRepository()), submit);
-      form.addEventListener('submit', event => {
-        event.preventDefault();
-        void save('forge_account_stage', {
-          ...(account ? {account_id: account.id} : {}),
-          expected_generation: account?.generation ?? 0,
-          installation_id: installation.value.trim(),
-          enrollment_alias: alias.value.trim(),
-          repositories: [...rows].map(({name, id, base}) => ({name: name.value.trim(), id: id.value.trim(), base: base.value.trim()})),
-        });
-      });
       editor.replaceChildren();
       if (account) editor.append(el(host, 'p', [account.state, account.detail].filter(Boolean).join(' · ')));
-      editor.append(form);
+      if (can_connect) {
+        const ceremony = el(host, 'div');
+        editor.append(ceremony);
+        connectGitHub(ceremony, options, account, refresh);
+      } else if (!account?.verified) {
+        stagedAccountForm(editor, account, save);
+      }
       if (account && account.state !== 'disconnected') editor.append(button(host, 'Disconnect account', () => {
         if (host.ownerDocument.defaultView.confirm('Disconnect this forge account?')) {
           void save('forge_connection_clear', {account_id: account.id, expected_generation: account.generation});
@@ -138,6 +111,103 @@ export function mountForgeAccounts(options) {
     chooser.addEventListener('change', edit);
     edit();
   });
+}
+
+function connectGitHub(host, options, account, refresh) {
+  const status = el(host, 'p');
+  status.setAttribute('role', 'status');
+  const active = () => options.current() && host.isConnected;
+  const installation = input(host, account?.installation_id, true);
+  installation.required = false;
+  installation.pattern = '[1-9][0-9]{0,18}';
+  const begin = button(host, account ? 'Reconnect GitHub' : 'Connect GitHub', async () => {
+    if (!installation.reportValidity()) return;
+    const installation_id = installation.value;
+    begin.disabled = true;
+    installation.disabled = true;
+    status.textContent = 'Starting GitHub authorization…';
+    try {
+      const {url, attempt} = await options.connect('begin', {
+        ...(account ? {account_id: account.id} : {}), expected_generation: account?.generation ?? 0,
+        ...(installation_id ? {installation_id} : {}),
+      });
+      if (!active()) return;
+      const authorize = el(host, 'a', 'Authorize on GitHub');
+      authorize.href = url;
+      authorize.target = '_blank';
+      authorize.rel = 'noopener noreferrer';
+      const check = button(host, 'Check authorization', async () => {
+        check.disabled = true;
+        try {
+          const {state} = await options.connect('finish', {attempt});
+          if (!active()) return;
+          if (state === 'connected') {
+            try { await refresh(); } catch { status.textContent = 'Connected. Reopen Company settings to refresh.'; }
+          } else if (state === 'pending') {
+            status.textContent = 'Complete GitHub authorization, then check again.';
+            check.disabled = false;
+          } else {
+            status.textContent = 'Authorization expired or was denied. Start again to reconnect.';
+            authorize.remove();
+            check.remove();
+            begin.disabled = false;
+            installation.disabled = false;
+          }
+        } catch (error) {
+          if (active()) {
+            status.textContent = error.message;
+            check.disabled = error.code === 'OUTCOME_UNKNOWN';
+          }
+        }
+      });
+      status.textContent = 'Authorize the read-only GitHub App and return here to check the connection.';
+      host.append(authorize, check);
+    } catch (error) {
+      if (active()) {
+        status.textContent = error.message;
+        begin.disabled = error.code === 'OUTCOME_UNKNOWN';
+        installation.disabled = begin.disabled;
+      }
+    }
+  });
+  host.append(label(host, 'GitHub installation ID (optional)', installation), begin, status);
+}
+
+function stagedAccountForm(host, account, save) {
+  const form = el(host, 'form');
+  const installation = input(host, account?.installation_id, true);
+  const alias = input(host);
+  alias.autocomplete = 'off';
+  form.append(label(host, 'GitHub App installation ID', installation), label(host, 'Operator enrollment alias', alias));
+  const inventory = el(host, 'fieldset');
+  inventory.append(el(host, 'legend', 'Approved repositories'));
+  const rows = new Set();
+  function addRepository(repo = {}) {
+    const row = el(host, 'div');
+    const fields = {name: input(host, repo.name), id: input(host, repo.id, true), base: input(host, repo.base ?? 'main')};
+    rows.add(fields);
+    row.append(label(host, 'Repository owner/name', fields.name), label(host, 'GitHub repository ID', fields.id),
+      label(host, 'Default base branch', fields.base), button(host, 'Remove from inventory', () => {
+        rows.delete(fields);
+        row.remove();
+      }));
+    inventory.append(row);
+  }
+  for (const repo of account?.repositories ?? [{}]) addRepository(repo);
+  const submit = el(host, 'button', account ? 'Stage reconnect' : 'Stage account');
+  submit.type = 'submit';
+  form.append(inventory, button(host, 'Add approved repository', () => addRepository()), submit);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    void save('forge_account_stage', {
+      ...(account ? {account_id: account.id} : {}),
+      expected_generation: account?.generation ?? 0,
+      installation_id: installation.value.trim(),
+      enrollment_alias: alias.value.trim(),
+      repositories: [...rows].map(({name, id, base}) => ({name: name.value.trim(), id: id.value.trim(), base: base.value.trim()})),
+    });
+  });
+  host.append(form);
 }
 
 export function mountProjectForge({slug, ...options}) {

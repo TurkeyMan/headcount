@@ -770,7 +770,8 @@ async function viewCompany() {
   const guidance=mountCompanySettings({host,company:Object.freeze({id:COMPANY,name:companyNames.get(COMPANY)}),
     read:()=>api('company-guidance'),write:args=>tool('startup_guidance_set',args),isCurrent:current});
   const criteria=mountReviewCriteria({host:criteriaHost,read:()=>api('review-criteria'),write:args=>tool('startup_guidance_set',args),isCurrent:current});
-  mountForgeAccounts({host:forgeHost,read:()=>api('forge/accounts'),write:(name,args)=>tool(name,args),current});
+  mountForgeAccounts({host:forgeHost,read:()=>api('forge/accounts'),write:(name,args)=>tool(name,args),
+    connect:(action,args)=>api('forge/connect/'+action,args),current});
   companySettingsView={dispose(){guidance.dispose();criteria.dispose();}};
 }
 let normalProjects;
