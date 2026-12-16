@@ -4,11 +4,12 @@ import { modelFits, noRuntimeReason } from './providers.ts';
 
 export const WORKER_USAGE_MAX_AGE_MS = 15 * 60_000;
 export const WEEK_MS = 7 * 86400_000;
-export const WEEKLY_RESERVE_RELAX_MS = 6 * 3600_000;
+export const WEEKLY_TARGET_RAMP_HOURS = 48;
+export const WEEKLY_TARGET_FINAL_HOURS = 24;
 type Reading = { account: Account; model: string | null; order: number; compatibility: 'reported' | 'unknown';
   quota: 'known' | 'unknown'; note: string; used_pct: number | null; resets_at: string | null;
-  checked_at: string | null; active: number; pace: number | null; reserve: boolean;
-  weekly: { key: string; used_pct: number; resets_at: string; elapsed: number; pace: number; reserve: boolean }[] };
+  checked_at: string | null; active: number; pace: number | null; score: number | null;
+  weekly: { key: string; used_pct: number; resets_at: string; elapsed: number; pace: number; target: number; bias: number; score: number }[] };
 export const SAME_RESET_MS = 60_000;
 // Windows the provider reports without a duration: Claude model buckets and extra usage.
 const undated = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && (key.startsWith('claude:model:') || key === 'claude:extra_usage');
@@ -16,6 +17,18 @@ const undated = (provider: string, key: unknown) => provider === 'claude' && typ
 const bucketOf = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && key.startsWith('claude:model:') ? key.slice(13).trim().toLowerCase() || null : null;
 const inBucket = (model: string, bucket: string) => model.toLowerCase().split(/[^a-z0-9]+/).includes(bucket);
 const object = (s: string | null): any => { try { const o = JSON.parse(s ?? 'null'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
+
+/** Score adjustment for a fresh weekly window. Usage and target are fractions. */
+function weeklyBias(used: number, hoursLeft: number) {
+  const clamp = (fraction: number) => Math.max(0, Math.min(1, fraction));
+  const rampHours = WEEKLY_TARGET_RAMP_HOURS - WEEKLY_TARGET_FINAL_HOURS;
+  const approach = clamp((WEEKLY_TARGET_RAMP_HOURS - hoursLeft) / rampHours);
+  const finalDay = clamp((WEEKLY_TARGET_FINAL_HOURS - hoursLeft) / WEEKLY_TARGET_FINAL_HOURS);
+  const target = 0.80 + 0.10 * approach + 0.10 * finalDay;
+  const excess = Math.max(0, used - target);
+  const shortfall = Math.max(0, target - used);
+  return { target, bias: 2.5 * excess - 0.30 * approach * clamp(shortfall / 0.20) };
+}
 
 /**
  * Whether an Antigravity quota window covers a model: true or false only when the reading's group names the model's display
@@ -143,28 +156,30 @@ export function selectWorker(models: (string | { account_id: number; model: stri
         known = false; note = 'weekly reset or sample cycle is invalid'; continue;
       }
       const elapsed = Math.max(0, Math.min(1, (at - start) / WEEK_MS));
-      observations.push({ key: w.key, used_pct: w.used_pct, resets_at: w.resets_at, elapsed,
-        pace: (w.used_pct / 100) / Math.max(elapsed, 1 / 168),
-        reserve: w.used_pct >= 90 && reset - at > WEEKLY_RESERVE_RELAX_MS });
+      const used = w.used_pct / 100;
+      const pace = used / Math.max(elapsed, 1 / 168);
+      const { target, bias } = weeklyBias(used, (reset - at) / 3600_000);
+      observations.push({ key: w.key, used_pct: w.used_pct, resets_at: w.resets_at, elapsed, pace, target, bias, score: pace + bias });
     }
     candidates.push({ account, model, order, compatibility: reported && model !== null ? 'reported' : 'unknown', quota: known ? 'known' : 'unknown', note,
       used_pct: known ? Math.max(...observations.map(w => w.used_pct)) : null,
       resets_at: known ? observations.map(w => w.resets_at).sort()[0] : null,
       checked_at: Number.isFinite(checked) ? new Date(checked).toISOString() : null,
       active: active.get(account.id) ?? 0, pace: known ? Math.max(...observations.map(w => w.pace)) : null,
-      reserve: known && observations.some(w => w.reserve), weekly: known ? observations : [] });
+      score: known ? Math.max(...observations.map(w => w.score)) : null, weekly: known ? observations : [] });
   }
   const known = candidates.filter(c => c.quota === 'known'), pool = known.length ? known : candidates;
-  pool.sort((a, b) => (known.length ? Number(a.reserve) - Number(b.reserve) || a.pace! - b.pace!
+  pool.sort((a, b) => (known.length ? a.score! - b.score!
     || (a.resets_at ? Date.parse(a.resets_at) : Infinity) - (b.resets_at ? Date.parse(b.resets_at) : Infinity) : 0)
     || a.active - b.active || a.account.id - b.account.id || a.order - b.order);
   const choice = pool[0];
   // Unknown-quota candidates lose to any known one; say so rather than dropping them silently.
   if (known.length) for (const c of candidates) if (c.quota === 'unknown')
     excluded.push({ account: c.account.name, model: c.model, reason: `quota unknown (${c.note}); ranked behind known-quota candidates` });
-  const considered = pool.map(c => ({ account: c.account.name, model: c.model, quota: c.quota, pace: c.pace, reserve: c.reserve, note: c.note }));
+  const considered = pool.map(c => ({ account: c.account.name, model: c.model, quota: c.quota, pace: c.pace, score: c.score, note: c.note }));
   const reason = !choice ? 'No eligible account/model pair' : choice.quota === 'known'
-    ? `Weekly cycle pace ${choice.pace!.toFixed(4)} (lower is preferred); ${choice.weekly.map(w => `${w.key}: ${w.used_pct}% used / ${(w.elapsed * 100).toFixed(2)}% cycle elapsed, reset ${w.resets_at}`).join('; ')}. ${choice.reserve ? '90% soft reserve used because no unreserved known-quota candidate remains' : 'No reserve penalty (below 90% or within final 6 hours)'}. One-hour elapsed floor; earlier weekly reset, live sessions and stable order break ties. Percentages are not comparable absolute credits`
+    ? `Weekly cycle pace ${choice.pace!.toFixed(4)}. Adjusted score ${choice.score!.toFixed(4)} (lower is preferred). ${choice.weekly.map(w =>
+      `${w.key}: ${w.used_pct}% used / ${(w.elapsed * 100).toFixed(2)}% cycle elapsed, target ${(w.target * 100).toFixed(1)}%, bias ${w.bias >= 0 ? '+' : ''}${w.bias.toFixed(4)}, reset ${w.resets_at}`).join('; ')}. Uses the highest adjusted window score. One-hour elapsed floor. Earlier weekly reset, live sessions and stable order break ties. Percentages are not comparable absolute credits`
     : `Usage unknown: ${choice.note}; deterministic fallback by live sessions and stable order`;
   return { choice, reason, excluded, considered };
 }
