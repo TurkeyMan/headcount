@@ -1,6 +1,7 @@
 import {createTicketPageQuery} from './ticket-page.ts';
 import {projectSummary} from './project-summary.ts';
 import { burnOf, type BurnScope, type BurnWindow } from './burn.ts';
+import { AGY_PLANS, AGY_PLAN_CHECKED, AGY_PLAN_SOURCE } from './agy-quota.ts';
 import { commandFile, commandOutput, commandResults } from './command-results.ts';
 // Local web UI server. The browser acts as one human staff member; every change goes through the same
 // tools agents use (POST /api/tool/<name>) or a dedicated local settings endpoint.
@@ -450,7 +451,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       return new FileReply('text/plain; charset=utf-8', Buffer.from(`${review.superseded ? 'Historical/superseded round.\n\n' : ''}${review.outcome}\n\n${review.result.report}`));
     }],
     ['GET /api/tickets', /^\/api\/tickets$/, (_m, _b, url) => url.searchParams.get('filters')==='1'?ticketPage(url.searchParams):h.findTickets({ open_only: url.searchParams.get('all') !== '1', limit: 200 }).map(ticketSummary)],
-    ['GET /api/accounts', /^\/api\/accounts$/, () => ({ default: h.defaultAccount()?.name ?? null, accounts: h.accounts().map(a => ({ ...h.accountView(a), checked_at: a.usage_at })) })],
+    ['GET /api/accounts', /^\/api\/accounts$/, () => ({ default: h.defaultAccount()?.name ?? null, accounts: h.accounts().map(a => ({ ...h.accountView(a), checked_at: a.usage_at })),
+      agy_plans: { plans: AGY_PLANS, source: AGY_PLAN_SOURCE, checked: AGY_PLAN_CHECKED } })],
     // T-57: bounded reset detail, all-time/monthly waste summaries and account ledger spend.
     ['GET /api/usage-history', /^\/api\/usage-history$/, () => h.archivedUsage()],
     ['GET /api/accounts/:name/history', /^\/api\/accounts\/([^/]+)\/history$/, m => h.usageHistory(h.account(decodeURIComponent(m[1])).id)],

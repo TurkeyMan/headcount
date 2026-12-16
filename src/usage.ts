@@ -3,11 +3,12 @@ import type { Harness, Account } from './harness.ts';
 import type { AccountUsage } from './accounts.ts';
 import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
+import { planEstimate } from './agy-clusters.ts';
 
 type Sample = { id: number; window_key: string; label: string; used_pct: number; resets_at: string | null; sampled_at: string; source: string; period_started_at: string };
 type Reset = { id: number; window_key: string; label: string; previous_used_pct: number; unused_pct: number; previous_resets_at: string | null; resets_at: string | null; previous_sampled_at: string; detected_at: string; period_started_at: string; timing: string; reason: string; awaiting_drop: number; awaiting_schedule: number };
 type Spend = { turns: number; cost_usd: number | null; unknown_cost_turns: number | null; tokens_in: number | null; tokens_out: number | null; cache_read: number | null; cache_write: number | null;
-  api_estimate?: ReturnType<typeof codexCostEstimate> };
+  api_estimate?: ReturnType<typeof codexCostEstimate>; plan_estimate?: ReturnType<typeof planEstimate> };
 const DAY = 86400_000;
 const timestamp = (s: unknown) => typeof s === 'string' && Number.isFinite(Date.parse(s)) ? new Date(s).toISOString() : null;
 
@@ -63,6 +64,9 @@ export function recordUsage(h: Harness, a: Account, u: Partial<AccountUsage>) {
 export function usageHistory(h: Harness, accountId: number | null, archive?: { name: string; provider: string }) {
   const filter = archive ? 'account_id IS NULL AND account_name=? AND provider=?' : 'account_id=?';
   const params = archive ? [archive.name, archive.provider] : [accountId];
+  const account = archive ? null : h.account(accountId!);
+  // An Antigravity sign-in: its turns carry an estimated subscription allocation of its plan (agy-quota.ts).
+  const agy = account?.provider === 'gemini' && account.kind !== 'api_key_env';
   // Deleted-account ledger attribution is unavailable; do not run aggregates that cannot match NULL account ids.
   const spend = (start: string, end: string): Spend => archive
     ? { turns: 0, cost_usd: null, unknown_cost_turns: null, tokens_in: null, tokens_out: null, cache_read: null, cache_write: null }
@@ -74,10 +78,16 @@ export function usageHistory(h: Harness, accountId: number | null, archive?: { n
       api_estimate: codexCostEstimate(h.db.all<CostGroup>(`SELECT model, COUNT(*) turns, 1.0 weight,
         SUM(tokens_in) tokens_in, SUM(tokens_out) tokens_out, SUM(cache_read) cache_read, SUM(cache_write) cache_write
         FROM ledger WHERE account_id=? AND at>=? AND at<? AND runtime='codex' AND cost_usd IS NULL
-        GROUP BY model, tokens_in IS NULL, tokens_out IS NULL, cache_read IS NULL`, accountId, start, end)) };
+        GROUP BY model, tokens_in IS NULL, tokens_out IS NULL, cache_read IS NULL`, accountId, start, end)),
+      ...(agy ? { plan_estimate: planEstimate(h, 'l.account_id=? AND l.at>=? AND l.at<?', [accountId!, start, end]) } : {}) };
   const windows = h.db.all<Sample>(`SELECT * FROM usage_samples WHERE ${filter} AND id IN
     (SELECT MAX(id) FROM usage_samples WHERE ${filter} GROUP BY window_key)`, ...params, ...params);
-  return { account: archive?.name ?? h.account(accountId!).name, archived: !!archive, retention_days: 30, windows: windows.map(w => {
+  const at = new Date();
+  const since = (ms: number) => new Date(at.getTime() - ms).toISOString();
+  return { account: archive?.name ?? account!.name, archived: !!archive, retention_days: 30,
+    ...(agy ? { plan_estimate: Object.fromEntries(([['24h', DAY], ['7d', 7 * DAY], ['30d', 30 * DAY]] as const).map(([k, ms]) =>
+      [k, planEstimate(h, 'l.account_id=? AND l.at>=?', [accountId!, since(ms)])])) } : {}),
+    windows: windows.map(w => {
     const resets = h.db.all<Reset>(`SELECT * FROM usage_resets WHERE ${filter} AND window_key=? ORDER BY id DESC LIMIT 100`, ...params, w.window_key);
     const totals = h.db.get<{ periods: number; waste_pct: number | null }>(`SELECT COUNT(*) periods, AVG(unused_pct) waste_pct FROM usage_resets WHERE ${filter} AND window_key=?`, ...params, w.window_key)!;
     const months = h.db.all<{ month: string; periods: number; waste_pct: number }>(`SELECT substr(detected_at,1,7) month, COUNT(*) periods, AVG(unused_pct) waste_pct FROM usage_resets

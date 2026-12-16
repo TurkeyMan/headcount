@@ -8,6 +8,7 @@ import { DB, ftsQuery, now } from './db.ts';
 import { recordUsage, usageHistory, archivedUsage } from './usage.ts';
 import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
+import { checkPlan, resolvePlan } from './agy-quota.ts';
 import type { AccountUsage } from './accounts.ts';
 import { isAgySignIn, markAgyAliases } from './model-options.ts';
 import { freshReading, selectWorker } from './worker-selection.ts';
@@ -51,7 +52,7 @@ export const MIGRATION_NOT_APPLIED = 'Not applied: this company runs turns throu
 export type MigrationOutcome = { outcome: 'swap' | 'handover'; to: string; session: number } | { outcome: 'wait'; reason: string } | { outcome: 'skip' };
 type WorkerModelPair = { account_id: number; account: string; model: string; effort?: string | null };
 type RoleWorkdir = { id: number; path: string };
-export type Account = { id: number; name: string; provider: Provider; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null; disabled_at?: string | null; disabled_reason?: string | null };
+export type Account = { id: number; name: string; provider: Provider; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null; disabled_at?: string | null; disabled_reason?: string | null; plan?: string | null; plan_usd_month?: number | null };
 /** An undelivered notice as the host sees it (peekNotices / takeNotices). */
 export type PendingNotice = { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number; actor_id: number | null };
 export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; kind: 'decision' | 'assistance'; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
@@ -588,7 +589,7 @@ export class Harness {
    * Create or update an account. `value` is a profile directory (config_dir) or the name of an environment variable (api_key_env),
    * never a secret. A config_dir account with no directory gets one under the data directory, to be signed in to once by a person.
    */
-  defineAccount(p: { name: string; kind?: Account['kind']; value?: string; note?: string; provider?: string; default_model?: string }): Account {
+  defineAccount(p: { name: string; kind?: Account['kind']; value?: string; note?: string; provider?: string; default_model?: string; plan?: string; plan_usd_month?: number | null }): Account {
     const name = slugify(p.name), existing = this.db.get<Account>('SELECT * FROM accounts WHERE name=?', name);
     const provider = (p.provider ?? existing?.provider ?? 'claude') as Provider;
     if (!PROVIDERS.includes(provider)) fail('provider is "claude", "codex" or "gemini"');
@@ -616,10 +617,20 @@ export class Harness {
       fail('Default model must belong to the selected runtime');
     }
     if (defaultModel && !isRunnable({ provider, kind })) fail('Gemini API-key accounts have no default model: no agent session runs on them.');
+    // A Google plan belongs to an Antigravity sign-in only. It prices clusters that start after it is set (agy-quota.ts).
+    let plan: { plan: string | null; usd_month: number | null } = { plan: existing?.plan ?? null, usd_month: existing?.plan_usd_month ?? null };
+    if (p.plan !== undefined || p.plan_usd_month !== undefined) {
+      if (!isAgySignIn({ provider, kind })) fail('Only Antigravity sign-ins have a Google plan.');
+      const checked = checkPlan(p.plan ?? existing?.plan ?? '', p.plan_usd_month === undefined ? existing?.plan_usd_month : p.plan_usd_month);
+      plan = typeof checked === 'string' ? fail(checked) : checked;
+    }
     if (kind === 'config_dir') mkdirSync(value, { recursive: true });
-    if (existing) this.db.run('UPDATE accounts SET kind=?, value=?, note=?, provider=?, default_model=?, usage_json=CASE WHEN kind=? AND value=? AND provider=? THEN usage_json ELSE NULL END WHERE id=?',
-      kind, value, p.note ?? existing.note, provider, defaultModel, kind, value, provider, existing.id);
-    else this.db.insertAccount(name, provider, kind, value, p.note ?? '', now(), defaultModel);
+    if (existing) this.db.run('UPDATE accounts SET kind=?, value=?, note=?, provider=?, default_model=?, plan=?, plan_usd_month=?, usage_json=CASE WHEN kind=? AND value=? AND provider=? THEN usage_json ELSE NULL END WHERE id=?',
+      kind, value, p.note ?? existing.note, provider, defaultModel, plan.plan, plan.usd_month, kind, value, provider, existing.id);
+    else {
+      this.db.insertAccount(name, provider, kind, value, p.note ?? '', now(), defaultModel);
+      if (plan.plan) this.db.run('UPDATE accounts SET plan=?, plan_usd_month=? WHERE name=?', plan.plan, plan.usd_month, name);
+    }
     return this.account(name);
   }
 
@@ -738,7 +749,13 @@ export class Harness {
         // agy keeps its sign-in under the home directory; a profile is a home of its own (accounts.ts agyProfileEnv)
         ? (a.kind === 'config_dir' ? `$env:USERPROFILE='${a.value}'; $env:HOME='${a.value}'; agy login` : 'agy login')
         : a.kind === 'config_dir' ? `$env:${variable}='${a.value}'; ${cli}` : a.kind === 'default' ? cli : `set ${a.value} where the host runs`,
-      usage: a.usage_json ? agyCatalogue(a, JSON.parse(a.usage_json) as AccountUsage & Record<string, unknown>) : null,
+      ...(isAgySignIn(a) ? { plan: resolvePlan(a.plan, a.plan_usd_month) } : {}),
+      usage: (() => {
+        const u = a.usage_json ? agyCatalogue(a, JSON.parse(a.usage_json) as AccountUsage & Record<string, unknown>) : null;
+        // agy reports no tier: the plan set on the account names it, as Claude and Codex readings do.
+        const plan = isAgySignIn(a) ? resolvePlan(a.plan, a.plan_usd_month) : null;
+        return u && plan ? { ...u, plan: plan.custom ? `Custom plan ($${plan.usd_month.toFixed(2)}/month)` : plan.label } : u;
+      })(),
     };
   }
 
@@ -3786,10 +3803,10 @@ export class Harness {
 
   /** Host side: one ledger row for a finished turn. The session's ticket at this moment is the one charged. */
   /** T-281: `turn` adds the cache telemetry: when it started, why, and what its model calls said about the cache. */
-  recordTurn(s: Session, spend: Spend, conversations: number[], turn?: { started_at: string; wake: WakeCause[]; cache?: TurnCache }) {
+  recordTurn(s: Session, spend: Spend, conversations: number[], turn?: { started_at: string; wake: WakeCause[]; cache?: TurnCache }): number {
     const c = turn?.cache ?? NO_TURN_CACHE;
     const previous = turn ? this.db.get<{ at: string }>('SELECT at FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', s.id) : undefined;
-    this.db.insert(`INSERT INTO ledger (session_id,staff_id,ticket_id,conversation_ids,runtime,model,account_id,cost_usd,tokens_in,tokens_out,cache_read,cache_write,at,
+    return this.db.insert(`INSERT INTO ledger (session_id,staff_id,ticket_id,conversation_ids,runtime,model,account_id,cost_usd,tokens_in,tokens_out,cache_read,cache_write,at,
         started_at,idle_gap_s,wake,cache_write_5m,cache_write_1h,first_cache_read,first_cache_write,context_tokens,last_call_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, s.id, s.staff_id, s.ticket_id, JSON.stringify([...new Set(conversations)]), s.runtime ?? 'claude', s.model, s.account_id,
       spend.cost_usd, spend.tokens_in, spend.tokens_out, spend.cache_read, spend.cache_write, now(),
