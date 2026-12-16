@@ -17,7 +17,7 @@ type Options = {
   log: (line: string) => void;
   stopping?: () => boolean;
   check?: typeof checkCandidate;
-  githubFollower?: Pick<GithubDeploymentOptions, 'verifyMasterCi' | 'bootDeployment'>;
+  githubFollower?: Pick<GithubDeploymentOptions, 'verifyMasterCi' | 'bootDeployment' | 'alert'> & Partial<Pick<GithubDeploymentOptions, 'restart'>>;
 };
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);

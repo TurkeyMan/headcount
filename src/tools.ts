@@ -9,7 +9,7 @@ import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { clearForgeConnection, forgeConnectionView, setForgeCiPolicy, setForgeConnection } from './forge-config.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
-import { requestRestart } from './host-control.ts';
+import { requestDeploy, requestRestart } from './host-control.ts';
 import { requestWorktree, worktreeStatus } from './worktree-requests.ts';
 import { approveLanding, assertLandingRebase, requestLanding, landingStatus } from './landing-queue.ts';
 import { reviewPacketSchema, reviewVerdictSchema, reviewCriteriaSchema } from './reviews.ts';
@@ -113,6 +113,10 @@ const inside = (root: string, p: string) => { const r = relative(root, p); retur
 tool('host_restart', 'Gracefully restart the host. Active sessions resume; idle sessions stay idle. Requires management rights. dry_run defaults to true and lists turns that would be interrupted and sessions already queued.', {
   dry_run: z.boolean().optional(),
 }, (c, a) => { requireManager(c); return requestRestart(c.h, c.staffId, a.dry_run ?? true); });
+tool('host_deploy', 'Deploy the merged package update Serve is holding. Source-only merges deploy by themselves; a changed package-lock.json waits for a manager. Serve installs and verifies the packages while running, restarts into the new version, and puts the previous version back if the new one does not become ready. Requires management rights. dry_run defaults to true and lists the package changes and the turns a restart would interrupt.', {
+  commit: z.string().regex(/^[0-9a-f]{40}$/).optional().describe('Full commit shown by dry_run. Required when dry_run is false.'),
+  dry_run: z.boolean().optional(),
+}, (c, a) => { requireManager(c); return requestDeploy(c.h, c.staffId, a.commit, a.dry_run ?? true); });
 tool('host_pause', 'Pause or resume all agents at once (humans and managers). Paused: turns in progress finish, then nothing new is delivered or started; notices, messages and queued work wait and go out on resume. Survives host restarts. Agents paused individually with staff_pause stay paused after a global resume.', {
   paused: z.boolean(),
 }, (c, a) => c.h.setHostPaused(c.staffId, a.paused));

@@ -108,7 +108,7 @@ For secondaries, PR status refresh and Host settings observation are not wired a
   - `staff_hire`: only `kind: "human"`.
 - **refused (absent from the table):**
   - Queue or steer sessions: worker_spawn, session_input/switch/handover/end, handover_give, review_request.
-  - host_restart.
+  - host_restart, host_deploy.
   - Provider config: account_define/delete.
   - Headcount host git: land_request/review/status/assert_rebase.
   - Files outside the company DB: vault_store/fetch, record_command, startup_homes_backfill.

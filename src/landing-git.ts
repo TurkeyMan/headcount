@@ -170,9 +170,12 @@ async function mergeReviewedHead(cwd: string, scratch: string, master: string, r
   return { commit, tree };
 }
 
+const dependencyLockChanged = async (checkout: string, base: string, candidate: string) =>
+  !!await git(checkout, ['diff', '--name-only', base, candidate, '--', 'package-lock.json']);
+
 async function requireUnchangedDependencyLock(checkout: string, base: string, candidate: string) {
   // Source-only deployment keeps the live host's existing dependency installation.
-  if (await git(checkout, ['diff', '--name-only', base, candidate, '--', 'package-lock.json']))
+  if (await dependencyLockChanged(checkout, base, candidate))
     throw new Error('The dependency lock changed. Operator provisioning is required before a source-only deployment.');
 }
 
@@ -308,15 +311,18 @@ export async function githubMasterTip(scratch: string, source: string) {
   return match[1];
 }
 
-export async function importGithubMaster(target: string, scratch: string, source: string, base: string, candidate: string) {
+/** Returns the candidate's package-lock.json blob when the deployment must also replace packages. */
+export async function importGithubMaster(target: string, scratch: string, source: string, base: string, candidate: string): Promise<string | undefined> {
   const checkout = join(scratch, 'source');
   await githubRead(scratch, ['clone', '--local', '--shared', '--no-checkout', '--', target, checkout]);
   await githubRead(checkout, ['fetch', '--no-tags', '--no-recurse-submodules', '--', source, MASTER]);
   if (localGit(checkout, 'rev-parse', '--verify', 'FETCH_HEAD^{commit}') !== candidate)
     throw new Error('GitHub master moved during fetch.');
   await git(checkout, ['merge-base', '--is-ancestor', base, candidate]);
-  await requireUnchangedDependencyLock(checkout, base, candidate);
+  const lock = await dependencyLockChanged(checkout, base, candidate)
+    ? await git(checkout, ['rev-parse', '--verify', `${candidate}:package-lock.json`]) : undefined;
   await importCandidate(target, checkout, candidate);
+  return lock;
 }
 
 export async function pushLandedMaster(target: string, scratch: string, destination: string, base: string, candidate: string,

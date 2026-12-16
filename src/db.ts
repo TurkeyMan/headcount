@@ -300,6 +300,11 @@ CREATE TABLE IF NOT EXISTS github_deployments (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS github_deployment_inflight ON github_deployments ((1))
   WHERE state IN ('publishing','restart_pending','blocked');
+-- The package update master is waiting on. Approval is for the lock file's content, so later source-only merges keep it.
+CREATE TABLE IF NOT EXISTS github_package_updates (
+  lock_id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, changes TEXT NOT NULL,
+  requested_by INTEGER REFERENCES staff(id) ON DELETE SET NULL, failure TEXT, announced INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS requests (
   id INTEGER PRIMARY KEY, asker_id INTEGER NOT NULL REFERENCES staff(id), to_id INTEGER NOT NULL REFERENCES staff(id),
   session_id INTEGER REFERENCES sessions(id), ticket_id INTEGER REFERENCES tickets(id),

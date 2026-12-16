@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { DB } from '../src/db.ts';
@@ -12,7 +12,7 @@ import { Harness } from '../src/harness.ts';
 import { dependencyProblems } from '../src/serve-dependencies.ts';
 
 const root = mkdtempSync(join(process.cwd(), '.landing-startup-'));
-const bootstrapOnly = process.argv.includes('--dependency-bootstrap-only');
+const updatesOnly = process.argv.includes('--package-updates-only');
 const stable = join(root, 'operator-preflight');
 mkdirSync(stable);
 const files = ['landing-preflight.ts', 'landing-worktree.ts'];
@@ -41,13 +41,11 @@ const npm = (cwd: string, ...args: string[]) => process.platform === 'win32'
 
 // T-215: the fixture's own lock installs one package offline from a tracked tarball.
 // The application's real dependencies still resolve from the parent repository.
-function dependencyFixture(target: string, version = '1.0.0', rejectPromotion = false) {
+function dependencyFixture(target: string, version = '1.0.0') {
   const vendor = join(target, '..', `vendor-src-${version}`);
   mkdirSync(vendor);
   writeFileSync(join(vendor, 'package.json'), JSON.stringify({ name: 'fixture-dep', version, type: 'module', main: 'index.js' }));
-  writeFileSync(join(vendor, 'index.js'), (rejectPromotion
-    ? "if (import.meta.url.includes('/checkout/node_modules/')) throw new Error('Fixture rejects promoted import');\n" : '')
-    + 'export const fixture = true;\n');
+  writeFileSync(join(vendor, 'index.js'), 'export const fixture = true;\n');
   npm(vendor, 'pack', '--pack-destination', target, '--silent');
   writeFileSync(join(target, 'package.json'), JSON.stringify({ name: 'fixture-checkout', private: true, type: 'module',
     dependencies: { 'fixture-dep': `file:fixture-dep-${version}.tgz` } }, null, 2));
@@ -55,18 +53,23 @@ function dependencyFixture(target: string, version = '1.0.0', rejectPromotion = 
   npm(target, 'install', '--ignore-scripts', '--no-audit', '--no-fund');
 }
 
-type Mode = 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery' | 'github-dependency' | 'github-deps-repair' | 'github-deps-hold' | 'github-deps-bootstrap' | 'github-deps-bootstrap-fail' | 'github-deps-bootstrap-fallback'
+type Mode = 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery' | 'github-dependency' | 'github-deps-repair' | 'github-deps-hold' | 'github-deps-update' | 'github-deps-update-fail' | 'github-deps-update-hang'
   | 'plain-deps';
 function createFixture(mode: Mode) {
   const target = join(root, mode, 'checkout'), home = join(root, mode, 'home');
   mkdirSync(target, { recursive: true });
   mkdirSync(home);
   cpSync(new URL('../src', import.meta.url), join(target, 'src'), { recursive: true });
-  const bootstrap = mode.startsWith('github-deps-bootstrap');
-  if (bootstrap) {
-    rmSync(join(target, 'src', 'dependency-deploy.ts'));
-    mkdirSync(join(target, '.github', 'workflows'), { recursive: true });
-    writeFileSync(join(target, '.github', 'workflows', 'full-suite.yml'), 'name: Fixture pinned workflow\n');
+  const update = mode.startsWith('github-deps-update');
+  if (update) {
+    // The fixture package is a local tarball, and the hang case should not wait the full two minutes.
+    const file = join(target, 'src', 'serve-update.ts');
+    let source = readFileSync(file, 'utf8');
+    for (const [from, to] of [['  requireRegistryPackages(staged);', ''], ['READY_TIMEOUT = 120_000', 'READY_TIMEOUT = 20_000']]) {
+      assert.equal(source.split(from).length, 2, from);
+      source = source.replace(from, to);
+    }
+    writeFileSync(file, source);
   }
   cpSync(new URL('../package.json', import.meta.url), join(target, 'package.json'));
   // max=0 suppresses turns. Stub startup usage polling as well so the
@@ -105,21 +108,15 @@ function createFixture(mode: Mode) {
   const reviewBase = git(target, 'rev-parse', 'HEAD');
   git(target, 'switch', '-c', 'topic');
   const cli = join(target, 'src', 'cli.ts'), marker = join(home, 'application-source-loaded');
-  const checkBootstrap = bootstrap ? `if (process.argv.includes('serve')) {
-    if (process.env.HARNESS_USER !== undefined || process.env.HARNESS_SESSION !== undefined)
-      throw new Error('Fixture successor inherited a requester identity');
-    if (process.argv[process.argv.indexOf('--as') + 1] !== 'boss')
-      throw new Error('Fixture successor did not use the human operator');
-    if (${mode === 'github-deps-bootstrap-fallback'} && !process.env.FIXTURE_OPERATOR_LAUNCHER)
-      throw new Error('Fixture direct successor exited before readiness');
-  }\n` : '';
   writeFileSync(cli, `import { writeFileSync as writeFixtureMarker } from 'node:fs';\nwriteFixtureMarker(${JSON.stringify(marker)}, 'candidate loaded');\n` +
-    checkBootstrap + readFileSync(cli, 'utf8'));
+    (mode === 'github-deps-update-fail' ? "if (process.argv.includes('serve')) throw new Error('Fixture candidate cannot start');\n" : '') +
+    (mode === 'github-deps-update-hang' ? "if (process.argv.includes('serve')) await new Promise(() => { setInterval(() => {}, 1000); });\n" : '') +
+    readFileSync(cli, 'utf8'));
   writeFileSync(join(target, 'tracked'), 'candidate');
   if (mode === 'github-dependency') writeFileSync(lock, JSON.stringify({
     lockfileVersion: 3, packages: { 'node_modules/new-runtime-package': { version: '1.0.0' } },
   }));
-  if (bootstrap) dependencyFixture(target, '2.0.0', mode === 'github-deps-bootstrap-fail');
+  if (update) dependencyFixture(target, '2.0.0');
   git(target, 'add', '.');
   git(target, 'commit', '-m', 'Fixture candidate topic');
   const reviewed = git(target, 'rev-parse', 'HEAD'), tree = git(target, 'rev-parse', 'HEAD^{tree}');
@@ -132,15 +129,15 @@ function createFixture(mode: Mode) {
   git(target, 'merge', '--no-ff', '-m', 'Fixture candidate merge', 'topic');
   const candidate = git(target, 'rev-parse', 'HEAD');
   git(target, 'switch', 'master');
-  if (bootstrap) {
+  if (update) {
     npm(target, 'ci', '--ignore-scripts', '--no-audit', '--no-fund');
   }
   writeFileSync(join(target, 'seed.log'), 'keep untracked');
   const dbPath = join(home, 'harness.db'), h = new Harness(new DB(dbPath));
   const boss = h.hire({ handle: 'boss', kind: 'human' }).id;
-  if (bootstrap) {
-    h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
-    h.hire({ handle: 'fixture-manager', kind: 'agent', position: 'manager' });
+  if (update) {
+    h.definePosition({ slug: 'em', title: 'Engineering manager', can_manage: true });
+    h.hire({ handle: 'em', kind: 'agent', position: 'em' });
     h.hire({ handle: 'worker', kind: 'agent' });
   }
   h.db.run("INSERT INTO startup_guidance (singleton,company_name,company_text) VALUES (1,'Fixture company','')");   // serve requires the startup guidance record (not T-218 registration)
@@ -189,7 +186,7 @@ async function stage(fixture: ReturnType<typeof createFixture>, mode: string) {
 }
 
 try {
-  for (const mode of bootstrapOnly ? [] : ['foreign-merge', 'staged', 'mixed', 'committed'] as const) {
+  for (const mode of updatesOnly ? [] : ['foreign-merge', 'staged', 'mixed', 'committed'] as const) {
     const fixture = createFixture(mode);
     const port = await unusedPort();
     const args = [fixture.cli, 'serve', '--as', 'boss', '--max', '0', '--port', String(port)];
@@ -256,7 +253,7 @@ try {
       await exited;
     }
   }
-  for (const mode of bootstrapOnly ? [] : ['github', 'github-recovery', 'github-dependency', 'github-deps-repair', 'github-deps-hold'] as const) {
+  for (const mode of updatesOnly ? [] : ['github', 'github-recovery', 'github-dependency', 'github-deps-repair', 'github-deps-hold'] as const) {
     const fixture = createFixture(mode);
     const port = await unusedPort();
     if (mode === 'github-recovery') {
@@ -286,7 +283,7 @@ try {
     const markerFile = join(fixture.home, 'host.alive');
     try {
       if (mode === 'github-dependency') {
-        const refusal = 'The dependency lock changed. Operator provisioning is required';
+        const refusal = 'Master needs a package update. add new-runtime-package 1.0.0.';
         for (let tries = 0; tries < 150 && !output.includes(refusal); tries++) await delay(100);
         assert.ok(output.includes(refusal), output);
         assert.deepEqual(git(fixture.target, 'rev-parse', 'HEAD', 'refs/heads/master').split(/\r?\n/), [fixture.base, fixture.base]);
@@ -297,7 +294,7 @@ try {
         const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(3000) });
         assert.ok(response.ok);
         await response.text();
-        console.log('PASS actual Serve follower holds a CI-approved dependency change for operator provisioning');
+        console.log('PASS actual Serve follower holds a CI-approved package change for a manager');
         continue;
       }
       if (mode === 'github-deps-repair' || mode === 'github-deps-hold') {
@@ -389,190 +386,101 @@ try {
     }
   }
 
-  for (const mode of process.platform === 'win32' ? ['github-deps-bootstrap', 'github-deps-bootstrap-fail',
-    'github-deps-bootstrap-fallback'] as const : []) {
-    const f = createFixture(mode), failPromotion = mode.endsWith('-fail'), expectFallback = mode.endsWith('-fallback');
-    const port = await unusedPort(), staging = join(root, mode, 'dependency-stage');
-    mkdirSync(staging);
-    const install = join(root, mode, 'operator-bootstrap'), configPath = join(install, 'deployment.json');
-    mkdirSync(install);
-    const bootstrap = join(install, 'dependency-deploy.ts');
-    const bootstrapSource = readFileSync(new URL('../src/dependency-deploy.ts', import.meta.url), 'utf8');
-    // The installed fixture reads a disposable remote and allows its local test tarball.
-    // Everything from CLI parsing and launch through drain and promotion is production code.
-    const sourceAnchor = "const SOURCE = 'https://github.com/TurkeyMan/headcount.git';";
-    const registryAnchor = 'npmCi(plan.stage, runtime.source === SOURCE);';
-    assert.ok(bootstrapSource.includes(sourceAnchor) && bootstrapSource.includes(registryAnchor));
-    writeFileSync(bootstrap, bootstrapSource.replace(sourceAnchor, () => `const SOURCE = ${JSON.stringify(f.remote)};`)
-      .replace(registryAnchor, 'npmCi(plan.stage, false);'));
-    for (const file of ['landing-worktree.ts', 'serve-dependencies.ts'])
-      cpSync(new URL(`../src/${file}`, import.meta.url), join(install, file));
-    const ciReady = join(install, 'ci-ready');
-    writeFileSync(join(install, 'github-master-ci.ts'), `import { existsSync } from 'node:fs';
-      export function createGithubMasterCiVerifier() {
-        return async sha => existsSync(${JSON.stringify(ciReady)})
-          ? { status: 'passed', sha, runId: 123, attempt: 2 }
-          : { status: 'pending', reason: 'Fixture check pending' };
-      }`);
-    const operatorLauncher = join(install, 'start-serve.ps1');
-    const config = { checkout: f.target, home: f.home, staging, preflight: join(stable, files[0]),
-      port, manager: 'fixture-manager', operator: 'boss', operatorLauncher, max: 0 };
-    const setConfig = (value = config) => writeFileSync(configPath, JSON.stringify(value));
-    setConfig();
-    const env = { ...process.env, HARNESS_HOME: f.home, HARNESS_LAND_SOURCE: f.remote, HARNESS_FOLLOW_GITHUB: '1',
-      HARNESS_LAND_PREFLIGHT_SHA256: pin, HARNESS_GITHUB_CI_WORKFLOW_BLOB: git(f.target, 'rev-parse', 'HEAD:.github/workflows/full-suite.yml') };
-    const serveArgs = ['--import', preload, f.cli, 'serve', '--as', 'boss', '--max', '0', '--port', String(port)];
-    const psLiteral = (value: string) => "'" + value.replaceAll("'", "''") + "'";
-    writeFileSync(operatorLauncher, [
-      "$ErrorActionPreference = 'Stop'",
-      "if (Test-Path Env:HARNESS_USER) { throw 'Inherited HARNESS_USER' }",
-      "if (Test-Path Env:HARNESS_SESSION) { throw 'Inherited HARNESS_SESSION' }",
-      "$env:FIXTURE_OPERATOR_LAUNCHER = '1'",
-      'Start-Process -WindowStyle Hidden -FilePath ' + psLiteral(process.execPath)
-        + ' -ArgumentList ' + psLiteral(serveArgs.map(value => '"' + value + '"').join(' '))
-        + ' -RedirectStandardOutput ' + psLiteral(join(install, 'fallback-stdout.log'))
-        + ' -RedirectStandardError ' + psLiteral(join(install, 'fallback-stderr.log')),
-    ].join('\r\n'));
-    const old = spawn(process.execPath, serveArgs, { cwd: f.target, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    const oldExit = once(old, 'exit');
-    let recovered: ReturnType<typeof spawn> | undefined;
+  // Package updates: a manager approves, Serve stages, and the restart waiter swaps and can put everything back.
+  for (const mode of ['github-deps-update', 'github-deps-update-fail', 'github-deps-update-hang'] as const) {
+    const f = createFixture(mode), succeeds = mode === 'github-deps-update';
+    const port = await unusedPort();
+    const env = { ...process.env, HARNESS_HOME: f.home, HARNESS_LAND_SOURCE: f.remote, HARNESS_LAND_PREFLIGHT_SHA256: pin,
+      HARNESS_FOLLOW_GITHUB: '1', HARNESS_GITHUB_CI_WORKFLOW_BLOB: '1'.repeat(40), HARNESS_LAND_SYNC_GITHUB: undefined, HARNESS_USER: undefined };
+    const old = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', preload,
+      f.cli, 'serve', '--as', 'boss', '--max', '0', '--port', String(port)],
+      { cwd: f.target, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const oldExit = once(old, 'close');
     let output = '';
     old.stdout.on('data', chunk => { output += chunk; });
     old.stderr.on('data', chunk => { output += chunk; });
     const marker = join(f.home, 'host.alive'), log = join(f.home, 'logs', 'host-serve.out.log');
-    const version = (dir: string) => JSON.parse(readFileSync(join(dir, 'node_modules', 'fixture-dep', 'package.json'), 'utf8')).version;
-    const readJournal = () => {
+    const stageRoot = join(root, mode, '.checkout-update'), snapshot = join(f.home, 'harness.before-update.db');
+    const version = () => JSON.parse(readFileSync(join(f.target, 'node_modules', 'fixture-dep', 'package.json'), 'utf8')).version;
+    const all = <T>(sql: string, ...args: string[]) => {
       const db = new DB(f.dbPath);
-      try { return db.all<{ state: string; base_id: string; candidate_id: string; detail: string }>('SELECT * FROM github_deployments'); }
-      finally { db.raw.close(); }
+      try { return db.all<T>(sql, ...args).map(row => ({ ...row })); } finally { db.raw.close(); }
     };
-    const cli = (args: string[] = [], overrides: NodeJS.ProcessEnv = {}, candidate = f.candidate) =>
-      execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', bootstrap, configPath, candidate, ...args],
-        { cwd: install, env: { ...env, HARNESS_USER: 'fixture-manager', HARNESS_SESSION: '999', ...overrides },
-          encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 30_000 });
+    const states = () => all<{ state: string }>('SELECT state FROM github_deployments').map(row => row.state);
+    const alerts = (type: string) => all<{ handle: string; urgent: number }>(`SELECT s.handle,n.urgent FROM events e JOIN notices n ON n.event_id=e.id
+      JOIN staff s ON s.id=n.staff_id WHERE e.type=? ORDER BY s.handle`, type);
+    // The approving agent's own identity variables must not reach the replacement Serve.
+    const deploy = (handle: string, ...args: string[]) => JSON.parse(execFileSync(process.execPath,
+      ['--disable-warning=ExperimentalWarning', f.cli, 'host_deploy', ...args],
+      { cwd: f.home, env: { ...env, HARNESS_USER: handle }, encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 20_000 }));
     const listening = async () => {
-      try {
-        const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1000) });
-        await response.body?.cancel();
-        return response.ok;
-      }
+      try { const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1000) }); await response.text(); return response.ok; }
       catch { return false; }
     };
+    const until = async (what: string, seconds: number, check: () => boolean | Promise<boolean>) => {
+      for (const deadline = Date.now() + seconds * 1000; Date.now() < deadline; await delay(150)) if (await check()) return;
+      assert.fail(`timed out waiting for ${what}\n${output}\n${existsSync(log) ? readFileSync(log, 'utf8') : ''}`);
+    };
+    const pid = () => { try { return JSON.parse(readFileSync(marker, 'utf8')).pid as number; } catch { return undefined; } };
     try {
-      for (let i = 0; i < 150 && !(output.includes('[web]') && existsSync(marker)); i++) await delay(100);
-      assert.match(output, /\[web\]/);
-      assert.equal(existsSync(marker), true, output);
-      const oldMarker = JSON.parse(readFileSync(marker, 'utf8'));
-      assert.equal(oldMarker.pid, old.pid, output);
-      assert.equal(oldMarker.restartable, true, JSON.stringify(oldMarker));
-      assert.ok(!existsSync(join(f.target, 'src', 'dependency-deploy.ts')), 'the old Serve has no bootstrap implementation');
-      assert.equal(version(f.target), '1.0.0');
-      setConfig({ ...config, staging: f.target });
-      assert.throws(() => cli(), /Stage outside the checkout/);
-      setConfig({ ...config, manager: 'worker' });
-      assert.throws(() => cli(), /existing manager restart command failed/);
-      setConfig({ ...config, operator: 'fixture-manager' });
-      assert.throws(() => cli(), /operator must be an active local human/);
-      setConfig({ ...config, operatorLauncher: join(staging, 'start-serve.ps1') });
-      cpSync(operatorLauncher, join(staging, 'start-serve.ps1'));
-      assert.throws(() => cli(), /Keep the normal operator launcher outside/);
-      setConfig();
-      assert.throws(() => cli([], { HARNESS_GITHUB_CI_WORKFLOW_BLOB: 'a'.repeat(40) }), /pinned follower environment/);
-      assert.throws(() => cli([], { HARNESS_LAND_PREFLIGHT_SHA256: 'bad-pin' }), /preload files do not match/);
-      assert.throws(() => cli([], {}, f.base), /current upstream master/);
-      assert.throws(() => cli(), /exact master push check/);
-      writeFileSync(ciReady, 'verified');
-      const lockPath = join(staging, 'dependency-deploy.lock');
-      writeFileSync(lockPath, 'fixture holds runner lock');
-      assert.throws(() => cli(), /EEXIST/);
-      assert.equal(readFileSync(lockPath, 'utf8'), 'fixture holds runner lock');
-      rmSync(lockPath);
-      assert.equal(JSON.parse(cli().trim()).apply, false);
-      assert.deepEqual(readJournal(), []);
-      assert.equal(JSON.parse(readFileSync(marker, 'utf8')).pid, old.pid);
-      // execFileSync returns only after the launcher exits, while the detached runner
-      // continues through dependency staging, drain, and promotion.
-      assert.match(cli(['--apply']), /Started the dependency deployment runner/);
-      assert.notEqual(readJournal()[0]?.state, 'succeeded');
-      const runnerLog = join(staging, 'dependency-deploy.log');
-      let runnerOutput = '';
-      const outcome = failPromotion ? /promoted source and dependencies did not verify/ : /Serve is listening on deployment/;
-      for (let deadline = Date.now() + 150_000; Date.now() < deadline; await delay(250)) {
-        runnerOutput = readFileSync(runnerLog, 'utf8');
-        if (outcome.test(runnerOutput) && !existsSync(lockPath)) break;
-        if (!existsSync(lockPath) && /Error:|AssertionError/.test(runnerOutput)) break;
-      }
-      assert.match(runnerOutput, outcome);
-      assert.equal(existsSync(lockPath), false);
-      assert.equal((await oldExit)[0], 0);
-      assert.equal(git(f.target, 'rev-parse', 'HEAD'), f.candidate);
-      assert.equal(version(f.target), '2.0.0');
-      const backups = readdirSync(staging).map(dir => join(staging, dir, 'previous-node_modules'))
-        .filter(dir => existsSync(dir));
-      assert.equal(backups.length, 1);
-      assert.equal(JSON.parse(readFileSync(join(backups[0], 'fixture-dep', 'package.json'), 'utf8')).version, '1.0.0');
+      await until('the old Serve', 20, async () => pid() === old.pid && await listening());
+      writeFileSync(join(f.home, 'ci-approved'), 'green');
+      await until('the hold', 20, () => output.includes('Master needs a package update.'));
+      await delay(1000);
+      assert.deepEqual(states(), [], 'nothing is deployed without approval');
+      assert.deepEqual(alerts('host.deploy_waiting'), [{ handle: 'boss', urgent: 0 }, { handle: 'em', urgent: 0 }], 'managers are told once');
+      const preview = deploy('em');
+      assert.equal(preview.waiting.commit, f.candidate);
+      assert.deepEqual(preview.waiting.packages, ['fixture-dep 1.0.0 -> 2.0.0']);
+      assert.throws(() => deploy('worker'), /management/);
+      assert.throws(() => deploy('em', 'dry_run=false'), /waiting update is commit/);
+      assert.throws(() => deploy('em', 'dry_run=false', `commit=${f.base}`), /waiting update is commit/);
+      assert.equal(pid(), old.pid);
+      assert.equal(version(), '1.0.0');
+      assert.equal(deploy('em', 'dry_run=false', `commit=${f.candidate}`).requested, true);
+      const outcome = succeeds ? 'succeeded' : 'rolled_back';
+      await until(outcome, 120, () => states()[0] === outcome);
+      assert.equal((await oldExit)[0], 0, output);
+      await until('the replacement', 30, async () => !!pid() && pid() !== old.pid && await listening());
+      const replacement = pid(), handoff = readFileSync(log, 'utf8');
+      assert.equal(git(f.target, 'rev-parse', 'HEAD'), succeeds ? f.candidate : f.base);
+      assert.equal(git(f.target, 'status', '--porcelain', '--untracked-files=no'), '');
+      assert.equal(version(), succeeds ? '2.0.0' : '1.0.0');
+      assert.equal(readFileSync(join(f.target, 'tracked'), 'utf8'), succeeds ? 'candidate' : 'base');
+      assert.deepEqual(await dependencyProblems(f.target), []);
       assert.equal(readFileSync(join(f.target, 'seed.log'), 'utf8'), 'keep untracked');
-      assert.match(readFileSync(log, 'utf8'), /requires follower recovery/);
-      const [row] = readJournal();
-      assert.equal(row.base_id, f.base);
-      assert.equal(row.candidate_id, f.candidate);
-      if (!failPromotion) {
-        assert.equal(row.state, 'succeeded');
-        assert.notEqual(JSON.parse(readFileSync(marker, 'utf8')).pid, old.pid);
-        assert.ok(await listening());
-        const launchOutput = readFileSync(log, 'utf8');
-        assert.equal(runnerOutput.includes('Starting the normal operator launcher once'), expectFallback);
-        assert.equal(launchOutput.includes('Fixture direct successor exited before readiness'), expectFallback);
-        assert.equal(existsSync(join(install, 'fallback-stdout.log')), expectFallback);
-        console.log(expectFallback
-          ? 'PASS the normal operator launcher recovered a failed direct successor with a clean identity'
-          : 'PASS installed Windows bootstrap uses an agent manager to drain and a human operator to start the successor');
+      assert.match(handoff, /acting as @boss/, 'the replacement keeps the old Serve operator');
+      assert.doesNotMatch(handoff, /acting as @em/);
+      await until('stage cleanup', 20, () => !existsSync(stageRoot));
+      assert.equal(existsSync(snapshot), !succeeds, 'a database copy is kept only after a failure');
+      if (!succeeds) {
+        assert.match(handoff, mode.endsWith('-fail') ? /Fixture candidate cannot start[\s\S]*exited at startup/ : /was not ready after/);
+        await until('the failure alert', 20, () => alerts('host.deploy_failed').length === 2);
+        assert.deepEqual(alerts('host.deploy_failed').map(row => row.urgent), [1, 1]);
+        await delay(1500);
+        assert.deepEqual(states(), ['rolled_back'], 'a failed update is not retried without a new approval');
+        assert.equal(pid(), replacement, 'the restored Serve stays up');
+        assert.match(deploy('em').last_failure, mode.endsWith('-fail') ? /exited at startup/ : /was not ready/);
       } else {
-        assert.equal(row.state, 'blocked');
-        assert.doesNotMatch(runnerOutput, /Starting the normal operator launcher/);
-        assert.ok(row.detail.includes(backups[0]), row.detail);
-        assert.equal(JSON.parse(readFileSync(marker, 'utf8')).clean, true);
-        assert.equal(await listening(), false);
-        assert.throws(() => execFileSync(process.execPath, serveArgs, { cwd: f.target, env, stdio: 'pipe' }), /requires follower recovery/);
-        assert.equal(readJournal()[0].state, 'blocked');
-        // Recover the matching old source and retained modules in this disposable fixture.
-        renameSync(join(f.target, 'node_modules'), join(dirname(backups[0]), 'failed-node_modules'));
-        git(f.target, 'reset', '--hard', f.base);
-        renameSync(backups[0], join(f.target, 'node_modules'));
-        assert.equal(version(f.target), '1.0.0');
-        assert.deepEqual(await dependencyProblems(f.target), []);
-        const db = new DB(f.dbPath);
-        try { db.run("UPDATE github_deployments SET state='rolled_back' WHERE state='blocked'"); }
-        finally { db.raw.close(); }
-        recovered = spawn(process.execPath, serveArgs, { cwd: f.target, env, windowsHide: true, stdio: 'ignore' });
-        for (let deadline = Date.now() + 20_000; Date.now() < deadline && !await listening(); await delay(200)) {}
-        assert.ok(await listening(), 'the recovered base and old dependency tree can start');
-        assert.equal(git(f.target, 'rev-parse', 'HEAD'), f.base);
-        console.log('PASS failed promoted import retains a blocked journal and supports recovery of the previous matched pair');
+        await delay(1000);
+        assert.deepEqual(states(), ['succeeded']);
+        assert.equal(pid(), replacement);
+        assert.equal(deploy('em').waiting, null);
       }
+      console.log(`PASS actual Serve package update: ${mode}`);
     } finally {
-      const recoveryExit = recovered && recovered.exitCode === null && recovered.signalCode === null ? once(recovered, 'exit') : undefined;
-      if (recoveryExit) recovered!.kill('SIGKILL');
-      if (existsSync(marker)) {
-        const { pid } = JSON.parse(readFileSync(marker, 'utf8'));
-        try { process.kill(pid, 'SIGKILL'); } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-        }
-        for (let deadline = Date.now() + 5000; Date.now() < deadline; await delay(100)) {
-          try { process.kill(pid, 0); } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-            break;
-          }
-        }
+      const last = pid();
+      if (last && last !== old.pid) {
+        try { process.kill(last, 'SIGKILL'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+        for (let tries = 0; tries < 50; tries++) { try { process.kill(last, 0); } catch { break; } await delay(100); }
       }
       if (old.exitCode === null && old.signalCode === null) old.kill('SIGKILL');
       await oldExit;
-      await recoveryExit;
     }
   }
 
   // T-215: the plain restart path (no landing source) uses the dependency gate and the recovering waiter too.
-  if (!bootstrapOnly) {
+  if (!updatesOnly) {
     const fixture = createFixture('plain-deps');
     const port = await unusedPort();
     const installed = join(fixture.target, 'node_modules', 'fixture-dep'), entry = join(installed, 'index.js');

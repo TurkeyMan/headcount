@@ -240,14 +240,14 @@ async function main() {
       // Every restart goes through the dependency gate and then a detached waiter, which starts the
       // replacement once this process has exited and repairs once if it dies at startup.
       const { prepareServeRestart, restartServe } = await import('./landing-restart.ts');
-      const replaceServe = async (invocation?: Parameters<typeof prepareServeRestart>[1], log?: string) => {
+      const replaceServe = async (invocation?: Parameters<typeof prepareServeRestart>[1], log?: string, update?: import('./serve-update.ts').ServeUpdate) => {
         if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
         // Before any waiter or shutdown: on failure the current Serve keeps running and the caller retries later.
         await checkRestartDependencies();
         if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
         preparingLandingRestart = true;
         try {
-          await restartServe(() => prepareServeRestart(h.context.home, invocation, checkoutDir, log), async () => {
+          await restartServe(() => prepareServeRestart(h.context.home, invocation, checkoutDir, log, update), async () => {
             preparingLandingRestart = false;
             await shutdown();
           });
@@ -266,6 +266,8 @@ async function main() {
             throw new Error('GitHub follow requires the canonical Headcount source and the operator-pinned CI workflow blob.');
           const { createGithubMasterCiVerifier } = await import('./github-master-ci.ts');
           githubFollower = {
+            alert: alertManagers,
+            restart: (update?: import('./serve-update.ts').ServeUpdate) => replaceServe(undefined, undefined, update),
             bootDeployment: landingBoot!.bootDeployment,
             verifyMasterCi: createGithubMasterCiVerifier({ repository: 'TurkeyMan/headcount', repositoryId: 1494069525,
               workflowId: 452088994, workflowPath: '.github/workflows/full-suite.yml', workflowBlob, jobName: 'Linux landing suite' }),
