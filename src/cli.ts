@@ -42,6 +42,16 @@ if (cmd === 'company-register' || cmd === 'company-check') {
   } catch (error) {console.error(`error: ${(error as Error).message}`);process.exit(1);}
 }
 
+// File-drop control for an already-enabled Serve. This command never opens a company database.
+if (cmd === 'pilot-request') {
+  try {
+    if (rest.length !== 1 || asFlag) throw Error('Usage: harness pilot-request <pilot-directory>');
+    const { writePilotRequest } = await import('./pilot.ts');
+    console.log(JSON.stringify(writePilotRequest(rest[0])));
+    process.exit(0);
+  } catch (error) { console.error(`error: ${(error as Error).message}`); process.exit(1); }
+}
+
 const { Harness, HarnessError, parseId } = await import('./harness.ts');
 const { TOOLS, callTool } = await import('./tools.ts');
 const { recordsFor } = await import('./records.ts');
@@ -128,6 +138,7 @@ const HELP = `harness — agent cooperation harness
   company-check                            read-only existing DB company identity check
   serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional extra company databases in the selector
   restart [--dry-run]                       gracefully restart the running host (manager only)
+  pilot-request <pilot-directory>            submit the enrolled request to an enabled Serve
   daemon [--max N]                          host agent sessions only
   web [--port 4780]                         web UI only (when a daemon is already running elsewhere)
 
@@ -168,6 +179,7 @@ async function main() {
         h, h.staff(me()).handle, companyConfig, startupConfig);
       let prStatuses: import('./pr-status.ts').PrStatusCache | undefined;
       let host: import('./host.ts').Host | undefined;
+      let pilot: ReturnType<typeof import('./serve-pilot.ts').openServePilot>;
       let prLifecycle: import('./pr-lifecycle.ts').PrLifecycle | undefined;
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
@@ -177,12 +189,14 @@ async function main() {
         if (stopping || preparingLandingRestart) return;
         stopping = true;
         try {
+          const pilotStopped = pilot?.stop();
           const closed = web?.close().finally(() => prStatuses?.dispose());
           // T-307: a shutdown that won the race against Serve startup still owns what startup opened before the web took it.
           if (!closed) { prStatuses?.dispose(); companies?.close(); }
           // T-247: no GitHub action starts after this; the pass in flight is drained (its gh killed) before the DB closes.
           const lifecycle = prLifecycle?.stop();
-          await host?.stop(500, 20_000, [...(closed ? [closed] : []), ...(lifecycle ? [lifecycle] : [])]);
+          await host?.stop(500, 20_000, [closed, lifecycle, pilotStopped].filter(p => p !== undefined));
+          await pilotStopped;
           await lifecycle;
           await closed;
           if (!host) h.db.get('PRAGMA wal_checkpoint(TRUNCATE)');
@@ -287,8 +301,15 @@ async function main() {
             cwd: process.cwd(), env: h.context.childEnv(process.env) }, join(h.context.home, 'host.log'))
             .catch(error => console.error('[host] restart handoff failed:', error));
         },
-          restartAllowed: () => !preparingLandingRestart, worktreeQueue,
+          restartAllowed: () => !preparingLandingRestart, worktreeQueue, otherLoad: () => pilot?.load() ?? 0,
           landingTick: () => { if (!stopping) void landings?.tick(); if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
+        if (cmd === 'serve') {
+          const { openServePilot } = await import('./serve-pilot.ts');
+          pilot = openServePilot(h, startupConfig!, {
+            companies: companies!, primaryLoad: () => host!.busy, maxConcurrent: host.settings().values.maxConcurrent,
+            primaryHold: () => stopping || preparingLandingRestart || !!h.hostHold(),
+          });
+        }
         // T-307: before the first tick, which may already start gh; an unhandled SIGTERM there killed the host with no drain.
         handleSignals();
         host.start();
@@ -303,7 +324,9 @@ async function main() {
         const portFlag = flag('port');
         const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
         prStatuses = openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
-        try { web = startWeb(h, { me: who, port, companies, prStatuses, onListening: () => { if (!stopping) landings?.markServeReady(); },
+        try { web = startWeb(h, { me: who, port, companies, prStatuses, onListening: () => {
+          if (!stopping) { landings?.markServeReady(); pilot?.start(); }
+        },
           portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',
           hostSettings: host ? () => {
             const snapshot = host!.settings();

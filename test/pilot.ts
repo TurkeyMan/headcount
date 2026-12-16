@@ -1,12 +1,15 @@
 // The dormant secondary-company pilot runtime beside a Serve company: disposable homes, a model-free Claude backend and a
 // stub Codex app-server child only. Both companies have colliding local IDs (@worker, T-1, S-1, project "same").
-// It also proves ordinary Serve never constructs the pilot, whatever activation input it is given.
+// The same fixture exercises the default-off and explicitly enabled Serve entry points.
 import { FIXTURE_MARKER } from './fixtures/disposable-home.ts';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 const root = mkdtempSync(join(tmpdir(), 'headcount-pilot-'));
 for (const k of Object.keys(process.env)) {
   if ((/^HARNESS_/i.test(k) && k !== FIXTURE_MARKER) || /^(CLAUDE_CONFIG_DIR|CODEX_HOME|NODE_OPTIONS)$/i.test(k)) delete process.env[k];
@@ -85,6 +88,7 @@ const query = (({ options, prompt }: any) => (async function* () {
 
 let primaryBusy = 0;
 const pilotLogs: string[] = [];
+let servePrimary: Harness | undefined;
 const open = () => new SecondaryPilot({ dir: operatorDir, companies, primaryLoad: () => primaryBusy, primaryHold: () => !!hc.h.hostHold(), maxConcurrent: 2,
   log: line => pilotLogs.push(line), host: { backends: { query } } });
 type Pilot = InstanceType<typeof SecondaryPilot>;
@@ -256,8 +260,8 @@ try {
   assert.equal(outcome(failing.request).event, 'unresolved');
   assert.deepEqual(occupied(), ['beautifulcode-S-1.json']);
   releasePilotSession(operatorDir, 'beautifulcode/S-1');
-  writeFileSync(join(operatorDir, 'disabled'), '');
   const afterDisable = request();
+  writeFileSync(join(operatorDir, 'disabled'), '');
   poll(pilot);
   assert.equal(outcome(afterDisable.request).event, 'denied');
   assert.ok(lastEvents(5).includes('disabled'));
@@ -346,59 +350,286 @@ try {
   pilot.close();
   pass('a real Codex child gets the BeautifulCode home, company, session, sign-in, model and only the enrolled workdir');
 
-  // 12. Ordinary Serve never constructs the pilot: neither --pilot nor config.json companyPilotPath activates it, even with a
-  //     valid registry, binding and pending request. Headcount here has no agents and no enabled accounts, so nothing probes.
+  // Real Serve processes use the same registered BeautifulCode fixture, with a fresh worker and external custody.
   const hc2 = new CompanyContext(join(root, 'headcount2'), 'headcount2'), hc2h = new Harness(new DB(hc2));
+  servePrimary = hc2h;
   hc2h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
   hc2h.hire({ handle: 'operator', kind: 'human', position: 'manager' });
   const hc2by = hc2h.staff('operator').id;
   hc2h.setStartupGuidance(hc2by, { company: { name: 'Headcount', text: '' } });
   registerCompany(hc2h.db, { name: 'Headcount', owner: 'operator' });
   for (const a of hc2h.accounts()) hc2h.setAccountDisabled(hc2by, a.name, true, 'fixture: no probes');
-  hc2h.db.raw.close();
   const registryPath = join(root, 'registry.json');
   writeFileSync(registryPath, JSON.stringify({ version: 2, revision: 'serve-fixture', companies: [
     { id: 'headcount2', home: hc2.home, operator: 'operator' }, { id: 'beautifulcode', home: bc.context.home, operator: 'operator' }] }));
-  const pendingServe = request();
-  const logLines = log().length, bcSessions = sessions(bc.h).length, childEvents = readFileSync(evidence, 'utf8').length;
-  const env: NodeJS.ProcessEnv = { ...process.env, HARNESS_HOME: hc2.home, HARNESS_COMPANY: 'headcount2', HARNESS_USER: 'operator', HARNESS_PR_LIFECYCLE: 'off' };
   const cli = join(import.meta.dirname, '..', 'src', 'cli.ts');
-  for (const activation of ['config', 'flag']) {
-    writeFileSync(hc2.configPath, JSON.stringify({ me: 'operator', companyRegistryPath: registryPath,
-      ...(activation === 'config' ? { companyPilotPath: operatorDir } : {}) }));
-    const args = activation === 'flag' ? ['--pilot', operatorDir] : [];
-    const serve = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'serve', '--port', '0', ...args],
-    { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const bcCli = (...args: string[]) => {
+    const result = spawnSync(process.execPath, [cli, ...args, '--as', 'operator'], {
+      env: { ...process.env, HARNESS_HOME: bc.context.home, HARNESS_COMPANY: 'beautifulcode' },
+      encoding: 'utf8', timeout: 10_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  bcCli('staff_hire', 'handle=smoke', 'kind=agent', 'position=coder');
+  const ticketText = bcCli('ticket_create', 'title=BeautifulCode worker smoke', 'label=Worker smoke',
+    'brief=Reply with the smoke marker from your prompt. Leave repository files untouched.',
+    'assignee=smoke', 'project=same', `workdirs=${JSON.stringify([bcWork])}`);
+  const ticket = Number(/^T-(\d+) /m.exec(ticketText)?.[1]);
+  assert.equal(ticket, 3);
+  assert.equal(bc.h.activeSession(bc.h.staff('smoke').id), undefined);
+  const runtimeDir = work('serve-operator');
+  mkdirSync(join(runtimeDir, 'occupied'));
+  mkdirSync(join(runtimeDir, 'enrollments'));
+  const runtimeBinding = { ...pinned, home: bc.context.home, worker: 'smoke', ticket, account: 'codex', provider: 'codex', model: 'gpt-fixture' };
+  const bindingFile = join(runtimeDir, 'pilot.json');
+  const runtimeLog = join(runtimeDir, 'pilot-log.jsonl');
+  const runtimeEvents = () => existsSync(runtimeLog) ? readFileSync(runtimeLog, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : [];
+  const children = () => readFileSync(evidence, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const childStarts = (company: string) => children().filter(e => e.event === 'spawned' && e.env.HARNESS_COMPANY === company && e.env.HARNESS_SESSION);
+  writeFileSync(bindingFile, JSON.stringify(runtimeBinding));
+  const stale = writePilotRequest(runtimeDir);
+  const snapshot = join(root, 'before-serve.db');
+  bc.h.db.run('VACUUM INTO ?', snapshot);
+  const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: work('default-codex-profile'), HARNESS_HOME: hc2.home,
+    HARNESS_COMPANY: 'headcount2', HARNESS_USER: 'operator', HARNESS_PR_LIFECYCLE: 'off' };
+  const startup = (enabled: boolean, registry = registryPath) => writeFileSync(hc2.configPath, JSON.stringify({
+    me: 'operator', companyRegistryPath: registry, ...(enabled ? { companyPilotPath: runtimeDir } : {}),
+  }));
+  const until = async <T>(read: () => T, failure: () => string): Promise<NonNullable<T>> => {
+    const deadline = Date.now() + 25_000;
+    for (;;) {
+      const value = read();
+      if (value) return value;
+      if (Date.now() > deadline) throw new Error(failure());
+      await new Promise(r => setTimeout(r, 100));
+    }
+  };
+  const serveOnce = async (max: number,
+    exercise: (output: () => string, url: string, stop: () => Promise<void>) => Promise<void>, serveEnv = env) => {
+    const reserve = createServer();
+    await new Promise<void>((ready, fail) => reserve.once('error', fail).listen(0, '127.0.0.1', ready));
+    const { port } = reserve.address() as AddressInfo;
+    await new Promise<void>((done, fail) => reserve.close(error => error ? fail(error) : done()));
+    const url = `http://127.0.0.1:${port}`;
+    const control = join(import.meta.dirname, 'fixtures', 'pilot-serve-stop.mjs');
+    const serve = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', pathToFileURL(control).href, cli,
+      'serve', '--port', String(port), '--max', String(max)], { env: serveEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     let output = '';
+    serve.stdin.on('error', error => { output += error.message; });
     serve.on('error', error => { output += error.message; });
     serve.stdout.on('data', d => { output += d; });
     serve.stderr.on('data', d => { output += d; });
-    const exited = new Promise<void>(r => serve.on('close', () => r()));
+    let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    const exited = new Promise<void>(r => serve.on('close', (code, signal) => { exit = { code, signal }; r(); }));
+    const stop = async () => {
+      serve.stdin.end('stop\n');
+      assert.deepEqual(await until(() => exit, () => output), { code: 0, signal: null }, output);
+    };
     try {
-      const deadline = Date.now() + 60_000;
-      while (!/\[web\] http/.test(output)) {
-        if (Date.now() > deadline || serve.exitCode !== null) throw new Error(`Serve did not start:\n${output}`);
-        await new Promise(r => setTimeout(r, 100));
+      await until(() => {
+        if (serve.exitCode !== null) throw new Error(output);
+        return output.includes(`[web] ${url}`);
+      }, () => output);
+      // The existing CLI banner can precede the listener. Wait for the owned loopback endpoint.
+      const deadline = Date.now() + 5_000;
+      for (;;) {
+        const response = await fetch(url + '/api/state', { signal: AbortSignal.timeout(1_000) }).catch(() => undefined);
+        if (response?.ok) { await response.body?.cancel(); break; }
+        if (serve.exitCode !== null || Date.now() > deadline) throw new Error(output);
+        await new Promise(r => setTimeout(r, 50));
       }
-      assert.match(output, /company registry source: config.json companyRegistryPath/, 'the registry was valid and loaded');
-      await new Promise(r => setTimeout(r, 2200));   // one pilot poll, had one existed
-    } finally { serve.kill(); await exited; }
-    assert.doesNotMatch(output, /\[pilot\]/);
-  }
-  for (const command of ['pilot-enroll', 'pilot-request', 'pilot-release']) {
-    const result = spawnSync(process.execPath, [cli, command, '--pilot', operatorDir, '--session', 'beautifulcode/S-1'],
+      await exercise(() => output, url, stop);
+    } finally { if (!exit) serve.kill(); await exited; }
+  };
+  const requestCli = () => spawnSync(process.execPath, [cli, 'pilot-request', runtimeDir],
       { env, encoding: 'utf8', timeout: 10_000 });
-    assert.equal(result.status, 1, JSON.stringify(result.error));
-    assert.match(result.stderr + result.stdout, /unknown (?:command|tool)/i);
-  }
-  assert.ok(existsSync(pendingServe.path), 'the pending request was never consumed');
-  assert.ok(!existsSync(join(operatorDir, 'consumed', `${pendingServe.request}.json`)));
-  assert.ok(!spent(pendingServe.enrollment));
-  assert.equal(log().length, logLines, 'nothing wrote the operator log');
-  assert.equal(sessions(bc.h).length, bcSessions, 'no BeautifulCode session was queued');
-  assert.equal(readFileSync(evidence, 'utf8').length, childEvents, 'no provider child started');
-  pass('ordinary Serve ignores --pilot and companyPilotPath: a valid registry, binding and request launch nothing');
+  const canonicalConfig = () => startup(true);
+  const turnEvents = (request: string, event: string) => runtimeEvents().find(e => e.request === request && e.event === event);
+  const awaitEvent = (request: string, event: string) => until(() => turnEvents(request, event), () => JSON.stringify(runtimeEvents()));
+  const before = children().length;
+  startup(false);
+  await serveOnce(1, async (output, url) => {
+    assert.equal((await fetch(url + '/api/company/beautifulcode/state')).status, 200);
+    assert.match(output(), /company registry source: config.json companyRegistryPath/);
+    assert.doesNotMatch(output(), /\[pilot\]/);
+    assert.ok(existsSync(stale.path));
+  });
+  assert.equal(children().length, before, 'default off launches nothing');
+  assert.deepEqual(runtimeEvents(), []);
+  pass('ordinary Serve mounts BeautifulCode with the pilot default off and leaves its request untouched');
+
+  canonicalConfig();
+  await serveOnce(1, async (_output, url) => {
+    assert.equal(turnEvents(stale.request, 'stale').company, 'beautifulcode');
+    assert.equal(children().length, before, 'enable and stale consumption do not start a turn or probe');
+    hc2h.setHostPaused(hc2by, true);
+    await awaitEvent(writePilotRequest(runtimeDir).request, 'held');
+    hc2h.setHostPaused(hc2by, false);
+    const primaryCodex = hc2h.accounts().find(a => a.name === 'codex')!;
+    hc2h.pauseAccount(primaryCodex.id, resets, 'shared fixture limit');
+    assert.match((await awaitEvent(writePilotRequest(runtimeDir).request, 'denied')).reason, /headcount2\/codex is held/);
+    hc2h.pauseAccount(primaryCodex.id, null);
+    hc2h.db.run('UPDATE accounts SET usage_json=? WHERE id=?', JSON.stringify({ ok: true, checked_at: new Date().toISOString(),
+      windows: [{ key: 'codex:primary', used_pct: 100, resets_at: resets }] }), primaryCodex.id);
+    assert.match((await awaitEvent(writePilotRequest(runtimeDir).request, 'denied')).reason, /headcount2\/codex has used all/);
+    hc2h.db.run('UPDATE accounts SET usage_json=NULL WHERE id=?', primaryCodex.id);
+    assert.equal(children().length, before, 'refusals do not start or probe a provider');
+
+    const result = requestCli();
+    assert.equal(result.status, 0, result.stderr);
+    const start = JSON.parse(result.stdout);
+    const done = await awaitEvent(start.request, 'finished');
+    assert.equal(done.company, 'beautifulcode');
+    assert.equal(done.turns, 1);
+    assert.equal(done.error, null);
+    const session = bc.h.session(Number(done.session.split('-').pop()));
+    assert.deepEqual([session.account_id, session.runtime, session.model],
+      [bc.h.accounts().find(a => a.name === 'codex')!.id, 'codex', 'gpt-fixture']);
+    const launch = children().slice(before);
+    assert.equal(launch.length, 3, 'one child, one thread, one turn, no probes');
+    assert.deepEqual(launch[0].env, { HARNESS_HOME: bc.context.home, HARNESS_COMPANY: 'beautifulcode',
+      HARNESS_SESSION: String(session.id), CODEX_HOME: env.CODEX_HOME, CLAUDE_CONFIG_DIR: null });
+    assert.equal(launch[1].cwd, session.home_dir);
+    assert.equal(launch[1].model, 'gpt-fixture');
+    assert.deepEqual(launch[2].sandboxPolicy.writableRoots, [bcWork]);
+    assert.equal(launch[2].pilotMarker, start.request);
+    assert.equal((await fetch(url + '/api/state')).status, 200);
+    const custody = JSON.parse(readFileSync(join(runtimeDir, 'enrollments', `${start.enrollment}.json`), 'utf8'));
+    assert.equal(custody.session, done.session);
+    console.log(JSON.stringify({ serve: runtimeBinding, start: custody, result: done, child: launch }));
+
+    writeFileSync(join(runtimeDir, 'disabled'), '');
+    await until(() => runtimeEvents().find(e => e.event === 'disabled'), () => JSON.stringify(runtimeEvents()));
+    assert.match(requestCli().stderr, /Pilot is disabled/);
+  });
+  pass('enabled Serve uses one existing default account with no pilot probes and records one scoped child and disable');
+
+  // Restore the actual pre-attempt database. Custody is external, so a fresh request cannot replay.
+  companies.close();
+  bc.h.db.get('PRAGMA wal_checkpoint(TRUNCATE)');
+  bc.h.db.raw.close();
+  copyFileSync(snapshot, bc.context.dbPath);
+  rmSync(join(runtimeDir, 'disabled'));
+  const launched = childStarts('beautifulcode').length;
+  const afterRestore = 'f'.repeat(32);
+  await serveOnce(1, async output => {
+    assert.match(output(), /"event":"enabled"/);
+    assert.match(requestCli().stderr, /enrollment is already used/);
+    writeFileSync(join(runtimeDir, 'requests', `${afterRestore}.json`), JSON.stringify({
+      ...runtimeBinding, request: afterRestore, requested_at: new Date().toISOString(),
+    }));
+    assert.match((await awaitEvent(afterRestore, 'denied')).reason, /already spent its one enrollment/);
+  });
+  assert.equal(childStarts('beautifulcode').length, launched);
+  pass('a new Serve process rejects a new request after actual pre-attempt database restore');
+
+  // Inject unresolved custody, then exercise a malformed binding, missing registry and unreadable occupancy.
+  const occupiedDir = join(runtimeDir, 'occupied'), occupiedPath = join(occupiedDir, 'beautifulcode-S-3.json');
+  writeFileSync(occupiedPath, '{}');
+  writeFileSync(bindingFile, '{');
+  hc2h.setAccountDisabled(hc2by, 'codex', false);
+  hc2h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'manager' });
+  hc2h.hire({ handle: 'primary', kind: 'agent', position: 'coder' });
+  const primary = hc2h.db.insert(`INSERT INTO sessions (staff_id,status,prompt,prompt_convs,account_id,runtime,model,created_at,updated_at)
+    VALUES (?,'queued','Primary continuity','[]',?,'codex','gpt-fixture',datetime(),datetime())`,
+    hc2h.staff('primary').id, hc2h.accounts().find(a => a.name === 'codex')!.id);
+  const heldOnStartup = async (output: () => string, url: string) => {
+    assert.match(output(), /\[pilot\].*reserved slots: 1/);
+    assert.equal((await fetch(url + '/api/state')).status, 200);
+    assert.equal(hc2h.session(primary).status, 'queued', 'the first primary tick honored the retained slot');
+    assert.equal(childStarts('headcount2').length, 0);
+    console.log(output().split(/\r?\n/).find(line => line.includes('[pilot]')));
+  };
+  await serveOnce(1, heldOnStartup);
+  startup(true, join(root, 'missing-registry.json'));
+  await serveOnce(1, heldOnStartup);
+  startup(false);
+  await serveOnce(1, heldOnStartup);
+  rmSync(occupiedPath);
+  rmdirSync(occupiedDir);
+  writeFileSync(occupiedDir, 'not a directory');
+  canonicalConfig();
+  await serveOnce(1, heldOnStartup);
+  await serveOnce(2, async (output, url) => {
+    assert.match(output(), /\[pilot\].*reserved slots: 1/);
+    await until(() => hc2h.session(primary).turns === 1, output);
+    assert.equal(childStarts('headcount2').length, 1, 'Headcount can still use the remaining slot');
+    assert.equal((await fetch(url + '/api/company/beautifulcode/state')).status, 200);
+  });
+  assert.equal(childStarts('beautifulcode').length, launched);
+  pass('failed binding, missing registry, disabled config and unreadable state reserve one slot before the first tick');
+
+  // A separate Serve and custody directory exercise shutdown during an actual in-flight child.
+  const shutdownPrimary = company('shutdown-primary', 'Headcount shutdown fixture');
+  try {
+    const { h: primaryHarness, context, by } = shutdownPrimary;
+    for (const a of primaryHarness.accounts()) primaryHarness.setAccountDisabled(by, a.name, true, 'fixture: no probes');
+    const controlDir = work('shutdown-operator');
+    mkdirSync(join(controlDir, 'occupied'));
+    mkdirSync(join(controlDir, 'enrollments'));
+    writeFileSync(join(controlDir, 'pilot.json'), JSON.stringify({ ...runtimeBinding, enrollment: '2'.repeat(32) }));
+    const shutdownLog = join(controlDir, 'pilot-log.jsonl');
+    const shutdownRegistry = join(root, 'shutdown-registry.json');
+    writeFileSync(shutdownRegistry, JSON.stringify({ version: 2, revision: 'shutdown-fixture', companies: [
+      { id: context.id, home: context.home, operator: 'operator' }, { id: 'beautifulcode', home: bc.context.home, operator: 'operator' }] }));
+    writeFileSync(context.configPath, JSON.stringify({ me: 'operator', companyRegistryPath: shutdownRegistry, companyPilotPath: controlDir }));
+    const shutdownEnv = { ...env, HARNESS_HOME: context.home, HARNESS_COMPANY: context.id, STUB_CODEX_HOLD_PILOT: '1' };
+    const previousChildren = childStarts('beautifulcode').length;
+    let occupancyFile = '', retained = '';
+    await serveOnce(1, async (output, _url, stop) => {
+      const request = writePilotRequest(controlDir);
+      const held = await until(() => children().find(e => e.event === 'turn/held' && e.pilotMarker === request.request), output);
+      assert.equal(childStarts('beautifulcode').length, previousChildren + 1);
+      assert.doesNotThrow(() => process.kill(held.pid, 0), 'the stub child is still alive before shutdown');
+      const [name] = readdirSync(join(controlDir, 'occupied'));
+      occupancyFile = join(controlDir, 'occupied', name);
+      retained = readFileSync(occupancyFile, 'utf8');
+      const occupancy = JSON.parse(retained);
+      assert.equal(occupancy.request, request.request);
+      assert.equal(occupancy.enrollment, request.enrollment);
+
+      await stop();
+      const interrupt = children().find(e => e.event === 'turn/interrupt' && e.pid === held.pid);
+      assert.deepEqual(interrupt, { pid: held.pid, event: 'turn/interrupt', threadId: held.threadId, turnId: held.turnId });
+      assert.throws(() => process.kill(held.pid, 0), { code: 'ESRCH' });
+      const records = readFileSync(shutdownLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      const unresolved = records.find(e => e.request === request.request && e.event === 'unresolved');
+      assert.equal(unresolved?.session, occupancy.session, output());
+      assert.equal(records.some(e => e.request === request.request && e.event === 'finished'), false);
+      assert.equal(readFileSync(occupancyFile, 'utf8'), retained);
+      assert.equal(JSON.parse(readFileSync(context.hostAlivePath, 'utf8')).clean, true);
+      console.log(JSON.stringify({ held, interrupt, unresolved, occupancy, serveExit: 0, stubExited: true }));
+    }, shutdownEnv);
+
+    primaryHarness.setAccountDisabled(by, 'codex', false);
+    const queued = primaryHarness.db.insert(`INSERT INTO sessions (staff_id,status,prompt,prompt_convs,account_id,runtime,model,created_at,updated_at)
+      VALUES (?,'queued','Check replacement capacity','[]',?,'codex','gpt-fixture',datetime(),datetime())`,
+      primaryHarness.staff('worker').id, primaryHarness.accounts().find(a => a.name === 'codex')!.id);
+    await serveOnce(1, async (output, _url, stop) => {
+      assert.match(output(), /"event":"unresolved".*"occupancy":"beautifulcode-S-\d+\.json"/);
+      assert.equal(primaryHarness.session(queued).status, 'queued', 'the replacement first tick honored the unresolved slot');
+      assert.equal(primaryHarness.session(queued).turns, 0);
+      assert.equal(childStarts(context.id).length, 0, 'the queued primary worker never started');
+      assert.equal(childStarts('beautifulcode').length, previousChildren + 1, 'the pilot never replayed');
+      assert.equal(readFileSync(occupancyFile, 'utf8'), retained, 'the replacement still owns the exact unresolved record');
+      console.log(JSON.stringify({ replacement: context.id, maxConcurrent: 1, primarySession: queued,
+        primaryStatus: primaryHarness.session(queued).status, primaryStarts: 0, pilotStarts: 1, occupancy: JSON.parse(retained) }));
+      await stop();
+    }, shutdownEnv);
+    await serveOnce(2, async (output, _url, stop) => {
+      await until(() => primaryHarness.session(queued).turns === 1, output);
+      assert.equal(childStarts(context.id).length, 1, 'the same queued primary work runs with a spare slot');
+      assert.equal(childStarts('beautifulcode').length, previousChildren + 1);
+      assert.equal(readFileSync(occupancyFile, 'utf8'), retained);
+      console.log(JSON.stringify({ replacement: context.id, maxConcurrent: 2, primarySession: queued,
+        primaryTurns: 1, primaryStarts: 1, pilotStarts: 1, occupancy: JSON.parse(retained) }));
+      await stop();
+    }, shutdownEnv);
+    pass('real Serve interrupts and drains its active pilot on shutdown, and the replacement reserves the unresolved slot before its first primary tick');
+  } finally { shutdownPrimary.h.db.raw.close(); }
 } finally {
-  for (const close of [() => companies.close(), () => hc.h.db.raw.close(), () => bc.h.db.raw.close(), () => rmSync(root, { recursive: true, force: true })])
+  for (const close of [() => companies.close(), () => hc.h.db.raw.close(), () => { if (bc.h.db.raw.isOpen) bc.h.db.raw.close(); },
+    () => servePrimary?.db.raw.close(), () => rmSync(root, { recursive: true, force: true, maxRetries: 3 })])
     try { close(); } catch (error) { console.error(`cleanup: ${(error as Error).message}`); }
 }
