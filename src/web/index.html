@@ -2336,7 +2336,7 @@ async function viewStaff(handle, tab) {
       const s = d.sessions[i] = fresh, sw = s.switching || {};
       progress.update(s.progress);
       info.replaceChildren(spendChip(s.spend, 'session'), ' A session is the agent\'s private working context; nobody else reads it. ',
-        `Runs in ${s.runtime === 'codex' ? 'Codex' : 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.selection ? `Selected at creation: ${s.selection.model ?? 'the provider default'} on ${s.selection.account}. ${s.selection.reason}. ` : '', ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
+        `Runs in ${({ codex: 'Codex', gemini: 'Gemini' })[s.runtime] || 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.selection ? `Selected at creation: ${s.selection.model ?? 'the provider default'} on ${s.selection.account}. ${s.selection.reason}. ` : '', ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
         s.record_bytes ? `Record ${mb(s.record_bytes)}. ` : '', sw.from ? `Took over from ${sw.from}. ` : '', sw.to ? `Handed over to ${sw.to}. ` : '',
         sw.pending ? el('b', {}, `Switches to ${sw.pending.model || (sw.pending.model === null ? 'the default model' : s.model || 'the same model')}${sw.pending.account ? ' on ' + sw.pending.account : ''} at its next turn. `) : '',
         sw.handover ? el('b', {}, 'Handover asked for: waiting for the agent\'s brief. ') : '',
@@ -2815,7 +2815,7 @@ async function viewKb(slug) {
   } else detail.append(el('div', { class: 'muted' }, 'Pick an article, search, or write a new one.'));
 }
 
-// T-311: an account's provider names its credential and catalogue; only Claude and Codex accounts run sessions.
+// T-311: an account's provider names its credential and catalogue; Gemini API-key accounts run no sessions.
 const providerLabel = provider => ({ codex: 'Codex', gemini: 'Gemini' })[provider] || 'Claude Code';
 const unavailableLabel = { quota: 'Quota', credits: 'Credit balance', tokens: 'Token usage' };
 /** Usage the credential cannot read: shown as unavailable with the reason, never as zero. */
@@ -2828,8 +2828,8 @@ const unavailableUsage = (list, compact) => (list || []).length ? (compact
 // roleSelection 'pair': blank is automatic selection per session; otherwise account and model are one explicit pair, used as chosen.
 async function runtimePicker(accountName, modelName, fallback, suitableModels = [], read = api, roleSelection = false) {
   // T-311: only accounts sessions can run on are offered (Gemini accounts list models and usage only).
-  const accounts = (await read('accounts')).accounts.filter(a => a.runnable !== false && a.provider !== 'gemini');
-  const runs = a => a ? (a.provider === 'codex' ? 'Codex' : 'Claude Code') : '';
+  const accounts = (await read('accounts')).accounts.filter(a => a.runnable !== false);
+  const runs = a => a ? ({ codex: 'Codex', gemini: 'Gemini' })[a.provider] || 'Claude Code' : '';
   const defaultAccountLabel = () => {
     if (roleSelection === 'pair') return 'Automatic: chosen when each session starts';
     if (roleSelection || suitableModels.length) return 'Automatic: selected at worker creation';
@@ -2952,7 +2952,7 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
       el('div', { class: 'sub' }, `${providerLabel(a.provider)}${a.runnable === false ? ' (models and usage only)' : ''} · ${a.usage ? (a.usage.ok ? [a.usage.plan, a.usage.identity].filter(Boolean).join(' · ') || 'signed in' : a.usage.error || 'unavailable') : 'not checked yet'}`),
       a.usage && a.usage.ok ? (a.usage.windows.length ? a.usage.windows.map(meter) : unavailableUsage(a.usage.unavailable, true)) : null)));
   const detail = el('div', { class: 'detail', style: 'padding:18px 24px;overflow:auto' });
-  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Accounts'), el('div', { class: 'meta' }, 'The sign-ins agent sessions run under. Each account belongs to Claude Code or Codex, which decides the runtime; several can be signed in at once. Pick account and model per role, per person, or per spawned worker. Gemini accounts show their models and usage only; no sessions run on them yet.')),
+  main.replaceChildren(el('div', { class: 'top' }, el('h1', {}, 'Accounts'), el('div', { class: 'meta' }, 'The sign-ins agent sessions run under. Each account belongs to Claude Code, Codex or Gemini (through the Antigravity CLI), which decides the runtime; several can be signed in at once. Pick account and model per role, per person, or per spawned worker. A Gemini API key shows its models only; Gemini sessions run on Antigravity sign-ins.')),
     el('div', { class: 'body flush configuration-detail' }, detail));
   shell.setConfigurationAccounts(listEl);
   if (!name) {
@@ -2980,12 +2980,13 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
     if (!current()) return;
     detail.append(history);
     if (a.kind !== 'api_key_env') detail.append(el('h2', {}, u && u.ok ? 'To sign in as someone else' : 'Sign in'), el('div', { class: 'card' },
-      el('p', { class: 'muted', style: 'margin-top:0' }, a.kind === 'config_dir' ? `This account keeps its own sign-in in ${a.value}, apart from every other account. Run this once in a terminal${a.provider === 'claude' ? ', then type /login' : ''}; the harness never sees the password.` : `This account uses whatever ${a.provider === 'codex' ? 'Codex' : 'Claude Code'} is signed in to on this machine.${a.provider === 'claude' ? ' Run it and type /login to change that.' : ''}`),
+      el('p', { class: 'muted', style: 'margin-top:0' }, a.kind === 'config_dir' ? `This account keeps its own sign-in in ${a.value}, apart from every other account. Run this once in a terminal${a.provider === 'claude' ? ', then type /login' : ''}; the harness never sees the password.` : `This account uses whatever ${a.provider === 'gemini' ? 'the Antigravity CLI (agy)' : providerLabel(a.provider)} is signed in to on this machine.${a.provider === 'claude' ? ' Run it and type /login to change that.' : ''}`),
       el('code', { class: 'cmd' }, a.sign_in)));
   }
   const nameIn = el('input', { value: a.name, disabled: !isNew, placeholder: 'e.g. team-b' }), value = el('input', { value: a.kind === 'default' ? '' : a.value }), note = el('input', { value: a.note });
-  const provider = el('select', { disabled: !isNew && a.provider === 'gemini' }, [['claude', 'Claude Code (Anthropic)'], ['codex', 'Codex (OpenAI)'], ['gemini', 'Gemini (Google): models and usage only']].filter(([k]) => isNew || (a.provider === 'gemini') === (k === 'gemini')).map(([k, label]) => el('option', { value: k, selected: a.provider === k }, label)));
-  const kind = el('select', {}, [['config_dir', 'Its own sign-in, kept in a separate profile'], ['default', 'The sign-in this machine already has'], ['api_key_env', 'An API key held in an environment variable (Claude or Gemini)']].map(([k, label]) => el('option', { value: k, selected: a.kind === k }, label)));
+  // An account never changes provider (its sessions, roles and history would silently move vendor); register another instead.
+  const provider = el('select', { disabled: !isNew }, [['claude', 'Claude Code (Anthropic)'], ['codex', 'Codex (OpenAI)'], ['gemini', 'Gemini (Google, through the Antigravity CLI)']].filter(([k]) => isNew || a.provider === k).map(([k, label]) => el('option', { value: k, selected: a.provider === k }, label)));
+  const kind = el('select', {}, [['config_dir', 'Its own sign-in, kept in a separate profile'], ['default', 'The sign-in this machine already has'], ['api_key_env', 'An API key held in an environment variable (Claude; for Gemini, models and usage only)']].map(([k, label]) => el('option', { value: k, selected: a.kind === k }, label)));
   const defaultModels = el('datalist', { id: 'account-default-models' });
   const defaultModel = el('input', { value: a.default_model || '', list: defaultModels.id, 'aria-label': 'Default model', placeholder: 'Provider default' });
   const updateModels = () => {
@@ -2993,21 +2994,22 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
       ? a.usage.models : accounts.filter(account => account.provider === provider.value).flatMap(account => account.usage?.models ?? []);
     defaultModels.replaceChildren(...[...new Set(source.map(model => model.id))].map(id => el('option', { value: id })));
   };
-  // A Gemini account is an API key variable with no default model: nothing runs on it.
+  // A Gemini API key lists models and usage only, so it has no default model.
   const syncProvider = () => {
-    const gemini = provider.value === 'gemini';
-    for (const option of kind.options) option.disabled = gemini && option.value !== 'api_key_env';
-    if (gemini) kind.value = 'api_key_env';
-    defaultModelField.style.display = gemini ? 'none' : '';
+    defaultModelField.style.display = provider.value === 'gemini' && kind.value !== 'default' ? 'none' : '';
     showHint();
   };
+  kind.addEventListener('change', () => syncProvider());
   provider.addEventListener('change', () => { defaultModel.value = ''; updateModels(); syncProvider(); });
   updateModels();
   const hint = el('div', { class: 'muted', style: 'margin-top:4px' }), valueField = field('Value', value);
   const showHint = () => {
     valueField.style.display = kind.value === 'default' ? 'none' : '';
     valueField.firstChild.textContent = kind.value === 'api_key_env' ? 'Environment variable name' : 'Profile directory (leave empty and one is created)';
-    hint.textContent = provider.value === 'gemini' ? 'The NAME of a variable, set where the host runs, holding a Gemini API key from Google AI Studio. The key itself is never stored here. The harness reads only the model list with it.' : { default: 'Nothing else to set.', config_dir: 'After saving you get the one command to sign this profile in. That is how several Anthropic or OpenAI accounts stay signed in side by side.', api_key_env: 'The NAME of a variable set where the host runs. The key itself is never stored here.' }[kind.value];
+    hint.textContent = provider.value === 'gemini' ? {
+      api_key_env: 'The NAME of a variable, set where the host runs, holding a Gemini API key from Google AI Studio. The key itself is never stored here. It lists models only; no agent runs on an API key. To run agents, use an Antigravity sign-in instead.',
+      config_dir: 'A separate Antigravity CLI (agy) profile, signed in on its own. For now it lists models and usage only: agents run on this machine\'s own agy sign-in until separate sign-ins are shown to stay apart.',
+      default: 'Agents run through the Antigravity CLI (agy) with the sign-in this machine already has. Register it only if every Gemini session may use that sign-in.' }[kind.value] : { default: 'Nothing else to set.', config_dir: 'After saving you get the one command to sign this profile in. That is how several Anthropic or OpenAI accounts stay signed in side by side.', api_key_env: 'The NAME of a variable set where the host runs. The key itself is never stored here.' }[kind.value];
   };
   const defaultModelField = field('Default model', defaultModel);
   kind.addEventListener('change', showHint); syncProvider();
@@ -3425,7 +3427,7 @@ async function viewRoles(slug, sub) {
   let networkLoaded = f.network.value;   // the stored value as far as this editor knows; moves on each successful save
   let migrationLoaded = isNew ? 'off' : p.exhaustion_migration === undefined ? null : f.migration.value;   // null: the read did not include it, so never send it
   if (rt) f.kind.disabled = true;
-  const runtime = ordinaryRuntime ? roleRuntimeEditor(p, ordinaryRuntime[0].accounts.filter(a => a.runnable !== false && a.provider !== 'gemini'), ordinaryRuntime[1].recentPairs) : null;
+  const runtime = ordinaryRuntime ? roleRuntimeEditor(p, ordinaryRuntime[0].accounts.filter(a => a.runnable !== false), ordinaryRuntime[1].recentPairs) : null;
   const runtimeElement = rt ? el('div', {}, el('div', { class: 'grid2' }, field('Account', rt.account), field('Model', rt.model)), rt.says) : runtime.element;
   const roleAct = (label, run) => {
     const action = act(label, run, 'primary', () => !rt || rt.valid !== false);

@@ -95,8 +95,10 @@ export class CompanyApplication {
     if (!session.account_id || !session.model || !session.runtime) throw Error('pinned account/model/runtime required');
     const account = h.account(session.account_id);
     if (account.provider !== session.runtime || !modelFits(account.provider, session.model)) throw Error('pinned runtime mismatch');
+    const runtime = session.runtime;
+    if (runtime === 'gemini') throw Error('coordinated provider contract has no Gemini runtime');   // coordinated homes stay fenced
     return Object.freeze({ company, home: h.context.home, session: session.id, turn: session.turns,
-      account: account.id, model: session.model, runtime: session.runtime, request: `S-${session.id}:turn-${session.turns}` });
+      account: account.id, model: session.model, runtime, request: `S-${session.id}:turn-${session.turns}` });
   }
 
   tick(): Promise<TickReport> {

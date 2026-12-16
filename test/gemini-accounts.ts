@@ -1,4 +1,4 @@
-// T-311: Gemini accounts list models and usage only (design agreed with Riley in C-868). Disposable fixtures; no network:
+// T-311: Gemini API-key accounts list models and usage only (design agreed with Riley in C-868). Disposable fixtures; no network:
 // fetch is replaced by a stub that serves the documented models.list shape.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -61,12 +61,11 @@ try {
   assert.equal(h.accounts().some(a => a.provider === 'gemini'), false, 'no Gemini account is seeded');
   const a = define({ name: 'gemini-a', provider: 'gemini', value: 'GEMINI_KEY_TEAM_A' });
   assert.equal(a.provider, 'gemini'); assert.equal(a.kind, 'api_key_env', 'kind defaults to api_key_env'); assert.equal(a.runnable, false);
-  assert.match(a.no_runtime_reason, /no Gemini agent runtime/);
+  assert.match(a.no_runtime_reason, /list models and usage only/);
   assert.ok(!JSON.stringify(a).includes(KEY_A), 'the key itself is never returned');
   const b = define({ name: 'gemini-b', provider: 'gemini', kind: 'api_key_env', value: 'GEMINI_KEY_TEAM_B' });
   define({ name: 'gemini-missing', provider: 'gemini', value: 'GEMINI_KEY_MISSING' });
-  assert.throws(() => h.defineAccount({ name: 'gemini-x', provider: 'gemini', kind: 'default' }), /api_key_env/);
-  assert.throws(() => h.defineAccount({ name: 'gemini-x', provider: 'gemini', kind: 'config_dir' }), /api_key_env/);
+  assert.throws(() => h.defineAccount({ name: 'gemini-a', kind: 'default' }), /lists models only; register a new account/, 'an API-key account cannot start running agents');
   assert.throws(() => h.defineAccount({ name: 'gemini-x', provider: 'gemini', value: KEY_A.replace(/-/g, ' ') }), /NAME of an environment variable/);
   assert.throws(() => h.defineAccount({ name: 'gemini-x', provider: 'gemini', value: 'GEMINI_KEY_TEAM_A', default_model: 'gemini-3-pro' }), /no default model/);
   assert.throws(() => h.defineAccount({ name: 'gemini-a', provider: 'claude' }), /register a new account/, 'a Gemini account cannot become runnable');
@@ -139,7 +138,7 @@ try {
   h.hire({ handle: 'agent-one', kind: 'agent', position: 'worker' });
   assert.throws(() => h.setStaff('agent-one', { account: 'gemini-a' }), /cannot run agent sessions/, 'staff default');
   assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', account: 'gemini-a' }), /cannot run agent sessions/, 'spawn account');
-  assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model: 'gemini-3-pro' }), /Gemini model/, 'spawn model');
+  assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Work', model: 'gemini-3-pro' }), /listed only by gemini-a, which cannot run agent sessions/, 'spawn model');
   // a live session: switch and handover targets
   const claudeUsage = { ok: true, checked_at: new Date().toISOString(), models: [{ id: 'claude-opus-5-5', default: true }], default_model: 'claude-opus-5-5',
     windows: [{ label: 'Weekly', key: 'claude:seven_day', used_pct: 10, duration_ms: 7 * 86400_000, resets_at: new Date(Date.now() + 3 * 86400_000).toISOString() }] };
@@ -148,14 +147,14 @@ try {
   const sid = Number(spawned.session.slice(2));
   assert.equal(h.session(sid).runtime, 'claude', 'normal selection still works beside Gemini accounts');
   const selected = JSON.parse(h.db.get<{ payload: string }>(`SELECT payload FROM events WHERE type='session.selected' AND entity_id=? ORDER BY id DESC LIMIT 1`, sid)!.payload);
-  for (const name of ['gemini-a', 'gemini-b']) assert.ok(selected.excluded.some((x: any) => x.account === name && /no Gemini agent runtime/.test(x.reason)), `${name} shown as excluded once`);
+  for (const name of ['gemini-a', 'gemini-b']) assert.ok(selected.excluded.some((x: any) => x.account === name && /list models and usage only/.test(x.reason)), `${name} shown as excluded once`);
   assert.equal(selected.excluded.filter((x: any) => x.account === 'gemini-a').length, 1);
   assert.throws(() => h.requestSwitch(boss, `S-${sid}`, { account: 'gemini-a' }), /cannot run agent sessions/, 'switch account');
-  assert.throws(() => h.requestSwitch(boss, `S-${sid}`, { model: 'gemini-3-pro' }), /Gemini model/, 'switch model');
+  assert.throws(() => h.requestSwitch(boss, `S-${sid}`, { model: 'gemini-3-pro' }), /listed only by gemini-a, which cannot run agent sessions/, 'switch model');
   assert.throws(() => h.requestHandover(boss, `S-${sid}`, { account: 'gemini-b', model: 'gemini-3-flash-lite' }), /cannot run agent sessions/, 'handover target');
   // tool surface
   assert.throws(() => callTool({ h, staffId: boss }, 'position_define', { slug: 'worker', account: 'gemini-a' }), /cannot run agent sessions/, 'tool surface');
-  assert.throws(() => callTool({ h, staffId: boss }, 'staff_set', { handle: 'agent-one', model: 'gemini-3-flash' }), /Gemini model/, 'staff model');
+  assert.throws(() => callTool({ h, staffId: boss }, 'staff_set', { handle: 'agent-one', model: 'gemini-3-flash' }), /listed only by gemini-a, which cannot run agent sessions/, 'staff model');
   console.log('PASS explicit choices: role account/pairs, staff, spawn, switch and handover refuse Gemini; selection lists it as excluded');
 
   // ── Gemini key variables never reach worker processes (review round 1) ──
@@ -294,7 +293,7 @@ try {
   assert.equal(h.defaultAccount(), null, 'a Gemini HARNESS_ACCOUNT is never the default');
   assert.match(h.disabledDefaultAccountWarning()!, /cannot run sessions/);
   assert.throws(() => h.spawnWorker({ by: boss, position: 'worker', brief: 'Work' }),
-    (e: Error) => e instanceof RoleAccountUnavailableError && /gemini-a.*no Gemini agent runtime/.test(e.message));
+    (e: Error) => e instanceof RoleAccountUnavailableError && /gemini-a.*list models and usage only/.test(e.message));
   const direct = selectWorker([{ account_id: a.id, model: null }, 'gemini-3-pro'], [h.account('gemini-a')], new Map());
   assert.equal(direct.choice, undefined); assert.equal(direct.excluded.length, 1);
   delete process.env.HARNESS_ACCOUNT;

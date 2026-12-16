@@ -131,7 +131,7 @@ export const madeCall = (r: WarmthRow) => r.last_call_at != null
   || (r.started_at == null && [r.tokens_in, r.tokens_out, r.cache_read, r.cache_write].some(v => (v ?? 0) > 0));
 export type Warmth = {
   state: 'warm' | 'cold' | 'likely_warm' | 'unknown';
-  runtime: 'claude' | 'codex';
+  runtime: 'claude' | 'codex' | 'gemini';
   warm_until: string | null;        // Claude only
   remaining_s: number | null;       // Claude only, 0 when cold
   ttl: '5m' | '1h' | null;
@@ -152,9 +152,9 @@ export function estimateWarmth(allRows: WarmthRow[], accountKind: string | null,
   // Only turns that reached the provider count: a failed no-call turn neither refreshes nor creates a cache (review T-281 r1).
   const rows = allRows.filter(madeCall);
   const last = rows[0];
-  if (!last) return { state: 'unknown', runtime: allRows[0].runtime === 'codex' ? 'codex' : 'claude', warm_until: null, remaining_s: null, ttl: null, ttl_basis: null,
+  if (!last) return { state: 'unknown', runtime: allRows[0].runtime === 'codex' || allRows[0].runtime === 'gemini' ? allRows[0].runtime : 'claude', warm_until: null, remaining_s: null, ttl: null, ttl_basis: null,
     last_call_at: null, last_hit_ratio: null, context_tokens: null, note: 'No turn of this session is known to have reached the model.' };
-  const runtime = last.runtime === 'codex' ? 'codex' : 'claude';
+  const runtime = last.runtime === 'codex' || last.runtime === 'gemini' ? last.runtime : 'claude';
   const anchor = last.last_call_at ?? last.at;
   const total = (last.tokens_in ?? 0) + (last.cache_read ?? 0) + (last.cache_write ?? 0);
   const ratio = last.tokens_in != null && last.cache_read != null && last.cache_write != null && total > 0 ? last.cache_read / total : null;
@@ -166,6 +166,8 @@ export function estimateWarmth(allRows: WarmthRow[], accountKind: string | null,
       last_call_at: anchor, last_hit_ratio: ratio, context_tokens: ctx,
       note: 'Codex: retention is unpublished; "likely warm" is a guess for a few minutes after a turn that read cache.' };
   }
+  if (runtime === 'gemini') return { state: 'unknown', runtime, warm_until: null, remaining_s: null, ttl: null, ttl_basis: null, last_call_at: anchor, last_hit_ratio: ratio, context_tokens: ctx,
+    note: 'Gemini (Antigravity): cache retention is unpublished; no warmth is estimated.' };
   // The newest row that wrote with a known TTL decides; a mixed turn counts as 1h only if no 5m writes appeared (overage drops to 5m).
   const split = rows.find(r => (r.cache_write_5m ?? 0) + (r.cache_write_1h ?? 0) > 0);
   const ttl: '5m' | '1h' = split ? ((split.cache_write_5m ?? 0) > 0 ? '5m' : '1h') : accountKind === 'api_key_env' ? '5m' : '1h';

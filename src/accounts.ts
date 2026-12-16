@@ -3,7 +3,7 @@
 // Gemini accounts (T-311) have no runtime: their probe reads the model catalogue and says which usage is unavailable.
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { query } from '@anthropic-ai/claude-agent-sdk';
@@ -11,7 +11,7 @@ import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { now } from './db.ts';
 import type { Account, Harness } from './harness.ts';
 import { hasProviderEntry, isProviderHome, enterProviderProbe } from './provider-entry.ts';
-import { isRuntime, noRuntimeReason } from './providers.ts';
+import { isRunnable, isRuntime, noRuntimeReason } from './providers.ts';
 
 export type UsageWindow = { key?: string; duration_ms?: number; label: string; used_pct: number | null; resets_at: string | null };
 /** A usage figure the account's credential cannot read. Shown as unavailable with its reason, never as zero. */
@@ -22,9 +22,18 @@ export type AccountUsage = {
 };
 
 /** The environment a session of this account runs with. Secrets are read from the host's own environment, never stored. */
-export function accountEnv(a: Account | null | undefined): { env: Record<string, string | undefined>; error?: string } {
+export function accountEnv(a: Account | null | undefined, probe = false): { env: Record<string, string | undefined>; error?: string } {
   const env: Record<string, string | undefined> = { ...process.env };
-  if (a && !isRuntime(a.provider)) return { env, error: `account "${a.name}" cannot run agent sessions: ${noRuntimeReason(a.provider)}` };
+  // Reading a separate agy profile's models and usage is allowed before that profile may run agents.
+  const why = a && !(probe && a.provider === 'gemini' && a.kind !== 'api_key_env') ? noRuntimeReason(a) : null;
+  if (a && why) return { env, error: `account "${a.name}" cannot run agent sessions: ${why}` };
+  if (a?.provider === 'gemini') {
+    // agy signs in with its own Google login and keeps it under the user's home (.gemini). Keys in the host environment would
+    // switch it to another auth method, so none reach it.
+    for (const name of Object.keys(env)) if (/^(GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GENAI_USE_VERTEXAI|GOOGLE_CLOUD_PROJECT|GOOGLE_CLOUD_LOCATION)$/i.test(name)) delete env[name];
+    if (a.kind === 'config_dir') Object.assign(env, agyProfileEnv(a.value));
+    return { env };
+  }
   if (!a || a.kind === 'default') return { env };
   if (a.kind === 'config_dir') { env[a.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR'] = a.value; return { env }; }
   if (!process.env[a.value]) return { env, error: `account "${a.name}" expects the environment variable ${a.value}, which is not set where the host runs` };
@@ -37,12 +46,20 @@ export function accountEnv(a: Account | null | undefined): { env: Record<string,
  * them, so they are withheld from every worker process (Claude, Codex and their shells). Disabled accounts count too.
  */
 export function withheldKeyVariables(h: Harness): string[] {
-  return h.accounts().filter(a => !isRuntime(a.provider) && a.kind === 'api_key_env' && a.value).map(a => a.value);
+  return h.accounts().filter(a => !isRunnable(a) && a.kind === 'api_key_env' && a.value).map(a => a.value);
+}
+
+/**
+ * An isolated agy profile: agy keeps its sign-in, conversations and caches under the user's home (.gemini), and has no
+ * absolute data-directory flag, so the profile directory stands in as the home. A fresh one is signed out, never the default.
+ */
+export function agyProfileEnv(dir: string): Record<string, string> {
+  return { HOME: dir, USERPROFILE: dir, ...(process.platform === 'win32' ? { APPDATA: join(dir, 'AppData', 'Roaming'), LOCALAPPDATA: join(dir, 'AppData', 'Local') } : {}) };
 }
 
 /** The account's environment for a worker or provider child process, minus withheld key variables (see also home-bootstrap workerEnv). */
-export function accountProcessEnv(h: Harness, a: Account | null | undefined): { env: NodeJS.ProcessEnv; error?: string } {
-  const { env, error } = accountEnv(a);
+export function accountProcessEnv(h: Harness, a: Account | null | undefined, probe = false): { env: NodeJS.ProcessEnv; error?: string } {
+  const { env, error } = accountEnv(a, probe);
   // Windows variable names are case-insensitive; the copied object is not.
   const fold = (name: string) => process.platform === 'win32' ? name.toUpperCase() : name;
   const withheld = new Set(withheldKeyVariables(h).map(fold));
@@ -63,6 +80,127 @@ export function codexCommand(): { cmd: string; pre: string[] } {
   const exe = process.platform === 'win32' ? found.find(f => /\.exe$/i.test(f)) : found[0];
   if (exe) return codexBin = { cmd: exe, pre: [] };
   throw new Error('The Codex CLI was not found on PATH. Install it or set HARNESS_CODEX_BIN.');
+}
+
+let agyBin: { cmd: string; pre: string[] } | undefined;
+/** The Antigravity CLI: HARNESS_AGY_BIN, else agy on PATH, else where its installers put it (a host started before the install has a stale PATH). */
+export function agyCommand(): { cmd: string; pre: string[] } {
+  if (agyBin) return agyBin;
+  const custom = process.env.HARNESS_AGY_BIN;
+  if (custom) return agyBin = /\.[cm]?js$/.test(custom) ? { cmd: process.execPath, pre: [custom] } : { cmd: custom, pre: [] };
+  const win = process.platform === 'win32';
+  const found = (spawnSync(win ? 'where' : 'which', ['agy'], { encoding: 'utf8' }).stdout ?? '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const onPath = win ? found.find(f => /\.exe$/i.test(f)) : found[0];
+  if (onPath) return agyBin = { cmd: onPath, pre: [] };
+  const local = process.env.LOCALAPPDATA;
+  if (win && local) {
+    const packages = join(local, 'Microsoft', 'WinGet', 'Packages');
+    const winget = existsSync(packages) ? readdirSync(packages).filter(d => /^Google\.AntigravityCLI_/i.test(d)).map(d => join(packages, d, 'agy.exe')).find(f => existsSync(f)) : undefined;
+    const script = join(local, 'agy', 'bin', 'agy.exe');
+    const exe = winget ?? (existsSync(script) ? script : undefined);
+    if (exe) return agyBin = { cmd: exe, pre: [] };
+  }
+  throw new Error('The Antigravity CLI (agy) was not found. Install it (winget install Google.AntigravityCLI) or set HARNESS_AGY_BIN.');
+}
+
+const AGY_PROBE_TIMEOUT_MS = 60_000;
+const AGY_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Run one agy subcommand for an account; stdout, or a short error (agy prints sign-in problems on stderr). */
+function runAgy(h: Harness, a: Account, args: string[]): Promise<{ out: string; error?: string }> {
+  const { env, error } = accountProcessEnv(h, a, true);
+  if (error) return Promise.resolve({ out: '', error });
+  let bin: { cmd: string; pre: string[] };
+  try { bin = agyCommand(); } catch (e) { return Promise.resolve({ out: '', error: (e as Error).message }); }
+  return new Promise(resolve => {
+    const child = spawn(bin.cmd, [...bin.pre, ...args], { env: h.context.childEnv(env), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let out = '', err = '';
+    child.stdout.on('data', d => { out += d; }); child.stderr.on('data', d => { err += d; });
+    const timer = setTimeout(() => { child.kill(); }, AGY_PROBE_TIMEOUT_MS);
+    child.on('error', e => { clearTimeout(timer); resolve({ out, error: `agy could not start: ${e.message}` }); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      const said = (err.trim() || out.trim()).split(/\r?\n/).map(l => l.replace(/^Error:\s*/i, '').trim()).filter(l => l && !/^Fetching/i.test(l)).pop() ?? '';
+      resolve(code === 0 ? { out } : { out, error: /sign in/i.test(said) ? 'Not signed in' : (said || `agy ${args[0]} exited with ${code ?? 'a signal'}`).slice(0, 300) });
+    });
+  });
+}
+
+/**
+ * `agy models` lists one line per model and thinking level: "<id>\t<name>", the level as an ID suffix (gemini-4-neon-high).
+ * The catalogue keeps each listed ID as agy reports it (the exact ID a session selects), and groups the levels of one base
+ * model so effort can be offered only where that account and model support it.
+ */
+export function parseAgyModels(text: string): AccountUsage['models'] {
+  const rows = text.split(/\r?\n/).map(l => l.split('\t')).filter(c => c.length >= 2 && /^[A-Za-z0-9][\w.:/-]*$/.test(c[0].trim())).map(c => ({ id: c[0].trim(), name: c[1].trim() }));
+  const base = (id: string) => { const m = id.match(new RegExp(`^(.*)-(${AGY_EFFORTS.join('|')})$`)); return m ? { base: m[1], effort: m[2] } : { base: id, effort: null }; };
+  const seen = new Set<string>(), models: AccountUsage['models'] = [];
+  for (const r of rows) {
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
+    models.push({ id: r.id, ...(r.name ? { name: r.name } : {}) });
+  }
+  // Base IDs (no level) are what a session selects with a separate thinking level; list them with the levels agy offered.
+  const levels = new Map<string, { name: string; efforts: string[] }>();
+  for (const r of rows) {
+    const b = base(r.id);
+    if (!b.effort) continue;
+    const entry = levels.get(b.base) ?? { name: r.name.replace(/\s*\([^)]*\)\s*$/, ''), efforts: [] };
+    if (!entry.efforts.includes(b.effort)) entry.efforts.push(b.effort);
+    levels.set(b.base, entry);
+  }
+  for (const [id, e] of levels) if (!seen.has(id)) {
+    seen.add(id);
+    models.push({ id, ...(e.name ? { name: e.name } : {}), effort_levels: AGY_EFFORTS.filter(x => e.efforts.includes(x)) });
+  }
+  return models;
+}
+
+/**
+ * `agy usage --json`: quota groups of models, each with weekly and 5-hour buckets as remaining fractions. A fraction outside
+ * [0,1] or not a number is unknown, never zero used; a bucket with no reset time keeps it unknown. The window is part of the
+ * key so one bucket ID can never stand for two windows.
+ */
+export function parseAgyUsage(text: string): { windows: UsageWindow[]; groups: { key: string; name: string; models: string[] }[]; error?: string } {
+  let body: any; try { body = JSON.parse(text); } catch { return { windows: [], groups: [], error: 'agy usage returned unreadable JSON' }; }
+  const groups = body?.command?.data?.groups;
+  if (!Array.isArray(groups)) return { windows: [], groups: [], error: 'agy usage reported no quota groups' };
+  const durations: Record<string, number> = { weekly: 7 * 24 * 3_600_000, '5h': 5 * 3_600_000 };
+  const windows: UsageWindow[] = [], out: { key: string; name: string; models: string[] }[] = [];
+  for (const g of groups) {
+    const name = typeof g?.name === 'string' ? g.name : 'Unnamed group';
+    // "Models within this group: A, B" names the display names the group's quota covers.
+    const listed = typeof g?.description === 'string' ? g.description.replace(/^.*?:\s*/, '').split(',').map((s: string) => s.trim()).filter(Boolean) : [];
+    for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
+      const window = typeof b?.window === 'string' ? b.window : 'unknown';
+      const key = `gemini:${typeof b?.id === 'string' ? b.id : name}:${window}`;
+      const f = b?.remaining_fraction;
+      const used = typeof f === 'number' && Number.isFinite(f) && f >= 0 && f <= 1 ? Math.round((1 - f) * 1000) / 10 : null;
+      const reset = typeof b?.reset_time === 'string' && Number.isFinite(Date.parse(b.reset_time)) ? new Date(b.reset_time).toISOString() : null;
+      windows.push({ key, label: `${name}: ${typeof b?.name === 'string' ? b.name.replace(/\s*Remaining$/i, '') : window}`, used_pct: used, resets_at: reset, ...(durations[window] ? { duration_ms: durations[window] } : {}) });
+      out.push({ key, name, models: listed });
+    }
+  }
+  return { windows, groups: out };
+}
+
+/** An agy sign-in: its model catalogue (agy models) and quota (agy usage --json). Token use per turn is recorded by sessions. */
+export async function probeAgy(h: Harness, a: Account): Promise<AccountUsage> {
+  const fail = (error: string): AccountUsage => ({ ok: false, checked_at: now(), windows: [], models: [], error });
+  const [models, usage] = await Promise.all([runAgy(h, a, ['models']), runAgy(h, a, ['usage', '--json'])]);
+  if (models.error) return fail(models.error);
+  const list = parseAgyModels(models.out);
+  if (!list.length) return fail('agy reported no models');
+  const quota = usage.error ? { windows: [], groups: [], error: usage.error } : parseAgyUsage(usage.out);
+  let plan: string | undefined;
+  try { plan = JSON.parse(usage.out)?.command?.data?.tier?.name; } catch { /* no tier */ }
+  return { ok: true, checked_at: now(), ...(plan ? { plan } : {}), windows: quota.windows, models: list,
+    unavailable: [
+      ...(quota.error ? [{ field: 'quota' as const, reason: `agy usage failed: ${quota.error}` }] : []),
+      { field: 'credits', reason: 'Antigravity reports quota as fractions of plan limits; it reports no credit balance or spend.' },
+    ],
+    ...(quota.groups.length ? { quota_groups: quota.groups } : {}),
+    note: 'Quota from agy usage; per-turn tokens are recorded with each session.' } as AccountUsage;
 }
 
 /** A Codex app-server process spoken to over JSON-RPC on stdio. */
@@ -191,7 +329,7 @@ export const GEMINI_PROBE_TIMEOUT_MS = 30_000, GEMINI_MAX_PAGES = 20;
 export const GEMINI_UNAVAILABLE: UnavailableUsage[] = [
   { field: 'quota', reason: 'The Gemini API reports no rate-limit usage or remaining quota to an API key. Limits apply per Google Cloud project; see Google AI Studio.' },
   { field: 'credits', reason: 'Prepaid credit balance and spend are shown only in Google AI Studio and Cloud Billing; no API-key endpoint reports them.' },
-  { field: 'tokens', reason: 'No harness sessions run on Gemini, so the ledger records no Gemini tokens.' },
+  { field: 'tokens', reason: 'No harness sessions run on a Gemini API key, so the ledger records no tokens for it.' },
 ];
 type GeminiModel = { name?: unknown; displayName?: unknown; supportedGenerationMethods?: unknown };
 
@@ -237,7 +375,7 @@ export async function probeGemini(a: Account): Promise<AccountUsage> {
     return fail(sanitized(err.name === 'TimeoutError' || err.name === 'AbortError' ? `Gemini model list timed out after ${GEMINI_PROBE_TIMEOUT_MS / 1000}s` : `Gemini API unreachable: ${err.message}`, key));
   }
   return { ok: true, checked_at: now(), plan: 'Gemini API key', windows: [], unavailable: GEMINI_UNAVAILABLE, models,
-    note: 'Model list only. Quota, credit balance and token usage are unavailable for Gemini API keys; no agent sessions run on Gemini.' };
+    note: 'Model list only. Quota, credit balance and token usage are unavailable for Gemini API keys; agent sessions run on agy sign-ins, not API keys.' };
 }
 
 const refreshers = new WeakMap<Harness, Map<number, Promise<AccountUsage>>>();
@@ -250,10 +388,11 @@ export function refreshAccount(h: Harness, a: Account): Promise<AccountUsage> {
   let p = pending.get(a.id);
   if (!p) {
     const provider = a.provider;
-    p = (!isRuntime(provider)
+    p = (provider === 'gemini'
       // A coordinated home has no direct provider calls and its contract carries no Gemini probe (no fallback).
-      ? hasProviderEntry(h) ? Promise.resolve<AccountUsage>({ ok: false, checked_at: now(), windows: [], models: [], error: 'Coordinated provider has no Gemini catalogue probe' })
-        : provider === 'gemini' ? probeGemini(a) : Promise.resolve<AccountUsage>({ ok: false, checked_at: now(), windows: [], models: [], error: `No probe for provider ${provider}` })
+      ? hasProviderEntry(h) ? Promise.resolve<AccountUsage>({ ok: false, checked_at: now(), windows: [], models: [], error: 'Coordinated provider has no Gemini probe' })
+        : a.kind === 'api_key_env' ? probeGemini(a) : probeAgy(h, a)
+      : !isRuntime(provider) ? Promise.resolve<AccountUsage>({ ok: false, checked_at: now(), windows: [], models: [], error: `No probe for provider ${provider}` })
       : hasProviderEntry(h) ? enterProviderProbe(h, a.id, provider).then(result => result.kind === 'completed'
       ? result.value : { ok: false, checked_at: now(), windows: [], models: [], error: `Coordinated probe ${result.kind}: ${result.reason}` })
       : provider === 'codex' ? probeCodex(h, a) : probeClaude(h, a))

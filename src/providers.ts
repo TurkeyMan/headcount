@@ -1,35 +1,47 @@
-// T-311: which account providers exist and which of them can run agent sessions.
-// An account's provider names its credential and model catalogue. Runtime eligibility is derived from it here, once,
-// so default/automatic selection and every explicit account write share the same rule.
+// Which account providers exist and which accounts can run agent sessions.
+// An account's provider names its credential and model catalogue; whether it can run sessions depends on the provider and how
+// the account signs in. The rule lives here, once, so default/automatic selection and every explicit account write share it.
 
 export const PROVIDERS = ['claude', 'codex', 'gemini'] as const;
 export type Provider = typeof PROVIDERS[number];
-/** Providers the host has an agent runtime for. Sessions only ever run on these. */
-export const RUNTIMES = ['claude', 'codex'] as const;
+/** Providers the host has an agent runtime for. Gemini runs through the Antigravity CLI's ACP server (agy acp). */
+export const RUNTIMES = ['claude', 'codex', 'gemini'] as const;
 export type Runtime = typeof RUNTIMES[number];
 
-export const isRuntime = (provider: string | null | undefined): provider is Runtime => provider === 'claude' || provider === 'codex';
+export const isRuntime = (provider: string | null | undefined): provider is Runtime => (RUNTIMES as readonly string[]).includes(provider ?? '');
 
 export const PROVIDER_LABEL: Record<Provider, string> = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini' };
 
-/** Why an account of this provider cannot run sessions, or null when it can. */
-export function noRuntimeReason(provider: string): string | null {
-  if (isRuntime(provider)) return null;
-  return provider === 'gemini'
-    ? 'Gemini accounts list models and usage only; the harness has no Gemini agent runtime yet'
-    : `the harness has no agent runtime for provider ${provider}`;
+type AccountLike = { provider: string; kind?: string | null };
+
+/** Why this account cannot run sessions, or null when it can. A Gemini API key lists models only; agy sign-ins run agents. */
+export function noRuntimeReason(account: AccountLike): string | null {
+  if (!isRuntime(account.provider)) return `the harness has no agent runtime for provider ${account.provider}`;
+  if (account.provider === 'gemini' && account.kind === 'api_key_env')
+    return 'Gemini API-key accounts list models and usage only; register an Antigravity CLI (agy) sign-in to run agents';
+  // Two different sign-ins have not yet been shown to stay apart, so only the machine's own agy sign-in runs.
+  if (account.provider === 'gemini' && account.kind === 'config_dir')
+    return "separate Antigravity profiles list models and usage only; they are not yet qualified to run agents. Use this machine's own agy sign-in";
+  return null;
 }
 
+/** Whether this account can run agent sessions. */
+export const isRunnable = (account: AccountLike) => noRuntimeReason(account) === null;
+
 const CLAUDE_NAMES = /^(claude|opus|sonnet|haiku|fable)/i;
-// Google's model families served by the Gemini API. Used only to keep these IDs out of Codex's naming fallback;
-// Gemini choices themselves are checked against the account's reported catalogue.
+// Google's model families. Used to keep these IDs out of Codex's naming fallback; a Gemini account's own catalogue decides
+// what it offers, which can include other vendors' models served through Antigravity.
 const GEMINI_NAMES = /^(models\/)?(gemini|gemma|learnlm)/i;
 
-/** Whether a model name could belong to a provider. Claude models are named claude-* etc.; Gemini-family IDs are Gemini's; anything else is taken to be Codex's. */
-export function modelFits(provider: string, model: string | null | undefined): boolean {
+/**
+ * Whether a model could belong to an account of this provider. A Gemini account is keyed on its exact reported catalogue
+ * when it has one (Antigravity also serves Claude models); otherwise, and for the other providers, the name decides:
+ * Claude models are named claude-* etc.; Gemini-family IDs are Gemini's; anything else is taken to be Codex's.
+ */
+export function modelFits(provider: string, model: string | null | undefined, catalogue?: readonly string[] | null): boolean {
   if (!model) return true;
+  if (provider === 'gemini') return catalogue?.length ? catalogue.includes(model) : GEMINI_NAMES.test(model);
   if (provider === 'claude') return CLAUDE_NAMES.test(model);
-  if (provider === 'gemini') return GEMINI_NAMES.test(model);
   return !CLAUDE_NAMES.test(model) && !GEMINI_NAMES.test(model);
 }
 

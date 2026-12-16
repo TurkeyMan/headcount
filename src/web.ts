@@ -29,7 +29,7 @@ import { hasProviderEntry } from './provider-entry.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
 import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
-import { isRuntime } from './providers.ts';
+import { isRunnable } from './providers.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
 
@@ -372,7 +372,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         runtime: (r => ({ model: r.model ?? '', account: (r.account ?? h.defaultAccount())?.name ?? '', provider: r.provider }))(h.runtimeFor(s)),
         asking: h.requests({ asker: s.id }),
         resolved: h.explainRuntime(s), fallback: h.explainRuntime({ ...s, account_id: null, model: null }),
-        by_account: Object.fromEntries(h.accounts().filter(a => isRuntime(a.provider)).map(a => [a.name, h.explainRuntime({ ...s, account_id: a.id, model: null })])),   // the model default if this account were picked   // what clearing this person's own choices would give
+        by_account: Object.fromEntries(h.accounts().filter(a => isRunnable(a)).map(a => [a.name, h.explainRuntime({ ...s, account_id: a.id, model: null })])),   // the model default if this account were picked   // what clearing this person's own choices would give
         active: (a => a ? { session: `S-${a.id}`, status: a.status, started: !!a.sdk_session_id, provider: a.runtime ?? 'claude', account: a.account_id ? h.account(a.account_id).name : null, model: a.model, effort: h.sessionEffort(a) } : null)(h.activeSession(s.id)),
         reports_to: h.managersOf(s).map(x => x.handle), reports: h.reportsOf(s).map(x => x.handle),
         context: { personal: h.ctxList('staff', s.id), positions: seats.map(p => ({ slug: p.slug, title: p.title, notes: h.ctxList('position', p.id) })) },
@@ -434,7 +434,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       reports_to: p.reports_to ? h.position(p.reports_to).slug : '', project: h.roleProject(p), account: p.account_id ? h.account(p.account_id).name : '', occupants: h.occupants(p.id).map(s => s.handle),
       past: h.db.get<{ n: number }>(`SELECT COUNT(DISTINCT staff_id) n FROM seats WHERE position_id=?`, p.id)!.n,
       context: h.ctxList('position', p.id), expertise: h.tagsOf('position', p.id), resolved: h.explainRuntime(undefined, p),
-      by_account: Object.fromEntries(h.accounts().filter(a => isRuntime(a.provider)).map(a => [a.name, h.explainRuntime(undefined, { ...p, account_id: a.id, model: null })])),
+      by_account: Object.fromEntries(h.accounts().filter(a => isRunnable(a)).map(a => [a.name, h.explainRuntime(undefined, { ...p, account_id: a.id, model: null })])),
     }))],
     // The same loopback trust as other Roles writes. Agent MCP tools do not expose this operation.
     ['POST /api/positions/:slug/workdirs', /^\/api\/positions\/([\w-]+)\/workdirs$/, (m, body) =>

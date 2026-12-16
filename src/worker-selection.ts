@@ -18,12 +18,26 @@ const inBucket = (model: string, bucket: string) => model.toLowerCase().split(/[
 const object = (s: string | null): any => { try { const o = JSON.parse(s ?? 'null'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
 
 /**
+ * Whether an Antigravity quota window covers a model: true or false only when the reading's group names the model's display
+ * name (agy lists "Models within this group: …"); null when that mapping cannot be verified (no model, unknown group or name).
+ * An unverified group stays visible but never excludes a candidate or counts as its quota.
+ */
+export function agyWindowCovers(u: any, key: unknown, model: string | null): boolean | null {
+  const group = (Array.isArray(u?.quota_groups) ? u.quota_groups : []).find((g: any) => g?.key === key);
+  const named = model === null ? undefined : (Array.isArray(u?.models) ? u.models : []).find((m: any) => m?.id === model)?.name;
+  if (!group || !Array.isArray(group.models) || !group.models.length || typeof named !== 'string') return null;
+  return group.models.includes(named.replace(/\s*\([^)]*\)\s*$/, ''));
+}
+
+/**
  * The first window at 100% that applies to this model on this account. A Claude model bucket guards only its own models; with
- * the provider default it may apply, so it still guards. Given `unresetAt`, only a window whose reset has not passed by then.
+ * the provider default it may apply, so it still guards. An Antigravity group guards only models it is verified to cover.
+ * Given `unresetAt`, only a window whose reset has not passed by then.
  */
 export function exhaustedWindow(account: Account, model: string | null, unresetAt?: number): { key?: string; resets_at?: string | null } | undefined {
   const u = object(account.usage_json), windows: any[] = Array.isArray(u.windows) ? u.windows : [];
   return windows.find(w => typeof w?.used_pct === 'number' && Number.isFinite(w.used_pct) && w.used_pct >= 100
+    && (account.provider !== 'gemini' || agyWindowCovers(u, w.key, model) === true)
     && (bucketOf(account.provider, w.key) === null || model === null || inBucket(model, bucketOf(account.provider, w.key)!))
     && (unresetAt === undefined || w.resets_at == null || Date.parse(w.resets_at) > unresetAt));
 }
@@ -50,11 +64,16 @@ export function selectWorker(models: (string | { account_id: number; model: stri
   for (const account of accounts) for (const [order, entry] of models.entries()) {
     if (typeof entry !== 'string' && entry.account_id !== account.id) continue;
     const model = typeof entry === 'string' ? entry : entry.model;
-    // T-311: an account no runtime can run (Gemini: catalogue and usage only) is never a candidate. Said once per account.
-    const why = noRuntimeReason(account.provider);
+    // An account no runtime can run (a Gemini API key: catalogue and usage only) is never a candidate. Said once per account.
+    const why = noRuntimeReason(account);
     if (why) { if (!noRuntime.has(account.id)) excluded.push({ account: account.name, model: null, reason: why }); noRuntime.add(account.id); continue; }
-    if (model !== null && !modelFits(account.provider, model)) continue;
     const u = object(account.usage_json), windows: any[] = Array.isArray(u.windows) ? u.windows : [];
+    // A Gemini (agy) account is keyed on its exact catalogue, which can include other vendors' IDs.
+    const catalogue = account.provider === 'gemini' && u.ok === true && Array.isArray(u.models) ? u.models.map((m: any) => m?.id) : null;
+    if (model !== null && !modelFits(account.provider, model, catalogue)) continue;
+    // A model named without an account reaches agy only if it is a Gemini model: a role asking for a Claude or GPT
+    // model by name means that vendor's own runtime. An explicit account+model pair uses the whole catalogue.
+    if (typeof entry === 'string' && account.provider === 'gemini' && !modelFits('gemini', entry)) continue;
     const reject = (reason: string) => excluded.push({ account: account.name, model, reason });
     if (account.disabled_at) { reject('account disabled' + (account.disabled_reason ? `: ${account.disabled_reason}` : '')); continue; }
     if (Date.parse(u.paused_until) > at) { reject('account held until ' + u.paused_until); continue; }
@@ -108,6 +127,10 @@ export function selectWorker(models: (string | { account_id: number; model: stri
           applicable.push({ ...w, duration_ms: WEEK_MS });
         } else { known = false; note = `model-scoped quota ${w.key} has no identifiable weekly cycle`; }
       }
+    } else if (account.provider === 'gemini') {
+      // Each Antigravity group has its own weekly limit; only one verified to cover this model counts.
+      applicable = weekly.filter(w => agyWindowCovers(u, w.key, model) === true);
+      if (weekly.some(w => agyWindowCovers(u, w.key, model) === null) && !applicable.length) { known = false; note = 'weekly model applicability is ambiguous'; }
     } else if (weekly.length === 1 && /^codex:codex:(primary|secondary):10080$/.test(weekly[0].key ?? '')) {
       applicable = weekly;
     } else if (weekly.length) { known = false; note = 'weekly model applicability is ambiguous'; }

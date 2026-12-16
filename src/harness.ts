@@ -11,7 +11,7 @@ import type { CostGroup } from './codex-cost.ts';
 import type { AccountUsage } from './accounts.ts';
 import { freshReading, selectWorker } from './worker-selection.ts';
 type Selection = ReturnType<typeof selectWorker> & { explicit?: true };
-import { isRuntime, modelFits, noRuntimeReason, PROVIDERS, PROVIDER_LABEL, providerByName } from './providers.ts';
+import { isRunnable, isRuntime, modelFits, noRuntimeReason, PROVIDERS, PROVIDER_LABEL, providerByName } from './providers.ts';
 import type { Provider, Runtime } from './providers.ts';
 import { packetIdentity, reviewPacketSchema, reviewVerdictSchema, reviewResultText, reviewReportLink, reviewCriteriaSchema,
   snapshotCriteria, roundCriteria, criteriaProblem, criteriaChecklist, type ReviewCriterion, type RoundCriterion } from './reviews.ts';
@@ -72,7 +72,7 @@ export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   private_broadcast: number;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
-  end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: 'claude' | 'codex' | null; updated_at: string;
+  end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: Runtime | null; updated_at: string;
   usage_mark: string | null; prompt_convs: string; prompt_wake?: string; pause_now: number; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
   effort?: string | null;
   first_prompt_state?: 0 | 1 | 2;
@@ -514,7 +514,7 @@ export class Harness {
       } else {
         if (!model.trim()) fail('A new account/model pair needs a model ID');
         const account = this.enabledAccount(account_id);
-        if (!modelFits(account.provider, model) || !this.accountView(account).usage?.models?.some(m => m.id === model)) {
+        if (!this.offers(account, model) || !this.accountView(account).usage?.models?.some(m => m.id === model)) {
           fail(`Model ${model} is not listed for account ${account.name}`);
         }
         this.checkEffort(account, model, pair.effort);
@@ -540,8 +540,8 @@ export class Harness {
   enabledAccount(ref: string | number): Account {
     const a = this.account(ref);
     if (a.disabled_at) fail(`Account ${a.name} is disabled${a.disabled_reason ? ` (${a.disabled_reason})` : ''}. Choose an enabled account, or re-enable it with account_define disabled=false.`);
-    const noRuntime = noRuntimeReason(a.provider);
-    if (noRuntime) fail(`Account ${a.name} cannot run agent sessions: ${noRuntime}. Choose a Claude or Codex account.`);
+    const noRuntime = noRuntimeReason(a);
+    if (noRuntime) fail(`Account ${a.name} cannot run agent sessions: ${noRuntime}. Choose an account that can run agents.`);
     return a;
   }
 
@@ -588,13 +588,18 @@ export class Harness {
     const name = slugify(p.name), existing = this.db.get<Account>('SELECT * FROM accounts WHERE name=?', name);
     const provider = (p.provider ?? existing?.provider ?? 'claude') as Provider;
     if (!PROVIDERS.includes(provider)) fail('provider is "claude", "codex" or "gemini"');
-    // T-311: an account cannot move between a runnable provider and a catalogue-only one. Staff, roles, sessions and
-    // usage history name it by ID, and none of them may silently become non-runnable (or start running). Register another.
-    if (existing && existing.provider !== provider && (!isRuntime(existing.provider) || !isRuntime(provider)))
-      fail(`Account ${existing.name} is a ${PROVIDER_LABEL[existing.provider] ?? existing.provider} account; register a new account for ${PROVIDER_LABEL[provider]}.`);
     const kind = p.kind ?? existing?.kind ?? (provider === 'gemini' ? 'api_key_env' : 'default');
-    if (provider === 'gemini' && kind !== 'api_key_env')
-      fail('Gemini accounts use kind "api_key_env": the NAME of an environment variable holding a Gemini API key. Vertex AI and Gemini CLI sign-in are not supported yet.');
+    // An account cannot change provider, or move between running agents and listing models only. Staff, roles, sessions and
+    // usage history name it by ID, and none of them may silently become non-runnable (or start running), or run on another
+    // vendor. Register another.
+    // A Gemini API key and an agy sign-in are different credentials and probes, even while both only list models.
+    const credentialChange = existing?.provider === 'gemini' && (existing.kind === 'api_key_env') !== (kind === 'api_key_env');
+    if (existing && (existing.provider !== provider || isRunnable(existing) !== isRunnable({ provider, kind }) || credentialChange))
+      fail(existing.provider !== provider
+        ? `Account ${existing.name} is a ${PROVIDER_LABEL[existing.provider] ?? existing.provider} account; register a new account for ${PROVIDER_LABEL[provider]}.`
+        : credentialChange && isRunnable(existing) === isRunnable({ provider, kind })
+          ? `Account ${existing.name} ${existing.kind === 'api_key_env' ? 'uses a Gemini API key' : 'uses an Antigravity sign-in'}; register a new account to change that.`
+          : `Account ${existing.name} ${isRunnable(existing) ? 'runs agents' : 'lists models only'}; register a new account to change that.`);
     let value = (p.value ?? (existing?.kind === kind ? existing.value : '')).trim();
     if (kind === 'default') value = '';
     if (kind === 'config_dir' && !value) value = join(this.context.accountsDir, name);
@@ -606,7 +611,7 @@ export class Harness {
     if (defaultModel && (defaultModel.length > 200 || !modelFits(provider, defaultModel))) {
       fail('Default model must belong to the selected runtime');
     }
-    if (defaultModel && provider === 'gemini') fail('Gemini accounts have no default model: no agent session runs on them.');
+    if (defaultModel && !isRunnable({ provider, kind })) fail('Gemini API-key accounts have no default model: no agent session runs on them.');
     if (kind === 'config_dir') mkdirSync(value, { recursive: true });
     if (existing) this.db.run('UPDATE accounts SET kind=?, value=?, note=?, provider=?, default_model=?, usage_json=CASE WHEN kind=? AND value=? AND provider=? THEN usage_json ELSE NULL END WHERE id=?',
       kind, value, p.note ?? existing.note, provider, defaultModel, kind, value, provider, existing.id);
@@ -643,7 +648,7 @@ export class Harness {
   runtimeAccountRefusal(s: Staff, position?: Position): string | null {
     const named = s.account_id ? this.account(s.account_id) : position?.account_id ? this.account(position.account_id) : null;
     if (named?.disabled_at) return `account ${named.name} is disabled${named.disabled_reason ? ` (${named.disabled_reason})` : ''}; choose an enabled account for @${s.handle}`;
-    if (named && !isRuntime(named.provider)) return `account ${named.name} cannot run agent sessions (${noRuntimeReason(named.provider)}); choose a Claude or Codex account for @${s.handle}`;
+    if (named && !isRunnable(named)) return `account ${named.name} cannot run agent sessions (${noRuntimeReason(named)}); choose an account that can run agents for @${s.handle}`;
     if (named || this.defaultAccount()) return null;
     const disabledDefault = this.db.get<Account>(`SELECT * FROM accounts WHERE disabled_at IS NOT NULL AND (name=? OR (provider='claude' AND kind='default')) ORDER BY id LIMIT 1`, process.env.HARNESS_ACCOUNT ?? '');
     return disabledDefault ? `the default account ${disabledDefault.name} is disabled and no enabled default account exists; give @${s.handle} an enabled account` : null;
@@ -653,9 +658,9 @@ export class Harness {
   disabledDefaultAccountWarning(): string | null {
     const named = process.env.HARNESS_ACCOUNT;
     const a = named ? this.db.get<Account>('SELECT * FROM accounts WHERE name=?', named) : undefined;
-    if (!a || (!a.disabled_at && isRuntime(a.provider))) return null;
+    if (!a || (!a.disabled_at && isRunnable(a))) return null;
     const fallback = this.defaultAccount();
-    return `HARNESS_ACCOUNT names account ${a.name}, which ${a.disabled_at ? `is disabled${a.disabled_reason ? ` (${a.disabled_reason})` : ''}` : `cannot run sessions (${noRuntimeReason(a.provider)})`}. ` +
+    return `HARNESS_ACCOUNT names account ${a.name}, which ${a.disabled_at ? `is disabled${a.disabled_reason ? ` (${a.disabled_reason})` : ''}` : `cannot run sessions (${noRuntimeReason(a)})`}. ` +
       (fallback ? `Sessions with no account of their own use ${fallback.name} instead.` : 'No enabled default account exists, so sessions with no account of their own cannot start.');
   }
 
@@ -665,6 +670,18 @@ export class Harness {
       for (const provider of ['claude', 'codex'])
         if (!this.db.get(`SELECT 1 FROM accounts WHERE provider=? AND kind='default'`, provider) && !this.db.get('SELECT 1 FROM accounts WHERE name=?', provider))
           this.db.insertAccount(provider, provider, 'default', '', `This machine's own ${provider === 'claude' ? 'Claude' : 'Codex'} sign-in`, now());
+    });
+  }
+
+  /** When the Antigravity CLI is installed, its own sign-in is registered like Claude's and Codex's. Never the default account. */
+  ensureAgyAccount(): string | null {
+    return this.db.tx(() => {
+      if (this.db.get(`SELECT 1 FROM accounts WHERE provider='gemini' AND kind='default'`)) return null;
+      // An existing account may already use the name (such as a Gemini API key): it is left alone and this one takes the next free name.
+      const name = ['gemini', 'agy', 'gemini-agy'].find(n => !this.db.get('SELECT 1 FROM accounts WHERE name=?', n))
+        ?? `gemini-agy-${Math.max(0, ...this.db.all<{ id: number }>('SELECT id FROM accounts').map(r => r.id)) + 1}`;
+      this.db.insertAccount(name, 'gemini', 'default', '', "This machine's own Antigravity CLI (agy) sign-in", now());
+      return name;
     });
   }
 
@@ -708,12 +725,15 @@ export class Harness {
   /** An account as shown to people and agents: where it points, how to sign it in, and its last usage reading. */
   accountView(a: Account) {
     const cli = a.provider === 'codex' ? 'codex login' : 'claude', variable = a.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
-    const noRuntime = noRuntimeReason(a.provider);
+    const noRuntime = noRuntimeReason(a);
     return {
       id: a.id, name: a.name, provider: a.provider, kind: a.kind, value: a.value, note: a.note, default_model: a.default_model ?? null,
       runnable: !noRuntime, ...(noRuntime ? { no_runtime_reason: noRuntime } : {}),
       disabled: !!a.disabled_at, disabled_at: a.disabled_at ?? null, disabled_reason: a.disabled_reason ?? null,
-      sign_in: a.kind === 'config_dir' ? `$env:${variable}='${a.value}'; ${cli}` : a.kind === 'default' ? cli : `set ${a.value} where the host runs`,
+      sign_in: a.provider === 'gemini' && a.kind !== 'api_key_env'
+        // agy keeps its sign-in under the home directory; a profile is a home of its own (accounts.ts agyProfileEnv)
+        ? (a.kind === 'config_dir' ? `$env:USERPROFILE='${a.value}'; $env:HOME='${a.value}'; agy login` : 'agy login')
+        : a.kind === 'config_dir' ? `$env:${variable}='${a.value}'; ${cli}` : a.kind === 'default' ? cli : `set ${a.value} where the host runs`,
       usage: a.usage_json ? JSON.parse(a.usage_json) as AccountUsage & Record<string, unknown> : null,
     };
   }
@@ -765,8 +785,17 @@ export class Harness {
    */
   runtimeOf(account: Account | null | undefined): Runtime {
     if (!account) return 'claude';
-    const provider = account.provider;
-    return isRuntime(provider) ? provider : fail(`Account ${account.name} cannot run agent sessions: ${noRuntimeReason(provider)}.`);
+    const why = noRuntimeReason(account);
+    return why ? fail(`Account ${account.name} cannot run agent sessions: ${why}.`) : account.provider as Runtime;
+  }
+
+  /**
+   * Whether an account offers a model. A Gemini (agy) account is keyed on its exact reported catalogue, which can include
+   * other vendors' model IDs; the same ID on another account is a different execution route. Others go by name.
+   */
+  offers(account: Account, model: string): boolean {
+    const u = this.accountView(account).usage;
+    return modelFits(account.provider, model, account.provider === 'gemini' && u?.ok ? (u.models ?? []).map(m => m.id) : null);
   }
 
   /** What a staff member's next session would run with: their own setting, else their position's, else the host default. */
@@ -775,7 +804,7 @@ export class Harness {
     const accountId = s.account_id ?? pos?.account_id ?? null;
     const account = accountId ? this.account(accountId) : null, provider = this.runtimeOf(account ?? this.defaultAccount());
     // the account decides the runtime; a model inherited from elsewhere that belongs to the other provider is dropped
-    const model = [s.model, pos?.model].find(m => m && modelFits(provider, m)) ?? null;
+    const model = [s.model, pos?.model].find(m => m && (account ? this.offers(account, m) : modelFits(provider, m))) ?? null;
     return { model, account, provider };
   }
 
@@ -787,8 +816,9 @@ export class Harness {
     const pos = position ?? (s ? this.seatsOf(s.id)[0] : undefined);
     const own = s?.account_id ? this.account(s.account_id) : null, fromRole = !own && pos?.account_id ? this.account(pos.account_id) : null;
     const account = own ?? fromRole ?? this.defaultAccount(), provider = this.runtimeOf(account);
-    const personModel = s?.model && modelFits(provider, s.model) ? s.model : null, roleModel = !personModel && pos?.model && modelFits(provider, pos.model) ? pos.model : null;
-    const hostModel = provider === 'codex' ? process.env.HARNESS_CODEX_MODEL : process.env.HARNESS_MODEL;
+    const fitsHere = (m: string) => account ? this.offers(account, m) : modelFits(provider, m);
+    const personModel = s?.model && fitsHere(s.model) ? s.model : null, roleModel = !personModel && pos?.model && fitsHere(pos.model) ? pos.model : null;
+    const hostModel = provider === 'codex' ? process.env.HARNESS_CODEX_MODEL : provider === 'claude' ? process.env.HARNESS_MODEL : undefined;
     const accountDefault = account?.usage_json ? (JSON.parse(account.usage_json) as { default_model?: string }).default_model : undefined;
     return {
       account: account?.name ?? null, provider,
@@ -1088,7 +1118,7 @@ export class Harness {
       if (effort && !account) fail('Effort needs an account and model to apply to.');
       if (account && model) {
         const a = this.enabledAccount(account);
-        if (!modelFits(a.provider, model)) fail(`${model} is not a ${a.provider} model; choose a model ${a.name} offers.`);
+        if (!this.offers(a, model)) fail(a.provider === 'gemini' ? `${model} is not a model ${a.name} offers.` : `${model} is not a ${a.provider} model; choose a model ${a.name} offers.`);
       }
       const id = this.db.insert(`INSERT INTO staff (handle,name,kind,manager_id,persona,created_at) VALUES (?,?,?,?,?,?)`,
         handle, p.name ?? handle, p.kind, p.manager ? this.staff(p.manager).id : null, p.persona ?? null, now());
@@ -3237,9 +3267,9 @@ export class Harness {
    */
   private explicitSelection(s: Staff, pos: Position, account: Account, model: string): Selection {
     const cannot = (why: string) => new RoleAccountUnavailableError(`cannot start @${s.handle} in ${pos.slug} on ${model} with ${account.name}: ${why}`);
-    const noRuntime = noRuntimeReason(account.provider);
+    const noRuntime = noRuntimeReason(account);
     if (noRuntime) throw cannot(noRuntime);
-    if (!modelFits(account.provider, model)) throw cannot(`${model} is not a ${account.provider} model; choose a model this account offers`);
+    if (!this.offers(account, model)) throw cannot(account.provider === 'gemini' ? `${model} is not a model this account offers` : `${model} is not a ${account.provider} model; choose a model this account offers`);
     // Only a current reading (successful or not) proves the pair cannot run; an old one may predate a sign-in or a new model.
     const u = freshReading(account) ?? {};
     if (u.ok === false && u.error === 'Not signed in') throw cannot(`account ${account.name} is not signed in; sign it in or choose another account`);
@@ -3300,10 +3330,11 @@ export class Harness {
   /** The target of a switch or handover: an account (by name) and a model ("default" = the account's own default). */
   private target(model?: string, account?: string): { model?: string | null; account_id?: number; provider?: Runtime; described: string } {
     const acct = account ? this.account(account) : undefined;
-    if (acct && !isRuntime(acct.provider)) fail(`Account ${acct.name} cannot run agent sessions: ${noRuntimeReason(acct.provider)}.`);
+    if (acct && !isRunnable(acct)) fail(`Account ${acct.name} cannot run agent sessions: ${noRuntimeReason(acct)}.`);
     const m = model === undefined ? undefined : model === '' || model === 'default' ? null : model;
     // Catalogued IDs need not follow a naming convention. Unknown IDs are not evidence of a provider.
-    const known = m ? this.modelProvider(m) : undefined;
+    // With an account named, its own catalogue decides (Antigravity serves claude-* IDs too); otherwise the catalogues across accounts.
+    const known = m ? (acct?.provider === 'gemini' ? (this.offers(acct, m) ? 'gemini' : fail(`${m} is not a model ${acct.name} offers.`)) : this.modelProvider(m, !!acct)) : undefined;
     if (acct && known && acct.provider !== known) fail(`${m} is not a ${acct.provider} model.`);
     if (m && !acct && !known) fail(`The provider for ${m} is unknown; name an account explicitly.`);
     const provider = (acct?.provider ?? known) as Runtime | undefined;
@@ -3313,14 +3344,16 @@ export class Harness {
 
   /**
    * The provider a model ID belongs to, from the account catalogues first, else its name; undefined when unknown or ambiguous.
-   * T-311: a model only a non-runnable (Gemini) catalogue lists is still evidence. It is refused, never read as Codex's.
+   * A model only catalogue-only accounts list is still evidence: it is refused, never read as Codex's by name. A model several
+   * providers' accounts run (a Claude ID served through Antigravity) is ambiguous: name the account.
    */
-  private modelProvider(model: string): Runtime | undefined {
-    const reported = [...new Set(this.accounts().filter(a => this.accountView(a).usage?.models?.some(x => x.id === model)).map(a => a.provider))];
-    const runnable = reported.filter(isRuntime);
-    const known: Provider | undefined = runnable.length > 1 ? undefined : runnable.length === 1 ? runnable[0] : reported.length ? reported[0] : providerByName(model);
-    if (known && !isRuntime(known)) fail(`${model} is a ${PROVIDER_LABEL[known]} model; ${noRuntimeReason(known)}.`);
-    return known as Runtime | undefined;
+  private modelProvider(model: string, withoutGemini = false): Runtime | undefined {
+    const listing = this.accounts().filter(a => !(withoutGemini && a.provider === 'gemini') && this.accountView(a).usage?.models?.some(x => x.id === model));
+    const runnable = [...new Set(listing.filter(a => isRunnable(a)).map(a => a.provider as Runtime))];
+    if (runnable.length) return runnable.length === 1 ? runnable[0] : undefined;
+    if (listing.length) fail(`${model} is listed only by ${listing.map(a => a.name).join(', ')}, which cannot run agent sessions: ${noRuntimeReason(listing[0])}.`);
+    const named = providerByName(model);
+    return named && isRuntime(named) ? named : undefined;
   }
 
   /** Fixed settings of a source that ran, or the effective defaults of one still awaiting its first turn. */
@@ -3362,6 +3395,19 @@ export class Harness {
    * model; across runtimes its visible history is translated (reasoning stays behind). The new model reads the whole context
    * uncached on its first turn: that is the price of fidelity. For a cheap fresh start use session_handover.
    */
+  /**
+   * Why a session that has run cannot move in place to this target, or null. Antigravity keeps a Gemini session's history in
+   * the profile that ran it, and the record holds no native copy to carry, so a Gemini session never moves to another runtime or
+   * profile, and another runtime's session never moves onto Gemini. A handover (a fresh session from a brief) does both.
+   */
+  swapRefusal(s: Session, target: { runtime: Runtime; account: Account | null }): string | null {
+    const source = this.sourceExecution(s);
+    if (!s.sdk_session_id) return null;   // nothing ran natively yet: it simply starts on the target
+    const crossing = source.runtime !== target.runtime || (source.runtime === 'gemini' && (target.account?.id ?? null) !== source.account_id);
+    if (!crossing || (source.runtime !== 'gemini' && target.runtime !== 'gemini')) return null;
+    return `a Gemini session cannot move in place ${source.runtime === 'gemini' ? 'to another runtime or account' : 'from another runtime'}; use session_handover to continue on ${target.account?.name ?? 'that account'} from a brief`;
+  }
+
   requestSwitch(by: number, ref: string | number, opts: { model?: string; account?: string; effort?: string | null }): string {
     const s = this.sessionRef(ref);
     this.mayDirect(by, s);
@@ -3369,6 +3415,8 @@ export class Harness {
     if (opts.model === undefined && !opts.account) fail('Name a model, an account, or both.');
     const t = this.target(opts.model, opts.account);
     const target = this.resolveSessionTarget(s, t);
+    const refused = this.swapRefusal(s, target);
+    if (refused) fail(refused);
     this.checkEffort(target.account, target.model, opts.effort, target.runtime, t.model === null);
     const st = this.switchState(s);
     st.pending = { model: t.model, account_id: t.account_id, effort: opts.effort ?? null, by, at: now() };
@@ -3429,6 +3477,8 @@ export class Harness {
       try { this.resolveSessionTarget(s, target); }
       catch (e) { if (e instanceof HarnessError) return { outcome: 'wait', reason: `${to} was refused: ${e.message}` }; throw e; }
       let next = s.id;
+      const swapRefused = mode === 'swap' ? this.swapRefusal(s, this.resolveSessionTarget(s, target)) : null;
+      if (swapRefused) return { outcome: 'wait', reason: `${to} cannot take this session in place: ${swapRefused}` };
       if (mode === 'swap') {
         this.setSwitchState(s.id, { ...st, pending: { ...target, effort: null, by: null, at: now(), auto: { reason: exhausted.reason, from: from.name } } });
       } else {
