@@ -171,7 +171,10 @@ try {
     const exited = new Promise<void>(r => { exit = r; });
     exitNow = exit;
     return { target: fakeAgent(), kill: () => exit(), exited, stderr: () => 'fatal: fixture crash' };
-  } };
+  },
+  // Plan allocation probes: each read after a turn shows 1% more of the Gemini weekly limit used.
+  agyQuota: async () => ({ buckets: { 'gemini-weekly': { remaining: quotaLeft, reset: '2026-12-22T05:32:52.000Z' }, '3p-weekly': { remaining: 1, reset: null } } }) };
+  let quotaLeft = 0.9;
   const host = new Host(h, { backends, log: () => {} });
   const turn = async (prompt: string) => {
     const id = h.queuePrompt(h.staff('gw').id, prompt, { position: 'worker' });
@@ -198,8 +201,16 @@ try {
     await client.notify(methods.client.session.update, { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } } });
     return { stopReason: 'end_turn', usage: { inputTokens: 1200, outputTokens: 80, cachedReadTokens: 900, cachedWriteTokens: 0, thoughtTokens: 30, totalTokens: 2180 } };
   };
+  h.defineAccount({ name: gem.name, plan: 'ai-pro' });
+  const prompted = script;
+  script = async (client, sid) => { const r = await prompted(client, sid); quotaLeft = 0.89; return r; };
   const first = await turn('First task');
+  script = prompted;
   assert.equal(first.error, null, String(first.error));
+  await host.quota.drain();
+  const allocation = h.db.get<any>('SELECT e.status, e.usd FROM quota_estimates e JOIN ledger l ON l.id=e.ledger_id WHERE l.session_id=?', first.id);
+  assert.equal(allocation.status, 'estimated', 'the turn joined a quota cluster that its probes measured');
+  assert.ok(Math.abs(allocation.usd - 19.99 * 12 / 52 * 0.5 * 0.01) < 1e-9, 'half the weekly amount × the Gemini fraction used');
   assert.equal(first.sdk_session_id, 'acp-1', 'the ACP session is kept for resume');
   const init = seen.find(x => x.method === 'initialize')!.params;
   assert.deepEqual(init.clientCapabilities.fs, { readTextFile: false, writeTextFile: false }, 'no host file capability');

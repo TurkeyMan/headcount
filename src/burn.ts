@@ -3,8 +3,11 @@
 //
 // Cost is never one number. Every Claude figure is the Claude SDK's own estimate (`total_cost_usd`), split only by the basis of the
 // account's *current* kind: an API-key account spends real money, a sign-in is covered by its plan. Codex reports no cost; the
-// partial T-8 API-equivalent estimate stands beside it. Accounts that run no sessions (Gemini API keys) are listed as unavailable; Gemini sign-ins write tokens with no cost.
+// partial T-8 API-equivalent estimate stands beside it. Accounts that run no sessions (Gemini API keys) are listed as unavailable.
+// Antigravity sign-ins report tokens with no cost; their turns carry an estimated subscription allocation of the account's plan.
 import { codexCostEstimate, type CostGroup } from './codex-cost.ts';
+import { summarize, type EstimateRow } from './agy-quota.ts';
+import { PLAN_ESTIMATE_SELECT } from './agy-clusters.ts';
 import { isRunnable } from './providers.ts';
 import { HarnessError, type Harness } from './harness.ts';
 
@@ -67,7 +70,7 @@ const aggregate = (split: boolean) => `COUNT(*) turns, SUM(l.cost_usd IS NOT NUL
 
 export type BurnTotals = ReturnType<typeof totalsOf>;
 
-function totalsOf(rows: Row[], groups: CostGroup[], split: boolean) {
+function totalsOf(rows: Row[], groups: CostGroup[], plan: EstimateRow[], split: boolean) {
   const sum = (f: (r: Row) => number | null) => rows.reduce<number | null>((n, r) => f(r) == null ? n : (n ?? 0) + f(r)!, null);
   const reported = (basis: string, runtime?: string) => {
     const rs = rows.filter(r => r.basis === basis && (!runtime || r.runtime === runtime));
@@ -81,6 +84,7 @@ function totalsOf(rows: Row[], groups: CostGroup[], split: boolean) {
   });
   const turns = rows.reduce((n, r) => n + r.turns, 0);
   const codex = codexCostEstimate(groups);
+  const agy = summarize(plan);
   const claudeTurns = rows.filter(r => r.runtime === 'claude').reduce((n, r) => n + r.turns, 0);
   const priced = rows.reduce((n, r) => n + r.priced, 0);
   return {
@@ -98,8 +102,10 @@ function totalsOf(rows: Row[], groups: CostGroup[], split: boolean) {
     // A runtime other than Claude that did report a cost (none today): kept apart, labelled by runtime.
     other_reported: [...new Set(rows.filter(r => r.basis === 'other' && r.priced).map(r => r.runtime))].map(runtime => ({ runtime, ...reported('other', runtime) })),
     codex_estimate: codex,
-    // Turns with neither a reported cost nor any part of the Codex estimate.
-    unpriced_turns: turns - priced - codex.covered_turns,
+    // Antigravity turns: estimated subscription allocation of the account's plan, never a bill (agy-quota.ts).
+    agy_estimate: agy,
+    // Turns with neither a reported cost nor any part of an estimate.
+    unpriced_turns: turns - priced - codex.covered_turns - agy.estimated_turns,
     runtimes,
   };
 }
@@ -129,7 +135,10 @@ export function burnOf(h: Harness, scope: BurnScope, id: string | undefined, win
        SUM(l.cache_read) cache_read, SUM(l.cache_write) cache_write
      ${from(r.sql)} AND l.runtime='codex' AND l.cost_usd IS NULL
      GROUP BY k, l.model, l.tokens_in IS NULL, l.tokens_out IS NULL, l.cache_read IS NULL`, ...f.params, ...r.params);
-  const totalsIn = (r: { sql: string; params: string[] }) => totalsOf(rowsBy('NULL', r), codexBy('NULL', r), split);
+  const agyBy = (key: string, r: { sql: string; params: string[] }) => h.db.all<EstimateRow & { k: string | number | null }>(
+    `SELECT ${key} k, ${PLAN_ESTIMATE_SELECT} FROM ledger l LEFT JOIN accounts a ON a.id=l.account_id LEFT JOIN quota_estimates e ON e.ledger_id=l.id
+     WHERE ${f.where}${r.sql} AND l.runtime='gemini' GROUP BY 1, 4, 5`, ...f.params, ...r.params);
+  const totalsIn = (r: { sql: string; params: string[] }) => totalsOf(rowsBy('NULL', r), codexBy('NULL', r), agyBy('NULL', r), split);
 
   const first = h.db.get<{ at: string | null }>(`SELECT MIN(l.at) at ${from('')}`, ...f.params)!.at;
   let start: number, bucket: number;
@@ -142,28 +151,30 @@ export function burnOf(h: Harness, scope: BurnScope, id: string | undefined, win
 
   // Buckets are aligned to the Unix epoch (UTC days); a turn lands in the bucket in which it finished (`at`).
   const bk = `(CAST(strftime('%s', l.at) AS INTEGER) / ${bucket}) * ${bucket}`;
-  const rows = rowsBy(bk, winRange), groups = codexBy(bk, winRange);
+  const rows = rowsBy(bk, winRange), groups = codexBy(bk, winRange), plans = agyBy(bk, winRange);
   const series: ReturnType<typeof point>[] = [];
   function point(t: number) {
-    const tt = totalsOf(rows.filter(r => r.k === t), groups.filter(g => g.k === t), split);
+    const tt = totalsOf(rows.filter(r => r.k === t), groups.filter(g => g.k === t), plans.filter(p => p.k === t), split);
     return { t: isoAt(t), turns: tt.turns, tokens: tt.tokens, claude_api_key_usd: tt.claude.api_key.usd, claude_signin_usd: tt.claude.signin.usd, claude_unknown_usd: tt.claude.unknown.usd,
       other_reported_usd: tt.other_reported.reduce<number | null>((n, o) => o.usd == null ? n : (n ?? 0) + o.usd, null),
       codex_estimate_usd: tt.codex_estimate.usd, codex_turns: tt.codex_estimate.turns, codex_covered_turns: tt.codex_estimate.covered_turns,
+      agy_estimate_usd: tt.agy_estimate.usd, agy_turns: tt.agy_estimate.turns, agy_covered_turns: tt.agy_estimate.estimated_turns,
       unpriced_turns: tt.unpriced_turns };
   }
   for (let t = Math.floor(start / bucket) * bucket; t <= end; t += bucket) series.push(point(t));
 
   // Who or what the burn went to, one level down. Company: projects (with "no ticket" kept apart from "no project") and staff.
   const breakdown = (dim: string, key: string, label: (k: string | number | null) => string, ref: (k: string | number | null) => string | null) => {
-    const rs = rowsBy(key, winRange), gs = codexBy(key, winRange);
+    const rs = rowsBy(key, winRange), gs = codexBy(key, winRange), ps = agyBy(key, winRange);
     return { by: dim, rows: [...new Set(rs.map(r => r.k))].map(k => {
-      const tt = totalsOf(rs.filter(r => r.k === k), gs.filter(g => g.k === k), split);
+      const tt = totalsOf(rs.filter(r => r.k === k), gs.filter(g => g.k === k), ps.filter(p => p.k === k), split);
       // Null when no turn in the row reported any token count: unknown, not zero.
       const parts = [tt.tokens.input, tt.tokens.output, tt.tokens.cache_read, tt.tokens.cache_write];
       const tokens = parts.every(v => v == null) ? null : parts.reduce<number>((n, v) => n + (v ?? 0), 0);
       return { key: k, label: label(k), ref: ref(k), turns: tt.turns, tokens,
         claude_sdk_usd: claudeSdkUsd(tt.claude),
-        codex_estimate_usd: tt.codex_estimate.usd, codex_turns: tt.codex_estimate.turns, codex_covered_turns: tt.codex_estimate.covered_turns };
+        codex_estimate_usd: tt.codex_estimate.usd, codex_turns: tt.codex_estimate.turns, codex_covered_turns: tt.codex_estimate.covered_turns,
+        agy_estimate_usd: tt.agy_estimate.usd, agy_turns: tt.agy_estimate.turns, agy_covered_turns: tt.agy_estimate.estimated_turns };
     }).sort((a, b) => (b.tokens ?? -1) - (a.tokens ?? -1) || b.turns - a.turns).slice(0, 25) };
   };
   const handle = (k: string | number | null) => { try { return '@' + h.staff(Number(k)).handle; } catch { return `staff ${k}`; } };
@@ -188,7 +199,7 @@ export function burnOf(h: Harness, scope: BurnScope, id: string | undefined, win
     notes: {
       claude: 'Claude cost is the Claude SDK estimate (total_cost_usd), not an invoice. The basis comes from the account\'s current kind: API-key accounts spend money; sign-in accounts draw on a subscription. Turns with no account or a deleted one have an unknown basis.',
       codex: 'Codex reports no cost. Its figure is the partial API-equivalent estimate (T-8): hypothetical, not a bill.',
-      gemini: 'Gemini turns run through Antigravity, which reports tokens but no cost or credits; they count as unpriced, never as zero.',
+      gemini: 'Antigravity reports tokens but no cost or credits. Its figure is an estimated subscription allocation of the plan set on the account, not a bill; turns without trustworthy quota evidence or a plan stay unpriced, never zero.',
       ...(scope === 'project' || scope === 'company' ? { attribution: 'Project totals use each turn\'s ticket and that ticket\'s current project; moving a ticket moves its history. Turns with no ticket belong to no project.' } : {}),
       time: 'Turns are counted when they finish. Buckets are aligned to UTC.',
     },

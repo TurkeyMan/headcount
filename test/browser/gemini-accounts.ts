@@ -26,9 +26,22 @@ try {
     models: [{ id: 'gemini-3-pro', name: 'Gemini 3 Pro' }, { id: 'gemini-3-flash', name: 'Gemini 3 Flash' }], note: 'Model list only.' });
   // This machine's Antigravity sign-in: runnable, with its exact catalogue. A separate profile lists models only for now.
   const agy = h.defineAccount({ name: 'gem-agy', provider: 'gemini', kind: 'default' });
-  h.setAccountUsage(agy.id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', effort_levels: ['low', 'high'] }] });
+  h.setAccountUsage(agy.id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', effort_levels: ['low', 'high'] }],
+    not_applicable: [{ field: 'credits', reason: 'subscription quota. An Antigravity plan has weekly and 5-hour limits, not a credit balance.' }] });
+  // One estimated turn on the sign-in, for the account's plan estimate.
+  h.hire({ handle: 'gw', kind: 'agent', position: 'pool' });
+  const sid = h.db.insert("INSERT INTO sessions (staff_id,status,created_at,updated_at) VALUES (?,'done',?,?)", h.staff('gw').id, new Date().toISOString(), new Date().toISOString());
+  const lid = h.db.insert(`INSERT INTO ledger (session_id,staff_id,runtime,model,account_id,tokens_in,tokens_out,cache_read,at) VALUES (?,?,'gemini','gemini-4-neon',?,100,10,0,?)`, sid, h.staff('gw').id, agy.id, new Date().toISOString());
+  const cid = h.db.insert(`INSERT INTO quota_clusters (account_id,account_name,started_at,status,allocation_version) VALUES (?,?,?,'closed','agy-weekly-v1')`, agy.id, agy.name, new Date().toISOString());
+  // A fully covered turn that used nothing measurable: a real $0.
+  h.db.run(`INSERT INTO quota_estimates (ledger_id,cluster_id,usd,status) VALUES (?,?,0,'estimated')`, lid, cid);
   const profileAcct = h.defineAccount({ name: 'gem-profile', provider: 'gemini', kind: 'config_dir', value: join(home, 'agy-profile') });
   h.setAccountUsage(profileAcct.id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [{ id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }] });
+  // The real-turn qualification case, on the profile: four partial turns, Gemini conflicted, Claude/GPT measured 0.
+  for (let i = 0; i < 4; i++) {
+    const l = h.db.insert(`INSERT INTO ledger (session_id,staff_id,runtime,model,account_id,tokens_in,tokens_out,cache_read,at) VALUES (?,?,'gemini','gemini-4-hydrogen',?,9930,25,0,?)`, sid, h.staff('gw').id, profileAcct.id, new Date().toISOString());
+    h.db.run(`INSERT INTO quota_estimates (ledger_id,cluster_id,usd,status,reason) VALUES (?,?,0,'partial','measured Claude/GPT; withheld Gemini (conflict)')`, l, cid);
+  }
 
   let web!: ReturnType<typeof startWeb>;
   await new Promise<void>(onListening => { web = startWeb(h, { me: 'op', port: 0, onListening }); });
@@ -61,6 +74,42 @@ try {
     const providerSelect = detail.locator('select').first();
     assert.equal(await providerSelect.isDisabled(), true);
 
+    // ── an Antigravity sign-in: no credit balance (not applicable), a plan picker, the estimated plan use ──
+    await page.goto(web.url + '/#/accounts/gem-agy');
+    await page.getByRole('heading', { name: 'gem-agy', exact: true }).waitFor({ timeout: 10_000 });
+    let agyText = await detail.innerText();
+    assert.match(agyText, /Credit balance\s*Not applicable · subscription quota/);
+    assert.doesNotMatch(agyText, /Credit balance\s*Unavailable/);
+    assert.match(agyText, /Plan\s*not set/);
+    assert.match(agyText, /Estimated plan use[\s\S]*Last week\s*≈\$0(\.0+)?, estimated for 1 of 1 turns/i, 'a fully covered $0');
+    const planPicker = page.getByLabel('Google plan');
+    assert.equal(await planPicker.isVisible(), true);
+    assert.deepEqual(await planPicker.locator('option').allInnerTexts(),
+      ['Not set', 'Free · $0/month', 'Google AI Plus · $4.99/month', 'Google AI Pro · $19.99/month', 'Google AI Ultra 5x · $99.99/month', 'Google AI Ultra 20x · $199.99/month', 'Custom monthly price']);
+    assert.equal(await page.getByLabel('Custom monthly price in USD').isVisible(), false);
+    await planPicker.selectOption('custom');
+    await page.getByLabel('Custom monthly price in USD').fill('30');
+    await page.getByRole('button', { name: 'Save' }).click();
+    await page.waitForFunction(() => /Custom plan \(\$30\.00\/month\)/.test(document.querySelector('.detail')?.textContent ?? ''), null, { timeout: 10_000 });
+    assert.deepEqual({ plan: h.account('gem-agy').plan, usd: h.account('gem-agy').plan_usd_month }, { plan: 'custom', usd: 30 });
+    await page.getByLabel('Google plan').selectOption('ai-ultra-5x');
+    await page.getByRole('button', { name: 'Save' }).click();
+    await page.waitForFunction(() => /Google AI Ultra 5x · \$99\.99\/month/.test(document.querySelector('.detail')?.textContent ?? ''), null, { timeout: 10_000 });
+    assert.equal(h.account('gem-agy').plan, 'ai-ultra-5x');
+    agyText = await detail.innerText();
+    assert.match(agyText, /Google AI Ultra 5x/);
+    // Partial turns only: the headline is unavailable; the detail names what was measured and what was withheld.
+    await page.goto(web.url + '/#/accounts/gem-profile');
+    await page.getByRole('heading', { name: 'gem-profile', exact: true }).waitFor({ timeout: 10_000 });
+    const profileText = await detail.innerText();
+    assert.match(profileText, /Last week\s*Estimate unavailable\s*4 partial estimates: measured Claude\/GPT; withheld Gemini \(conflict\); \$0(\.0+)? measured/i);
+    assert.match(profileText, /4 with conflicting quota readings/);
+    assert.doesNotMatch(profileText, /Last week\s*≈/, 'a partial $0 is never the headline');
+    // An API key has no plan.
+    await page.goto(web.url + '/#/accounts/gemini-a');
+    await page.getByRole('heading', { name: 'gemini-a', exact: true }).waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByLabel('Google plan').isVisible(), false);
+
     // ── register form: a Gemini profile sign-in runs agents; a Gemini API key lists models only, with no default model ──
     await page.goto(web.url + '/#/accounts/new');
     await page.getByRole('heading', { name: 'Register an account' }).waitFor({ timeout: 10_000 });
@@ -92,7 +141,7 @@ try {
     assert.doesNotMatch(chooser, /gem-profile|gemini-4-carbon/, 'a separate agy profile is not offered yet');
 
     assert.deepEqual(issues, [], 'no page errors');
-    console.log('PASS Gemini accounts: API-key models and unavailable usage shown, register form by kind, role chooser offers only agy sign-ins');
+    console.log('PASS Gemini accounts: API-key models and unavailable usage shown, agy plan picker and not-applicable balance, register form by kind, role chooser offers only agy sign-ins');
   } finally { await browser.close(); web.close?.(); }
 } finally {
   try { rmSync(home, { recursive: true, force: true }); } catch { /* temp dir */ }

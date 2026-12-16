@@ -344,6 +344,24 @@ CREATE INDEX IF NOT EXISTS ledger_account_time ON ledger(account_id,at);
 -- T-304: burn views filter company and worker windows on raw at (C-875).
 CREATE INDEX IF NOT EXISTS ledger_at ON ledger(at);
 CREATE INDEX IF NOT EXISTS ledger_staff_time ON ledger(staff_id,at);
+-- Antigravity plan allocation (agy-quota.ts): overlapping turns on one sign-in form a cluster; its probe evidence, the price
+-- in force when it started and each turn's estimate are kept for audit. Reported cost stays in ledger.cost_usd.
+CREATE TABLE IF NOT EXISTS quota_clusters (
+  id INTEGER PRIMARY KEY, account_id INTEGER, account_name TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT,
+  status TEXT NOT NULL DEFAULT 'open', plan TEXT, usd_week REAL, allocation_version TEXT NOT NULL,
+  before_json TEXT, after_json TEXT, deltas_json TEXT,
+  -- Turns in the cluster that left no estimate row (their ledger row or estimate could not be written): no turn is allocated.
+  unrecorded_turns INTEGER NOT NULL DEFAULT 0,
+  -- The agy sign-in the cluster measured (machine, or a profile directory); account records of one sign-in share it.
+  signin TEXT,
+  -- Account records of this sign-in that joined the cluster named different plans: its price is unknown.
+  plans_differ INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS quota_clusters_signin ON quota_clusters(signin,id);
+CREATE TABLE IF NOT EXISTS quota_estimates (
+  ledger_id INTEGER PRIMARY KEY, cluster_id INTEGER NOT NULL, usd REAL, status TEXT NOT NULL, reason TEXT
+);
+CREATE INDEX IF NOT EXISTS quota_estimates_cluster ON quota_estimates(cluster_id);
 -- ── retained session output ──
 CREATE TABLE IF NOT EXISTS vault (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', rel_path TEXT NOT NULL,
@@ -448,6 +466,8 @@ export class DB {
         this.ensureColumn('accounts', 'default_model', 'TEXT');
         this.ensureColumn('accounts', 'disabled_at', 'TEXT');   // T-234: kept as history, never selected while set
         this.ensureColumn('accounts', 'disabled_reason', 'TEXT');
+        this.ensureColumn('accounts', 'plan', 'TEXT');             // Antigravity sign-ins: a preset plan id or 'custom'
+        this.ensureColumn('accounts', 'plan_usd_month', 'REAL');   // custom plans only
         this.ensureColumn('requests', 'working_on', "TEXT NOT NULL DEFAULT ''");   // what the asker is in the middle of
         this.ensureColumn('requests', 'refs', "TEXT NOT NULL DEFAULT '[]'");   // tickets, conversations, articles the decider may need to open
         this.ensureColumn('requests', 'why_yours', "TEXT NOT NULL DEFAULT ''");   // why the asker cannot settle it themselves

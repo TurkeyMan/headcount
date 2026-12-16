@@ -18,6 +18,8 @@ export type UsageWindow = { key?: string; duration_ms?: number; label: string; u
 export type UnavailableUsage = { field: 'quota' | 'credits' | 'tokens'; reason: string };
 export type AccountUsage = {
   ok: boolean; checked_at: string; identity?: string; plan?: string; windows: UsageWindow[]; unavailable?: UnavailableUsage[];
+  /** Figures the account kind does not have at all (an Antigravity plan has weekly limits, not a credit balance). */
+  not_applicable?: UnavailableUsage[];
   models: { id: string; name?: string; default?: boolean; effort_levels?: string[]; default_effort?: string; alias_of?: { model: string; effort: string } }[]; model_first_seen?: Record<string, string | null>; default_model?: string; note?: string; error?: string;
 };
 
@@ -107,7 +109,7 @@ const AGY_PROBE_TIMEOUT_MS = 60_000;
 const AGY_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 /** Run one agy subcommand for an account; stdout, or a short error (agy prints sign-in problems on stderr). */
-function runAgy(h: Harness, a: Account, args: string[]): Promise<{ out: string; error?: string }> {
+export function runAgy(h: Harness, a: Account, args: string[]): Promise<{ out: string; error?: string }> {
   const { env, error } = accountProcessEnv(h, a, true);
   if (error) return Promise.resolve({ out: '', error });
   let bin: { cmd: string; pre: string[] };
@@ -192,13 +194,10 @@ export async function probeAgy(h: Harness, a: Account): Promise<AccountUsage> {
   const list = parseAgyModels(models.out);
   if (!list.length) return fail('agy reported no models');
   const quota = usage.error ? { windows: [], groups: [], error: usage.error } : parseAgyUsage(usage.out);
-  let plan: string | undefined;
-  try { plan = JSON.parse(usage.out)?.command?.data?.tier?.name; } catch { /* no tier */ }
-  return { ok: true, checked_at: now(), ...(plan ? { plan } : {}), windows: quota.windows, models: list,
-    unavailable: [
-      ...(quota.error ? [{ field: 'quota' as const, reason: `agy usage failed: ${quota.error}` }] : []),
-      { field: 'credits', reason: 'Antigravity reports quota as fractions of plan limits; it reports no credit balance or spend.' },
-    ],
+  // agy reports no tier; the plan set on the account names it (Harness.accountView).
+  return { ok: true, checked_at: now(), windows: quota.windows, models: list,
+    ...(quota.error ? { unavailable: [{ field: 'quota' as const, reason: `agy usage failed: ${quota.error}` }] } : {}),
+    not_applicable: [{ field: 'credits', reason: 'subscription quota. An Antigravity plan has weekly and 5-hour limits, not a credit balance.' }],
     ...(quota.groups.length ? { quota_groups: quota.groups } : {}),
     note: 'Quota from agy usage; per-turn tokens are recorded with each session.' } as AccountUsage;
 }

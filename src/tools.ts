@@ -17,6 +17,7 @@ import { backfillSessionInstructions } from './home-bootstrap.ts';
 import { startupDocuments } from './startup-documents.ts';
 import type { Session } from './harness.ts';
 import { recordsFor } from './records.ts';
+import { AGY_PLANS, AGY_PLAN_CHECKED } from './agy-quota.ts';
 import { hasProviderEntry } from './provider-entry.ts';
 import { NETWORK_NOT_APPLIED } from './network.ts';
 import { artifactInputSchema, planInputSchema, stepInputSchema } from './finalisation-metadata-format.ts';
@@ -252,11 +253,15 @@ tool('staff_delete', 'Delete a worker and their records for good (D-118), in one
 tool('account_list', 'The registered accounts, each with its provider (claude, codex or gemini), whether agent sessions can run on it, the models it offers and its current usage limits. Usage a credential cannot read is listed under unavailable, never as zero. An account is a named sign-in; secrets are never stored or shown.', {},
   c => c.h.accounts().map(a => { const v = c.h.accountView(a); return { id: v.id, name: v.name, provider: v.provider, kind: v.kind, note: v.note, ...(v.disabled ? { disabled: true, disabled_at: v.disabled_at, disabled_reason: v.disabled_reason } : {}), default_model: v.default_model || v.usage?.default_model || null, signed_in: v.usage?.ok ?? null,
     runnable: v.runnable, ...(v.no_runtime_reason ? { no_runtime_reason: v.no_runtime_reason } : {}), ...(v.usage?.ok === false && v.usage.error ? { error: v.usage.error } : {}),
-    limits: v.usage?.windows.map(w => `${w.label} ${w.used_pct ?? '?'}% used`) ?? [], ...(v.usage?.unavailable?.length ? { unavailable: v.usage.unavailable } : {}), models: v.usage?.models.map(m => m.id) ?? [],
+    ...('plan' in v ? { plan: v.plan } : {}),
+    limits: v.usage?.windows.map(w => `${w.label} ${w.used_pct ?? '?'}% used`) ?? [], ...(v.usage?.unavailable?.length ? { unavailable: v.usage.unavailable } : {}),
+    ...(v.usage?.not_applicable?.length ? { not_applicable: v.usage.not_applicable } : {}), models: v.usage?.models.map(m => m.id) ?? [],
     model_effort: Object.fromEntries((v.usage?.models ?? []).filter(m => m.effort_levels?.length).map(m => [m.id, m.effort_levels])) }; }));
 tool('account_define', 'Register or update an account. provider "claude" or "codex" decides which agent runtime its sessions use. provider "gemini" registers a Gemini API key for its model list and usage only: no agent sessions run on it, and it needs kind "api_key_env". kind "default": the sign-in this machine already has for that provider. kind "config_dir": a separate profile directory (left empty, the harness creates one) that a person signs in to once. kind "api_key_env" (claude or gemini): value is the NAME of an environment variable, set where the host runs, that holds an API key. Never put a key itself here. Requires management rights.', {
   name: z.string(), provider: z.enum(['claude', 'codex', 'gemini']).optional(), kind: z.enum(['default', 'config_dir', 'api_key_env']).optional(), value: z.string().optional(), note: z.string().optional(),
   default_model: z.string().max(200).optional().describe('The model to offer when a role has no configured pairs. Leave blank to use the provider default.'),
+  plan: z.string().max(40).optional().describe(`Antigravity sign-ins only: the Google plan (${AGY_PLANS.map(p => `"${p.id}" $${p.usd_month}/month`).join(', ')}; US list prices checked ${AGY_PLAN_CHECKED}), "custom" with plan_usd_month, or "" to clear. It prices the estimated subscription allocation of turns from the next cluster on.`),
+  plan_usd_month: z.number().min(0).max(99_999).nullable().optional().describe('Monthly USD for plan "custom"'),
   disabled: z.boolean().optional().describe('true retires the account: it stays as history (sessions, usage and ledger keep pointing at it) but nothing selects it and naming it is refused. Refused while a person or role still names it; clear those first. false re-enables it.'),
   disabled_reason: z.string().max(300).optional().describe('Why it is disabled, shown with the account'),
 }, (c, a) => {

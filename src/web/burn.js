@@ -11,6 +11,7 @@ const COST = [
   { key: 'codex_estimate_usd', label: 'Codex · API-equivalent estimate (partial)', slot: 3, hatch: true },
   { key: 'claude_unknown_usd', label: 'Claude · account basis unknown (SDK estimate)', slot: 4 },
   { key: 'other_reported_usd', label: 'Other runtime · reported', slot: 5 },
+  { key: 'agy_estimate_usd', label: 'Antigravity · plan allocation estimate', slot: 5, hatch: true },
 ];
 const TOKENS = [
   { key: 'input', label: 'Input (uncached)', slot: 1 }, { key: 'output', label: 'Output', slot: 2 },
@@ -58,7 +59,13 @@ function s(tag, attrs) { const n = document.createElementNS(SVG, tag); for (cons
 export const usd = v => v == null ? 'unknown' : v === 0 ? '$0' : Math.abs(v) < 0.01 ? '<$0.01' : '$' + (Math.abs(v) < 100 ? v.toFixed(2) : Math.round(v).toLocaleString());
 export const compact = v => v == null ? 'unknown' : v < 1000 ? String(Math.round(v)) : v < 1e6 ? (v / 1e3).toFixed(v < 1e4 ? 1 : 0) + 'k' : v < 1e9 ? (v / 1e6).toFixed(v < 1e7 ? 1 : 0) + 'M' : (v / 1e9).toFixed(1) + 'B';
 const tokenSum = t => [t.input, t.output, t.cache_read, t.cache_write].every(x => x == null) ? null : (t.input || 0) + (t.output || 0) + (t.cache_read || 0) + (t.cache_write || 0);
-const claudeUsd = c => [c.api_key, c.signin, c.unknown].every(x => x.usd == null) ? null : (c.api_key.usd || 0) + (c.signin.usd || 0) + (c.unknown.usd || 0);
+/** Antigravity's plan estimate: fully estimated turns only; partial and unestimated turns are never in the figure. */
+export const agyHeadline = a => a.estimated_turns
+  ? `Antigravity ≈${usd(a.usd)} plan estimate, estimated for ${a.estimated_turns} of ${a.turns} turns`
+  : `Antigravity plan estimate unavailable (${a.turns} turn${a.turns === 1 ? '' : 's'})`;
+/** Codex and Antigravity estimates together (both hypothetical), or null when neither has a figure. */
+const estimateUsd = t => [t.codex_estimate.usd, t.agy_estimate?.usd].every(x => x == null) ? null : (t.codex_estimate.usd || 0) + (t.agy_estimate?.usd || 0);
+const claudeUsd = c =>[c.api_key, c.signin, c.unknown].every(x => x.usd == null) ? null : (c.api_key.usd || 0) + (c.signin.usd || 0) + (c.unknown.usd || 0);
 const when = (iso, bucket) => {
   const d = new Date(iso);
   return bucket >= 86400 ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: bucket > 7 * 86400 ? '2-digit' : undefined })
@@ -70,6 +77,8 @@ export function costLine(t) {
   const parts = [];
   if (t.claude.turns) parts.push(`Claude ${usd(claudeUsd(t.claude))} SDK estimate`);
   if (t.codex_estimate.turns) parts.push(`Codex ≈${usd(t.codex_estimate.usd)} estimate (${t.codex_estimate.covered_turns}/${t.codex_estimate.turns} turns)`);
+  const a = t.agy_estimate;
+  if (a?.turns) parts.push(agyHeadline(a));
   for (const o of t.other_reported) parts.push(`${o.runtime} ${usd(o.usd)} reported`);
   return parts.length ? parts.join(' · ') : t.turns ? 'cost unknown' : 'no turns';
 }
@@ -116,13 +125,13 @@ export function mountBurn({ host, read, scopes, window: initial = '7d', metric: 
       const t = data.quick[w];
       const tokens = tokenSum(t.tokens);
       return h('div', { class: 'tile', 'data-window': w }, h('div', { class: 'k' }, label),
-        h('div', { class: 'v' }, metric === 'cost' ? (t.claude.turns ? usd(claudeUsd(t.claude)) : t.codex_estimate.turns ? '≈' + usd(t.codex_estimate.usd) : t.turns ? 'unknown' : '—')
+        h('div', { class: 'v' }, metric === 'cost' ? (t.claude.turns ? usd(claudeUsd(t.claude)) : estimateUsd(t) != null ? '≈' + usd(estimateUsd(t)) : t.turns ? 'unknown' : '—')
           : (t.turns ? compact(tokens) + ' tok' : '—')),
         h('div', { class: 's' }, metric === 'cost' ? costLine(t) : `${t.turns} turn${t.turns === 1 ? '' : 's'}` + (t.turns && t.tokens.counted_turns < t.turns ? ` · ${t.turns - t.tokens.counted_turns} without tokens` : '')));
     }));
   }
   const seriesDefs = () => metric === 'cost'
-    ? COST.filter(d => !['other_reported_usd', 'claude_unknown_usd'].includes(d.key) || data.series.some(p => p[d.key] != null))
+    ? COST.filter(d => !['other_reported_usd', 'claude_unknown_usd', 'agy_estimate_usd'].includes(d.key) || data.series.some(p => p[d.key] != null))
     : TOKENS;
   const valueOf = (p, d) => metric === 'cost' ? p[d.key] : p.tokens[d.key];
   const fmt = v => metric === 'cost' ? usd(v) : compact(v);
@@ -136,9 +145,12 @@ export function mountBurn({ host, read, scopes, window: initial = '7d', metric: 
     const y = v => T + ph - (v / nice) * ph;
     const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, height: H, role: 'img', 'aria-label': `${metric === 'cost' ? 'Cost' : 'Tokens'} per ${Math.round(data.bucket_s / 60)} minutes` });
     const defsEl = s('defs');
-    const pat = s('pattern', { id: uid + 'h', width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' });
-    pat.append(s('rect', { width: 6, height: 6, fill: 'var(--b3)' }), s('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: 'var(--bsurf)', 'stroke-width': 2, 'stroke-opacity': .55 }));
-    defsEl.append(pat); svg.append(defsEl);
+    for (const slot of new Set(defs.filter(d => d.hatch).map(d => d.slot))) {
+      const pat = s('pattern', { id: uid + 'h' + slot, width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' });
+      pat.append(s('rect', { width: 6, height: 6, fill: `var(--b${slot})` }), s('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: 'var(--bsurf)', 'stroke-width': 2, 'stroke-opacity': .55 }));
+      defsEl.append(pat);
+    }
+    svg.append(defsEl);
     for (const f of [0, .5, 1]) {
       svg.append(s('line', { x1: L, x2: W - R, y1: y(nice * f), y2: y(nice * f), stroke: 'var(--bline)', 'stroke-width': 1 }));
       const t = s('text', { x: L - 6, y: y(nice * f) + 4, 'text-anchor': 'end' }); t.textContent = fmt(nice * f); svg.append(t);
@@ -153,7 +165,7 @@ export function mountBurn({ host, read, scopes, window: initial = '7d', metric: 
         const top = j === present.length - 1, gap = j ? 2 : 0, hgt = Math.max(0, y0 - y1 - gap), r = top ? Math.min(4, bw / 2, hgt) : 0;
         const yb = y0 - gap, yt = yb - hgt;
         svg.append(s('path', { d: `M${x},${yb}V${yt + r}Q${x},${yt} ${x + r},${yt}H${x + bw - r}Q${x + bw},${yt} ${x + bw},${yt + r}V${yb}Z`,
-          fill: d.hatch ? `url(#${uid}h)` : `var(--b${d.slot})`, 'data-series': d.key }));
+          fill: d.hatch ? `url(#${uid}h${d.slot})` : `var(--b${d.slot})`, 'data-series': d.key }));
       });
       if (!p.turns) return;
       const hit = s('rect', { x: L + i * slot, y: T, width: slot, height: ph, fill: 'transparent', 'data-bucket': p.t });
@@ -171,12 +183,13 @@ export function mountBurn({ host, read, scopes, window: initial = '7d', metric: 
       tip.replaceChildren(h('strong', {}, when(p.t, data.bucket_s)), h('br'), ...defs.flatMap(d => [h('span', {}, h('i', { style: `display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px;background:var(--b${d.slot})` }),
         `${d.label}: ${valueOf(p, d) == null ? '—' : fmt(valueOf(p, d))}`), h('br')]),
         `${p.turns} turn${p.turns === 1 ? '' : 's'}` + (metric === 'cost' && p.codex_turns ? ` · Codex estimate covers ${p.codex_covered_turns}/${p.codex_turns}` : '')
+        + (metric === 'cost' && p.agy_turns ? ` · Antigravity estimate covers ${p.agy_covered_turns}/${p.agy_turns}` : '')
         + (metric === 'cost' && p.unpriced_turns ? ` · ${p.unpriced_turns} unpriced` : ''));
       tip.hidden = false;
       tip.style.left = Math.min(Math.max(0, cx - 90), Math.max(0, w - 260)) + 'px'; tip.style.top = '4px';
     }
     const legend = h('div', { class: 'legend' }, defs.map(d => h('span', {}, h('i', { style: d.hatch
-      ? 'background:repeating-linear-gradient(45deg,var(--b3) 0 3px,color-mix(in srgb,var(--b3) 55%,var(--bsurf)) 3px 5px)' : `background:var(--b${d.slot})` }), d.label)));
+      ? `background:repeating-linear-gradient(45deg,var(--b${d.slot}) 0 3px,color-mix(in srgb,var(--b${d.slot}) 55%,var(--bsurf)) 3px 5px)` : `background:var(--b${d.slot})` }), d.label)));
     const empty = !data.totals.turns ? h('p', { class: 'notes' }, 'No turns recorded in this window.') : null;
     chartHost.replaceChildren(svg, tip, legend, ...(empty ? [empty] : []));
   }
@@ -193,6 +206,13 @@ export function mountBurn({ host, read, scopes, window: initial = '7d', metric: 
     if (t.claude.turns) lines.push('Claude by account basis: ' + [['API-key accounts', t.claude.api_key], ['sign-in/default accounts', t.claude.signin], ['no or deleted account (basis unknown)', t.claude.unknown]].filter(([, c]) => c.turns)
       .map(([name, c]) => `${name} ${usd(c.usd)} over ${c.turns} turn${c.turns === 1 ? '' : 's'}${c.priced_turns < c.turns ? ` (${c.turns - c.priced_turns} without a cost)` : ''}`).join('; ') + '.');
     if (t.codex_estimate.turns) lines.push(`Codex estimate (rates ${t.codex_estimate.rate_version}): covers ${t.codex_estimate.covered_turns} of ${t.codex_estimate.turns} turns; ${t.codex_estimate.unsupported_turns} with an unpriced model; cache writes excluded.`);
+    const a = t.agy_estimate;
+    if (a?.turns) {
+      const why = Object.entries(a.reasons).map(([k, n]) => `${n} ${k}`).join(', ');
+      const partial = Object.entries(a.partials).map(([k, p]) => `${p.turns} ${k}, ${usd(p.usd)} measured`).join('; ');
+      lines.push(`${agyHeadline(a)} (${a.allocation_version}). ${a.partial_turns} partial${partial ? ` (${partial})` : ''}; ${a.unestimated_turns} unestimated${why ? ` (${why})` : ''}; ${a.pending_turns} awaiting their quota probe.`
+        + (a.conflict_turns ? ` ${a.conflict_turns} turn${a.conflict_turns === 1 ? '' : 's'} had conflicting quota readings.` : '') + ` ${a.method}`);
+    }
     if (t.unpriced_turns) lines.push(`${t.unpriced_turns} turn${t.unpriced_turns === 1 ? '' : 's'} with no cost figure at all.`);
     const tk = t.tokens;
     lines.push(`Tokens: input ${compact(tk.input)}, output ${compact(tk.output)}, cache read ${compact(tk.cache_read)}, cache write ${compact(tk.cache_write)}` + (tk.counted_turns < t.turns ? ` (${t.turns - tk.counted_turns} turns reported none)` : '') + '.');
@@ -204,11 +224,12 @@ export function mountBurn({ host, read, scopes, window: initial = '7d', metric: 
   function breakdowns() {
     return data.breakdowns.filter(b => b.rows.length).map(b => h('details', { open: data.breakdowns.length === 1 || b.by === 'project' },
       h('summary', {}, `By ${b.by}`),
-      h('table', {}, h('tr', {}, h('th', {}, b.by[0].toUpperCase() + b.by.slice(1)), h('th', { class: 'n' }, 'Claude (SDK est.)'), h('th', { class: 'n' }, 'Codex (est.)'), h('th', { class: 'n' }, 'Tokens'), h('th', { class: 'n' }, 'Turns')),
+      h('table', {}, h('tr', {}, h('th', {}, b.by[0].toUpperCase() + b.by.slice(1)), h('th', { class: 'n' }, 'Claude (SDK est.)'), h('th', { class: 'n' }, 'Codex (est.)'), h('th', { class: 'n' }, 'Antigravity (est.)'), h('th', { class: 'n' }, 'Tokens'), h('th', { class: 'n' }, 'Turns')),
         b.rows.map(r => { const href = r.ref ? hrefFor(r.ref) : null; return h('tr', {},
           h('td', {}, href ? h('a', { href }, r.label) : r.label),
           h('td', { class: 'n' }, r.claude_sdk_usd == null ? '—' : usd(r.claude_sdk_usd)),
           h('td', { class: 'n' }, r.codex_turns ? `≈${usd(r.codex_estimate_usd)} (${r.codex_covered_turns}/${r.codex_turns})` : '—'),
+          h('td', { class: 'n' }, !r.agy_turns ? '—' : r.agy_covered_turns ? `≈${usd(r.agy_estimate_usd)} (${r.agy_covered_turns}/${r.agy_turns})` : `unavailable (0/${r.agy_turns})`),
           h('td', { class: 'n' }, r.tokens == null ? h('span', { class: 'unknown' }, 'unknown') : compact(r.tokens)), h('td', { class: 'n' }, r.turns)); }))));
   }
   function render() {

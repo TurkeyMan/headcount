@@ -15,7 +15,9 @@ import type { Account, MigrationOutcome, Position, Session, Spend, Staff, Switch
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
 import { awarenessNoticeSql, batchedNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
-import { CodexServer, accountProcessEnv, agyCommand, refreshAccount, refreshAccounts } from './accounts.ts';
+import { CodexServer, accountProcessEnv, agyCommand, refreshAccount, refreshAccounts, runAgy } from './accounts.ts';
+import { parseWeekly, probe as probeQuota, ReadSlots, type QuotaRead } from './agy-quota.ts';
+import { QuotaClusters, signInKey } from './agy-clusters.ts';
 import { GEMINI_RUNTIME_LIMITS, runAcpTurn, spawnAgyAcp } from './gemini-runtime.ts';
 import type { AcpProcess, AcpTurnResult } from './gemini-runtime.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
@@ -71,12 +73,18 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
   return out.join('\n\n');
 }
 
-export type WorkerBackends = { query?: typeof query; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer; gemini?: (env: NodeJS.ProcessEnv, cwd: string) => AcpProcess };
+export type WorkerBackends = { query?: typeof query; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer; gemini?: (env: NodeJS.ProcessEnv, cwd: string) => AcpProcess;
+  /** One `agy usage --json` read for the plan allocation probes (default: run agy for the account). */
+  agyQuota?: (account: Account) => Promise<QuotaRead> };
 export type HostOptions = {
   codexSandbox?: CodexSandbox;
   /** T-8: the operator's network ceiling for Codex (default: HARNESS_CODEX_NETWORK is not off). Roles can only remove network. */
   codexNetwork?: boolean;
   sharedWorkdirs?: string[]; backends?: WorkerBackends;
+  /** Wait after an Antigravity sign-in's last turn before its after-probe, for quota that lags (default 0). */
+  agySettleMs?: number;
+  /** How long one quota probe waits for its reads (default 15 s; tests shorten it). */
+  agyProbeBudgetMs?: number;
   maxConcurrent?: number; pollMs?: number; debounceMs?: number; batchMs?: number; usageEveryMs?: number;
   idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
   onRestart?: () => void; restartAllowed?: () => boolean; landingTick?: () => void; coordinated?: CoordinatedProviderEntry;
@@ -98,7 +106,9 @@ function executionRole(h: Harness, s: Session) {
 type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
-export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
+export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean;
+  /** The Antigravity quota cluster this turn joined. */
+  quotaCluster?: number };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
 
 /** A runtime's running totals for a whole session (T-41). Token fields are absent when the runtime gave none. */
 export type Totals = { cost: number; in?: number; out?: number; cache_read?: number; cache_write?: number };
@@ -239,9 +249,11 @@ export class Host {
   h: Harness;
   private running = new Map<number, Live>();
   private timer?: ReturnType<typeof setInterval>;
-  private opts: Required<Omit<HostOptions, 'onRestart' | 'coordinated' | 'backends' | 'otherLoad' | 'worktreeQueue' | 'forge'>>
-    & Pick<HostOptions, 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'forge'>;
+  private opts: Required<Omit<HostOptions, 'onRestart' | 'coordinated' | 'backends' | 'otherLoad' | 'worktreeQueue' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs'>>
+    & Pick<HostOptions, 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs'>;
   private backends: WorkerBackends;
+  /** Antigravity plan allocation: clusters of overlapping turns per sign-in and their quota probes. */
+  readonly quota: QuotaClusters;
   private optionSources: Record<keyof HostValues, string>;
   private usageDue = 0;
   private clockDue = 0;
@@ -313,6 +325,15 @@ export class Host {
     if (opts.coordinated) installProviderEntry(h, opts.coordinated);
     else if (hasProviderEntry(h) || isProviderHome(h)) throw Error('Bound Harness requires its coordinated Host; no legacy fallback');
     this.backends = opts.backends ?? {};
+    const quotaRead = this.backends.agyQuota ?? (async (a: Account): Promise<QuotaRead> => {
+      const r = await runAgy(h, a, ['usage', '--json']);
+      return r.error ? { error: r.error } : parseWeekly(r.out);
+    });
+    // One set of read slots per sign-in (not per account record), held until each agy process ends, so probes never stack
+    // processes past the cap.
+    const slots = new Map<string, ReadSlots>();
+    const slotsFor = (a: Account) => { const key = signInKey(a); let s = slots.get(key); if (!s) slots.set(key, s = new ReadSlots(3)); return s; };
+    this.quota = new QuotaClusters(h, a => probeQuota(() => quotaRead(a), { slots: slotsFor(a), budgetMs: opts.agyProbeBudgetMs }), { settleMs: opts.agySettleMs ?? 0, log: line => this.opts.log(`[host] ${line}`) });
     this.opts = { ...HOST_DEFAULTS, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, accountProbes: true, ...opts,
       sharedWorkdirs: opts.sharedWorkdirs === undefined ? workerWorkdirsFromEnv() : sharedWorkerWorkdirs(opts.sharedWorkdirs),
       codexSandbox: codexSandbox(opts.codexSandbox ?? process.env.HARNESS_CODEX_SANDBOX), codexNetwork: opts.codexNetwork ?? CODEX_NETWORK };
@@ -367,6 +388,7 @@ export class Host {
       if (added) this.opts.log(`[host] registered this machine's Antigravity CLI sign-in as account ${added}`);
     }
     this.warnHomesInCheckout();
+    try { this.quota.recover(); } catch (e) { this.opts.log(`[host] quota clusters could not be recovered: ${(e as Error).message}`); }
     let clean = false;
     try { clean = JSON.parse(readFileSync(this.h.context.hostAlivePath, 'utf8')).clean === true; } catch { /* first or unclean start */ }
     this.opts.log(`[host] previous exit: ${clean ? 'clean' : 'unclean or first start'}`);
@@ -1214,7 +1236,7 @@ export class Host {
     const convs = allConvs.filter(c => !carried.includes(c) || handled.has(c));
     // T-41: the turn's spend goes on the ledger whatever happens to the session next. Bookkeeping only: a failure here is logged
     // and never changes what happens to the session.
-    let cost = 0;
+    let cost = 0, ledgerId: number | null = null;
     try {
       const cur = h.session(sessionId);
       let spend = NO_SPEND, mark: Totals | null = cur.usage_mark ? JSON.parse(cur.usage_mark) : null;
@@ -1223,9 +1245,11 @@ export class Host {
       cost = spend.cost_usd ?? 0;
       h.db.tx(() => {
         h.db.run('UPDATE sessions SET usage_mark=?, cost_usd=cost_usd+? WHERE id=?', mark ? JSON.stringify(mark) : null, cost, sessionId);
-        h.recordTurn(cur, spend, convs, { started_at: startedAt, wake: startWake, cache: out.cache });
+        ledgerId = h.recordTurn(cur, spend, convs, { started_at: startedAt, wake: startWake, cache: out.cache });
       });
     } catch (e) { this.opts.log(`${tag} could not record the turn's spend: ${(e as Error).message}`); }
+    if (out.quotaCluster != null) try { this.quota.end(out.quotaCluster, ledgerId); }
+      catch (e) { this.opts.log(`${tag} could not close the turn's quota cluster: ${(e as Error).message}`); }
     // T-8: only a turn that completed has shown the agent its network line; a failed one announces it again next time
     if (network && network.label !== s.network_told && !out.error) try { h.db.run('UPDATE sessions SET network_told=? WHERE id=?', network!.label, sessionId); }
     catch (e) { this.opts.log(`${tag} could not record the network notice: ${(e as Error).message}`); }
@@ -1644,9 +1668,14 @@ export class Host {
     const { env: accountEnvironment, error: envError } = accountProcessEnv(h, account);
     if (envError) return { error: envError, retryable: false };
     const env = workerEnv(accountEnvironment, home);
+    // Plan allocation: the turn joins its sign-in's cluster (the first turn waits for the bounded before-probe). Bookkeeping
+    // only: a failure leaves the turn unestimated and never stops it.
+    let cluster: number | null = null;
+    if (account) try { cluster = await this.quota.begin(account); } catch (e) { this.opts.log(`[S-${sessionId}] quota probe skipped: ${(e as Error).message}`); }
+    const joined = cluster != null ? { quotaCluster: cluster } : {};
     let proc: AcpProcess;
     try { proc = (this.backends.gemini ?? spawnAgyAcp)(env, home); }
-    catch (e) { return { error: (e as Error).message, retryable: false }; }
+    catch (e) { return { error: (e as Error).message, retryable: false, ...joined }; }
     const ctl = new AbortController();
     let aborted = false;
     this.running.set(sessionId, { abort: () => { aborted = true; ctl.abort(); setTimeout(() => proc.kill(), 1500).unref(); } });
@@ -1666,19 +1695,23 @@ export class Host {
           onTranscript: line => this.transcript(sessionId, line) }),
         proc.exited.then((): AcpTurnResult => ({ sessionId: null, error: `Antigravity exited unexpectedly: ${proc.stderr().replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').pop()?.slice(0, 300) ?? ''}` })),
       ]);
+    } catch (e) {
+      // As the caller would report it, but still closing this turn's place in its quota cluster.
+      const message = (e as Error).message;
+      return { error: message, ...(isTransientError(message) ? { transient: true as const } : {}), ...joined };
     } finally {
       proc.kill();
       await Promise.race([proc.exited, new Promise(r => setTimeout(r, 5000).unref())]);
     }
-    if (aborted) return { error: 'aborted by host' };
+    if (aborted) return { error: 'aborted by host', ...joined };
     const u = result.usage;
     const spend: Spend = u ? { cost_usd: null, tokens_in: num(u.inputTokens), tokens_out: num(u.outputTokens), cache_read: num(u.cachedReadTokens), cache_write: num(u.cachedWriteTokens) } : NO_SPEND;
     let error = result.error;
     if (!error && result.stopReason !== 'end_turn') error = result.stopReason === 'cancelled' ? 'turn interrupted' : `Antigravity stopped the turn: ${result.stopReason}`;
-    if (result.authRequired) return { error: `Account ${account?.name ?? 'default'} is not signed in to Antigravity (run agy in its profile to sign in)`, retryable: false, spend };
+    if (result.authRequired) return { error: `Account ${account?.name ?? 'default'} is not signed in to Antigravity (run agy in its profile to sign in)`, retryable: false, spend, ...joined };
     const limited = error && isLimitError(error) ? { reason: error.slice(0, 160) } : undefined;
     if (!error) this.usageSoon();
-    return { error, ...(!error ? { completedNormally: true as const } : {}), ...(isTransientError(error) ? { transient: true as const } : {}), spend, ...(limited ? { limited } : {}) };
+    return { error, ...(!error ? { completedNormally: true as const } : {}), ...(isTransientError(error) ? { transient: true as const } : {}), spend, ...(limited ? { limited } : {}), ...joined };
   }
 
   /** Close a session for good: clean the home directory and retire temporary workers. */
