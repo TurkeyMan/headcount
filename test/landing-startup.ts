@@ -55,7 +55,7 @@ function dependencyFixture(target: string, version = '1.0.0', rejectPromotion = 
   npm(target, 'install', '--ignore-scripts', '--no-audit', '--no-fund');
 }
 
-type Mode = 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery' | 'github-dependency' | 'github-deps-repair' | 'github-deps-hold' | 'github-deps-bootstrap' | 'github-deps-bootstrap-fail'
+type Mode = 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery' | 'github-dependency' | 'github-deps-repair' | 'github-deps-hold' | 'github-deps-bootstrap' | 'github-deps-bootstrap-fail' | 'github-deps-bootstrap-fallback'
   | 'plain-deps';
 function createFixture(mode: Mode) {
   const target = join(root, mode, 'checkout'), home = join(root, mode, 'home');
@@ -105,8 +105,16 @@ function createFixture(mode: Mode) {
   const reviewBase = git(target, 'rev-parse', 'HEAD');
   git(target, 'switch', '-c', 'topic');
   const cli = join(target, 'src', 'cli.ts'), marker = join(home, 'application-source-loaded');
+  const checkBootstrap = bootstrap ? `if (process.argv.includes('serve')) {
+    if (process.env.HARNESS_USER !== undefined || process.env.HARNESS_SESSION !== undefined)
+      throw new Error('Fixture successor inherited a requester identity');
+    if (process.argv[process.argv.indexOf('--as') + 1] !== 'boss')
+      throw new Error('Fixture successor did not use the human operator');
+    if (${mode === 'github-deps-bootstrap-fallback'} && !process.env.FIXTURE_OPERATOR_LAUNCHER)
+      throw new Error('Fixture direct successor exited before readiness');
+  }\n` : '';
   writeFileSync(cli, `import { writeFileSync as writeFixtureMarker } from 'node:fs';\nwriteFixtureMarker(${JSON.stringify(marker)}, 'candidate loaded');\n` +
-    readFileSync(cli, 'utf8'));
+    checkBootstrap + readFileSync(cli, 'utf8'));
   writeFileSync(join(target, 'tracked'), 'candidate');
   if (mode === 'github-dependency') writeFileSync(lock, JSON.stringify({
     lockfileVersion: 3, packages: { 'node_modules/new-runtime-package': { version: '1.0.0' } },
@@ -130,7 +138,11 @@ function createFixture(mode: Mode) {
   writeFileSync(join(target, 'seed.log'), 'keep untracked');
   const dbPath = join(home, 'harness.db'), h = new Harness(new DB(dbPath));
   const boss = h.hire({ handle: 'boss', kind: 'human' }).id;
-  if (bootstrap) h.hire({ handle: 'worker', kind: 'agent' });
+  if (bootstrap) {
+    h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
+    h.hire({ handle: 'fixture-manager', kind: 'agent', position: 'manager' });
+    h.hire({ handle: 'worker', kind: 'agent' });
+  }
   h.db.run("INSERT INTO startup_guidance (singleton,company_name,company_text) VALUES (1,'Fixture company','')");   // serve requires the startup guidance record (not T-218 registration)
   if (github) {
     git(target, 'clone', '--bare', '.', remote);
@@ -377,8 +389,9 @@ try {
     }
   }
 
-  for (const mode of process.platform === 'win32' ? ['github-deps-bootstrap', 'github-deps-bootstrap-fail'] as const : []) {
-    const f = createFixture(mode), failPromotion = mode.endsWith('-fail');
+  for (const mode of process.platform === 'win32' ? ['github-deps-bootstrap', 'github-deps-bootstrap-fail',
+    'github-deps-bootstrap-fallback'] as const : []) {
+    const f = createFixture(mode), failPromotion = mode.endsWith('-fail'), expectFallback = mode.endsWith('-fallback');
     const port = await unusedPort(), staging = join(root, mode, 'dependency-stage');
     mkdirSync(staging);
     const install = join(root, mode, 'operator-bootstrap'), configPath = join(install, 'deployment.json');
@@ -401,12 +414,25 @@ try {
           ? { status: 'passed', sha, runId: 123, attempt: 2 }
           : { status: 'pending', reason: 'Fixture check pending' };
       }`);
-    const config = { checkout: f.target, home: f.home, staging, preflight: join(stable, files[0]), port, manager: 'boss', max: 0 };
+    const operatorLauncher = join(install, 'start-serve.ps1');
+    const config = { checkout: f.target, home: f.home, staging, preflight: join(stable, files[0]),
+      port, manager: 'fixture-manager', operator: 'boss', operatorLauncher, max: 0 };
     const setConfig = (value = config) => writeFileSync(configPath, JSON.stringify(value));
     setConfig();
     const env = { ...process.env, HARNESS_HOME: f.home, HARNESS_LAND_SOURCE: f.remote, HARNESS_FOLLOW_GITHUB: '1',
       HARNESS_LAND_PREFLIGHT_SHA256: pin, HARNESS_GITHUB_CI_WORKFLOW_BLOB: git(f.target, 'rev-parse', 'HEAD:.github/workflows/full-suite.yml') };
     const serveArgs = ['--import', preload, f.cli, 'serve', '--as', 'boss', '--max', '0', '--port', String(port)];
+    const psLiteral = (value: string) => "'" + value.replaceAll("'", "''") + "'";
+    writeFileSync(operatorLauncher, [
+      "$ErrorActionPreference = 'Stop'",
+      "if (Test-Path Env:HARNESS_USER) { throw 'Inherited HARNESS_USER' }",
+      "if (Test-Path Env:HARNESS_SESSION) { throw 'Inherited HARNESS_SESSION' }",
+      "$env:FIXTURE_OPERATOR_LAUNCHER = '1'",
+      'Start-Process -WindowStyle Hidden -FilePath ' + psLiteral(process.execPath)
+        + ' -ArgumentList ' + psLiteral(serveArgs.map(value => '"' + value + '"').join(' '))
+        + ' -RedirectStandardOutput ' + psLiteral(join(install, 'fallback-stdout.log'))
+        + ' -RedirectStandardError ' + psLiteral(join(install, 'fallback-stderr.log')),
+    ].join('\r\n'));
     const old = spawn(process.execPath, serveArgs, { cwd: f.target, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const oldExit = once(old, 'exit');
     let recovered: ReturnType<typeof spawn> | undefined;
@@ -422,7 +448,8 @@ try {
     };
     const cli = (args: string[] = [], overrides: NodeJS.ProcessEnv = {}, candidate = f.candidate) =>
       execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', bootstrap, configPath, candidate, ...args],
-        { cwd: install, env: { ...env, ...overrides }, encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 30_000 });
+        { cwd: install, env: { ...env, HARNESS_USER: 'fixture-manager', HARNESS_SESSION: '999', ...overrides },
+          encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 30_000 });
     const listening = async () => {
       try {
         const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1000) });
@@ -444,6 +471,11 @@ try {
       assert.throws(() => cli(), /Stage outside the checkout/);
       setConfig({ ...config, manager: 'worker' });
       assert.throws(() => cli(), /existing manager restart command failed/);
+      setConfig({ ...config, operator: 'fixture-manager' });
+      assert.throws(() => cli(), /operator must be an active local human/);
+      setConfig({ ...config, operatorLauncher: join(staging, 'start-serve.ps1') });
+      cpSync(operatorLauncher, join(staging, 'start-serve.ps1'));
+      assert.throws(() => cli(), /Keep the normal operator launcher outside/);
       setConfig();
       assert.throws(() => cli([], { HARNESS_GITHUB_CI_WORKFLOW_BLOB: 'a'.repeat(40) }), /pinned follower environment/);
       assert.throws(() => cli([], { HARNESS_LAND_PREFLIGHT_SHA256: 'bad-pin' }), /preload files do not match/);
@@ -488,9 +520,16 @@ try {
         assert.equal(row.state, 'succeeded');
         assert.notEqual(JSON.parse(readFileSync(marker, 'utf8')).pid, old.pid);
         assert.ok(await listening());
-        console.log('PASS installed Windows bootstrap previews and applies via a detached runner to an older Serve');
+        const launchOutput = readFileSync(log, 'utf8');
+        assert.equal(runnerOutput.includes('Starting the normal operator launcher once'), expectFallback);
+        assert.equal(launchOutput.includes('Fixture direct successor exited before readiness'), expectFallback);
+        assert.equal(existsSync(join(install, 'fallback-stdout.log')), expectFallback);
+        console.log(expectFallback
+          ? 'PASS the normal operator launcher recovered a failed direct successor with a clean identity'
+          : 'PASS installed Windows bootstrap uses an agent manager to drain and a human operator to start the successor');
       } else {
         assert.equal(row.state, 'blocked');
+        assert.doesNotMatch(runnerOutput, /Starting the normal operator launcher/);
         assert.ok(row.detail.includes(backups[0]), row.detail);
         assert.equal(JSON.parse(readFileSync(marker, 'utf8')).clean, true);
         assert.equal(await listening(), false);

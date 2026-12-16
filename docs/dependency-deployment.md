@@ -6,7 +6,7 @@ The standalone bootstrap deploys an exact, verified GitHub master commit with a 
 
 1. Copy the reviewed `src/dependency-deploy.ts`, `src/landing-worktree.ts`, `src/serve-dependencies.ts` and `src/github-master-ci.ts` from the approved source into a single operator-owned directory outside the checkout and company home. Record their SHA-256 hashes with the reviewed release. Use the existing launcher’s Node and npm and its pinned follower environment. Keep the installed landing preload pair unchanged.
 2. Create an ordinary staging directory on the checkout volume, outside the checkout and company home. Keep the bootstrap, config and stage writable only by the operator identity. If Full workers share that identity, the bootstrap provides a fixed operational interface under shared trust. An installation that needs an OS privilege boundary requires a separate identity and qualified paths.
-3. Save a JSON config beside the bootstrap. Copy the actual effective port, maximum and optional registry flag from the current launcher. Omit `companies` when the registry is selected by the existing company config. The configured manager must have authority to call `host_restart`. The existing launch settings must be expressible with this configuration and the operator environment.
+3. Save a JSON config beside the bootstrap. Copy the actual effective port, maximum and optional registry flag from the current launcher. Omit `companies` when the registry is selected by the existing company config. Set `manager` to the identity authorized to call `host_restart` and `operator` to the active local human used by normal Serve. Set `operatorLauncher` to the existing operator-owned PowerShell launcher, outside the checkout, home and stage. It must start the same Serve with the same settings and run without prompts under the operator's PowerShell policy.
 
 ```json
 {
@@ -15,6 +15,8 @@ The standalone bootstrap deploys an exact, verified GitHub master commit with a 
   "staging": "D:\\HeadcountOperator\\dependency-stage",
   "preflight": "D:\\HeadcountOperator\\landing-preflight.ts",
   "manager": "morgan",
+  "operator": "manu",
+  "operatorLauncher": "D:\\HeadcountOperator\\start-harness.ps1",
   "port": 4780,
   "max": 4
 }
@@ -37,5 +39,5 @@ The second command launches a detached runner and prints the log path. The runne
 
 - Before the blocked row, the old Serve and dependency tree remain usable. The log records the reason and the isolated stage.
 - A blocked row identifies unresolved drain or promotion. Keep the stage and `previous-node_modules` when present. Verify that the runner and old Serve have exited and inspect the recorded base, candidate, stage and previous modules path. If the candidate is checked out with a failing dependency tree, retain that tree separately. Restore the recorded base and its `previous-node_modules` together. Confirm a clean base checkout, verify locked versions and runtime imports, then record the rollback and relaunch with the existing launcher. If either side cannot be matched to the journal, leave the refusal in place for operator reconciliation.
-- A `restart_pending` row means the promoted pair verified and successor readiness is outstanding. Inspect `host-serve.out.log` and the listener under the normal follower recovery procedure.
-- Never discard a stale stage or release the standalone runner lock while a runner may still be active. No automatic retry consumes a second approval.
+- A `restart_pending` row means the promoted pair verified and successor readiness is outstanding. Both successor launch paths clear `HARNESS_USER` and `HARNESS_SESSION`. If the direct successor exits before readiness and there is no ready listener, the runner tries the normal operator launcher once. If a successor is still alive when readiness times out, check its process and listener before relaunching. The runner keeps the promoted pair and journal for reconciliation if neither launch reaches readiness.
+- Never discard a stale stage or release the standalone runner lock while a runner may still be active. The launcher fallback reuses the same deployment and never repeats promotion.
