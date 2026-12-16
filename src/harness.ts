@@ -3203,7 +3203,7 @@ export class Harness {
       summary: `S-${id}: ${selection.explicit ? 'uses' : 'selected'} ${c.model ?? 'the provider default'} on ${c.account.name}. ${selection.reason}`,
       payload: { account: c.account.name, account_id: c.account.id, model: c.model, runtime: this.runtimeOf(c.account), ...(selection.explicit ? { explicit: true } : {}),
         reason: selection.reason, quota: c.quota, used_pct: c.used_pct, resets_at: c.resets_at,
-        pace: c.pace, reserve: c.reserve, weekly: c.weekly,
+        pace: c.pace, score: c.score, weekly: c.weekly,
         checked_at: c.checked_at, compatibility: c.compatibility, excluded: selection.excluded, considered: selection.considered } });
   }
 
@@ -3282,7 +3282,7 @@ export class Harness {
     return { explicit: true, reason, excluded: [], considered: [],
       choice: { account, model, order: 0, compatibility: last.ok === true && Array.isArray(last.models) && last.models.some((m: any) => m?.id === model) ? 'reported' : 'unknown',
         quota: 'unknown', note: 'explicit choice', used_pct: null, resets_at: null, checked_at: Number.isFinite(checked) ? new Date(checked).toISOString() : null,
-        active: 0, pace: null, reserve: false, weekly: [] } };
+        active: 0, pace: null, score: null, weekly: [] } };
   }
 
   /** T-222: record why the host could not start an agent, for the agent page. Cleared by queuePrompt's next new session. */

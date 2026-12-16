@@ -4,7 +4,7 @@ import { IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, MAX_AGENT_CHAT, AGENT_BURST, AGENT
 import { CLOCK_SCAN_MS, CLOCK_DAY_MS, DECISION_REMINDER_MS } from './clock.ts';
 import { RECORD_DORMANT_MS } from './records.ts';
 import { CODEX_RATE_VERSION, CODEX_RATES } from './codex-cost.ts';
-import { WORKER_USAGE_MAX_AGE_MS, WEEKLY_RESERVE_RELAX_MS } from './worker-selection.ts';
+import { WORKER_USAGE_MAX_AGE_MS, WEEKLY_TARGET_RAMP_HOURS, WEEKLY_TARGET_FINAL_HOURS } from './worker-selection.ts';
 
 /** Shared with Host so displayed defaults cannot drift from constructor defaults. */
 export const HOST_DEFAULTS = Object.freeze({ maxConcurrent: 4, pollMs: 1500, debounceMs: 2000, batchMs: 5 * 60_000,
@@ -106,8 +106,8 @@ export function settingsView(input: { home: string; host?: HostObservation; port
     ['outageBackoffMs', '60000, 300000, 900000', 'Runtime outage retry backoff schedule (ms)', 'src/host.ts: OUTAGE_BACKOFF'],
     ['outageJitterMs', '0–10000 (stable per session)', 'Stable jitter added to outage backoff', 'src/host.ts: outageDelay'],
     ['workerUsageMaxAgeMs', WORKER_USAGE_MAX_AGE_MS, 'Maximum age of known worker quota observations (ms)', 'src/worker-selection.ts: WORKER_USAGE_MAX_AGE_MS'],
-    ['workerWeeklyReservePct', 90, 'Soft weekly reserve threshold; not a concurrency cap', 'src/worker-selection.ts: selectWorker'],
-    ['workerWeeklyReserveRelaxMs', WEEKLY_RESERVE_RELAX_MS, 'Relax soft reserve near weekly reset (ms)', 'src/worker-selection.ts: WEEKLY_RESERVE_RELAX_MS'],
+    ['workerWeeklyTargetRampHours', WEEKLY_TARGET_RAMP_HOURS, 'Hours before reset when the weekly target starts rising from 80%', 'src/worker-selection.ts: WEEKLY_TARGET_RAMP_HOURS'],
+    ['workerWeeklyTargetFinalHours', WEEKLY_TARGET_FINAL_HOURS, 'Hours before reset when the weekly target reaches 90% and starts rising toward 100%', 'src/worker-selection.ts: WEEKLY_TARGET_FINAL_HOURS'],
     ['workerPaceElapsedFloorHours', 1, 'Elapsed-cycle floor in weekly pace ranking', 'src/worker-selection.ts: selectWorker'],
     ['workerWorkdirLimit', 64, 'Maximum configured shared workdir entries', 'src/worker-workdirs.ts: sharedWorkerWorkdirs'],
     ['chatTicketRefBudgetChars', 1000000, 'Maximum chat text scanned for readable ticket references', 'src/web.ts: chatTicketRefs'],

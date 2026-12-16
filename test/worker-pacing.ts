@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { selectWorker, WEEK_MS, WEEKLY_RESERVE_RELAX_MS } from '../src/worker-selection.ts';
+import { selectWorker, WEEK_MS } from '../src/worker-selection.ts';
 import type { Account } from '../src/harness.ts';
 
 const at = Date.parse('2026-12-12T12:00:00Z'), hour = 3600_000, model = 'gpt-6.1-sol', opus = 'claude-opus-5-5';
@@ -16,17 +16,31 @@ assert.equal(pick(a, b).choice?.account.id, 1, 'relative cycle pace reverses raw
 assert.ok(Math.abs(pick(a).choice!.pace! - .5) < 1e-8);
 assert.equal(pick(account(1, [weekly(40, .5)]), account(2, [weekly(20, .5)])).choice?.account.id, 2);
 
-// Reserve is a soft tier. Exactly six hours relaxes it; exactly90% enables it before that.
-const reserved = account(1, [weekly(90, .95)]), unreserved = account(2, [weekly(89.99, .1)]);
-assert.equal(pick(reserved, unreserved).choice?.account.id, 2);
-assert.equal(pick(reserved).choice?.reserve, true);
-assert.match(pick(reserved).reason, /no unreserved known-quota candidate/);
-const boundary = (remaining: number) => account(1, [{ ...weekly(90, .5), resets_at: iso(at + remaining) }]);
-assert.equal(pick(boundary(WEEKLY_RESERVE_RELAX_MS)).choice?.reserve, false);
-assert.equal(pick(boundary(WEEKLY_RESERVE_RELAX_MS + 1)).choice?.reserve, true);
-assert.equal(pick(boundary(WEEKLY_RESERVE_RELAX_MS - 1)).choice?.reserve, false);
-assert.equal(pick(boundary(WEEKLY_RESERVE_RELAX_MS), unreserved).choice?.account.id, 1);
-assert.equal(pick(reserved, account(3, [], {})).choice?.account.id, 1, 'unknown is not an unreserved known alternative');
+const near = (used: number, hoursLeft: number, key?: string) =>
+  ({ ...weekly(used, .5, key), resets_at: iso(at + hoursLeft * hour) });
+const windowAt = (used: number, hoursLeft: number) => pick(account(1, [near(used, hoursLeft)])).choice!.weekly[0];
+const approx = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-8, `${actual} != ${expected}`);
+for (const [hoursLeft, target] of [[72, .8], [48, .8], [36, .85], [24, .9], [12, .95]]) {
+  const window = windowAt(target * 100, hoursLeft);
+  approx(window.target, target);
+  approx(window.bias, 0);
+}
+approx(windowAt(80, 36).bias, -.0375);
+approx(windowAt(89, 36).bias, .10);
+approx(windowAt(85, 24).bias, -.075);
+assert.ok(windowAt(99, 12).bias > 0, 'near-exhausted accounts still have a penalty in the final day');
+assert.ok(windowAt(95, 6).bias < 0, 'late headroom gets a boost');
+for (const boundary of [48, 24]) {
+  const delta = 1 / hour;
+  assert.ok(Math.abs(windowAt(89, boundary + delta).bias - windowAt(89, boundary - delta).bias) < 1e-6);
+}
+const chatClaude = account(1, [near(89.2, 44, 'claude:seven_day')], {}, 'claude');
+const chatCodex = account(2, [weekly(26, .26 / 1.3565)]);
+const chat = pick(chatClaude, chatCodex);
+assert.equal(chat.choice?.account.id, 2, 'the curve preserves Claude headroom in the Chat Markdown spawn');
+assert.ok(chat.considered[1].pace! < chat.considered[0].pace!, 'unadjusted pace would have preferred Claude');
+assert.equal(pick(chatClaude, account(3, [])).choice?.account.id, 1, 'a known pressured account still outranks unknown quota');
+assert.equal(pick(chatClaude).choice?.account.id, 1, 'the bias never excludes the only eligible account');
 
 // Exact cycle start and hour-floor boundaries are finite; sample must belong to this cycle.
 for (const elapsedMs of [0, hour - 1, hour, hour + 1]) {
@@ -55,8 +69,13 @@ assert.equal(pick(account(1, [weekly(10, .5, 'codex:unmapped-model:secondary:100
 // Known model-specific pressure participates; another model's non-exhausted allowance does not.
 const claude = (windows: object[]) => account(3, windows, {}, 'claude');
 const overall = weekly(20, .5, 'claude:seven_day'), scoped = weekly(90, .5, 'claude:seven_day_opus');
-assert.equal(pick(claude([overall, scoped])).choice?.reserve, true);
+approx(pick(claude([overall, scoped])).choice!.score!, 2.05);
 assert.equal(pick(claude([overall, scoped])).choice?.pace, 1.8);
+const mixedWindows = pick(claude([weekly(70, .5, 'claude:seven_day'), near(95, 36, 'claude:seven_day_opus')])).choice!;
+const [overallWindow, scopedWindow] = mixedWindows.weekly;
+assert.ok(overallWindow.pace > scopedWindow.pace);
+assert.ok(overallWindow.score < scopedWindow.score);
+assert.equal(mixedWindows.score, scopedWindow.score, 'the worst adjusted window determines the score');
 assert.equal(pick(claude([overall])).choice?.weekly.length, 1, 'absent scope is not synthesized as zero');
 assert.equal(pick(claude([overall, weekly(99, .5, 'claude:seven_day_sonnet')])).choice?.pace, .4);
 assert.equal(pick(claude([overall, weekly(10, .5, 'claude:unidentified')])).choice?.quota, 'unknown');
@@ -64,7 +83,7 @@ const unresolved = { account_id: 3, model: null };
 const uncertain = claude([weekly(5, .5, 'claude:seven_day'), weekly(95, .5, 'claude:seven_day_opus')]);
 assert.equal(selectWorker([unresolved], [uncertain], new Map(), at, true).choice?.quota, 'unknown');
 assert.equal(selectWorker([unresolved, model], [uncertain, account(1, [weekly(20, .5)])], new Map(), at, true).choice?.account.id, 1,
-  'an unresolved Claude default with model-specific windows cannot outrank known unreserved quota');
+  'an unresolved Claude default with model-specific windows cannot outrank known quota');
 assert.equal(selectWorker([unresolved], [claude([overall])], new Map(), at, true).choice?.quota, 'known');
 const aliases = [account(1, [weekly(40, .8)], { identity: 'same-sign-in' }), account(2, [weekly(40, .8)], { identity: 'same-sign-in' })];
 assert.equal(pick(...aliases).choice?.account.id, 1);
@@ -96,7 +115,10 @@ assert.equal(pick(account(1, [])).choice?.pace, null);
   assert.deepEqual(fable.weekly.map(w => w.key), ['claude:seven_day', 'claude:model:Fable'], 'bucket sharing the weekly reset joins that cycle');
   const heavyFable = account(1, [JSON.parse(live.usage_json!).windows[1], { key: 'claude:model:Fable', label: 'Fable', used_pct: 95, resets_at: fableReset }],
     { checked_at, models: [{ id: 'claude-fable-5-2' }] }, 'claude');
-  assert.equal(selectWorker(['claude-fable-5-2'], [heavyFable], new Map(), now).choice?.reserve, true, 'bucket pressure counts for its own models');
+  const heavyChoice = selectWorker(['claude-fable-5-2'], [heavyFable], new Map(), now).choice!;
+  const heavyBucket = heavyChoice.weekly.find(w => w.key === 'claude:model:Fable')!;
+  assert.ok(heavyBucket.bias > 0, 'bucket pressure counts for its own models');
+  assert.equal(heavyChoice.score, heavyBucket.score);
   const offCycle = account(1, [JSON.parse(live.usage_json!).windows[1], { key: 'claude:model:Fable', label: 'Fable', used_pct: 5, resets_at: iso(now + 3600_000) }],
     { checked_at, models: [{ id: opus }, { id: 'claude-fable-5-2' }] }, 'claude');
   assert.equal(selectWorker(['claude-fable-5-2'], [offCycle], new Map(), now).choice?.quota, 'unknown', 'bucket with its own reset has no known cycle');
@@ -123,4 +145,4 @@ assert.equal(pick(account(1, [])).choice?.pace, null);
   assert.equal(mixed.choice?.account.id, 1);
   assert.ok(mixed.excluded.some(x => x.account === 'account-2' && /quota unknown \(quota windows missing, invalid or expired\); ranked behind known-quota candidates/.test(x.reason)));
 }
-console.log('PASS weekly relative pace, soft reserve, six-hour boundary, cycle/sample validity, model applicability, holds, unknown fallback and stable alias ties');
+console.log('PASS weekly targets, adjusted ranking, cycle/sample validity, model applicability, holds, unknown fallback and stable alias ties');
