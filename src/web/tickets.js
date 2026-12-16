@@ -278,7 +278,7 @@ export function createTicketsView({sidebarHost,detailHost,context,api,tool,repor
         evidence.filter(r=>r.item_id===i.id).map(r=>el('button',{class:'link',type:'button',onclick:()=>{
           const row=detailHost.querySelector(`#command-result-${r.id}`);if(row){row.open=true;row.scrollIntoView({block:'nearest'});row.querySelector('summary').focus();}
         }},`R-${r.id}`))),
-      i.outcome?el('div',{class:'ticket-outcome'},linkify(i.outcome)):null,
+      i.outcome?el('div',{class:'ticket-outcome'},md(i.outcome,true)):null,
       canItems?el('button',{class:'link',type:'button','data-focus-key':'item-'+i.id,'aria-label':'Edit item #'+i.id,onclick:()=>editorFor().editTicketItem(t,i)},'Edit'):null);
     const groups=ITEM_KINDS.map(([kind,label])=>{
       const items=allItems.filter(i=>i.kind===kind),open=items.filter(i=>i.state==='open'),history=items.filter(i=>i.state!=='open');
