@@ -62,9 +62,12 @@ class Node {
   get textContent():string { return this.valueText + this.children.map(c=>c.textContent).join(''); }
 }
 const document = {createElement:(tag:string)=>new Node(tag), createTextNode:(s:string)=>new Node('#text',s), createDocumentFragment:()=>new Node()};
+// Chat text goes through the real markdown renderer, which builds nodes on the global document.
+(globalThis as any).document = document;
+const { renderMarkdown } = await import(new URL('../src/web/markdown.js', import.meta.url).href);
 let payload:any = {messages:[{id:1,author:'@other',at:'now',body}],ticket_refs:structuredClone(refs)};
 const pending: (()=>void)[]=[];
-const context = vm.createContext({contextReadAbort:new AbortController(),document, console, location:{hash:'#/conversations/C-1'}, S:{me:'manu'},
+const context = vm.createContext({renderMarkdown,contextReadAbort:new AbortController(),document, console, location:{hash:'#/conversations/C-1'}, S:{me:'manu'},
   api:async()=>structuredClone(payload), when:()=>'', keepDraft:()=>()=>{}, chatDraft:()=>({}), watchDraft:()=>{}, imageTray:()=>({strip:new Node(),count:()=>0}),
   setInterval:(fn:()=>void)=>{pending.push(fn);return 1;}, clearInterval:()=>{}, refresh:()=>{}, sendsOnEnter:()=>false });
 const script = inline;

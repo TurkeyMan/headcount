@@ -43,7 +43,7 @@ function spendChip(sp, what) {
 }
 return spendChip;
 }
-const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : /^D-\d+$/.test(ref) ? '#/decisions' : ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref : '#/kb/' + ref.slice(3);
+const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : /^D-\d+$/.test(ref) ? '#/decisions' : ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref.replace(':', '/message/') : '#/kb/' + ref.slice(3);   // C-n:m is one post
 /** Text with T-12, C-5, kb:slug and @handle turned into links. */
 function linkify(text) {
   const frag = document.createDocumentFragment(); let last = 0;
