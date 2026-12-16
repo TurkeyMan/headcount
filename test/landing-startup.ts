@@ -2,15 +2,17 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
+import { dependencyProblems } from '../src/serve-dependencies.ts';
 
 const root = mkdtempSync(join(process.cwd(), '.landing-startup-'));
+const bootstrapOnly = process.argv.includes('--dependency-bootstrap-only');
 const stable = join(root, 'operator-preflight');
 mkdirSync(stable);
 const files = ['landing-preflight.ts', 'landing-worktree.ts'];
@@ -39,25 +41,33 @@ const npm = (cwd: string, ...args: string[]) => process.platform === 'win32'
 
 // T-215: the fixture's own lock installs one package offline from a tracked tarball.
 // The application's real dependencies still resolve from the parent repository.
-function dependencyFixture(target: string) {
-  const vendor = join(target, '..', 'vendor-src');
+function dependencyFixture(target: string, version = '1.0.0', rejectPromotion = false) {
+  const vendor = join(target, '..', `vendor-src-${version}`);
   mkdirSync(vendor);
-  writeFileSync(join(vendor, 'package.json'), JSON.stringify({ name: 'fixture-dep', version: '1.0.0', type: 'module', main: 'index.js' }));
-  writeFileSync(join(vendor, 'index.js'), 'export const fixture = true;\n');
+  writeFileSync(join(vendor, 'package.json'), JSON.stringify({ name: 'fixture-dep', version, type: 'module', main: 'index.js' }));
+  writeFileSync(join(vendor, 'index.js'), (rejectPromotion
+    ? "if (import.meta.url.includes('/checkout/node_modules/')) throw new Error('Fixture rejects promoted import');\n" : '')
+    + 'export const fixture = true;\n');
   npm(vendor, 'pack', '--pack-destination', target, '--silent');
   writeFileSync(join(target, 'package.json'), JSON.stringify({ name: 'fixture-checkout', private: true, type: 'module',
-    dependencies: { 'fixture-dep': 'file:fixture-dep-1.0.0.tgz' } }, null, 2));
+    dependencies: { 'fixture-dep': `file:fixture-dep-${version}.tgz` } }, null, 2));
   writeFileSync(join(target, '.gitignore'), 'node_modules/\n');
   npm(target, 'install', '--ignore-scripts', '--no-audit', '--no-fund');
 }
 
-type Mode = 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery' | 'github-dependency' | 'github-deps-repair' | 'github-deps-hold'
+type Mode = 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery' | 'github-dependency' | 'github-deps-repair' | 'github-deps-hold' | 'github-deps-bootstrap' | 'github-deps-bootstrap-fail'
   | 'plain-deps';
 function createFixture(mode: Mode) {
   const target = join(root, mode, 'checkout'), home = join(root, mode, 'home');
   mkdirSync(target, { recursive: true });
   mkdirSync(home);
   cpSync(new URL('../src', import.meta.url), join(target, 'src'), { recursive: true });
+  const bootstrap = mode.startsWith('github-deps-bootstrap');
+  if (bootstrap) {
+    rmSync(join(target, 'src', 'dependency-deploy.ts'));
+    mkdirSync(join(target, '.github', 'workflows'), { recursive: true });
+    writeFileSync(join(target, '.github', 'workflows', 'full-suite.yml'), 'name: Fixture pinned workflow\n');
+  }
   cpSync(new URL('../package.json', import.meta.url), join(target, 'package.json'));
   // max=0 suppresses turns. Stub startup usage polling as well so the
   // fixture exercises the real CLI and listener without provider processes.
@@ -101,6 +111,7 @@ function createFixture(mode: Mode) {
   if (mode === 'github-dependency') writeFileSync(lock, JSON.stringify({
     lockfileVersion: 3, packages: { 'node_modules/new-runtime-package': { version: '1.0.0' } },
   }));
+  if (bootstrap) dependencyFixture(target, '2.0.0', mode === 'github-deps-bootstrap-fail');
   git(target, 'add', '.');
   git(target, 'commit', '-m', 'Fixture candidate topic');
   const reviewed = git(target, 'rev-parse', 'HEAD'), tree = git(target, 'rev-parse', 'HEAD^{tree}');
@@ -113,9 +124,13 @@ function createFixture(mode: Mode) {
   git(target, 'merge', '--no-ff', '-m', 'Fixture candidate merge', 'topic');
   const candidate = git(target, 'rev-parse', 'HEAD');
   git(target, 'switch', 'master');
+  if (bootstrap) {
+    npm(target, 'ci', '--ignore-scripts', '--no-audit', '--no-fund');
+  }
   writeFileSync(join(target, 'seed.log'), 'keep untracked');
   const dbPath = join(home, 'harness.db'), h = new Harness(new DB(dbPath));
   const boss = h.hire({ handle: 'boss', kind: 'human' }).id;
+  if (bootstrap) h.hire({ handle: 'worker', kind: 'agent' });
   h.db.run("INSERT INTO startup_guidance (singleton,company_name,company_text) VALUES (1,'Fixture company','')");   // serve requires the startup guidance record (not T-218 registration)
   if (github) {
     git(target, 'clone', '--bare', '.', remote);
@@ -162,7 +177,7 @@ async function stage(fixture: ReturnType<typeof createFixture>, mode: string) {
 }
 
 try {
-  for (const mode of ['foreign-merge', 'staged', 'mixed', 'committed'] as const) {
+  for (const mode of bootstrapOnly ? [] : ['foreign-merge', 'staged', 'mixed', 'committed'] as const) {
     const fixture = createFixture(mode);
     const port = await unusedPort();
     const args = [fixture.cli, 'serve', '--as', 'boss', '--max', '0', '--port', String(port)];
@@ -229,7 +244,7 @@ try {
       await exited;
     }
   }
-  for (const mode of ['github', 'github-recovery', 'github-dependency', 'github-deps-repair', 'github-deps-hold'] as const) {
+  for (const mode of bootstrapOnly ? [] : ['github', 'github-recovery', 'github-dependency', 'github-deps-repair', 'github-deps-hold'] as const) {
     const fixture = createFixture(mode);
     const port = await unusedPort();
     if (mode === 'github-recovery') {
@@ -362,8 +377,163 @@ try {
     }
   }
 
+  for (const mode of process.platform === 'win32' ? ['github-deps-bootstrap', 'github-deps-bootstrap-fail'] as const : []) {
+    const f = createFixture(mode), failPromotion = mode.endsWith('-fail');
+    const port = await unusedPort(), staging = join(root, mode, 'dependency-stage');
+    mkdirSync(staging);
+    const install = join(root, mode, 'operator-bootstrap'), configPath = join(install, 'deployment.json');
+    mkdirSync(install);
+    const bootstrap = join(install, 'dependency-deploy.ts');
+    const bootstrapSource = readFileSync(new URL('../src/dependency-deploy.ts', import.meta.url), 'utf8');
+    // The installed fixture reads a disposable remote and allows its local test tarball.
+    // Everything from CLI parsing and launch through drain and promotion is production code.
+    const sourceAnchor = "const SOURCE = 'https://github.com/TurkeyMan/headcount.git';";
+    const registryAnchor = 'npmCi(plan.stage, runtime.source === SOURCE);';
+    assert.ok(bootstrapSource.includes(sourceAnchor) && bootstrapSource.includes(registryAnchor));
+    writeFileSync(bootstrap, bootstrapSource.replace(sourceAnchor, () => `const SOURCE = ${JSON.stringify(f.remote)};`)
+      .replace(registryAnchor, 'npmCi(plan.stage, false);'));
+    for (const file of ['landing-worktree.ts', 'serve-dependencies.ts'])
+      cpSync(new URL(`../src/${file}`, import.meta.url), join(install, file));
+    const ciReady = join(install, 'ci-ready');
+    writeFileSync(join(install, 'github-master-ci.ts'), `import { existsSync } from 'node:fs';
+      export function createGithubMasterCiVerifier() {
+        return async sha => existsSync(${JSON.stringify(ciReady)})
+          ? { status: 'passed', sha, runId: 123, attempt: 2 }
+          : { status: 'pending', reason: 'Fixture check pending' };
+      }`);
+    const config = { checkout: f.target, home: f.home, staging, preflight: join(stable, files[0]), port, manager: 'boss', max: 0 };
+    const setConfig = (value = config) => writeFileSync(configPath, JSON.stringify(value));
+    setConfig();
+    const env = { ...process.env, HARNESS_HOME: f.home, HARNESS_LAND_SOURCE: f.remote, HARNESS_FOLLOW_GITHUB: '1',
+      HARNESS_LAND_PREFLIGHT_SHA256: pin, HARNESS_GITHUB_CI_WORKFLOW_BLOB: git(f.target, 'rev-parse', 'HEAD:.github/workflows/full-suite.yml') };
+    const serveArgs = ['--import', preload, f.cli, 'serve', '--as', 'boss', '--max', '0', '--port', String(port)];
+    const old = spawn(process.execPath, serveArgs, { cwd: f.target, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const oldExit = once(old, 'exit');
+    let recovered: ReturnType<typeof spawn> | undefined;
+    let output = '';
+    old.stdout.on('data', chunk => { output += chunk; });
+    old.stderr.on('data', chunk => { output += chunk; });
+    const marker = join(f.home, 'host.alive'), log = join(f.home, 'logs', 'host-serve.out.log');
+    const version = (dir: string) => JSON.parse(readFileSync(join(dir, 'node_modules', 'fixture-dep', 'package.json'), 'utf8')).version;
+    const readJournal = () => {
+      const db = new DB(f.dbPath);
+      try { return db.all<{ state: string; base_id: string; candidate_id: string; detail: string }>('SELECT * FROM github_deployments'); }
+      finally { db.raw.close(); }
+    };
+    const cli = (args: string[] = [], overrides: NodeJS.ProcessEnv = {}, candidate = f.candidate) =>
+      execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', bootstrap, configPath, candidate, ...args],
+        { cwd: install, env: { ...env, ...overrides }, encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 30_000 });
+    const listening = async () => {
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1000) });
+        await response.body?.cancel();
+        return response.ok;
+      }
+      catch { return false; }
+    };
+    try {
+      for (let i = 0; i < 150 && !(output.includes('[web]') && existsSync(marker)); i++) await delay(100);
+      assert.match(output, /\[web\]/);
+      assert.equal(existsSync(marker), true, output);
+      const oldMarker = JSON.parse(readFileSync(marker, 'utf8'));
+      assert.equal(oldMarker.pid, old.pid, output);
+      assert.equal(oldMarker.restartable, true, JSON.stringify(oldMarker));
+      assert.ok(!existsSync(join(f.target, 'src', 'dependency-deploy.ts')), 'the old Serve has no bootstrap implementation');
+      assert.equal(version(f.target), '1.0.0');
+      setConfig({ ...config, staging: f.target });
+      assert.throws(() => cli(), /Stage outside the checkout/);
+      setConfig({ ...config, manager: 'worker' });
+      assert.throws(() => cli(), /existing manager restart command failed/);
+      setConfig();
+      assert.throws(() => cli([], { HARNESS_GITHUB_CI_WORKFLOW_BLOB: 'a'.repeat(40) }), /pinned follower environment/);
+      assert.throws(() => cli([], { HARNESS_LAND_PREFLIGHT_SHA256: 'bad-pin' }), /preload files do not match/);
+      assert.throws(() => cli([], {}, f.base), /current upstream master/);
+      assert.throws(() => cli(), /exact master push check/);
+      writeFileSync(ciReady, 'verified');
+      const lockPath = join(staging, 'dependency-deploy.lock');
+      writeFileSync(lockPath, 'fixture holds runner lock');
+      assert.throws(() => cli(), /EEXIST/);
+      assert.equal(readFileSync(lockPath, 'utf8'), 'fixture holds runner lock');
+      rmSync(lockPath);
+      assert.equal(JSON.parse(cli().trim()).apply, false);
+      assert.deepEqual(readJournal(), []);
+      assert.equal(JSON.parse(readFileSync(marker, 'utf8')).pid, old.pid);
+      // execFileSync returns only after the launcher exits, while the detached runner
+      // continues through dependency staging, drain, and promotion.
+      assert.match(cli(['--apply']), /Started the dependency deployment runner/);
+      assert.notEqual(readJournal()[0]?.state, 'succeeded');
+      const runnerLog = join(staging, 'dependency-deploy.log');
+      let runnerOutput = '';
+      const outcome = failPromotion ? /promoted source and dependencies did not verify/ : /Serve is listening on deployment/;
+      for (let deadline = Date.now() + 150_000; Date.now() < deadline; await delay(250)) {
+        runnerOutput = readFileSync(runnerLog, 'utf8');
+        if (outcome.test(runnerOutput) && !existsSync(lockPath)) break;
+        if (!existsSync(lockPath) && /Error:|AssertionError/.test(runnerOutput)) break;
+      }
+      assert.match(runnerOutput, outcome);
+      assert.equal(existsSync(lockPath), false);
+      assert.equal((await oldExit)[0], 0);
+      assert.equal(git(f.target, 'rev-parse', 'HEAD'), f.candidate);
+      assert.equal(version(f.target), '2.0.0');
+      const backups = readdirSync(staging).map(dir => join(staging, dir, 'previous-node_modules'))
+        .filter(dir => existsSync(dir));
+      assert.equal(backups.length, 1);
+      assert.equal(JSON.parse(readFileSync(join(backups[0], 'fixture-dep', 'package.json'), 'utf8')).version, '1.0.0');
+      assert.equal(readFileSync(join(f.target, 'seed.log'), 'utf8'), 'keep untracked');
+      assert.match(readFileSync(log, 'utf8'), /requires follower recovery/);
+      const [row] = readJournal();
+      assert.equal(row.base_id, f.base);
+      assert.equal(row.candidate_id, f.candidate);
+      if (!failPromotion) {
+        assert.equal(row.state, 'succeeded');
+        assert.notEqual(JSON.parse(readFileSync(marker, 'utf8')).pid, old.pid);
+        assert.ok(await listening());
+        console.log('PASS installed Windows bootstrap previews and applies via a detached runner to an older Serve');
+      } else {
+        assert.equal(row.state, 'blocked');
+        assert.ok(row.detail.includes(backups[0]), row.detail);
+        assert.equal(JSON.parse(readFileSync(marker, 'utf8')).clean, true);
+        assert.equal(await listening(), false);
+        assert.throws(() => execFileSync(process.execPath, serveArgs, { cwd: f.target, env, stdio: 'pipe' }), /requires follower recovery/);
+        assert.equal(readJournal()[0].state, 'blocked');
+        // Recover the matching old source and retained modules in this disposable fixture.
+        renameSync(join(f.target, 'node_modules'), join(dirname(backups[0]), 'failed-node_modules'));
+        git(f.target, 'reset', '--hard', f.base);
+        renameSync(backups[0], join(f.target, 'node_modules'));
+        assert.equal(version(f.target), '1.0.0');
+        assert.deepEqual(await dependencyProblems(f.target), []);
+        const db = new DB(f.dbPath);
+        try { db.run("UPDATE github_deployments SET state='rolled_back' WHERE state='blocked'"); }
+        finally { db.raw.close(); }
+        recovered = spawn(process.execPath, serveArgs, { cwd: f.target, env, windowsHide: true, stdio: 'ignore' });
+        for (let deadline = Date.now() + 20_000; Date.now() < deadline && !await listening(); await delay(200)) {}
+        assert.ok(await listening(), 'the recovered base and old dependency tree can start');
+        assert.equal(git(f.target, 'rev-parse', 'HEAD'), f.base);
+        console.log('PASS failed promoted import retains a blocked journal and supports recovery of the previous matched pair');
+      }
+    } finally {
+      const recoveryExit = recovered && recovered.exitCode === null && recovered.signalCode === null ? once(recovered, 'exit') : undefined;
+      if (recoveryExit) recovered!.kill('SIGKILL');
+      if (existsSync(marker)) {
+        const { pid } = JSON.parse(readFileSync(marker, 'utf8'));
+        try { process.kill(pid, 'SIGKILL'); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+        }
+        for (let deadline = Date.now() + 5000; Date.now() < deadline; await delay(100)) {
+          try { process.kill(pid, 0); } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+            break;
+          }
+        }
+      }
+      if (old.exitCode === null && old.signalCode === null) old.kill('SIGKILL');
+      await oldExit;
+      await recoveryExit;
+    }
+  }
+
   // T-215: the plain restart path (no landing source) uses the dependency gate and the recovering waiter too.
-  {
+  if (!bootstrapOnly) {
     const fixture = createFixture('plain-deps');
     const port = await unusedPort();
     const installed = join(fixture.target, 'node_modules', 'fixture-dep'), entry = join(installed, 'index.js');
