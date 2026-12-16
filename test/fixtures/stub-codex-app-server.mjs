@@ -1,6 +1,6 @@
 // A stand-in Codex app-server for fixtures: a real child process speaking the JSON-lines protocol the host uses,
 // with no model, account or network. It appends what it was given (environment, thread and turn parameters) to the
-// file named by STUB_CODEX_EVIDENCE, then completes each turn successfully.
+// file named by STUB_CODEX_EVIDENCE, then completes the turn or holds it for a shutdown test.
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
@@ -24,11 +24,20 @@ createInterface({ input: process.stdin }).on('line', line => {
       return send({ id: m.id, result: { thread: { id: p.threadId }, model: p.model } });
     case 'turn/start': {
       const turn = `stub-turn-${++turns}`;
-      record({ event: 'turn/start', threadId: p.threadId, sandboxPolicy: p.sandboxPolicy });
+      const pilotMarker = /Include the smoke marker ([0-9a-f]{32})/.exec(JSON.stringify(p.input))?.[1];
+      record({ event: 'turn/start', threadId: p.threadId, sandboxPolicy: p.sandboxPolicy, pilotMarker });
       send({ id: m.id, result: { turn: { id: turn } } });
       send({ method: 'turn/started', params: { threadId: p.threadId, turn: { id: turn } } });
+      if (pilotMarker && process.env.STUB_CODEX_HOLD_PILOT === '1') {
+        record({ event: 'turn/held', threadId: p.threadId, turnId: turn, pilotMarker });
+        return;
+      }
       return send({ method: 'turn/completed', params: { threadId: p.threadId, turn: { id: turn, status: 'completed' } } });
     }
+    case 'turn/interrupt':
+      record({ event: 'turn/interrupt', threadId: p.threadId, turnId: p.turnId });
+      send({ id: m.id, result: {} });
+      return send({ method: 'turn/completed', params: { threadId: p.threadId, turn: { id: p.turnId, status: 'interrupted' } } });
     default:
       return send({ id: m.id, result: {} });
   }

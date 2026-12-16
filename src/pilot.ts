@@ -1,6 +1,4 @@
 // One explicitly requested worker turn for a registered secondary company, run beside the Serve company's host.
-// Dormant: nothing in Serve or the CLI constructs it. Activation needs an operator control surface that worker
-// processes cannot write, which does not exist yet (see docs/company-pilot.md).
 // Once constructed it starts disarmed: only a request written after construction can start anything, and only by
 // consuming the operator's one-attempt enrollment before the runtime is exposed. Nothing retries, recovers or rearms by
 // itself; every record that decides this lives in the operator directory.
@@ -11,7 +9,7 @@ import { join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { DB, now } from './db.ts';
 import { Harness } from './harness.ts';
-import type { Session } from './harness.ts';
+import type { Account, Session } from './harness.ts';
 import { Host, RESTART_RESUME } from './host.ts';
 import type { HostOptions } from './host.ts';
 import { companyRootKey } from './company.ts';
@@ -25,6 +23,8 @@ const binding = {
   version: z.literal(1), company: companyId, operator: handle, worker: handle,
   ticket: z.number().int().positive(), project: z.string().min(1), workdir: z.string().min(1),
   account: z.string().min(1), model: z.string().min(1),
+  provider: z.enum(['claude', 'codex']).optional(),
+  home: z.string().min(1).optional(),
   /** One attempt: spent before the runtime is exposed, never reusable. A further turn needs a new enrollment. */
   enrollment: hex,
 };
@@ -44,6 +44,13 @@ const appendLog = (dir: string, entry: Record<string, unknown>) => {
   return line;
 };
 
+/** A missing or unreadable custody directory is ambiguous once Serve is configured. */
+export function pilotOccupancy(dir: string, company: Harness): number {
+  if (readdirSync(join(dir, 'occupied')).length) return 1;
+  readdirSync(join(dir, 'enrollments'));
+  return company.db.get("SELECT 1 FROM sessions WHERE status='running' OR active_prompt IS NOT NULL LIMIT 1") ? 1 : 0;
+}
+
 // ── Operator-side records: none of these opens a database ──
 
 export function readPilotBinding(dir: string): PilotBinding {
@@ -62,10 +69,13 @@ export function writePilotEnrollment(dir: string): { enrollment: string } {
 /** Ask a running Serve for one turn under the current binding and enrollment. */
 export function writePilotRequest(dir: string): { request: string; enrollment: string; path: string } {
   const pinned = readPilotBinding(dir), request = randomBytes(16).toString('hex');
-  if (existsSync(join(dir, 'enrollments', `${pinned.enrollment}.json`))) throw new Error('This enrollment is already used; run pilot-enroll for a new one');
+  if (existsSync(join(dir, 'disabled'))) throw new Error('Pilot is disabled');
+  if (existsSync(join(dir, 'enrollments', `${pinned.enrollment}.json`))) throw new Error('This enrollment is already used');
   mkdirSync(join(dir, 'requests'), { recursive: true });
   const path = join(dir, 'requests', `${request}.json`);
-  writeFileSync(path, JSON.stringify({ ...pinned, request, requested_at: new Date().toISOString() }, null, 2), { flag: 'wx' });
+  const tmp = join(dir, 'requests', `.${request}.tmp`);
+  writeFileSync(tmp, JSON.stringify({ ...pinned, request, requested_at: new Date().toISOString() }, null, 2), { flag: 'wx', flush: true });
+  renameSync(tmp, path);
   return { request, enrollment: pinned.enrollment, path };
 }
 
@@ -101,6 +111,8 @@ export type PilotOptions = {
   /** Turns the Serve's own host has running, the cap both share, and whether the Serve's operator pause is set. */
   primaryLoad: () => number; maxConcurrent: number; primaryHold: () => boolean;
   log?: (line: string) => void; pollMs?: number; host?: Partial<HostOptions>;
+  /** Serve pins one binding at startup and recognizes no release or new enrollment in this directory. */
+  serveBinding?: PilotBinding;
 };
 
 export class SecondaryPilot {
@@ -109,9 +121,12 @@ export class SecondaryPilot {
   private h: Harness;
   private host: Host;
   private opts: PilotOptions;
+  private boundAccount?: Account;
+  private boundWorkdir?: string;
   private log: (line: string) => void;
   private timer?: ReturnType<typeof setInterval>;
   private turn?: Promise<void>;
+  private readonly openedAt = Date.now();
   /** Disabled or stopped: no further turn in this process. */
   private closed = false;
   private dbClosed = false;
@@ -127,7 +142,7 @@ export class SecondaryPilot {
       const home = companyRootKey(c.h.context.home);
       if (within(home, dirKey) || within(dirKey, home)) throw new Error(`Pilot directory must be outside every company home (${c.id})`);
     }
-    const pinned = readPilotBinding(this.dir);
+    const pinned = opts.serveBinding ?? readPilotBinding(this.dir);
     const entry = opts.companies.get(pinned.company);
     if (!entry || entry.primary) throw new Error(`Pilot company ${pinned.company} must be a registered secondary company`);
     if (entry.operator !== pinned.operator) throw new Error(`Pilot operator must be the registered operator of ${pinned.company}`);
@@ -136,13 +151,19 @@ export class SecondaryPilot {
     const db = new DB(entry.h.context);
     try {
       this.h = new Harness(db);
+      if (opts.serveBinding) {
+        this.boundWorkdir = this.workdirKey(pinned.workdir);
+        this.boundAccount = this.h.accounts().find(a => a.name === pinned.account && a.provider === pinned.provider);
+        if (!this.boundAccount || this.boundAccount.disabled_at || this.boundAccount.kind === 'api_key_env')
+          throw Error(`pilot account ${pinned.account} must be an enabled ${pinned.provider} sign-in`);
+      }
       // The Host constructor refuses provider-enrolled homes. No start(): no tick, recovery, wake, nudge, sweep or probe.
       this.host = new Host(this.h, { log: line => this.log(`[${this.company}] ${line}`), ...opts.host,
         sharedWorkdirs: [], accountProbes: false, maxConcurrent: 1 });
+      for (const name of this.pending()) this.consume(name, true);
+      this.record({ event: 'enabled', binding: this.qualified(pinned) });
+      for (const name of this.files('occupied')) this.record({ event: 'unresolved', occupancy: name, reason: 'left by an earlier Serve; holds one slot pending reconciliation' });
     } catch (error) { db.raw.close(); throw error; }
-    for (const name of this.pending()) this.consume(name, true);
-    this.record({ event: 'enabled', binding: this.qualified(pinned) });
-    for (const name of this.files('occupied')) this.record({ event: 'unresolved', occupancy: name, reason: 'left by an earlier Serve; holds one slot until released' });
   }
 
   start() {
@@ -154,6 +175,7 @@ export class SecondaryPilot {
   load(): number {
     try {
       if (this.turn || this.host.busy) return 1;
+      if (this.opts.serveBinding) return this.dbClosed ? 1 : pilotOccupancy(this.dir, this.h);
       if (this.files('occupied').length) return 1;
       if (this.dbClosed) return 0;
       return this.unresolved().length ? 1 : 0;
@@ -219,7 +241,7 @@ export class SecondaryPilot {
   }
 
   private decide(request: string, raw: string | undefined) {
-    let started = false;
+    let spent = false;
     try {
       if (this.closed) deny('pilot is disabled or stopped in this Serve');
       if (raw === undefined) deny('request file was unreadable');
@@ -229,24 +251,33 @@ export class SecondaryPilot {
       let pinned: PilotBinding;
       try { pinned = readPilotBinding(this.dir); } catch { return deny('pilot.json is missing or invalid'); }
       for (const f of FIELDS) if (r[f] !== pinned[f]) deny(`request ${f} differs from pilot.json`);
+      const startup = this.opts.serveBinding;
+      const requestedAt = Date.parse(r.requested_at);
+      if (startup && (!Number.isFinite(requestedAt) || requestedAt < this.openedAt || requestedAt > Date.now()))
+        deny('request did not originate in this Serve window');
+      if (startup && FIELDS.some(f => pinned[f] !== startup[f])) deny('pilot.json differs from the Serve startup binding');
       if (pinned.company !== this.company) deny('pilot.json names another company than this Serve enabled');
+      if (startup && readdirSync(join(this.dir, 'enrollments')).length) deny('this pilot has already spent its one enrollment');
       if (existsSync(join(this.dir, 'enrollments', `${pinned.enrollment}.json`))) deny('enrollment already used');
-      if (this.opts.primaryHold()) throw new Refused('held', 'the Serve operator pause is set');
-      if (this.load()) throw new Refused('occupied', `the pilot slot is held: ${this.occupancy().join(', ') || 'a turn in progress'}`);
-      if (this.opts.primaryLoad() + 1 > this.opts.maxConcurrent) throw new Refused('capacity', 'the shared Serve cap is full');
-      // Everything below and runTurn run in one synchronous step: nothing else can claim the slot in between.
-      const sid = this.prepare(pinned, request);
-      started = true;
+      const claim = () => {
+        if (this.opts.primaryHold()) throw new Refused('held', 'the Serve operator pause is set');
+        if (this.load()) throw new Refused('occupied', `the pilot slot is held: ${this.occupancy().join(', ') || 'unavailable or in progress'}`);
+        if (this.opts.primaryLoad() + 1 > this.opts.maxConcurrent) throw new Refused('capacity', 'the shared Serve cap is full');
+        return this.prepare(pinned, request, () => { spent = true; });
+      };
+      // Serialize admission with the primary's operator pause and claim synchronously against its running count.
+      const primary = startup && this.opts.companies.list.find(c => c.primary);
+      const sid = primary ? primary.h.db.tx(claim) : claim();
       this.record({ event: 'started', request, enrollment: pinned.enrollment, session: this.ref('S', sid), worker: `${this.company}/@${pinned.worker}`, ticket: this.ref('T', pinned.ticket) });
       this.emit(sid, pinned, 'pilot.started', `Operator pilot start for ${this.ref('S', sid)}`);
       let completed = false;
-      this.turn = this.host.runTurn(sid, () => { completed = true; }).then(() => this.settle(sid, pinned, request, completed), (error: Error) => {
+      this.turn = this.host.runTurn(sid, () => { completed = true; }).then(() => this.settle(sid, pinned, request, completed)).catch((error: Error) => {
         this.record({ event: 'unresolved', request, session: this.ref('S', sid), reason: `turn outcome unknown: ${error.message}` });
       }).finally(() => { this.turn = undefined; });
     } catch (error) {
       if (error instanceof Refused) { this.record({ event: error.outcome, request, reason: error.message }); return; }
       // Unexpected after the enrollment was spent: its occupancy record stays until the operator releases it.
-      this.record({ event: started ? 'unresolved' : 'denied', request, reason: (error as Error).message });
+      this.record({ event: spent ? 'unresolved' : 'denied', request, reason: (error as Error).message });
     }
   }
 
@@ -275,19 +306,30 @@ export class SecondaryPilot {
    * Validate every binding against this company's own records, then, in one transaction, queue exactly one pinned turn,
    * spend the enrollment and record the occupancy. A refusal rolls the queueing back and spends nothing.
    */
-  private prepare(p: PilotBinding, request: string): number {
+  private prepare(p: PilotBinding, request: string, onSpend: () => void): number {
     const h = this.h;
     const workdir = this.workdirKey(p.workdir);
-    const account = h.accounts().find(a => a.name === p.account) ?? deny(`account ${p.account} not found`);
-    if (account.disabled_at) deny(`account ${p.account} is disabled`);
-    if (account.kind !== 'config_dir') deny(`account ${p.account} must be its own config directory; machine and environment sign-ins are shared with ordinary launchers`);
-    if (this.sharedSignIns().has(this.signInKey(account.value))) deny(`account ${p.account} uses a sign-in another launcher in this Serve also uses`);
-    // An explicit pair waits on its account rather than moving; with no queue to wait in, the pilot refuses. No usage probe.
-    const pause = h.accountPause(account);
-    if (pause) deny(`account ${p.account} is held until ${pause.until} (${pause.reason})`);
-    const exhausted = knownExhaustion(account, p.model);
-    if (exhausted) deny(`account ${p.account} has used all of ${exhausted.key} for ${p.model}${exhausted.resets_at ? ` until ${exhausted.resets_at}` : ''}`);
+    if (this.boundWorkdir && workdir !== this.boundWorkdir) deny('workdir differs from the Serve startup binding');
     return h.db.tx(() => {
+      const account = h.accounts().find(a => a.name === p.account) ?? deny(`account ${p.account} not found`);
+      const bound = this.boundAccount;
+      if (bound && (account.id !== bound.id || account.kind !== bound.kind || account.value !== bound.value))
+        deny(`account ${p.account} differs from the Serve startup binding`);
+      if (account.disabled_at) deny(`account ${p.account} is disabled`);
+      if (p.provider && account.provider !== p.provider) deny(`account ${p.account} does not use ${p.provider}`);
+      if (account.kind === 'default' && this.opts.serveBinding) {
+        const signIn = this.profileKey(account);
+        for (const c of this.opts.companies.list) {
+          for (const other of c.h.accounts()) {
+            if (other.provider === account.provider && this.profileKey(other) === signIn)
+              this.checkUsage(c.h, other, p.model);
+          }
+        }
+      } else {
+        if (account.kind !== 'config_dir') deny(`account ${p.account} must be its own config directory`);
+        if (this.sharedSignIns().has(this.signInKey(account.value))) deny(`account ${p.account} uses a sign-in another launcher in this Serve also uses`);
+      }
+      this.checkUsage(h, account, p.model);
       let worker;
       try { worker = h.staff(p.worker); } catch { return deny(`worker @${p.worker} not found`); }
       if (worker.kind !== 'agent' || worker.status !== 'active') deny(`@${p.worker} must be an active agent`);
@@ -303,6 +345,7 @@ export class SecondaryPilot {
       const others = h.db.all<Session>(`SELECT * FROM sessions WHERE (status='running' OR active_prompt IS NOT NULL) AND staff_id<>?`, worker.id);
       if (others.length) throw new Refused('occupied', 'another session of this company is mid-turn');
       const live = h.activeSession(worker.id);
+      if (live && this.opts.serveBinding) deny(`@${p.worker} already has a live session; use a fresh pilot worker`);
       if (live && live.ticket_id !== null && live.ticket_id !== p.ticket) deny(`@${p.worker}'s live session is on another ticket`);
       if (live && (live.status === 'running' || live.active_prompt)) {
         // Only a session the operator released: back in the queue as Host startup would put it, with what it was given.
@@ -312,7 +355,8 @@ export class SecondaryPilot {
           [RESTART_RESUME, active?.text, live.prompt].filter(Boolean).join('\n\n'), now(), live.id);
         h.db.run('UPDATE notices SET claimed_session=NULL WHERE claimed_session=?', live.id);
       }
-      const text = `Operator pilot start: work on your assigned ticket T-${p.ticket}. Read it with ticket_get first.`;
+      const text = `Operator pilot start: work on your assigned ticket T-${p.ticket}. Read it with ticket_get first.` +
+        (this.opts.serveBinding ? ` Include the smoke marker ${request} in your reply.` : '');
       let id: number;
       if (live) id = h.queuePrompt(worker.id, text, { ticket_id: p.ticket, wake: ['other'] });
       else {
@@ -336,10 +380,11 @@ export class SecondaryPilot {
       const at = new Date().toISOString(), session = this.ref('S', id);
       mkdirSync(join(this.dir, 'enrollments'), { recursive: true });
       mkdirSync(join(this.dir, 'occupied'), { recursive: true });
-      try { writeFileSync(join(this.dir, 'enrollments', `${p.enrollment}.json`), JSON.stringify({ enrollment: p.enrollment, request, session, at }), { flag: 'wx' }); }
+      try { writeFileSync(join(this.dir, 'enrollments', `${p.enrollment}.json`), JSON.stringify({ enrollment: p.enrollment, request, session, at }), { flag: 'wx', flush: true }); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') deny('enrollment already used'); throw error; }
+      onSpend();
       const tmp = join(this.dir, 'occupied', `.${occupancyName(this.company, id)}.tmp`);
-      writeFileSync(tmp, JSON.stringify({ company: this.company, session, enrollment: p.enrollment, request, at }));
+      writeFileSync(tmp, JSON.stringify({ company: this.company, session, enrollment: p.enrollment, request, at }), { flush: true });
       renameSync(tmp, join(this.dir, 'occupied', occupancyName(this.company, id)));
       return id;
     });
@@ -353,6 +398,22 @@ export class SecondaryPilot {
   }
 
   private signInKey(path: string): string { try { return key(path); } catch { return companyRootKey(resolve(path)); } }
+
+  private profileKey(account: Account): string | undefined {
+    if (account.kind === 'config_dir') return this.signInKey(account.value);
+    if (account.kind !== 'default') return undefined;
+    const path = account.provider === 'codex' ? process.env.CODEX_HOME || join(homedir(), '.codex')
+      : process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+    return this.signInKey(path);
+  }
+
+  private checkUsage(h: Harness, account: Account, model: string) {
+    const ref = `${h.context.id}/${account.name}`;
+    const pause = h.accountPause(account);
+    if (pause) deny(`account ${ref} is held until ${pause.until} (${pause.reason})`);
+    const exhausted = knownExhaustion(account, model);
+    if (exhausted) deny(`account ${ref} has used all of ${exhausted.key} for ${model}${exhausted.resets_at ? ` until ${exhausted.resets_at}` : ''}`);
+  }
 
   /** Every sign-in another launcher in this Serve can reach: the machine defaults and each other company's configured directories. */
   private sharedSignIns(): Set<string> {
