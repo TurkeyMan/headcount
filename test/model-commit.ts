@@ -16,7 +16,7 @@ function fixture() {
   let postHook: ((name: string, args: any) => Promise<any>) | undefined;
   class Node {
     tag: string; children: any[] = []; events: Record<string, any[]> = {}; _value = ''; _text: string | null = null;
-    open = false; isConnected = true; disabled = false; checked = false; name = ''; type = ''; className = ''; id = ''; onclick?: () => any;
+    open = false; isConnected = true; disabled = false; checked = false; hidden = false; name = ''; type = ''; className = ''; id = ''; onclick?: () => any;
     constructor(tag: string, attrs: any = {}, ...children: any[]) { this.tag = tag; Object.assign(this, attrs); this.append(...children); }
     append(...items: any[]) { this.children.push(...items.flat().filter(x => x != null)); }
     replaceChildren(...items: any[]) { this.children = []; this._value = ''; this.append(...items); }
@@ -146,3 +146,52 @@ for (const kind of ['ended', 'replaced', 'pending', 'incompatible', 'navigated',
   assert.equal(f.posts.length, 0); assert.equal(f.dialog().open, false, 'closing during catalogue read stops loading');
 }
 console.log('PASS fresh lifecycle/pending/catalogue guards, route/close races and no hidden submission path');
+
+// Antigravity: a change on the session's own sign-in keeps the session, so the swap/handover choice is not offered.
+const neon = { id: 'gemini-4-neon', name: 'gemini-4-neon', provider: 'gemini', accounts: ['agy', 'agy-other'], uses: 1,
+  effort_by_account: { agy: ['low', 'high'], 'agy-other': ['low'] } };
+function agyFixture() {
+  const f = fixture();
+  f.state.active = { session: 'S-1', model: 'gemini-4-carbon', provider: 'gemini', account: 'agy' };
+  f.catalogue.models = [clone(neon), clone(target)];
+  (f.catalogue as any).agy_accounts = ['agy', 'agy-other'];
+  return f;
+}
+const shown = (f: ReturnType<typeof fixture>) => ({
+  actions: !f.find(n => n.tag === 'fieldset').hidden,
+  kept: !f.find(n => n.tag === 'p' && n.textContent.startsWith('Applies on the next turn in this session')).hidden,
+  swapText: !f.find(n => n.tag === 'p' && n.textContent.startsWith('Direct swap:')).hidden });
+{
+  const f = agyFixture(); await f.open();
+  f.action('session_handover'); f.choose(neon.id);
+  assert.deepEqual(shown(f), { actions: false, kept: true, swapText: false }, 'same agy sign-in: one action, explained');
+  f.find(n => n.tag === 'select' && n.id === 'switch-effort').value = 'high';
+  await f.button('Commit').onclick!();
+  assert.deepEqual(f.posts, [['session_switch', { session: 'S-1', model: neon.id, account: 'agy', effort: 'high' }]],
+    'submits through session_switch even if handover was picked before');
+}
+{
+  const f = agyFixture(); await f.open(); f.choose(neon.id);
+  const account = f.find(n => n.tag === 'select' && n.id === 'switch-account');
+  account.value = 'agy-other'; account.emit('change');
+  assert.deepEqual(shown(f), { actions: true, kept: false, swapText: true }, 'another account restores the choices');
+  account.value = 'agy'; account.emit('change');
+  assert.equal(shown(f).actions, false);
+  f.choose(target.id);
+  assert.deepEqual(shown(f), { actions: true, kept: false, swapText: true }, 'another runtime restores the choices');
+}
+for (const change of ['account', 'runtime', 'no-longer-agy']) {
+  const f = agyFixture(); await f.open(); f.choose(neon.id);
+  if (change === 'account') f.state.active.account = 'agy-other';
+  if (change === 'runtime') f.state.active.provider = 'claude';
+  if (change === 'no-longer-agy') (f.catalogue as any).agy_accounts = [];
+  await f.button('Commit').onclick!();
+  assert.equal(f.posts.length, 0, change + ': a changed path is never submitted silently');
+  assert.ok(f.dialog().textContent.includes('account or runtime changed'), change);
+}
+{
+  const f = agyFixture(); f.state.active.provider = 'claude'; f.state.active.account = 'claude'; await f.open();
+  f.choose(neon.id); f.find(n => n.tag === 'select' && n.id === 'switch-account').value = 'agy';
+  assert.equal(shown(f).actions, true, 'moving onto agy from another runtime keeps both choices');
+}
+console.log('PASS agy same-session change: single action and wording, choices restored off that path, path rechecked on Commit');

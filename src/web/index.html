@@ -2080,13 +2080,27 @@ async function openModelDialog(d) {
     const swap = el('input', { type: 'radio', name: 'model-change-action', value: 'session_switch', checked: true });
     const handover = el('input', { type: 'radio', name: 'model-change-action', value: 'session_handover' });
     actions.append(el('label', {}, swap, 'Direct swap'), el('label', {}, handover, 'Hand over'));
+    const swapText = el('p', {}, 'Direct swap: keeps this session and applies at the next turn, after any turn in progress. Same runtime resumes its context; across runtimes, visible history is translated and reasoning stays behind. The new model may incur a full context read.');
+    const handoverText = el('p', {}, 'Hand over: asks this agent to write a brief, then starts a fresh session of the same agent and home. The brief and waiting prompt carry over; the earlier record remains available for detail. Full context is not replayed.');
+    const keptText = el('p', { hidden: true }, 'Applies on the next turn in this session. Conversation context is kept.');
+    // An agy session's model and effort are settings of that session: a change on the same sign-in needs no swap or handover
+    // choice. Any other target (another account or runtime) keeps both choices.
+    const inSession = (active, agyAccounts, provider, target) => !!active && active.provider === 'gemini' && provider === 'gemini'
+      && !!target && active.account === target && (agyAccounts ?? []).includes(target);
+    const sameSession = () => inSession(session, data.agy_accounts, selected?.provider, account.value);
+    const syncPath = () => {
+      const kept = sameSession();
+      actions.hidden = swapText.hidden = handoverText.hidden = kept;
+      keptText.hidden = !kept;
+    };
     const ready = () => { commit.disabled = busy || committed || !selected || !account.value; };
     const edited = () => { if (busy || committed) return; status.className = ''; status.textContent = 'Selection is not applied until you choose Commit.'; ready(); };
-    account.addEventListener('change', () => { syncEffort(); edited(); }); effort.addEventListener('change', edited); swap.addEventListener('change', edited); handover.addEventListener('change', edited);
+    account.addEventListener('change', () => { syncEffort(); syncPath(); edited(); }); effort.addEventListener('change', edited); swap.addEventListener('change', edited); handover.addEventListener('change', edited);
     commit.onclick = async () => {
       if (!dialogCurrent() || busy || committed || pendingModelCommits.has(commitKey) || !selected || !account.value) return;
       // Capture the complete draft before any asynchronous validation or request.
-      const name = handover.checked ? 'session_handover' : 'session_switch';
+      const kept = sameSession();
+      const name = !kept && handover.checked ? 'session_handover' : 'session_switch';
       const target = { session: session.session, model: selected.id, account: account.value, ...(effort.value ? { effort: effort.value } : {}) };
       const provider = selected.provider;
       busy = true; pendingModelCommits.add(commitKey); ready(); cancel.disabled = true;
@@ -2098,6 +2112,8 @@ async function openModelDialog(d) {
         const pending = current.sessions.find(s => s.id === target.session)?.switching;
         if (current.active?.session !== target.session || pending?.pending || pending?.handover)
           throw Error('This session changed or already has a pending request. Close and reopen the dialog.');
+        if (inSession(current.active, catalogue.agy_accounts, provider, target.account) !== kept)
+          throw Error('This session’s account or runtime changed since the dialog opened. Close and reopen it to choose how to apply the change.');
         const choice = catalogue.models.find(m => m.id === target.model && m.provider === provider && m.accounts.includes(target.account));
         if (!choice)
           throw Error('This model/account choice is no longer reported as available. Choose another target or reopen the dialog.');
@@ -2119,7 +2135,7 @@ async function openModelDialog(d) {
       if (busy || committed) return;
       selected = m; chosen.textContent = `Selected: ${m.id} (${m.provider})`;
       account.replaceChildren(...m.accounts.map(a => el('option', { value: a, selected: a === session.account }, a)));
-      syncEffort();
+      syncEffort(); syncPath();
       edited();
     };
     const rows = models => models.map(m => el('button', { type: 'button', onclick: () => choose(m) }, `${m.name}${m.name !== m.id ? ' · ' + m.id : ''} · ${m.provider}${m.uses ? ' · ' + m.uses + ' completed turns' : ''}`));
@@ -2128,9 +2144,7 @@ async function openModelDialog(d) {
       el('div', { class: 'model-options' }, popular.length ? rows(popular) : el('p', {}, 'No available models have recorded turns in the last 7 days.')),
       el('details', {}, el('summary', {}, `All available models (${data.models.length})`), el('div', { class: 'model-options' }, rows(data.models))),
       el('p', { class: 'muted' }, 'Availability uses the last reported account catalogues; it may have changed. Popularity counts completed turns across this company. Unlisted or unreported models cannot be selected here.'),
-      chosen, el('label', { for: 'switch-account' }, 'Target account'), account, effortField,
-      el('p', {}, 'Direct swap: keeps this session and applies at the next turn, after any turn in progress. Same runtime resumes its context; across runtimes, visible history is translated and reasoning stays behind. The new model may incur a full context read.'),
-      el('p', {}, 'Hand over: asks this agent to write a brief, then starts a fresh session of the same agent and home. The brief and waiting prompt carry over; the earlier record remains available for detail. Full context is not replayed.'), actions);
+      chosen, el('label', { for: 'switch-account' }, 'Target account'), account, effortField, swapText, handoverText, keptText, actions);
     status.textContent = data.models.length ? 'Select a model and action, then choose Commit.' : 'No model catalogues are available. Check Accounts for model availability.';
   } catch (e) { if (dialogCurrent()) { status.className = 'err'; status.textContent = e.message; } }
 }
@@ -2861,7 +2875,7 @@ async function runtimePicker(accountName, modelName, fallback, suitableModels = 
     const chosen = accounts.find(x => x.name === account.value), a = chosen || accounts.find(x => x.name === fallback?.account);
     if (roleSelection === 'pair') {
       const typed = model.value.trim();
-      const offered = chosen ? (chosen.usage?.models ?? []).map(m => m.id) : suitableModels;
+      const offered = chosen ? (chosen.usage?.models ?? []).filter(m => !m.alias_of).map(m => m.id) : suitableModels;
       options.replaceChildren(...[...new Set(offered)].map(m => el('option', { value: m }, m)));
       model.placeholder = chosen ? 'Choose a model this account offers' : 'Automatic';
       syncEffort(chosen, typed);
@@ -3149,8 +3163,10 @@ function roleRuntimeEditor(p, accounts, recentPairs = []) {
   const key = pair => JSON.stringify([pair.account_id, pair.model]);
   for (const account of accounts) for (const model of account.usage?.models ?? []) {
     if (!model.id) continue;
+    // A combined agy ID that this account also offers as base model plus effort stays valid for saved entries, but is not
+    // offered again: the base model and its effort slider cover it.
     const pair = { account_id: account.id, account: account.name, model: model.id,
-      firstSeen: account.usage.model_first_seen?.[model.id] };
+      firstSeen: account.usage.model_first_seen?.[model.id], ...(model.alias_of ? { alias: true } : {}) };
     catalogue.set(key(pair), pair);
   }
   const entries = [
@@ -3219,7 +3235,7 @@ function roleRuntimeEditor(p, accounts, recentPairs = []) {
     const legacy = new Set(entries.filter(entry => entry.legacy).map(entry => entry.model));
     const atLimit = taken.size >= 50;
     const available = atLimit ? new Map() : new Map([...catalogue].filter(([id, pair]) =>
-      !taken.has(id) && !legacy.has(pair.model)));
+      !taken.has(id) && !legacy.has(pair.model) && !pair.alias));
     chooser.hidden = add.hidden = atLimit;
     if (!available.size) {
       choices.replaceChildren(el('p', { class: 'muted' }, 'No further available pairs.'));
