@@ -763,7 +763,7 @@ async function viewCompany() {
   if(!COMPANY||!companyNames.has(COMPANY)||companyBinding)throw Error('Company settings unavailable');
   const epoch=contextEpoch,sequence=routeEpoch;
   const current=()=>epoch===contextEpoch&&sequence===routeEpoch&&injectedContext===undefined&&!companyBinding;
-  const host=el('section'),criteriaHost=el('section'),forgeHost=el('section');main.replaceChildren(host,criteriaHost,forgeHost);
+  const host=el('section'),criteriaHost=el('section'),forgeHost=el('section');main.replaceChildren(el('div',{class:'body'},host,criteriaHost,forgeHost));
   const [{mountCompanySettings},{mountReviewCriteria},{mountForgeAccounts}]=await Promise.all([
     import('/assets/company-guidance.js'),import('/assets/review-criteria.js'),import('/assets/forge-admin.js')]);
   if(!current())return;
