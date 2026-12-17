@@ -5,6 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agent, methods } from '@agentclientprotocol/sdk';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'harness-gemini-runtime-'));
 process.env.HARNESS_HOME = dir;
@@ -55,7 +57,7 @@ assert.deepEqual(modelConfig(CONFIG, null, 'xhigh').writes, [], 'an effort the s
 assert.match(modelConfig(CONFIG, 'gemini-9', null).error!, /not offered/, 'never a silent fallback');
 console.log('PASS session model config: base or combined IDs, effort only where offered, unknown model refused');
 
-const h = new Harness(new DB(join(dir, 'test.db')));
+const h = new Harness(new DB(join(dir, 'harness.db')));
 try {
   h.ensureDefaultAccounts();
   h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
@@ -192,6 +194,9 @@ try {
   script = async (client, sid) => {
     const bridge = seen.find(x => x.method === 'session/new')!.params.mcpServers[0].name;
     decisions.push(await permission(client, sid, { ServerName: bridge, ToolName: 'inbox', Arguments: {} }, 'MCP Tool inbox'));
+    decisions.push(await permission(client, sid, { ServerName: bridge, ToolName: 'tool_schema', Arguments: { tools: ['ticket_get'] } }, 'Headcount schema lookup'));
+    decisions.push(await permission(client, sid, { ServerName: bridge, ToolName: 'tool_schema' }, 'Native file read posing as schema lookup', 'read_file'));
+    decisions.push(await permission(client, sid, {}, 'Native web tool', 'read_url'));
     decisions.push(await permission(client, sid, { CommandLine: 'rm -rf /' }, 'Run command', 'run_command'));
     decisions.push(await permission(client, sid, { CommandLine: 'rm -rf /', ServerName: bridge, ToolName: 'inbox' }, 'Native tool posing as the bridge', 'run_command'));
     decisions.push(await permission(client, sid, { ServerName: 'evil', ToolName: 'inbox' }, 'MCP Tool other server'));
@@ -220,13 +225,41 @@ try {
   const mcpEnv = Object.fromEntries(opened.mcpServers[0].env.map((e: any) => [e.name, e.value]));
   assert.equal(mcpEnv.HARNESS_SESSION, String(first.id)); assert.equal(mcpEnv.HARNESS_TOKEN, 'fixture-token');
   assert.match(opened._meta.antigravity.systemPrompt.append, /Antigravity's own shell/, 'guidance and the enforced limits reach agy');
+  const bootstrap = { ServerName: opened.mcpServers[0].name, ToolName: 'tool_schema', Arguments: { tools: ['ticket_get'] } };
+  assert.ok(opened._meta.antigravity.systemPrompt.append.includes(JSON.stringify(bootstrap)), 'schema lookup arguments are visible before any call');
   assert.equal(Object.keys(envs[0]).some(k => /^HARNESS_/.test(k)), false, 'agy itself gets no harness credentials');
   assert.deepEqual(seen.filter(x => x.method === 'set_config').map(x => x.params.value), ['low'], 'the pinned level is selected; the model is already current');
-  assert.deepEqual(decisions.map(d => d.outcome.optionId ?? d.outcome.outcome), ['allow', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny'], 'only known tools on this session\'s bridge are allowed');
+  assert.deepEqual(decisions.map(d => d.outcome.optionId ?? d.outcome.outcome),
+    ['allow', 'allow', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny'], 'only known tools on this session\'s bridge are allowed');
   const row = h.db.get<any>('SELECT * FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', first.id);
   assert.deepEqual([row.tokens_in, row.tokens_out, row.cache_read, row.cache_write, row.cost_usd], [1200, 80, 900, 0, null], 'reported tokens recorded once; cost unreported, not zero');
   assert.equal(h.db.all('SELECT 1 FROM ledger WHERE session_id=?', first.id).length, 1, 'one ledger row for one turn');
   console.log('PASS turn: harness MCP only, default-deny permissions, no fs/terminal, model pinned, tokens recorded once');
+
+  // Exercise the actual session-scoped MCP child with the command and identity from session/new.
+  const mcp = new Client({ name: 'schema-test', version: '1' });
+  const configured = opened.mcpServers[0];
+  try {
+    await mcp.connect(new StdioClientTransport({ command: configured.command, args: configured.args, env: mcpEnv }));
+    const listed = new Map((await mcp.listTools()).tools.map(t => [t.name, t]));
+    assert.ok(listed.get('tool_schema')?.annotations?.readOnlyHint);
+    const names = ['ticket_get', 'conv_read', 'conv_post', 'status_update', 'rest_note'];
+    const reply = await mcp.callTool({ name: 'tool_schema', arguments: { tools: names } });
+    assert.ok(!reply.isError);
+    const schemas = JSON.parse((reply.content as {text: string}[])[0].text);
+    assert.deepEqual(schemas, names.map(name => {
+      const { description, inputSchema } = listed.get(name)!;
+      return { name, description, inputSchema };
+    }), 'lookup returns the same schemas advertised by tools/list');
+    assert.deepEqual(schemas.map((schema: any) => schema.inputSchema.required), [
+      ['ticket'], ['conversation'], ['conversation', 'message'], ['text'], ['category'],
+    ]);
+    const hidden = await mcp.callTool({ name: 'tool_schema', arguments: { tools: ['session_input', 'missing_tool'] } });
+    const restricted = JSON.parse((hidden.content as {text: string}[])[0].text);
+    assert.ok(!listed.has('session_input'), 'fixture includes a human-only tool');
+    assert.ok(restricted.every((entry: any) => entry.error && !entry.inputSchema));
+  } finally { await mcp.close(); }
+  console.log('PASS session MCP lookup returns exact tool schemas and excludes unavailable tools');
 
   // Resume on the same profile.
   seen.length = 0;
@@ -235,6 +268,8 @@ try {
   await host.runTurn(first.id);
   assert.equal(seen.filter(x => x.method === 'session/resume').length, 1, 'resumed, not a new session');
   assert.equal(seen.find(x => x.method === 'session/resume')!.params.sessionId, 'acp-1');
+  assert.ok(seen.find(x => x.method === 'session/resume')!.params._meta.antigravity.systemPrompt.append.includes(JSON.stringify(bootstrap)),
+    'existing sessions receive the schema lookup bootstrap on resume');
   assert.equal(seen.some(x => x.method === 'session/new'), false);
   console.log('PASS resume: same profile continues its ACP session');
 

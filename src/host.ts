@@ -20,6 +20,7 @@ import { parseWeekly, probe as probeQuota, ReadSlots, type QuotaRead } from './a
 import { QuotaClusters, signInKey } from './agy-clusters.ts';
 import { GEMINI_RUNTIME_LIMITS, runAcpTurn, spawnAgyAcp } from './gemini-runtime.ts';
 import type { AcpProcess, AcpTurnResult } from './gemini-runtime.ts';
+import { TOOL_SCHEMA_LOOKUP } from './mcp.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { enclosingCheckout, prepareSessionHome, workerEnv } from './home-bootstrap.ts';
@@ -1681,12 +1682,19 @@ export class Host {
     this.running.set(sessionId, { abort: () => { aborted = true; ctl.abort(); setTimeout(() => proc.kill(), 1500).unref(); } });
     let result: AcpTurnResult;
     try {
+      const bridge = `harness_${createHash('sha256').update(token).digest('hex').slice(0, 12)}`;
+      // The bootstrap call needs no schema file. This guidance is sent on both new and resumed ACP sessions.
+      const schemaGuide = [
+        'Before calling a Headcount tool whose parameters you have not looked up, fetch its exact schema using call_mcp_tool.',
+        `Use ${JSON.stringify({ ServerName: bridge, ToolName: TOOL_SCHEMA_LOOKUP, Arguments: { tools: ['ticket_get'] } })}, replacing ticket_get with the tool names you need (up to five).`,
+        'Use the returned inputSchema to construct Arguments for that tool on the same server. Use this lookup for Headcount schemas instead of reading Antigravity’s cached schema files or guessing parameters.',
+      ].join('\n');
       result = await Promise.race([
         runAcpTurn({ proc, cwd: home, prompt, resumeId: s.sdk_session_id, model: s.model, effort: effort ?? null, signal: ctl.signal,
-          systemPrompt: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox),
+          systemPrompt: `${buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox)}\n\n${schemaGuide}`,
           // A name no other configured server can share (stable per session, so agy's per-server cache does not grow per turn),
           // and the exact tools the bridge serves this staff member: the only calls the turn approves (gemini-runtime bridgeCall).
-          mcp: { name: `harness_${createHash('sha256').update(token).digest('hex').slice(0, 12)}`, tools: toolsFor(h, s.staff_id).map(t => t.name), command: process.execPath, args: ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'],
+          mcp: { name: bridge, tools: [TOOL_SCHEMA_LOOKUP, ...toolsFor(h, s.staff_id).map(t => t.name)], command: process.execPath, args: ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'],
             env: Object.entries({ HARNESS_HOME: h.context.home, HARNESS_COMPANY: h.context.id, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token }).map(([name, value]) => ({ name, value })) },
           onSession: (nid, how) => {
             if (nid !== h.session(sessionId).sdk_session_id) h.db.run('UPDATE sessions SET sdk_session_id=? WHERE id=?', nid, sessionId);

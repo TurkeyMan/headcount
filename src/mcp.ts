@@ -11,6 +11,8 @@ import { callToolContent, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { z } from 'zod';
 
+export const TOOL_SCHEMA_LOOKUP = 'tool_schema';
+
 /**
  * Work out who the caller is. A hosted session presents the id and one-time token the host issued for it;
  * otherwise the server acts as the given human.
@@ -36,16 +38,33 @@ export async function serveStdio(ctx: Ctx) {
     mkdirSync(ctx.h.context.logsDir, { recursive: true });
     appendFileSync(join(ctx.h.context.logsDir, `S-${ctx.sessionId}.log`), `[${now()}] ${line}\n`);
   };
-  for (const t of toolsFor(ctx.h, ctx.staffId)) {
-    server.registerTool(t.name, { description: t.description, inputSchema: t.strict ? z.object(t.shape).strict() : t.shape }, async (args: unknown) => {
+  const tools = new Map(toolsFor(ctx.h, ctx.staffId).map(t => [t.name, {
+    description: t.description, inputSchema: t.strict ? z.strictObject(t.shape) : z.object(t.shape),
+  }]));
+  for (const [name, definition] of tools) {
+    server.registerTool(name, definition, async (args: unknown) => {
       try {
-        const content = callToolContent(ctx, t.name, args);   // attachment_view returns an image block (T-22)
-        record(toolLog(t.name, args));
+        const content = callToolContent(ctx, name, args);   // attachment_view returns an image block (T-22)
+        record(toolLog(name, args));
         return { content };
       } catch (e) {
-        record(toolLog(t.name, args, e));
+        record(toolLog(name, args, e));
         return { content: [{ type: 'text' as const, text: (e as Error).message }], isError: true };
       }
+    });
+  }
+  if (ctx.sessionId && ctx.h.session(ctx.sessionId).runtime === 'gemini') {
+    const inputSchema = z.strictObject({ tools: z.array(z.string()).min(1).max(5) });
+    const description = 'Get the input schemas and descriptions of up to five Headcount tools by exact name.';
+    tools.set(TOOL_SCHEMA_LOOKUP, { description, inputSchema });
+    server.registerTool(TOOL_SCHEMA_LOOKUP, { description, inputSchema, annotations: { readOnlyHint: true } }, async args => {
+      const schemas = [...new Set(args.tools)].map(name => {
+        const tool = tools.get(name);
+        if (!tool) return { name, error: 'Tool is not available on this bridge' };
+        return { name, description: tool.description, inputSchema: z.toJSONSchema(tool.inputSchema, { target: 'draft-7', io: 'input' }) };
+      });
+      record(toolLog(TOOL_SCHEMA_LOOKUP, args));
+      return { content: [{ type: 'text', text: JSON.stringify(schemas) }] };
     });
   }
   await server.connect(new StdioServerTransport());
