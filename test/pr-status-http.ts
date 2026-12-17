@@ -6,7 +6,7 @@ try {
   await state();await new Promise(resolve=>setImmediate(resolve));const value=await state();
   for(const name of ['draft','open','failed','merged','unknown']) {
     const row=value.staff.find((p:any)=>p.handle===name);assert.equal(row.pr_links[0].state,name);assert.equal(row.pr_links[0].stale,name==='unknown');
-    assert.deepEqual(Object.keys(row.pr_links[0]).sort(),['age_seconds','number','stale','state','url']);
+    assert.deepEqual(Object.keys(row.pr_links[0]).sort(),['age_seconds','label','number','stale','state','url']);
   }
   const multiple=value.staff.find((p:any)=>p.handle==='multiple');assert.equal(multiple.pr_links.length,2);
   const human=value.staff.find((p:any)=>p.handle==='human');assert.equal(human.pr_links.length,0);

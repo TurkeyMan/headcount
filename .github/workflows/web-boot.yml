@@ -51,6 +51,8 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/people-touch-layers.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/sidebar-warmth.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/message-panes-ordinary.ts
+      - run: node --disable-warning=ExperimentalWarning test/pr-ref.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/pr-ref.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/message-links.ts
         env:
           FAILURE_DIR: ${{ runner.temp }}

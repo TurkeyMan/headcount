@@ -30,6 +30,7 @@ import { hasProviderEntry } from './provider-entry.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
 import { forgeConnectionView, projectForgeRepositories } from './forge-config.ts';
+import { prRefLabel } from './web/pr-ref.js';
 import { ForgeConnect, type ForgeService } from './forge-service.ts';
 import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
 import { isRunnable } from './providers.ts';
@@ -149,6 +150,18 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       warmth: s.kind === 'agent' && live ? h.cacheWarmth(live.id) : null };
   };
   const dmWith = (other: number) => webDm(h, meId, other);
+  // Repositories linked to projects: one project's list decides naked `#123`; the company-wide list catches name clashes.
+  const linkedRepos = (project: number | null) => project ? projectForgeRepositories(h, project).map(r => r.name) : [];
+  const allLinkedRepos = () => [...new Set(h.db.all<{ name: string }>(`SELECT DISTINCT r.name FROM forge_project_repositories p
+    JOIN forge_account_repositories r USING (account_id,repo_id) ORDER BY r.name`).map(r => r.name))];
+  const prRepoOf = (url: string) => /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/\d+/.exec(url)?.[1] ?? null;
+  // `shown` are the pull request URLs on screen together: their repositories can clash by name even when no project links them.
+  const prLabelIn = (project: number | null, url: string, number: number, shown: string[]) => {
+    const repo = prRepoOf(url);
+    return repo ? prRefLabel(repo, number, linkedRepos(project), [...allLinkedRepos(), ...shown.map(prRepoOf).filter((r): r is string => !!r)]) : null;
+  };
+  // The one repository a ticket's naked #123 can mean: its project's only linked repository.
+  const soleRepo = (project: number | null) => { const linked = linkedRepos(project); return linked.length === 1 ? linked[0] : null; };
   const stateRows = () => {
     const waits = waitInputs(h), rows = h.staffList(true).map(s => staffRow(s, waits));
     const tickets = new Map<string, PrLink[]>();
@@ -160,8 +173,12 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     for (const links of tickets.values()) for (const link of links) unique.set(link.url.toLowerCase(), link);
     // One host-owned cache batch; no remote fetch or refresh from individual row rendering.
     prStatuses?.refresh(h.context.id, [...unique.values()]);
-    return rows.map(row => ({ ...row, pr_links: (row.ticket && tickets.get(row.ticket) || []).map(link =>
-      prStatuses?.project(h.context.id, link) ?? { url: link.url, number: link.number, state: 'unknown', age_seconds: null, stale: true }) }));
+    return rows.map(row => {
+      const project = row.ticket ? h.ticket(Number(row.ticket.slice(2))).project_id : null;
+      return { ...row, pr_links: (row.ticket && tickets.get(row.ticket) || []).map(link => ({
+        ...(prStatuses?.project(h.context.id, link) ?? { url: link.url, number: link.number, state: 'unknown', age_seconds: null, stale: true }),
+        label: prLabelIn(project, link.url, link.number, (tickets.get(row.ticket!) ?? []).map(l => l.url)) })) };
+    });
   };
 
   // T-38: tickets as records for the UI to draw (the text from renderTicket stays the agents' view).
@@ -179,7 +196,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   };
   const ticketDetail = (id: number, logN: number) => {
     const t = h.ticket(id);
-    const total = h.db.get<{ n: number }>('SELECT COUNT(*) n FROM ticket_log WHERE ticket_id=?', id)!.n;
+    const total = h.db.get<{ n: number }>('SELECT COUNT(*) n FROM ticket_log WHERE ticket_id=?', id)!.n, refs = h.codeRefs(id);
     return {
       ...ticketSummary(t), brief: t.brief, result: t.result, spend: h.spendOf('ticket', id), tags: h.tagsOf('ticket', id), created_at: t.created_at,
       sign_off: h.ticketSignOff(id),
@@ -190,7 +207,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       depends_on: h.db.all<Ticket>('SELECT t.* FROM ticket_deps d JOIN tickets t ON t.id=d.depends_on WHERE d.ticket_id=? ORDER BY t.id', id).map(ticketSummary),
       command_results: commandResults(h, id).map(r => ({ ...r, by: '@' + h.staff(r.staff_id).handle, tail: commandOutput(h, r.id).slice(-4000) })),
       workdirs: JSON.parse(t.workdirs) as string[],
-      code_refs: h.codeRefs(id).map(r => ({ ...r, label: codeRefLabel(r), pr_label: codeRefLabel({ ...r, branch: null }).slice(1, -1), branch_url: codeRefBranchUrl(r) })),
+      pr_repo: soleRepo(t.project_id),
+      code_refs: refs.map(r => ({ ...r, label: codeRefLabel(r), pr_label: (r.pr_url && prLabelIn(t.project_id, r.pr_url, Number(/\/pull\/(\d+)/.exec(r.pr_url)?.[1]), refs.flatMap(x => x.pr_url ? [x.pr_url] : [])) || codeRefLabel({ ...r, branch: null }).slice(1, -1)), branch_url: codeRefBranchUrl(r) })),
       can_edit_code_refs: h.canEditCodeRefs(id, meId),
       links: h.db.all<{ t: string; i: number; note: string | null }>(
         `SELECT to_type AS t, to_id AS i, note FROM links WHERE from_type='ticket' AND from_id=?
@@ -381,7 +399,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       running_turns: h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n, waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, runnable: v.runnable, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], unavailable: v.usage?.unavailable ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
-      staff: stateRows(),
+      staff: stateRows(), pr_repos: allLinkedRepos(),
       // The position tree org_chart walks; occupants come from each staff row's `positions`. Sidebar team list (T-19).
       org: (ps => ps.map(p => ({ slug: p.slug, title: p.title, kind: p.kind, reports_to: ps.find(x => x.id === p.reports_to)?.slug ?? null })))(h.positions()),
       retired: h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM staff WHERE status='retired'`)!.n,
@@ -561,6 +579,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],
         '/assets/octicons.js': ['octicons.js', 'text/javascript; charset=utf-8'],
         '/assets/pr-status.js': ['pr-status.js', 'text/javascript; charset=utf-8'],
+        '/assets/pr-ref.js': ['pr-ref.js', 'text/javascript; charset=utf-8'],
         '/assets/management-application.js': ['management-application.js', 'text/javascript; charset=utf-8'],
         '/assets/management-recovery.js': ['management-recovery.js', 'text/javascript; charset=utf-8'],
         '/assets/role-access.js': ['role-access.js', 'text/javascript; charset=utf-8'],

@@ -3,6 +3,7 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {createMessageRenderer} from '../src/web/message-renderer.js';
 import {renderMarkdown} from '../src/web/markdown.js';
+import {linkPrRefs} from '../src/web/pr-ref.js';
 const html=readFileSync(new URL('../src/web/index.html',import.meta.url),'utf8');
 const js=html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
 class Node {
@@ -18,7 +19,7 @@ class Node {
 const doc={createElement:t=>new Node(doc,t),createTextNode:t=>new Node(doc,'#text',t),createDocumentFragment:()=>new Node(doc)};
 globalThis.document=doc;   // the real markdown renderer builds nodes on the global document
 let captured;
-const context=vm.createContext({renderMarkdown,document:doc,installMessageWorkspace:options=>{captured=options;return {dispose(){}};}});
+const context=vm.createContext({renderMarkdown,linkPrRefs,document:doc,installMessageWorkspace:options=>{captured=options;return {dispose(){}};}});
 const extract=(a,b)=>js.slice(js.indexOf(a),js.indexOf(b,js.indexOf(a)));
 vm.runInContext('let messageWorkspace;const shell={};'+extract('function el(','async function api(')+extract('const hrefFor','/** Pending files')+extract('function renderTranscriptMessage(','let personalConversationIndex;'),context);
 context.configureMessageWorkspace({company:{id:'alpha'}});
