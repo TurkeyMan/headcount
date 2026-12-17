@@ -7,7 +7,7 @@ import { Script, runInNewContext } from 'node:vm';
 const dir = mkdtempSync(join(tmpdir(), 'harness-usage-'));
 process.env.HARNESS_HOME = dir;
 const { Harness } = await import('../src/harness.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 const h = new Harness();
 h.hire({ handle: 'manu', kind: 'human' });
 const a = h.defineAccount({ name: 'history', provider: 'codex' });

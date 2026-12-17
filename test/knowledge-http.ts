@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
-import { startWeb } from '../src/web.ts';
+import { startWeb } from './fixtures/web-authenticated.ts';
 import { seedKnowledgeFixture } from './knowledge-fixture-data.ts';
 const h = new Harness(new DB(':memory:'));
 const { ticket } = seedKnowledgeFixture(h);

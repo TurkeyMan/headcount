@@ -12,7 +12,7 @@ process.env.HARNESS_HOME = dir;
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 
 const h = new Harness(new DB(join(dir, 'harness.db')));
 seedModelCatalog(h, 'claude', 'claude-opus-5-5');

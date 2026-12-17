@@ -1,6 +1,6 @@
 // T-266: the sidebar's global pause in a real browser, on a disposable fixture. A manager pauses (confirm dismissed, then
-// accepted) and resumes; the banner, the button and the persisted hold (database and /api/state) follow. A viewer without
-// management rights sees the banner but no button, and the tool refuses them.
+// accepted) and resumes; the banner, the button and the persisted hold (database and /api/state) follow. A company manager without
+// Serve administration rights sees the banner but no button, and the tool refuses them.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,17 +11,18 @@ const root = mkdtempSync(join(tmpdir(), 'headcount-host-pause-browser-'));
 process.env.HARNESS_HOME = root;
 for (const k of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[k];
 const { Harness } = await import('../../src/harness.ts');
-const { startWeb } = await import('../../src/web.ts');
+const { startWeb } = await import('../fixtures/web-authenticated.ts');
 
 const h = new Harness();
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
 h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'manager' });
 h.hire({ handle: 'manu', kind: 'human', position: 'manager' });
+h.hire({ handle: 'viewer', kind: 'human', position: 'manager' });
 h.hire({ handle: 'cody', name: 'Cody', kind: 'agent', position: 'coder', manager: 'manu' });
 
 let web!: ReturnType<typeof startWeb>, viewer!: ReturnType<typeof startWeb>;
 await new Promise<void>(onListening => { web = startWeb(h, { me: 'manu', port: 0, onListening }); });
-await new Promise<void>(onListening => { viewer = startWeb(h, { me: 'cody', port: 0, onListening }); });
+await new Promise<void>(onListening => { viewer = startWeb(h, { me: 'viewer', port: 0, onListening, fixtureServerAdmin: false }); });
 const browser = await chromium.launch({ executablePath: process.env.WEB_BOOT_CHROMIUM });
 let groups = 0;
 const pass = (name: string) => console.log(`PASS ${++groups} ${name}`);
@@ -67,17 +68,17 @@ try {
   assert.match(await banner.innerText(), /^All agents paused\./);
   pass('pausing → paused banner follows the host confirmation');
 
-  // a viewer without management rights: banner, no button; the tool refuses them
+  // a company manager without Serve administration rights: banner, no button; the tool refuses them
   const other = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   other.on('pageerror', e => errors.push(String(e)));
   await other.goto(viewer.url + '/#/team');
   await other.locator('#hoststate .host-paused').waitFor({ timeout: 10_000 });
-  assert.equal(await other.locator('#hoststate button.host-pause').count(), 0, 'no pause control without management rights');
+  assert.equal(await other.locator('#hoststate button.host-pause').count(), 0, 'no pause control without Serve administration rights');
   const refused = await fetch(viewer.url + '/api/tool/host_pause', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ paused: false }) });
   const refusal = await refused.text();
-  assert.ok(!refused.ok && /Only a human or a manager/.test(refusal), `the tool refuses a non-manager: ${refused.status} ${refusal}`);
+  assert.ok(refused.status === 403 && /Serve administrator required/.test(refusal), `the tool requires a Serve administrator: ${refused.status} ${refusal}`);
   assert.ok(h.hostHold(), 'still paused');
-  pass('non-manager: sees the banner, has no control, is refused');
+  pass('company manager without Serve administration rights sees the banner but cannot change the hold');
 
   // resume: no confirmation; the banner goes and the hold is removed
   let asked = false; page.once('dialog', d => { asked = true; void d.accept(); });

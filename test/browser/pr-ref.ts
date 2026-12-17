@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 import { CompanyContext } from '../../src/company.ts';
 import { DB } from '../../src/db.ts';
 import { Harness } from '../../src/harness.ts';
-import { startWeb } from '../../src/web.ts';
+import { startWeb } from '../fixtures/web-authenticated.ts';
 
 for (const key of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[key];
 const h = new Harness(new DB(new CompanyContext(mkdtempSync(join(tmpdir(), 'pr-ref-')), 'pr-ref')));

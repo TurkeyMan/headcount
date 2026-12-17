@@ -8,7 +8,7 @@ export async function createRolesConfigurationFixture(){
  const root=mkdtempSync(join(tmpdir(),'t248-')),source=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
  process.env.HARNESS_HOME=root;process.env.T145_BACKEND_ROOT=source;process.env.T145_OLD_TRANSPORT_ROOT=source;
  const [{Harness},{DB},{CompanyContext},{startWeb},{startRoleCreateBackend}]=await Promise.all([
-  import('../../src/harness.ts'),import('../../src/db.ts'),import('../../src/company.ts'),import('../../src/web.ts'),import(new URL('../t145-backend.mjs',import.meta.url).href)]);
+  import('../../src/harness.ts'),import('../../src/db.ts'),import('../../src/company.ts'),import('./web-authenticated.ts'),import(new URL('../t145-backend.mjs',import.meta.url).href)]);
  const ordinary=new Harness(new DB(new CompanyContext(join(root,'ordinary'),'t248-ordinary')));
  ordinary.definePosition({slug:'principal',title:'Principal',can_manage:true});ordinary.hire({handle:'operator',name:'T248 fixture operator',kind:'human',position:'principal'});
  ordinary.defineAccount({name:'first',provider:'claude',kind:'default'});

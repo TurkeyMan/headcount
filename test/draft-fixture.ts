@@ -5,7 +5,7 @@ import { join } from 'node:path';
 const home = mkdtempSync(join(tmpdir(), 'harness-t86-'));
 process.env.HARNESS_HOME = home;
 const { Harness } = await import('../src/harness.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 const h = new Harness();
 h.definePosition({ slug: 'principal', title: 'Principal', can_manage: true });
 h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker', reports_to: 'principal' });

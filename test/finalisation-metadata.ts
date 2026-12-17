@@ -14,7 +14,7 @@ import { Harness } from '../src/harness.ts';
 import { callTool } from '../src/tools.ts';
 import { recordFinalisationArtifact, recordFinalisationPlan, recordFinalisationObservation, readFinalisationMetadata } from '../src/finalisation-metadata.ts';
 import { canonicalJson, hashValue, validateMetadataHash } from '../src/finalisation-metadata-format.ts';
-import { startWeb } from '../src/web.ts';
+import { startWeb } from './fixtures/web-authenticated.ts';
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -263,14 +263,14 @@ if (process.argv[2] === '--metadata-mcp') {
     return cli.status === 0 ? { ok: true, value: JSON.parse(cli.stdout) } : { ok: false, error: cli.stderr };
   });
   const probe = createServer(); probe.listen(0,'127.0.0.1'); await once(probe,'listening'); const port = (probe.address() as { port: number }).port; await new Promise<void>(r => probe.close(() => r()));
-  const web = startWeb(h, { me: 'coder', port });
+  const web = startWeb(h, { me: 'boss', port });
   try {
     await boundary('HTTP', async (name, body) => {
       const response = await fetch(web.url + '/api/tool/' + name, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const text = await response.text();
       return response.ok ? { ok: true, value: JSON.parse(text).result } : { ok: false, error: text };
     });
-  } finally { web.close(); }
+  } finally { await web.close(); }
   const client = new Client({ name: 'metadata-regression', version: '1' });
   const transport = new StdioClientTransport({ command: process.execPath,
     args: ['--disable-warning=ExperimentalWarning', resolve('test/finalisation-metadata.ts'), '--metadata-mcp', context.home, String(coder)], stderr: 'pipe' });

@@ -7,7 +7,8 @@ const home = mkdtempSync(join(tmpdir(), 'harness-picker-'));
 process.env.HARNESS_HOME = home;
 const { Harness } = await import('../src/harness.ts');
 const { modelOptions } = await import('../src/model-options.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
+const { startWeb: startSignedOutWeb } = await import('../src/web.ts');
 const h = new Harness();
 h.definePosition({ slug: 'principal', title: 'Principal', can_manage: true });
 h.hire({ handle: 'human', name: 'Isolated browser fixture', kind: 'human', position: 'principal' });
@@ -37,7 +38,9 @@ assert.ok(inline, 'Expected inline classic or module application script');
 new Function(inline[1].replace(/^import .*;\r?$/gm, '')); // Full module syntax checked separately.
 if (process.argv.includes('--empty')) h.db.run('UPDATE accounts SET usage_json=NULL');
 const port = Number(process.argv.find(a => a.startsWith('--port='))?.split('=')[1] || (process.argv.includes('--serve') ? 18094 : 18095));
-const server = startWeb(h, { me: process.argv.includes('--observer') ? 'observer' : 'human', port });
+const server = process.argv.includes('--serve') && process.argv.includes('--observer')
+  ? startSignedOutWeb(h, { me: 'human', port, authDb: join(home, 'signed-out.db'), publicOrigin: '' })
+  : startWeb(h, { me: 'human', port });
 if (process.argv.includes('--serve')) {
   console.log(`Fixture only, no host/provider calls: ${server.url}/#/team/swap/chat; HARNESS_HOME=${home}`);
   const close = () => { server.close(); h.db.raw.close(); rmSync(home, { recursive: true, force: true }); process.exit(); };
@@ -78,5 +81,5 @@ if (process.argv.includes('--serve')) {
     assert.equal((await post('session_switch', { session: swap, model: 'gpt-6-sol', account: 'codex' })).ok, false);
     h.db.run('UPDATE accounts SET usage_json=NULL'); assert.equal(modelOptions(h).models.length, 0);
     console.log('PASS catalogue dedup/ranking/week boundary/old/future/unlisted/empty, inline JS parse, HTTP actions/queued state/account error/closed session.');
-  } finally { server.close(); h.db.raw.close(); rmSync(home, { recursive: true, force: true }); }
+  } finally { await server.close(); h.db.raw.close(); rmSync(home, { recursive: true, force: true }); }
 }

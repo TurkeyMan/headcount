@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { DB } from '../../src/db.ts';
 import { CompanyContext } from '../../src/company.ts';
 import { Harness } from '../../src/harness.ts';
-import { startWeb } from '../../src/web.ts';
+import { startWeb } from './web-authenticated.ts';
 import { createPrStatusCache, type PrState } from '../../src/pr-status.ts';
 
 export async function createPrFixture(companyId='fixture-pr-alpha',withObservation=true) {

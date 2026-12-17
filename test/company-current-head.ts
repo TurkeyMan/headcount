@@ -7,7 +7,7 @@ import { CompanyContext } from '../src/company.ts';
 import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
 import { recordsFor } from '../src/records.ts';
-import { startWeb } from '../src/web.ts';
+import { startWeb } from './fixtures/web-authenticated.ts';
 
 const root = realpathSync.native(mkdtempSync(join(process.cwd(), '..', '.t92-current-head-')));
 const fixtures: { h: Harness; worker: string; session: number; company: string }[] = [];

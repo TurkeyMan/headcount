@@ -7,7 +7,7 @@ import {isOwnedFixtureHome} from './owned-temp.ts';
 export async function createChatsNormalFixture(){
  const home=mkdtempSync(join(tmpdir(),'t270-'));process.env.HARNESS_HOME=home;process.env.HARNESS_FIXTURE_HOME_ONLY='1';
  const {Harness}=await import('../../src/harness.ts');const {DB}=await import('../../src/db.ts');const {CompanyContext}=await import('../../src/company.ts');
- const {registerCompany}=await import('../../src/company-registration.ts');const {openWebCompanies}=await import('../../src/web-companies.ts');const {startWeb}=await import('../../src/web.ts');
+ const {registerCompany}=await import('../../src/company-registration.ts');const {openWebCompanies}=await import('../../src/web-companies.ts');const {startWeb}=await import('./web-authenticated.ts');
  function seed(id:string,label:string,operator:string,registered=true){
   const h=new Harness(new DB(new CompanyContext(join(home,id),id)));
   h.definePosition({slug:'manager',title:'Manager',can_manage:true});

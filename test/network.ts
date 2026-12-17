@@ -235,7 +235,7 @@ async function test(name: string, fn: () => void | Promise<void>) { await fn(); 
     for (const value of ['confined', null])
       assert.throws(() => callTool({ h: ch, staffId: op.id }, 'position_define', { slug: 'worker', codex_sandbox: value }), /local Host/);
     assert.equal(ch.position('worker').codex_sandbox, 'full');
-    const { startWeb } = await import('../src/web.ts');
+    const { startWeb } = await import('./fixtures/web-authenticated.ts');
     const web = await new Promise<ReturnType<typeof startWeb>>(resolve => {
       const instance = startWeb(ch, { me: 'operator', port: 0, onListening: () => resolve(instance) });
     });

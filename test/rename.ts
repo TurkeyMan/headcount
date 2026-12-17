@@ -9,7 +9,8 @@ process.env.HARNESS_HOME = dir;
 const { Harness } = await import('../src/harness.ts');
 const { DB } = await import('../src/db.ts');
 const { callTool } = await import('../src/tools.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
+const { startWeb: startSignedOutWeb } = await import('../src/web.ts');
 let h = new Harness();
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
 // Spawning needs a confirmed account/model pair; record-only, nothing runs without a host.
@@ -95,10 +96,8 @@ try {
   console.log('PASS T-83: validation, authorization, stable identity/history/lifecycle, persistence, generated/custom projections, respawn suffix, legacy migration twice and HTTP mutation');
   if (serve) {
     console.log(`Disposable browser fixture: ${server.url} · ${dir}`);
-    // Deliberate non-manager API identity to exercise the UI's authorization-error path.
-    // Production web CLI continues to require a human; this is only a disposable test fixture.
-    startWeb(h, { me: 'viewer', port: 18884 });
-    console.log('Permission-denial fixture: http://127.0.0.1:18884 (non-manager agent identity)');
+    startSignedOutWeb(h, { me: 'tester', port: 18884, authDb: join(dir, 'signed-out.db'), publicOrigin: '' });
+    console.log('Signed-out fixture: http://127.0.0.1:18884');
     await new Promise(() => {});
   }
 } finally {

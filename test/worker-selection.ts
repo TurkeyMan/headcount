@@ -10,7 +10,7 @@ const { Harness } = await import('../src/harness.ts');
 const { DB } = await import('../src/db.ts');
 const { Host } = await import('../src/host.ts');
 const { selectWorker } = await import('../src/worker-selection.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 if (process.argv[2] === '--spawn') {
   const h = new Harness(new DB(process.argv[3]));
   parentPort!.postMessage('ready');

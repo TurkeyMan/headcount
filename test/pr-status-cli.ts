@@ -48,7 +48,7 @@ let failure:unknown;
 try{
  await waitFor(()=>stdout.includes('[web] http://127.0.0.1:')&&events.some(row=>row.event==='listen-requested'),'banner with held bind');
  observe('banner-observed');
- assert.match(stdout,/GitHub PR status off: company identity mismatch/);assert.match(stdout,/acting as @operator/);
+ assert.match(stdout,/GitHub PR status off: company identity mismatch/);assert.match(stdout,/configured operator @operator/);
  assert.match(stderr,/using Headcount only/);
  const requested=events.find(row=>row.event==='listen-requested')!;
  assert.equal(requested.pid,child.pid);assert.equal(requested.listening,false);
@@ -65,11 +65,11 @@ try{
  requests++;observe('http-request');
  const value:any=await new Promise((done,bad)=>{
   const request=get('http://127.0.0.1:'+ready.address!.port+'/api/state',{headers:{connection:'close'}},response=>{
-   if(response.statusCode!==200){response.resume();bad(Error('HTTP '+response.statusCode));return;}
+   if(response.statusCode!==401){response.resume();bad(Error('HTTP '+response.statusCode));return;}
    let body='';response.setEncoding('utf8');response.on('data',data=>body+=data);response.once('error',bad);
    response.once('end',()=>{try{done(JSON.parse(body));}catch(error){bad(error);}});
   });request.setTimeout(5000,()=>request.destroy(Error('Owned HTTP timeout')));request.once('error',bad);
- });observe('http-response');assert.ok(value.staff.some((row:any)=>row.handle==='operator'));assert.equal(requests,1);
+ });observe('http-response');assert.equal(value.error,'Sign in required');assert.equal(requests,1);
 }catch(error){failure=error;}
 finally{
  // Release an early-failed held bind before normal CLI shutdown; never leave an

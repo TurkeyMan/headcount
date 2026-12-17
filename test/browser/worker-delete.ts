@@ -12,7 +12,7 @@ const elsewhere = mkdtempSync(join(tmpdir(), 'headcount-worker-delete-elsewhere-
 process.env.HARNESS_HOME = root;
 for (const k of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[k];
 const { Harness } = await import('../../src/harness.ts');
-const { startWeb } = await import('../../src/web.ts');
+const { startWeb } = await import('../fixtures/web-authenticated.ts');
 
 const h = new Harness();
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });

@@ -13,7 +13,7 @@ try {
   const { DB } = await import('../../src/db.ts');
   const { Harness } = await import('../../src/harness.ts');
   const { GEMINI_UNAVAILABLE } = await import('../../src/accounts.ts');
-  const { startWeb } = await import('../../src/web.ts');
+  const { startWeb } = await import('../fixtures/web-authenticated.ts');
   const h = new Harness(new DB(join(home, 'harness.db')));
   h.ensureDefaultAccounts();
   seedModelCatalog(h, 'claude', 'claude-opus-5-5');

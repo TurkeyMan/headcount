@@ -12,7 +12,7 @@ process.env.HARNESS_HOME = home;
 try {
   const { DB } = await import('../../src/db.ts');
   const { Harness } = await import('../../src/harness.ts');
-  const { startWeb } = await import('../../src/web.ts');
+  const { startWeb } = await import('../fixtures/web-authenticated.ts');
   const h = new Harness(new DB(join(home, 'harness.db')));
   const opus = 'claude-opus-5-5', sonnet = 'claude-sonnet-5-5';
   const reading = (models: object[]) => ({ ok: true, checked_at: new Date().toISOString(), default_model: opus, models, windows: [] });

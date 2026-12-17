@@ -13,7 +13,7 @@ const { BROADCAST_TYPE, Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
 const { callTool } = await import('../src/tools.ts');
 const { appendClaude, compressRecord } = await import('../src/records.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 
 const db = new DB(join(dir, 'harness.db'));
 const h = new Harness(db);

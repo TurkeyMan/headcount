@@ -6,7 +6,7 @@ import {createServer} from 'node:net';
 import {DB} from '../../src/db.ts';
 import {CompanyContext} from '../../src/company.ts';
 import {Harness} from '../../src/harness.ts';
-import {startWeb} from '../../src/web.ts';
+import {startWeb} from './web-authenticated.ts';
 export async function createConfigurationFixture(){
  const home=mkdtempSync(join(tmpdir(),'t200-')),h=new Harness(new DB(new CompanyContext(home,'t200-disposable')));
  h.definePosition({slug:'principal',title:'Principal',can_manage:true});

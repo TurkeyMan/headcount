@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 const home = mkdtempSync(join(tmpdir(),'t7-cache-cost-api-'));
 process.env.HARNESS_HOME=home;
 const {Harness}=await import('../src/harness.ts');
-const {startWeb}=await import('../src/web.ts');
+const {startWeb}=await import('./fixtures/web-authenticated.ts');
 const records=await import('../src/records.ts');
 const h=new Harness();
 seedModelCatalog(h, 'codex', 'gpt-6.1-sol');

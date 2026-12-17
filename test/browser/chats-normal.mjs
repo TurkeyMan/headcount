@@ -87,7 +87,7 @@ try{
   });
   await step('genuine legacy path and unknown-company failure keep existing fallback boundary',async()=>{
    await page.goto(fixture.legacyUrl+'/#/conversations/C-1');await box().waitFor();assert.equal(await list().count(),0);
-   await page.evaluate(()=>localStorage.setItem('harness:draft:conv:C-1','Legacy visible'));await page.reload();await box().waitFor();assert.equal(await box().inputValue(),'Legacy visible');
+   await page.evaluate(()=>{const id=document.querySelector('meta[name="serve-user"]')?.content;localStorage.setItem((id?'serve-user:'+id+':':'')+'harness:draft:conv:C-1','Legacy visible');});await page.reload();await box().waitFor();assert.equal(await box().inputValue(),'Legacy visible');
    const unknown=await page.request.get(fixture.url+'/api/company/unknown/conversation-page');assert.equal(unknown.status(),404);
   });
   await context.close();

@@ -9,7 +9,7 @@ import { chromium } from 'playwright';
 import { CompanyContext } from '../../src/company.ts';
 import { DB } from '../../src/db.ts';
 import { Harness } from '../../src/harness.ts';
-import { startWeb } from '../../src/web.ts';
+import { startWeb } from '../fixtures/web-authenticated.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'headcount-gemini-icons-browser-'));
 for (const k of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[k];

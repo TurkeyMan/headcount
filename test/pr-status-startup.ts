@@ -8,7 +8,7 @@ process.env.HARNESS_HOME=root;process.env.HARNESS_FIXTURE_HOME_ONLY='1';
 const {Harness}=await import('../src/harness.ts');const {DB}=await import('../src/db.ts');
 const {CompanyContext}=await import('../src/company.ts');const {registerCompany}=await import('../src/company-registration.ts');
 const {readStartupConfig}=await import('../src/startup-config.ts');const {openStartupPrStatuses}=await import('../src/pr-status-startup.ts');
-const {openStartupWebCompanies}=await import('../src/web-companies.ts');const {startWeb}=await import('../src/web.ts');
+const {openStartupWebCompanies}=await import('../src/web-companies.ts');const {startWeb}=await import('./fixtures/web-authenticated.ts');
 const handles:any[]=[];const caches:any[]=[];let web:any;
 function company(id:string,registered=true){
  const h=new Harness(new DB(new CompanyContext(join(root,id),id)));handles.push(h);

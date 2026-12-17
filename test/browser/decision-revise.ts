@@ -14,7 +14,7 @@ for (const key of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delet
 
 try {
   const { Harness } = await import('../../src/harness.ts');
-  const { startWeb } = await import('../../src/web.ts');
+  const { startWeb } = await import('../fixtures/web-authenticated.ts');
   const h = new Harness();
   const other = new Harness();   // "another session": its own connection to the same database
   try {

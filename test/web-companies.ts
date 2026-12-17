@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { CompanyContext } from '../src/company.ts';
 import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
-import { startWeb } from '../src/web.ts';
+import { startWeb } from './fixtures/web-authenticated.ts';
 import { registerCompany } from '../src/company-registration.ts';
 import { FencedHarness, openStartupWebCompanies, openWebCompanies, secondaryAllows, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
 import { TOOLS } from '../src/tools.ts';

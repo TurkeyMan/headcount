@@ -8,9 +8,8 @@ const rank="CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal
 type Key=[number,string,number,number];
 const keyOf=(t:Ticket):Key=>[t.due_at==null?1:0,t.due_at||'',({urgent:0,high:1,normal:2} as Record<string,number>)[t.priority]??3,t.id];
 const invalid=()=>new HarnessError('Invalid or obsolete Tickets cursor; refresh results.');
-export function createTicketPageQuery<T=Ticket>(h:Harness,principalId:number,summarize:(ticket:Ticket)=>T=((ticket:Ticket)=>ticket as unknown as T)) {
+export function createTicketPageQuery<T=Ticket>(h:Harness,principalId:number,summarize:(ticket:Ticket)=>T=((ticket:Ticket)=>ticket as unknown as T),secret:Buffer=randomBytes(32)) {
   h.staff(principalId); // Existing server-bound actor; no new per-ticket ACL is inferred.
-  const secret=randomBytes(32);
   const sign=(body:string)=>createHmac('sha256',secret).update(body).digest();
   return (params:URLSearchParams)=>{
     const states=[...new Set(params.getAll('state'))].sort(),tags=[...new Set(params.getAll('tag'))].sort();

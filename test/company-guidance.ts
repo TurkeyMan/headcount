@@ -9,7 +9,8 @@ import {DB} from '../src/db.ts';
 import {Harness} from '../src/harness.ts';
 import {registerCompany,readCompany} from '../src/company-registration.ts';
 import {openWebCompanies} from '../src/web-companies.ts';
-import {startWeb} from '../src/web.ts';
+import {startWeb} from './fixtures/web-authenticated.ts';
+import {startWeb as startSignedOutWeb} from '../src/web.ts';
 const root=mkdtempSync(join(tmpdir(),'company-guidance-'));
 const fixtures=['alpha','beta'].map(id=>{
   const h=new Harness(new DB(new CompanyContext(join(root,id),id)));
@@ -51,13 +52,13 @@ try {
   const cross=await fetch(web!.url+'/api/company/beta/tool/startup_guidance_set',{method:'POST',headers:{origin:'http://different.invalid','content-type':'application/json'},body:JSON.stringify(args)});
   assert.equal(cross.status,403);
   assert.equal((await fetch(web!.url+'/api/company/beta/tool/startup_guidance_set',{method:'POST',body:'{}'})).status,415);
-  denied=await new Promise(ok=>{const w=startWeb(a,{me:'reader',port:0,onListening:()=>ok(w)});});
-  assert.equal((await fetch(denied!.url+'/api/company-guidance')).status,400);
-  assert.equal((await fetch(denied!.url+'/api/review-criteria')).status,400);
-  assert.equal((await fetch(denied!.url+'/api/tool/startup_guidance_set',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(args)})).status,400);
+  denied=await new Promise(ok=>{const w=startSignedOutWeb(a,{me:'operator',port:0,authDb:join(root,'signed-out.db'),publicOrigin:'',onListening:()=>ok(w)});});
+  assert.equal((await fetch(denied!.url+'/api/company-guidance')).status,401);
+  assert.equal((await fetch(denied!.url+'/api/review-criteria')).status,401);
+  assert.equal((await fetch(denied!.url+'/api/tool/startup_guidance_set',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(args)})).status,401);
   assert.equal(a.startupGuidance()!.company_text,'Alpha only');
   for(const h of fixtures)assert.equal(h.db.get<{n:number}>('SELECT COUNT(*) n FROM sessions')!.n,0);
-  console.log('PASS guidance HTTP: two-home isolation/read-only identity, manager-only read/write, no GET writes, existing validation and origin/JSON gates; no sessions');
+  console.log('PASS guidance HTTP: two-home isolation, authenticated reads and writes, no GET writes, existing validation and origin/JSON gates; no sessions');
 } finally {
   await denied?.close();await web?.close();for(const h of fixtures)if(h.db.raw.isOpen)h.db.raw.close();rmSync(root,{recursive:true,force:true});
 }

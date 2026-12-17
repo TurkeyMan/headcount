@@ -31,7 +31,7 @@ h.emit({type:'worker.progress', entity:['staff',worker], actor:worker, summary:'
 export async function startFixture() {
   const probe=createServer();await new Promise<void>(resolve=>probe.listen(0,'127.0.0.1',resolve));
   const port=(probe.address() as {port:number}).port;await new Promise<void>(resolve=>probe.close(()=>resolve()));
-  const { startWeb } = await import('../../src/web.ts');
+  const { startWeb } = await import('../fixtures/web-authenticated.ts');
   let ready!:()=>void;const listening=new Promise<void>(resolve=>ready=resolve);
   const web = startWeb(h, {me:'tester',port,onListening:()=>ready()});await listening;
   return {...web,home:process.env.HARNESS_HOME,async close(){await web.close();h.db.raw.close();},

@@ -8,12 +8,12 @@ const home = mkdtempSync(join(tmpdir(), 'harness-browser-restart-'));
 process.env.HARNESS_HOME = home;
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 const h = new Harness();
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
 h.definePosition({ slug: 'worker', title: 'Worker', reports_to: 'manager' });
 h.hire({ handle: 'boss', kind: 'human', position: 'manager' });
-h.hire({ handle: 'observer', kind: 'agent', position: 'worker' }); // all humans have management authority in Harness.canManage
+h.hire({ handle: 'observer', kind: 'human' });
 for (const handle of ['active', 'queued', 'idle', 'paused']) h.hire({ handle, kind: 'agent', position: 'worker' });
 const ids = Object.fromEntries(['active', 'queued', 'idle', 'paused'].map(handle => [handle, h.queuePrompt(h.staff(handle).id, `${handle} fixture work`)]));
 h.db.run("UPDATE sessions SET status='idle',prompt=NULL WHERE id=?", ids.idle);
@@ -34,7 +34,7 @@ void host.runTurn(ids.active);
 save();
 const port = Number(process.argv[2] ?? 4799);
 const manager = startWeb(h, { me: 'boss', port });
-const observer = startWeb(h, { me: 'observer', port: port + 1 });
+const observer = startWeb(h, { me: 'observer', port: port + 1, fixtureServerAdmin: false });
 console.log(`READY manager=${manager.url} observer=${observer.url} active=S-${ids.active} queued=2 proof=${proof}`);
 const stop = async () => {
   await host.stop(0, 20_000, [manager.close(), observer.close()]);

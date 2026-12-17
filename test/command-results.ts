@@ -9,7 +9,7 @@ process.env.HARNESS_HOME = dir;
 const { Harness } = await import('../src/harness.ts');
 const { callTool, callToolContent } = await import('../src/tools.ts');
 const { commandFile, commandOutput, LOG_CAP, commandLogPath } = await import('../src/command-results.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 const h = new Harness();
 h.definePosition({ slug: 'principal', title: 'Principal', can_manage: true });
 h.hire({ handle: 'manu', kind: 'human', position: 'principal' });

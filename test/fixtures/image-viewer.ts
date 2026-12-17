@@ -7,7 +7,7 @@ import { deflateSync, crc32 } from 'node:zlib';
 export const home = mkdtempSync(join(tmpdir(), 'harness-t117-'));
 process.env.HARNESS_HOME = home;
 const { Harness } = await import('../../src/harness.ts');
-const { startWeb } = await import('../../src/web.ts');
+const { startWeb } = await import('./web-authenticated.ts');
 export const h = new Harness();
 h.definePosition({ slug: 'principal', title: 'Principal', can_manage: true });
 h.hire({ handle: 'tester', kind: 'human', position: 'principal' });

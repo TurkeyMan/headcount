@@ -9,7 +9,7 @@ import {DB} from '../../src/db.ts';
 import {Harness} from '../../src/harness.ts';
 import {registerCompany} from '../../src/company-registration.ts';
 import {openWebCompanies} from '../../src/web-companies.ts';
-import {startWeb} from '../../src/web.ts';
+import {startWeb} from './web-authenticated.ts';
 if(!process.argv.includes('--serve')) { console.log('Manual synthetic fixture: pass --serve to start; stop via owned stdin.'); } else {
 const root=mkdtempSync(join(tmpdir(),'t130-current-'));
 const states=['open','blocked','done','cancelled','backlog','review','in_progress'];
