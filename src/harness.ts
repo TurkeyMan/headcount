@@ -3649,12 +3649,44 @@ export class Harness {
     if (refused) fail(refused);
     this.checkEffort(target.account, target.model, opts.effort, target.runtime, t.model === null);
     const st = this.switchState(s);
+    // Asking for exactly what the session runs now, while a swap waits, means "stay as you are": drop the swap instead of
+    // queuing a second one that changes nothing.
+    const source = this.sourceExecution(s);
+    if (st.pending && target.runtime === source.runtime && (target.account?.id ?? null) === (source.account_id ?? null)
+      && target.model === source.model && (opts.effort ?? null) === (s.effort ?? null))
+      return `S-${s.id} already runs on ${t.described}. ${this.dropPendingSwitch(by, s)}`;
     st.pending = { model: t.model, account_id: t.account_id, effort: opts.effort ?? null, by, at: now() };
     this.setSwitchState(s.id, st);
     const who = this.staff(s.staff_id), me = this.staff(by);
     this.emit({ type: 'session.switch_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
       summary: `@${me.handle} asked S-${s.id} (@${who.handle}) to switch to ${t.described}` });
     return `S-${s.id} switches to ${t.described} when its next turn starts${s.status === 'running' ? ' (the turn in progress finishes first)' : ''}. Its full history goes with it; the first turn on the new model reads that history uncached.`;
+  }
+
+  /**
+   * Withdraw a model/account swap that is queued but not yet applied, so the session's next turn runs as it does now. The same
+   * people who may ask for a swap may cancel one. A swap the host has already applied is past cancelling.
+   */
+  cancelSwitch(by: number, ref: string | number): string {
+    return this.db.tx(() => {
+      const s = this.sessionRef(ref);
+      this.mayDirect(by, s);
+      if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session has a swap to cancel.`);
+      if (!this.switchState(s).pending) fail(`S-${s.id} has no pending model swap to cancel.`);
+      return this.dropPendingSwitch(by, s);
+    });
+  }
+
+  private dropPendingSwitch(by: number, s: Session): string {
+    const st = this.switchState(s), p = st.pending!;
+    this.setSwitchState(s.id, { ...st, pending: undefined });
+    const who = this.staff(s.staff_id), me = this.staff(by);
+    const to = [p.model === null ? 'the account default model' : p.model ?? (p.account_id ? 'the same model' : ''),
+      p.account_id ? `on ${this.account(p.account_id).name}` : ''].filter(Boolean).join(' ');
+    this.emit({ type: 'session.switch_cancelled', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
+      summary: `@${me.handle} cancelled S-${s.id}'s (@${who.handle}) pending swap to ${to}` });
+    const again = p.auto ? ' Its role moved it off an exhausted account; while that account stays out, the role may queue a move again.' : '';
+    return `Cancelled S-${s.id}'s pending swap to ${to}; its next turn runs on the model and account it uses now.${again}`;
   }
 
   /**

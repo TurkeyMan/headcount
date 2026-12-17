@@ -31,6 +31,7 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/github-forge.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/company-settings-scroll.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/effort.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/cancel-swap.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/web-companies.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/worker-delete.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/start-failure.ts

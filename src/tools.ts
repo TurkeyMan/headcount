@@ -666,10 +666,15 @@ tool('session_effort', 'Set a live session’s reasoning effort from its next tu
 }, (c, a) => c.h.setSessionEffort(c.staffId, a.session, a.effort, a.expected));
 
 // T-7: changing how a live session runs, two ways, chosen by how much context must survive
-tool('session_switch', 'Move a live session to another model and/or account, keeping its entire history (expensive, full fidelity). Applied when its next turn starts. Same runtime (Claude to Claude, Codex to Codex): it resumes exactly as it was on the new model. Claude to Codex or back: the visible history (messages, tool calls and results) is translated and reasoning stays behind. Either way the first turn on the new model reads the whole context uncached. For a cheap fresh start from a brief, use session_handover. For humans, the agent\'s managers, or the agent itself.', {
+tool('session_switch', 'Move a live session to another model and/or account, keeping its entire history (expensive, full fidelity). Applied when its next turn starts. Same runtime (Claude to Claude, Codex to Codex): it resumes exactly as it was on the new model. Claude to Codex or back: the visible history (messages, tool calls and results) is translated and reasoning stays behind. Either way the first turn on the new model reads the whole context uncached. For a cheap fresh start from a brief, use session_handover. To withdraw a swap that has not applied yet, pass cancel: true alone; asking for exactly the model, account and effort the session runs now also withdraws it. For humans, the agent\'s managers, or the agent itself.', {
   session: id('S-n, or an agent handle for its live session'), model: z.string().optional().describe('Model id, or "default" for the account\'s default'), account: z.string().optional().describe('Account name; needed to move to the other runtime'),
   effort: modelEffort.optional(),
-}, (c, a) => c.h.requestSwitch(c.staffId, a.session, a));
+  cancel: z.boolean().optional().describe('Cancel the pending swap instead of requesting one; name no model, account or effort with it'),
+}, (c, a) => {
+  if (!a.cancel) return c.h.requestSwitch(c.staffId, a.session, a);
+  if (a.model !== undefined || a.account !== undefined || a.effort !== undefined) throw new HarnessError('Pass cancel alone; it takes no model, account or effort.');
+  return c.h.cancelSwitch(c.staffId, a.session);
+});
 tool('session_handover', 'Ask a live session to hand over to a fresh session of the same agent (cheap, lower fidelity): the agent writes a brief, a new session starts from it on the target model/account (default: the same), and the old one closes. The new session can page the old one\'s record with record_read. Use it to change runtime cheaply, or to shed a long context. For humans, the agent\'s managers, or the agent itself.', {
   session: id('S-n, or an agent handle for its live session'), model: z.string().optional().describe('Model for the new session, or "default"'), account: z.string().optional().describe('Account for the new session'),
   effort: modelEffort.optional(),

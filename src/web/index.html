@@ -2157,6 +2157,17 @@ function messageLinkButton(conversation, messageId) {
 var FOCUS_WINDOW = 50;   // messages either side of a linked post; the server caps each side at 100 (var: read only after load)
 
 // ── team member ──
+// Withdraw a session's queued model swap; refresh() redraws the view on success, a refusal is shown beside the button.
+function cancelSwapButton(session, refresh) {
+  const msg = el('span', { class: 'err' });
+  const button = el('button', { type: 'button', title: 'The next turn runs on the current model and account.' }, 'Cancel swap');
+  button.onclick = async () => {
+    button.disabled = true; msg.textContent = '';
+    try { await tool('session_switch', { session, cancel: true }); await refresh(); }
+    catch (e) { msg.textContent = ' ' + e.message; button.disabled = false; }
+  };
+  return el('span', {}, button, msg, ' ');
+}
 let modelDialog = null, modelDialogHash = '';
 const pendingModelCommits = new Set();
 async function openModelDialog(d) {
@@ -2189,7 +2200,23 @@ async function openModelDialog(d) {
     const switching = fresh.sessions.find(s => s.id === session.session)?.switching;
     if (switching?.pending || switching?.handover) {
       status.textContent = switching.handover ? 'A handover is already waiting for this agent’s brief.' : 'A model swap is already queued for the next turn.';
-      cancel.textContent = 'Close'; return;
+      cancel.textContent = 'Close';
+      if (!switching.handover) {
+        // The queued swap can be withdrawn before it applies; afterwards the dialog must be reopened to choose a new target.
+        const drop = el('button', { type: 'button' }, 'Cancel queued swap');
+        drop.onclick = async () => {
+          if (!dialogCurrent() || busy) return;
+          busy = true; drop.disabled = cancel.disabled = true;
+          try {
+            const result = await tool('session_switch', { session: session.session, cancel: true });
+            if (dialogCurrent()) { status.className = ''; status.textContent = String(result); content.replaceChildren(); }
+          } catch (e) {
+            if (dialogCurrent()) { status.className = 'err'; status.textContent = e.message; drop.disabled = false; }
+          } finally { busy = false; cancel.disabled = false; }
+        };
+        content.append(drop);
+      }
+      return;
     }
     const commitKey = d.handle + ':' + session.session;
     if (pendingModelCommits.has(commitKey)) {
@@ -2509,6 +2536,7 @@ async function viewStaff(handle, tab) {
         `Runs in ${({ codex: 'Codex', gemini: 'Gemini' })[s.runtime] || 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.selection ? `Selected at creation: ${s.selection.model ?? 'the provider default'} on ${s.selection.account}. ${s.selection.reason}. ` : '', ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
         s.record_bytes ? `Record ${mb(s.record_bytes)}. ` : '', sw.from ? `Took over from ${sw.from}. ` : '', sw.to ? `Handed over to ${sw.to}. ` : '',
         sw.pending ? el('b', {}, `Switches to ${sw.pending.model || (sw.pending.model === null ? 'the default model' : s.model || 'the same model')}${sw.pending.account ? ' on ' + sw.pending.account : ''} at its next turn. `) : '',
+        sw.pending && ['running', 'idle', 'queued'].includes(s.status) ? cancelSwapButton(s.id, load) : '',
         sw.handover ? el('b', {}, 'Handover asked for: waiting for the agent\'s brief. ') : '',
         s.summary ? linkify('Summary: ' + s.summary) : '', s.error ? el('span', { class: 'err' }, ' Error: ' + s.error) : '', cacheLine(s));
       const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
