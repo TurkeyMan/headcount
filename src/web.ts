@@ -87,10 +87,35 @@ export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
     }
     if (!budget || ids.size === 256) break;
   }
-  if (!ids.size) return {};
+  return ticketLabels(h, [...ids]);
+}
+
+/** The short label and title of each existing ticket, keyed `T-n`. */
+function ticketLabels(h: Harness, ids: number[]) {
+  if (!ids.length) return {};
   const rows = h.db.all<{ id: number; title: string; label: string | null }>(
-    `SELECT id,title,label FROM tickets WHERE id IN (${[...ids].map(() => '?').join(',')}) ORDER BY id`, ...ids);
+    `SELECT id,title,label FROM tickets WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id`, ...ids);
   return Object.fromEntries(rows.map(t => [`T-${t.id}`, { short: shortLabel(t), title: t.title }]));
+}
+
+/** Labels for refs a page met in text it was not sent labels for: `T-n` gives a ticket's short label and title, and
+ *  `@handle` gives the person's kind and the latest session an agent has had (null when none), so a mention can open
+ *  that session. Unknown refs are left out. At most 256 refs are read; the same visibility as the ticket and state routes. */
+export function refLabels(h: Harness, refs: string[]) {
+  const tickets = new Set<number>(), people = new Set<string>();
+  for (const ref of refs.slice(0, 256)) {
+    const t = /^T-([1-9]\d*)$/.exec(ref), p = /^@([a-z0-9][a-z0-9_-]*)$/.exec(ref);
+    if (t && Number.isSafeInteger(Number(t[1]))) tickets.add(Number(t[1]));
+    else if (p) people.add(p[1]);
+  }
+  const out: Record<string, unknown> = ticketLabels(h, [...tickets]);
+  for (const handle of people) {
+    const row = h.db.get<{ id: number; kind: string }>('SELECT id,kind FROM staff WHERE handle=?', handle);
+    if (!row) continue;
+    const last = row.kind === 'agent' ? h.db.get<{ id: number }>('SELECT id FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 1', row.id) : undefined;
+    out['@' + handle] = { kind: row.kind, session: last ? `S-${last.id}` : null };
+  }
+  return out;
 }
 
 export function startWeb(primaryHarness: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
@@ -552,6 +577,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       if (!review.result) throw new HarnessError('This review report is still pending.');
       return new FileReply('text/plain; charset=utf-8', Buffer.from(`${review.superseded ? 'Historical/superseded round.\n\n' : ''}${review.outcome}\n\n${review.result.report}`));
     }],
+    ['GET /api/ref-labels', /^\/api\/ref-labels$/, (_m, _b, url) => refLabels(h, (url.searchParams.get('refs') ?? '').split(',').map(s => s.trim()).filter(Boolean))],
     ['GET /api/tickets', /^\/api\/tickets$/, (_m, _b, url) => url.searchParams.get('filters')==='1'?ticketPage(url.searchParams):h.findTickets({ open_only: url.searchParams.get('all') !== '1', limit: 200 }).map(ticketSummary)],
     ['GET /api/accounts', /^\/api\/accounts$/, () => ({ default: h.defaultAccount()?.name ?? null, accounts: h.accounts().map(a => ({ ...h.accountView(a), checked_at: a.usage_at })),
       agy_plans: { plans: AGY_PLANS, source: AGY_PLAN_SOURCE, checked: AGY_PLAN_CHECKED } })],

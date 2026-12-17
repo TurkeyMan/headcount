@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { renderMarkdown } from '../src/web/markdown.js';
+import { codeRefFor, createRefLabels, linkPaths, renderMarkdown, retitleTicket } from '../src/web/markdown.js';
 import { linkPrRefs } from '../src/web/pr-ref.js';
 const html = readFileSync(process.env.T95_HTML || new URL('../src/web/index.html',import.meta.url),'utf8');
 class Node {
@@ -17,7 +17,7 @@ class Node {
 const requests=[],timers=[];
 const doc={createElement:t=>new Node(t),createTextNode:t=>new Node('#text',t),querySelector:()=>null, createDocumentFragment:()=>new Node()};
 globalThis.document=doc;   // the real markdown renderer builds nodes on the global document
-const context=vm.createContext({renderMarkdown,linkPrRefs,contextReadAbort:new AbortController(),document:doc,
+const context=vm.createContext({codeRefFor,createRefLabels,linkPaths,renderMarkdown,retitleTicket,linkPrRefs,contextReadAbort:new AbortController(),document:doc,
  api:path=>new Promise(resolve=>requests.push({path,resolve})),location:{hash:'#/conversations/C-1'},S:{me:'tester'},when:()=>'',
  keepDraft(){},chatDraft:()=>({}),watchDraft(){},imageTray:()=>({strip:new Node()}),postDraft:async()=>({}),refresh(){},
  sendsOnEnter:()=>false,setInterval:fn=>{timers.push(fn);return timers.length;},clearInterval(){}});

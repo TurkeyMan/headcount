@@ -195,7 +195,7 @@ export const SECONDARY_ROUTES: Readonly<Record<string, ActionClass>> = Object.fr
   'GET /api/session/:id/log': 'read', 'GET /api/session/:id/record': 'read', 'GET /api/conversation-page': 'read',
   'GET /api/conversations': 'read', 'GET /api/conversation/:id': 'read', 'GET /api/positions': 'read',
   'POST /api/positions/:slug/workdirs': 'record', 'GET /api/graveyard': 'read', 'GET /api/stoppages': 'read',
-  'GET /api/ticket/:id': 'read', 'GET /api/tickets/:id/reviews/:round/report': 'read', 'GET /api/tickets': 'read',
+  'GET /api/ticket/:id': 'read', 'GET /api/tickets/:id/reviews/:round/report': 'read', 'GET /api/tickets': 'read', 'GET /api/ref-labels': 'read',
   'GET /api/accounts': 'read', 'GET /api/usage-history': 'read', 'GET /api/accounts/:name/history': 'read', 'GET /api/burn': 'read',
   'GET /api/command-result/:id/:file': 'read', 'GET /api/attachment/:id': 'read', 'GET /api/inbox': 'read',
   'POST /api/inbox/read': 'record', 'POST /api/tool/:name': 'record',
