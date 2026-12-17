@@ -1,3 +1,4 @@
+import { IMPORT_PROFILE_CHANGED, nativeSessionProfile } from './native-session-profile.ts';
 import { commandResults } from './command-results.ts';
 // Domain core: org chart and seats, side-context, conversations, knowledge base, tickets/items,
 // projects, events and notices, vault. Plain synchronous DB work; tools and CLI are thin wrappers.
@@ -76,6 +77,10 @@ const WORKDIR_TABLE = { project: 'projects', worker: 'staff', session: 'sessions
 
 export type Session = {
   workdirs_told?: string | null;
+  import_source?: string | null;
+  import_pending?: number;
+  import_profile?: string | null;
+  launch_cwd?: string | null;
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   private_broadcast: number;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
@@ -241,6 +246,26 @@ export class Harness {
 
   private availableAdditionalWorkdirs(paths: readonly string[]) {
     return availableRoleWorkdirs(paths).filter(path => !this.protectedWorkdir(path));
+  }
+
+  importWorkdir(path: string): string {
+    let canonical: string;
+    try { canonical = sharedWorkerWorkdirs([path])[0]; }
+    catch (error) { return fail((error as Error).message); }
+    if (this.protectedWorkdir(canonical)) fail('The working folder overlaps a protected company directory or filesystem root.');
+    return canonical;
+  }
+
+  validateImportProfile(session: Session, account: Account | null): void {
+    if (session.import_pending && (!account || !session.import_profile || nativeSessionProfile(account) !== session.import_profile))
+      fail('The native account profile changed. Restore the verified profile to continue, or end this queued session and reload the list to reimport.');
+  }
+
+  importedSessionCwd(session: Session): string | null {
+    if (!session.launch_cwd) return null;
+    if (!this.availableAdditionalWorkdirs(this.workdirRecord('worker', session.staff_id).configured).includes(session.launch_cwd))
+      fail('The imported working folder is unavailable or its personal grant was removed. Restore that folder in Worker Settings before resuming.');
+    return session.launch_cwd;
   }
 
   private workdirRecord(scope: WorkdirScope, ref: string | number) {
@@ -3570,7 +3595,7 @@ export class Harness {
     const account = s.account_id ? this.account(s.account_id) : this.defaultAccount();
     const runtime = s.runtime ?? this.sourceExecution(s).runtime;
     if (account && account.provider !== runtime) fail(`S-${s.id} uses ${runtime}, but account ${account.name} belongs to ${account.provider}.`);
-    if (account?.parent_account_id && !s.model) fail(`Choose a model for ${account.name} or refresh its catalogue before starting.`);
+    if (account?.parent_account_id && !s.model && !s.import_pending) fail(`Choose a model for ${account.name} or refresh its catalogue before starting.`);
     const target = this.target(s.model === null ? 'default' : s.model, account?.name);
     if (target.provider && target.provider !== runtime) fail(`${s.model} is not a ${runtime} model.`);
   }
@@ -4051,6 +4076,40 @@ export class Harness {
   }
 
   /** Create a temporary worker in a worker-pool position, hand it a ticket and/or brief, and queue its session. */
+  /** Queue the orientation and its native source as one company-local write. The Host forks before prompting. */
+  importWorker(p: { by: number; position: string; name: string; handle: string; account: string; model: string | null;
+    effort: string | null; source: string; profile: string; cwd: string | null }) {
+    if (!this.canManageAdditionalWorkdirs(p.by)) fail('Only a human manager can import an external session.');
+    return this.db.tx(() => {
+      const manager = this.staff(p.by), pos = this.position(p.position), account = this.enabledAccount(p.account);
+      if (pos.kind !== 'worker') fail('Select a worker pool.');
+      if (nativeSessionProfile(account) !== p.profile) fail(IMPORT_PROFILE_CHANGED);
+      if (!isRunnable(account) || account.kind === 'api_key_env') fail('Choose a runnable account with a session profile.');
+      if (this.db.get('SELECT id FROM sessions WHERE (import_provider=? AND import_source=? AND (import_pending=0 OR status<>\'done\')) OR (runtime=? AND sdk_session_id=?)', account.provider, p.source, account.provider, p.source))
+        fail('This session is already owned by Headcount.');
+      const worker = this.hire({ handle: p.handle, name: p.name, kind: 'agent', position: pos.slug, manager: manager.handle, by: p.by });
+      this.setStaff(worker.handle, { account: account.name, model: p.model ?? '' });
+      if (p.cwd) this.saveAdditionalWorkdirs(p.by, 'worker', worker.id, [p.cwd], 0);
+      const sid = this.queuePrompt(worker.id, 'Prepare the imported session.', { position: pos.slug });
+      const runtime = this.runtimeOf(account);
+      const model = p.model;
+      if (p.effort && model) this.checkEffort(account, model, p.effort, runtime, false);
+      const home = join(this.context.homesDir, `S-${sid}-${worker.handle}`);
+      const prompt = [
+        `You were imported into Headcount as @${worker.handle}, in the ${pos.title} pool, reporting to @${manager.handle}.`,
+        'Headcount MCP tools are active. Your plain-text replies do not go directly to the user. Use Headcount conversations for messages.',
+        `Your Headcount home is ${home}.`,
+        p.cwd ? `Your original working directory is ${p.cwd}. You can stay there if your state needs it. If a move would help, discuss moving the working set into your Headcount home or a worktree first.`
+          : 'This session will work from its Headcount home.',
+        'Keep your prior context. Confirm readiness with rest_note and wait for instructions.',
+      ].join(' ');
+      this.db.run('UPDATE sessions SET account_id=?,runtime=?,model=?,effort=?,import_source=?,import_provider=?,import_profile=?,import_pending=1,launch_cwd=?,prompt=? WHERE id=?',
+        account.id, runtime, model ?? null, p.effort, p.source, runtime, p.profile, p.cwd, prompt, sid);
+      this.setSwitchState(sid, { explicit: true, ...(model === null ? { backend_default: true as const } : {}) });
+      return { worker: '@' + worker.handle, session: `S-${sid}` };
+    });
+  }
+
   spawnWorker(p: { by: number; position: string; ticket_id?: number; brief?: string; model?: string; account?: string; effort?: string | null }) {
     return this.db.tx(() => {
       const boss = this.staff(p.by), pos = this.position(p.position);

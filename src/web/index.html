@@ -1546,8 +1546,21 @@ async function openPoolAdd(pos, trigger) {
     el('div', { class: 'grid2' }, field('Account', rt.account), field('Model', rt.model), rt.effortField), rt.says, error,
     el('p', { class: 'muted' }, 'The agent joins the pool and waits until you message it or give it a ticket.'),
     el('div', { class: 'actions' }, create, cancel));
+  const importButton = el('button', { type: 'button', hidden: true }, 'Import session');
   const dialog = el('dialog', { class: 'pool-add-dialog', 'aria-labelledby': 'pool-add-title' },
-    el('h2', { id: 'pool-add-title' }, `Add an agent to the ${pos.title} pool`), form);
+    el('h2', { id: 'pool-add-title' }, `Add an agent to the ${pos.title} pool`), importButton, form);
+  if (!companyBinding) void api('session-import/accounts').then(accounts => {
+    if (epochAtOpen !== contextEpoch || !dialog.open || !accounts.length) return;
+    importButton.hidden = false;
+    importButton.onclick = () => {
+      if (busy) return;
+      importButton.hidden = form.hidden = true;
+      const pane = poolSessionImport(pos, accounts, dialog, () => epochAtOpen === contextEpoch && dialog.open,
+        value => { busy = value; }, () => { pane.remove(); form.hidden = importButton.hidden = false; name.focus(); });
+      dialog.append(pane);
+      pane.querySelector('select')?.focus();
+    };
+  }).catch(() => {});
   dialog.addEventListener('cancel', e => { if (busy) e.preventDefault(); });
   dialog.addEventListener('close', () => {
     dialog.remove();
@@ -1555,6 +1568,89 @@ async function openPoolAdd(pos, trigger) {
     (trigger.isConnected ? trigger : team.querySelector(`.orgpool[data-pool="${CSS.escape(pos.slug)}"] .pool-add`))?.focus();
   }, { once: true });
   document.body.append(dialog); preview(); dialog.showModal(); name.focus();
+}
+function poolSessionImport(pos, accounts, dialog, current, setBusy, back) {
+  const account = el('select', { 'aria-label': 'Import account' }, el('option',{value:''},'Choose an account'),
+    accounts.map(a=>el('option',{value:a.name},`${a.name} · ${a.runtime}`)));
+  const sessions = el('select', { 'aria-label': 'External session', disabled:true });
+  const name = el('input', { id:'import-worker-name', maxlength:80, autocomplete:'off' });
+  const details = el('div', { 'aria-live':'polite' });
+  const notice = el('p', { role:'status' });
+  const confirm = el('input', { type:'checkbox', disabled:true });
+  const submit = el('button', { type:'submit', class:'primary', disabled:true }, 'Import worker');
+  const cancel = el('button', { type:'button', onclick:back }, 'Back');
+  let candidates = [], generation = 0, saving = false;
+  const pane = el('form', {},
+    field('Account',account), field('Session',sessions), el('label',{for:name.id},'Worker name'), name, details,
+    el('label',{},confirm,' I confirm the working directory shown above.'), notice,
+    el('div',{class:'actions'},submit,cancel));
+  const active = () => current() && pane.isConnected;
+  const selection = () => candidates.find(s => s.id === sessions.value);
+  const update = () => {
+    const row = selection();
+    confirm.disabled = !row || row.launch === 'unavailable' || saving;
+    submit.disabled = confirm.disabled || !confirm.checked || !handleFromName(name.value);
+  };
+  async function load() {
+    const version = ++generation, requested = account.value;
+    candidates = [];
+    sessions.disabled = true;
+    sessions.replaceChildren();
+    details.replaceChildren();
+    confirm.checked = false;
+    update();
+    notice.textContent = requested ? 'Loading sessions…' : '';
+    if (!requested) return;
+    try {
+      const rows = await api('session-import/list?account='+encodeURIComponent(requested));
+      if (!active() || generation !== version) return;
+      candidates = rows;
+      sessions.replaceChildren(el('option',{value:''},'Choose a session'),
+        ...rows.map(row=>el('option',{value:row.id},row.title)));
+      sessions.disabled = !rows.length;
+      notice.textContent = rows.length ? '' : 'No external sessions were found for this account.';
+    } catch (error) {
+      if (active() && generation === version) notice.textContent = error.message;
+    }
+  }
+  account.addEventListener('change',load);
+  sessions.addEventListener('change',()=>{
+    const row = selection();
+    confirm.checked = false;
+    details.replaceChildren();
+    if (row) {
+      details.append(el('p',{},'Original working directory ',el('code',{},row.cwd)),
+        el('p',{class:'muted'},row.model || 'Model reported on import when available', row.effort ? ' · '+row.effort : '',
+          row.updated ? ' · '+when(new Date(row.updated).toISOString()) : ''));
+      if (row.liveCheckout) details.append(el('p',{class:'err'},'This directory overlaps the live Serve checkout.'));
+      if (row.launch === 'home') details.append(el('p',{},'The original directory is protected or unavailable. The worker will start in its Headcount home.'));
+      if (row.launch === 'unavailable') details.append(el('p',{class:'err'},'This runtime needs its original working folder to fork. The folder is protected or unavailable.'));
+    }
+    update();
+  });
+  confirm.addEventListener('change',update);
+  name.addEventListener('input',update);
+  pane.addEventListener('submit',async event=>{
+    event.preventDefault();
+    const row=selection(), handle=handleFromName(name.value);
+    if (!active() || saving || !row || !handle || !confirm.checked || row.launch==='unavailable') return;
+    saving=true; setBusy(true); account.disabled=sessions.disabled=name.disabled=cancel.disabled=true; update();
+    notice.textContent='Importing session…';
+    let result;
+    try { result=await api('session-import',{ position:pos.slug, name:name.value.trim(), handle, account:account.value,
+      id:row.id, profile:row.profile, cwd:row.cwd, launch:row.launch, confirmed:true }); }
+    catch(error) {
+      if (active()) notice.textContent=error.message;
+      return;
+    } finally {
+      saving=false; setBusy(false); account.disabled=sessions.disabled=name.disabled=cancel.disabled=false; update();
+    }
+    if (!active()) return;
+    dialog.close();
+    location.hash='#/team/'+encodeURIComponent(result.worker.slice(1))+'/session';
+    void refresh().catch(()=>{});
+  });
+  return pane;
 }
 addEventListener('hashchange', () => document.querySelector('dialog.pool-add-dialog')?.close());
 
