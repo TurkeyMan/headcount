@@ -105,16 +105,16 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const forgeConnect = forgeService && new ForgeConnect(forgeService);
   const callbackUrl = () => (browserOrigin?.origin ?? `http://127.0.0.1:${boundPort()}`) + GITHUB_CALLBACK;
   /** T-219: the same routes for every company, bound to that company's Harness and the request's local human.
-   *  Only Headcount (primary) sees host settings and refreshes remote PR status; secondaries have no Host. */
-  const companyApp = (h: Harness, meId: number, primary: boolean, serverAdmin: boolean, trackConversationRead: boolean, forgeBrowser?: ForgeBrowser, stillAuthorized?: () => boolean) => {
+   *  Only the primary sees host settings and refreshes remote PR status. */
+  const companyApp = (h: Harness, meId: number, primary: boolean, workerControls: boolean, serverAdmin: boolean, trackConversationRead: boolean, forgeBrowser?: ForgeBrowser, stillAuthorized?: () => boolean) => {
   const { recordView, recordSize } = recordsFor(h.context);
   const prStatuses = primary ? opts.prStatuses : undefined, hostSettings = primary ? opts.hostSettings : undefined;
   const sharedWorkdirs = workerWorkdirsFromEnv();
   const codexMode = codexSandbox(hostSettings?.().sandbox ?? process.env.HARNESS_CODEX_SANDBOX);
-  const nativeCodexPolicy = !hasProviderEntry(h);
-  const canSetCodexSandbox = primary && nativeCodexPolicy && h.canManageCodexSandbox(h.staff(meId));
+  const nativeRuntime = !hasProviderEntry(h);
+  const canSetCodexSandbox = primary && nativeRuntime && h.canManageCodexSandbox(h.staff(meId));
   const workdirs = (grants: ReturnType<Harness['positionWorkdirs']>, roleOverride?: Parameters<typeof roleCodexSandbox>[0]) => {
-    const sandbox = roleCodexSandbox(nativeCodexPolicy ? roleOverride : null, codexMode);
+    const sandbox = roleCodexSandbox(nativeRuntime ? roleOverride : null, codexMode);
     const configured = grants.map(grant => grant.path);
     const available = availableRoleWorkdirs(configured);
     const roots = [...new Set([...sharedWorkdirs, ...available])];
@@ -375,9 +375,10 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   };
 
   // Each key ("METHOD /api/path/:param") names the route in the secondary action table (web-companies.ts).
+  const availableImports = workerControls && nativeRuntime ? imports : undefined;
   const sessionImports = () => {
-    if (!primary || !imports) throw new HarnessError('Session import is unavailable on this Serve instance.');
-    return imports;
+    if (!availableImports) throw new HarnessError('Session import is unavailable on this Serve instance.');
+    return availableImports;
   };
   const routes: [key: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET /api/session-import/accounts', /^\/api\/session-import\/accounts$/, () => sessionImports().accounts(h, meId)],
@@ -423,6 +424,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       portSource: opts.portSource ?? (opts.port === undefined ? 'startWeb default' : 'startWeb port argument'), me: h.staff(meId).handle })],
     ['GET /api/model-options', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET /api/state', /^\/api\/state$/, () => ({
+      can_import_session: !!availableImports && h.canManageAdditionalWorkdirs(meId),
       host: hostAlive(), can_restart: serverAdmin && h.canManage(h.staff(meId)), host_paused: h.hostHold() ?? null,
       running_turns: h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n, waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, server_admin: serverAdmin, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
@@ -666,7 +668,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       if (requestMethod === 'GET' && (pathname === '/api/companies' || pathname === '/api/company-registry')) {
         return send(res, 200, { companies: visible().map(c => ({ id: c.id, name: c.name, primary: c.primary })) });
       }
-      const scoped = /^\/api\/company\/([a-zA-Z0-9._-]+)(\/.*)?$/.exec(pathname);
+      const scoped = /^\/api\/company\/([a-zA-Z0-9._-]+)(\/.*)?$/.exec(pathname)
+        ?? /^\/api\/companies\/([a-zA-Z0-9._-]+)(\/session-import(?:\/accounts|\/list)?)$/.exec(pathname);
       const page = /^\/c\/([a-zA-Z0-9._-]+)(\/.*)?$/.exec(pathname);
       const selected = scoped ?? page;
       const company = selected ? registry.get(selected[1]) : primary;
@@ -752,7 +755,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         return !!current?.is_server_admin && current.id === actor.id && 'session_id' in actor && current.session_id === actor.session_id &&
           member?.id === staff.id && company.h.canManage(member);
       };
-      const routes = companyApp(scheduled ?? company.h, staff.id, company.primary, !!actor.is_server_admin, pat?.scope !== 'read' && req.method !== 'HEAD', forgeBrowser, stillAuthorized);
+      const routes = companyApp(scheduled ?? company.h, staff.id, company.primary, company.primary || !!scheduled,
+        !!actor.is_server_admin, pat?.scope !== 'read' && req.method !== 'HEAD', forgeBrowser, stillAuthorized);
       for (const [key, pattern, handler] of routes) {
         const method = key.slice(0, key.indexOf(' '));
         const m = requestMethod === method ? pattern.exec(path) : null;
@@ -772,7 +776,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
           if ((/^\/api\/tool\/(?:host_restart|host_pause|host_hold_release)$/.test(path) || path.startsWith('/api/forge/connect/')) && !current.is_server_admin)
             return send(res, 403, { ok: false, error: 'Serve administrator required' });
         }
-        // Secondary companies: only classified database operations; everything else stops here, before its handler.
+        // Secondary companies: only classified operations; everything else stops here, before its handler.
         if (company && !company.primary && !secondaryAllows(key, key === 'POST /api/tool/:name' ? m[1] : undefined, body ?? {}, !!scheduled))
           return send(res, 403, { ok: false, error: scheduled
             ? `Not available for company ${company.id}: this action belongs to the ${primary.id} Serve company`
