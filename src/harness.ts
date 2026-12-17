@@ -1311,9 +1311,11 @@ export class Harness {
     if (!e.explicitOnly) {
       const eventProject = e.project_id ?? (etype === 'ticket'
         ? this.db.get<{ project_id: number | null }>('SELECT project_id FROM tickets WHERE id=?', eid)?.project_id : null) ?? null;
+      const createdUnassigned = e.type === 'ticket.created' && e.payload?.assignee_id === null;
       for (const [targetType, target] of targets) {
         for (const row of this.db.all<{ staff_id: number }>(`SELECT staff_id FROM subscriptions
-          WHERE target_type=? AND target=? AND (project_id IS NULL OR project_id=?)`, targetType, target, eventProject)) {
+          WHERE target_type=? AND target=? AND (project_id IS NULL OR project_id=?)
+          AND (unassigned_only=0 OR ?=1)`, targetType, target, eventProject, Number(createdUnassigned))) {
           recipients.add(row.staff_id);
         }
       }
@@ -1382,7 +1384,9 @@ export class Harness {
     return enabled;
   }
 
-  subscribe(staffId: number, targetType: string, target: string, project?: string): string {
+  subscribe(staffId: number, targetType: string, target: string, project?: string, unassignedOnly = false): string {
+    if (unassignedOnly && (targetType !== 'event_type' || target !== 'ticket.created'))
+      fail('The unassigned_only filter requires an exact ticket.created event_type subscription.');
     if (project !== undefined && targetType !== 'event_type') fail('A project filter is only available for event_type subscriptions.');
     const projectId = project === undefined ? null : this.project(project).id;
     let key: string;
@@ -1398,9 +1402,10 @@ export class Harness {
       case 'event_type': key = target; break;
       default: return fail(`Unknown subscription target type: ${targetType}`);
     }
-    this.db.run('INSERT OR IGNORE INTO subscriptions (staff_id,target_type,target,created_at,project_id) VALUES (?,?,?,?,?)',
-      staffId, targetType, key, now(), projectId);
-    return `Subscribed to ${targetType} ${target}${projectId === null ? '' : ' in ' + this.refString(['project', projectId])}`;
+    this.db.run('INSERT OR IGNORE INTO subscriptions (staff_id,target_type,target,created_at,project_id,unassigned_only) VALUES (?,?,?,?,?,?)',
+      staffId, targetType, key, now(), projectId, Number(unassignedOnly));
+    const scope = projectId === null ? '' : ' in ' + this.refString(['project', projectId]);
+    return `Subscribed to ${targetType} ${target}${scope}${unassignedOnly ? ' (unassigned only)' : ''}`;
   }
 
   unsubscribe(staffId: number, subscriptionId: number) {
@@ -1408,10 +1413,11 @@ export class Harness {
   }
 
   subscriptions(staffId: number) {
-    return this.db.all<{ id: number; target_type: string; target: string; project_id: number | null }>(
-      'SELECT id, target_type, target, project_id FROM subscriptions WHERE staff_id=? ORDER BY id', staffId)
+    return this.db.all<{ id: number; target_type: string; target: string; project_id: number | null; unassigned_only: number }>(
+      'SELECT id, target_type, target, project_id, unassigned_only FROM subscriptions WHERE staff_id=? ORDER BY id', staffId)
       .map(s => ({ id: s.id, target_type: s.target_type,
         ...(s.project_id === null ? {} : { project: this.refString(['project', s.project_id]) }),
+        ...(s.unassigned_only ? { unassigned_only: true } : {}),
         target: ['ticket', 'conversation', 'kb_article', 'project'].includes(s.target_type) ? this.refString([s.target_type, Number(s.target)])
           : s.target_type === 'staff' ? '@' + this.staff(Number(s.target)).handle : s.target }));
   }
@@ -2228,7 +2234,8 @@ export class Harness {
       const lead = projectId ? this.project(projectId).lead_id : null;
       const summary = `${kind === 'issue' ? 'Issue' : kind === 'epic' ? 'Epic' : 'Ticket'} T-${id} "${t.title}" filed by @${this.staff(p.by).handle}`
         + (t.assignee_id ? `, assigned to ${this.handleOf(t.assignee_id)}` : '') + (origin ? ` (found while working T-${origin.id})` : '') + (parent ? ` (under T-${parent.id})` : '');
-      this.emit({ type: `ticket.created`, entity: ['ticket', id], actor: p.by, tags, project_id: projectId,
+      this.emit({ type: 'ticket.created', entity: ['ticket', id], actor: p.by, tags, project_id: projectId,
+        payload: { assignee_id: t.assignee_id },
         lazyForManagers: kind === 'issue' && !t.assignee_id && !t.owner_id && this.staff(p.by).kind === 'agent', urgent: kind === 'issue' && p.priority === 'urgent',
         delivery: 'batched', notify: [t.assignee_id, ...(kind === 'issue' ? [origin?.owner_id, lead] : [])],
         noticeBodyFor: this.assignmentCriteriaNotice(null, t, summary), summary });

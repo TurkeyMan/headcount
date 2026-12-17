@@ -463,10 +463,13 @@ export class DB {
             SELECT id, staff_id, target_type, target, created_at FROM subscriptions_legacy;
             DROP TABLE subscriptions_legacy;`);
         }
-        this.raw.exec(`CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_global
-          ON subscriptions(target_type, target, staff_id) WHERE project_id IS NULL;
-          CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_project
-          ON subscriptions(target_type, target, project_id, staff_id) WHERE project_id IS NOT NULL;`);
+        this.ensureColumn('subscriptions', 'unassigned_only', "INTEGER NOT NULL DEFAULT 0 CHECK (unassigned_only=0 OR (unassigned_only=1 AND target_type='event_type' AND target='ticket.created'))");
+        this.raw.exec(`DROP INDEX IF EXISTS subscriptions_global;
+          DROP INDEX IF EXISTS subscriptions_project;
+          CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_global_filter
+          ON subscriptions(target_type, target, staff_id, unassigned_only) WHERE project_id IS NULL;
+          CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_project_filter
+          ON subscriptions(target_type, target, project_id, staff_id, unassigned_only) WHERE project_id IS NOT NULL;`);
         // columns added after the first release
         this.ensureColumn('positions', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('positions', 'worker_models', 'TEXT'); // optional suitable-model list; inside serialized initialization
