@@ -205,12 +205,12 @@ tool('position_define', 'Create or update a position (role). Requires management
   expertise: z.array(z.string()).optional().describe('Topics this role is the authority on (repos, subsystems, domains), so others can find its occupants with who_knows'),
   network: z.boolean().nullable().optional().describe('Network access for agents in this role: false removes it, true or null (the default) leaves it on. The operator setting HARNESS_CODEX_NETWORK=off still wins. Applies from each session\'s next turn, except in a company whose turns run through a coordinated provider, where it is stored but not applied.'),
   project: z.string().optional().describe('Slug of the project this role works in: its guidance is the default prompt context and the default project for tickets its agents file. "" makes the role company-wide.'),
-  codex_sandbox: z.enum(['confined', 'full']).nullable().optional().describe('Codex shell access for this role. null inherits the Headcount default. Human managers only. Applies on the next native Codex turn.'),
+  codex_sandbox: z.enum(['confined', 'full']).nullable().optional().describe('Shell access for native Codex and Gemini. null inherits the Codex default. Gemini approves native tool requests only when set to full. Human managers only. Applies on the next turn.'),
   exhaustion_migration: z.enum(['off', 'swap', 'handover']).nullable().optional().describe('What happens to an agent\'s waiting work when its account runs out of quota. off or null (the default): it waits for the account. swap: the same session moves to another eligible account/model from this role, keeping its history. handover: a fresh session of the same agent starts there from a host-written brief. Agents whose own account is set, or whose account and model are pinned, always wait. Not applied in a company whose turns run through a coordinated provider.'),
 }, (c, a) => {
   requireManager(c);
   if (a.codex_sandbox !== undefined && (!c.h.canManageCodexSandbox(c.h.staff(c.staffId)) || hasProviderEntry(c.h)))
-    throw new HarnessError('Codex shell access can only be set by a human manager for roles run by the local Host.');
+    throw new HarnessError('Shell access can only be set by a human manager for roles run by the local Host.');
   const p = c.h.definePosition(a);
   const notes = [a.network !== undefined && hasProviderEntry(c.h) ? `Network: ${NETWORK_NOT_APPLIED}` : '',
     a.exhaustion_migration && a.exhaustion_migration !== 'off' && hasProviderEntry(c.h) ? `Exhaustion migration: ${MIGRATION_NOT_APPLIED}` : ''].filter(Boolean);

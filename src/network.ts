@@ -23,7 +23,8 @@ export type NetworkAccess = {
  * decides, enforced by the confined sandbox and not at all in full access. Claude: native Windows has no Bash sandbox, so a role
  * set to off only removes Claude's web tools; shell commands keep the host's network.
  */
-export function effectiveNetwork(o: { role: number | null | undefined; runtime: string | null | undefined; codexSandbox: CodexSandbox; codexNetworkEnv: boolean }): NetworkAccess {
+export function effectiveNetwork(o: { role: number | null | undefined; runtime: string | null | undefined; codexSandbox: CodexSandbox;
+  codexNetworkEnv: boolean; geminiFullAccess?: boolean }): NetworkAccess {
   const role = o.role == null ? null : o.role !== 0;
   if (o.runtime === 'codex') {
     if (o.codexSandbox === 'full')
@@ -33,8 +34,13 @@ export function effectiveNetwork(o: { role: number | null | undefined; runtime: 
       ? { role, on: false, enforced: 'sandbox', label: 'Network off (role)' }
       : { role, on: true, enforced: 'sandbox', label: 'Network on' };
   }
-  // Gemini (agy over ACP): no sandbox. The harness refuses Antigravity's own tools by permission, which is not a network policy.
-  if (o.runtime === 'gemini') return { role, on: role !== false, enforced: 'none', label: 'Network not enforced on Gemini: Antigravity\'s own tools are refused; the role setting is not applied' };
+  // agy 1.5.32 can search the web without going through ACP, and Full access shell commands use the host network.
+  if (o.runtime === 'gemini') {
+    const label = o.geminiFullAccess
+      ? 'Gemini Full access: shell uses the host network; agy may auto-approve web searches'
+      : 'Gemini Confined: native tool requests denied; agy may auto-approve web searches';
+    return { role, on: role !== false, enforced: 'none', label };
+  }
   return role === false
     ? { role, on: false, enforced: 'web-tools', label: 'Web tools off (role); shell network not enforced on Claude' }
     : { role, on: true, enforced: 'web-tools', label: 'Network on' };

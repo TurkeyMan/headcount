@@ -67,13 +67,13 @@ try {
   pass('choosing wait returns the role to the default');
 
   await open();
-  let shellAccess = page.getByLabel('Codex shell access', { exact: true });
+  let shellAccess = page.getByLabel('Shell access', { exact: true });
   assert.equal(await shellAccess.inputValue(), '');
   assert.equal(await shellAccess.locator('option:checked').innerText(), 'Inherit Headcount default');
   await shellAccess.selectOption('full'); await save();
   assert.equal(h.position('coder').codex_sandbox, 'full');
   await open();
-  shellAccess = page.getByLabel('Codex shell access', { exact: true });
+  shellAccess = page.getByLabel('Shell access', { exact: true });
   assert.equal(await shellAccess.inputValue(), 'full');
   await shellAccess.selectOption(''); await save();
   assert.equal(h.position('coder').codex_sandbox, null);

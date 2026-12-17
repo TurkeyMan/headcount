@@ -3472,7 +3472,7 @@ async function viewRoles(slug, sub) {
     // T-8: null inherits the default (on); the operator's HARNESS_CODEX_NETWORK=off still wins
     network: el('select', { 'aria-label': 'Network access', disabled: !networkApplies }, [['', 'On (default)'], ['on', 'On (set for this role)'], ['off', 'Off']].map(([k, label]) =>
       el('option', { value: k, selected: (p.network == null ? '' : p.network ? 'on' : 'off') === k }, label))),
-    codexSandbox: el('select', { 'aria-label': 'Codex shell access' }, [['', 'Inherit Headcount default'], ['confined', 'Confined to permitted directories'], ['full', 'Full host-account access']].map(([k, label]) =>
+    codexSandbox: el('select', { 'aria-label': 'Shell access' }, [['', 'Inherit Headcount default'], ['confined', 'Confined'], ['full', 'Full access']].map(([k, label]) =>
       el('option', { value: k, selected: (p.codex_sandbox ?? '') === k }, label))),
     // Off keeps today's behaviour: queued work waits for its exhausted account. Not applied by a coordinated provider either.
     migration: el('select', { 'aria-label': 'When an account runs out', disabled: !networkApplies }, [['off', 'Wait for the account (default)'], ['swap', 'Move the session to another account, keeping its history'], ['handover', 'Hand over to a fresh session on another account']].map(([k, label]) =>
@@ -3505,7 +3505,7 @@ async function viewRoles(slug, sub) {
       field('Project: its guidance is this role\'s default context', f.project)), runtimeElement,
     field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
     el('label', { style: 'color:inherit;font-size:14px;margin-top:12px' }, f.can_manage, ' May manage: define roles, hire, spawn workers, sign off others\' tickets'),
-    editCodexSandbox ? field(`Codex shell access from the next turn. Headcount default: ${p.codex_sandbox_default ?? codexSettings?.codex_sandbox_default}. Full access also disables the shell network restriction.`, f.codexSandbox) : null,
+    editCodexSandbox ? field(`Shell access from the next turn. Codex default: ${p.codex_sandbox_default ?? codexSettings?.codex_sandbox_default}. Gemini approves native tool requests with explicit Full access. agy may auto-approve workspace reads and web searches.`, f.codexSandbox) : null,
     field(networkApplies ? 'Network access for agents in this role (Codex: shell sandbox; Claude: web tools only, shell not enforced on Windows). Applies from the next turn.'
       : 'Network access for agents in this role. Not applied: this company runs turns through a coordinated provider, which does not take the role network setting.', f.network),
     field(networkApplies ? 'When an agent\'s account runs out of quota. Agents with their own account, or a pinned account and model, always wait, and so does work with no eligible account left.'

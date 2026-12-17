@@ -18,7 +18,7 @@ export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 import { CodexServer, accountProcessEnv, agyCommand, refreshAccount, refreshAccounts, runAgy } from './accounts.ts';
 import { parseWeekly, probe as probeQuota, ReadSlots, type QuotaRead } from './agy-quota.ts';
 import { QuotaClusters, signInKey } from './agy-clusters.ts';
-import { GEMINI_RUNTIME_LIMITS, runAcpTurn, spawnAgyAcp } from './gemini-runtime.ts';
+import { geminiNativeTools, geminiRuntimeLimits, runAcpTurn, spawnAgyAcp } from './gemini-runtime.ts';
 import type { AcpProcess, AcpTurnResult } from './gemini-runtime.ts';
 import { TOOL_SCHEMA_LOOKUP } from './mcp.ts';
 import { callToolContent, toolLog, toolsFor } from './tools.ts';
@@ -67,7 +67,7 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
   if (session.ticket_id && !h.isReviewer(me.id) && (session.position_id ? h.position(session.position_id) : h.seatsOf(me.id)[0])?.kind === 'worker')
     out.push('You may commit and push your ticket branch and open or update its pull request (fixes, rebases) without asking: use `git push` and `gh pr create --draft`. Open it as a draft as soon as the branch is pushed; the host marks it ready when its review passes. Record the PR URL in the ticket result. Never push master.');
   if (session.runtime === 'codex' && !hasProviderEntry(h)) out.push(`## Shell access\n${codexSandboxNotice(sandbox ?? roleCodexSandbox(role?.codex_sandbox, codexSandbox()))}`);
-  if (session.runtime === 'gemini') out.push(`## Tools\n${GEMINI_RUNTIME_LIMITS}`);
+  if (session.runtime === 'gemini') out.push(`## Tools\n${geminiRuntimeLimits(geminiNativeTools(role))}`);
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
   const roleWorkdirs = availableRoleWorkdirs(h.sessionRoleWorkdirs(session));
   if (roleWorkdirs.length) out.push(`## Role work directories\nThe operator assigned these additional directories to your session's role: ${JSON.stringify(roleWorkdirs)}. Runtime and tool permissions still apply.`);
@@ -885,7 +885,9 @@ export class Host {
 
   /** T-8: the network this session gets on its next turn, from its role (the session's position, else the first seat) and the operator ceiling. */
   network(session: Session, sandbox = this.sessionSandbox(session)): NetworkAccess {
-    return effectiveNetwork({ role: executionRole(this.h, session)?.network, runtime: session.runtime, codexSandbox: sandbox, codexNetworkEnv: this.opts.codexNetwork });
+    const role = executionRole(this.h, session);
+    return effectiveNetwork({ role: role?.network, runtime: session.runtime, codexSandbox: sandbox, codexNetworkEnv: this.opts.codexNetwork,
+      geminiFullAccess: role?.codex_sandbox === 'full' });
   }
 
   private sessionSandbox(session: Session): CodexSandbox {
@@ -1683,6 +1685,7 @@ export class Host {
     let result: AcpTurnResult;
     try {
       const bridge = `harness_${createHash('sha256').update(token).digest('hex').slice(0, 12)}`;
+      const nativeTools = geminiNativeTools(executionRole(h, s));
       // The bootstrap call needs no schema file. This guidance is sent on both new and resumed ACP sessions.
       const schemaGuide = [
         'Before calling a Headcount tool whose parameters you have not looked up, fetch its exact schema using call_mcp_tool.',
@@ -1690,10 +1693,10 @@ export class Host {
         'Use the returned inputSchema to construct Arguments for that tool on the same server. Use this lookup for Headcount schemas instead of reading Antigravity’s cached schema files or guessing parameters.',
       ].join('\n');
       result = await Promise.race([
-        runAcpTurn({ proc, cwd: home, prompt, resumeId: s.sdk_session_id, model: s.model, effort: effort ?? null, signal: ctl.signal,
+        runAcpTurn({ proc, cwd: home, prompt, resumeId: s.sdk_session_id, model: s.model, effort: effort ?? null, signal: ctl.signal, nativeTools,
           systemPrompt: `${buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox)}\n\n${schemaGuide}`,
           // A name no other configured server can share (stable per session, so agy's per-server cache does not grow per turn),
-          // and the exact tools the bridge serves this staff member: the only calls the turn approves (gemini-runtime bridgeCall).
+          // and the exact tools the bridge serves this staff member (gemini-runtime bridgeCall).
           mcp: { name: bridge, tools: [TOOL_SCHEMA_LOOKUP, ...toolsFor(h, s.staff_id).map(t => t.name)], command: process.execPath, args: ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'],
             env: Object.entries({ HARNESS_HOME: h.context.home, HARNESS_COMPANY: h.context.id, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token }).map(([name, value]) => ({ name, value })) },
           onSession: (nid, how) => {
