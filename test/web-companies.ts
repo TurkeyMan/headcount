@@ -296,6 +296,14 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   assert.equal((await bc('broadcast_notice', { recipients: [`@${worker}`], message: 'wake up', delivery: 'wake_all_idle' })).status, 200);
   const input = await bc('session_input', { session: `S-${queued.id}`, text: 'more context' });
   assert.equal(input.status, 200, JSON.stringify(input.json));
+  // A queued model swap is requested and withdrawn in BeautifulCode.
+  const swap = await bc('session_switch', { session: `S-${queued.id}`, model: 'claude-fixture', account: 'claude' });
+  assert.equal(swap.status, 200, JSON.stringify(swap.json));
+  assert.ok(bcRun.switchState(bcRun.session(queued.id)).pending);
+  const cancelled = await bc('session_switch', { session: `S-${queued.id}`, cancel: true });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.json));
+  assert.equal(bcRun.switchState(bcRun.session(queued.id)).pending, undefined);
+  assert.equal((await call('/api/company/openwatt/tool/session_switch', { session: 'S-1', cancel: true })).status, 403, 'an unscheduled mount cannot cancel');
   assert.deepEqual(others(), untouched, 'Headcount and OpenWatt are unchanged');
 
   // Process-wide controls stay with the Serve company, even for a scheduled one.
