@@ -56,11 +56,25 @@ Each write is journalled in `localStorage` (`headcount.writes`) before it is sen
 
 ## Secondary action table
 
-Headcount keeps every route and tool unchanged. Through the web app, nothing may queue, wake, restart or probe a runtime
-for a secondary company. When `serve` schedules the company (see stage C of `company-rollout-runbook.md`), its own Host
-does that work on a separate database handle, and the web keeps this fenced one. The table lives in `SECONDARY_ROUTES` and `SECONDARY_TOOLS` in `src/web-companies.ts`. It is an
+Headcount keeps every route and tool unchanged. For a secondary company that this Serve does not schedule (a mount under
+`web` or `daemon`, or a company whose Host could not start), nothing may queue, wake, restart or probe a runtime through
+the web app. The table lives in `SECONDARY_ROUTES` and `SECONDARY_TOOLS` in `src/web-companies.ts`. It is an
 allowlist: any route or tool missing from it, including tools added later, is refused with **403 before its handler runs**,
 before any DB access for that request.
+
+### Scheduled companies
+
+When `serve` schedules the company (stage C of `company-rollout-runbook.md`), the web serves it on that company's
+scheduling handle instead of the fenced one, and also allows the runtime tools in `SCHEDULED_TOOLS`. Those are agent hires,
+`worker_spawn`, `staff_pause`, `staff_retire`, `staff_delete`, `staff_handover`, `handover_give`, the `session_*` actions,
+deleting an occupied role, wake broadcasts, and `host_pause` (Serve administrators only, as for Headcount). Each acts only on
+the selected company, and its own Host carries the work out. `host_pause` there pauses that company alone; Headcount's pause
+still holds every company.
+
+Everything else keeps the record boundary and is refused with "this action belongs to the `<id>` Serve company":
+restarts, landings, review requests and rebases, PR policy, forge, account administration and usage refresh, Shell access
+(`codex_sandbox`), session imports, the vault and unclassified tools. The condition is the Serve's actual scheduler
+membership (`ServeCompanies.harnessOf`), not the registry entry.
 
 Classes:
 - **read:** no writes.

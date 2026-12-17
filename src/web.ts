@@ -93,7 +93,9 @@ export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
 
 export function startWeb(primaryHarness: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
   companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService; sessionImports?: SessionImports;
-  authDb?: string; publicOrigin?: string }) {
+  authDb?: string; publicOrigin?: string;
+  /** The unfenced handle of a registered company this Serve schedules (its Host runs here); undefined for any other. */
+  scheduled?: (companyId: string) => Harness | undefined }) {
   const port = opts.port ?? 4780;
   const ticketCursorKeys = new WeakMap<Harness, Buffer>();
   const imports = opts.sessionImports ?? (opts.hostSettings && !hasProviderEntry(primaryHarness)
@@ -554,7 +556,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       // SQLite rolls back; files are not transactional. runTool removes exactly the attachment files this call placed
       // (the only files a classified tool writes), never another request's.
       const run = () => callTool({ h, staffId: meId }, m[1], body ?? {});
-      const text = primary ? run() : (h as FencedHarness).runTool(run);
+      const text = h instanceof FencedHarness ? h.runTool(run) : run();
       try { return { ok: true, result: JSON.parse(text) }; } catch { return { ok: true, result: text }; }
     }],
   ];
@@ -716,7 +718,9 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       }
       if (!company || !staff) return send(res, 404, { ok: false, error: 'Unknown company' });
       if (req.method === 'GET' && path === '/api/events') return auth.stream(req, res, actor, company, staff.id);
-      const routes = companyApp(company.h, staff.id, company.primary, !!actor.is_server_admin, pat?.scope !== 'read' && req.method !== 'HEAD');
+      // A secondary this Serve schedules runs on its scheduling handle, so its runtime actions reach its own Host.
+      const scheduled = company.primary ? undefined : opts.scheduled?.(company.id);
+      const routes = companyApp(scheduled ?? company.h, staff.id, company.primary, !!actor.is_server_admin, pat?.scope !== 'read' && req.method !== 'HEAD');
       for (const [key, pattern, handler] of routes) {
         const method = key.slice(0, key.indexOf(' '));
         const m = requestMethod === method ? pattern.exec(path) : null;
@@ -735,8 +739,10 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
             return send(res, 403, { ok: false, error: 'Serve administrator required' });
         }
         // Secondary companies: only classified database operations; everything else stops here, before its handler.
-        if (company && !company.primary && !secondaryAllows(key, key === 'POST /api/tool/:name' ? m[1] : undefined, body ?? {}))
-          return send(res, 403, { ok: false, error: `Not available for company ${company.id}: it has no runtime here` });
+        if (company && !company.primary && !secondaryAllows(key, key === 'POST /api/tool/:name' ? m[1] : undefined, body ?? {}, !!scheduled))
+          return send(res, 403, { ok: false, error: scheduled
+            ? `Not available for company ${company.id}: this action belongs to the ${primary.id} Serve company`
+            : `Not available for company ${company.id}: it has no runtime here` });
         if (pat && method === 'POST') store.auditPat(pat.pat_id, pat.id, 'write', {
           company_id: company.id, route: key,
         });

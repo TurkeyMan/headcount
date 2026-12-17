@@ -239,6 +239,8 @@ export class Harness {
     this.peerCompanyHomes = [...homes];
   }
 
+  get peerHomes(): readonly string[] { return this.peerCompanyHomes; }
+
   private protectedWorkdir(path: string): boolean {
     const homes = [this.context.home, ...this.peerCompanyHomes].map(home => canonicalIfAvailable(home) ?? home);
     return isProtectedWorkdir(path, homes);

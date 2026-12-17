@@ -55,6 +55,11 @@ export class ServeCompanies {
   constructor(opts: ServeCompaniesOptions) { this.opts = opts; this.log = opts.log ?? (line => console.error(line)); }
 
   get hosts(): Host[] { return this.members.flatMap(m => m.host ? [m.host] : []); }
+  /**
+   * The scheduling handle of a registered company this Serve schedules, for the web's runtime actions there. None for the
+   * Serve company (the web already has it), an unscheduled mount, or a company whose Host could not start.
+   */
+  harnessOf(id: string): Harness | undefined { return this.members.find(m => m.owned && m.id === id && m.host)?.h; }
   /** Turns running in every company, plus any held outside them. */
   load(): number { return this.members.reduce((n, m) => n + (m.host?.busy ?? 0), 0) + (this.opts.extraLoad?.() ?? 0); }
 
@@ -82,6 +87,8 @@ export class ServeCompanies {
     const db = new DB(entry.h.context);
     let h: Harness;
     try { h = new Harness(db); } catch (error) { db.raw.close(); throw error; }
+    // The same folder protections as the registry's handle: the web's actions and the Host's launches go through this one.
+    h.setPeerCompanyHomes(entry.h.peerHomes);
     const m: Member = { id: entry.id, h, owned: true };
     this.members.push(m);
     h.keepSuccessfulUsage = true;
