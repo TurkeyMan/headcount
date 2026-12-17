@@ -1,5 +1,7 @@
 # Run one BeautifulCode worker in Serve
 
+Ordinary scheduling of registered companies replaces this pilot (stage C of `company-rollout-runbook.md`). The pilot applies only while it is enabled (`companyPilotPath` without its `disabled` marker) or a pilot turn is still in custody.
+
 Ordinary Serve starts with the pilot off. An absolute `companyPilotPath` in the primary `config.json` enables the one-turn pilot for the registered `beautifulcode` secondary. The existing web company registry supplies the company home and operator. Daemon, standalone web and the secondary web actions have no pilot entry.
 
 The pilot shares Serve’s worker cap and global pause. Its Host dispatches the one explicit turn without starting a scheduler, recovering a queue or probing account usage. Worker homes, logs, records, tools and ticket grants use the secondary company. The selected project workdir is a writable grant alongside the session home.

@@ -456,17 +456,22 @@ try {
   const canonicalConfig = () => startup(true);
   const turnEvents = (request: string, event: string) => runtimeEvents().find(e => e.request === request && e.event === event);
   const awaitEvent = (request: string, event: string) => until(() => turnEvents(request, event), () => JSON.stringify(runtimeEvents()));
-  const before = children().length;
+  let before = children().length;
   startup(false);
+  // With the pilot off, Serve schedules BeautifulCode normally; its own pause keeps its fixture work from starting here.
+  bc.h.setHostPaused(bc.by, true);
   await serveOnce(1, async (output, _url, _stop, read) => {
     assert.equal((await read('/api/company/beautifulcode/state')).status, 200);
     assert.match(output(), /company registry source: config.json companyRegistryPath/);
-    assert.doesNotMatch(output(), /\[pilot\]/);
+    assert.match(output(), /\[pilot\] beautifulcode is scheduled normally/);
     assert.ok(existsSync(stale.path));
   });
-  assert.equal(children().length, before, 'default off launches nothing');
+  bc.h.setHostPaused(bc.by, false);
+  // Its Host may probe usage, as any scheduled company does; no turn starts and no pilot event is written.
+  assert.deepEqual(children().slice(before).filter(e => e.env?.HARNESS_SESSION), [], 'default off starts no turn');
+  before = children().length;
   assert.deepEqual(runtimeEvents(), []);
-  pass('ordinary Serve mounts BeautifulCode with the pilot default off and leaves its request untouched');
+  pass('ordinary Serve schedules BeautifulCode with the pilot default off and leaves its pilot request untouched');
 
   canonicalConfig();
   await serveOnce(1, async (_output, _url, _stop, read) => {
@@ -636,6 +641,36 @@ try {
       await stop();
     }, shutdownEnv);
     pass('real Serve interrupts and drains its active pilot on shutdown, and the replacement reserves the unresolved slot before its first primary tick');
+
+    // Handing BeautifulCode to ordinary scheduling. The pilot is disabled and its occupancy file released, but the session it
+    // claimed is still claimed in BeautifulCode's database: the Serve keeps the pilot in charge. After a verified release the
+    // next Serve schedules BeautifulCode normally and retires the custody locator. BeautifulCode's own pause keeps its fixture
+    // work from starting.
+    const bcAgain = new Harness(new DB(bc.context));
+    try {
+      const claimed = Number(JSON.parse(retained).session.split('-').pop());
+      writeFileSync(join(controlDir, 'disabled'), '');
+      rmSync(occupancyFile);
+      bcAgain.setHostPaused(bc.by, true);
+      bcAgain.db.run(`UPDATE sessions SET active_prompt='{"text":"retained pilot claim","convs":[]}' WHERE id=?`, claimed);
+      const locator = join(context.home, 'company-pilot-state');
+      const bcTurns = () => childStarts('beautifulcode').length;
+      const turnsBefore = bcTurns();
+      await serveOnce(2, async output => {
+        assert.match(output(), /beautifulcode stays on its pilot: beautifulcode has a running or claimed session/);
+        assert.doesNotMatch(output(), /scheduled normally/);
+      }, shutdownEnv);
+      assert.ok(existsSync(locator), 'custody stays with the pilot');
+      bcAgain.db.run(`UPDATE sessions SET active_prompt=NULL WHERE id=?`, claimed);
+      await serveOnce(2, async output => {
+        assert.match(output(), /\[pilot\] beautifulcode is scheduled normally/);
+        await until(() => JSON.parse(readFileSync(bc.context.hostAlivePath, 'utf8')).serveCompany === context.id, output);
+      }, shutdownEnv);
+      assert.ok(!existsSync(locator) && existsSync(`${locator}.released`), 'the custody locator is retired after the handoff');
+      assert.equal(bcTurns(), turnsBefore, 'no BeautifulCode turn started while it is paused');
+      bcAgain.setHostPaused(bc.by, false);
+    } finally { bcAgain.db.raw.close(); }
+    pass('a disabled pilot with a retained database claim keeps BeautifulCode; after release the Serve schedules it and retires custody');
   } finally { shutdownPrimary.h.db.raw.close(); }
 } finally {
   for (const close of [() => companies.close(), () => hc.h.db.raw.close(), () => { if (bc.h.db.raw.isOpen) bc.h.db.raw.close(); },
