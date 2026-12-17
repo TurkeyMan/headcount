@@ -42,6 +42,12 @@ try {
     let d = await open();
     assert.match(await d.account.locator('option').first().textContent() ?? '', /Automatic/);
     assert.equal(await d.effort.isVisible(), false, 'no effort without an explicit pair');
+    // The name box must not be taken for Contact Info or a login by a password manager.
+    const nameBox = d.dialog.getByLabel('Name');
+    assert.equal(await nameBox.getAttribute('autocomplete'), 'off');
+    for (const attribute of ['data-lpignore', 'data-1p-ignore', 'data-bwignore', 'data-nordpass-ignore', 'data-protonpass-ignore'])
+      assert.notEqual(await nameBox.getAttribute(attribute), null, attribute);
+    assert.equal(await nameBox.getAttribute('data-form-type'), 'other');
     await d.dialog.getByLabel('Name').fill('Ada');
     await d.dialog.getByRole('button', { name: 'Create' }).click();
     await page.waitForURL(/#\/team\/ada/);

@@ -40,6 +40,9 @@ try {
     }
     await page.goto(web.url + '/c/primary/#/accounts');
     await page.getByRole('heading', { name: 'Sign in to Headcount' }).waitFor();
+    // Real credentials keep their autocomplete so a password manager still offers to fill them.
+    assert.equal(await page.getByLabel('Username or email').getAttribute('autocomplete'), 'username');
+    assert.equal(await page.getByLabel('Password', { exact: true }).getAttribute('autocomplete'), 'current-password');
     await signIn(credentials.login, 'wrong password');
     await page.getByRole('alert').getByText(/Sign-in failed/).waitFor();
     await signIn(credentials.login, credentials.password);
@@ -53,6 +56,16 @@ try {
     assert.equal((await context.request.get(web.url + '/c/secondary/')).status(), 404);
     await page.getByRole('link', { name: '@operator' }).click();
     await page.getByRole('heading', { name: 'Serve users' }).waitFor();
+    // Account creation keeps both credential tokens; the token and grant forms and their fields opt out of autofill popups.
+    assert.equal(await page.getByLabel('Username', { exact: true }).getAttribute('autocomplete'), 'username');
+    assert.equal(await page.getByLabel('Username', { exact: true }).getAttribute('data-lpignore'), null);
+    assert.equal(await page.getByLabel('Password').getAttribute('autocomplete'), 'new-password');
+    assert.equal(await page.getByLabel('Password').getAttribute('data-lpignore'), null);
+    for (const form of ['#create-token', '#grant']) assert.equal(await page.locator(form).getAttribute('autocomplete'), 'off', form);
+    for (const field of ['#create [name=display_name]', '#create [name=email]', '#create-token [name=label]', '#create-token [name=expiry]',
+      '#create-token [name=scope]', '#grant [name=user_id]', '#grant [name=company_id]', '#grant [name=staff_handle]'])
+      for (const attribute of ['autocomplete', 'data-lpignore', 'data-1p-ignore', 'data-bwignore', 'data-nordpass-ignore', 'data-protonpass-ignore', 'data-form-type'])
+        assert.notEqual(await page.locator(field).getAttribute(attribute), null, `${field} ${attribute}`);
     const password = 'Disposable secondary fixture password!';
     await page.getByLabel('Username', { exact: true }).fill('limited');
     await page.getByLabel('Display name').fill('Limited fixture');

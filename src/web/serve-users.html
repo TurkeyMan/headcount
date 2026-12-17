@@ -24,10 +24,10 @@
   </section>
   <section aria-labelledby="tokens-title">
     <h2 id="tokens-title">Access Tokens</h2>
-    <form id="create-token" method="post">
-      <label>Token label <input name="label" required maxlength="100"></label>
-      <label>Token permissions <select name="scope"><option value="read">Read only</option><option value="read_write">Read and write</option></select></label>
-      <label>Token expiry <input name="expiry" type="datetime-local"></label>
+    <form id="create-token" method="post" autocomplete="off">
+      <label>Token label <input name="label" autocomplete="off" data-lpignore="true" data-1p-ignore data-bwignore data-protonpass-ignore="true" data-nordpass-ignore="true" data-form-type="other" required maxlength="100"></label>
+      <label>Token permissions <select name="scope" autocomplete="off" data-lpignore="true" data-1p-ignore data-bwignore data-protonpass-ignore="true" data-nordpass-ignore="true" data-form-type="other"><option value="read">Read only</option><option value="read_write">Read and write</option></select></label>
+      <label>Token expiry <input name="expiry" autocomplete="off" data-lpignore="true" data-1p-ignore data-bwignore data-protonpass-ignore="true" data-nordpass-ignore="true" data-form-type="other" type="datetime-local"></label>
       <label><input type="checkbox" name="restrict"> Limit to selected companies</label>
       <fieldset id="token-companies" hidden><legend>Allowed companies</legend></fieldset>
       <button type="submit">Create access token</button>
@@ -49,19 +49,19 @@
       <button type="button" id="revoke-managed-tokens">Revoke all tokens for this user</button>
     </div>
     <form id="create" method="post">
-      <label>Username <input name="username" required maxlength="64"></label>
-      <label>Display name <input name="display_name" required maxlength="100"></label>
-      <label>Email <input name="email" type="email" maxlength="254"></label>
+      <label>Username <input name="username" autocomplete="username" required maxlength="64"></label>
+      <label>Display name <input name="display_name" autocomplete="off" data-lpignore="true" data-1p-ignore data-bwignore data-protonpass-ignore="true" data-nordpass-ignore="true" data-form-type="other" required maxlength="100"></label>
+      <label>Email <input name="email" autocomplete="off" data-lpignore="true" data-1p-ignore data-bwignore data-protonpass-ignore="true" data-nordpass-ignore="true" data-form-type="other" type="email" maxlength="254"></label>
       <label>Password <input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
       <label><input name="is_server_admin" type="checkbox"> Serve administrator</label>
       <button type="submit">Create user</button>
     </form>
     <h2>Company grants</h2>
     <ul id="grants"></ul>
-    <form id="grant" method="post">
-      <label>User <select name="user_id" aria-label="User" required></select></label>
-      <label>Company <select name="company_id" aria-label="Company" required></select></label>
-      <label>Local human handle <input name="staff_handle" required maxlength="100"></label>
+    <form id="grant" method="post" autocomplete="off">
+      <label>User <select name="user_id" autocomplete="off" data-lpignore="true" data-1p-ignore data-bwignore data-protonpass-ignore="true" data-nordpass-ignore="true" data-form-type="other" aria-label="User" required></select></label>
+      <label>Company <select name="company_id" autocomplete="off" data-lpignore="true" data-1p-ignore data-bwignore data-protonpass-ignore="true" data-nordpass-ignore="true" data-form-type="other" aria-label="Company" required></select></label>
+      <label>Local human handle <input name="staff_handle" autocomplete="off" data-lpignore="true" data-1p-ignore data-bwignore data-protonpass-ignore="true" data-nordpass-ignore="true" data-form-type="other" required maxlength="100"></label>
       <button type="submit">Save grant</button>
     </form>
   </section>
