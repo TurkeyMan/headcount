@@ -1,7 +1,8 @@
 // T-219: every database the normal web app serves is a company with its own DB-owned record (T-218).
 // Headcount (the Serve database) is borrowed: its Harness, Host and close belong to the CLI.
 // Secondary companies are owned here: validated before any open, closed by the web lifecycle,
-// and fenced so no request can queue, wake, restart or probe a runtime for them (T-92 boundary).
+// and fenced so no request can queue, wake, restart or probe a runtime for them (T-92 boundary). When this Serve schedules a
+// company, the web uses that company's scheduling handle for it instead and allows its runtime actions (SCHEDULED_TOOLS).
 import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -222,7 +223,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   position_define: { class: 'record' as const, allow: a => a?.codex_sandbox === undefined, note: 'Shell access is configured only on primary Serve' },
   position_delete: { class: 'record' as const, allow: a => !a?.expected_occupants?.length, note: 'vacant roles only; retiring occupants can close a session (T-183), so it is refused' },
   staff_hire: { class: 'record' as const, allow: a => a?.kind === 'human', note: 'humans only; agents are runtime staff' },
-  // Not listed, so refused: staff_pause (writes sessions.pause_now on a live session); staff_retire (closes a session, T-236); staff_delete (removes homes and runtime files, T-237); staff_handover (queues a session, T-238); worker_spawn, session_input/switch/effort/handover/end, handover_give, review_request (queue sessions; reads PR heads through gh);
+  // Not listed, so refused unless this Serve schedules the company (SCHEDULED_TOOLS): staff_pause (writes sessions.pause_now on a live session); staff_retire (closes a session, T-236); staff_delete (removes homes and runtime files, T-237); staff_handover (queues a session, T-238); worker_spawn, session_input/switch/effort/handover/end, handover_give, review_request (queue sessions; reads PR heads through gh);
   // review_rebase (reads PR heads through the host gh identity; T-219 secondaries have no runtime for GitHub actions);
   // pr_policy_set (T-247 rebase nudge limit; only a company's own host acts on it, so secondaries have nothing to configure);
   // Forge account and project repository administration is primary-company only; neither its routes nor tools are listed here.
@@ -230,10 +231,27 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   // record_command, vault_store, vault_fetch (files outside the company DB); finalisation_* (unclassified).
 });
 
-/** Whether a secondary company may run this route (route key as in SECONDARY_ROUTES) and, for tools, this tool with these args. */
-export function secondaryAllows(routeKey: string, tool?: string, args?: unknown): boolean {
+/**
+ * Runtime actions on a secondary company that this Serve actually schedules (it runs that company's Host). Each acts only on
+ * that company's own staff, sessions and pause, which its own Host carries out. These tools are allowed there in full,
+ * including the arguments the record rules above refuse (agent hires, wake deliveries, deleting an occupied role).
+ * Everything else keeps the record boundary: restarts, landings, reviews, forge, account administration, Shell access,
+ * session imports, usage probes and the vault stay with the Serve company.
+ */
+export const SCHEDULED_TOOLS: ReadonlySet<string> = new Set([
+  'staff_hire', 'worker_spawn', 'staff_pause', 'staff_retire', 'staff_delete', 'staff_handover', 'handover_give',
+  'session_input', 'session_switch', 'session_effort', 'session_handover', 'session_end',
+  'position_delete', 'broadcast_notice', 'host_pause',
+]);
+
+/**
+ * Whether a secondary company may run this route (route key as in SECONDARY_ROUTES) and, for tools, this tool with these args.
+ * scheduled: this Serve runs the company's Host, so the runtime actions in SCHEDULED_TOOLS are allowed too.
+ */
+export function secondaryAllows(routeKey: string, tool?: string, args?: unknown, scheduled = false): boolean {
   if (!Object.hasOwn(SECONDARY_ROUTES, routeKey)) return false;
   if (routeKey !== 'POST /api/tool/:name') return true;
+  if (tool && scheduled && SCHEDULED_TOOLS.has(tool)) return true;
   if (!tool || !Object.hasOwn(SECONDARY_TOOLS, tool)) return false;
   const rule = SECONDARY_TOOLS[tool];
   return typeof rule === 'string' || rule.allow(args);

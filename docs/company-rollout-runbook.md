@@ -84,7 +84,8 @@ Only after stage A is verified and Morgan has approved the secondary scope (see 
    and leaves Headcount available by itself. Treat that message as a failed activation check. Verify:
    - The selector lists Headcount, OpenWatt and BeautifulCode. Switching companies loads `/c/<id>/`.
    - Each company shows only its own people, projects and tickets. The same local IDs (for example T-1) resolve per company.
-   - A runtime action in a secondary (for example spawning a worker) is refused with "Not available for company …".
+   - Before stage C, or for any company the Serve does not schedule, a runtime action in a secondary (for example
+     spawning a worker) is refused with "Not available for company …: it has no runtime here".
    - Headcount still behaves exactly as in stage A.
 
 From the build that schedules registered companies (stage C), `serve` runs a Host for every registered company. Before
@@ -132,6 +133,10 @@ company:
    review its queued sessions and undelivered notices, and close or cancel anything that should not run.
 3. Resume the company (`host_pause paused=false`). Verify one ordinary hire, a direct message wake and a turn in each
    company. Confirm that the Serve-wide running count stays within the cap.
+
+On a build with web worker controls, a Serve administrator can also pause, resume, hire, spawn and pause workers in a
+scheduled company from the web, with that company selected (see "Scheduled companies" in `web-companies.md`). The pause
+before the enabling restart still uses the CLI, because the company is not yet scheduled at that point.
 
 **Recovery.** A Serve drain stops every company together. Each company writes its own clean marker, and the Serve company's
 marker waits for all of them. At the next start, each Host requeues its own interrupted turns once and releases its claimed

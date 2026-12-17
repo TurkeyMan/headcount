@@ -10,7 +10,7 @@ import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
 import { startWeb } from './fixtures/web-authenticated.ts';
 import { registerCompany } from '../src/company-registration.ts';
-import { FencedHarness, openStartupWebCompanies, openWebCompanies, secondaryAllows, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
+import { FencedHarness, openStartupWebCompanies, openWebCompanies, secondaryAllows, SCHEDULED_TOOLS, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
 import { TOOLS } from '../src/tools.ts';
 const TOOL_NAMES = TOOLS.map(t => t.name);
 
@@ -34,9 +34,9 @@ function company(id: string, register = true) {
 }
 const config = (entries: { id: string; home: string; operator?: string }[]) => ({ version: 2, revision: 'fixture-v1',
   companies: entries.map(e => ({ operator: 'operator', ...e })) });
-async function listen(h: Harness, companies?: ReturnType<typeof openWebCompanies>) {
+async function listen(h: Harness, companies?: ReturnType<typeof openWebCompanies>, extra: { scheduled?: (id: string) => Harness | undefined } = {}) {
   let web!: ReturnType<typeof startWeb>;
-  await new Promise<void>(onListening => { web = startWeb(h, { me: 'operator', port: 0, companies, onListening }); });
+  await new Promise<void>(onListening => { web = startWeb(h, { me: 'operator', port: 0, companies, onListening, ...extra }); });
   const call = async (path: string, body?: unknown) => {
     const r = await fetch(web.url + path, body === undefined ? { redirect: 'manual' } : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     const text = await r.text();
@@ -250,6 +250,83 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   }
   assert.equal(headcount.h.db.raw.isOpen, true);
   pass('web close closes owned secondary handles and leaves the borrowed Headcount handle to its CLI lifecycle');
+}
+
+// Scheduled companies: when this Serve runs BeautifulCode's Host, the web's runtime actions for BeautifulCode go to that
+// company through its scheduling handle. OpenWatt stays a mount only. Colliding IDs: every company has @operator, coder, T-1.
+{
+  const companies = openWebCompanies(headcount.h, 'operator', three);
+  const bcRun = new Harness(new DB(beautifulcode.context));   // as the Serve's scheduler holds it: unfenced
+  const { web, call } = await listen(headcount.h, companies, { scheduled: id => id === 'beautifulcode' ? bcRun : undefined });
+  const ow = companies.get('openwatt')!.h;
+  const counts = (h: Harness) => JSON.stringify(['staff', 'sessions', 'notices', 'host_hold'].map(t => {
+    try { return h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM ${t}`)!.n; } catch { return null; }
+  }));
+  const others = () => [counts(headcount.h), counts(ow)];
+  const untouched = others();
+  const bc = (tool: string, args: unknown) => call(`/api/company/beautifulcode/tool/${tool}`, args);
+
+  // Hire and start: an agent hire and a worker spawn land in BeautifulCode only.
+  const hired = await bc('staff_hire', { handle: 'helper', name: 'Helper', kind: 'agent', position: 'coder' });
+  assert.equal(hired.status, 200, JSON.stringify(hired.json));
+  assert.equal(bcRun.staff('helper').kind, 'agent');
+  assert.throws(() => headcount.h.staff('helper'));
+  assert.throws(() => ow.staff('helper'));
+  const claude = bcRun.accounts().find(a => a.name === 'claude')!;
+  bcRun.setAccountUsage(claude.id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [{ id: 'claude-fixture' }] });
+  const spawned = await bc('worker_spawn', { position: 'coder', brief: 'Web spawn in BeautifulCode' });
+  assert.equal(spawned.status, 200, JSON.stringify(spawned.json));
+  const worker = String(spawned.json.result.worker).replace(/^@/, '');
+  const queued = bcRun.db.get<{ id: number; status: string }>('SELECT x.id, x.status FROM sessions x JOIN staff s ON s.id=x.staff_id WHERE s.handle=?', worker)!;
+  assert.equal(queued.status, 'queued', 'the spawned worker waits for BeautifulCode\'s own Host');
+  // Pause: the worker, then the whole company, through the selector.
+  assert.equal((await bc('staff_pause', { handle: worker, paused: true })).status, 200);
+  assert.equal(bcRun.staff(worker).status, 'paused');
+  assert.equal((await bc('staff_pause', { handle: worker, paused: false })).status, 200);
+  assert.equal((await bc('host_pause', { paused: true })).status, 200);
+  assert.ok(bcRun.hostHold(), 'BeautifulCode paused');
+  assert.ok(!headcount.h.hostHold(), 'the Serve company is not paused');
+  assert.ok(!ow.hostHold(), 'OpenWatt is not paused');
+  assert.equal((await bc('host_pause', { paused: false })).status, 200);
+  assert.ok(!bcRun.hostHold());
+  // Lifecycle, session and wake actions reach their handlers in BeautifulCode.
+  const retired = await bc('staff_retire', { handle: 'helper' });
+  assert.equal(retired.status, 200, JSON.stringify(retired.json));
+  assert.equal(bcRun.staff('helper').status, 'retired');
+  assert.equal((await bc('broadcast_notice', { recipients: [`@${worker}`], message: 'wake up', delivery: 'wake_all_idle' })).status, 200);
+  const input = await bc('session_input', { session: `S-${queued.id}`, text: 'more context' });
+  assert.equal(input.status, 200, JSON.stringify(input.json));
+  assert.deepEqual(others(), untouched, 'Headcount and OpenWatt are unchanged');
+
+  // Process-wide controls stay with the Serve company, even for a scheduled one.
+  const serveOnly: [string, unknown][] = [
+    ['tool/host_restart', { dry_run: false }], ['tool/review_request', { ticket: 'T-1' }], ['tool/review_rebase', { ticket: 'T-1' }],
+    ['tool/land_request', {}], ['tool/account_define', { name: 'x' }], ['tool/account_delete', { name: 'claude' }],
+    ['tool/vault_store', {}], ['tool/vault_fetch', {}], ['tool/pr_policy_set', {}], ['tool/future_tool', {}],
+    ['tool/position_define', { slug: 'manager', codex_sandbox: 'full' }], ['accounts/refresh', {}], ['session-import', {}],
+  ];
+  const bcBefore = counts(bcRun);
+  for (const [path, body] of serveOnly) {
+    const r = await call(`/api/company/beautifulcode/${path}`, body);
+    assert.equal(r.status, 403, path);
+    assert.match(r.json.error, /belongs to the headcount Serve company/, path);
+  }
+  assert.equal(counts(bcRun), bcBefore);
+  // An unscheduled mount keeps refusing runtime actions, with its own reason.
+  for (const [tool, args] of [['worker_spawn', { position: 'coder' }], ['staff_hire', { handle: 'helper', kind: 'agent', position: 'manager' }], ['host_pause', { paused: true }]] as const) {
+    const r = await call(`/api/company/openwatt/tool/${tool}`, args);
+    assert.equal(r.status, 403, tool);
+    assert.match(r.json.error, /no runtime here/, tool);
+  }
+  assert.deepEqual(others(), untouched);
+  // The table: a scheduled company adds exactly the runtime tools; every one of them is a real tool.
+  for (const name of TOOL_NAMES) assert.equal(secondaryAllows('POST /api/tool/:name', name, {}, true),
+    SCHEDULED_TOOLS.has(name) || (Object.hasOwn(SECONDARY_TOOLS, name) && name !== 'staff_hire'), name);
+  assert.ok([...SCHEDULED_TOOLS].every(name => TOOL_NAMES.includes(name)));
+  assert.equal(secondaryAllows('POST /api/accounts/refresh', undefined, {}, true), false);
+  await web.close();
+  bcRun.db.raw.close();
+  pass('a scheduled company takes hire, spawn, pause, lifecycle, session and wake actions through the selector; process-wide controls and unscheduled mounts stay refused');
 }
 
 // 6. Bad bindings refuse startup and leave no secondary handle open.

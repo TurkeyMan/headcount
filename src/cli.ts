@@ -406,7 +406,9 @@ async function main() {
         const portFlag = flag('port');
         const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
         prStatuses = openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
-        try { web = startWeb(h, { me: who, port, companies, prStatuses, forgeService, authDb, onListening: () => {
+        const scheduledCompanies = companyHosts;
+        try { web = startWeb(h, { me: who, port, companies, prStatuses, forgeService, authDb,
+          scheduled: scheduledCompanies ? id => scheduledCompanies.harnessOf(id) : undefined, onListening: () => {
           if (!stopping) { landings?.markServeReady(); pilot?.start(); }
         },
           portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',

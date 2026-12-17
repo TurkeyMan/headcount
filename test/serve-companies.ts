@@ -4,7 +4,7 @@
 import { FIXTURE_MARKER } from './fixtures/disposable-home.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -15,7 +15,7 @@ for (const k of Object.keys(process.env)) {
   if ((/^HARNESS_/i.test(k) && k !== FIXTURE_MARKER) || /^(CLAUDE_CONFIG_DIR|CODEX_HOME|NODE_OPTIONS)$/i.test(k)) delete process.env[k];
 }
 process.env.HARNESS_HOME = join(root, 'default');
-const { CompanyContext } = await import('../src/company.ts');
+const { CompanyContext, companyRootKey } = await import('../src/company.ts');
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
@@ -361,7 +361,9 @@ try {
 
 // ── A real three-company Serve process ──
 // Fresh homes; Codex stub children; one cap of 2. Pause, drain, restart and resume through the CLI's own Serve.
-const real = Object.fromEntries(IDS.map(id => [id, company(id, `Real ${id}`, join(root, 'real', id))])) as Record<Id, ReturnType<typeof company>>;
+// OpenWatt's home sits in a folder of its own: only the registry's peer homes protect that folder in the other companies.
+const owParent = join(root, 'real', 'openwatt-parent');
+const real = Object.fromEntries(IDS.map(id => [id, company(id, `Real ${id}`, id === 'openwatt' ? join(owParent, id) : join(root, 'real', id))])) as Record<Id, ReturnType<typeof company>>;
 const evidence = join(root, 'stub-codex.jsonl');
 writeFileSync(evidence, '');
 const realRegistry = join(root, 'real-registry.json');
@@ -372,9 +374,13 @@ for (const id of IDS) {
 }
 writeFileSync(real.headcount.context.configPath, JSON.stringify({ me: 'operator', companyRegistryPath: realRegistry }));
 const cli = join(import.meta.dirname, '..', 'src', 'cli.ts');
+// A Serve administrator with a grant in every company, for the web's company selector.
+const { fixtureSession, seedFixtureLogin } = await import('./fixtures/auth-client.ts');
+const authDb = join(root, 'real-auth.db');
+const credentials = await seedFixtureLogin(authDb, IDS.map(id => ({ company_id: id, staff_id: real[id].by })));
 const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: work('codex-profile'), HARNESS_HOME: real.headcount.context.home, HARNESS_COMPANY: 'headcount',
   HARNESS_USER: 'operator', HARNESS_PR_LIFECYCLE: 'off', HARNESS_CODEX_BIN: join(import.meta.dirname, 'fixtures', 'stub-codex-app-server.mjs'),
-  STUB_CODEX_EVIDENCE: evidence };
+  STUB_CODEX_EVIDENCE: evidence, HARNESS_AUTH_DB: authDb };
 const children = () => readFileSync(evidence, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
 const childStarts = (id: string) => children().filter(e => e.event === 'spawned' && e.env.HARNESS_COMPANY === id && e.env.HARNESS_SESSION);
 const waitFor = async <T>(read: () => T, failure: () => string): Promise<NonNullable<T>> => {
@@ -441,15 +447,70 @@ try {
   pass('a real Serve runs one child per company with company env, homes and workdirs, holds every company on pause and drains cleanly');
 
   // The next Serve keeps each company's data and retained work; resume runs the held work exactly once per company.
-  await serveOnce(async output => {
+  await serveOnce(async (output, url) => {
     for (const id of IDS) assert.equal(real[id].h.staff('worker').handle, 'worker');
     await new Promise(r => setTimeout(r, 1_500));
     for (const id of IDS) assert.equal(session(real[id].h, 2).turns, 0, `${id} still paused after restart`);
     real.headcount.h.setHostPaused(real.headcount.by, false);
     await waitFor(() => IDS.every(id => session(real[id].h, 2).turns === 1), output);
     for (const id of IDS) assert.equal(childStarts(id).length, 2, `${id}: one child per turn, none duplicated`);
+    pass('the restarted Serve keeps company data and the pause, and resumes retained work once per company');
+
+    // The web selector drives runtime actions in the selected scheduled company only: hire and pause in OpenWatt, a worker
+    // spawned in BeautifulCode and started by BeautifulCode's own Host.
+    const cookie = await fixtureSession(url, credentials);
+    const tool = async (company: Id, name: string, args: unknown) => {
+      const r = await fetch(`${url}/api/company/${company}/tool/${name}`, { method: 'POST',
+        headers: { cookie, origin: url, 'content-type': 'application/json' }, body: JSON.stringify(args) });
+      const body = await r.json() as { ok: boolean; result?: any; error?: string };
+      assert.equal(r.status, 200, `${company} ${name}: ${JSON.stringify(body)}`);
+      return body.result;
+    };
+    const staffCount = (id: Id) => real[id].h.db.get<{ n: number }>('SELECT COUNT(*) n FROM staff')!.n;
+    const before = Object.fromEntries(IDS.map(id => [id, staffCount(id)])) as Record<Id, number>;
+    await tool('openwatt', 'staff_hire', { handle: 'helper', name: 'Helper', kind: 'agent', position: 'coder' });
+    assert.equal(real.openwatt.h.staff('helper').kind, 'agent');
+    assert.deepEqual(IDS.map(id => staffCount(id) - before[id]), [0, 0, 1], 'only OpenWatt hired');
+    await tool('openwatt', 'host_pause', { paused: true });
+    assert.ok(real.openwatt.h.hostHold(), 'OpenWatt paused');
+    assert.ok(!real.headcount.h.hostHold() && !real.beautifulcode.h.hostHold(), 'the others are not');
+    const owHeld = queue(real.openwatt.h, 'worker', 'codex', 'held by OpenWatt\'s own pause', 'gpt-fixture');
+    const codex = real.beautifulcode.h.accounts().find(a => a.name === 'codex')!;
+    real.beautifulcode.h.setAccountUsage(codex.id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [{ id: 'gpt-fixture' }] });
+    const spawned = await tool('beautifulcode', 'worker_spawn', { position: 'coder', brief: 'Spawned from the web', model: 'gpt-fixture' });
+    const handle = String(spawned.worker).replace(/^@/, '');
+    const sid = real.beautifulcode.h.db.get<{ id: number }>('SELECT x.id FROM sessions x JOIN staff s ON s.id=x.staff_id WHERE s.handle=?', handle)!.id;
+    assert.equal(sid, owHeld, 'the spawned session has the same local ID as OpenWatt\'s held one');
+    const start = await waitFor(() => childStarts('beautifulcode').find(e => e.env.HARNESS_SESSION === String(sid)), output);
+    assert.equal(start.env.HARNESS_HOME, real.beautifulcode.context.home);
+    assert.equal(session(real.openwatt.h, owHeld).turns, 0, 'OpenWatt\'s pause holds its own work');
+    assert.deepEqual([childStarts('headcount').length, childStarts('openwatt').length], [2, 2], 'nothing started elsewhere');
+    await tool('beautifulcode', 'staff_pause', { handle, paused: true });
+    assert.equal(real.beautifulcode.h.staff(handle).status, 'paused');
+    await tool('openwatt', 'host_pause', { paused: false });
+    await waitFor(() => session(real.openwatt.h, owHeld).turns === 1, output);
+
+    // The scheduled company keeps the registry's folder protections: the web refuses a folder holding another company's home,
+    // and the Host leaves out one saved without that check.
+    const folders = `${url}/api/company/beautifulcode/staff/worker/workdirs`;
+    const save = async (list: string[]) => {
+      const { version } = await (await fetch(folders, { headers: { cookie } })).json() as { version: number };
+      const r = await fetch(folders, { method: 'POST', headers: { cookie, origin: url, 'content-type': 'application/json' },
+        body: JSON.stringify({ folders: list, version }) });
+      return { status: r.status, body: await r.json() as { ok?: boolean; error?: string } };
+    };
+    const refused = await save([owParent]);
+    assert.ok(refused.status >= 400 && /company database folder/.test(refused.body.error ?? ''), JSON.stringify(refused));
+    const extra = realpathSync.native(work('bc-extra')), parent = realpathSync.native(owParent);
+    assert.equal((await save([extra])).status, 200);
+    real.beautifulcode.h.db.run(`UPDATE staff SET additional_workdirs=? WHERE handle='worker'`, JSON.stringify([extra, parent]));
+    const filtered = queue(real.beautifulcode.h, 'worker', 'codex', 'runs with filtered folders', 'gpt-fixture');
+    const child = await waitFor(() => childStarts('beautifulcode').find(e => e.env.HARNESS_SESSION === String(filtered)), output);
+    const roots: string[] = (await waitFor(() => children().find(e => e.event === 'turn/start' && e.pid === child.pid), output)).sandboxPolicy.writableRoots;
+    assert.ok(roots.some(r => companyRootKey(r) === companyRootKey(extra)), `granted folder kept: ${roots}`);
+    assert.ok(!roots.some(r => companyRootKey(r) === companyRootKey(parent)), `OpenWatt's folder left out: ${roots}`);
   });
-  pass('the restarted Serve keeps company data and the pause, and resumes retained work once per company');
+  pass('through a real Serve, the web selector hires, spawns and pauses in the selected scheduled company only, with its folder protections');
 } finally {
   for (const c of [...IDS.map(id => () => real[id].h.db.raw.close()), () => rmSync(root, { recursive: true, force: true, maxRetries: 3 })])
     try { c(); } catch (error) { console.error(`cleanup: ${(error as Error).message}`); }
