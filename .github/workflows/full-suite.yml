@@ -43,3 +43,17 @@ jobs:
             rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
           }
           NODE
+  windows-forge-serve:
+    name: Windows forge Serve integration
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.11.0'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node --disable-warning=ExperimentalWarning test/forge-serve-windows.ts

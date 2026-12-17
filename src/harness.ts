@@ -4242,6 +4242,15 @@ export class Harness {
     return project ?? this.companyBehindLimit();
   }
 
+  /** Effective company PR policy and the selected project's explicit override, if any. */
+  prPolicy(project?: string) {
+    const company = this.companyBehindLimit();
+    if (project === undefined) return { company, override: null };
+    const row = this.db.get<{ rebase_behind_limit: number | null }>('SELECT rebase_behind_limit FROM projects WHERE slug=?', project)
+      ?? fail('No such project.');
+    return { company, override: row.rebase_behind_limit };
+  }
+
   /** T-247 (managers): set the company behind-master limit, or a project's override (null clears it back to the company value). */
   setPrPolicy(by: number, p: { behind_limit: number | null; project?: string }) {
     if (!this.canManage(this.staff(by))) fail('Only a manager or human can set PR policy.');

@@ -13,7 +13,7 @@ export function projectSummaries(value) {
   });
 }
 
-export function mountProjects({host,sidebarHost,scope,recoverySource,observations,mountForge}) {
+export function mountProjects({host,sidebarHost,scope,recoverySource,observations,mountProjectSettings}) {
   if(!host||!sidebarHost||typeof scope!=='function')throw Error('Project hosts and bound scope required');
   const doc=host.ownerDocument,states=new Map();
   let company=null,epoch=0,request=0,visible=false,disposed=false,rows=[],authorized=false,selected=null,formState;
@@ -153,9 +153,10 @@ export function mountProjects({host,sidebarHost,scope,recoverySource,observation
       }
     });
     form.append(save,error,result);editor.append(form);formState={draft,inputs,save,lock,error,result,captured,recoveryPromise:null};
-    if(existing&&mountForge){
-      const forgeHost=node('section');editor.append(forgeHost);
-      mountForge(forgeHost,existing.slug,()=>active(captured)&&editor.contains(forgeHost));
+    if(existing&&mountProjectSettings){
+      const settings=node('div',null,{class:'project-settings'});
+      editor.append(settings);
+      mountProjectSettings(settings,existing.slug,()=>active(captured)&&editor.contains(settings));
     }
     for(const outcome of recoverySource?.outcomes()||[])void recoveryChanged(outcome);
   }

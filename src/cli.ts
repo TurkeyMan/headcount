@@ -295,7 +295,7 @@ async function main() {
           } catch (error) { console.error('[host] worktree requests disabled: ' + (error as Error).message); }
         }
         let forge: import('./forge-host.ts').ForgeScheduler | undefined;
-        if (forgeService && process.env.HARNESS_FORGE_OBSERVE === '1') {
+        if (forgeService) {
           const { ForgeScheduler } = await import('./forge-host.ts');
           const { forgeServiceTransport } = await import('./forge-service.ts');
           forge = new ForgeScheduler(h, forgeServiceTransport(h, forgeService));

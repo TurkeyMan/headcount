@@ -82,9 +82,9 @@ export function createWindowsForgeClient(executable: string, {
   };
 }
 
-/** The operator enables Serve after installing the reviewed service and client under Program Files. */
+/** Serve discovers the reviewed helper after the administrator installs it under Program Files. */
 export function openWindowsForgeClient() {
-  if (process.platform !== 'win32' || process.env.HARNESS_FORGE_ENABLE !== '1') return;
+  if (process.platform !== 'win32') return;
   const programFiles = process.env.ProgramW6432 ?? process.env.ProgramFiles;
   if (!programFiles || !win32.isAbsolute(programFiles)) return;
   const executable = win32.join(programFiles, 'HeadcountForge', 'HeadcountForge.exe');
