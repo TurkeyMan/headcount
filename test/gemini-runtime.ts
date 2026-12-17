@@ -16,7 +16,7 @@ const { noRuntimeReason } = await import('../src/providers.ts');
 const { DB } = await import('../src/db.ts');
 const { accountProcessEnv, parseAgyModels, parseAgyUsage } = await import('../src/accounts.ts');
 const { Host } = await import('../src/host.ts');
-const { modelConfig, GEMINI_RUNTIME_LIMITS } = await import('../src/gemini-runtime.ts');
+const { modelConfig } = await import('../src/gemini-runtime.ts');
 const { agyWindowCovers, selectWorker } = await import('../src/worker-selection.ts');
 const { effectiveNetwork } = await import('../src/network.ts');
 import type { WorkerBackends } from '../src/host.ts';
@@ -177,7 +177,8 @@ try {
   // Plan allocation probes: each read after a turn shows 1% more of the Gemini weekly limit used.
   agyQuota: async () => ({ buckets: { 'gemini-weekly': { remaining: quotaLeft, reset: '2026-12-22T05:32:52.000Z' }, '3p-weekly': { remaining: 1, reset: null } } }) };
   let quotaLeft = 0.9;
-  const host = new Host(h, { backends, log: () => {} });
+  // The Codex host default must never grant native approvals to a Gemini role that inherits its access.
+  const host = new Host(h, { backends, codexSandbox: 'full', log: () => {} });
   const turn = async (prompt: string) => {
     const id = h.queuePrompt(h.staff('gw').id, prompt, { position: 'worker' });
     const s = h.session(id);
@@ -224,7 +225,7 @@ try {
   assert.equal(opened.mcpServers.length, 1); assert.match(opened.mcpServers[0].name, /^harness_[0-9a-f]{12}$/, 'an unguessable per-session bridge name');
   const mcpEnv = Object.fromEntries(opened.mcpServers[0].env.map((e: any) => [e.name, e.value]));
   assert.equal(mcpEnv.HARNESS_SESSION, String(first.id)); assert.equal(mcpEnv.HARNESS_TOKEN, 'fixture-token');
-  assert.match(opened._meta.antigravity.systemPrompt.append, /Antigravity's own shell/, 'guidance and the enforced limits reach agy');
+  assert.match(opened._meta.antigravity.systemPrompt.append, /Confined denies native tool permission requests/, 'guidance and the permission policy reach agy');
   const bootstrap = { ServerName: opened.mcpServers[0].name, ToolName: 'tool_schema', Arguments: { tools: ['ticket_get'] } };
   assert.ok(opened._meta.antigravity.systemPrompt.append.includes(JSON.stringify(bootstrap)), 'schema lookup arguments are visible before any call');
   assert.equal(Object.keys(envs[0]).some(k => /^HARNESS_/.test(k)), false, 'agy itself gets no harness credentials');
@@ -273,6 +274,41 @@ try {
   assert.equal(seen.some(x => x.method === 'session/new'), false);
   console.log('PASS resume: same profile continues its ACP session');
 
+  const nativeProbes = ['run_command', 'read_file', 'write_file', 'edit_file', 'search_web', 'invoke_subagent', 'read_resource', 'unknown_native_tool'];
+  process.env.HARNESS_AGY_FIXTURE = 'host marker';
+  process.env.GEMINI_KEY_FIXTURE = 'withheld marker';
+  for (const [access, network, expected] of [
+    ['full', null, ['allow', 'allow', 'allow', 'allow', 'allow']],
+    ['full', false, ['allow', 'allow', 'allow', 'allow', 'deny']],
+    ['confined', null, ['deny', 'deny', 'deny', 'deny', 'deny']],
+    [null, null, ['deny', 'deny', 'deny', 'deny', 'deny']],
+  ] as const) {
+    h.definePosition({ slug: 'worker', title: 'Worker', codex_sandbox: access, network });
+    const picks: string[] = [];
+    script = async (client, sid) => {
+      const tests = await Promise.all([
+        ...nativeProbes.map(name => permission(client, sid, {}, name, name)),
+        permission(client, sid, { ServerName: bootstrap.ServerName, ToolName: 'inbox' }, 'Native request with an MCP target', 'run_command'),
+        permission(client, sid, { ServerName: 'other', ToolName: 'inbox' }, 'Other MCP server'),
+        permission(client, 'another-session', {}, 'Native request for another session', 'run_command'),
+        permission(client, sid, { ServerName: bootstrap.ServerName, ToolName: 'inbox' }, 'Session MCP server'),
+      ]);
+      picks.push(...tests.map(d => d.outcome.optionId));
+      return { stopReason: 'end_turn' };
+    };
+    seen.length = 0;
+    const resumed = await turn(`Test ${access ?? 'inherited'} access`);
+    assert.equal(resumed.sdk_session_id, first.sdk_session_id);
+    assert.deepEqual(picks, [...expected, 'deny', 'deny', 'deny', 'deny', 'deny', 'deny', 'allow']);
+    assert.match(seen.find(x => x.method === 'session/resume')!.params._meta.antigravity.systemPrompt.append,
+      access === 'full' ? /Full access approves native shell and file requests/ : /Confined denies native tool permission requests/);
+    assert.equal(Object.keys(envs.at(-1)!).some(k => /^HARNESS_/i.test(k)), false);
+    assert.equal(Object.hasOwn(envs.at(-1)!, 'GEMINI_KEY_FIXTURE'), false);
+  }
+  delete process.env.HARNESS_AGY_FIXTURE;
+  delete process.env.GEMINI_KEY_FIXTURE;
+  console.log('PASS native ACP approvals follow the current explicit role access on resume, with the bridge and environment filtered');
+
   // In-place moves across runtime or profile are refused at request time, with a handover hint.
   const gem2 = h.defineAccount({ name: 'gem-c', provider: 'gemini', kind: 'default' });
   h.setAccountUsage(gem2.id, reading({ windows: [] }));
@@ -312,9 +348,10 @@ try {
   console.log('PASS guidance: a turn fails before any session or prompt when the system-prompt append is not offered');
 
   // Effective limits are stated, not implied.
-  assert.match(effectiveNetwork({ role: 0, runtime: 'gemini', codexSandbox: 'confined', codexNetworkEnv: true }).label, /not enforced/);
-  assert.match(GEMINI_RUNTIME_LIMITS, /refuses them/);
-  console.log('PASS diagnostics: Gemini network and tool limits are stated as not enforced');
+  const networkOpts = { role: 0, runtime: 'gemini', codexSandbox: 'full', codexNetworkEnv: true } as const;
+  assert.match(effectiveNetwork(networkOpts).label, /Confined.*agy may auto-approve web searches/);
+  assert.match(effectiveNetwork({ ...networkOpts, geminiFullAccess: true }).label, /Full access.*host network/);
+  console.log('PASS diagnostics: Gemini network labels describe the ACP permission boundary');
 } finally {
   try { (h.db as any).raw?.close?.(); } catch { /* closing */ }
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may hold files briefly */ }

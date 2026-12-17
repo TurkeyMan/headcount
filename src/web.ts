@@ -143,7 +143,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       start_error: s.kind === 'agent' && s.start_error ? { reason: s.start_error, at: s.start_error_at } : null,
       // T-8: the network the next turn gets, by the same rule the host applies
       network: s.kind === 'human' ? null : hasProviderEntry(h) ? 'Role setting not applied (coordinated provider)' : effectiveNetwork({ role: role?.network,
-        runtime: model?.runtime, codexSandbox: roleCodexSandbox(role?.codex_sandbox, codexMode), codexNetworkEnv: process.env.HARNESS_CODEX_NETWORK !== 'off' }).label,
+        runtime: model?.runtime, codexSandbox: roleCodexSandbox(role?.codex_sandbox, codexMode), codexNetworkEnv: process.env.HARNESS_CODEX_NETWORK !== 'off',
+        geminiFullAccess: role?.codex_sandbox === 'full' }).label,
       // T-281: estimated prompt-cache warmth of the live (or, for a finished worker, the last) session
       warmth: s.kind === 'agent' && live ? h.cacheWarmth(live.id) : null };
   };

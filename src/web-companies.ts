@@ -215,7 +215,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   // Argument-dependent rules: anything outside the allowed arguments is refused like an unclassified tool.
   inbox: { class: 'record' as const, allow: () => true, note: 'read; mark_read=true writes read flags on the operator own notices' },
   broadcast_notice: { class: 'record' as const, allow: a => a?.delivery === undefined || a.delivery === 'next_turn', note: 'delivery omitted or next_turn only; wake_related_idle and wake_all_idle refused' },
-  position_define: { class: 'record' as const, allow: a => a?.codex_sandbox === undefined, note: 'Codex shell access is configured only on primary Serve' },
+  position_define: { class: 'record' as const, allow: a => a?.codex_sandbox === undefined, note: 'Shell access is configured only on primary Serve' },
   position_delete: { class: 'record' as const, allow: a => !a?.expected_occupants?.length, note: 'vacant roles only; retiring occupants can close a session (T-183), so it is refused' },
   staff_hire: { class: 'record' as const, allow: a => a?.kind === 'human', note: 'humans only; agents are runtime staff' },
   // Not listed, so refused: staff_pause (writes sessions.pause_now on a live session); staff_retire (closes a session, T-236); staff_delete (removes homes and runtime files, T-237); staff_handover (queues a session, T-238); worker_spawn, session_input/switch/effort/handover/end, handover_give, review_request (queue sessions; reads PR heads through gh);

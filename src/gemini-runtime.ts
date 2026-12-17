@@ -2,9 +2,8 @@
 // The agent runtime is agy's own: it holds the Google sign-in, runs the model loop and calls the harness tools over MCP.
 // This module is one turn's protocol work; the host supplies the process, prompt and persistence (Host.runGemini).
 //
-// Safety: ACP reports tool calls and asks for permission, but supplies no sandbox. The client advertises no file or terminal
-// capabilities, denies every permission request by default, and allows once only calls to the harness MCP server this turn
-// configured, in this turn's session. agy's own shell, file-edit and network tools are therefore refused (see runtimeLimits).
+// ACP supplies no OS sandbox. The client advertises no file or terminal capabilities. Its permission policy covers requests
+// agy sends to ACP, including the session's Headcount bridge and the native tools approved for this turn.
 import { spawn } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
@@ -25,15 +24,26 @@ export function spawnAgyAcp(env: NodeJS.ProcessEnv, cwd: string): AcpProcess {
     kill: () => { try { child.kill(); } catch { /* gone */ } }, exited, stderr: () => err };
 }
 
-/** What a Gemini turn enforces, for Roles and diagnostics: the truth, not the Codex sandbox knob. */
-export const GEMINI_RUNTIME_LIMITS = 'Gemini (agy) sessions can use the harness tools only. Antigravity\'s own shell, file-edit and web tools ask the harness for permission, and the harness refuses them: no sandbox is enforced for them yet, so they are not allowed. The role\'s network setting is not applied.';
+const AGY_SHELL_FILE_TOOLS = ['run_command', 'read_file', 'write_file', 'edit_file'] as const;
+
+/** The role must opt in explicitly. The Codex server default does not grant Gemini native tool approvals. */
+export function geminiNativeTools(role?: { codex_sandbox?: string | null; network?: number | null }): readonly string[] {
+  if (role?.codex_sandbox !== 'full') return [];
+  return role.network === 0 ? AGY_SHELL_FILE_TOOLS : [...AGY_SHELL_FILE_TOOLS, 'search_web'];
+}
+
+export function geminiRuntimeLimits(nativeTools: readonly string[]): string {
+  const limits = 'Antigravity may auto-approve workspace reads and web searches without asking Headcount.';
+  if (!nativeTools.length) return `Gemini (agy) Confined denies native tool permission requests. ${limits}`;
+  return `Gemini (agy) Full access approves native shell and file requests. Commands start in the session home and inherit the host account’s filesystem and network access. ${limits}`;
+}
 
 export type AcpUsage = { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number; cachedWriteTokens?: number; thoughtTokens?: number; totalTokens?: number };
 /** The harness MCP bridge for one session: an unguessable per-session name, and the exact tool names it serves to this staff member. */
 export type AcpMcpServer = { name: string; command: string; args: string[]; env: { name: string; value: string }[]; tools: readonly string[] };
 
 /**
- * Whether a permission request is a call to this session's harness bridge, the only thing a Gemini turn approves.
+ * Whether a permission request is a call to this session's harness bridge.
  * Observed on agy 1.5.30 (bounded runtime test with two configured servers serving the same tool name, a native shell command
  * and an unknown tool): MCP calls arrive as agy's own `call_mcp_tool` tool, and agy routes the invocation to the server named in
  * rawInput.ServerName (each server's own log showed only the calls naming it); native tools arrive under their own names
@@ -48,6 +58,7 @@ export function bridgeCall(p: any, activeSession: string | null, mcp: Pick<AcpMc
 }
 export type AcpTurnInput = {
   proc: AcpProcess; cwd: string; mcp: AcpMcpServer; systemPrompt: string; prompt: string;
+  nativeTools: readonly string[];
   /** The session to continue, bound to this account and cwd by the caller; null starts one. */
   resumeId: string | null; model: string | null; effort: string | null;
   /** Called once the session is known, before the prompt is sent, so a crash cannot lose it. */
@@ -87,7 +98,7 @@ export function modelConfig(configOptions: unknown, model: string | null, effort
 /** Run one prompt turn. One pending prompt, one terminal outcome; history replayed by session/load is not this turn's output. */
 export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
   const { proc, cwd, mcp, signal } = input;
-  let sessionId: string | null = null, replaying = false, text = '';
+  let sessionId: string | null = null, replaying = false, prompting = false, text = '';
   const flush = () => { if (text.trim()) input.onTranscript(`THINKS ${text.trim()}`); text = ''; };
   const app = client({ name: 'headcount-harness' })
     .onNotification(methods.client.session.update, ({ params }) => {
@@ -103,12 +114,12 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
     .onRequest(methods.client.session.requestPermission, ({ params }) => {
       const p: any = params, raw = p?.toolCall?.rawInput ?? {};
       const pick = (kind: string) => (Array.isArray(p?.options) ? p.options : []).find((o: any) => o?.kind === kind)?.optionId;
-      // Bound to this turn (bridgeCall): agy's MCP call tool, routed by ServerName to the server this turn configured, in the active
-      // session, naming a tool that server serves. Anything else is refused.
-      const ours = !signal.aborted && bridgeCall(p, sessionId, mcp);
-      const allow = ours ? pick('allow_once') : undefined;
+      // agy routes MCP through its own tool names. The native allowlist grants no approval to a request carrying an MCP target.
+      const native = prompting && sessionId === p?.sessionId && !Object.hasOwn(raw, 'ServerName') && input.nativeTools.includes(p?.toolCall?.name);
+      const approved = !signal.aborted && (bridgeCall(p, sessionId, mcp) || native);
+      const allow = approved ? pick('allow_once') : undefined;
       if (allow) return { outcome: { outcome: 'selected', optionId: allow } };
-      if (!ours) input.onTranscript(`DENIED ${String(p?.toolCall?.title ?? p?.toolCall?.name ?? 'a tool')}: the harness allows only its own tools in Gemini sessions`);
+      if (!approved) input.onTranscript(`DENIED ${String(p?.toolCall?.title ?? p?.toolCall?.name ?? 'a tool')}: outside this Gemini turn's permission policy`);
       const reject = pick('reject_once');
       if (signal.aborted || !reject) return { outcome: { outcome: 'cancelled' } };
       return { outcome: { outcome: 'selected', optionId: reject } };
@@ -159,11 +170,12 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       for (const w of config.writes) await call(ctx.request(methods.agent.session.setConfigOption, { sessionId: sessionId!, configId: w.configId, value: w.value } as any));
       const onAbort = () => { if (sessionId) void ctx.notify(methods.agent.session.cancel, { sessionId }).catch(() => {}); };
       signal.addEventListener('abort', onAbort, { once: true });
+      prompting = true;
       try {
         const r: any = await ctx.request(methods.agent.session.prompt, { sessionId: sessionId!, prompt: [{ type: 'text', text: input.prompt }] });
         flush();
         return { sessionId, stopReason: String(r?.stopReason ?? 'unknown'), usage: r?.usage ?? undefined };
-      } finally { signal.removeEventListener('abort', onAbort); }
+      } finally { prompting = false; signal.removeEventListener('abort', onAbort); }
     });
   } catch (e) {
     flush();
