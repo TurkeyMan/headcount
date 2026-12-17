@@ -23,6 +23,7 @@ const { registerCompany } = await import('../src/company-registration.ts');
 const { openWebCompanies } = await import('../src/web-companies.ts');
 const { ServeCompanies } = await import('../src/serve-companies.ts');
 const { requestRestart } = await import('../src/host-control.ts');
+type AccountUsage = import('../src/accounts.ts').AccountUsage;
 type Harness = InstanceType<typeof Harness>;
 type Host = InstanceType<typeof Host>;
 type HostOptions = import('../src/host.ts').HostOptions;
@@ -124,8 +125,8 @@ try {
   // Build the Serve: the Headcount host plus one host per registered company, cap 2.
   const shared = new Map<string, HostOptions>();
   let serveStopping = false;
-  // The owner's provider probe: none by default; a test sets the reading it returns (stored as refreshAccount does).
-  let probe = async (_h: Harness, _a: import('../src/harness.ts').Account): Promise<unknown> => { throw new Error('no provider probe in this test'); };
+  // The owner's provider probe: none by default; a test sets the reading it returns (stored as refreshSignIn does).
+  let probe = async (_h: Harness, _a: import('../src/harness.ts').Account): Promise<AccountUsage> => { throw new Error('no provider probe in this test'); };
   const build = (cap: number) => {
     const group = new ServeCompanies({ maxConcurrent: cap, stopping: () => serveStopping, log: () => {}, probe: (h, a) => probe(h, a) });
     const base = (id: string): HostOptions => ({ backends: backendFor(id), pollMs: 3_600_000, debounceMs: 0, batchMs: 0, accountProbes: false, log: () => {} });
@@ -146,6 +147,77 @@ try {
   assert.deepEqual(failures, ['[host] openwatt is not scheduled: recovery refused']);
   assert.equal(failing.hosts.length, 1, 'only the Serve company remains');
   pass('the Serve company is added once; each registered company gets its own host and database handle; one that cannot start is left out');
+
+  // A single agy probe returns two catalogues. Exercise the Host callbacks and the public account list.
+  const { callTool } = await import('../src/tools.ts');
+  const { refreshSignIn } = await import('../src/accounts.ts');
+  const seen = join(root, 'agy-calls.txt');
+  process.env.HARNESS_AGY_BIN = join(root, 'agy.mjs');
+  const quotas = ['gemini', '3p'].map(id => ({ name: id, buckets: [{ id, window: 'weekly', remaining_fraction: 0.5 }] }));
+  probe = refreshSignIn;
+  for (const id of IDS) companyH(id).defineAccount({ name: 'gemini', provider: 'gemini', kind: 'default' });
+  const refresh = (id: Id, name: string) => shared.get(id)!.refreshUsage!(companyH(id).account(name));
+  // The previous Serve copied a fresh, successful primary reading into the companion's persisted row.
+  const pollute = (h: Harness) => h.setAccountUsage(h.account('gemini-3p').id, {
+    ok: true, checked_at: new Date().toISOString(), models: [{ id: 'gemini-4-neon' }],
+    windows: [{ key: 'gemini:gemini:weekly', label: 'Gemini', used_pct: 100, resets_at: null }],
+  }, { shared: true });
+  pollute(hc.h);
+  bc.h.setAccountUsage(bc.h.account('gemini-3p').id, { ok: true, checked_at: '2025-01-01T00:00:00Z',
+    models: [{ id: 'claude-old' }], windows: [] }, { shared: true });
+  group.sync();
+  assert.equal(bc.h.accountView(bc.h.account('gemini-3p')).usage!.models[0].id, 'claude-old');
+  for (const id of IDS) pollute(companyH(id));
+  const assertHidden = () => {
+    for (const id of IDS) {
+      const h = companyH(id);
+      const entry = JSON.parse(callTool({ h, staffId: h.staff('operator').id }, 'account_list', {}))
+        .find((a: { name: string }) => a.name === 'gemini-3p');
+      assert.deepEqual([entry.models, entry.limits], [[], []]);
+    }
+  };
+  // The fixture CLI is missing until the retry. A failed probe must not retain the invalid success.
+  const failed = refresh('openwatt', 'gemini-3p');
+  assertHidden();
+  assert.equal((await failed as AccountUsage).ok, false);
+  group.sync();
+  assertHidden();
+  writeFileSync(process.env.HARNESS_AGY_BIN, [
+    "import { appendFileSync } from 'node:fs';",
+    "const command = process.argv[2];",
+    `appendFileSync(${JSON.stringify(seen)}, command + '\\n');`,
+    `console.log(command === 'models' ? 'gemini-4-neon\\tNeon\\nclaude-opus\\tOpus\\ngpt-5\\tGPT' : ${JSON.stringify(JSON.stringify({ command: { data: { groups: quotas } } }))});`,
+  ].join('\n'));
+  const retry = refresh('beautifulcode', 'gemini-3p');
+  await Promise.all([retry, ...IDS.flatMap(id => ['gemini', 'gemini-3p'].map(name => refresh(id, name)))]);
+  assert.deepEqual((await retry as AccountUsage).models.map(m => m.id), ['claude-opus', 'gpt-5']);
+  assert.deepEqual(ow.h.accountView(ow.h.account('gemini-3p')).usage!.models.map(m => m.id), ['claude-opus', 'gpt-5']);
+  const cached = await refresh('beautifulcode', 'gemini-3p') as AccountUsage;
+  assert.deepEqual(cached.models.map(m => m.id), ['claude-opus', 'gpt-5']);
+  assert.deepEqual(readFileSync(seen, 'utf8').trim().split('\n').sort(), ['models', 'usage']);
+  const third = hc.h.account('gemini-3p'), reset = new Date(Date.now() + 60_000).toISOString();
+  assert.equal(shared.get('headcount')!.readSlots!(third), shared.get('openwatt')!.readSlots!(ow.h.account('gemini')));
+  hc.h.pauseAccount(third.id, reset);
+  shared.get('headcount')!.onAccountLimited!(third, reset, 'third party limit');
+  assert.equal(ow.h.accountPause(ow.h.account('gemini')), null);
+  assert.equal(ow.h.accountPause(ow.h.account('gemini-3p'))?.until, reset);
+  ow.h.pauseAccount(ow.h.account('gemini-3p').id, null);
+  ow.h.db.run("UPDATE accounts SET usage_json=NULL WHERE name='gemini-3p'");
+  group.sync();
+  for (const id of IDS) {
+    const h = companyH(id);
+    const listed = JSON.parse(callTool({ h, staffId: h.staff('operator').id }, 'account_list', {}));
+    for (const [name, bucket, models] of [['gemini', 'gemini', ['gemini-4-neon']], ['gemini-3p', '3p', ['claude-opus', 'gpt-5']]] as const) {
+      const entry = listed.find((a: { name: string }) => a.name === name);
+      assert.deepEqual(entry.models, models);
+      assert.deepEqual(entry.limits, [`${bucket}: weekly 50% used`]);
+      assert.equal(h.accountPause(h.account(name))?.until, bucket === '3p' ? reset : undefined);
+    }
+    h.deleteAccount('gemini');
+  }
+  delete process.env.HARNESS_AGY_BIN;
+  probe = async () => { throw new Error('no provider probe in this test'); };
+  pass('one agy probe shares separate catalogues, limits and holds for both buckets across companies');
 
   // Shared cap with contention: two turns in each company, at most two running in the whole Serve, every company progresses.
   for (const id of IDS) close(id);
@@ -306,7 +378,7 @@ try {
   companyH('openwatt').setSwitchState(behindExhaustion, { explicit: true });
   tickAll(); await settle();
   assert.equal(session(companyH('openwatt'), behindExhaustion).turns, 0, 'known exhaustion holds the work without a hold');
-  const probed = (usage: object) => async (h: Harness, a: import('../src/harness.ts').Account) => { h.setAccountUsage(a.id, usage); return usage; };
+  const probed = (usage: AccountUsage) => async (h: Harness, a: import('../src/harness.ts').Account) => { h.setAccountUsage(a.id, usage); return usage; };
   probe = probed({ ok: false, checked_at: new Date().toISOString(), windows: [], models: [], error: 'fixture probe failed' });
   hc.h.db.run(`UPDATE accounts SET usage_at='2000-01-01T00:00:00Z' WHERE id=?`, claudeOf(hc.h).id);   // stale: the owner probes
   assert.equal(((await shared.get('openwatt')!.refreshUsage!(claudeOf(companyH('openwatt')))) as { ok: boolean }).ok, false);

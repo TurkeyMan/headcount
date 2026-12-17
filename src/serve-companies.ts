@@ -1,9 +1,11 @@
 // One Serve schedules every registered company: a Host per company database, all on one worker cap and one set of sign-ins.
 // Each Host stays bound to its own company (database, homes, markers, recovery). This module shares only what is process-wide:
-// the cap and its order, the Serve-wide hold, usage limits and readings per sign-in, and Antigravity read slots.
+// the cap and its order, the Serve-wide hold, usage limits and readings per quota bucket, and Antigravity read slots.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { refreshAccount } from './accounts.ts';
+import { refreshSignIn, type AccountUsage } from './accounts.ts';
+import { agyBucket, agyBucketReading } from './agy-accounts.ts';
+import { isAgySignIn } from './model-options.ts';
 import { ReadSlots } from './agy-quota.ts';
 import { companyRootKey } from './company.ts';
 import { DB } from './db.ts';
@@ -18,6 +20,15 @@ export function signInOf(a: Account): string {
   if (a.provider === 'codex') return `codex:${companyRootKey(process.env.CODEX_HOME || join(homedir(), '.codex'))}`;
   if (a.provider === 'claude') return `claude:${companyRootKey(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'))}`;
   return `${a.provider}:machine`;
+}
+
+// Both Antigravity accounts share CLI access, but each has its own limits, catalogue and holds.
+function quotaKey(a: Account): string {
+  return isAgySignIn(a) ? agyBucket(a) + ':' + signInOf(a) : signInOf(a);
+}
+
+function readingFor(a: Account, usage: AccountUsage): AccountUsage {
+  return isAgySignIn(a) ? agyBucketReading(usage, agyBucket(a)) : usage;
 }
 
 /** When a successful usage reading was taken; 0 for none, a failed one or one that cannot be read. */
@@ -37,8 +48,8 @@ export type ServeCompaniesOptions = {
   /** The Serve is stopping or restarting. Every company stops taking new work at once. */
   stopping: () => boolean;
   log?: (line: string) => void;
-  /** Probe one account and store the reading on it (default: refreshAccount). Tests replace the provider probe. */
-  probe?: (h: Harness, a: Account) => Promise<unknown>;
+  /** Store local readings and return the full sign-in result (default: refreshSignIn). */
+  probe?: (h: Harness, a: Account) => Promise<AccountUsage>;
 };
 
 /** Readings younger than this are shared as they are; older ones are probed again by the company that owns the sign-in. */
@@ -48,6 +59,7 @@ export class ServeCompanies {
   private members: Member[] = [];
   private waits = new Map<Member, number>();
   private order = 0;
+  private probes = new Map<string, Promise<AccountUsage>>();
   private slots = new Map<string, ReadSlots>();
   private log: (line: string) => void;
   private opts: ServeCompaniesOptions;
@@ -158,9 +170,10 @@ export class ServeCompanies {
     return out;
   }
 
-  /** A usage limit on a sign-in holds it in every company until the reset. A longer hold already there is kept. */
+  /** A usage limit holds the same quota bucket in every company until the reset. A longer hold already there is kept. */
   private holdSignIn(m: Member, a: Account, until: string, reason: string) {
     for (const { m: o, a: x } of this.sameSignIn(m, a)) {
+      if (quotaKey(x) !== quotaKey(a)) continue;
       try {
         const current = o.h.accountPause(o.h.account(x.id));
         if (current && current.until >= until) continue;
@@ -171,18 +184,18 @@ export class ServeCompanies {
   }
 
   /**
-   * Bring every sign-in into line across companies before any of them decides what to start: the longest hold still running
+   * Bring every quota bucket into line across companies before any of them decides what to start: the longest hold still running
    * and the newest successful reading on any of its accounts apply to all of them. This covers holds and readings that were
    * there before the Serve started or were written into one company since, not only limits this Serve's hosts hit. A hold
    * ends only when it runs out, which happens at the same time everywhere.
    */
   sync() {
-    const bySignIn = new Map<string, { m: Member; a: Account }[]>();
+    const byQuota = new Map<string, { m: Member; a: Account }[]>();
     for (const m of this.members) for (const a of m.h.accounts()) if (!a.disabled_at) {
-      const key = signInOf(a), list = bySignIn.get(key);
-      if (list) list.push({ m, a }); else bySignIn.set(key, [{ m, a }]);
+      const key = quotaKey(a), list = byQuota.get(key);
+      if (list) list.push({ m, a }); else byQuota.set(key, [{ m, a }]);
     }
-    for (const list of bySignIn.values()) {
+    for (const list of byQuota.values()) {
       if (list.length < 2) continue;
       let hold: { until: string; reason: string; from: Member } | undefined, newest: { at: number; usage: object; from: Member } | undefined;
       for (const { m, a } of list) {
@@ -204,34 +217,40 @@ export class ServeCompanies {
     }
   }
 
-  /**
-   * One company probes each sign-in: the first, in registry order, with an enabled account on it. Its reading is stored, without
-   * history or alerts, on that sign-in's accounts in the other companies. Another company asking for a reading gets the latest
-   * one, or a new probe by the owner when it is stale.
-   */
+  /** The first enabled account probes for the whole sign-in. Other callers can reuse a fresh reading of their bucket. */
   private async refresh(m: Member, a: Account): Promise<unknown> {
-    const owner = this.owner(a) ?? { m, a };
-    if (owner.m === m && owner.a.id === a.id) {
-      const usage = await (this.opts.probe ?? refreshAccount)(m.h, a);
-      // A failed probe is not shared. Every company keeps its last successful reading (the owner notes the failure beside its
-      // own, see keepSuccessfulUsage), so a known exhausted window is not forgotten because one probe failed.
-      if ((usage as { ok?: unknown })?.ok === true) this.share(m, a, usage as object);
-      return usage;
-    }
-    const current = owner.m.h.account(owner.a.id);
-    if (!current.usage_at || Date.now() - Date.parse(current.usage_at) > FRESH_MS) return this.refresh(owner.m, current);
-    const reading = JSON.parse(current.usage_json ?? 'null');
-    if (reading?.ok === true) this.store(m, a, reading);
-    return reading;
-  }
-
-  private owner(a: Account): { m: Member; a: Account } | undefined {
     const key = signInOf(a);
-    for (const o of this.members) for (const x of o.h.accounts()) if (!x.disabled_at && signInOf(x) === key) return { m: o, a: x };
+    let probe = this.probes.get(key);
+    if (!probe) {
+      const owner = this.owner(key) ?? { m, a };
+      if (owner.m !== m || owner.a.id !== a.id) {
+        const source = this.owner(key, quotaKey(a));
+        const current = source?.a;
+        if (current?.usage_at && Date.now() - Date.parse(current.usage_at) <= FRESH_MS && (!isAgySignIn(a) || checkedAt(current))) {
+          const reading = JSON.parse(current.usage_json ?? 'null');
+          if (reading?.ok === true && (source?.m !== m || current.id !== a.id)) this.store(m, a, reading);
+          return reading;
+        }
+      }
+      probe = this.probeAndShare(owner.m, owner.a).finally(() => this.probes.delete(key));
+      this.probes.set(key, probe);
+    }
+    return readingFor(a, await probe);
   }
 
-  private share(m: Member, a: Account, usage: object) {
-    for (const { m: o, a: x } of this.sameSignIn(m, a)) this.store(o, x, usage);
+  private owner(key: string, quota?: string): { m: Member; a: Account } | undefined {
+    for (const o of this.members) for (const x of o.h.accounts())
+      if (!x.disabled_at && signInOf(x) === key && (!quota || quotaKey(x) === quota)) return { m: o, a: x };
+  }
+
+  private async probeAndShare(m: Member, a: Account): Promise<AccountUsage> {
+    const usage = await (this.opts.probe ?? refreshSignIn)(m.h, a);
+    // Failed probes stay local so a known exhausted window survives. The owner's agy transaction already stored both buckets.
+    if (usage?.ok === true) for (const { m: o, a: x } of this.sameSignIn(m, a)) {
+      if (o === m && isAgySignIn(a)) continue;
+      this.store(o, x, readingFor(x, usage));
+    }
+    return usage;
   }
 
   private store(m: Member, a: Account, usage: object) {

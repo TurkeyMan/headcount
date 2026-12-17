@@ -42,6 +42,23 @@ export function agyBucketReading(usage: AccountUsage, bucket: Bucket): AccountUs
   };
 }
 
+// Older Serve versions copied one bucket's successful reading over the other. Never expose that
+// data to selection, display or synchronization, even before the first successful refresh.
+export function validateAgyUsage(a: Account): Account {
+  if (!a.usage_json) return a;
+  const usage = JSON.parse(a.usage_json) as AccountUsage & { paused_until?: string; paused_reason?: string };
+  if (!usage?.ok) return a;
+  const bucket = agyBucket(a);
+  const other = bucket === '3p' ? 'gemini' : '3p';
+  if (!usage.windows?.some(w => windowBucket(w.key) === other)
+      && !usage.quota_groups?.some(g => windowBucket(g.key) === other)
+      && !usage.models?.some(m => agyModelBucket(m.id, usage) === other)) return a;
+  const valid = agyBucketReading(usage, bucket);
+  const { paused_until, paused_reason } = usage;
+  const kept = valid.windows.length || valid.models.length ? valid : paused_until ? { paused_until, paused_reason } : null;
+  return { ...a, usage_at: null, usage_json: kept && JSON.stringify(kept) };
+}
+
 /** Add the missing companion and move current routing preferences in the same transaction. Historical rows keep their IDs. */
 export function addAgyCompanion(db: DB, primary: Account, name: string, backfill = false): void {
   const id = db.insertAccount(name, primary.provider, primary.kind, primary.value, '', now());
