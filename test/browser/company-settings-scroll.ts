@@ -13,7 +13,7 @@ try {
       page.on('pageerror', error => errors.push(error.message));
       await page.route('**/*', route => new URL(route.request().url()).origin === fixture.url ? route.continue() : route.abort());
       await page.goto(fixture.url + '/c/t252-alpha/#/company');
-      const last = page.getByRole('button', { name: 'Stage account', exact: true });
+      const last = page.getByRole('button', { name: 'Save rebase reminder', exact: true });
       await last.waitFor();
       const box = await page.locator('#main').boundingBox();
       assert.ok(box);

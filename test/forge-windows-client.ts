@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -74,9 +77,29 @@ async function helper(mode: string) {
   if (mode === 'timeout') await setTimeout(20_000);
 }
 
+async function checkDiscovery() {
+  if (process.platform !== 'win32') return;
+  const { openWindowsForgeClient } = await import('../src/forge-windows-client.ts');
+  const programFiles = await mkdtemp(join(tmpdir(), 'harness-forge-discovery-'));
+  const previous = process.env.ProgramW6432;
+  process.env.ProgramW6432 = programFiles;
+  try {
+    assert.equal(openWindowsForgeClient(), undefined, 'an absent helper leaves GitHub unavailable');
+    const installed = join(programFiles, 'HeadcountForge');
+    await mkdir(installed);
+    await writeFile(join(installed, 'HeadcountForge.exe'), '');
+    assert.ok(openWindowsForgeClient(), 'installation alone makes the helper available to Serve');
+  } finally {
+    if (previous === undefined) delete process.env.ProgramW6432;
+    else process.env.ProgramW6432 = previous;
+    await rm(programFiles, { recursive: true, force: true });
+  }
+}
+
 async function test() {
   const { createWindowsForgeClient } = await import('../src/forge-windows-client.ts');
   const { ForgeTransportError } = await import('../src/forge-host.ts');
+  await checkDiscovery();
   const file = fileURLToPath(import.meta.url);
   const client = (mode: string, timeoutMs?: number) =>
     createWindowsForgeClient(process.execPath, { prefixArgs: [file, '--helper', mode], timeoutMs });

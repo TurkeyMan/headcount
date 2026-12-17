@@ -1,41 +1,91 @@
 
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { chromium, type Page } from 'playwright';
 import type { ForgeService } from '../../src/forge-service.ts';
 import { createProjectsNormalFixture } from '../fixtures/projects-normal.ts';
+
+const viewports = [{ width: 1280, height: 720 }, { width: 390, height: 640 }];
+function panel(page: Page, name: string) {
+  return page.locator('section').filter({ has: page.getByRole('heading', { name, exact: true }) }).last();
+}
 
 const fixture = await createProjectsNormalFixture();
 try {
   const browser = await chromium.launch({ executablePath: process.env.WEB_BOOT_CHROMIUM });
   try {
-    const page = await browser.newPage();
-    const errors: string[] = [];
-    page.on('pageerror', error => errors.push(error.message));
-    await page.route('**/*', route => new URL(route.request().url()).origin === fixture.url ? route.continue() : route.abort());
-    const company = fixture.url + '/c/t252-alpha/';
-    await page.goto(company + '#/company');
-    const panel = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Forge accounts', exact: true }) }).last();
-    async function stage(installation: string, repo: string, id: string) {
-      await panel.getByLabel('GitHub App installation ID').fill(installation);
-      await panel.getByLabel('Operator enrollment alias').fill('fixture-' + installation);
-      await panel.getByLabel('Repository owner/name').fill(repo);
-      await panel.getByLabel('GitHub repository ID').fill(id);
-      const saved = page.waitForResponse(response => response.url().endsWith('/forge/accounts') && response.ok());
-      await panel.getByRole('button', { name: 'Stage account', exact: true }).click();
-      await saved;
+    for (const [index, viewport] of viewports.entries()) {
+      const page = await browser.newPage({ viewport });
+      const errors: string[] = [];
+      page.on('pageerror', error => errors.push(error.message));
+      await page.route('**/*', route => new URL(route.request().url()).origin === fixture.url ? route.continue() : route.abort());
+      const company = fixture.url + '/c/t252-alpha/';
+      const api = fixture.url + '/api/company/t252-alpha/';
+      const slug = index === 0 ? 'same' : 'new';
+      const other = index === 0 ? 'new' : 'same';
+      const account = index + 1;
+      const repository = { name: 'example/project-' + index, id: String(50 + index), base: 'main' };
+      const seed = await page.request.post(api + 'tool/forge_account_stage', { data: {
+        installation_id: String(80 + index), enrollment_alias: 'fixture-' + index, expected_generation: 0, repositories: [repository],
+      } });
+      assert.equal(seed.status(), 200);
+      await page.goto(company + '#/company');
+      await panel(page, 'Forge accounts').getByText(/GitHub sign-in is unavailable/).waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Connect GitHub', exact: true }).isDisabled(), true);
+      assert.equal(await page.getByLabel('Operator enrollment alias').count(), 0);
+      assert.equal(await page.getByLabel('GitHub App installation ID').count(), 0);
+      assert.equal(await page.getByRole('heading', { name: 'Forge repositories', exact: true }).count(), 0);
+      assert.equal(await page.locator('[data-review-criteria^="project:"]').count(), 0);
+      await page.locator('[data-review-criteria="company"]').waitFor();
+      await page.getByRole('heading', { name: 'PR rebase reminders', exact: true }).waitFor();
+      assert.equal(await page.getByRole('heading', { name: 'Required CI', exact: true }).count(), 0);
+
+      await page.goto(company + '#/projects/' + slug);
+      const links = panel(page, 'Forge repositories');
+      await links.getByLabel('Forge account').selectOption(String(account));
+      await links.getByLabel('Repository', { exact: true }).selectOption(repository.id);
+      await links.getByLabel('Base branch').fill('release');
+      await links.getByRole('button', { name: 'Save repository link' }).click();
+      await links.getByRole('listitem').filter({ hasText: repository.name + ' · release' }).waitFor();
+
+      const requirements = panel(page, 'Landing requirements');
+      assert.equal(await requirements.locator('[data-review-criteria="company"]').count(), 0);
+      await requirements.locator('[data-review-criteria="project:' + slug + '"]').waitFor();
+      await requirements.getByRole('button', { name: 'Add criterion' }).click();
+      await requirements.getByLabel('Criterion id', { exact: true }).fill('tests');
+      await requirements.getByLabel('Criterion', { exact: true }).fill('Verify the work');
+      await requirements.getByRole('button', { name: 'Save criteria' }).click();
+      await requirements.getByText(/Saved 1 criterion/).waitFor();
+
+      const behind = requirements.getByLabel('Commits behind before reminding to rebase');
+      await behind.fill(String(8 + index));
+      await requirements.getByRole('button', { name: 'Save rebase reminder' }).click();
+      await panel(page, 'PR rebase reminders').getByText('Saved.', { exact: true }).waitFor();
+      const policy = await page.request.get(api + 'pr-policy?project=' + slug).then(response => response.json());
+      assert.deepEqual(policy, { company: 5, override: 8 + index });
+
+      const ci = panel(page, 'Required CI');
+      await ci.getByLabel('Require CI before sign-off').check();
+      await ci.getByRole('button', { name: 'Save CI requirement' }).click();
+      await ci.getByText('Saved.', { exact: true }).waitFor();
+      await ci.getByRole('button', { name: 'Add check' }).click();
+      await ci.getByLabel('Check name', { exact: true }).fill('Build');
+      await ci.getByLabel('Trusted publisher').fill('github-actions');
+      const write = page.waitForResponse(response => response.url().endsWith('/tool/forge_ci_policy_set') && response.ok());
+      await ci.getByRole('button', { name: 'Save required checks' }).click();
+      await write;
+      const status = await page.request.get(api + 'project/' + slug + '/forge').then(response => response.json());
+      assert.equal(status.ci_gate.enabled, true);
+      assert.deepEqual(status.accounts.find((item: {id: number}) => item.id === account).repositories[0].required_checks,
+        [{ name: 'Build', publisher: 'github-actions' }]);
+
+      await page.goto(company + '#/projects/' + other);
+      await panel(page, 'Forge repositories').getByLabel('Repository', { exact: true }).waitFor();
+      assert.equal(await panel(page, 'Forge repositories').getByRole('listitem').filter({ hasText: repository.name }).count(), 0);
+      assert.equal(await panel(page, 'Required CI').getByRole('form', { name: 'Required checks for ' + repository.name }).count(), 0);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      assert.deepEqual(errors, []);
+      await page.close();
     }
-    await stage('80', 'example/one', '50');
-    await stage('81', 'example/two', '51');
-    await page.goto(company + '#/projects/same');
-    const links = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Forge repositories', exact: true }) }).last();
-    await links.getByLabel('Forge account').selectOption('2');
-    await links.getByLabel('Repository', { exact: true }).selectOption('51');
-    await links.getByLabel('Base branch').fill('release');
-    await links.getByRole('button', { name: 'Save repository link' }).click();
-    await links.getByRole('listitem').filter({ hasText: 'example/two · release · GitHub installation 81' }).waitFor();
-    await links.getByRole('button', { name: 'Unlink' }).click();
-    await links.getByRole('listitem').waitFor({ state: 'detached' });
-    assert.deepEqual(errors, []);
   } finally {
     await browser.close();
   }
@@ -79,7 +129,8 @@ try {
   const browser = await chromium.launch({ executablePath: process.env.WEB_BOOT_CHROMIUM });
   try {
     const page = await browser.newPage();
-    await page.route('**/*', route => new URL(route.request().url()).origin === connected.url ? route.continue() : route.abort());
+    await page.context().route('**/*', route => new URL(route.request().url()).origin === connected.url
+      ? route.continue() : route.fulfill({ body: 'Synthetic GitHub authorization' }));
     const company = connected.url + '/c/t252-alpha/';
     const secondary = connected.url + '/api/company/t252-beta/forge/connect/';
     for (const action of ['begin', 'finish']) {
@@ -87,7 +138,12 @@ try {
     }
     await page.goto(company + '#/company');
     const accounts = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Forge accounts', exact: true }) }).last();
+    assert.equal(await accounts.getByLabel('GitHub installation ID (optional)').isVisible(), false);
+    const opened = page.waitForEvent('popup');
     await accounts.getByRole('button', { name: 'Connect GitHub', exact: true }).click();
+    const popup = await opened;
+    await popup.waitForURL('https://github.com/login/oauth/authorize?state=fixture');
+    await popup.close();
     const authorization = accounts.getByRole('link', { name: 'Authorize on GitHub' });
     assert.equal(await authorization.getAttribute('href'), 'https://github.com/login/oauth/authorize?state=fixture');
     await accounts.getByRole('button', { name: 'Check authorization' }).click();
@@ -119,6 +175,7 @@ try {
 
     await page.goto(company + '#/company');
     await accounts.getByLabel('Forge account').selectOption('1');
+    await accounts.getByText('Choose a GitHub installation', { exact: true }).click();
     await accounts.getByLabel('GitHub installation ID (optional)').fill('83');
     await accounts.getByRole('button', { name: 'Reconnect GitHub' }).click();
     await accounts.getByRole('link', { name: 'Authorize on GitHub' }).waitFor();
@@ -128,6 +185,17 @@ try {
     await accounts.getByLabel('Forge account').locator('option', { hasText: 'GitHub installation 83' }).waitFor({ state: 'attached' });
     await assert.rejects(transport.pull(request), /no verified/, 'a reconnect invalidates the old account generation');
     assert.equal(connected.alpha.db.get('SELECT 1 FROM forge_project_repositories'), undefined, 'a changed installation needs fresh bindings');
+    await page.setViewportSize(viewports[1]);
+    await page.reload();
+    await accounts.getByRole('button', { name: 'Connect GitHub', exact: true }).waitFor();
+    assert.equal(await accounts.getByLabel('GitHub installation ID (optional)').isVisible(), false);
+    assert.equal(await accounts.getByLabel('Operator enrollment alias').count(), 0);
+    const compactTab = page.context().waitForEvent('page');
+    await accounts.getByRole('button', { name: 'Connect GitHub', exact: true }).click();
+    const compactAuthorization = await compactTab;
+    await compactAuthorization.waitForURL('https://github.com/login/oauth/authorize?state=fixture');
+    await compactAuthorization.close();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   } finally {
     await browser.close();
   }

@@ -41,11 +41,16 @@ function fixture(options={}) {
   // T-245: review criteria lists edit, reorder and save in full per scope; invalid ids never reach the tool.
   const doc=documentModel();doc.createTextNode=text=>{const n=doc.createElement('text');n.textContent=text;return n;};
   const host=doc.createElement('section');doc.body.append(host);const writes=[];
-  const view=mountReviewCriteria({host,isCurrent:()=>true,write:async args=>writes.push(args),
-    read:async()=>({company:[{id:'a',text:'First'},{id:'b',text:'Second'}],projects:[{slug:'core',name:'Core',criteria:[]}]})});
+  const coreHost=doc.createElement('section');doc.body.append(coreHost);
+  const options={isCurrent:()=>true,write:async args=>writes.push(args),
+    read:async()=>({company:[{id:'a',text:'First'},{id:'b',text:'Second'}],projects:[{slug:'core',name:'Core',criteria:[]}]})};
+  const view=mountReviewCriteria({host,...options});
+  const projectView=mountReviewCriteria({host:coreHost,project:'core',...options});
   await tick();
-  const company=host.querySelector('form[data-review-criteria="company"]'),core=host.querySelector('form[data-review-criteria="project:core"]');
+  const company=host.querySelector('form[data-review-criteria="company"]'),core=coreHost.querySelector('form[data-review-criteria="project:core"]');
   assert.ok(company&&core);
+  assert.equal(host.querySelector('form[data-review-criteria="project:core"]'),null);
+  assert.equal(coreHost.querySelector('form[data-review-criteria="company"]'),null);
   await trigger(company.querySelectorAll('button[data-action="down"]')[0],'click');
   await trigger(company,'submit');
   assert.deepEqual(writes.pop(),{review_criteria:{company:[{id:'b',text:'Second'},{id:'a',text:'First'}]}});
@@ -57,6 +62,6 @@ function fixture(options={}) {
   assert.deepEqual(writes.pop(),{review_criteria:{projects:[{slug:'core',criteria:[{id:'tests',text:'Tests cover it'}]}]}});
   await trigger(company.querySelectorAll('button[data-action="remove"]')[0],'click');await trigger(company,'submit');
   assert.deepEqual(writes.pop(),{review_criteria:{company:[{id:'a',text:'First'}]}});
-  view.dispose();assert.equal(host.children.length,0);
+  view.dispose();projectView.dispose();assert.equal(host.children.length,0);assert.equal(coreHost.children.length,0);
 }
 console.log('PASS guidance view: first-save confirmation, literal identity, stale load/save/disposal, locked unknown outcome and denied read');

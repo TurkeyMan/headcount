@@ -38,7 +38,7 @@ function accountName(account) {
 }
 
 // Each panel uses the normal company-qualified readers and the existing write journal.
-async function mount({host, read, write, current}, title, render) {
+async function mount({host, read, write, current, onSave}, title, render) {
   host.hidden = true;
   host.classList.add('project-editor');
   const heading = el(host, 'h2', title);
@@ -47,7 +47,7 @@ async function mount({host, read, write, current}, title, render) {
   const editor = el(host, 'div');
   host.replaceChildren(heading, status, editor);
   let writing = false;
-  async function save(name, args) {
+  async function save(name, args, reload = true) {
     if (!current() || writing) return;
     writing = true;
     editor.inert = true;
@@ -57,7 +57,8 @@ async function mount({host, read, write, current}, title, render) {
       if (!current()) return;
       status.textContent = 'Saved.';
       try {
-        await refresh();
+        if (reload) await refresh();
+        onSave?.();
       } catch {
         status.textContent = 'Saved. Reopen this view to refresh.';
         return;
@@ -82,6 +83,7 @@ async function mount({host, read, write, current}, title, render) {
   } catch {
     // The projected route is available only to a primary-company manager.
   }
+  return { refresh };
 }
 
 export function mountForgeAccounts(options) {
@@ -90,7 +92,8 @@ export function mountForgeAccounts(options) {
     chooser.append(option(host, '', 'Add an account'));
     for (const account of accounts) chooser.append(option(host, String(account.id), accountName(account) + ' · ' + account.state));
     const editor = el(host, 'div');
-    host.append(label(host, 'Forge account', chooser), editor);
+    if (accounts.length) host.append(label(host, 'Forge account', chooser));
+    host.append(editor);
     function edit() {
       const account = accounts.find(row => String(row.id) === chooser.value);
       editor.replaceChildren();
@@ -99,8 +102,10 @@ export function mountForgeAccounts(options) {
         const ceremony = el(host, 'div');
         editor.append(ceremony);
         connectGitHub(ceremony, options, account, refresh);
-      } else if (!account?.verified) {
-        stagedAccountForm(editor, account, save);
+      } else {
+        const unavailable = button(host, account ? 'Reconnect GitHub' : 'Connect GitHub', () => {});
+        unavailable.disabled = true;
+        editor.append(unavailable, el(host, 'p', 'GitHub sign-in is unavailable until the forge service is installed and running.'));
       }
       if (account && account.state !== 'disconnected') editor.append(button(host, 'Disconnect account', () => {
         if (host.ownerDocument.defaultView.confirm('Disconnect this forge account?')) {
@@ -126,12 +131,18 @@ function connectGitHub(host, options, account, refresh) {
     begin.disabled = true;
     installation.disabled = true;
     status.textContent = 'Starting GitHub authorization…';
+    const popup = host.ownerDocument.defaultView.open('about:blank', '_blank');
+    if (popup) popup.opener = null;
     try {
       const {url, attempt} = await options.connect('begin', {
         ...(account ? {account_id: account.id} : {}), expected_generation: account?.generation ?? 0,
         ...(installation_id ? {installation_id} : {}),
       });
-      if (!active()) return;
+      if (!active()) {
+        popup?.close();
+        return;
+      }
+      if (popup && !popup.closed) popup.location.replace(url);
       const authorize = el(host, 'a', 'Authorize on GitHub');
       authorize.href = url;
       authorize.target = '_blank';
@@ -163,6 +174,7 @@ function connectGitHub(host, options, account, refresh) {
       status.textContent = 'Authorize the read-only GitHub App and return here to check the connection.';
       host.append(authorize, check);
     } catch (error) {
+      popup?.close();
       if (active()) {
         status.textContent = error.message;
         begin.disabled = error.code === 'OUTCOME_UNKNOWN';
@@ -170,44 +182,10 @@ function connectGitHub(host, options, account, refresh) {
       }
     }
   });
-  host.append(label(host, 'GitHub installation ID (optional)', installation), begin, status);
-}
-
-function stagedAccountForm(host, account, save) {
-  const form = el(host, 'form');
-  const installation = input(host, account?.installation_id, true);
-  const alias = input(host);
-  alias.autocomplete = 'off';
-  form.append(label(host, 'GitHub App installation ID', installation), label(host, 'Operator enrollment alias', alias));
-  const inventory = el(host, 'fieldset');
-  inventory.append(el(host, 'legend', 'Approved repositories'));
-  const rows = new Set();
-  function addRepository(repo = {}) {
-    const row = el(host, 'div');
-    const fields = {name: input(host, repo.name), id: input(host, repo.id, true), base: input(host, repo.base ?? 'main')};
-    rows.add(fields);
-    row.append(label(host, 'Repository owner/name', fields.name), label(host, 'GitHub repository ID', fields.id),
-      label(host, 'Default base branch', fields.base), button(host, 'Remove from inventory', () => {
-        rows.delete(fields);
-        row.remove();
-      }));
-    inventory.append(row);
-  }
-  for (const repo of account?.repositories ?? [{}]) addRepository(repo);
-  const submit = el(host, 'button', account ? 'Stage reconnect' : 'Stage account');
-  submit.type = 'submit';
-  form.append(inventory, button(host, 'Add approved repository', () => addRepository()), submit);
-  form.addEventListener('submit', event => {
-    event.preventDefault();
-    void save('forge_account_stage', {
-      ...(account ? {account_id: account.id} : {}),
-      expected_generation: account?.generation ?? 0,
-      installation_id: installation.value.trim(),
-      enrollment_alias: alias.value.trim(),
-      repositories: [...rows].map(({name, id, base}) => ({name: name.value.trim(), id: id.value.trim(), base: base.value.trim()})),
-    });
-  });
-  host.append(form);
+  const advanced = el(host, 'details');
+  advanced.append(el(host, 'summary', 'Choose a GitHub installation'),
+    label(host, 'GitHub installation ID (optional)', installation));
+  host.append(begin, status, advanced);
 }
 
 export function mountProjectForge({slug, ...options}) {
@@ -259,4 +237,93 @@ export function mountProjectForge({slug, ...options}) {
     });
     host.append(form);
   });
+}
+
+
+export function mountPrPolicy({slug, ...options}) {
+  return mount(options, 'PR rebase reminders', (host, {company, override}, save) => {
+    const form = el(host, 'form');
+    const limit = input(host, (slug ? override : company) ?? '', true);
+    limit.type = 'number';
+    limit.min = '0';
+    limit.max = '1000';
+    limit.step = '1';
+    limit.required = false;
+    if (slug) limit.placeholder = String(company);
+    const help = slug
+      ? 'Leave blank to use the company default (' + company + '). Use 0 to turn reminders off.'
+      : 'This default applies to projects without an override. Use 0 to turn reminders off.';
+    const submit = el(host, 'button', 'Save rebase reminder');
+    submit.type = 'submit';
+    form.append(label(host, 'Commits behind before reminding to rebase', limit), el(host, 'p', help), submit);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      void save('pr_policy_set', {
+        ...(slug ? {project: slug} : {}), behind_limit: limit.value === '' ? null : limit.valueAsNumber,
+      });
+    });
+    host.append(form);
+  });
+}
+
+export function mountProjectForgeCi({slug, ...options}) {
+  return mount(options, 'Required CI', (host, {accounts, repositories, ci_gate}, save) => {
+    const form = el(host, 'form');
+    const gate = el(host, 'input');
+    gate.type = 'checkbox';
+    gate.checked = ci_gate.enabled;
+    const submit = el(host, 'button', 'Save CI requirement');
+    submit.type = 'submit';
+    form.append(label(host, 'Require CI before sign-off', gate), submit);
+    if (!ci_gate.active) form.append(el(host, 'p', 'Saved CI requirements will apply once CI enforcement is active.'));
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      void save('forge_ci_policy_set', {project: slug, gate: gate.checked}, false);
+    });
+    host.append(form);
+    if (!repositories.length) {
+      host.append(el(host, 'p', 'Link a repository to set its required checks.'));
+      return;
+    }
+    host.append(el(host, 'p', 'Required checks are shared by projects that use the same repository and forge account.'));
+    for (const repo of repositories) {
+      const account = accounts.find(row => row.id === repo.account_id);
+      const approved = account?.repositories.find(row => row.id === repo.repo_id);
+      if (approved) host.append(requiredChecksForm(host, account, approved, save));
+    }
+  });
+}
+
+function requiredChecksForm(host, account, repository, save) {
+  const form = el(host, 'form');
+  form.setAttribute('aria-label', 'Required checks for ' + repository.name);
+  const fieldset = el(host, 'fieldset');
+  fieldset.append(el(host, 'legend', repository.name + ' · ' + accountName(account)));
+  const checks = new Set();
+  function addCheck(rule = {}) {
+    const row = el(host, 'div');
+    const name = input(host, rule.name);
+    const publisher = input(host, rule.publisher);
+    name.maxLength = publisher.maxLength = 200;
+    const fields = {name, publisher};
+    checks.add(fields);
+    row.append(label(host, 'Check name', name), label(host, 'Trusted publisher', publisher),
+      button(host, 'Remove check', () => {
+        checks.delete(fields);
+        row.remove();
+      }));
+    fieldset.append(row);
+  }
+  for (const rule of repository.required_checks) addCheck(rule);
+  const submit = el(host, 'button', 'Save required checks');
+  submit.type = 'submit';
+  form.append(fieldset, button(host, 'Add check', () => { if (checks.size < 50) addCheck(); }), submit);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    void save('forge_ci_policy_set', {
+      account_id: account.id, repository: repository.name,
+      checks: [...checks].map(({name, publisher}) => ({name: name.value.trim(), publisher: publisher.value.trim()})),
+    }, false);
+  });
+  return form;
 }

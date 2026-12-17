@@ -10,3 +10,9 @@
 .project-editor input,.project-editor textarea,.project-editor select { width:100%; max-width:100%; box-sizing:border-box; }
 .project-editor p { margin:0; overflow-wrap:anywhere; }
 @media(max-width:760px) { .projects-view { padding:12px; } }
+
+.project-settings { display:grid; gap:16px; margin-top:20px; min-width:0; }
+.project-settings section { min-width:0; }
+.project-editor input[type=checkbox] { width:auto; justify-self:start; }
+.project-editor fieldset { min-width:0; }
+.project-editor legend { overflow-wrap:anywhere; }

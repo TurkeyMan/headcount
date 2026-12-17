@@ -47,29 +47,29 @@ try{
    assert.equal(await name().inputValue(),'Alpha draft '+width);assert.equal(await page.evaluate(()=>savedProjectName===document.querySelector('.project-editor [name="name"]')),true);
    await clickCategory('accounts');await page.locator('h1').filter({hasText:/Accounts/}).waitFor();await clickCategory('projects');await name().waitFor();
    assert.equal(await name().inputValue(),'Alpha draft '+width);assert.equal(await page.evaluate(()=>savedProjectName===document.querySelector('.project-editor [name="name"]')),true);
-   await page.locator('.project-editor button[type="submit"]').click();await page.locator('.project-list [data-project="new"]').filter({hasText:'Alpha draft '+width}).waitFor({state:'attached'});assert.equal(await page.locator('.project-editor form').count(),0);
+   await page.locator('.project-editor > form button[type="submit"]').click();await page.locator('.project-list [data-project="new"]').filter({hasText:'Alpha draft '+width}).waitFor({state:'attached'});assert.equal(await page.locator('.project-editor > form').count(),0);
   });
   await step('typed new creation remains separate and duplicate is not dispatched',async()=>{
    await projectAction('New project');assert.equal(await slug().isDisabled(),false);assert.equal(await slug().inputValue(),'');
-   await slug().fill('new');await name().fill('Must not replace');const before=posts.length;await page.locator('.project-editor button[type="submit"]').click();
+   await slug().fill('new');await name().fill('Must not replace');const before=posts.length;await page.locator('.project-editor > form button[type="submit"]').click();
    await page.getByText('This project ID already exists. Select it from the list to edit.',{exact:true}).waitFor();assert.equal(posts.length,before);
   });
   await step('two-home empty/list create and same-slug records stay isolated',async()=>{
    await openSidebar();await page.locator('select[aria-label="Company"]').selectOption('t252-beta');await page.waitForURL(beta+'**');await page.locator('.client-rail a[href="#/settings"]').click();await clickCategory('projects');
-   if(width===1440){await page.getByText('No projects in this company.',{exact:true}).waitFor();await projectAction('New project');await slug().fill('same');await name().fill('Beta same');await page.locator('.project-editor button[type="submit"]').click();await page.locator('.project-list [data-project="same"]').filter({hasText:'Beta same'}).waitFor();}
+   if(width===1440){await page.getByText('No projects in this company.',{exact:true}).waitFor();await projectAction('New project');await slug().fill('same');await name().fill('Beta same');await page.locator('.project-editor > form button[type="submit"]').click();await page.locator('.project-list [data-project="same"]').filter({hasText:'Beta same'}).waitFor();}
    await selectProject('same');assert.equal(await name().inputValue(),'Beta same');
    const rows=await page.request.get(fixture.url+'/api/company/t252-alpha/projects').then(r=>r.json());assert.equal(rows.find(row=>row.slug==='same').name,width===1440?'Alpha same':'Committed unknown 1440');
   });
   await step('definite refusal preserves the canonical editor and entered draft',async()=>{
    await page.goto(alpha+'#/projects/new');await name().waitFor();await name().fill('Refused '+width);await page.evaluate(()=>globalThis.refusedInput=document.querySelector('.project-editor [name="name"]'));
    await page.route(alphaTool,route=>route.fulfill({status:400,contentType:'application/json',body:JSON.stringify({ok:false,error:'Synthetic refusal'})}),{times:1});
-   await page.locator('.project-editor button[type="submit"]').click();await page.getByText('Synthetic refusal',{exact:true}).waitFor();assert.equal(await name().inputValue(),'Refused '+width);assert.equal(await page.evaluate(()=>refusedInput===document.querySelector('.project-editor [name="name"]')),true);
+   await page.locator('.project-editor > form button[type="submit"]').click();await page.getByText('Synthetic refusal',{exact:true}).waitFor();assert.equal(await name().inputValue(),'Refused '+width);assert.equal(await page.evaluate(()=>refusedInput===document.querySelector('.project-editor [name="name"]')),true);
   });
   await step('deep-link A then select B: unknown Check reaches B in its origin without resending',async()=>{
    assert.match(page.url(),/#\/projects\/new$/);await selectProject('same');assert.equal(await slug().inputValue(),'same');
    await name().fill('Committed unknown '+width);const before=posts.length;
    await page.route(alphaTool,async route=>{await route.fetch();await route.fulfill({status:502,contentType:'application/json',body:'not a definite acknowledgement'});},{times:1});
-   await page.locator('.project-editor button[type="submit"]').click();await page.locator('.project-editor').getByText(/Outcome unknown/).waitFor();assert.equal(await page.locator('.project-editor button[type="submit"]').isDisabled(),true);assert.equal(posts.length,before+1);
+   await page.locator('.project-editor > form button[type="submit"]').click();await page.locator('.project-editor').getByText(/Outcome unknown/).waitFor();assert.equal(await page.locator('.project-editor > form button[type="submit"]').isDisabled(),true);assert.equal(posts.length,before+1);
    await openSidebar();await page.locator('select[aria-label="Company"]').selectOption('t252-beta');await page.waitForURL(beta+'**');
    const check=page.locator('.write-unknowns a').filter({hasText:'Check in Alpha company'});await check.waitFor();assert.equal(await check.getAttribute('href'),'/c/t252-alpha/#/projects/same');const count=posts.length;await check.click();await name().waitFor();assert.equal(await slug().inputValue(),'same');assert.equal(await name().inputValue(),'Committed unknown '+width);assert.equal(posts.length,count);
    const rows=await page.request.get(fixture.url+'/api/company/t252-alpha/projects').then(r=>r.json());assert.equal(rows.find(row=>row.slug==='new').name,'Alpha draft '+width);

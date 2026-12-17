@@ -1,5 +1,5 @@
 // T-245: company and project review criteria, edited as ordered lists. Each list saves on its own (replaces it in full).
-export function mountReviewCriteria({host, read, write, isCurrent}) {
+export function mountReviewCriteria({host, read, write, isCurrent, project}) {
   const doc=host.ownerDocument;
   let disposed=false;
   const current=()=>!disposed&&isCurrent();
@@ -60,9 +60,14 @@ export function mountReviewCriteria({host, read, write, isCurrent}) {
     if(!current())return;
     if(!Array.isArray(value?.company)||!Array.isArray(value?.projects))throw Error('Invalid review criteria response');
     status.textContent='';
-    root.append(listEditor('Company','company',value.company,list=>write({review_criteria:{company:list}})));
-    for(const p of value.projects)
-      root.append(listEditor(`Project ${p.name} (${p.slug})`,`project:${p.slug}`,p.criteria,list=>write({review_criteria:{projects:[{slug:p.slug,criteria:list}]}})));
+    if(project===undefined){
+      root.append(listEditor('Company','company',value.company,list=>write({review_criteria:{company:list}})));
+      return;
+    }
+    const selected=value.projects.find(entry=>entry.slug===project);
+    if(selected)
+      root.append(listEditor('Project '+selected.name,'project:'+project,selected.criteria,
+        list=>write({review_criteria:{projects:[{slug:project,criteria:list}]}})));
   }).catch(error=>{
     if(current())status.textContent=`Review criteria unavailable: ${error.message||'Permission denied'}`;
   });

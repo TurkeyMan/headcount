@@ -354,7 +354,13 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     }],
     ['GET /api/project/:slug/forge', /^\/api\/project\/([a-z0-9-]+)\/forge$/, m => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer project forge repositories');
-      return { accounts: forgeConnectionView(h).accounts, repositories: projectForgeRepositories(h, m[1]) };
+      const { accounts, ci_gate } = forgeConnectionView(h);
+      return { accounts, repositories: projectForgeRepositories(h, m[1]),
+        ci_gate: { enabled: ci_gate.projects.includes('P:' + m[1]), active: ci_gate.active } };
+    }],
+    ['GET /api/pr-policy', /^\/api\/pr-policy$/, (_m, _body, url) => {
+      if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can read PR policy settings');
+      return h.prPolicy(url.searchParams.get('project') ?? undefined);
     }],
     ['GET /api/company-guidance', /^\/api\/company-guidance$/, () => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can read company startup guidance');
