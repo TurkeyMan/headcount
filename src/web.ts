@@ -563,7 +563,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       // A secondary tool runs in one transaction: if any indirect path reaches the runtime fence, nothing of it commits.
       // SQLite rolls back; files are not transactional. runTool removes exactly the attachment files this call placed
       // (the only files a classified tool writes), never another request's.
-      const run = () => callTool({ h, staffId: meId }, m[1], body ?? {});
+      const run = () => callTool({ h, staffId: meId, ...(primary ? {} : { shellAccess: false as const }) }, m[1], body ?? {});
       const text = h instanceof FencedHarness ? h.runTool(run) : run();
       try { return { ok: true, result: JSON.parse(text) }; } catch { return { ok: true, result: text }; }
     }],

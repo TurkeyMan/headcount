@@ -111,7 +111,7 @@ For secondaries, PR status refresh and Host settings observation are not wired a
   vault_search, who_knows, whoami.
 - **record:** ask_assistance, ask_decision, broadcast_wake (a preference flag), code_ref_add/remove/update,
   context_delete/set, conv_conclude/edit/invite/open/post, decision_answer/revise/withdraw, escalate, expertise_set, issue_file,
-  item_add/set, kb_archive/write, link_add, milestone_set, position_define, project_define, rest_note,
+  item_add/set, kb_archive/write, link_add, milestone_set, position_clone, position_define, project_define, rest_note,
   review_submit, seat_assign, staff_set, startup_guidance_set, status_update, subscribe/unsubscribe,
   template_define, ticket_create/note/update.
   - A record tool can reach worker revival or a directed prompt indirectly, for example by assigning a retired agent or answering a decision. That path hits the fence and the whole call rolls back with an error.
