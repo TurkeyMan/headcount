@@ -3,9 +3,10 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createServer} from 'node:net';
 import {pathToFileURL} from 'node:url';
+import type { ForgeService } from '../../src/forge-service.ts';
 import {isOwnedFixtureHome} from './owned-temp.ts';
 
-export async function createProjectsNormalFixture(){
+export async function createProjectsNormalFixture(forgeService?: ForgeService){
  const home=mkdtempSync(join(tmpdir(),'t252-'));process.env.HARNESS_HOME=home;process.env.HARNESS_FIXTURE_HOME_ONLY='1';
  const {Harness}=await import('../../src/harness.ts');const {DB}=await import('../../src/db.ts');const {CompanyContext}=await import('../../src/company.ts');
  const {registerCompany}=await import('../../src/company-registration.ts');const {openWebCompanies}=await import('../../src/web-companies.ts');const {startWeb}=await import('../../src/web.ts');
@@ -24,7 +25,7 @@ export async function createProjectsNormalFixture(){
   try{await new Promise<void>((done,bad)=>{reserve.once('error',bad);reserve.listen(candidate,'127.0.0.1',()=>{reserve.removeListener('error',bad);done();});});port=candidate;break;}catch(error:any){if(error.code!=='EADDRINUSE')throw error;}
  }
  if(!port)throw Error('No owned loopback fixture port available');await new Promise<void>(done=>reserve.close(()=>done()));
- let web!:ReturnType<typeof startWeb>;await new Promise<void>(onListening=>{web=startWeb(alpha,{me:'operator',port,companies,onListening});});
+ let web!:ReturnType<typeof startWeb>;await new Promise<void>(onListening=>{web=startWeb(alpha,{me:'operator',port,companies,forgeService,onListening});});
  return {home,alpha,companies,web,url:web.url,urls:{alpha:web.url+'/c/t252-alpha/#/projects',beta:web.url+'/c/t252-beta/#/projects'},
   async dispose(){await web.close();alpha.db.raw.close();if(!isOwnedFixtureHome(home,tmpdir(),'t252-'))throw Error('Owned fixture cleanup guard');rmSync(home,{recursive:true,force:true});if(existsSync(home))throw Error('Fixture home remains');}};
 }

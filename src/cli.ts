@@ -177,6 +177,7 @@ async function main() {
       // T-219: Headcount (this database) plus any registered company databases, each verified against its own company record.
       const companies = cmd === 'daemon' ? undefined : (await import('./web-companies.ts')).openStartupWebCompanies(
         h, h.staff(me()).handle, companyConfig, startupConfig);
+      const forgeService = cmd === 'serve' ? (await import('./forge-windows-client.ts')).openWindowsForgeClient() : undefined;
       let prStatuses: import('./pr-status.ts').PrStatusCache | undefined;
       let host: import('./host.ts').Host | undefined;
       let pilot: ReturnType<typeof import('./serve-pilot.ts').openServePilot>;
@@ -293,6 +294,12 @@ async function main() {
               ...(companies?.list.map(c => realpathSync(c.h.context.home)) ?? [])], worktreeRepos);
           } catch (error) { console.error('[host] worktree requests disabled: ' + (error as Error).message); }
         }
+        let forge: import('./forge-host.ts').ForgeScheduler | undefined;
+        if (forgeService && process.env.HARNESS_FORGE_OBSERVE === '1') {
+          const { ForgeScheduler } = await import('./forge-host.ts');
+          const { forgeServiceTransport } = await import('./forge-service.ts');
+          forge = new ForgeScheduler(h, forgeServiceTransport(h, forgeService));
+        }
         const maxFlag = flag('max');
         host = new Host(h, { ...(maxFlag === undefined ? {} : { maxConcurrent: Number(maxFlag) }), onRestart: () => {
           if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
@@ -301,7 +308,7 @@ async function main() {
             cwd: process.cwd(), env: h.context.childEnv(process.env) }, join(h.context.home, 'host.log'))
             .catch(error => console.error('[host] restart handoff failed:', error));
         },
-          restartAllowed: () => !preparingLandingRestart, worktreeQueue, otherLoad: () => pilot?.load() ?? 0,
+          restartAllowed: () => !preparingLandingRestart, worktreeQueue, forge, otherLoad: () => pilot?.load() ?? 0,
           landingTick: () => { if (!stopping) void landings?.tick(); if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
         if (cmd === 'serve') {
           const { openServePilot } = await import('./serve-pilot.ts');
@@ -324,7 +331,7 @@ async function main() {
         const portFlag = flag('port');
         const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
         prStatuses = openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
-        try { web = startWeb(h, { me: who, port, companies, prStatuses, onListening: () => {
+        try { web = startWeb(h, { me: who, port, companies, prStatuses, forgeService, onListening: () => {
           if (!stopping) { landings?.markServeReady(); pilot?.start(); }
         },
           portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',

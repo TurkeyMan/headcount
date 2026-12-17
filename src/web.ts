@@ -30,6 +30,7 @@ import { hasProviderEntry } from './provider-entry.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
 import { forgeConnectionView, projectForgeRepositories } from './forge-config.ts';
+import { ForgeConnect, type ForgeService } from './forge-service.ts';
 import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
 import { isRunnable } from './providers.ts';
 
@@ -85,8 +86,9 @@ export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
 }
 
 export function startWeb(primaryHarness: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
-  companies?: WebCompanies; prStatuses?: PrStatusCache }) {
+  companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService }) {
   const port = opts.port ?? 4780;
+  const forgeConnect = opts.forgeService && new ForgeConnect(opts.forgeService);
   /** T-219: the same routes for every company, bound to that company's Harness and its DB-local operator.
    *  Only Headcount (primary) sees host settings and refreshes remote PR status; secondaries have no Host. */
   const companyApp = (h: Harness, me: string, primary: boolean) => {
@@ -340,7 +342,15 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const routes: [key: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET /api/forge/accounts', /^\/api\/forge\/accounts$/, () => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer forge accounts');
-      return { accounts: forgeConnectionView(h).accounts };
+      return { accounts: forgeConnectionView(h).accounts, can_connect: primary && !!forgeConnect && h.staff(meId).kind === 'human' };
+    }],
+    ['POST /api/forge/connect/begin', /^\/api\/forge\/connect\/begin$/, (_m, body) => {
+      if (!primary || !forgeConnect) throw new HarnessError('Connect GitHub requires the protected forge service.');
+      return forgeConnect.begin(h, meId, body);
+    }],
+    ['POST /api/forge/connect/finish', /^\/api\/forge\/connect\/finish$/, (_m, body) => {
+      if (!primary || !forgeConnect) throw new HarnessError('Connect GitHub requires the protected forge service.');
+      return forgeConnect.finish(h, meId, body);
     }],
     ['GET /api/project/:slug/forge', /^\/api\/project\/([a-z0-9-]+)\/forge$/, m => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer project forge repositories');
