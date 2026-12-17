@@ -12,7 +12,7 @@ import type { CostGroup } from './codex-cost.ts';
 import { checkPlan, resolvePlan } from './agy-quota.ts';
 import type { AccountUsage } from './accounts.ts';
 import { isAgySignIn, markAgyAliases } from './model-options.ts';
-import { addAgyCompanion, agyBucket, agyModelBucket, signInKey } from './agy-accounts.ts';
+import { addAgyCompanion, agyBucket, agyModelBucket, signInKey, validateAgyUsage } from './agy-accounts.ts';
 import { freshReading, selectWorker } from './worker-selection.ts';
 type Selection = ReturnType<typeof selectWorker> & { explicit?: true };
 import { isRunnable, isRuntime, modelFits, noRuntimeReason, PROVIDERS, PROVIDER_LABEL, providerByName } from './providers.ts';
@@ -654,6 +654,7 @@ export class Harness {
   accounts(): Account[] { return this.db.all<Account>('SELECT * FROM accounts ORDER BY name').map(a => this.accountWithPrimary(a)); }
 
   private accountWithPrimary(a: Account): Account {
+    if (isAgySignIn(a)) a = validateAgyUsage(a);
     if (!a.parent_account_id) return a;
     const primary = this.db.get<Account>('SELECT * FROM accounts WHERE id=?', a.parent_account_id)!;
     return { ...a, kind: primary.kind, value: primary.value, plan: primary.plan, plan_usd_month: primary.plan_usd_month,

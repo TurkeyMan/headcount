@@ -404,10 +404,16 @@ function refreshAgyAccount(h: Harness, account: Account): Promise<AccountUsage> 
       }).finally(() => { requests.delete(key); });
     pending.set(key, probe);
   }
-  return probe.then(usage => agyBucketReading(usage, agyBucket(account)));
+  return probe;
 }
 /** Read one account's identity, limits and models, and store the result on the account. */
 export function refreshAccount(h: Harness, a: Account): Promise<AccountUsage> {
+  const probe = refreshSignIn(h, a);
+  return isAgySignIn(a) ? probe.then(usage => agyBucketReading(usage, agyBucket(a))) : probe;
+}
+
+/** Store local readings and return the full sign-in result so Serve can partition it for other companies. */
+export function refreshSignIn(h: Harness, a: Account): Promise<AccountUsage> {
   if (isProviderHome(h) && !hasProviderEntry(h)) return Promise.resolve({ ok: false, checked_at: now(), windows: [], models: [], error: 'Coordinated enrollment/reconciliation required; no legacy probe' });
   if (isAgySignIn(a) && !hasProviderEntry(h)) return refreshAgyAccount(h, a);
   let inFlight = refreshers.get(h);
