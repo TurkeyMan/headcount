@@ -27,6 +27,7 @@ import type { WaitInputs } from './waiting.ts';
 import { codexSandbox, roleCodexSandbox } from './codex-sandbox.ts';
 import { effectiveNetwork } from './network.ts';
 import { hasProviderEntry } from './provider-entry.ts';
+import { SessionImports } from './external-session-import.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
 import { forgeConnectionView, projectForgeRepositories } from './forge-config.ts';
@@ -87,8 +88,10 @@ export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
 }
 
 export function startWeb(primaryHarness: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
-  companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService }) {
+  companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService; sessionImports?: SessionImports }) {
   const port = opts.port ?? 4780;
+  const imports = opts.sessionImports ?? (opts.hostSettings && !hasProviderEntry(primaryHarness)
+    ? new SessionImports(opts.companies?.list.map(c => c.h) ?? []) : undefined);
   const forgeConnect = opts.forgeService && new ForgeConnect(opts.forgeService);
   /** T-219: the same routes for every company, bound to that company's Harness and its DB-local operator.
    *  Only Headcount (primary) sees host settings and refreshes remote PR status; secondaries have no Host. */
@@ -358,7 +361,15 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   };
 
   // Each key ("METHOD /api/path/:param") names the route in the secondary action table (web-companies.ts).
+  const sessionImports = () => {
+    if (!primary || !imports) throw new HarnessError('Session import is unavailable on this Serve instance.');
+    return imports;
+  };
   const routes: [key: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
+    ['GET /api/session-import/accounts', /^\/api\/session-import\/accounts$/, () => sessionImports().accounts(h, meId)],
+    ['GET /api/session-import/list', /^\/api\/session-import\/list$/, (_m, _b, url) =>
+      sessionImports().list(h, meId, url.searchParams.get('account') ?? '')],
+    ['POST /api/session-import', /^\/api\/session-import$/, (_m, body) => sessionImports().import(h, meId, body)],
     ['GET /api/forge/accounts', /^\/api\/forge\/accounts$/, () => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer forge accounts');
       return { accounts: forgeConnectionView(h).accounts, can_connect: primary && !!forgeConnect && h.staff(meId).kind === 'human' };

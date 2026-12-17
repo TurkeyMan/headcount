@@ -60,9 +60,11 @@ export type AcpTurnInput = {
   proc: AcpProcess; cwd: string; mcp: AcpMcpServer; systemPrompt: string; prompt: string;
   nativeTools: readonly string[];
   /** The session to continue, bound to this account and cwd by the caller; null starts one. */
-  resumeId: string | null; model: string | null; effort: string | null;
+  resumeId: string | null; importSource?: string | null; model: string | null; effort: string | null;
   /** Called once the session is known, before the prompt is sent, so a crash cannot lose it. */
-  onSession(id: string, how: 'new' | 'resume' | 'load' | 'replaced'): void;
+  beforeFork?(): void;
+  onForkSettings?(model: string | null, effort: string | null): void;
+  onSession(id: string, how: 'new' | 'resume' | 'load' | 'replaced' | 'fork'): void;
   onTranscript(line: string): void;
   signal: AbortSignal;
 };
@@ -145,7 +147,24 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
         sessionId = String(opened.sessionId);
         input.onSession(sessionId, how);
       };
-      if (input.resumeId && (sessionCaps.resume || caps.loadSession)) {
+      if (input.importSource && !input.resumeId) {
+        if (!sessionCaps.fork) throw new Error('This Antigravity CLI does not support native session forks.');
+        input.beforeFork?.();
+        replaying = true;
+        try {
+          opened = await call(ctx.request('session/fork', { sessionId: input.importSource, cwd, mcpServers, ...meta }));
+        } finally { replaying = false; }
+        if (typeof opened.sessionId !== 'string' || !opened.sessionId || opened.sessionId === input.importSource)
+          throw new Error('Antigravity did not create a distinct fork.');
+        const current = (key: string) => {
+          const options = Array.isArray(opened.configOptions) ? opened.configOptions : [];
+          const value = options.find((option: any) => option?.id === key || option?.category === key)?.currentValue;
+          return typeof value === 'string' && value.length <= 160 ? value : null;
+        };
+        input.onForkSettings?.(input.model ?? current('model'), input.effort ?? current('thought_level'));
+        sessionId = opened.sessionId;
+        input.onSession(opened.sessionId, 'fork');
+      } else if (input.resumeId && (sessionCaps.resume || caps.loadSession)) {
         try {
           if (sessionCaps.resume) opened = await call(ctx.request(methods.agent.session.resume, { sessionId: input.resumeId, cwd, mcpServers, ...meta } as any));
           else {
@@ -157,11 +176,12 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
           sessionId = input.resumeId;
           input.onSession(sessionId, sessionCaps.resume ? 'resume' : 'load');
         } catch (e) {
-          if (signal.aborted || !/not found|unknown session|no such|does not exist/i.test((e as Error).message)) throw e;
+          if (input.importSource || signal.aborted || !/not found|unknown session|no such|does not exist/i.test((e as Error).message)) throw e;
           input.onTranscript(`Antigravity no longer has session ${input.resumeId}; starting a new one (earlier history is not carried over)`);
           await fresh('replaced');
         }
       } else {
+        if (input.resumeId && input.importSource) throw new Error('This Antigravity CLI cannot resume the imported session.');
         if (input.resumeId) input.onTranscript('Antigravity cannot resume sessions; starting a new one (earlier history is not carried over)');
         await fresh(input.resumeId ? 'replaced' : 'new');
       }

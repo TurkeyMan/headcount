@@ -1,0 +1,158 @@
+import { execFile } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { basename, isAbsolute, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { client, methods } from '@agentclientprotocol/sdk';
+import { z } from 'zod';
+import { accountProcessEnv, CodexServer } from './accounts.ts';
+import { spawnAgyAcp } from './gemini-runtime.ts';
+import { HarnessError, type Account, type Harness } from './harness.ts';
+import { isRunnable, PROVIDER_LABEL } from './providers.ts';
+import { IMPORT_PROFILE_CHANGED, nativeSessionProfile } from './native-session-profile.ts';
+import { agyBucket, agyModelBucket } from './agy-accounts.ts';
+import { canonicalIfAvailable, containsPath } from './worker-workdirs.ts';
+
+const profileHelper = fileURLToPath(new URL('./claude-session-profile.ts', import.meta.url));
+const nativeId = z.string().regex(/^[A-Za-z0-9_-]{1,180}$/);
+const identifier = z.string().trim().min(1).max(80);
+const boundedString = (value: unknown, max: number) => typeof value === 'string'
+  ? value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, max) : '';
+const envFor = (h: Harness, account: Account) => {
+  const { env, error } = accountProcessEnv(h, account);
+  if (error) throw new HarnessError(error);
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !/^HARNESS_/i.test(key)));
+};
+
+export async function claudeProfile(env: NodeJS.ProcessEnv, args: string[]): Promise<unknown> {
+  const { stdout } = await promisify(execFile)(process.execPath, ['--disable-warning=ExperimentalWarning', profileHelper, ...args],
+    { env, timeout: 15_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+  return JSON.parse(stdout);
+}
+
+export async function forkClaudeSession(env: NodeJS.ProcessEnv, source: string, cwd: string): Promise<string> {
+  const { id } = z.object({ id: nativeId }).parse(await claudeProfile(env, ['fork', source, cwd]));
+  if (id === source) throw new Error('Claude Code did not create a distinct fork.');
+  return id;
+}
+
+type NativeRow = { id: unknown; title?: unknown; cwd?: unknown; model?: unknown; effort?: unknown; updated?: unknown };
+type ExternalSession = { id: string; profile: string; title: string; cwd: string; model: string | null; effort: string | null;
+  updated: number | null; launch: 'original' | 'home' | 'unavailable'; liveCheckout: boolean };
+export type NativeSessionList = (h: Harness, account: Account) => Promise<NativeRow[]>;
+
+const allNativeSessions: NativeSessionList = async (h, account) => {
+  const env = envFor(h, account);
+  if (account.provider === 'claude') return z.array(z.object({ id: nativeId, title: z.string().optional(), cwd: z.string().optional(),
+    model: z.string().optional(), effort: z.string().optional(), updated: z.number().optional() })).parse(await claudeProfile(env, ['list']));
+  if (account.provider === 'codex') {
+    const srv = new CodexServer({ env });
+    try {
+      await srv.init();
+      const { data } = await srv.request<{ data: { id: unknown; cwd?: unknown; name?: unknown; preview?: unknown; model?: unknown;
+        reasoningEffort?: unknown; updatedAt?: number }[] }>('thread/list', { limit: 160, sortKey: 'updated_at', archived: false }, 15_000);
+      return data.map(t => ({ id: t.id, title: t.name || t.preview, cwd: t.cwd, model: t.model, effort: t.reasoningEffort,
+        updated: t.updatedAt && t.updatedAt * 1000 }));
+    } finally { srv.kill(); }
+  }
+
+  const proc = spawnAgyAcp(env, tmpdir());
+  const timer = setTimeout(() => proc.kill(), 15_000);
+  try {
+    return await client({ name: 'headcount-session-import' }).connectWith(proc.target as any, async ctx => {
+      const init = await ctx.request(methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {},
+        clientInfo: { name: 'headcount-session-import', version: '1' } });
+      const capabilities = init.agentCapabilities as { sessionCapabilities?: { list?: object; fork?: object };
+        _meta?: { antigravity?: { systemPrompt?: { append?: boolean } } } } | undefined;
+      if (!capabilities?.sessionCapabilities?.list || !capabilities.sessionCapabilities.fork ||
+          !capabilities._meta?.antigravity?.systemPrompt?.append)
+        throw new HarnessError('This Antigravity CLI cannot list and fork sessions with Headcount guidance. Update agy.');
+      const { sessions } = await ctx.request(methods.agent.session.list, {});
+      return sessions.map(s => {
+        const meta = s._meta?.antigravity as { model?: unknown; thoughtLevel?: unknown } | undefined;
+        return { id: s.sessionId, title: s.title, cwd: s.cwd, updated: s.updatedAt ? Date.parse(s.updatedAt) : null,
+          model: meta?.model, effort: meta?.thoughtLevel };
+      });
+    });
+  } finally { clearTimeout(timer); proc.kill(); }
+};
+
+export class SessionImports {
+  constructor(peers: readonly Harness[], listNative = allNativeSessions,
+    checkout = resolve(import.meta.dirname, '..')) {
+    this.peers = peers;
+    this.listNative = listNative;
+    this.checkout = checkout;
+  }
+  private readonly peers: readonly Harness[];
+  private readonly listNative: NativeSessionList;
+  private readonly checkout: string;
+
+  private requireHuman(h: Harness, by: number) {
+    if (!h.canManageAdditionalWorkdirs(by)) throw new HarnessError('Only a human manager can import external sessions.');
+  }
+
+  accounts(h: Harness, by: number) {
+    this.requireHuman(h, by);
+    return h.accounts().filter(a => !a.disabled_at && a.kind !== 'api_key_env' && isRunnable(a))
+      .map(a => ({ name: a.name, runtime: PROVIDER_LABEL[a.provider] }));
+  }
+
+  private async select(h: Harness, by: number, name: string) {
+    this.requireHuman(h, by);
+    if (!this.accounts(h, by).some(a => a.name === name)) throw new HarnessError('Choose a runnable account with a session profile.');
+    const account = h.account(name), companies = new Set([h, ...this.peers]);
+    const profile = nativeSessionProfile(account);
+    const owned = new Set<string>();
+    const homes = [...companies].map(company => canonicalIfAvailable(company.context.homesDir) ?? company.context.homesDir);
+    let native: NativeRow[];
+    try { native = await this.listNative(h, account); }
+    catch (error) {
+      if (error instanceof HarnessError) throw error;
+      throw new HarnessError('Could not list sessions from the selected account. Check the runtime installation and sign-in.');
+    }
+    if (nativeSessionProfile(h.account(name)) !== profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
+    for (const company of companies) {
+      const ids = company.db.all<{ id: string }>(`SELECT sdk_session_id AS id FROM sessions WHERE (runtime=? OR runtime IS NULL) AND sdk_session_id IS NOT NULL
+        UNION SELECT import_source FROM sessions WHERE import_provider=? AND import_source IS NOT NULL
+          AND (import_pending=0 OR status<>'done')`, account.provider, account.provider);
+      for (const { id } of ids) owned.add(id);
+    }
+    const rows: ExternalSession[] = [];
+    for (const row of native.slice(0, 160)) {
+      const id = nativeId.safeParse(row.id);
+      if (!id.success || owned.has(id.data) || typeof row.cwd !== 'string' || !isAbsolute(row.cwd) || row.cwd.length > 1024) continue;
+      const actual = canonicalIfAvailable(row.cwd);
+      if (homes.some(home => containsPath(home, row.cwd as string) || actual && containsPath(home, actual))) continue;
+      const model = boundedString(row.model, 160) || null;
+      if (account.provider === 'gemini' && model && agyModelBucket(model) !== agyBucket(account)) continue;
+      const effort = boundedString(row.effort, 20) || null;
+      let cwd = row.cwd, launch: ExternalSession['launch'] = 'original';
+      try { cwd = h.importWorkdir(cwd); } catch { launch = account.provider === 'codex' ? 'home' : 'unavailable'; }
+      const checkout = canonicalIfAvailable(this.checkout) ?? this.checkout;
+      rows.push({ id: id.data, profile, title: boundedString(row.title, 180) || basename(cwd), cwd, model, effort,
+        updated: typeof row.updated === 'number' && row.updated > 0 && row.updated <= 8.64e15 ? row.updated : null, launch,
+        liveCheckout: containsPath(checkout, actual ?? cwd) || containsPath(actual ?? cwd, checkout) });
+    }
+    return { account, rows };
+  }
+
+  async list(h: Harness, by: number, name: string) {
+    return (await this.select(h, by, name)).rows;
+  }
+
+  async import(h: Harness, by: number, raw: unknown) {
+    this.requireHuman(h, by);
+    const input = z.object({ position: identifier, name: identifier, handle: identifier, account: identifier,
+      id: nativeId, profile: z.string().regex(/^[a-f0-9]{64}$/), cwd: z.string().min(1).max(1024), launch: z.enum(['original', 'home']), confirmed: z.literal(true) }).safeParse(raw);
+    if (!input.success) throw new HarnessError('Choose a session, confirm its working folder and enter a worker name.');
+    const p = input.data;
+    if (nativeSessionProfile(h.account(p.account)) !== p.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
+    const { rows } = await this.select(h, by, p.account);
+    const row = rows.find(r => r.id === p.id);
+    if (!row || row.cwd !== p.cwd || row.launch !== p.launch) throw new HarnessError('The source session or working folder changed. Reload the list before importing.');
+    if (row.profile !== p.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
+    return h.importWorker({ by, position: p.position, name: p.name, handle: p.handle, account: p.account,
+      model: row.model, effort: row.effort, source: p.id, profile: row.profile, cwd: row.launch === 'original' ? row.cwd : null });
+  }
+}

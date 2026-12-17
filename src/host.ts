@@ -18,6 +18,7 @@ export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 import { CodexServer, accountProcessEnv, agyCommand, refreshAccount, refreshAccounts, runAgy } from './accounts.ts';
 import { parseWeekly, probe as probeQuota, ReadSlots, type QuotaRead } from './agy-quota.ts';
 import { QuotaClusters, signInKey } from './agy-clusters.ts';
+import { forkClaudeSession } from './external-session-import.ts';
 import { geminiNativeTools, geminiRuntimeLimits, runAcpTurn, spawnAgyAcp } from './gemini-runtime.ts';
 import type { AcpProcess, AcpTurnResult } from './gemini-runtime.ts';
 import { TOOL_SCHEMA_LOOKUP } from './mcp.ts';
@@ -63,6 +64,10 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
   const role = executionRole(h, session);
   const guidance = startupDocuments(h, session, me, role)?.homeText.trim();
   if (guidance) out.push(guidance);
+  else if (session.import_source) {
+    out.push('You are working in Headcount. Use its MCP tools to identify your role, record progress and communicate with people.');
+    if (role?.role_prompt) out.push(role.role_prompt);
+  }
   if (me.persona) out.push(`## You, specifically\n${me.persona}`);
   if (session.ticket_id && !h.isReviewer(me.id) && (session.position_id ? h.position(session.position_id) : h.seatsOf(me.id)[0])?.kind === 'worker')
     out.push('You may commit and push your ticket branch and open or update its pull request (fixes, rebases) without asking: use `git push` and `gh pr create --draft`. Open it as a draft as soon as the branch is pushed; the host marks it ready when its review passes. Record the PR URL in the ticket result. Never push master.');
@@ -75,7 +80,7 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
   return out.join('\n\n');
 }
 
-export type WorkerBackends = { query?: typeof query; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer; gemini?: (env: NodeJS.ProcessEnv, cwd: string) => AcpProcess;
+export type WorkerBackends = { query?: typeof query; forkClaude?: typeof forkClaudeSession; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer; gemini?: (env: NodeJS.ProcessEnv, cwd: string) => AcpProcess;
   /** One `agy usage --json` read for the plan allocation probes (default: run agy for the account). */
   agyQuota?: (account: Account) => Promise<QuotaRead> };
 export type HostOptions = {
@@ -105,7 +110,7 @@ function executionRole(h: Harness, s: Session) {
   return s.position_id ? h.position(s.position_id) : h.seatsOf(s.staff_id)[0];
 }
 
-type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox; workspace?: ReturnType<Host['workspace']> };
+type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; cwd?: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox; workspace?: ReturnType<Host['workspace']> };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
 export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean;
@@ -703,7 +708,7 @@ export class Host {
     const nid = s.sdk_session_id;
     if (!nid || s.runtime === 'gemini') return;   // Antigravity keeps its own conversations; the record holds transcript lines only
     try {
-      const { file } = this.records.captureSession(s, this.profileDir(s), this.codexPaths.get(nid));
+      const { file } = this.records.captureSession(s.launch_cwd ? { ...s, home_dir: s.launch_cwd } : s, this.profileDir(s), this.codexPaths.get(nid));
       if (file) this.codexPaths.set(nid, file);
     } catch (e) { this.opts.log(`[S-${s.id}] could not update its record: ${(e as Error).message}`); }
   }
@@ -717,6 +722,7 @@ export class Host {
   private async applySwitch(s: Session, home: string, me: Staff): Promise<string | undefined> {
     const h = this.h, st = h.switchState(s), p = st.pending;
     if (!p) return;
+    if (s.import_pending) throw new Error('Finish importing the native session before changing its model or account.');
     const fromRt = s.runtime ?? 'claude', fromAcct = s.account_id ? h.account(s.account_id) : null;
     const { account: acct, runtime: toRt, model } = h.resolveSessionTarget(s, p);
     const nid = s.sdk_session_id;
@@ -905,11 +911,11 @@ export class Host {
       status: 'configured' as const };
   }
 
-  private policy(sessionId: number, extra = this.h.sessionAdditionalWorkdirs(this.h.session(sessionId))): CanUseTool {
+  private policy(sessionId: number, extra = this.h.sessionAdditionalWorkdirs(this.h.session(sessionId)), runtimeCwd?: string): CanUseTool {
     return async (toolName, input, o) => {
       if (toolName.startsWith('mcp__harness__')) return { behavior: 'allow' };
       const session = this.h.session(sessionId);
-      const { cwd, writableDirectories: allowed } = workerWorkspace(session.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(session.staff_id));
+      const { cwd: home, writableDirectories: allowed } = workerWorkspace(session.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(session.staff_id));
       const roleWorkdirs = availableRoleWorkdirs(this.h.sessionRoleWorkdirs(session));
       const ok = (p: string) => {
         if (allowed.some(d => inside(d, p))) return true;
@@ -922,7 +928,7 @@ export class Host {
         message: `${p} is outside your workspace. You may write in your home directory and your assigned-ticket/operator-configured work directories (${[...new Set([...allowed, ...roleWorkdirs, ...extra])].join(', ')}). If the task needs another location, ask the ticket owner to grant it, or escalate.` });
       if (FILE_WRITE_TOOLS.has(toolName)) {
         const target = String(input.file_path ?? input.notebook_path ?? '');
-        return target && ok(resolve(cwd, target)) ? { behavior: 'allow' } : deny(target || '(no path)');
+        return target && ok(resolve(runtimeCwd ?? home, target)) ? { behavior: 'allow' } : deny(target || '(no path)');
       }
       if (toolName === 'Bash' && o.blockedPath && !ok(o.blockedPath)) return deny(o.blockedPath);
       return { behavior: 'allow' };
@@ -1048,6 +1054,10 @@ export class Host {
             s = h.session(sessionId);
           }
         }
+        try {
+          h.importedSessionCwd(s);
+          if (s.import_pending) h.validateImportProfile(s, s.account_id ? h.account(s.account_id) : null);
+        } catch (error) { refusal = (error as Error).message; return; }
         const claimed = this.claimTurn(s, me, tag);
         // A session that starts settles any earlier start failure: this one never passes through queuePrompt again.
         if (h.staff(me.id).start_error !== null) h.db.run('UPDATE staff SET start_error=NULL, start_error_at=NULL WHERE id=?', me.id);
@@ -1137,7 +1147,10 @@ export class Host {
     let out: Outcome;
     let initialCarried = false;
     let invalidExecution: string | undefined;
-    try { h.validateSessionExecution(s); } catch (e) { invalidExecution = (e as Error).message; }
+    try {
+      h.validateSessionExecution(s);
+      h.validateImportProfile(s, account);
+    } catch (e) { invalidExecution = (e as Error).message; }
     if (invalidExecution) {
       // No provider saw this work. Retain it for recovery and do not automatically retry an incompatible execution tuple.
       out = { error: invalidExecution, retryable: false, unanswered: [prompt], unansweredConvs: startConvs };
@@ -1148,7 +1161,7 @@ export class Host {
         this.reportedEffortFallback.set(s.id, unsupported);
         this.opts.log(`${tag} effort "${unsupported}" unavailable for ${s.model ?? 'the active model'}; using runtime default`);
       } else if (!unsupported) this.reportedEffortFallback.delete(s.id);
-      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, network, sandbox, effort: value ?? undefined, workspace };
+      const turn: Turn = { s, me, prompt: providerPrompt, home, cwd: h.importedSessionCwd(s) ?? home, account, tag, network, sandbox, effort: value ?? undefined, workspace };
       if (coordinated) {
         // Retain the fully prepared input (including switch/start context), once.
         h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs, wake: startWake }), sessionId);
@@ -1358,7 +1371,7 @@ export class Host {
   }
 
   /** A turn in Claude Code, through the Agent SDK. The harness tools are served in-process. */
-  private async runClaude({ s, me, prompt, home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
+  private async runClaude({ s, me, prompt, home, cwd = home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, ac = new AbortController();
     const ctx: Ctx = { h, staffId: me.id, sessionId, home };
     const server = createSdkMcpServer({
@@ -1435,15 +1448,23 @@ export class Host {
     const cacheTap = new ClaudeCacheTap();
     try {
       if (error) throw new Error(error);
+      if (s.import_pending && s.import_source && !s.sdk_session_id) {
+        h.validateImportProfile(s, s.account_id ? h.account(s.account_id) : null);
+        const nid = await (this.backends.forkClaude ?? forkClaudeSession)(env, s.import_source, cwd);
+        const added = this.records.importClaude(sessionId, nid, env.CLAUDE_CONFIG_DIR || this.profileDir(s), cwd);
+        if (!added) throw new Error('Claude Code created a fork but its history could not be read.');
+        h.db.run('UPDATE sessions SET sdk_session_id=?, import_pending=0 WHERE id=?', nid, sessionId);
+        s = h.session(sessionId);
+      }
       this.captureRecord(s);   // T-7: import missing native entries before resuming from the record
       const run = (this.backends.query ?? this.claudeQuery)({
         prompt: input(),
         options: {
-          cwd: home,
-          additionalDirectories: workspace.additionalDirectories,
+          cwd,
+          additionalDirectories: cwd === home ? workspace.additionalDirectories : [...workspace.additionalDirectories, home],
           systemPrompt: { type: 'preset', preset: 'claude_code', append: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, undefined, workspace.additionalWorkdirs) },
           mcpServers: { harness: server },
-          canUseTool: this.policy(sessionId, workspace.additionalWorkdirs),
+          canUseTool: this.policy(sessionId, workspace.additionalWorkdirs, cwd),
           // A hook, not canUseTool: Claude Code auto-allows read-only commands (e.g. `sleep`) without asking canUseTool.
           hooks: { PreToolUse: [{ hooks: [async (i) => noBackground(i)] }] },
           permissionMode: 'default',
@@ -1516,7 +1537,7 @@ export class Host {
   }
 
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
-  private async runCodex({ s, me, prompt, home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
+  private async runCodex({ s, me, prompt, home, cwd = home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     // Only the four variables the harness MCP child needs (env_vars below); its shells get none of them (T-303).
@@ -1597,14 +1618,17 @@ export class Host {
       if (aborted) throw new Error('aborted by host');
       const backendDefault = h.switchState(s).backend_default;
       // Supply the pinned model on resume so Codex reloads its profile defaults instead of restoring prior reasoning settings.
-      const common = { cwd: home, approvalPolicy: 'never', sandbox: sandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, sandbox, workspace.additionalWorkdirs), model: s.model ?? (backendDefault ? undefined : process.env.HARNESS_CODEX_MODEL) };
-      type ThreadResult = { thread: { id: string; path?: string | null }; model?: string };
-      const openThread = async (method: 'thread/start' | 'thread/resume', params: object) => {
+      const common = { cwd, approvalPolicy: 'never', sandbox: sandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, sandbox, workspace.additionalWorkdirs), model: s.model ?? (backendDefault ? undefined : process.env.HARNESS_CODEX_MODEL) };
+      type ThreadResult = { thread: { id: string; path?: string | null }; model?: string; reasoningEffort?: string | null };
+      let nativeEffort = effort;
+      const openThread = async (method: 'thread/start' | 'thread/resume' | 'thread/fork', params: object) => {
         const result = await srv.request<ThreadResult>(method, params);
         // App Server reports its effective model alongside the thread.
         if (!common.model && typeof result.model === 'string' && result.model.trim()) {
           common.model = result.model.trim();
         }
+        if (method === 'thread/fork' && !nativeEffort && result.reasoningEffort && /^(none|minimal|low|medium|high|xhigh)$/.test(result.reasoningEffort))
+          nativeEffort = result.reasoningEffort;
         return result.thread;
       };
 
@@ -1620,7 +1644,16 @@ export class Host {
       // T-7: history for a new thread, from the record. Responses API items, in batches.
       const inject = async (items: unknown[]) => { for (let i = 0; i < items.length; i += 100) await srv.request('thread/inject_items', { threadId, items: items.slice(i, i + 100) }, 60_000); };
       let thread: { path?: string | null };
-      if (threadId) {
+      if (s.import_pending && s.import_source && !threadId) {
+        h.validateImportProfile(s, s.account_id ? h.account(s.account_id) : null);
+        const fork = await openThread('thread/fork', { threadId: s.import_source, excludeTurns: true, ...common });
+        if (!fork.id || fork.id === s.import_source) throw new Error('Codex did not create a distinct fork.');
+        thread = fork;
+        threadId = fork.id;
+        h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?), effort=COALESCE(effort, ?), import_pending=0 WHERE id=?',
+          threadId, common.model ?? null, nativeEffort ?? null, sessionId);
+        this.records.recordMark(sessionId, { type: 'segment', runtime: 'codex', nid: threadId, model: common.model ?? null });
+      } else if (threadId) {
         this.captureRecord(s);
         try {
           thread = await openThread('thread/resume', { threadId, excludeTurns: true, ...common });
@@ -1647,9 +1680,9 @@ export class Host {
         }
       }
       if (thread?.path) this.codexPaths.set(threadId, thread.path);
-      const extra = workspace.additionalDirectories;
+      const extra = cwd === home ? workspace.additionalDirectories : [...workspace.additionalDirectories, home];
       if (aborted) throw new Error('aborted by host');
-      turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }], effort: effort ?? null,
+      turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }], effort: nativeEffort ?? null,
         sandboxPolicy: sandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, network.on) })).turn.id;
       await done;
     } catch (e) {
@@ -1674,7 +1707,7 @@ export class Host {
    * tools come from the same session-scoped MCP child Codex uses, whose credentials go only to that child. The ACP session ID is
    * kept bound to this session's account and home: a session never resumes on another profile (applySwitch refuses it).
    */
-  private async runGemini({ s, prompt, home, account, effort, workspace = this.workspace(s) }: Turn): Promise<Outcome> {
+  private async runGemini({ s, prompt, home, cwd = home, account, effort, workspace = this.workspace(s) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id;
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     const { env: accountEnvironment, error: envError } = accountProcessEnv(h, account);
@@ -1686,7 +1719,7 @@ export class Host {
     if (account) try { cluster = await this.quota.begin(account); } catch (e) { this.opts.log(`[S-${sessionId}] quota probe skipped: ${(e as Error).message}`); }
     const joined = cluster != null ? { quotaCluster: cluster } : {};
     let proc: AcpProcess;
-    try { proc = (this.backends.gemini ?? spawnAgyAcp)(env, home); }
+    try { proc = (this.backends.gemini ?? spawnAgyAcp)(env, cwd); }
     catch (e) { return { error: (e as Error).message, retryable: false, ...joined }; }
     const ctl = new AbortController();
     let aborted = false;
@@ -1702,14 +1735,20 @@ export class Host {
         'Use the returned inputSchema to construct Arguments for that tool on the same server. Use this lookup for Headcount schemas instead of reading Antigravity’s cached schema files or guessing parameters.',
       ].join('\n');
       result = await Promise.race([
-        runAcpTurn({ proc, cwd: home, prompt, resumeId: s.sdk_session_id, model: s.model, effort: effort ?? null, signal: ctl.signal, nativeTools,
+        runAcpTurn({ proc, cwd, prompt, resumeId: s.sdk_session_id, importSource: s.import_source, model: s.model, effort: effort ?? null, signal: ctl.signal, nativeTools,
           systemPrompt: `${buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox, workspace.additionalWorkdirs)}\n\n${schemaGuide}`,
           // A name no other configured server can share (stable per session, so agy's per-server cache does not grow per turn),
           // and the exact tools the bridge serves this staff member (gemini-runtime bridgeCall).
           mcp: { name: bridge, tools: [TOOL_SCHEMA_LOOKUP, ...toolsFor(h, s.staff_id).map(t => t.name)], command: process.execPath, args: ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'],
             env: Object.entries({ HARNESS_HOME: h.context.home, HARNESS_COMPANY: h.context.id, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token }).map(([name, value]) => ({ name, value })) },
+          beforeFork: () => h.validateImportProfile(s, s.account_id ? h.account(s.account_id) : null),
+          onForkSettings: (nativeModel, nativeEffort) => {
+            if (!account || !nativeModel || !h.offers(account, nativeModel))
+              throw new Error('The imported Antigravity model does not belong to the selected account. Use the account for its model family.');
+            h.db.run('UPDATE sessions SET model=?,effort=? WHERE id=?', nativeModel, nativeEffort, sessionId);
+          },
           onSession: (nid, how) => {
-            if (nid !== h.session(sessionId).sdk_session_id) h.db.run('UPDATE sessions SET sdk_session_id=? WHERE id=?', nid, sessionId);
+            if (nid !== h.session(sessionId).sdk_session_id) h.db.run('UPDATE sessions SET sdk_session_id=?, import_pending=0 WHERE id=?', nid, sessionId);
             if (how !== 'resume' && how !== 'load') try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'gemini', nid, model: s.model ?? null, account: account?.name ?? null, cwd: home }); } catch { /* bookkeeping */ }
           },
           onTranscript: line => this.transcript(sessionId, line) }),

@@ -538,6 +538,14 @@ export class DB {
         this.ensureColumn('landings', 'sync_detail', 'TEXT');
         this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
         this.ensureColumn('sessions', 'switch_json', 'TEXT');   // T-7: a model/account change or handover waiting to be applied, and how the session came to be (JSON)
+        this.ensureColumn('sessions', 'import_source', 'TEXT');
+        this.ensureColumn('sessions', 'import_provider', 'TEXT');
+        this.ensureColumn('sessions', 'import_profile', 'TEXT');
+        this.ensureColumn('sessions', 'import_pending', 'INTEGER NOT NULL DEFAULT 0');
+        this.ensureColumn('sessions', 'launch_cwd', 'TEXT');
+        this.raw.exec(`DROP INDEX IF EXISTS session_import_source;
+          CREATE UNIQUE INDEX IF NOT EXISTS session_import_reservation ON sessions(import_provider,import_source)
+          WHERE import_source IS NOT NULL AND (import_pending=0 OR status<>'done');`);
         this.ensureColumn('sessions', 'workdirs_told', 'TEXT');
         this.ensureColumn('sessions', 'network_told', 'TEXT');   // T-8: the network label last announced to the agent; a change is announced in the next turn
         // T-57: a database made by an earlier cut of the usage tables lacks these; the archive indexes need them, so they come after
