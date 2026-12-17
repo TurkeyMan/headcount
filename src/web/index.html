@@ -1546,8 +1546,10 @@ addEventListener('hashchange', () => document.querySelector('dialog.pool-add-dia
 function modelIcon(model, state) {
   const name = model?.name, runtime = model?.runtime;
   const family = runtime === 'codex' ? /(?:^|-)(astra|sol|terra|luna)(?:-|$)/i.exec(name || '')?.[1]?.toLowerCase()
-    : runtime === 'claude' ? /(?:^|-)(fable|opus|sonnet|haiku)(?:-|$)/i.exec(name || '')?.[1]?.toLowerCase() : null;
+    : runtime === 'claude' ? /(?:^|-)(fable|opus|sonnet|haiku)(?:-|$)/i.exec(name || '')?.[1]?.toLowerCase()
+    : runtime === 'gemini' ? (/^gemini(?:-|$)/i.test(name || '') ? 'gemini' : null) : null;
   const paths = {
+    gemini: 'M8 1c.6 4.4 2.6 6.4 7 7-4.4.6-6.4 2.6-7 7-.6-4.4-2.6-6.4-7-7 4.4-.6 6.4-2.6 7-7Z',
     astra: 'M8 1.5l2 4 4.5.7-3.3 3.2.8 4.6L8 11.8 4 14l.8-4.6L1.5 6.2 6 5.5Z',
     sol: 'M11 8a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM8 1v1M8 14v1M1 8h1M14 8h1M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1',
     terra: 'M14 8A6 6 0 1 1 2 8a6 6 0 0 1 12 0ZM2 8h12M8 2c-4 3-4 9 0 12M8 2c4 3 4 9 0 12',
