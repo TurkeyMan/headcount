@@ -11,32 +11,33 @@ new Script(script[1].replace(/^import .*;\r?$/gm, ''));
 const begin = html.indexOf('    let loads = 0;'), end = html.indexOf('    // T-7: move a live session', begin);
 assert.ok(begin >= 0 && end > begin);
 const source = html.slice(begin, end);
-const factory = new Function('api','d','info','spendChip','cacheLine','ticketRef','linkify','el','body','log','KIND','RKIND','when','mb','isCurrent','progress',
+const factory = new Function('api','d','info','spendChip','cacheLine','ticketRef','linkify','el','body','log','KIND','RKIND','when','mb','isCurrent','progress','syncFolders',
   `let current='S-1',view='log',count=-1; ${source}
    return {load, select(id){current=id;count=-1}, show(v){view=v;count=-1}};`);
 const setup = () => {
   const pending: {path:string; resolve:(value:unknown)=>void}[] = [], metadata:string[] = [], transcripts:unknown[][] = [];
-  const updates: unknown[] = [];
+  const updates: unknown[] = [], folders: string[] = [];
   let currentRoute = true;
   const d = {sessions:[{id:'S-1',cache:'old1'},{id:'S-2',cache:'old2'}]};
   const noop = () => null;
   const controls = factory((path:string) => new Promise(resolve=>pending.push({path,resolve})),d,{replaceChildren:noop},noop,
     (s:{id:string;cache:string})=>metadata.push(`${s.id}:${s.cache}`),noop,noop,(...args:unknown[])=>args,
     {scrollHeight:20,scrollTop:0,clientHeight:100},{replaceChildren:(...args:unknown[])=>transcripts.push(args),append:noop},{},{text:()=>''},noop,noop,
-    () => currentRoute,{update:(value:unknown)=>updates.push(value)});
+    () => currentRoute,{update:(value:unknown)=>updates.push(value)}, (session: {id: string}) => folders.push(session.id));
   const reply = (offset:number,id:string,cache:string,record=false) => {
     assert.equal(pending[offset].path,`session/${id}`);
     pending[offset].resolve({id,cache,switching:{},runtime:'codex',progress:{summary:cache}});
     assert.equal(pending[offset+1].path,`session/${id}/${record?'record':'log'}?tail=400`);
     pending[offset+1].resolve(record ? {total:0,entries:[]} : []);
   };
-  return {...controls,pending,metadata,transcripts,updates,d,reply,leave(){currentRoute=false;}};
+  return {...controls,pending,metadata,transcripts,updates,folders,d,reply,leave(){currentRoute=false;}};
 };
 {
   const x=setup(), a=x.load(); x.select('S-2'); const b=x.load();
   x.reply(2,'S-2','new2'); await b; x.reply(0,'S-1','late1'); await a;
   assert.deepEqual(x.metadata,['S-2:new2']); assert.equal(x.d.sessions[0].cache,'old1');
   assert.deepEqual(x.updates,[{summary:'new2'}]);
+  assert.deepEqual(x.folders,['S-2']);
 }
 {
   const x=setup(), a=x.load(), b=x.load(); x.reply(2,'S-1','newest'); await b; x.reply(0,'S-1','older'); await a;
@@ -65,7 +66,7 @@ const setup = () => {
 }
 {
   const x=setup(), a=x.load(); x.leave(); x.reply(0,'S-1','off-route'); await a;
-  assert.deepEqual(x.metadata,[]); assert.deepEqual(x.updates,[]); assert.equal(x.transcripts.length,0);
+  assert.deepEqual(x.metadata,[]); assert.deepEqual(x.updates,[]); assert.deepEqual(x.folders,[]); assert.equal(x.transcripts.length,0);
 }
 
 console.log('PASS integration UI: Session selection and route races, overlapping polls, unchanged transcript metadata, wrong response ID and inline syntax');

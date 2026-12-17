@@ -372,6 +372,7 @@ export class SecondaryPilot {
       const state = h.switchState(s);
       if (state.pending || state.handover || state.live_handover || state.to_session) deny('the session has a pending switch or handover');
       if (h.sessionRoleWorkdirs(s).length) deny(`@${p.worker}'s role grants extra work directories`);
+      if (h.sessionAdditionalWorkdirs(s).length) deny(`@${p.worker} has additional project, worker or session folders`);
       if (s.account_id !== account.id || s.runtime !== account.provider) deny('the session runs on another account');
       // The enrolled model is what runs and what exhaustion was checked against: an existing session on another model is refused.
       if (s.model !== p.model) deny(`the session runs ${s.model ?? 'the provider default'}, not the enrolled ${p.model}`);

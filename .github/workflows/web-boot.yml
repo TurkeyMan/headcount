@@ -46,6 +46,7 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/person-details-route-focus.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/roles-grouping.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/roles-project-scoped.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/additional-workdirs.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/roles-exhaustion.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/people-escape-layers.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/people-touch-layers.ts
