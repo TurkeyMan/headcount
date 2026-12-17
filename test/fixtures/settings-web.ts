@@ -5,7 +5,7 @@ import { CompanyContext } from '../../src/company.ts';
 import { DB } from '../../src/db.ts';
 import { Harness } from '../../src/harness.ts';
 import { Host } from '../../src/host.ts';
-import { startWeb } from '../../src/web.ts';
+import { startWeb } from './web-authenticated.ts';
 const root = process.env.HARNESS_HOME!;
 if (!root || !process.env.SETTINGS_BROWSER_FIXTURE) throw Error('Disposable fixture root required');
 const servers: ReturnType<typeof startWeb>[] = [], dbs: DB[] = [];

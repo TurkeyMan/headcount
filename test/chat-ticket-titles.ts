@@ -6,7 +6,7 @@ import vm from 'node:vm';
 const home = mkdtempSync(join(tmpdir(), 'harness-t108-'));
 process.env.HARNESS_HOME = home;
 const { Harness } = await import('../src/harness.ts');
-const { chatTicketRefs, startWeb } = await import('../src/web.ts');
+const { chatTicketRefs, startWeb } = await import('./fixtures/web-authenticated.ts');
 const h = new Harness();
 h.definePosition({ slug: 'principal', title: 'Principal', can_manage: true });
 h.hire({ handle: 'manu', kind: 'human', position: 'principal' });
@@ -61,7 +61,7 @@ class Node {
   focus() {}
   get textContent():string { return this.valueText + this.children.map(c=>c.textContent).join(''); }
 }
-const document = {createElement:(tag:string)=>new Node(tag), createTextNode:(s:string)=>new Node('#text',s), createDocumentFragment:()=>new Node()};
+const document = {createElement:(tag:string)=>new Node(tag), createTextNode:(s:string)=>new Node('#text',s), querySelector:()=>null, createDocumentFragment:()=>new Node()};
 // Chat text goes through the real markdown renderer, which builds nodes on the global document.
 (globalThis as any).document = document;
 const { renderMarkdown } = await import(new URL('../src/web/markdown.js', import.meta.url).href);

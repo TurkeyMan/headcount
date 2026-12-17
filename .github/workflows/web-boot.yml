@@ -25,6 +25,8 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm exec -- playwright install --with-deps chromium
       - run: node --disable-warning=ExperimentalWarning test/browser/web-boot.ts
+      - name: Test Serve sign-in and company grants in Chromium
+        run: node --disable-warning=ExperimentalWarning test/browser/serve-auth.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/forge-admin.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/company-settings-scroll.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/effort.ts

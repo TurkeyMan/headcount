@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 process.env.HARNESS_HOME = mkdtempSync(join(tmpdir(), 't90-browser-'));
 const { Harness } = await import('../src/harness.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 const h = new Harness();
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
 h.hire({ handle: 'tester', kind: 'human', position: 'manager' });

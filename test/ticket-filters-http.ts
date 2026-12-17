@@ -7,7 +7,7 @@ import {isOwnedFixtureHome} from './fixtures/owned-temp.ts';
 import {createServer} from 'node:net';
 const home=mkdtempSync(join(tmpdir(),'t130-filters-'));process.env.HARNESS_HOME=home;
 console.log(JSON.stringify({stage:'setup',home,synthetic:true,pid:process.pid}));
-const {Harness}=await import('../src/harness.ts');const {startWeb}=await import('../src/web.ts');
+const {Harness}=await import('../src/harness.ts');const {startWeb}=await import('./fixtures/web-authenticated.ts');
 const h=new Harness();h.hire({handle:'fixture',kind:'human'});const by=h.staff('fixture').id;
 const fixture=[['open',['alpha','beta']],['blocked',['alpha']],['done',['beta']],['cancelled',['alpha','beta']],['backlog',['gamma']],['review',[]],['in_progress',['alpha','delta']]] as const;
 for(const [status,tags] of fixture){const id=h.createTicket({by,title:status+' ticket',tags:[...tags]});h.db.run('UPDATE tickets SET status=? WHERE id=?',status,id);}

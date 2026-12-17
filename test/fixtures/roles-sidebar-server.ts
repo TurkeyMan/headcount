@@ -7,7 +7,7 @@ import {createServer} from 'node:http';
 import {DB} from '../../src/db.ts';
 import {CompanyContext} from '../../src/company.ts';
 import {Harness} from '../../src/harness.ts';
-import {startWeb} from '../../src/web.ts';
+import {startWeb} from './web-authenticated.ts';
 async function freePort(){const s=reserveServer();await new Promise<void>(resolve=>s.listen(0,'127.0.0.1',resolve));const port=(s.address() as {port:number}).port;await new Promise<void>(resolve=>s.close(()=>resolve()));return port;}
 export async function createRolesFixture() {
  const home=mkdtempSync(join(tmpdir(),'t199-')),h=new Harness(new DB(new CompanyContext(home,'t199-disposable')));

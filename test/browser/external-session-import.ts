@@ -4,6 +4,7 @@ import { mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { seedModelCatalog } from '../fixtures/model-catalog.ts';
+import { seedFixtureLogin } from '../fixtures/auth-client.ts';
 
 const root = disposableHome('harness-import-browser-');
 process.env.HARNESS_HOME = join(root, 'company');
@@ -28,15 +29,21 @@ try {
       { id:'protected-one', title:'Protected original folder', cwd:h.context.home },
     ];
   }, cwd);
+  const authDb = join(root, 'auth.db');
+  const credentials = await seedFixtureLogin(authDb, [{ company_id: h.context.id, staff_id: owner.id }]);
   let web!: ReturnType<typeof startWeb>;
-  await new Promise<void>(onListening => { web=startWeb(h,{ me:'owner', port:0, sessionImports:imports, onListening }); });
+  await new Promise<void>(onListening => { web=startWeb(h,{ me:'owner', port:0, sessionImports:imports, authDb, publicOrigin:'', onListening }); });
   const browser=await chromium.launch({executablePath:process.env.WEB_BOOT_CHROMIUM});
   try {
     const page=await browser.newPage();
     const errors:string[]=[];
     page.on('pageerror',error=>errors.push(error.message));
     await page.route('**/*',route=>new URL(route.request().url()).origin===web.url?route.continue():route.abort());
+    assert.equal((await page.request.get(web.url + '/api/session-import/accounts')).status(), 401);
     await page.goto(web.url+'/#/team');
+    await page.getByLabel('Username or email').fill(credentials.login);
+    await page.getByLabel('Password', { exact: true }).fill(credentials.password);
+    await page.getByRole('button', { name: 'Sign in' }).click();
     await page.getByRole('button',{name:'Add an agent to the Import pool pool'}).click();
     const dialog=page.getByRole('dialog');
     await dialog.getByRole('button',{name:'Import session'}).click();

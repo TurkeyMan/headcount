@@ -5,7 +5,7 @@ import { join } from 'node:path';
 const home = mkdtempSync(join(tmpdir(), 'harness-t131-'));
 process.env.HARNESS_HOME = home;
 const { Harness } = await import('../../src/harness.ts');
-const { startWeb } = await import('../../src/web.ts');
+const { startWeb } = await import('./web-authenticated.ts');
 const { seedKnowledgeFixture } = await import('../knowledge-fixture-data.ts');
 const h = new Harness();
 const seed = seedKnowledgeFixture(h);

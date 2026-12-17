@@ -10,7 +10,7 @@ import type { Page } from 'playwright';
 import { CompanyContext } from '../../src/company.ts';
 import { DB } from '../../src/db.ts';
 import { Harness } from '../../src/harness.ts';
-import { startWeb } from '../../src/web.ts';
+import { startWeb } from '../fixtures/web-authenticated.ts';
 import { callTool } from '../../src/tools.ts';
 import { registerCompany } from '../../src/company-registration.ts';
 import { openWebCompanies } from '../../src/web-companies.ts';
@@ -204,15 +204,18 @@ try {
     assert.equal(posts.length, before, 'no unjournalled write is sent');
     assert.equal(unreadOf(ow), unread);
     // (b) A damaged stored journal: refused, reported, and the stored bytes are not replaced.
-    await page.reload();   // real setItem again
-    await page.evaluate(() => localStorage.setItem('headcount.writes', '{damaged'));
+    await page.goto(`${web.url}/c/openwatt/#/tickets/T-1`);
+    await page.reload();   // real setItem again, without reading the inbox
+    await page.getByText('OpenWatt ticket').first().waitFor();
+    const journalKey = await page.locator('meta[name="serve-user"]').getAttribute('content').then(id => `serve-user:${id}:headcount.writes`);
+    await page.evaluate(key => localStorage.setItem(key, '{damaged'), journalKey);
     before = posts.length;
     await page.goto(`${web.url}/c/openwatt/#/inbox`);
     await page.locator('.write-unknowns .card').filter({ hasText: 'change log is damaged' }).waitFor();
     assert.equal(posts.length, before);
     assert.equal(unreadOf(ow), unread);
-    assert.equal(await page.evaluate(() => localStorage.getItem('headcount.writes')), '{damaged');
-    await page.evaluate(() => localStorage.removeItem('headcount.writes'));
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), journalKey), '{damaged');
+    await page.evaluate(key => localStorage.removeItem(key), journalKey);
     pass('journal storage failure or damaged journal: write refused before sending, existing history kept and reported');
   }
   {

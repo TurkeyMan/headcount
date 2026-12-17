@@ -11,7 +11,7 @@ process.env.HARNESS_HOME = dir;
 const { Harness, LIVE_HANDOVER_ASK } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
 const { callTool } = await import('../src/tools.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 
 const h = new Harness();
 seedModelCatalog(h, 'claude', 'claude-opus-5-5');

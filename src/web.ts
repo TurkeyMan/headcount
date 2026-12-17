@@ -3,9 +3,10 @@ import {projectSummary} from './project-summary.ts';
 import { burnOf, type BurnScope, type BurnWindow } from './burn.ts';
 import { AGY_PLANS, AGY_PLAN_CHECKED, AGY_PLAN_SOURCE } from './agy-quota.ts';
 import { commandFile, commandOutput, commandResults } from './command-results.ts';
-// Local web UI server. The browser acts as one human staff member; every change goes through the same
+// Local web UI server. Company grants bind the authenticated user to a local human staff member. Changes go through the same
 // tools agents use (POST /api/tool/<name>) or a dedicated local settings endpoint.
 import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -35,6 +36,9 @@ import { prRefLabel } from './web/pr-ref.js';
 import { ForgeConnect, type ForgeService } from './forge-service.ts';
 import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
 import { isRunnable } from './providers.ts';
+import { ZodError } from 'zod';
+import { ServeAuth, ServeAuthError, serveAuthPath } from './serve-auth.ts';
+import { publicOrigin, WebAuth } from './web-auth.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
 
@@ -88,16 +92,17 @@ export function chatTicketRefs(h: Harness, messages: { body: string }[]) {
 }
 
 export function startWeb(primaryHarness: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
-  companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService; sessionImports?: SessionImports }) {
+  companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService; sessionImports?: SessionImports;
+  authDb?: string; publicOrigin?: string }) {
   const port = opts.port ?? 4780;
+  const ticketCursorKeys = new WeakMap<Harness, Buffer>();
   const imports = opts.sessionImports ?? (opts.hostSettings && !hasProviderEntry(primaryHarness)
     ? new SessionImports(opts.companies?.list.map(c => c.h) ?? []) : undefined);
   const forgeConnect = opts.forgeService && new ForgeConnect(opts.forgeService);
-  /** T-219: the same routes for every company, bound to that company's Harness and its DB-local operator.
+  /** T-219: the same routes for every company, bound to that company's Harness and the request's local human.
    *  Only Headcount (primary) sees host settings and refreshes remote PR status; secondaries have no Host. */
-  const companyApp = (h: Harness, me: string, primary: boolean) => {
+  const companyApp = (h: Harness, meId: number, primary: boolean, serverAdmin: boolean) => {
   const { recordView, recordSize } = recordsFor(h.context);
-  const meId = h.staff(me).id;
   const prStatuses = primary ? opts.prStatuses : undefined, hostSettings = primary ? opts.hostSettings : undefined;
   const sharedWorkdirs = workerWorkdirsFromEnv();
   const codexMode = codexSandbox(hostSettings?.().sandbox ?? process.env.HARNESS_CODEX_SANDBOX);
@@ -192,7 +197,12 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       assignee: handleOf(t.assignee_id), assignee_paused: !!t.assignee_id && h.staff(t.assignee_id).status === 'paused', owner: handleOf(t.owner_id), due_at: t.due_at, now: t.now, updated_at: t.updated_at,
       done: items.filter(i => i.state === 'done').length, total: items.length, tags:h.tagsOf('ticket',t.id) };
   };
-  const ticketPage=createTicketPageQuery(h,meId,ticketSummary);
+  let ticketCursorKey = ticketCursorKeys.get(h);
+  if (!ticketCursorKey) {
+    ticketCursorKey = randomBytes(32);
+    ticketCursorKeys.set(h, ticketCursorKey);
+  }
+  const ticketPage = createTicketPageQuery(h, meId, ticketSummary, ticketCursorKey);
   const refTitle = (type: string, id: number) => {
     const table = ({ ticket: 'tickets', conversation: 'conversations', kb_article: 'kb_articles', vault: 'vault' } as Record<string, string>)[type];
     return table ? h.db.get<{ title: string }>(`SELECT title FROM ${table} WHERE id=?`, id)?.title ?? null : null;
@@ -285,8 +295,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     const member = h.staff(handle);
     if (before !== null && (!/^[1-9]\d*$/.test(before) || !Number.isSafeInteger(Number(before))))
       throw new HarnessError('Invalid activity cursor');
-    // This route inherits startWeb's single-human authority, as do ticket/KB reads.
-    // No future cross-company principal is inferred here. Bind a scoped Harness at integration.
+    // Reference resolution is bound to this request's company database.
     const readableRef = (ref: string) => {
       if (!/^(T-\d+|C-\d+|kb:[a-z0-9-]+)$/.test(ref)) return false;
       try { h.resolveRef(ref); return true; } catch { return false; }
@@ -406,9 +415,9 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       portSource: opts.portSource ?? (opts.port === undefined ? 'startWeb default' : 'startWeb port argument'), me: h.staff(meId).handle })],
     ['GET /api/model-options', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET /api/state', /^\/api\/state$/, () => ({
-      host: hostAlive(), can_restart: h.canManage(h.staff(meId)), host_paused: h.hostHold() ?? null,
+      host: hostAlive(), can_restart: serverAdmin && h.canManage(h.staff(meId)), host_paused: h.hostHold() ?? null,
       running_turns: h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n, waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
-      me: h.staff(meId).handle, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
+      me: h.staff(meId).handle, server_admin: serverAdmin, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, runnable: v.runnable, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], unavailable: v.usage?.unavailable ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
       staff: stateRows(), pr_repos: allLinkedRepos(),
       // The position tree org_chart walks; occupants come from each staff row's `positions`. Sidebar team list (T-19).
@@ -551,12 +560,15 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   ];
   return routes;
   };
-  const legacyRoutes = companyApp(primaryHarness, opts.me, true);
-  // Headcount reuses the legacy route table (same Harness, same operator, checked in openWebCompanies).
-  const companyRoutes = new Map((opts.companies?.list ?? []).map(c => [c.id, { company: c,
-    routes: c.primary && c.h === primaryHarness && c.operator === primaryHarness.staff(opts.me).handle ? legacyRoutes : companyApp(c.h, c.operator, c.primary) }]));
-  if ((opts.companies?.list ?? []).some(c => c.primary && companyRoutes.get(c.id)!.routes !== legacyRoutes))
+  const mounted = opts.companies?.list ?? [];
+  if (mounted.some(c => c.primary && (c.h !== primaryHarness || c.operator !== primaryHarness.staff(opts.me).handle)))
     throw new HarnessError('The primary company must be the Serve database and operator');
+  const primary = mounted.find(c => c.primary) ?? { id: primaryHarness.context.id, name: 'Headcount',
+    primary: true, h: primaryHarness, operator: opts.me };
+  const registry = new Map(mounted.map(c => [c.id, c]));
+  const browserOrigin = publicOrigin(opts.publicOrigin ?? process.env.HARNESS_PUBLIC_ORIGIN);
+  const store = new ServeAuth(serveAuthPath(primaryHarness.context.home, opts.authDb));
+  const auth = new WebAuth(store, mounted.length ? mounted : [primary], browserOrigin);
 
   const send = (res: ServerResponse, code: number, body: unknown, type = 'application/json') => {
     res.writeHead(code, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-store' });
@@ -572,23 +584,60 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const companyWork = new Set<Promise<unknown>>();
   let closing: Promise<void> | undefined;
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
-    // T-219: /api/company/<id>/<rest> runs the ordinary /api/<rest> route on that company only. An unknown ID never falls back.
-    const scoped = /^\/api\/company\/([^/]*)(\/.*)?$/.exec(url.pathname);
-    if (!scoped) return serve(req, res, url, legacyRoutes, undefined, url.pathname);
-    const entry = companyRoutes.get(decodeURIComponent(scoped[1]));
-    if (!entry || !scoped[2]) return send(res, 404, { ok: false, error: 'Unknown company' });
-    const work = serve(req, res, url, entry.routes, entry.company, '/api' + scoped[2]);
+    const work = serve(req, res);
     companyWork.add(work);
     try { await work; } finally { companyWork.delete(work); }
   });
-  async function serve(req: IncomingMessage, res: ServerResponse, url: URL, routes: typeof legacyRoutes, company: WebCompany | undefined, path: string) {
+  async function serve(req: IncomingMessage, res: ServerResponse) {
     try {
-      if (company && !path.startsWith('/api/')) return send(res, 404, { ok: false, error: 'Not found' });
-      if (req.method === 'GET' && path === '/api/company-registry') {
-        if (company) return send(res, 404, { ok: false, error: 'Not found' });
-        // DB-owned names; Headcount first. Empty until the Serve database has its company record.
-        return send(res, 200, { companies: (opts.companies?.list ?? []).map(c => ({ id: c.id, name: c.name, primary: c.primary })) });
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      const origin = auth.origin(req, boundPort());
+      if (!origin || !req.url?.startsWith('/') || req.url.startsWith('//')) return send(res, 400, { ok: false, error: 'Invalid request origin' });
+      const url = new URL(req.url, origin);
+      if (url.origin !== origin) return send(res, 400, { ok: false, error: 'Invalid request origin' });
+      const pathname = url.pathname;
+      const isApi = pathname === '/api' || pathname.startsWith('/api/');
+      const login = pathname === '/api/auth/login' && req.method === 'POST';
+      const actor = auth.principal(req, true);
+      // The deployed successor probe requires a non-redirecting response from the root.
+      if (req.method === 'GET' && (pathname === '/login' || (pathname === '/' && !actor))) {
+        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'");
+        return send(res, 200, auth.loginPage(), 'text/html');
+      }
+      if (!actor && !login) {
+        if (isApi || req.method !== 'GET') return send(res, 401, { ok: false, error: 'Sign in required' });
+        const next = /^\/c\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\/?$/.test(pathname) ? '?next=' + encodeURIComponent(pathname.replace(/\/?$/, '/')) : '';
+        res.writeHead(303, { location: '/login' + next, 'cache-control': 'no-store' });
+        return res.end();
+      }
+      if ((req.headers.origin !== undefined || req.method === 'POST') && req.headers.origin !== origin)
+        return send(res, 403, { ok: false, error: 'Cross-origin request refused' });
+      if (req.method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? ''))
+        return send(res, 415, { ok: false, error: 'JSON only' });
+      if (!login && req.headers['x-headcount-user'] !== undefined && req.headers['x-headcount-user'] !== String(actor?.id))
+        return send(res, 401, { ok: false, error: 'Browser account changed. Sign in again.' });
+      if (pathname.startsWith('/api/auth/'))
+        return await auth.accountRoute(req, res, pathname, origin, actor, send, async () => JSON.parse(await readBody(req, 16_384)));
+      if (!actor) return send(res, 401, { ok: false, error: 'Sign in required' });
+      const visible = () => auth.visible(actor).filter(c => registry.has(c.id));
+      if (req.method === 'GET' && (pathname === '/api/companies' || pathname === '/api/company-registry')) {
+        return send(res, 200, { companies: visible().map(c => ({ id: c.id, name: c.name, primary: c.primary })) });
+      }
+      const scoped = /^\/api\/company\/([a-zA-Z0-9._-]+)(\/.*)?$/.exec(pathname);
+      const page = /^\/c\/([a-zA-Z0-9._-]+)(\/.*)?$/.exec(pathname);
+      const selected = scoped ?? page;
+      const company = selected ? registry.get(selected[1]) : primary;
+      const staff = company && auth.staff(actor, company);
+      if ((selected && (!company || !staff)) || (pathname.startsWith('/api/company/') && !scoped) || (pathname.startsWith('/c/') && !page))
+        return send(res, 404, { ok: false, error: 'Unknown company' });
+      const path = scoped ? '/api' + (scoped[2] ?? '') : pathname;
+      if (scoped && (path === '/api' || /^\/api\/(?:companies|company-registry|auth)(?:\/|$)/.test(path)))
+        return send(res, 404, { ok: false, error: 'Not found' });
+      if (req.method === 'GET' && pathname === '/account') {
+        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'");
+        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'serve-users.html'), 'utf8'), 'text/html');
       }
       if (req.method === 'GET' && url.pathname === '/knowledge-base.mjs')
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'knowledge-base.mjs'), 'utf8'), 'text/javascript');
@@ -632,25 +681,27 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         '/assets/message-workspace.js': ['message-workspace.js', 'text/javascript'],
         '/assets/message-panes.css': ['message-panes.css', 'text/css'],
       };
-      if (req.method === 'GET' && path.startsWith('/assets/')) {
+      if (req.method === 'GET' && !scoped && path.startsWith('/assets/')) {
         const asset = assets[path];
         if (!asset) return send(res, 404, { error: 'Unknown asset' });
         return send(res, 200, readFileSync(join(import.meta.dirname, 'web', asset[0]), 'utf8'), asset[1]);
       }
       // The retired T203 dedicated company page stays absent.
       if (path === '/companies' || path.startsWith('/companies/')) return send(res, 404, { ok: false, error: 'Not found' });
-      if (req.method === 'GET' && !path.startsWith('/api/')) {
+      if (req.method === 'GET' && !isApi) {
         // T-219: /c/<id>/ is the same app bound to one registered company; the page derives its API base from this path.
-        const page = /^\/c\/([^/]*)(\/.*)?$/.exec(path);
-        if (page && !companyRoutes.has(decodeURIComponent(page[1])))
-          return send(res, 404, '<!doctype html><meta charset="utf-8"><title>Unknown company</title><p>Unknown company. <a href="/">Open Headcount</a></p>', 'text/html');
         if (page && !page[2]) { res.writeHead(308, { location: `/c/${page[1]}/`, 'cache-control': 'no-store' }); return res.end(); }
-        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8'), 'text/html');
+        if (!staff) {
+          const first = visible()[0];
+          if (first) { res.writeHead(303, { location: `/c/${first.id}/`, 'cache-control': 'no-store' }); return res.end(); }
+          return send(res, 403, '<!doctype html><meta charset="utf-8"><title>Company access</title><p>No company access. Ask a Serve administrator for a grant.</p><p><a href="/account">Account settings</a></p>', 'text/html');
+        }
+        const html = readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8').replace('<!--serve-user-->', `<meta name="serve-user" content="${actor.id}">`);
+        return send(res, 200, html, 'text/html');
       }
-      // This server acts with a human's authority: only accept same-origin JSON requests.
-      const origin = req.headers.origin;
-      if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { ok: false, error: 'Cross-origin request refused' });
-      if (req.method === 'POST' && !/^application\/json/.test(req.headers['content-type'] ?? '')) return send(res, 415, { ok: false, error: 'JSON only' });
+      if (!company || !staff) return send(res, 404, { ok: false, error: 'Unknown company' });
+      if (req.method === 'GET' && path === '/api/events') return auth.stream(req, res, actor, company, staff.id);
+      const routes = companyApp(company.h, staff.id, company.primary, !!actor.is_server_admin);
       for (const [key, pattern, handler] of routes) {
         const method = key.slice(0, key.indexOf(' '));
         const m = req.method === method ? pattern.exec(path) : null;
@@ -658,25 +709,38 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         // posting with images (T-22): up to 4 × 5 MB as base64, plus the message; every other route keeps the 2 MB cap
         const raw = method === 'POST' ? await readBody(req, /^\/api\/tool\/conv_(post|open)$/.test(path) ? 30_000_000 : 2_000_000) : '';
         const body = raw ? JSON.parse(raw) : undefined;
+        // A grant or local staff identity may have changed while a client was uploading a request body.
+        if (method === 'POST') {
+          const current = auth.principal(req);
+          if (!current) return send(res, 401, { ok: false, error: 'Sign in required' });
+          if (auth.staff(current, company)?.id !== staff.id) return send(res, 404, { ok: false, error: 'Unknown company' });
+          if ((/^\/api\/tool\/(?:host_restart|host_pause|host_hold_release)$/.test(path) || path.startsWith('/api/forge/connect/')) && !current.is_server_admin)
+            return send(res, 403, { ok: false, error: 'Serve administrator required' });
+        }
         // Secondary companies: only classified database operations; everything else stops here, before its handler.
         if (company && !company.primary && !secondaryAllows(key, key === 'POST /api/tool/:name' ? m[1] : undefined, body ?? {}))
           return send(res, 403, { ok: false, error: `Not available for company ${company.id}: it has no runtime here` });
         const out = await handler(m, body, url);
         if (out instanceof FileReply) {
-          res.writeHead(200, { 'content-type': out.mime, 'content-length': out.data.length, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'" });
+          res.writeHead(200, { 'content-type': out.mime, 'content-length': out.data.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'" });
           return res.end(out.data);
         }
         return send(res, 200, out);
       }
       send(res, 404, { ok: false, error: 'Not found' });
     } catch (e) {
-      if (!(e instanceof HarnessError) && !req.destroyed) console.error(e);   // a client that went away is not a server fault
-      send(res, e instanceof HarnessError ? 400 : 500, { ok: false, error: (e as Error).message });
+      if (res.destroyed || res.writableEnded) return;
+      if (res.headersSent) { res.end(); return; }
+      if (e instanceof ServeAuthError) return send(res, e.status, { ok: false, error: e.message });
+      if (e instanceof SyntaxError || e instanceof ZodError) return send(res, 400, { ok: false, error: 'Invalid request' });
+      if (e instanceof HarnessError) return send(res, 400, { ok: false, error: e.message });
+      console.error(e);
+      send(res, 500, { ok: false, error: 'Request failed' });
     }
   }
-  server.listen(port, '127.0.0.1', opts.onListening);   // loopback only: there is no sign-in
+  server.listen(port, '127.0.0.1', opts.onListening);
   // Owned secondary handles close with the web; the borrowed Headcount handle stays with its CLI lifecycle.
-  server.once('error', error => { try { opts.companies?.close(); } finally { throw error; } });
+  server.once('error', error => { try { store.close(); opts.companies?.close(); } finally { throw error; } });
   const boundPort = () => {
     const address = server.address();
     return port === 0 && address && typeof address !== 'string' ? address.port : port;
@@ -685,10 +749,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     get port() { return boundPort(); },
     get url() { return `http://127.0.0.1:${boundPort()}`; },
     close: () => closing ||= (async () => {
+      auth.closeStreams();
       await new Promise<void>((ok, bad) => { server.close(e => e ? bad(e) : ok()); server.closeIdleConnections(); });
       // A disconnected socket does not settle an awaited application handler.
       while (companyWork.size) await Promise.allSettled([...companyWork]);
-      opts.companies?.close();
+      try { opts.companies?.close(); } finally { store.close(); }
     })(),
   };
 }

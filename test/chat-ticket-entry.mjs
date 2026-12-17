@@ -16,7 +16,7 @@ class Node {
  get textContent(){return this._text+this.children.map(n=>n.textContent).join('');}
  set textContent(v){this.replaceChildren();this._text=String(v);}
 }
-const doc={createElement:t=>new Node(doc,t),createTextNode:t=>new Node(doc,'#text',t),createDocumentFragment:()=>new Node(doc)};
+const doc={createElement:t=>new Node(doc,t),createTextNode:t=>new Node(doc,'#text',t),querySelector:()=>null, createDocumentFragment:()=>new Node(doc)};
 globalThis.document=doc;   // the real markdown renderer builds nodes on the global document
 let captured;
 const context=vm.createContext({renderMarkdown,linkPrRefs,document:doc,installMessageWorkspace:options=>{captured=options;return {dispose(){}};}});

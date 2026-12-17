@@ -9,7 +9,7 @@ export async function createFixture() {
  let h;
  try {
  const {Harness}=await import('../src/harness.ts');
- const {startWeb}=await import('../src/web.ts');
+ const {startWeb}=await import('./fixtures/web-authenticated.ts');
  h=new Harness();
  h.definePosition({slug:'principal',title:'Principal',can_manage:true});
  h.definePosition({slug:'coder',title:'Coder',kind:'worker',reports_to:'principal'});

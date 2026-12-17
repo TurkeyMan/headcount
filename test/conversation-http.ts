@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:net';
 process.env.HARNESS_HOME = mkdtempSync(join(tmpdir(), 't101-http-'));
 const { Harness } = await import('../src/harness.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 const h = new Harness();
 h.definePosition({slug:'principal',title:'Principal',can_manage:true});
 for (const handle of ['human','other','peer']) h.hire({handle,kind:'human',position:'principal'});

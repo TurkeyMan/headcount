@@ -6,7 +6,7 @@ import {DB} from '../../src/db.ts';
 import {Harness} from '../../src/harness.ts';
 import {registerCompany} from '../../src/company-registration.ts';
 import {openWebCompanies} from '../../src/web-companies.ts';
-import {startWeb} from '../../src/web.ts';
+import {startWeb} from './web-authenticated.ts';
 const root=process.env.HARNESS_HOME;
 if(!root||!process.env.COMPANY_GUIDANCE_FIXTURE)throw Error('Disposable fixture environment required');
 const homes=['alpha','beta'].map(id=>{

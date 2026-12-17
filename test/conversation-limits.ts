@@ -10,7 +10,7 @@ process.env.HARNESS_HOME = home;
 for (const key of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[key];
 const { Harness } = await import('../src/harness.ts');
 const { callTool } = await import('../src/tools.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 
 const h = new Harness();
 try {

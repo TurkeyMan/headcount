@@ -9,7 +9,7 @@ import type { Page, Route } from 'playwright';
 import { CompanyContext } from '../../src/company.ts';
 import { DB } from '../../src/db.ts';
 import { Harness } from '../../src/harness.ts';
-import { startWeb } from '../../src/web.ts';
+import { startWeb } from '../fixtures/web-authenticated.ts';
 import { callTool } from '../../src/tools.ts';
 import { registerCompany } from '../../src/company-registration.ts';
 import { openWebCompanies } from '../../src/web-companies.ts';
@@ -142,7 +142,8 @@ try {
   {
     // Sends go to each pane's own destination; drafts share the existing composers' company keys.
     await pane('Alex Peer').locator('textarea').fill('to alex from pane');
-    assert.equal(await page.evaluate(k => localStorage.getItem(k), `harness:company:${company}:draft:dm:alex`), 'to alex from pane');
+    const key = `serve-user:${await page.locator('meta[name="serve-user"]').getAttribute('content')}:harness:company:${company}:draft:dm:alex`;
+    assert.equal(await page.evaluate(k => localStorage.getItem(k), key), 'to alex from pane');
     await pane('C-3').locator('textarea').fill('to group from pane');
     await pane('Alex Peer').locator('textarea').press('Enter');
     await pane('Alex Peer').getByText('to alex from pane').waitFor();
@@ -171,9 +172,10 @@ try {
     await detailBox.waitFor();
     await detailBox.fill('newer text from detail');
     release();
-    await page.waitForFunction(k => localStorage.getItem(k) === 'newer text from detail' && !document.querySelector('.write-unknowns .card'), `harness:company:${company}:draft:conv:C-3`);
+    const key = `serve-user:${await page.locator('meta[name="serve-user"]').getAttribute('content')}:harness:company:${company}:draft:conv:C-3`;
+    await page.waitForFunction(k => localStorage.getItem(k) === 'newer text from detail' && !document.querySelector('.write-unknowns .card'), key);
     await page.waitForTimeout(300);
-    assert.equal(await page.evaluate(k => localStorage.getItem(k), `harness:company:${company}:draft:conv:C-3`), 'newer text from detail');
+    assert.equal(await page.evaluate(k => localStorage.getItem(k), key), 'newer text from detail');
     await page.unroute(`**${api}tool/conv_post`);
     assert.deepEqual(messages(h, 3).slice(-1), ['to group from pane']);
     await page.goto(base + '#/conversations/C-3/pane');
@@ -297,6 +299,7 @@ try {
     // Narrow layout: one pane visible at a time, tab switching and 44px targets, no slider.
     await page.setViewportSize({ width: 400, height: 900 });
     await page.goto(base + '#/team/bea/pane');
+    await pane('Bea Peer').locator('textarea').waitFor();
     await page.goto(base + '#/conversations/C-3/pane');
     await pane('C-3').locator('textarea').waitFor();
     const visible = async () => (await Promise.all((await page.locator('.message-pane').all()).map(n => n.isVisible()))).filter(Boolean).length;

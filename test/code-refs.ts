@@ -8,7 +8,8 @@ process.env.HARNESS_HOME = home;
 const { Harness } = await import('../src/harness.ts');
 const { DB } = await import('../src/db.ts');
 const { callTool } = await import('../src/tools.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
+const { startWeb: startSignedOutWeb } = await import('../src/web.ts');
 const { codeRefLabel, codeRefBranchUrl } = await import('../src/code-refs.ts');
 const h = new Harness();
 seedModelCatalog(h, 'claude', 'claude-opus-5-5');
@@ -95,7 +96,7 @@ assert.match(structuredEvent.summary, /\/pull\/43/);
 assert.equal(JSON.parse(h.db.get<any>('SELECT packet_json FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', tid)!.packet_json).brief, 'Exact source fixture');
 const port = Number(process.env.HARNESS_CODE_REF_TEST_PORT || 18684);
 const web = startWeb(h, { me: 'human', port });
-const deniedWeb = startWeb(h, { me: 'outsider', port: port + 1 });
+const deniedWeb = startSignedOutWeb(h, { me: 'human', port: port + 1, authDb: join(home, 'signed-out.db'), publicOrigin: '' });
 const get = async (path: string) => (await fetch(web.url + path)).json();
 const post = async (name: string, body: object) => {
   const response = await fetch(web.url + '/api/tool/' + name, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: tid, ...body }) });
@@ -104,10 +105,10 @@ const post = async (name: string, body: object) => {
 try {
   const detail = await get('/api/ticket/' + tid);
   assert.equal(detail.code_refs.length, 4); assert.equal(detail.can_edit_code_refs, true);
-  const deniedDetail = await (await fetch(deniedWeb.url + '/api/ticket/' + tid)).json();
-  assert.equal(deniedDetail.can_edit_code_refs, false);
+  const deniedDetail = await fetch(deniedWeb.url + '/api/ticket/' + tid);
+  assert.equal(deniedDetail.status, 401);
   const deniedPost = await fetch(deniedWeb.url + '/api/tool/code_ref_add', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: tid, repo_url: repo, branch: 'denied' }) });
-  assert.equal(deniedPost.status, 400);
+  assert.equal(deniedPost.status, 401);
   assert.equal(detail.code_refs.find((r: any) => r.id === both.id).label, '[task/branch_name - #43]');
   assert.equal(detail.code_refs.find((r: any) => r.id === both.id).branch_url, repo + '/tree/task/branch_name');
   const res = await post('code_ref_add', { repo_url: repo, branch: 'http-added', added_by: h.staff('outsider').id });
@@ -123,4 +124,4 @@ try {
     console.log(`BROWSER_FIXTURE=${web.url}/#/tickets/T-${tid} HOME=${home}`);
     await new Promise(() => {});
   }
-} finally { deniedWeb.close(); web.close(); h.db.raw.close(); rmSync(home, { recursive: true, force: true }); }
+} finally { await deniedWeb.close(); await web.close(); h.db.raw.close(); rmSync(home, { recursive: true, force: true }); }

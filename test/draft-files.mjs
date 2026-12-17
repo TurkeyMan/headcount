@@ -5,7 +5,7 @@ import vm from 'node:vm';
 const html = readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
 const source = html.slice(html.indexOf('const chatDrafts ='), html.indexOf('/** Images pasted into'));
 const memory = new Map(), revoked = [];
-const context = vm.createContext({ local: { get: k => memory.get(k), set: (k, v) => memory.set(k, v) }, URL: { revokeObjectURL: u => revoked.push(u) }, queueMicrotask });
+const context = vm.createContext({ local: { get: k => memory.get(k), read: k => memory.get(k) ?? null, set: (k, v) => memory.set(k, v) }, URL: { revokeObjectURL: u => revoked.push(u) }, queueMicrotask });
 vm.runInContext(source + '\nglobalThis.test = { chatDraft, postDraft, watchDraft, drawDrafts, draftViews };', context);
 const { chatDraft, postDraft, watchDraft, drawDrafts, draftViews } = context.test;
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
@@ -20,6 +20,7 @@ assert.equal(a.sending, true);
 await postDraft('dm:alice', { take: () => assert.fail('duplicate read') }, () => assert.fail('duplicate post'));
 // Navigation/removal/replacement while FileReader is pending must not alter the submitted snapshot.
 a.items.splice(0, 1); a.items.push({ name: 'later.png', url: 'later' }); a.text = 'later text'; a.revision++;
+memory.set('draft:dm:alice', a.text);
 read.resolve('bytes'); await sending;
 assert.equal(posts, 1); assert.equal(sent[0].name, 'first.png');
 assert.equal(a.text, 'later text'); assert.equal(a.items[0].name, 'later.png');

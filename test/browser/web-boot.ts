@@ -43,7 +43,7 @@ const home = mkdtempSync(join(tmpdir(), 'headcount-web-boot-'));
 process.env.HARNESS_HOME = home;
 try {
   const { Harness } = await import('../../src/harness.ts');
-  const { startWeb } = await import('../../src/web.ts');
+  const { startWeb } = await import('../fixtures/web-authenticated.ts');
   const h = new Harness();
   try {
     h.definePosition({ slug: 'operator', title: 'Operator', can_manage: true });

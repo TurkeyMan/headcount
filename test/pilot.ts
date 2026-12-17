@@ -356,6 +356,10 @@ try {
   hc2h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
   hc2h.hire({ handle: 'operator', kind: 'human', position: 'manager' });
   const hc2by = hc2h.staff('operator').id;
+  const { fixtureSession, seedFixtureLogin } = await import('./fixtures/auth-client.ts');
+  const authDb = join(hc2.home, 'auth.db');
+  const credentials = await seedFixtureLogin(authDb, [{ company_id: hc2.id, staff_id: hc2by },
+    { company_id: bc.context.id, staff_id: bc.h.staff('operator').id }]);
   hc2h.setStartupGuidance(hc2by, { company: { name: 'Headcount', text: '' } });
   registerCompany(hc2h.db, { name: 'Headcount', owner: 'operator' });
   for (const a of hc2h.accounts()) hc2h.setAccountDisabled(hc2by, a.name, true, 'fixture: no probes');
@@ -392,7 +396,7 @@ try {
   const snapshot = join(root, 'before-serve.db');
   bc.h.db.run('VACUUM INTO ?', snapshot);
   const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: work('default-codex-profile'), HARNESS_HOME: hc2.home,
-    HARNESS_COMPANY: 'headcount2', HARNESS_USER: 'operator', HARNESS_PR_LIFECYCLE: 'off' };
+    HARNESS_COMPANY: 'headcount2', HARNESS_USER: 'operator', HARNESS_PR_LIFECYCLE: 'off', HARNESS_AUTH_DB: authDb };
   const startup = (enabled: boolean, registry = registryPath) => writeFileSync(hc2.configPath, JSON.stringify({
     me: 'operator', companyRegistryPath: registry, ...(enabled ? { companyPilotPath: runtimeDir } : {}),
   }));
@@ -406,7 +410,7 @@ try {
     }
   };
   const serveOnce = async (max: number,
-    exercise: (output: () => string, url: string, stop: () => Promise<void>) => Promise<void>, serveEnv = env) => {
+    exercise: (output: () => string, url: string, stop: () => Promise<void>, read: (path: string) => Promise<Response>) => Promise<void>, serveEnv = env) => {
     const reserve = createServer();
     await new Promise<void>((ready, fail) => reserve.once('error', fail).listen(0, '127.0.0.1', ready));
     const { port } = reserve.address() as AddressInfo;
@@ -435,11 +439,16 @@ try {
       const deadline = Date.now() + 5_000;
       for (;;) {
         const response = await fetch(url + '/api/state', { signal: AbortSignal.timeout(1_000) }).catch(() => undefined);
-        if (response?.ok) { await response.body?.cancel(); break; }
+        if (response?.status === 401) { await response.body?.cancel(); break; }
         if (serve.exitCode !== null || Date.now() > deadline) throw new Error(output);
         await new Promise(r => setTimeout(r, 50));
       }
-      await exercise(() => output, url, stop);
+      // The shutdown fixture only uses the process controls and has its own unbootstrapped store.
+      let cookie: string | undefined;
+      await exercise(() => output, url, stop, async path => {
+        cookie ??= await fixtureSession(url, credentials);
+        return fetch(url + path, { headers: { cookie } });
+      });
     } finally { if (!exit) serve.kill(); await exited; }
   };
   const requestCli = () => spawnSync(process.execPath, [cli, 'pilot-request', runtimeDir],
@@ -449,8 +458,8 @@ try {
   const awaitEvent = (request: string, event: string) => until(() => turnEvents(request, event), () => JSON.stringify(runtimeEvents()));
   const before = children().length;
   startup(false);
-  await serveOnce(1, async (output, url) => {
-    assert.equal((await fetch(url + '/api/company/beautifulcode/state')).status, 200);
+  await serveOnce(1, async (output, _url, _stop, read) => {
+    assert.equal((await read('/api/company/beautifulcode/state')).status, 200);
     assert.match(output(), /company registry source: config.json companyRegistryPath/);
     assert.doesNotMatch(output(), /\[pilot\]/);
     assert.ok(existsSync(stale.path));
@@ -460,7 +469,7 @@ try {
   pass('ordinary Serve mounts BeautifulCode with the pilot default off and leaves its request untouched');
 
   canonicalConfig();
-  await serveOnce(1, async (_output, url) => {
+  await serveOnce(1, async (_output, _url, _stop, read) => {
     assert.equal(turnEvents(stale.request, 'stale').company, 'beautifulcode');
     assert.equal(children().length, before, 'enable and stale consumption do not start a turn or probe');
     hc2h.setHostPaused(hc2by, true);
@@ -494,7 +503,7 @@ try {
     assert.equal(launch[1].model, 'gpt-fixture');
     assert.deepEqual(launch[2].sandboxPolicy.writableRoots, [bcWork]);
     assert.equal(launch[2].pilotMarker, start.request);
-    assert.equal((await fetch(url + '/api/state')).status, 200);
+    assert.equal((await read('/api/state')).status, 200);
     const custody = JSON.parse(readFileSync(join(runtimeDir, 'enrollments', `${start.enrollment}.json`), 'utf8'));
     assert.equal(custody.session, done.session);
     console.log(JSON.stringify({ serve: runtimeBinding, start: custody, result: done, child: launch }));
@@ -534,9 +543,9 @@ try {
   const primary = hc2h.db.insert(`INSERT INTO sessions (staff_id,status,prompt,prompt_convs,account_id,runtime,model,created_at,updated_at)
     VALUES (?,'queued','Primary continuity','[]',?,'codex','gpt-fixture',datetime(),datetime())`,
     hc2h.staff('primary').id, hc2h.accounts().find(a => a.name === 'codex')!.id);
-  const heldOnStartup = async (output: () => string, url: string) => {
+  const heldOnStartup = async (output: () => string, _url: string, _stop: () => Promise<void>, read: (path: string) => Promise<Response>) => {
     assert.match(output(), /\[pilot\].*reserved slots: 1/);
-    assert.equal((await fetch(url + '/api/state')).status, 200);
+    assert.equal((await read('/api/state')).status, 200);
     assert.equal(hc2h.session(primary).status, 'queued', 'the first primary tick honored the retained slot');
     assert.equal(childStarts('headcount2').length, 0);
     console.log(output().split(/\r?\n/).find(line => line.includes('[pilot]')));
@@ -551,11 +560,11 @@ try {
   writeFileSync(occupiedDir, 'not a directory');
   canonicalConfig();
   await serveOnce(1, heldOnStartup);
-  await serveOnce(2, async (output, url) => {
+  await serveOnce(2, async (output, _url, _stop, read) => {
     assert.match(output(), /\[pilot\].*reserved slots: 1/);
     await until(() => hc2h.session(primary).turns === 1, output);
     assert.equal(childStarts('headcount2').length, 1, 'Headcount can still use the remaining slot');
-    assert.equal((await fetch(url + '/api/company/beautifulcode/state')).status, 200);
+    assert.equal((await read('/api/company/beautifulcode/state')).status, 200);
   });
   assert.equal(childStarts('beautifulcode').length, launched);
   pass('failed binding, missing registry, disabled config and unreadable state reserve one slot before the first tick');

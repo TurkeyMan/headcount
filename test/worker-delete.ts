@@ -15,7 +15,7 @@ process.env.CLAUDE_CONFIG_DIR = join(dir, 'claude-default');                // n
 const { Harness } = await import('../src/harness.ts');
 const { callTool } = await import('../src/tools.ts');
 const { recordsFor } = await import('../src/records.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 const { secondaryAllows } = await import('../src/web-companies.ts');
 
 const h = new Harness();

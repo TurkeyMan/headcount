@@ -8,7 +8,7 @@ import {once} from 'node:events';
 import {createAttention,createSingleHomeAttentionAdapter,countLabel} from '../src/web/attention.js';
 import {createAttentionBinding} from '../src/web/attention-binding.js';
 const tempRoot=resolve(tmpdir()),home=mkdtempSync(join(tempRoot,'attention-caller-http-'));process.env.HARNESS_HOME=home;
-const {Harness}=await import('../src/harness.ts');const {startWeb}=await import('../src/web.ts');
+const {Harness}=await import('../src/harness.ts');const {startWeb}=await import('./fixtures/web-authenticated.ts');
 const h=new Harness();let server,binding,posts=0;const counts=[],outcomes=[],timers=new Map();
 const origin={id:'owned-company',name:'Owned HTTP Company',activationEpoch:1};
 try {

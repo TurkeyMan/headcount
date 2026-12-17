@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!--serve-user-->
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Harness</title>
 <style>
@@ -350,12 +351,18 @@ function el(tag, attrs, ...kids) {
 // switching company loads the other company's page. The plain / page (no registered company record) is the legacy app.
 const COMPANY = (m => m ? decodeURIComponent(m[1]) : null)(/^\/c\/([^/]+)\//.exec(globalThis.location?.pathname ?? ''));
 const API = COMPANY ? `/api/company/${encodeURIComponent(COMPANY)}/` : '/api/';
+const SERVE_USER = document.querySelector('meta[name="serve-user"]')?.content;
+const userStorage = key => SERVE_USER ? `serve-user:${SERVE_USER}:${key}` : key;
+const userHeaders = SERVE_USER ? { 'X-Headcount-User': SERVE_USER } : {};
+const signInAgain = () => location.replace('/login?next=' + encodeURIComponent(location.pathname) + location.hash);
 async function api(path, body, signal) {
   if(companyBinding){if(body)throw Error('Scoped projections are read-only');return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).read(path,signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal);}
   const epoch=contextEpoch;
   if(injectedContext===null)throw new Error('Company context unavailable');
   if (body) return sendWrite(API + path, body, path, acceptRoute);
-  const r = await fetch(API + path, {signal:signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal}); const j = await r.json();
+  const r = await fetch(API + path, {headers:userHeaders,signal:signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal}); const j = await r.json();
+  if (r.status === 401 && SERVE_USER) signInAgain();
+  if (r.status === 404 && SERVE_USER && COMPANY && path === 'state') location.replace('/');
   if(epoch!==contextEpoch)throw new Error('Obsolete company read');
   if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
@@ -370,7 +377,7 @@ async function tool(name, args, recoveryRoute, draftOwner) {
 // - Anything else (network error, cut-off or malformed body, server fault, or the page left by switch, Back or Reload)
 //   leaves a genuine unknown bound to its origin company: shown with a Check link to that company, never retried,
 //   completed or released by this page. If even marking it unknown fails, the pending entry still shows as unknown.
-const WRITE_JOURNAL = 'headcount.writes', PAGE_ID = crypto.randomUUID(), STALE_PENDING_MS = 120_000;
+const WRITE_JOURNAL = userStorage('headcount.writes'), PAGE_ID = crypto.randomUUID(), STALE_PENDING_MS = 120_000;
 const inFlightWrites = new Map();
 const journal = {
   /** Throws when storage is unavailable or the stored journal is damaged; never treats either as an empty history. */
@@ -406,11 +413,12 @@ async function sendWrite(url, body, what, accept, recoveryRoute = location.hash,
   };
   try {
     let r, j;
-    try { r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); j = JSON.parse(await r.text()); }
+    try { r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...userHeaders }, body: JSON.stringify(body) }); j = JSON.parse(await r.text()); }
     catch { throw unknown(); }
     const outcome = accept(r, j);
     if (outcome === 'unknown') throw unknown();
     journal.tryWrite(rows => rows.filter(row => row.id !== id));   // if this fails the entry stays and shows as unknown
+    if (r.status === 401 && SERVE_USER) signInAgain();
     if (outcome === 'refused') throw new Error(j.error || r.statusText);
     return j;
   } finally { inFlightWrites.delete(id); settled(); renderUnknownWrites(); }
@@ -1227,7 +1235,7 @@ function parts() { return location.hash.replace(/^#\/?/, '').split('/').map(deco
 /** Browser-local UI memory (drafts, last member tab). Never sent to the server; failures (private mode, quota) are ignored. */
 // COMPANY is captured once for this page. Unattributed old draft bytes remain
 // available only to the genuine legacy page; registered pages never import/delete them.
-const localKey = k => 'harness:' + (COMPANY && k.startsWith('draft:') ? 'company:' + encodeURIComponent(COMPANY) + ':' : '') + k;
+const localKey = k => userStorage('harness:' + (COMPANY && k.startsWith('draft:') ? 'company:' + encodeURIComponent(COMPANY) + ':' : '') + k);
 const local = {
   get: k => { try { return localStorage.getItem(localKey(k)); } catch { return null; } },
   /** Like get, but undefined when storage cannot be read (null: nothing stored). */
@@ -1254,7 +1262,7 @@ function renderSide() {
     shell.update({view:'none',title:'Select company',attentionCount:null,unreadCount:null,unreadAlerts:null});
     return;
   }
-  shell.identity.textContent = '@' + S.me;
+  shell.identity.replaceChildren(SERVE_USER ? el('a', {href:'/account',title:'Account settings and sign out'}, '@' + S.me) : '@' + S.me);
   shell.update({ view: section==='create-role'?'roles':section || 'team', title: {team:'Messages',conversations:'Messages',kb:'Find',decisions:'Attention',settings:'Settings',projects:'Projects',company:'Company configuration','create-role':'Create role'}[section] || section,
     destination: location.hash, attentionCount: injectedContext!==undefined ? attentionCounts.requests : S.decisions.length, unreadCount: injectedContext!==undefined ? null : S.unread, unreadAlerts: injectedContext!==undefined ? attentionCounts.unreadAlerts : S.unread });
   hoststate.replaceChildren(S.host==null?el('div',{class:'muted'},'Host state unavailable.'):S.host === false ? el('div', {class:'offline'}, el('strong',{},'Agents are not running. '),'Messages are recorded; waiting for the host.') : '');
@@ -3765,10 +3773,14 @@ async function viewInbox() {
 
 window.addEventListener('hashchange', route);
 // T-219: the registry lists every company whose database has a verified company record, Headcount first.
-const LAST_COMPANY = 'headcount.company';
+const LAST_COMPANY = userStorage('headcount.company');
 async function startCompanies() {
   let registry = [];
-  try { const r = await fetch('/api/company-registry'); if (r.ok) registry = (await r.json()).companies; } catch {}
+  try {
+    const r = await fetch('/api/company-registry', {headers:userHeaders});
+    if (r.status === 401 && SERVE_USER) { signInAgain(); return false; }
+    if (r.ok) registry = (await r.json()).companies;
+  } catch {}
   if (!registry.length) return true;   // No registered company yet: the legacy single-database app, unchanged.
   companyNames = new Map(registry.map(c => [c.id, c.name]));
   renderUnknownWrites(); // Resolve retained origin labels after the registry read; never settle or replay them.

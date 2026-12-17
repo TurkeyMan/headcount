@@ -13,6 +13,7 @@ process.env.ANTHROPIC_API_KEY = 'secret-sentinel-key';
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
 const { startWeb } = await import('../src/web.ts');
+const { fixtureSession, seedFixtureLogin } = await import('./fixtures/auth-client.ts');
 const { HOST_DEFAULTS, settingsView } = await import('../src/settings.ts');
 const h = new Harness();
 h.definePosition({ slug: 'principal', title: 'Principal', can_manage: true });
@@ -43,11 +44,12 @@ const listen = (hostSettings?: () => ReturnType<typeof host.settings>) => new Pr
 });
 const observed = await listen(() => host.settings());
 const separate = await listen();
+const credentials = await seedFixtureLogin(join(h.context.home, 'auth.db'), [{ company_id: h.context.id, staff_id: h.staff('tester').id }]);
 try {
   // Even a fresh heartbeat does not establish a separate daemon's settings.
   const heartbeat = JSON.stringify({ at: new Date().toISOString(), pid: 123, running: 3, maxConcurrent: 999, secret: 'secret-sentinel-heartbeat' });
   writeFileSync(join(process.env.HARNESS_HOME!, 'host.alive'), heartbeat);
-  const get = async (base: string) => { const r = await fetch(base + '/api/settings'); assert.equal(r.status, 200); return r.json(); };
+  const get = async (base: string) => { const r = await fetch(base + '/api/settings', { headers: { cookie: await fixtureSession(base, credentials) } }); assert.equal(r.status, 200); return r.json(); };
   const live = await get(observed.url), unknown = await get(separate.url);
   const row = (d: any, key: string) => d.rows.find((r: any) => r.key === key);
   assert.equal(row(live, 'maxConcurrent').observed, 7);
@@ -69,11 +71,12 @@ try {
   assert.ok(!JSON.stringify([live, unknown]).includes('secret-sentinel'));
   assert.equal(before(), original, 'GET must not change any persisted table, including events');
   assert.equal(readFileSync(join(process.env.HARNESS_HOME!, 'host.alive'), 'utf8'), heartbeat);
-  const rejected = await fetch(observed.url + '/api/settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"maxConcurrent":99}' });
+  const rejected = await fetch(observed.url + '/api/settings', { method: 'POST',
+    headers: { 'content-type': 'application/json', origin: observed.url, cookie: await fixtureSession(observed.url, credentials) }, body: '{"maxConcurrent":99}' });
   assert.equal(rejected.status, 404);
   assert.equal(before(), original);
   console.log('ok - HTTP observed/unknown separation, heartbeat ignored, no secrets, no DB/file writes, no mutation route');
-  const html = await (await fetch(separate.url + '/')).text();
+  const html = await (await fetch(separate.url + '/', { headers: { cookie: await fixtureSession(separate.url, credentials) } })).text();
   const view = html.slice(html.indexOf('async function viewSettings('), html.indexOf('// ── transcript pane'));
   new Script(view);
   assert.match(html, /viewSettings\(epoch, sequence\)/);

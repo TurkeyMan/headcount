@@ -136,6 +136,8 @@ const HELP = `harness — agent cooperation harness
   init --company-name "Company" [--me handle] [--name "Your Name"]  create the database with a company record and a starter org
   company-register --name "Company" --owner handle  register the existing owning DB; never rename runtime ID
   company-check                            read-only existing DB company identity check
+  auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]
+                                             create the first Serve admin (password from standard input)
   serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional extra company databases in the selector
   restart [--dry-run]                       gracefully restart the running host (manager only)
   pilot-request <pilot-directory>            submit the enrolled request to an enabled Serve
@@ -164,6 +166,43 @@ async function main() {
   switch (cmd) {
     case 'help': case '--help': case '-h': console.log(HELP); break;
     case 'init': init(); break;
+    case 'auth-bootstrap': {
+      const { readBootstrapPassword } = await import('./auth-bootstrap.ts');
+      const { ServeAuth, serveAuthPath } = await import('./serve-auth.ts');
+      const { activeHuman } = await import('./web-auth.ts');
+      const { openStartupWebCompanies } = await import('./web-companies.ts');
+      const username = flag('username'), email = flag('email'), name = flag('name'), requested: string[] = [];
+      const authDb = flag('auth-db'), registry = flag('companies');
+      while (argv.includes('--grant')) {
+        const value = flag('grant');
+        if (!value) throw new HarnessError('Use --grant <company>:<handle>.');
+        requested.push(value);
+      }
+      if (!username || argv.length !== 1) throw new HarnessError('Usage: harness auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]');
+      const operator = h.staff(me()).handle;
+      const companies = openStartupWebCompanies(h, operator, registry);
+      try {
+        const primary = companies.list.find(c => c.primary) ?? { id: h.context.id, name: 'Headcount', primary: true, operator, h };
+        const person = activeHuman(primary, operator);
+        const grants = new Map(person ? [[primary.id, person.id]] : []);
+        for (const value of requested) {
+          const [companyId, handle, extra] = value.split(':');
+          const company = companyId === primary.id ? primary : companies.get(companyId);
+          const local = company && handle && !extra ? activeHuman(company, handle) : null;
+          if (!local) throw new HarnessError('Each grant must name a mounted company and an active local human.');
+          grants.set(companyId, local.id);
+        }
+        const auth = new ServeAuth(serveAuthPath(h.context.home, authDb));
+        try {
+          if (auth.hasUsers()) throw new HarnessError('The first Serve user already exists.');
+          const password = await readBootstrapPassword();
+          await auth.createUser({ username, email, display_name: name ?? person?.name ?? username, password },
+            [...grants].map(([company_id, staff_id]) => ({ company_id, staff_id })));
+          console.log('Serve administrator created. Sign in at /login.');
+        } finally { auth.close(); }
+      } finally { companies.close(); }
+      break;
+    }
     case 'restart': call('host_restart', { dry_run: rest.includes('--dry-run') }); break;
     case 'daemon': case 'serve': case 'web': {
       const { isProviderHome } = await import('./provider-entry.ts');
@@ -172,6 +211,7 @@ async function main() {
       // This is not T-218's ownership registration (the company table), which serve does not require.
       if (cmd !== 'web' && !h.startupGuidance()) throw new HarnessError('Incomplete setup: this database has no startup guidance record, so sessions would start without guidance. Run `harness startup_guidance_set company=\'{"name":"<company>","text":""}\'` as a manager, or `harness init --company-name <name>` for a new database.');
       const companyConfig = flag('companies');
+      const authDb = cmd === 'daemon' ? undefined : flag('auth-db');
       if (companyConfig && cmd === 'daemon') throw new HarnessError('Company databases need a web listener');
       const startupConfig = cmd === 'daemon' ? undefined : (await import('./startup-config.ts')).readStartupConfig(CONFIG);
       // T-219: Headcount (this database) plus any registered company databases, each verified against its own company record.
@@ -331,7 +371,7 @@ async function main() {
         const portFlag = flag('port');
         const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
         prStatuses = openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
-        try { web = startWeb(h, { me: who, port, companies, prStatuses, forgeService, onListening: () => {
+        try { web = startWeb(h, { me: who, port, companies, prStatuses, forgeService, authDb, onListening: () => {
           if (!stopping) { landings?.markServeReady(); pilot?.start(); }
         },
           portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',
@@ -341,7 +381,7 @@ async function main() {
             return snapshot;
           } : undefined }); }
         catch (error) { prStatuses?.dispose(); companies?.close(); throw error; }
-        console.log(`[web] ${web.url} (acting as @${who}, loopback only)`);
+        console.log(`[web] ${web.url} (login required, loopback only; configured operator @${who})`);
       }
       await new Promise(() => {});
       break;

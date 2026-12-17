@@ -15,7 +15,7 @@ class Node {
   get textContent() { return this.valueText+this.children.map(n=>n.textContent).join(''); }
 }
 const requests=[],timers=[];
-const doc={createElement:t=>new Node(t),createTextNode:t=>new Node('#text',t),createDocumentFragment:()=>new Node()};
+const doc={createElement:t=>new Node(t),createTextNode:t=>new Node('#text',t),querySelector:()=>null, createDocumentFragment:()=>new Node()};
 globalThis.document=doc;   // the real markdown renderer builds nodes on the global document
 const context=vm.createContext({renderMarkdown,linkPrRefs,contextReadAbort:new AbortController(),document:doc,
  api:path=>new Promise(resolve=>requests.push({path,resolve})),location:{hash:'#/conversations/C-1'},S:{me:'tester'},when:()=>'',

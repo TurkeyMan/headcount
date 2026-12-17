@@ -1215,7 +1215,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
 
 // T-58: state reflects the current session, independent of defaults edited for the next one.
 {
-  const { startWeb } = await import('../src/web.ts');
+  const { startWeb } = await import('./fixtures/web-authenticated.ts');
   h.hire({ handle: 'model-check', kind: 'agent' });
   h.setStaff('model-check', { model: 'claude-sonnet-5-5' });
   const staffId = h.staff('model-check').id;
@@ -1440,7 +1440,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
 
 // ── T-78: observed cache reuse of the last completed turn, history only ──
 {
-  const { cacheView, resumability } = await import('../src/web.ts');
+  const { cacheView, resumability } = await import('./fixtures/web-authenticated.ts');
   const row = (o: object) => ({ at: '2026-12-12T06:00:00.000Z', runtime: 'claude', model: 'm', tokens_in: 100, tokens_out: 50, cache_read: 800, cache_write: 100, ...o });
   assert.equal(cacheView(undefined), null, 'no completed turn: nothing to show');
   const claude = cacheView(row({}))!;

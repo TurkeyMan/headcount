@@ -6,7 +6,12 @@ const start=html.indexOf('const localKey ='),end=html.indexOf('/** Text retains'
 assert.ok(start>0&&end>start);
 const bytes=new Map<string,string>([['harness:draft:conv:C-1','Unattributed legacy'],['harness:draft:dm:peer','Old DM']]);
 const storage={getItem:(key:string)=>bytes.get(key)??null,setItem:(key:string,value:string)=>bytes.set(key,value),removeItem:(key:string)=>bytes.delete(key)};
-function page(company:string|null){const scope:any={COMPANY:company,localStorage:storage};runInNewContext(html.slice(start,end)+';globalThis.memory=local;',scope);return scope.memory;}
+const userStorage = html.slice(html.indexOf('const userStorage ='), html.indexOf('const userHeaders ='));
+function page(company: string | null, user?: string) {
+  const scope: any = { COMPANY: company, SERVE_USER: user, localStorage: storage };
+  runInNewContext(userStorage + html.slice(start,end) + ';globalThis.memory=local;', scope);
+  return scope.memory;
+}
 const alpha=page('alpha'),beta=page('beta'),legacy=page(null);
 for(const key of ['draft:conv:C-1','draft:dm:peer']){
  assert.equal(alpha.get(key),null);assert.equal(beta.get(key),null);
@@ -19,6 +24,12 @@ assert.equal(legacy.get('draft:conv:C-1'),'Unattributed legacy');assert.equal(le
 assert.equal(bytes.get('harness:draft:conv:C-1'),'Unattributed legacy');
 alpha.set('draft:conv:C-1','Shared sidechat');assert.equal(alpha.get('draft:conv:C-1'),'Shared sidechat');assert.equal(alpha.get('draft:dm:peer'),null);
 alpha.set('member-tab','context');assert.equal(beta.get('member-tab'),'context');
+const signedIn = page('alpha', '11'), otherUser = page('alpha', '12');
+assert.equal(signedIn.get('draft:conv:C-1'), null, 'legacy drafts do not belong to a signed-in user');
+signedIn.set('draft:conv:C-1', 'Private text');
+assert.equal(page('alpha', '11').get('draft:conv:C-1'), 'Private text');
+assert.equal(otherUser.get('draft:conv:C-1'), null);
+assert.equal(page('beta', '11').get('draft:conv:C-1'), null);
 const special=page('alpha:other');special.set('draft:conv:C-1','Distinct ID');assert.equal(alpha.get('draft:conv:C-1'),'Shared sidechat');
 // Exercise the actual async send snapshot: another page is visible and a later
 // edit-away-and-back has the same text but a newer revision, so it must survive.

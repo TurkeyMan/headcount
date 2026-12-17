@@ -8,7 +8,7 @@ const dir = mkdtempSync(join(tmpdir(), 'harness-burn-'));
 process.env.HARNESS_HOME = dir;
 const { Harness } = await import('../src/harness.ts');
 const { burnOf, MAX_BUCKETS } = await import('../src/burn.ts');
-const { startWeb } = await import('../src/web.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 const h = new Harness();
 const NOW = new Date(Date.UTC(2026, 11, 15, 12, 0, 0));
 const ago = (s: number) => new Date(NOW.getTime() - s * 1000).toISOString();
