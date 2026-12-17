@@ -1,6 +1,7 @@
 // Worker choices are observations, not estimates of dollars or independent credit pools.
 import type { Account } from './harness.ts';
 import { modelFits, noRuntimeReason } from './providers.ts';
+import { agyBucket, agyModelBucket } from './agy-accounts.ts';
 
 export const WORKER_USAGE_MAX_AGE_MS = 15 * 60_000;
 export const WEEK_MS = 7 * 86400_000;
@@ -9,7 +10,7 @@ export const WEEKLY_TARGET_FINAL_HOURS = 24;
 type Reading = { account: Account; model: string | null; order: number; compatibility: 'reported' | 'unknown';
   quota: 'known' | 'unknown'; note: string; used_pct: number | null; resets_at: string | null;
   checked_at: string | null; active: number; pace: number | null; score: number | null;
-  weekly: { key: string; used_pct: number; resets_at: string; elapsed: number; pace: number; target: number; bias: number; score: number }[] };
+  weekly: { key: string; used_pct: number; resets_at: string | null; elapsed: number; pace: number; target: number; bias: number; score: number }[] };
 export const SAME_RESET_MS = 60_000;
 // Windows the provider reports without a duration: Claude model buckets and extra usage.
 const undated = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && (key.startsWith('claude:model:') || key === 'claude:extra_usage');
@@ -76,14 +77,18 @@ export function selectWorker(models: (string | { account_id: number; model: stri
   const noRuntime = new Set<number>();
   for (const account of accounts) for (const [order, entry] of models.entries()) {
     if (typeof entry !== 'string' && entry.account_id !== account.id) continue;
-    const model = typeof entry === 'string' ? entry : entry.model;
+    const u = object(account.usage_json), windows: any[] = Array.isArray(u.windows) ? u.windows : [];
+    const agy = account.provider === 'gemini' && account.kind !== 'api_key_env';
+    const model = typeof entry === 'string' ? entry : entry.model
+      ?? (agy ? account.default_model ?? u.default_model ?? u.models?.find((m: any) => m.default)?.id ?? u.models?.[0]?.id ?? null : null);
     // An account no runtime can run (a Gemini API key: catalogue and usage only) is never a candidate. Said once per account.
     const why = noRuntimeReason(account);
     if (why) { if (!noRuntime.has(account.id)) excluded.push({ account: account.name, model: null, reason: why }); noRuntime.add(account.id); continue; }
-    const u = object(account.usage_json), windows: any[] = Array.isArray(u.windows) ? u.windows : [];
     // A Gemini (agy) account is keyed on its exact catalogue, which can include other vendors' IDs.
     const catalogue = account.provider === 'gemini' && u.ok === true && Array.isArray(u.models) ? u.models.map((m: any) => m?.id) : null;
-    if (model !== null && !modelFits(account.provider, model, catalogue)) continue;
+    if (model !== null && (agy ? agyModelBucket(model, u) !== agyBucket(account) || !!catalogue && !catalogue.includes(model)
+      : !modelFits(account.provider, model, catalogue))) continue;
+    if (model === null && account.parent_account_id) continue;
     // A model named without an account reaches agy only if it is a Gemini model: a role asking for a Claude or GPT
     // model by name means that vendor's own runtime. An explicit account+model pair uses the whole catalogue.
     if (typeof entry === 'string' && account.provider === 'gemini' && !modelFits('gemini', entry)) continue;
@@ -150,6 +155,11 @@ export function selectWorker(models: (string | { account_id: number; model: stri
     if (!applicable.length) { known = false; note = 'applicable weekly quota is unreported'; }
     const observations: Reading['weekly'] = [];
     for (const w of applicable) {
+      // agy supplies no reset time for an untouched bucket. There is no cycle to pace or end-of-week bias to apply yet.
+      if (account.provider === 'gemini' && w.used_pct === 0 && w.resets_at === null) {
+        observations.push({ key: w.key, used_pct: 0, resets_at: null, elapsed: 0, pace: 0, target: 0.8, bias: 0, score: 0 });
+        continue;
+      }
       const reset = Date.parse(w.resets_at), start = reset - WEEK_MS;
       // A fresh pre-reset sample cannot establish usage in a newly inferred cycle.
       if (!Number.isFinite(reset) || reset <= at || reset > at + WEEK_MS || checked < start || checked >= reset) {
@@ -163,7 +173,7 @@ export function selectWorker(models: (string | { account_id: number; model: stri
     }
     candidates.push({ account, model, order, compatibility: reported && model !== null ? 'reported' : 'unknown', quota: known ? 'known' : 'unknown', note,
       used_pct: known ? Math.max(...observations.map(w => w.used_pct)) : null,
-      resets_at: known ? observations.map(w => w.resets_at).sort()[0] : null,
+      resets_at: known ? observations.flatMap(w => w.resets_at ? [w.resets_at] : []).sort()[0] ?? null : null,
       checked_at: Number.isFinite(checked) ? new Date(checked).toISOString() : null,
       active: active.get(account.id) ?? 0, pace: known ? Math.max(...observations.map(w => w.pace)) : null,
       score: known ? Math.max(...observations.map(w => w.score)) : null, weekly: known ? observations : [] });
@@ -179,7 +189,7 @@ export function selectWorker(models: (string | { account_id: number; model: stri
   const considered = pool.map(c => ({ account: c.account.name, model: c.model, quota: c.quota, pace: c.pace, score: c.score, note: c.note }));
   const reason = !choice ? 'No eligible account/model pair' : choice.quota === 'known'
     ? `Weekly cycle pace ${choice.pace!.toFixed(4)}. Adjusted score ${choice.score!.toFixed(4)} (lower is preferred). ${choice.weekly.map(w =>
-      `${w.key}: ${w.used_pct}% used / ${(w.elapsed * 100).toFixed(2)}% cycle elapsed, target ${(w.target * 100).toFixed(1)}%, bias ${w.bias >= 0 ? '+' : ''}${w.bias.toFixed(4)}, reset ${w.resets_at}`).join('; ')}. Uses the highest adjusted window score. One-hour elapsed floor. Earlier weekly reset, live sessions and stable order break ties. Percentages are not comparable absolute credits`
+      w.resets_at === null ? `${w.key}: 0% used, reset unreported` : `${w.key}: ${w.used_pct}% used / ${(w.elapsed * 100).toFixed(2)}% cycle elapsed, target ${(w.target * 100).toFixed(1)}%, bias ${w.bias >= 0 ? '+' : ''}${w.bias.toFixed(4)}, reset ${w.resets_at}`).join('; ')}. Uses the highest adjusted window score. One-hour elapsed floor. Earlier weekly reset, live sessions and stable order break ties. Percentages are not comparable absolute credits`
     : `Usage unknown: ${choice.note}; deterministic fallback by live sessions and stable order`;
   return { choice, reason, excluded, considered };
 }

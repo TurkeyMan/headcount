@@ -1,6 +1,7 @@
 import type { AccountUsage } from './accounts.ts';
 import type { Harness } from './harness.ts';
 import { isRunnable } from './providers.ts';
+import { agyBucket, agyModelBucket, signInKey } from './agy-accounts.ts';
 
 /** An Antigravity sign-in: one agy session per conversation, whose model and effort are settings of that session. */
 export const isAgySignIn = (a: { provider: string; kind: string }) => a.provider === 'gemini' && a.kind !== 'api_key_env';
@@ -49,11 +50,17 @@ export function modelOptions(h: Harness, at = Date.now()) {
   }
   const recentPairs = usage.flatMap(({ account_id, model, runtime }) => {
     if (account_id == null) return [];
-    const account = accountsById.get(account_id);
+    let account = accountsById.get(account_id);
+    if (account && isAgySignIn(account) && agyBucket(account) !== agyModelBucket(model, h.accountView(account).usage ?? undefined)) {
+      const primaryId = account.parent_account_id ?? account.id;
+      account = accounts.find(a => (a.parent_account_id ?? a.id) === primaryId && models.get(`${runtime}:${model}`)?.accounts.includes(a.name));
+    }
     return account?.provider === runtime && models.get(`${runtime}:${model}`)?.accounts.includes(account.name)
-      ? [{ account_id, model }] : [];
+      ? [{ account_id: account.id, model }] : [];
   });
   // Accounts where a model or effort change keeps the session: the change dialog offers no swap or handover choice there.
-  const agyAccounts = accounts.filter(isAgySignIn).map(a => a.name);
-  return { since, recentPairs, agy_accounts: agyAccounts, models: [...models.values()].sort((a, b) => b.uses - a.uses || a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)) };
+  const agy = accounts.filter(isAgySignIn);
+  const agySessions = Object.fromEntries(agy.map(a => [a.name, agy.filter(b => signInKey(a) === signInKey(b)).map(b => b.name)]));
+  return { since, recentPairs, agy_accounts: agy.map(a => a.name), agy_same_sign_in: agySessions,
+    models: [...models.values()].sort((a, b) => b.uses - a.uses || a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)) };
 }

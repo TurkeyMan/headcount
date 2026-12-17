@@ -11,6 +11,7 @@ import type { CostGroup } from './codex-cost.ts';
 import { checkPlan, resolvePlan } from './agy-quota.ts';
 import type { AccountUsage } from './accounts.ts';
 import { isAgySignIn, markAgyAliases } from './model-options.ts';
+import { addAgyCompanion, agyBucket, agyModelBucket, signInKey } from './agy-accounts.ts';
 import { freshReading, selectWorker } from './worker-selection.ts';
 type Selection = ReturnType<typeof selectWorker> & { explicit?: true };
 import { isRunnable, isRuntime, modelFits, noRuntimeReason, PROVIDERS, PROVIDER_LABEL, providerByName } from './providers.ts';
@@ -50,9 +51,9 @@ export const EXHAUSTION_MIGRATIONS: readonly ExhaustionMigration[] = ['off', 'sw
 export const MIGRATION_NOT_APPLIED = 'Not applied: this company runs turns through a coordinated provider, which keeps its own account handling.';
 /** What migrateExhausted did with a queued session on an exhausted account. */
 export type MigrationOutcome = { outcome: 'swap' | 'handover'; to: string; session: number } | { outcome: 'wait'; reason: string } | { outcome: 'skip' };
-type WorkerModelPair = { account_id: number; account: string; model: string; effort?: string | null };
+export type WorkerModelPair = { account_id: number; account: string; model: string; effort?: string | null };
 type RoleWorkdir = { id: number; path: string };
-export type Account = { id: number; name: string; provider: Provider; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null; disabled_at?: string | null; disabled_reason?: string | null; plan?: string | null; plan_usd_month?: number | null };
+export type Account = { id: number; name: string; provider: Provider; kind: 'default' | 'config_dir' | 'api_key_env'; value: string; note: string; usage_json: string | null; usage_at: string | null; default_model?: string | null; disabled_at?: string | null; disabled_reason?: string | null; plan?: string | null; plan_usd_month?: number | null; parent_account_id?: number | null };
 /** An undelivered notice as the host sees it (peekNotices / takeNotices). */
 export type PendingNotice = { id: number; urgent: number; body: string; created_at: string; type: string; entity_type: string; entity_id: number; actor_id: number | null };
 export type Request = { id: number; asker_id: number; to_id: number; session_id: number | null; ticket_id: number | null; working_on: string; refs: string; why_yours: string; conversation_id: number | null; situation: string; question: string; options: string; kind: 'decision' | 'assistance'; status: 'open' | 'answered' | 'withdrawn'; answer: string | null; answered_by: number | null; created_at: string; answered_at: string | null };
@@ -226,6 +227,7 @@ export class Harness {
     this.db = db;
     this.ciActivated = ciActivated;
     this.ensureDefaultAccounts();
+    this.backfillAgyCompanions();
   }
 
   /** Gated: an activated instance and a project with the gate on. Connection health does not matter, so a lost
@@ -495,7 +497,8 @@ export class Harness {
     const usage = this.accountView(account).usage;
     const models = usage?.models ?? [];
     return models.find(model => model.id === usage?.default_model)?.id
-      || models.find(model => model.default)?.id || null;
+      || models.find(model => model.default)?.id
+      || (isAgySignIn(account) ? models.find(model => !model.alias_of)?.id : undefined) || null;
   }
 
   private validateWorkerModelPairs(input: Omit<WorkerModelPair, 'account'>[], previous: WorkerModelPair[]): WorkerModelPair[] {
@@ -533,10 +536,33 @@ export class Harness {
 
   account(ref: string | number): Account {
     const l = typeof ref === 'number' ? this.db.get<Account>('SELECT * FROM accounts WHERE id=?', ref) : this.db.get<Account>('SELECT * FROM accounts WHERE name=?', ref);
-    return l ?? fail(`No such account: ${ref}. See account_list.`);
+    if (!l) return fail(`No such account: ${ref}. See account_list.`);
+    return this.accountWithPrimary(l);
   }
 
-  accounts(): Account[] { return this.db.all<Account>('SELECT * FROM accounts ORDER BY name'); }
+  accounts(): Account[] { return this.db.all<Account>('SELECT * FROM accounts ORDER BY name').map(a => this.accountWithPrimary(a)); }
+
+  private accountWithPrimary(a: Account): Account {
+    if (!a.parent_account_id) return a;
+    const primary = this.db.get<Account>('SELECT * FROM accounts WHERE id=?', a.parent_account_id)!;
+    return { ...a, kind: primary.kind, value: primary.value, plan: primary.plan, plan_usd_month: primary.plan_usd_month,
+      disabled_at: a.disabled_at ?? primary.disabled_at, disabled_reason: a.disabled_at ? a.disabled_reason : primary.disabled_reason };
+  }
+
+  private backfillAgyCompanions() {
+    this.db.tx(() => {
+      const missing = this.db.all<Account>(`SELECT * FROM accounts a WHERE provider='gemini' AND kind IN ('default','config_dir')
+        AND parent_account_id IS NULL AND NOT EXISTS (SELECT 1 FROM accounts child WHERE child.parent_account_id=a.id) ORDER BY id`);
+      for (const primary of missing) {
+        const base = primary.name + '-3p';
+        let name = base, suffix = 2;
+        while (this.db.get('SELECT 1 FROM accounts WHERE name=?', name)) name = `${base}-${suffix++}`;
+        addAgyCompanion(this.db, primary, name, true);
+        if (name !== base) this.emit({ type: 'account.companion_name', entity: ['account', primary.id],
+          summary: `Registered ${name} for ${primary.name} because ${base} is already in use.` });
+      }
+    });
+  }
 
   /**
    * An account named as an explicit choice (a person's, a role's, a session target). A disabled account is refused, never
@@ -566,7 +592,20 @@ export class Harness {
    */
   setAccountDisabled(by: number | undefined, ref: string | number, disabled: boolean, reason = ''): { account: Account; live_sessions: string[] } {
     return this.db.tx(() => {
-      const a = this.account(ref), refs = this.accountReferences(a.id);
+      const resolved = this.account(ref);
+      const a = this.db.get<Account>('SELECT * FROM accounts WHERE id=?', resolved.id)!;
+      if (!disabled && a.parent_account_id) {
+        const primary = this.account(a.parent_account_id);
+        if (primary.disabled_at) fail(`Enable ${primary.name} before enabling ${a.name}.`);
+      }
+      const refs = this.accountReferences(a.id);
+      const child = this.db.get<Account>('SELECT * FROM accounts WHERE parent_account_id=? AND disabled_at IS NULL', a.id);
+      if (child) {
+        const childRefs = this.accountReferences(child.id);
+        refs.staff.push(...childRefs.staff);
+        refs.positions.push(...childRefs.positions);
+        refs.sessions.push(...childRefs.sessions);
+      }
       if (disabled === !!a.disabled_at) {
         if (disabled && reason.trim() && reason.trim() !== a.disabled_reason) this.db.run('UPDATE accounts SET disabled_reason=? WHERE id=?', reason.trim(), a.id);
         return { account: this.account(a.id), live_sessions: disabled ? refs.sessions : [] };
@@ -590,7 +629,13 @@ export class Harness {
    * never a secret. A config_dir account with no directory gets one under the data directory, to be signed in to once by a person.
    */
   defineAccount(p: { name: string; kind?: Account['kind']; value?: string; note?: string; provider?: string; default_model?: string; plan?: string; plan_usd_month?: number | null }): Account {
-    const name = slugify(p.name), existing = this.db.get<Account>('SELECT * FROM accounts WHERE name=?', name);
+    return this.db.tx(() => this.writeAccount(p));
+  }
+
+  private writeAccount(p: Parameters<Harness['defineAccount']>[0]): Account {
+    const existing = this.accountForDefinition(p.name), name = existing?.name ?? slugify(p.name);
+    if (existing?.parent_account_id && [p.kind, p.value, p.provider, p.plan, p.plan_usd_month].some(v => v !== undefined))
+      fail(`Configure the Antigravity sign-in and Google plan on ${this.account(existing.parent_account_id).name}.`);
     const provider = (p.provider ?? existing?.provider ?? 'claude') as Provider;
     if (!PROVIDERS.includes(provider)) fail('provider is "claude", "codex" or "gemini"');
     const kind = p.kind ?? existing?.kind ?? (provider === 'gemini' ? 'api_key_env' : 'default');
@@ -613,7 +658,11 @@ export class Harness {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) fail(`For api_key_env, give the NAME of an environment variable (e.g. ${provider === 'gemini' ? 'GEMINI_API_KEY_TEAM_B' : 'ANTHROPIC_API_KEY_TEAM_B'}), not the key itself. Keys are never stored in the harness.`);
     }
     const defaultModel = p.default_model === undefined ? existing?.default_model ?? null : p.default_model.trim() || null;
-    if (defaultModel && (defaultModel.length > 200 || !modelFits(provider, defaultModel))) {
+    const agy = isAgySignIn({ provider, kind });
+    const bucket = agyBucket(existing ?? {});
+    if (defaultModel && (defaultModel.length > 200 || (agy
+      ? agyModelBucket(defaultModel, existing ? this.accountView(this.account(existing.id)).usage ?? undefined : undefined) !== bucket
+      : !modelFits(provider, defaultModel)))) {
       fail('Default model must belong to the selected runtime');
     }
     if (defaultModel && !isRunnable({ provider, kind })) fail('Gemini API-key accounts have no default model: no agent session runs on them.');
@@ -624,23 +673,33 @@ export class Harness {
       const checked = checkPlan(p.plan ?? existing?.plan ?? '', p.plan_usd_month === undefined ? existing?.plan_usd_month : p.plan_usd_month);
       plan = typeof checked === 'string' ? fail(checked) : checked;
     }
+    if (!existing && agy && this.db.get('SELECT 1 FROM accounts WHERE name=?', name + '-3p'))
+      fail(`Account ${name}-3p is already in use. Choose a different Antigravity account name.`);
     if (kind === 'config_dir') mkdirSync(value, { recursive: true });
+    if (existing && agy && existing.value !== value)
+      this.db.run('UPDATE accounts SET kind=?, value=?, usage_json=NULL, usage_at=NULL WHERE parent_account_id=?', kind, value, existing.id);
     if (existing) this.db.run('UPDATE accounts SET kind=?, value=?, note=?, provider=?, default_model=?, plan=?, plan_usd_month=?, usage_json=CASE WHEN kind=? AND value=? AND provider=? THEN usage_json ELSE NULL END WHERE id=?',
       kind, value, p.note ?? existing.note, provider, defaultModel, plan.plan, plan.usd_month, kind, value, provider, existing.id);
     else {
       this.db.insertAccount(name, provider, kind, value, p.note ?? '', now(), defaultModel);
       if (plan.plan) this.db.run('UPDATE accounts SET plan=?, plan_usd_month=? WHERE name=?', plan.plan, plan.usd_month, name);
+      if (agy) addAgyCompanion(this.db, this.account(name), name + '-3p');
     }
     return this.account(name);
+  }
+
+  private accountForDefinition(name: string): Account | undefined {
+    return this.db.get<Account>('SELECT * FROM accounts WHERE name=?', name.trim().toLowerCase())
+      ?? this.db.get<Account>('SELECT * FROM accounts WHERE name=?', slugify(name));
   }
 
   /** account_define: register/update an account and, when asked, disable or re-enable it, in one transaction. */
   manageAccount(by: number, p: Parameters<Harness['defineAccount']>[0] & { disabled?: boolean; disabled_reason?: string }): { account: Account; live_sessions: string[] } {
     return this.db.tx(() => {
       const { disabled, disabled_reason, ...fields } = p;
-      const existing = this.db.get<Account>('SELECT * FROM accounts WHERE name=?', slugify(p.name));
+      const existing = this.accountForDefinition(p.name);
       const changesFields = Object.entries(fields).some(([k, v]) => k !== 'name' && v !== undefined);
-      const account = existing && !changesFields ? existing : this.defineAccount(fields);
+      const account = existing && !changesFields ? this.account(existing.id) : this.defineAccount(fields);
       if (disabled === undefined && disabled_reason === undefined) return { account, live_sessions: [] };
       return this.setAccountDisabled(by, account.id, disabled ?? !!account.disabled_at, disabled_reason ?? '');
     });
@@ -693,9 +752,10 @@ export class Harness {
     return this.db.tx(() => {
       if (this.db.get(`SELECT 1 FROM accounts WHERE provider='gemini' AND kind='default'`)) return null;
       // An existing account may already use the name (such as a Gemini API key): it is left alone and this one takes the next free name.
-      const name = ['gemini', 'agy', 'gemini-agy'].find(n => !this.db.get('SELECT 1 FROM accounts WHERE name=?', n))
-        ?? `gemini-agy-${Math.max(0, ...this.db.all<{ id: number }>('SELECT id FROM accounts').map(r => r.id)) + 1}`;
-      this.db.insertAccount(name, 'gemini', 'default', '', "This machine's own Antigravity CLI (agy) sign-in", now());
+      const free = (name: string) => !this.db.get('SELECT 1 FROM accounts WHERE name IN (?,?)', name, name + '-3p');
+      let name = ['gemini', 'agy', 'gemini-agy'].find(free), suffix = 2;
+      while (!name) { const candidate = `gemini-agy-${suffix++}`; if (free(candidate)) name = candidate; }
+      this.defineAccount({ name, provider: 'gemini', kind: 'default', note: "This machine's own Antigravity CLI (agy) sign-in" });
       return name;
     });
   }
@@ -743,6 +803,7 @@ export class Harness {
     const noRuntime = noRuntimeReason(a);
     return {
       id: a.id, name: a.name, provider: a.provider, kind: a.kind, value: a.value, note: a.note, default_model: a.default_model ?? null,
+      ...(isAgySignIn(a) ? { quota_bucket: agyBucket(a), parent_account: a.parent_account_id ? this.account(a.parent_account_id).name : null } : {}),
       runnable: !noRuntime, ...(noRuntime ? { no_runtime_reason: noRuntime } : {}),
       disabled: !!a.disabled_at, disabled_at: a.disabled_at ?? null, disabled_reason: a.disabled_reason ?? null,
       sign_in: a.provider === 'gemini' && a.kind !== 'api_key_env'
@@ -760,18 +821,24 @@ export class Harness {
   }
 
   deleteAccount(name: string) {
-    const l = this.account(name);
     this.db.tx(() => {
-      // T-57: retain snapshot history without attaching it to a subsequently reused account id.
-      this.db.run('UPDATE usage_samples SET account_id=NULL WHERE account_id=?', l.id);
-      this.db.run('UPDATE usage_resets SET account_id=NULL WHERE account_id=?', l.id);
-      for (const role of this.db.all<Position>('SELECT * FROM positions WHERE account_id=?', l.id)) {
-        const { pairs } = this.roleModelChoices(role);
-        this.db.run('UPDATE positions SET account_id=NULL, model=NULL, worker_model_pairs=? WHERE id=?', JSON.stringify(pairs), role.id);
-      }
-      this.db.run('UPDATE staff SET account_id=NULL WHERE account_id=?', l.id);
-      this.db.run('DELETE FROM accounts WHERE id=?', l.id);
+      const primary = this.account(name);
+      if (primary.parent_account_id) fail(`Remove ${this.account(primary.parent_account_id).name} to remove both Antigravity quota accounts.`);
+      const child = this.db.get<Account>('SELECT * FROM accounts WHERE parent_account_id=?', primary.id);
+      for (const account of child ? [child, primary] : [primary]) this.archiveAndDeleteAccount(account);
     });
+  }
+
+  private archiveAndDeleteAccount(l: Account) {
+    // Retain snapshot history without attaching it to a subsequently recreated account.
+    this.db.run('UPDATE usage_samples SET account_id=NULL WHERE account_id=?', l.id);
+    this.db.run('UPDATE usage_resets SET account_id=NULL WHERE account_id=?', l.id);
+    for (const role of this.db.all<Position>('SELECT * FROM positions WHERE account_id=?', l.id)) {
+      const { pairs } = this.roleModelChoices(role);
+      this.db.run('UPDATE positions SET account_id=NULL, model=NULL, worker_model_pairs=? WHERE id=?', JSON.stringify(pairs), role.id);
+    }
+    this.db.run('UPDATE staff SET account_id=NULL WHERE account_id=?', l.id);
+    this.db.run('DELETE FROM accounts WHERE id=?', l.id);
   }
 
   /** Per-person overrides of the position's model and account, plus name/persona. Empty string clears an override. */
@@ -816,6 +883,8 @@ export class Harness {
    */
   offers(account: Account, model: string): boolean {
     const u = this.accountView(account).usage;
+    if (isAgySignIn(account) && agyModelBucket(model, u ?? undefined) !== agyBucket(account)) return false;
+    if (isAgySignIn(account) && !u?.ok) return true;
     return modelFits(account.provider, model, account.provider === 'gemini' && u?.ok ? (u.models ?? []).map(m => m.id) : null);
   }
 
@@ -825,7 +894,8 @@ export class Harness {
     const accountId = s.account_id ?? pos?.account_id ?? null;
     const account = accountId ? this.account(accountId) : null, provider = this.runtimeOf(account ?? this.defaultAccount());
     // the account decides the runtime; a model inherited from elsewhere that belongs to the other provider is dropped
-    const model = [s.model, pos?.model].find(m => m && (account ? this.offers(account, m) : modelFits(provider, m))) ?? null;
+    const model = [s.model, pos?.model].find(m => m && (account ? this.offers(account, m) : modelFits(provider, m)))
+      ?? (account && isAgySignIn(account) ? this.roleAccountDefault(account) : null);
     return { model, account, provider };
   }
 
@@ -840,7 +910,8 @@ export class Harness {
     const fitsHere = (m: string) => account ? this.offers(account, m) : modelFits(provider, m);
     const personModel = s?.model && fitsHere(s.model) ? s.model : null, roleModel = !personModel && pos?.model && fitsHere(pos.model) ? pos.model : null;
     const hostModel = provider === 'codex' ? process.env.HARNESS_CODEX_MODEL : provider === 'claude' ? process.env.HARNESS_MODEL : undefined;
-    const accountDefault = account?.usage_json ? (JSON.parse(account.usage_json) as { default_model?: string }).default_model : undefined;
+    const accountDefault = account && isAgySignIn(account) ? this.roleAccountDefault(account)
+      : account?.usage_json ? (JSON.parse(account.usage_json) as { default_model?: string }).default_model : undefined;
     return {
       account: account?.name ?? null, provider,
       account_source: own ? 'set on this person' : fromRole ? `from the ${pos!.title} role` : 'the default account',
@@ -3402,7 +3473,9 @@ export class Harness {
     if (explicit) this.enabledAccount(explicit.id);
     const account = explicit ?? (source.account_id ? this.account(source.account_id) : this.defaultAccount()) ?? null;
     const runtime = account ? this.runtimeOf(account) : source.runtime;
-    const model = target.model !== undefined ? target.model : runtime === source.runtime ? source.model : null;
+    let model = target.model !== undefined ? target.model : runtime === source.runtime ? source.model : null;
+    if (account && isAgySignIn(account) && (model == null || (target.model === undefined && !this.offers(account, model))))
+      model = this.roleAccountDefault(account);
     const resolved = this.target(model === null ? 'default' : model, account?.name);
     if (resolved.provider && resolved.provider !== runtime) fail(`${model} is not a ${runtime} model.`);
     return { runtime, model, account };
@@ -3413,6 +3486,7 @@ export class Harness {
     const account = s.account_id ? this.account(s.account_id) : this.defaultAccount();
     const runtime = s.runtime ?? this.sourceExecution(s).runtime;
     if (account && account.provider !== runtime) fail(`S-${s.id} uses ${runtime}, but account ${account.name} belongs to ${account.provider}.`);
+    if (account?.parent_account_id && !s.model) fail(`Choose a model for ${account.name} or refresh its catalogue before starting.`);
     const target = this.target(s.model === null ? 'default' : s.model, account?.name);
     if (target.provider && target.provider !== runtime) fail(`${s.model} is not a ${runtime} model.`);
   }
@@ -3431,7 +3505,9 @@ export class Harness {
   swapRefusal(s: Session, target: { runtime: Runtime; account: Account | null }): string | null {
     const source = this.sourceExecution(s);
     if (!s.sdk_session_id) return null;   // nothing ran natively yet: it simply starts on the target
-    const crossing = source.runtime !== target.runtime || (source.runtime === 'gemini' && (target.account?.id ?? null) !== source.account_id);
+    const sourceAccount = source.runtime === 'gemini' && source.account_id ? this.account(source.account_id) : null;
+    const crossing = source.runtime !== target.runtime || (source.runtime === 'gemini'
+      && (!sourceAccount || !target.account || signInKey(sourceAccount) !== signInKey(target.account)));
     if (!crossing || (source.runtime !== 'gemini' && target.runtime !== 'gemini')) return null;
     return `a Gemini session cannot move in place ${source.runtime === 'gemini' ? 'to another runtime or account' : 'from another runtime'}; use session_handover to continue on ${target.account?.name ?? 'that account'} from a brief`;
   }

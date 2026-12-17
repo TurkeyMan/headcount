@@ -19,6 +19,7 @@ const { Host } = await import('../src/host.ts');
 const { modelConfig } = await import('../src/gemini-runtime.ts');
 const { agyWindowCovers, selectWorker } = await import('../src/worker-selection.ts');
 const { effectiveNetwork } = await import('../src/network.ts');
+const { agyBucketReading } = await import('../src/agy-accounts.ts');
 import type { WorkerBackends } from '../src/host.ts';
 
 // ── agy output parsing: catalogue and quota ──
@@ -68,6 +69,7 @@ try {
   // ── accounts: agy sign-ins run agents, API keys list models only, no crossing, no implicit default ──
   const profile = join(dir, 'profiles', 'gem-b');
   const gem = h.defineAccount({ name: 'gem-b', provider: 'gemini', kind: 'default' });
+  const third = h.account('gem-b-3p');
   const gemProfile = h.defineAccount({ name: 'gem-p', provider: 'gemini', kind: 'config_dir', value: profile });
   const keyOnly = h.defineAccount({ name: 'gem-key', provider: 'gemini', value: 'GEMINI_KEY_FIXTURE' });
   assert.equal(h.accountView(gem).runnable, true); assert.equal(h.accountView(keyOnly).runnable, false);
@@ -94,32 +96,35 @@ try {
 
   // ── catalogue is authoritative: a Claude ID on a Gemini account belongs to that account ──
   const reading = (u: object) => ({ ok: true, checked_at: new Date().toISOString(), models, ...u });
-  h.setAccountUsage(gem.id, reading({ windows: quota.windows, quota_groups: quota.groups }));
-  assert.equal(h.offers(h.account('gem-b'), 'claude-opus-5-5-high'), true, 'the exact catalogue ID is offered');
-  assert.equal(h.offers(h.account('gem-b'), 'claude-sonnet-5-5'), false, 'a name it does not list is not');
+  const fullReading = { ok: true, checked_at: new Date().toISOString(), models, windows: quota.windows, quota_groups: quota.groups };
+  h.setAccountUsage(gem.id, agyBucketReading(fullReading, 'gemini'));
+  h.setAccountUsage(third.id, agyBucketReading(fullReading, '3p'));
+  assert.equal(h.offers(h.account('gem-b'), 'claude-opus-5-5-high'), false, 'the primary excludes third-party models');
+  assert.equal(h.offers(h.account(third.id), 'claude-opus-5-5-high'), true, 'the companion offers the exact catalogue ID');
+  assert.equal(h.offers(h.account(third.id), 'claude-sonnet-5-5'), false, 'a name it does not list is not');
   h.hire({ handle: 'gw', kind: 'agent', position: 'worker' });
-  h.setStaff('gw', { account: 'gem-b', model: 'claude-opus-5-5-high' });
+  h.setStaff('gw', { account: third.name, model: 'claude-opus-5-5-high' });
   assert.equal(h.runtimeFor(h.staff('gw')).provider, 'gemini');
   assert.equal(h.runtimeFor(h.staff('gw')).model, 'claude-opus-5-5-high', 'the account decides the route, not the name');
   // Quota groups apply only where verified: Neon is in the Gemini group, the orchestrator by display name, an unknown ID nowhere.
   const u = JSON.parse(h.account('gem-b').usage_json!);
   assert.equal(agyWindowCovers(u, 'gemini:gemini-weekly:weekly', 'gemini-4-neon-high'), true);
-  assert.equal(agyWindowCovers(u, 'gemini:gemini-weekly:weekly', 'claude-opus-5-5-high'), false);
+  assert.equal(agyWindowCovers(fullReading, 'gemini:gemini-weekly:weekly', 'claude-opus-5-5-high'), false);
   assert.equal(agyWindowCovers(u, 'gemini:nope:weekly', 'gemini-4-neon-high'), null, 'unmatched group: unknown');
   h.setAccountUsage(gem.id, reading({ windows: [{ key: 'gemini:gemini-weekly:weekly', label: 'w', used_pct: 100, resets_at: '2030-01-08T00:00:00.000Z', duration_ms: 7 * 86400_000 },
     { key: 'gemini:mystery:weekly', label: 'm', used_pct: 100, resets_at: '2030-01-08T00:00:00.000Z', duration_ms: 7 * 86400_000 }], quota_groups: quota.groups }));
-  const pick = (model: string) => selectWorker([{ account_id: gem.id, model }], [h.account('gem-b')], new Map());
+  const pick = (model: string, id = gem.id) => selectWorker([{ account_id: id, model }], [h.account(id)], new Map());
   assert.match(pick('gemini-4-neon-high').excluded[0]?.reason ?? '', /exhausted/, 'a verified exhausted group excludes its model');
-  assert.equal(pick('claude-opus-5-5-high').choice?.model, 'claude-opus-5-5-high', 'another group, and an unmatched one, never exclude');
+  assert.equal(pick('claude-opus-5-5-high', third.id).choice?.model, 'claude-opus-5-5-high', 'the primary hold does not reach the companion');
   // A model named without an account reaches agy only when it is a Gemini model; the pair above uses the whole catalogue.
   assert.equal(selectWorker(['claude-opus-5-5-high'], [h.account('gem-b')], new Map()).choice ?? null, null, "a Claude name alone never lands on agy");
-  h.setAccountUsage(gem.id, reading({ windows: quota.windows, quota_groups: quota.groups }));
+  h.setAccountUsage(gem.id, agyBucketReading(fullReading, 'gemini'));
   assert.equal(selectWorker(['gemini-4-neon-high'], [h.account('gem-b')], new Map()).choice?.account.id, gem.id, 'a Gemini name alone does');
   // An agy catalogue listing a Claude ID never makes it ambiguous for a named Claude or Codex account.
   h.setAccountUsage(h.account('claude').id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [{ id: 'claude-opus-5-5-high' }] });
   assert.throws(() => (h as any).target('claude-opus-5-5-high', 'codex'), /is not a codex model/);
   assert.equal((h as any).target('claude-opus-5-5-high', 'claude').provider, 'claude');
-  assert.equal((h as any).target('claude-opus-5-5-high', 'gem-b').provider, 'gemini');
+  assert.equal((h as any).target('claude-opus-5-5-high', third.name).provider, 'gemini');
   assert.throws(() => (h as any).target('unreported-model', 'gem-b'), /not a model gem-b offers/);
   console.log('PASS catalogue routing and quota groups: exact IDs, verified group mapping only, Claude names alone stay off agy');
 
@@ -127,11 +132,11 @@ try {
   const fresh = new Harness(new DB(':memory:'));
   fresh.ensureAgyAccount(); fresh.ensureAgyAccount();
   const seeded = fresh.db.all<{ name: string; kind: string }>(`SELECT name, kind FROM accounts WHERE provider='gemini'`);
-  assert.deepEqual(seeded.map(r => ({ ...r })), [{ name: 'gemini', kind: 'default' }]);
+  assert.deepEqual(seeded.map(r => ({ ...r })), [{ name: 'gemini', kind: 'default' }, { name: 'gemini-3p', kind: 'default' }]);
   assert.equal(fresh.accountView(fresh.account('gemini')).runnable, true);
   assert.equal(fresh.defaultAccount()?.provider, 'claude');
   assert.equal(h.ensureAgyAccount(), null);
-  assert.equal(h.db.all(`SELECT 1 FROM accounts WHERE provider='gemini' AND kind='default'`).length, 1, 'an existing agy sign-in account is kept, none added');
+  assert.equal(h.db.all(`SELECT 1 FROM accounts WHERE provider='gemini' AND kind='default'`).length, 2, 'an existing agy sign-in pair is kept');
   // Upgrade: an API-key account already named "gemini" stays as it is; Host.start registers the sign-in under a free name, once.
   const upgraded = new Harness(new DB(join(dir, 'upgrade.db')));
   const keyAcct = upgraded.defineAccount({ name: 'gemini', provider: 'gemini', value: 'GEMINI_KEY_UPGRADE' });
@@ -144,7 +149,8 @@ try {
   }
   delete process.env.HARNESS_AGY_BIN;
   const after = upgraded.db.all<{ name: string; kind: string; value: string }>(`SELECT name, kind, value FROM accounts WHERE provider='gemini' ORDER BY id`).map(r => ({ ...r }));
-  assert.deepEqual(after, [{ name: 'gemini', kind: 'api_key_env', value: 'GEMINI_KEY_UPGRADE' }, { name: 'agy', kind: 'default', value: '' }]);
+  assert.deepEqual(after, [{ name: 'gemini', kind: 'api_key_env', value: 'GEMINI_KEY_UPGRADE' }, { name: 'agy', kind: 'default', value: '' },
+    { name: 'agy-3p', kind: 'default', value: '' }]);
   assert.equal(upgraded.account('gemini').id, keyAcct.id);
   assert.equal(logs.filter(l => /registered this machine's Antigravity CLI sign-in as account agy/.test(l)).length, 1, 'registered once across restarts');
   console.log('PASS agy sign-in registered once when installed, under a free name beside an existing "gemini" account, never the implicit default');
@@ -310,10 +316,17 @@ try {
   console.log('PASS native ACP approvals follow the current explicit role access on resume, with the bridge and environment filtered');
 
   // In-place moves across runtime or profile are refused at request time, with a handover hint.
-  const gem2 = h.defineAccount({ name: 'gem-c', provider: 'gemini', kind: 'default' });
-  h.setAccountUsage(gem2.id, reading({ windows: [] }));
+  assert.match(h.requestSwitch(boss, 'S-' + first.id, { account: third.name, model: 'claude-opus-5-5-high' }), /switches to/);
+  const kept = first.sdk_session_id;
+  h.queuePrompt(h.staff('gw').id, 'Switch quota buckets', { position: 'worker' });
+  seen.length = 0;
+  script = async () => ({ stopReason: 'end_turn' });
+  await host.runTurn(first.id);
+  assert.equal(h.session(first.id).account_id, third.id);
+  assert.equal(h.session(first.id).sdk_session_id, kept);
+  assert.ok(seen.some(x => x.method === 'session/resume' && x.params.sessionId === kept));
   assert.throws(() => h.requestSwitch(boss, `S-${first.id}`, { account: 'claude', model: 'claude-opus-5-5' }), /session_handover/);
-  assert.throws(() => h.requestSwitch(boss, `S-${first.id}`, { account: 'gem-c', model: 'gemini-4-neon' }), /session_handover/);
+  assert.match(h.swapRefusal(h.session(first.id), { account: gemProfile, runtime: 'gemini' }) ?? '', /session_handover/);
   assert.match(h.requestSwitch(boss, `S-${first.id}`, { account: 'gem-b', model: 'gemini-4-neon' }), /switches to/, 'a model change on the same profile is fine');
   assert.ok(h.requestHandover(boss, `S-${first.id}`, { account: 'claude', model: 'claude-opus-5-5' }), 'handover to another runtime is allowed');
   console.log('PASS swaps: cross-runtime and cross-profile refused in place with a handover hint; same-profile switch allowed');

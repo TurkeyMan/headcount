@@ -254,10 +254,11 @@ tool('account_list', 'The registered accounts, each with its provider (claude, c
   c => c.h.accounts().map(a => { const v = c.h.accountView(a); return { id: v.id, name: v.name, provider: v.provider, kind: v.kind, note: v.note, ...(v.disabled ? { disabled: true, disabled_at: v.disabled_at, disabled_reason: v.disabled_reason } : {}), default_model: v.default_model || v.usage?.default_model || null, signed_in: v.usage?.ok ?? null,
     runnable: v.runnable, ...(v.no_runtime_reason ? { no_runtime_reason: v.no_runtime_reason } : {}), ...(v.usage?.ok === false && v.usage.error ? { error: v.usage.error } : {}),
     ...('plan' in v ? { plan: v.plan } : {}),
+    ...(v.quota_bucket ? { quota_bucket: v.quota_bucket, parent_account: v.parent_account } : {}),
     limits: v.usage?.windows.map(w => `${w.label} ${w.used_pct ?? '?'}% used`) ?? [], ...(v.usage?.unavailable?.length ? { unavailable: v.usage.unavailable } : {}),
     ...(v.usage?.not_applicable?.length ? { not_applicable: v.usage.not_applicable } : {}), models: v.usage?.models.map(m => m.id) ?? [],
     model_effort: Object.fromEntries((v.usage?.models ?? []).filter(m => m.effort_levels?.length).map(m => [m.id, m.effort_levels])) }; }));
-tool('account_define', 'Register or update an account. provider "claude" or "codex" decides which agent runtime its sessions use. provider "gemini" registers a Gemini API key for its model list and usage only: no agent sessions run on it, and it needs kind "api_key_env". kind "default": the sign-in this machine already has for that provider. kind "config_dir": a separate profile directory (left empty, the harness creates one) that a person signs in to once. kind "api_key_env" (claude or gemini): value is the NAME of an environment variable, set where the host runs, that holds an API key. Never put a key itself here. Requires management rights.', {
+tool('account_define', 'Register or update an account. kind "default" uses the machine sign-in. kind "config_dir" uses a separate profile directory. Gemini sign-ins use Antigravity and create a companion account for Claude and GPT quota. Configure the sign-in and Google plan on the primary account. kind "api_key_env" (Claude or Gemini) takes the NAME of an environment variable, never the key. Gemini API keys list models only. Requires management rights.', {
   name: z.string(), provider: z.enum(['claude', 'codex', 'gemini']).optional(), kind: z.enum(['default', 'config_dir', 'api_key_env']).optional(), value: z.string().optional(), note: z.string().optional(),
   default_model: z.string().max(200).optional().describe('The model to offer when a role has no configured pairs. Leave blank to use the provider default.'),
   plan: z.string().max(40).optional().describe(`Antigravity sign-ins only: the Google plan (${AGY_PLANS.map(p => `"${p.id}" $${p.usd_month}/month`).join(', ')}; US list prices checked ${AGY_PLAN_CHECKED}), "custom" with plan_usd_month, or "" to clear. It prices the estimated subscription allocation of turns from the next cluster on.`),
@@ -269,7 +270,7 @@ tool('account_define', 'Register or update an account. provider "claude" or "cod
   const { account, live_sessions } = c.h.manageAccount(c.staffId, a);
   return { ...c.h.accountView(account), ...(live_sessions.length ? { live_sessions_left_running: live_sessions } : {}) };
 });
-tool('account_delete', 'Remove an account. Roles retain unavailable model entries for the deleted account. Requires management rights.', { name: z.string() },
+tool('account_delete', 'Remove an account. Remove the primary Antigravity account to remove both quota accounts. Roles retain unavailable model entries for deleted accounts. Requires management rights.', { name: z.string() },
   (c, a) => { requireManager(c); c.h.deleteAccount(a.name); return 'Deleted'; });
 
 // ── side-context ──

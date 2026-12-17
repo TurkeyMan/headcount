@@ -256,12 +256,16 @@ try {
     const { signInKey } = await import('../src/agy-clusters.ts');
     h.defineAccount({ name: 'gemini', plan: 'ai-pro' });
     const alt = h.defineAccount({ name: 'gemini-alt', provider: 'gemini', kind: 'default', plan: 'ai-pro' });
+    const companion = h.account('gemini-3p');
+    assert.equal(signInKey(companion), signInKey(account()));
+    assert.deepEqual(h.accountView(companion).plan, h.accountView(account()).plan);
     assert.equal(signInKey(alt), signInKey(account()), 'default records name the same sign-in');
     assert.notEqual(signInKey({ kind: 'config_dir', value: join(dir, 'p1') }), signInKey({ kind: 'config_dir', value: join(dir, 'p2') }));
     fraction = 0.4;
     const host = new Host(h, { backends: { agyQuota: async () => read(fraction) }, log: () => {} });
     const c = (await host.quota.begin(account()))!;
-    assert.equal(await host.quota.begin(alt), c, 'a turn through the other record joins the same cluster');
+    h.defineAccount({ name: 'gemini', plan: 'ai-ultra-5x' });
+    assert.equal(await host.quota.begin(h.account(companion.id)), c, 'the companion joins the same cluster and keeps its snapshot price');
     fraction = 0.3;
     const x = ledger(100), y = ledger(300);
     host.quota.end(c, x); host.quota.end(c, y);
@@ -271,6 +275,7 @@ try {
     close(est[0].usd + est[1].usd, q.weeklyUsd(19.99) * 0.5 * (0.4 - 0.3), 'the shared change is allocated once');
     assert.equal(h.db.all(`SELECT 1 FROM quota_clusters WHERE id>=?`, c).length, 1, 'one cluster, not one per record');
     // Records of one sign-in that name different plans leave the price unknown.
+    h.defineAccount({ name: 'gemini', plan: 'ai-pro' });
     h.defineAccount({ name: 'gemini-alt', plan: 'ai-ultra-5x' });
     const d = (await host.quota.begin(account()))!; await host.quota.begin(h.account('gemini-alt'));
     fraction = 0.25;

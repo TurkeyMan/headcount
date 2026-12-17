@@ -12,6 +12,8 @@ import { now } from './db.ts';
 import type { Account, Harness } from './harness.ts';
 import { hasProviderEntry, isProviderHome, enterProviderProbe } from './provider-entry.ts';
 import { isRunnable, isRuntime, noRuntimeReason } from './providers.ts';
+import { agyBucket, agyBucketReading, signInKey } from './agy-accounts.ts';
+import { isAgySignIn } from './model-options.ts';
 
 export type UsageWindow = { key?: string; duration_ms?: number; label: string; used_pct: number | null; resets_at: string | null };
 /** A usage figure the account's credential cannot read. Shown as unavailable with its reason, never as zero. */
@@ -21,6 +23,7 @@ export type AccountUsage = {
   /** Figures the account kind does not have at all (an Antigravity plan has weekly limits, not a credit balance). */
   not_applicable?: UnavailableUsage[];
   models: { id: string; name?: string; default?: boolean; effort_levels?: string[]; default_effort?: string; alias_of?: { model: string; effort: string } }[]; model_first_seen?: Record<string, string | null>; default_model?: string; note?: string; error?: string;
+  quota_groups?: { key: string; name: string; models: string[] }[];
 };
 
 /** The environment a session of this account runs with. Secrets are read from the host's own environment, never stored. */
@@ -378,9 +381,35 @@ export async function probeGemini(a: Account): Promise<AccountUsage> {
 }
 
 const refreshers = new WeakMap<Harness, Map<number, Promise<AccountUsage>>>();
+const agyRefreshers = new WeakMap<Harness, Map<string, Promise<AccountUsage>>>();
+
+/** Concurrent requests for either bucket share a probe. Publish the two readings in one database transaction. */
+function refreshAgyAccount(h: Harness, account: Account): Promise<AccountUsage> {
+  let pending = agyRefreshers.get(h);
+  if (!pending) { pending = new Map(); agyRefreshers.set(h, pending); }
+  const key = signInKey(account);
+  let probe = pending.get(key);
+  if (!probe) {
+    const requests = pending;
+    probe = probeAgy(h, account)
+      .catch((e: Error): AccountUsage => ({ ok: false, checked_at: now(), windows: [], models: [], error: e.message.slice(0, 300) }))
+      .then(usage => {
+        h.db.tx(() => {
+          for (const a of h.accounts()) {
+            if (!isAgySignIn(a) || signInKey(a) !== key || (a.disabled_at && a.id !== account.id)) continue;
+            h.setAccountUsage(a.id, agyBucketReading(usage, agyBucket(a)));
+          }
+        });
+        return usage;
+      }).finally(() => { requests.delete(key); });
+    pending.set(key, probe);
+  }
+  return probe.then(usage => agyBucketReading(usage, agyBucket(account)));
+}
 /** Read one account's identity, limits and models, and store the result on the account. */
 export function refreshAccount(h: Harness, a: Account): Promise<AccountUsage> {
   if (isProviderHome(h) && !hasProviderEntry(h)) return Promise.resolve({ ok: false, checked_at: now(), windows: [], models: [], error: 'Coordinated enrollment/reconciliation required; no legacy probe' });
+  if (isAgySignIn(a) && !hasProviderEntry(h)) return refreshAgyAccount(h, a);
   let inFlight = refreshers.get(h);
   if (!inFlight) { inFlight = new Map(); refreshers.set(h, inFlight); }
   const pending = inFlight;
@@ -390,7 +419,7 @@ export function refreshAccount(h: Harness, a: Account): Promise<AccountUsage> {
     p = (provider === 'gemini'
       // A coordinated home has no direct provider calls and its contract carries no Gemini probe (no fallback).
       ? hasProviderEntry(h) ? Promise.resolve<AccountUsage>({ ok: false, checked_at: now(), windows: [], models: [], error: 'Coordinated provider has no Gemini probe' })
-        : a.kind === 'api_key_env' ? probeGemini(a) : probeAgy(h, a)
+        : probeGemini(a)
       : !isRuntime(provider) ? Promise.resolve<AccountUsage>({ ok: false, checked_at: now(), windows: [], models: [], error: `No probe for provider ${provider}` })
       : hasProviderEntry(h) ? enterProviderProbe(h, a.id, provider).then(result => result.kind === 'completed'
       ? result.value : { ok: false, checked_at: now(), windows: [], models: [], error: `Coordinated probe ${result.kind}: ${result.reason}` })
