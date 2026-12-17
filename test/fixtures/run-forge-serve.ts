@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import type { inServeForgeFixture } from './in-serve-forge.ts';
+
+async function portOf(server: Server) {
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  return address.port;
+}
+
+async function close(server: Server) {
+  await new Promise<void>(resolve => { server.close(() => resolve()); server.closeIdleConnections(); });
+}
+
+export async function runForgeServe<T>(fixture: Awaited<ReturnType<typeof inServeForgeFixture>>, configured: boolean,
+  run: (serve: { origin: string; until(label: string, ready: () => boolean | Promise<boolean>): Promise<void>; heartbeat(): string | undefined }) => Promise<T>) {
+  let mockError: unknown;
+  const mock = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const data of req) chunks.push(data);
+      const { url, method, headers, body, redirect } = JSON.parse(Buffer.concat(chunks).toString());
+      const answer = await fixture.mock(url, { method, headers, body, redirect, signal: AbortSignal.timeout(5000) });
+      res.writeHead(answer.status, Object.fromEntries(answer.headers));
+      res.end(Buffer.from(await answer.arrayBuffer()));
+    } catch (error) {
+      mockError = error;
+      res.writeHead(500); res.end();
+    }
+  });
+  const gateway = 'http://127.0.0.1:' + await portOf(mock);
+  const reserve = createServer(), port = await portOf(reserve);
+  await close(reserve);
+  const origin = 'http://127.0.0.1:' + port;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(SystemRoot|WINDIR|ComSpec|PATHEXT|TEMP|TMP|TMPDIR)$/i.test(key)));
+  const preload = pathToFileURL(join(import.meta.dirname, 'github-fetch-preload.ts')).href;
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', preload,
+    join(import.meta.dirname, '../../src/cli.ts'), 'serve', '--as', 'operator', '--max', '0', '--port', String(port), '--auth-db', fixture.authDb], {
+    env: fixture.h.context.childEnv({ ...env, HARNESS_FIXTURE_HOME_ONLY: '1', HARNESS_PR_LIFECYCLE: 'off',
+      PATH: dirname(process.execPath), HOME: fixture.root, USERPROFILE: fixture.root, APPDATA: fixture.root, LOCALAPPDATA: fixture.root,
+      ProgramW6432: join(fixture.root, 'absent-program-files'),
+      HARNESS_FIXTURE_GITHUB_URL: gateway, ...(configured ? { HARNESS_FORGE_CONFIG: fixture.configPath } : {}) }),
+    windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const exited = once(child, 'close');
+  let output = '';
+  child.stdout.on('data', data => { output += data; });
+  child.stderr.on('data', data => { output += data; });
+  async function until(label: string, ready: () => boolean | Promise<boolean>) {
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      if (mockError) throw mockError;
+      assert.equal(child.exitCode, null, 'Serve exited while waiting for ' + label + '\n' + output);
+      if (await ready()) break;
+      assert.ok(Date.now() < deadline, 'Timed out waiting for ' + label + '\n' + output);
+      await delay(50);
+    }
+  }
+  function heartbeat() {
+    try {
+      const marker = JSON.parse(readFileSync(fixture.h.context.hostAlivePath, 'utf8'));
+      return marker.pid === child.pid ? marker.at as string : undefined;
+    } catch { return undefined; }
+  }
+  try {
+    await until('ordinary Serve startup', async () => !!heartbeat() && await fetch(origin).then(response => response.ok, () => false));
+    const result = await run({ origin, until, heartbeat });
+    if (mockError) throw mockError;
+    return result;
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+    await close(mock);
+  }
+}

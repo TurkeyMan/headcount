@@ -87,7 +87,7 @@ async function mount({host, read, write, current, onSave}, title, render) {
 }
 
 export function mountForgeAccounts(options) {
-  return mount(options, 'Forge accounts', (host, {accounts,can_connect}, save, refresh) => {
+  return mount(options, 'Forge accounts', (host, {accounts,can_connect,setup_required,callback_url}, save, refresh) => {
     const chooser = el(host, 'select');
     chooser.append(option(host, '', 'Add an account'));
     for (const account of accounts) chooser.append(option(host, String(account.id), accountName(account) + ' · ' + account.state));
@@ -105,7 +105,10 @@ export function mountForgeAccounts(options) {
       } else {
         const unavailable = button(host, account ? 'Reconnect GitHub' : 'Connect GitHub', () => {});
         unavailable.disabled = true;
-        editor.append(unavailable, el(host, 'p', 'GitHub sign-in is unavailable until the forge service is installed and running.'));
+        editor.append(unavailable, el(host, 'p', setup_required
+          ? 'GitHub sign-in is unavailable until a GitHub App is configured in Serve.'
+          : 'Open Serve as an administrator on the GitHub callback origin to connect.'));
+        if (callback_url) editor.append(el(host, 'p', 'GitHub App callback URL'), el(host, 'code', callback_url));
       }
       if (account && account.state !== 'disconnected') editor.append(button(host, 'Disconnect account', () => {
         if (host.ownerDocument.defaultView.confirm('Disconnect this forge account?')) {

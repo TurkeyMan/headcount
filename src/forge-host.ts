@@ -4,8 +4,7 @@ import { pollForgeCi, type CheckObservation, type CiTransport, type PullState } 
 import { canReadForgeAccount, forgeCiRules, forgeProjectConnections, hasReadyForgeAccount, recordForgeHealth } from './forge-config.ts';
 
 /**
- * What the operator's broker provides. The broker holds the App key and installation tokens under its own identity; this
- * process passes only the opaque credential reference. No implementation ships here: without one the scheduler never runs.
+ * The observation interface. The scheduler passes an opaque installation reference and receives normalized GitHub data.
  */
 export interface ForgeTransport {
   /** One authenticated GET of a pull request, conditional when etag is given. */
