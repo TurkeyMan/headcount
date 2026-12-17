@@ -2,8 +2,9 @@
 // one probe before its first turn and one after its last. The before-probe runs as the first turn starts; the after-probe
 // runs once the cluster has been idle for the settle delay, off the turn's completion path. A turn that starts before the
 // after-probe finishes extends the cluster, so windows never overlap and no later probe is charged to earlier turns.
-import { resolve } from 'node:path';
 import { now } from './db.ts';
+import { signInKey } from './agy-accounts.ts';
+export { signInKey } from './agy-accounts.ts';
 import type { Account, Harness } from './harness.ts';
 import { isAgySignIn } from './model-options.ts';
 import { ALLOCATION_VERSION, allocate, clusterDeltas, resolvePlan, summarize, weeklyUsd, type ClusterTurn, type EstimateRow, type ProbeEvidence } from './agy-quota.ts';
@@ -19,17 +20,7 @@ export function planEstimate(h: Harness, where: string, params: (string | number
     WHERE l.runtime='gemini' AND ${where} GROUP BY 3, 4`, ...params));
 }
 
-/**
- * The agy sign-in an account record uses: the machine's own (every default record shares it) or a profile directory. Quota
- * belongs to the sign-in, so two records of one sign-in share its clusters and read slots.
- */
-export function signInKey(a: Pick<Account, 'kind' | 'value'>): string {
-  if (a.kind !== 'config_dir') return 'machine';
-  const dir = resolve(a.value);
-  return 'profile:' + (process.platform === 'win32' ? dir.toLowerCase() : dir);
-}
-
-type Live = { id: number; key: string; account: number; usdWeek: number | null; plansDiffer: boolean; active: number; gen: number; unrecorded: number; ready: Promise<void>; timer?: ReturnType<typeof setTimeout>; closing?: Promise<void> };
+type Live = { id: number; key: string; account: number; planAccount: number; usdWeek: number | null; plansDiffer: boolean; active: number; gen: number; unrecorded: number; ready: Promise<void>; timer?: ReturnType<typeof setTimeout>; closing?: Promise<void> };
 
 export class QuotaClusters {
   /** Live clusters by sign-in (signInKey), and the same clusters by id. */
@@ -62,10 +53,11 @@ export class QuotaClusters {
     if (!isAgySignIn(account)) return null;
     const key = signInKey(account);
     const cur = this.live.get(key);
+    const planAccount = account.parent_account_id ?? account.id;
     const plan = resolvePlan(account.plan, account.plan_usd_month), usdWeek = plan ? weeklyUsd(plan.usd_month) : null;
     if (cur) {
       // Records of one sign-in that name different plans leave its price unknown.
-      if (usdWeek !== cur.usdWeek && !cur.plansDiffer) {
+      if (planAccount !== cur.planAccount && usdWeek !== cur.usdWeek && !cur.plansDiffer) {
         cur.plansDiffer = true;
         this.h.db.run('UPDATE quota_clusters SET plans_differ=1 WHERE id=?', cur.id);
       }
@@ -76,7 +68,7 @@ export class QuotaClusters {
     }
     const id = this.h.db.insert(`INSERT INTO quota_clusters (account_id, account_name, signin, started_at, status, plan, usd_week, allocation_version) VALUES (?,?,?,?,'open',?,?,?)`,
       account.id, account.name, key, now(), plan ? JSON.stringify(plan) : null, usdWeek, ALLOCATION_VERSION);
-    const entry: Live = { id, key, account: account.id, usdWeek, plansDiffer: false, active: 1, gen: 0, unrecorded: 0, ready: Promise.resolve() };
+    const entry: Live = { id, key, account: account.id, planAccount, usdWeek, plansDiffer: false, active: 1, gen: 0, unrecorded: 0, ready: Promise.resolve() };
     entry.ready = this.probe(account).then(
       ev => { this.h.db.run('UPDATE quota_clusters SET before_json=? WHERE id=?', JSON.stringify(ev), id); },
       e => { this.opts.log?.(`quota probe failed for ${account.name}: ${(e as Error).message}`); });

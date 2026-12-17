@@ -23,6 +23,8 @@ try {
       'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)', 'gemini-pro-orchestrator\tOrchestrator (Carbon)'].join('\n')) });
     const claude = h.defineAccount({ name: 'anthropic', provider: 'claude' });
     h.setAccountUsage(claude.id, { ok: true, checked_at, windows: [], models: [{ id: 'claude-opus-fixture' }] });
+    const third = h.account('agy-3p');
+    h.setAccountUsage(third.id, { ok: true, checked_at, windows: [], models: [{ id: 'claude-sonnet-fixture', effort_levels: ['low', 'high'] }] });
     // A role saved before the collapse keeps its combined ID.
     h.definePosition({ slug: 'worker', title: 'Worker', worker_model_pairs: [{ account_id: agy.id, model: 'gemini-4-neon-high' }] });
     const agent = h.hire({ handle: 'worker', kind: 'agent', position: 'worker' });
@@ -43,7 +45,7 @@ try {
         await page.goto(web.url + '/#/roles/worker');
         await page.getByText('agy - gemini-4-neon-high', { exact: true }).waitFor();
         await page.getByText('Choose account and model').click();
-        await page.locator('.role-model-choices summary', { hasText: 'agy' }).click();
+        await page.locator('.role-model-choices summary', { hasText: /^agy(?:\s|$)/ }).click();
         const listed = await page.getByRole('combobox', { name: 'Models for agy' }).locator('option')
           .evaluateAll(options => options.map(option => option.textContent));
         assert.deepEqual(listed.slice(1).sort(), ['agy - gemini-4-carbon', 'agy - gemini-4-neon', 'agy - gemini-pro-orchestrator']);
@@ -75,12 +77,16 @@ try {
         await model('claude-opus-fixture').click();
         assert.equal(await dialog.getByRole('radio', { name: 'Hand over' }).isVisible(), true);
         assert.equal(await kept.isVisible(), false);
-        await model('gemini-4-neon').click();
+        await model('claude-sonnet-fixture').click();
+        assert.equal(await kept.isVisible(), true);
+        assert.equal(await dialog.getByRole('radio', { name: 'Hand over' }).isVisible(), false, 'the other quota account keeps the same session');
         await effort.selectOption('low');
         await dialog.getByRole('button', { name: 'Commit' }).click();
         await dialog.getByRole('button', { name: 'Close' }).waitFor();
         const state = h.switchState(h.session(sid));
-        assert.equal(state.pending?.model, 'gemini-4-neon'); assert.equal(state.pending?.effort, 'low');
+        assert.equal(state.pending?.model, 'claude-sonnet-fixture');
+        assert.equal(state.pending?.account_id, third.id);
+        assert.equal(state.pending?.effort, 'low');
         assert.equal(state.handover, undefined);
         assert.deepEqual(errors, []);
         console.log('PASS agy pickers: base models with slider, saved combined ID kept, single same-sign-in action, choices restored');

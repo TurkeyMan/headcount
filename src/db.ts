@@ -499,6 +499,8 @@ export class DB {
         this.ensureColumn('accounts', 'disabled_reason', 'TEXT');
         this.ensureColumn('accounts', 'plan', 'TEXT');             // Antigravity sign-ins: a preset plan id or 'custom'
         this.ensureColumn('accounts', 'plan_usd_month', 'REAL');   // custom plans only
+        this.ensureColumn('accounts', 'parent_account_id', 'INTEGER REFERENCES accounts(id)');
+        this.raw.exec('CREATE UNIQUE INDEX IF NOT EXISTS accounts_companion_parent ON accounts(parent_account_id) WHERE parent_account_id IS NOT NULL');
         this.ensureColumn('requests', 'working_on', "TEXT NOT NULL DEFAULT ''");   // what the asker is in the middle of
         this.ensureColumn('requests', 'refs', "TEXT NOT NULL DEFAULT '[]'");   // tickets, conversations, articles the decider may need to open
         this.ensureColumn('requests', 'why_yours', "TEXT NOT NULL DEFAULT ''");   // why the asker cannot settle it themselves

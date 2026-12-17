@@ -28,6 +28,9 @@ try {
   const agy = h.defineAccount({ name: 'gem-agy', provider: 'gemini', kind: 'default' });
   h.setAccountUsage(agy.id, { ok: true, checked_at: new Date().toISOString(), windows: [], models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', effort_levels: ['low', 'high'] }],
     not_applicable: [{ field: 'credits', reason: 'subscription quota. An Antigravity plan has weekly and 5-hour limits, not a credit balance.' }] });
+  h.setAccountUsage(h.account('gem-agy-3p').id, { ok: true, checked_at: new Date().toISOString(),
+    windows: [{ key: 'gemini:3p-weekly:weekly', label: 'Claude and GPT models: Weekly', used_pct: 0, resets_at: null }],
+    models: [{ id: 'claude-opus-fixture', name: 'Claude Opus fixture' }] });
   // One estimated turn on the sign-in, for the account's plan estimate.
   h.hire({ handle: 'gw', kind: 'agent', position: 'pool' });
   const sid = h.db.insert("INSERT INTO sessions (staff_id,status,created_at,updated_at) VALUES (?,'done',?,?)", h.staff('gw').id, new Date().toISOString(), new Date().toISOString());
@@ -98,6 +101,13 @@ try {
     assert.equal(h.account('gem-agy').plan, 'ai-ultra-5x');
     agyText = await detail.innerText();
     assert.match(agyText, /Google AI Ultra 5x/);
+    await page.goto(web.url + '/#/accounts/gem-agy-3p');
+    await page.getByRole('heading', { name: 'gem-agy-3p', exact: true }).waitFor();
+    assert.match(await detail.innerText(), /Claude and GPT quota.*Sign-in and plan from gem-agy/);
+    assert.match(await detail.innerText(), /Models: claude-opus-fixture/);
+    assert.match(await detail.innerText(), /Google AI Ultra 5x/);
+    assert.equal(await page.getByLabel('Google plan').count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Remove' }).count(), 0);
     // Partial turns only: the headline is unavailable; the detail names what was measured and what was withheld.
     await page.goto(web.url + '/#/accounts/gem-profile');
     await page.getByRole('heading', { name: 'gem-profile', exact: true }).waitFor({ timeout: 10_000 });

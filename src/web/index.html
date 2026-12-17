@@ -2108,9 +2108,10 @@ async function openModelDialog(d) {
     const keptText = el('p', { hidden: true }, 'Applies on the next turn in this session. Conversation context is kept.');
     // An agy session's model and effort are settings of that session: a change on the same sign-in needs no swap or handover
     // choice. Any other target (another account or runtime) keeps both choices.
-    const inSession = (active, agyAccounts, provider, target) => !!active && active.provider === 'gemini' && provider === 'gemini'
-      && !!target && active.account === target && (agyAccounts ?? []).includes(target);
-    const sameSession = () => inSession(session, data.agy_accounts, selected?.provider, account.value);
+    const inSession = (active, catalogue, provider, target) => !!active && active.provider === 'gemini' && provider === 'gemini'
+      && !!target && (catalogue.agy_same_sign_in?.[active.account]?.includes(target)
+        ?? (active.account === target && (catalogue.agy_accounts ?? []).includes(target)));
+    const sameSession = () => inSession(session, data, selected?.provider, account.value);
     const syncPath = () => {
       const kept = sameSession();
       actions.hidden = swapText.hidden = handoverText.hidden = kept;
@@ -2135,7 +2136,7 @@ async function openModelDialog(d) {
         const pending = current.sessions.find(s => s.id === target.session)?.switching;
         if (current.active?.session !== target.session || pending?.pending || pending?.handover)
           throw Error('This session changed or already has a pending request. Close and reopen the dialog.');
-        if (inSession(current.active, catalogue.agy_accounts, provider, target.account) !== kept)
+        if (inSession(current.active, catalogue, provider, target.account) !== kept)
           throw Error('This session’s account or runtime changed since the dialog opened. Close and reopen it to choose how to apply the change.');
         const choice = catalogue.models.find(m => m.id === target.model && m.provider === provider && m.accounts.includes(target.account));
         if (!choice)
@@ -3019,9 +3020,12 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
 
   const isNew = name === 'new', a = accounts.find(x => x.name === name) || { name: '', provider: 'claude', kind: 'config_dir', value: '', note: '' };
   if (!isNew && !a.name) return detail.append(el('div', { class: 'err' }, 'No such account.'));
+  const parent = a.parent_account;
   if (!isNew) {
     const u = a.usage;
     detail.append(el('div', { class: 'card' }, el('h1', {}, a.name), el('div', { class: 'muted' }, `${providerLabel(a.provider)} · ${{ default: 'this machine\'s own sign-in', config_dir: 'separate profile', api_key_env: 'API key from the environment' }[a.kind]}${a.checked_at ? ' · checked ' + ago(a.checked_at) : ''}`),
+      a.quota_bucket ? el('p', {}, a.quota_bucket === '3p' ? 'Claude and GPT quota' : 'Gemini quota',
+        parent ? [' · Sign-in and plan from ', el('a', { href: '#/accounts/' + parent }, parent)] : null) : null,
       !u ? el('p', { class: 'muted' }, 'Not checked yet.') : !u.ok ? el('p', { class: 'err' }, u.error || 'Unavailable') : [
         el('dl', {}, el('dt', {}, 'Signed in as'), el('dd', {}, u.identity || 'unknown'), el('dt', {}, 'Plan'),
           el('dd', {}, 'plan' in a ? (a.plan ? `${u.plan} · ${planPrice(a.plan)}` : 'not set · choose it in Settings below to estimate what turns use of it') : u.plan || 'unknown')),
@@ -3034,7 +3038,7 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
     const history = await usagePanel(a.name);
     if (!current()) return;
     detail.append(history);
-    if (a.kind !== 'api_key_env') detail.append(el('h2', {}, u && u.ok ? 'To sign in as someone else' : 'Sign in'), el('div', { class: 'card' },
+    if (!parent && a.kind !== 'api_key_env') detail.append(el('h2', {}, u && u.ok ? 'To sign in as someone else' : 'Sign in'), el('div', { class: 'card' },
       el('p', { class: 'muted', style: 'margin-top:0' }, a.kind === 'config_dir' ? `This account keeps its own sign-in in ${a.value}, apart from every other account. Run this once in a terminal${a.provider === 'claude' ? ', then type /login' : ''}; the harness never sees the password.` : `This account uses whatever ${a.provider === 'gemini' ? 'the Antigravity CLI (agy)' : providerLabel(a.provider)} is signed in to on this machine.${a.provider === 'claude' ? ' Run it and type /login to change that.' : ''}`),
       el('code', { class: 'cmd' }, a.sign_in)));
   }
@@ -3082,13 +3086,15 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
   const defaultModelField = field('Default model', defaultModel);
   kind.addEventListener('change', showHint); syncProvider();
   detail.append(el('h2', {}, isNew ? 'Register an account' : 'Settings'), el('div', { class: 'card' },
-    el('div', { class: 'grid2' }, field('Account name', nameIn), field('Runs in', provider), field('Sign-in', kind), valueField), hint, defaultModelField, defaultModels, planField, field('Note', note),
+    parent ? null : el('div', { class: 'grid2' }, field('Account name', nameIn), field('Runs in', provider), field('Sign-in', kind), valueField),
+    parent ? null : hint, defaultModelField, defaultModels, parent ? null : planField, field('Note', note),
     el('div', { class: 'actions' }, act('Save', async () => {
         if (!current()) return '';
-        const agy = provider.value === 'gemini' && kind.value !== 'api_key_env';
+        const agy = !parent && provider.value === 'gemini' && kind.value !== 'api_key_env';
         if (agy && planSelect.value === 'custom' && (planUsd.value.trim() === '' || !(Number(planUsd.value) >= 0))) throw new Error('Enter the custom plan\'s monthly price in USD.');
         const plan = agy ? { plan: planSelect.value, ...(planSelect.value === 'custom' ? { plan_usd_month: Number(planUsd.value) } : {}) } : {};
-        const r = await tool('account_define', { name: nameIn.value, provider: provider.value, kind: kind.value, value: value.value, default_model: defaultModel.value, note: note.value, ...plan });
+        const signIn = parent ? {} : { provider: provider.value, kind: kind.value, value: value.value };
+        const r = await tool('account_define', { name: nameIn.value, ...signIn, default_model: defaultModel.value, note: note.value, ...plan });
         if (!current()) return '';
         const destination = '#/accounts/' + r.name, successor = routeEpoch + 1;
         // Save deliberately replaces this form. Its refresh belongs to that one
@@ -3100,7 +3106,7 @@ async function viewAccounts(name, epoch = contextEpoch, sequence = routeEpoch) {
         }).catch(() => {});
         if (isNew) location.hash = destination; else route(); return 'Saved';
       }),
-      isNew ? null : act('Remove', async () => { if (!current()) return ''; if (!confirm('Remove this account? Role model lists keep unavailable pairs until you remove them. The profile directory and its sign-in stay on disk.')) return ''; await tool('account_delete', { name: a.name }); if (!current()) return ''; location.hash = '#/accounts'; refresh(); return ''; }, ''))));
+      isNew || parent ? null : act('Remove', async () => { if (!current()) return ''; if (!confirm((a.quota_bucket ? 'Remove both quota accounts for this Antigravity sign-in?' : 'Remove this account?') + ' Role model lists keep unavailable pairs until you remove them. The profile directory and its sign-in stay on disk.')) return ''; await tool('account_delete', { name: a.name }); if (!current()) return ''; location.hash = '#/accounts'; refresh(); return ''; }, ''))));
 }
 
 // ── burn (T-304): cost and token burn for the company, a project, a worker, a session or a ticket ──
