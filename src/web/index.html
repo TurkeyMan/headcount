@@ -3597,6 +3597,98 @@ function roleWorkdirsView(workdirs, saveFolders, {title='Additional folders',
     saveFolders ? controls : roots(paths), report);
 }
 
+// The server's own slug rule, so the ID shown is the ID created.
+const roleSlug = text => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+// A message for the role the page navigates to next, such as a new clone; shown once, on that role.
+let pendingRoleNotice = null;
+function roleNotice(slug) {
+  const notice = pendingRoleNotice;
+  if (!notice || notice.slug !== slug) return null;
+  pendingRoleNotice = null;
+  return el('p', { class: 'okmsg role-notice', role: 'status' }, notice.text);
+}
+
+/** A native dialog for a role action. Cancel has focus unless `focus` is given; a refusal stays in the dialog to read. */
+function roleDialog({ cls, title, body, submit, danger, focus, busy, onSubmit, opener }) {
+  document.querySelector('dialog.role-dialog')?.close();
+  const note = el('div', { class: 'err', role: 'alert' });
+  let saving = false;
+  const cancel = el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel');
+  const save = el('button', { type: 'submit', class: danger ? 'danger' : 'primary' }, submit);
+  const setBusy = on => { saving = on; save.disabled = cancel.disabled = on; busy?.(on); };
+  const form = el('form', { onsubmit: async e => {
+    e.preventDefault();
+    if (saving) return;
+    setBusy(true); note.textContent = '';
+    let next;
+    try { next = await onSubmit(); }
+    catch (err) { note.textContent = err.message; return; }
+    finally { setBusy(false); }
+    dialog.close();
+    next?.();
+  } }, el('h2', { id: cls + '-title' }, title), body, note, el('div', { class: 'actions' }, cancel, save));
+  const dialog = el('dialog', { class: 'menu-dialog role-dialog ' + cls, 'aria-labelledby': cls + '-title',
+    oncancel: e => { if (saving) e.preventDefault(); } }, form);
+  const navigate = () => { if (!saving) dialog.close(); };
+  dialog.addEventListener('close', () => {
+    removeEventListener('hashchange', navigate); dialog.remove();
+    if (opener?.isConnected) opener.focus();
+  }, { once: true });
+  addEventListener('hashchange', navigate);
+  document.body.append(dialog); dialog.showModal(); (focus || cancel).focus();
+  return dialog;
+}
+
+/**
+ * Clone and Delete for an existing role. Clone copies the role's whole configuration on the server (position_clone) and opens
+ * the copy. Delete is for a role with no occupants and no roles reporting to it; the server checks again and explains a refusal.
+ */
+function roleManageActions(p, positions, isCurrent) {
+  const note = el('span', { role: 'status' });
+  const say = (text, cls = 'err') => { note.className = cls; note.textContent = text; };
+  const clone = el('button', { type: 'button', class: 'role-clone', onclick: () => {
+    say('', 'muted');
+    const title = el('input', { id: 'role-clone-title', value: `${p.title} (copy)`, maxlength: 200, required: true, autocomplete: 'off' });
+    const slug = el('input', { id: 'role-clone-slug', value: roleSlug(`${p.slug}-copy`), maxlength: 60, required: true, autocomplete: 'off', spellcheck: 'false' });
+    let derived = true;   // the ID follows the title until it is edited
+    title.addEventListener('input', () => { if (derived) slug.value = roleSlug(title.value); });
+    slug.addEventListener('input', () => { derived = false; });
+    roleDialog({ cls: 'role-clone-dialog', title: `Clone ${p.title}`, submit: 'Clone role', focus: title, opener: clone,
+      busy: on => { title.readOnly = slug.readOnly = on; },
+      body: [el('p', {}, 'The new role gets this role\'s settings: reporting line, kind, project, prompt, responsibilities, management rights, account and model choices with effort, network, quota handling, expertise, extra folders and Shell access where you may set it. People in the role and its side-context are not copied.'),
+        el('label', { for: title.id }, 'Title'), title,
+        el('label', { for: slug.id }, 'Role ID'), slug],
+      onSubmit: async () => {
+        const id = slug.value.trim(), name = title.value.trim();
+        if (!name) throw new Error('Enter a title.');
+        if (!id || roleSlug(id) !== id) throw new Error('Use lowercase letters, digits and single hyphens for the ID.');
+        if (positions.some(x => x.slug === id)) throw new Error(`A role with the ID ${id} already exists.`);
+        if (!isCurrent()) throw new Error('The page moved on; open the role again.');
+        const r = await tool('position_clone', { source: p.slug, slug: id, title: name }, '#/roles/' + id);
+        pendingRoleNotice = { slug: r.position, text: `Cloned from ${p.title}.`
+          + (r.shell_access_reset ? ' Shell access was not copied: it inherits the default. Only a human manager can set it, on the Serve company, for roles the local Host runs.' : '')
+          + (r.folders_not_copied ? ` ${r.folders_not_copied === 1 ? 'Its extra folder was' : `Its ${r.folders_not_copied} extra folders were`} not copied: only a person can grant folders.` : '') };
+        return () => { refresh(); location.hash = '#/roles/' + r.position; };
+      } });
+  } }, 'Clone…');
+  const remove = el('button', { type: 'button', class: 'role-delete', onclick: () => {
+    say('', 'muted');
+    const reports = positions.filter(x => x.reports_to === p.slug);
+    if (p.occupants.length) return say(`${p.title} still has ${p.occupants.length === 1 ? 'an occupant' : p.occupants.length + ' occupants'} (${p.occupants.map(h => '@' + h).join(', ')}). Remove ${p.occupants.length === 1 ? 'them' : 'everyone'} from the role before deleting it.`);
+    if (reports.length) return say(`${reports.map(x => x.title).join(', ')} ${reports.length === 1 ? 'reports' : 'report'} to ${p.title}. Change ${reports.length === 1 ? 'that reporting line' : 'those reporting lines'} before deleting it.`);
+    roleDialog({ cls: 'role-delete-dialog', title: `Delete ${p.title}?`, submit: 'Delete role', danger: true, opener: remove,
+      body: [el('p', {}, `The role @[${p.slug}] is removed from the org chart and its ID cannot be used again.`),
+        el('ul', {}, el('li', {}, 'Past seats, sessions and tickets keep their history.'),
+          el('li', {}, 'Its model choices, extra folders and reporting line are cleared.'))],
+      onSubmit: async () => {
+        if (!isCurrent()) throw new Error('The page moved on; open the role again.');
+        await tool('position_delete', { slug: p.slug }, '#/roles/' + p.slug);
+        return () => { refresh(); location.hash = '#/roles'; };
+      } });
+  } }, 'Delete…');
+  return el('div', { class: 'actions role-manage' }, clone, remove, note);
+}
+
 async function viewRoles(slug, sub) {
   const {api,tool,origin}=managementCalls({kind:'management',id:'role:'+(slug||'list')});
   const boundCompany=companyBinding,openedRoute=routeEpoch;
@@ -3699,7 +3791,7 @@ async function viewRoles(slug, sub) {
     ...models, ...pairs.map(pair => pair.model).filter(Boolean),
   ])];
   let spawnRuntime;
-  detail.append(el('div', { class: 'card' }, el('h1', {}, isNew ? 'New role' : p.title),
+  const roleCard = el('div', { class: 'card' }, el('h1', {}, isNew ? 'New role' : p.title), roleNotice(p.slug),
     el('div', { class: 'grid2' }, field('Id', f.slug), field('Title', f.title), field('Kind', f.kind), field('Reports to', f.reports_to),
       field('Project: its guidance is this role\'s default context', f.project)), runtimeElement,
     field('Expertise: what this role is the authority on, so others know whom to ask', f.expertise), field('Responsibilities (one or two sentences)', f.description), field('Role prompt: standing instructions for any agent in this role', f.role_prompt),
@@ -3731,8 +3823,10 @@ async function viewRoles(slug, sub) {
         if ((kind !== p.kind || rebound) && detail.isConnected) route();   // T-2: regroup the list
       }
       return 'Saved. Effort applies from the next turn. Model choices apply to new sessions.';
-    }))));
+    })));
+  detail.append(roleCard);
   if (isNew) return;
+  if (!boundCompany) roleCard.append(roleManageActions(p, positions, isCurrent));
 
   if (!boundCompany && p.workdirs) detail.append(roleWorkdirsView(p.workdirs, (folders, version) =>
     api('positions/' + p.slug + '/workdirs', { folders, version })));

@@ -23,7 +23,8 @@ import { NETWORK_NOT_APPLIED } from './network.ts';
 import { artifactInputSchema, planInputSchema, stepInputSchema } from './finalisation-metadata-format.ts';
 import { recordFinalisationArtifact, recordFinalisationPlan, recordFinalisationObservation, readFinalisationMetadata } from './finalisation-metadata.ts';
 
-export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string };
+/** shellAccess: false when the calling surface may not set Shell access, as for a secondary company in Serve. */
+export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string; shellAccess?: false };
 export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean; strict?: boolean };
 
 const id = (what: string) => z.union([z.string(), z.number()]).describe(what);
@@ -215,6 +216,19 @@ tool('position_define', 'Create or update a position (role). Requires management
   const notes = [a.network !== undefined && hasProviderEntry(c.h) ? `Network: ${NETWORK_NOT_APPLIED}` : '',
     a.exhaustion_migration && a.exhaustion_migration !== 'off' && hasProviderEntry(c.h) ? `Exhaustion migration: ${MIGRATION_NOT_APPLIED}` : ''].filter(Boolean);
   return `Position ${p.slug} "${p.title}" saved${notes.map(n => `. ${n}`).join('')}`;
+});
+tool('position_clone', 'Create a role as a copy of another: same reporting line, kind, project, prompt, responsibilities, management rights, account/model choices with effort, network, quota handling and expertise. Occupants and side-context are not copied. Shell access is copied only when you may set it, and extra folders only when a human clones. Requires management rights.', {
+  source: z.string().describe('Slug of the role to copy'),
+  slug: z.string().max(60).describe('Slug for the new role'),
+  title: z.string().max(200).describe('Title for the new role'),
+}, (c, a) => {
+  requireManager(c);
+  const me = c.h.staff(c.staffId);
+  // The same authority that sets each grant directly: Shell access through position_define, folders through the Roles page.
+  return c.h.clonePosition(c.staffId, a.source, { slug: a.slug, title: a.title }, {
+    shellAccess: c.shellAccess !== false && c.h.canManageCodexSandbox(me) && !hasProviderEntry(c.h),
+    folders: me.kind === 'human',
+  });
 });
 tool('position_delete', 'Remove a role while retaining historical records. Requires management rights. Supply the exact current occupants to retire an occupied worker pool. Agents with pending work or sessions that are not quiescent prevent removal.', {
   slug: z.string(),

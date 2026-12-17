@@ -508,6 +508,38 @@ export class Harness {
     });
   }
 
+  /**
+   * A new role with another role's whole configuration under a new slug and title: reporting line, kind, project, prompt,
+   * responsibilities, management rights, account/model choices with effort, network, quota handling, expertise and extra
+   * folders. Occupants and side-context stay with the source. Shell access and extra folders are grants: each is copied only
+   * when the caller may grant it (`may`); otherwise the clone goes without and the result says so.
+   */
+  clonePosition(by: number, source: string, target: { slug: string; title: string }, may: { shellAccess: boolean; folders: boolean }) {
+    return this.db.tx(() => {
+      if (!this.canManage(this.staff(by))) fail('Your position does not carry management rights for this. Ask your manager.');
+      const from = this.position(source), title = target.title.trim();
+      if (!/[a-z0-9]/i.test(target.slug)) fail('The new role needs an ID.');
+      if (!title) fail('The new role needs a title.');
+      const slug = slugify(target.slug);
+      const taken = this.db.get<{ deleted_at: string | null }>('SELECT deleted_at FROM positions WHERE slug=?', slug);
+      if (taken) fail(taken.deleted_at ? `Position ${slug} was removed and its slug is reserved for history.` : `Position ${slug} already exists.`);
+      const project = from.project_id ? this.project(from.project_id) : null;
+      if (project?.status === 'complete') fail(`P:${project.slug} is complete, so a new role cannot join it. Move ${from.slug} to an active project or company-wide first.`);
+      const shell = may.shellAccess ? from.codex_sandbox ?? null : null, folders = this.positionWorkdirs(from.id);
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,codex_sandbox,exhaustion_migration,project_id,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, slug, title, from.description, from.role_prompt, from.reports_to, from.kind, from.model,
+        from.can_manage, from.account_id, from.worker_models, from.worker_model_pairs, from.network ?? null, shell, from.exhaustion_migration ?? null,
+        from.project_id, now());
+      const clone = this.position(slug);
+      this.setTags('position', clone.id, this.tagsOf('position', from.id));
+      if (may.folders) folders.forEach((grant, index) =>
+        this.db.run('INSERT INTO position_workdirs (position_id,path,sort_order) VALUES (?,?,?)', clone.id, grant.path, index));
+      this.emit({ type: 'position.cloned', entity: ['position', clone.id], actor: by, summary: `Created position ${slug} as a copy of ${from.slug}.` });
+      return { position: slug, title, cloned_from: from.slug,
+        shell_access_reset: !may.shellAccess && from.codex_sandbox != null, folders_not_copied: may.folders ? 0 : folders.length };
+    });
+  }
+
   /** Create or update a position. */
   definePosition(p: {
     slug: string; title?: string; description?: string; role_prompt?: string; reports_to?: string;
