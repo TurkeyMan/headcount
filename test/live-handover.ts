@@ -1,7 +1,7 @@
 // T-238: hand an agent's work over to another live agent (staff_handover → handover_give → host completion). Model-free:
 // identity-bound tool dispatch and real Host ticks with no runtime turns (maxConcurrent 0). Contract: C-743 #6391, C-757.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
@@ -41,10 +41,17 @@ const pending = (staffId: number) => h.db.all<{ body: string; type: string; urge
 let n = 0;
 const ok = (what: string) => console.log(`ok live-handover ${++n} - ${what}`);
 
+const folders = mkdtempSync(join(tmpdir(), 'harness-handover-folders-'));
 try {
   // ── rejections at request time ──
   const src = hire('src'), tgt = hire('tgt'), other = hire('other'), sleeper = hire('sleeper'), napper = hire('napper'), gone = hire('gone');
   const srcS = live(src.id), tgtS = live(tgt.id);
+  for (const name of ['source-worker', 'source-session', 'target-worker', 'target-session']) mkdirSync(join(folders, name));
+  const grant = (name: string) => realpathSync.native(join(folders, name));
+  h.saveAdditionalWorkdirs(boss.id, 'worker', src.id, [grant('source-worker')], 0);
+  h.saveAdditionalWorkdirs(boss.id, 'session', srcS, [grant('source-session')], 0);
+  h.saveAdditionalWorkdirs(boss.id, 'worker', tgt.id, [grant('target-worker')], 0);
+  h.saveAdditionalWorkdirs(boss.id, 'session', tgtS, [grant('target-session')], 0);
   live(other.id); live(napper.id);
   h.db.run("UPDATE staff SET status='paused' WHERE id=?", napper.id);
   h.retire(gone.id);
@@ -132,6 +139,7 @@ try {
   assert.equal(h.activeSession(tgt.id)?.id, tgtS, 'the target keeps its own session');
   assert.ok(h.grantedDirs(tgt.id).includes('D:/work/t1'), 'workdirs follow the assignee (T-18)');
   assert.ok(!h.grantedDirs(src.id).includes('D:/work/t1'));
+  assert.deepEqual(h.sessionAdditionalWorkdirs(h.session(tgtS)), [grant('target-worker'), grant('target-session')]);
   // sticky: a DM no longer revives the source
   h.post(dm, boss.id, 'Are you there?');
   host.tick();
@@ -337,5 +345,6 @@ try {
   assert.ok(!logs.some(l => /live handover completion failed/.test(l)), logs.join('\n'));
 } finally {
   h.db.raw.close();
+  rmSync(folders, { recursive: true, force: true });
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may still hold the file briefly */ }
 }

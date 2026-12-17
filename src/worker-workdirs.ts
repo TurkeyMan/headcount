@@ -1,5 +1,5 @@
 // Workspace path handling and backend policy mapping.
-import { realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export function containsPath(root: string, target: string): boolean {
@@ -49,6 +49,16 @@ export function availableRoleWorkdirs(roots: readonly string[]): string[] {
     try { return realpathSync.native(root) === root && statSync(root).isDirectory(); }
     catch { return false; }
   });
+}
+
+/** A grant must not overlap a known company home. The direct database-file check
+ * also catches an unmounted company when its directory (or a descendant) is selected. */
+export function isProtectedWorkdir(path: string, companyHomes: readonly string[]): boolean {
+  if (dirname(path) === path || companyHomes.some(home => containsPath(home, path) || containsPath(path, home))) return true;
+  for (let current = path; dirname(current) !== current; current = dirname(current)) {
+    if (existsSync(join(current, 'harness.db'))) return true;
+  }
+  return false;
 }
 
 /** Home is implicit cwd in both runtimes. Do not ask sandbox setup to apply another ACL to

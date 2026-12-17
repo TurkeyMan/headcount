@@ -93,6 +93,7 @@ export function openWebCompanies(primary: Harness, operator: string, config: unk
     if (errors.length) throw new AggregateError(errors, 'Company DB cleanup failed');
   };
   const done = (list: WebCompany[]): WebCompanies => {
+    for (const company of list) company.h.setPeerCompanyHomes(list.filter(peer => peer !== company).map(peer => peer.h.context.home));
     const byId = new Map(list.map(c => [c.id, c]));
     return Object.freeze({ list: Object.freeze(list), get: (key: string) => byId.get(key), close });
   };
@@ -185,6 +186,9 @@ type Rule = ActionClass | { class: ActionClass; allow: (args: any) => boolean; n
 export const SECONDARY_ROUTES: Readonly<Record<string, ActionClass>> = Object.freeze({
   'GET /api/company-guidance': 'read', 'GET /api/review-criteria': 'read',
   'GET /api/projects': 'read',
+  'GET /api/project/:slug/workdirs': 'read', 'POST /api/project/:slug/workdirs': 'record',
+  'GET /api/staff/:handle/workdirs': 'read', 'POST /api/staff/:handle/workdirs': 'record',
+  'GET /api/session/:id/workdirs': 'read', 'POST /api/session/:id/workdirs': 'record',
   'GET /api/staff/:handle/activity': 'read', 'GET /api/settings': 'read', 'GET /api/model-options': 'read', 'GET /api/state': 'read',
   'GET /api/staff/:handle': 'read', 'GET /api/staff/:handle/progress': 'read', 'GET /api/session/:id': 'read',
   'GET /api/session/:id/log': 'read', 'GET /api/session/:id/record': 'read', 'GET /api/conversation-page': 'read',

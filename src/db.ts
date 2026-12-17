@@ -515,6 +515,10 @@ export class DB {
         this.ensureColumn('sessions', 'active_prompt', 'TEXT');   // T-66: JSON { text, convs } retained until the turn outcome commits
         this.ensureColumn('sessions', 'private_broadcast', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('sessions', 'first_prompt_state', 'INTEGER NOT NULL DEFAULT 0'); // 0 unprepared, 1 prepared in flight/queued, 2 settled
+        for (const table of ['projects', 'staff', 'sessions']) {
+          this.ensureColumn(table, 'additional_workdirs', "TEXT NOT NULL DEFAULT '[]'");
+          this.ensureColumn(table, 'workdirs_version', 'INTEGER NOT NULL DEFAULT 0');
+        }
         this.ensureColumn('sessions', 'role_workdir_ids', "TEXT NOT NULL DEFAULT '[]'");
         this.ensureColumn('projects', 'startup_guidance', "TEXT NOT NULL DEFAULT ''");
         this.ensureColumn('startup_guidance', 'review_criteria', "TEXT NOT NULL DEFAULT '[]'");   // T-245: ordered [{id,text}] every review must answer
@@ -534,6 +538,7 @@ export class DB {
         this.ensureColumn('landings', 'sync_detail', 'TEXT');
         this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
         this.ensureColumn('sessions', 'switch_json', 'TEXT');   // T-7: a model/account change or handover waiting to be applied, and how the session came to be (JSON)
+        this.ensureColumn('sessions', 'workdirs_told', 'TEXT');
         this.ensureColumn('sessions', 'network_told', 'TEXT');   // T-8: the network label last announced to the agent; a change is announced in the next turn
         // T-57: a database made by an earlier cut of the usage tables lacks these; the archive indexes need them, so they come after
         for (const t of ['usage_samples', 'usage_resets']) {

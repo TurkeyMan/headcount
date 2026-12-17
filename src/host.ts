@@ -57,7 +57,7 @@ const noBackground = (i: HookInput): HookJSONOutput =>
  * Rendered fresh for every turn, so it is current on resume and, being system text, survives compaction. The home's AGENTS.md is a
  * readable copy only. No standing guidance is hard-coded here.
  */
-export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs = workerWorkdirsFromEnv(), sandbox?: CodexSandbox): string {
+export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs = workerWorkdirsFromEnv(), sandbox?: CodexSandbox, additionalWorkdirs = h.sessionAdditionalWorkdirs(session)): string {
   const me = h.staff(session.staff_id);
   const out: string[] = [];
   const role = executionRole(h, session);
@@ -71,6 +71,7 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
   if (sharedWorkdirs.length) out.push(`## Shared work directories\nThe operator grants all roles in this host these additional write directories: ${JSON.stringify(sharedWorkdirs)}. Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.`);
   const roleWorkdirs = availableRoleWorkdirs(h.sessionRoleWorkdirs(session));
   if (roleWorkdirs.length) out.push(`## Role work directories\nThe operator assigned these additional directories to your session's role: ${JSON.stringify(roleWorkdirs)}. Runtime and tool permissions still apply.`);
+  if (additionalWorkdirs.length) out.push(`## Project, worker and session work directories\n${JSON.stringify(additionalWorkdirs)}. Runtime and tool permissions still apply.`);
   return out.join('\n\n');
 }
 
@@ -104,7 +105,7 @@ function executionRole(h: Harness, s: Session) {
   return s.position_id ? h.position(s.position_id) : h.seatsOf(s.staff_id)[0];
 }
 
-type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox };
+type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox; workspace?: ReturnType<Host['workspace']> };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
 export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean;
@@ -880,7 +881,9 @@ export class Host {
    *  The session's own ticket grants nothing unless they are its assignee. Shared operator roots apply to every role (D60). */
   private workspace(session: Session) {
     const roleWorkdirs = availableRoleWorkdirs(this.h.sessionRoleWorkdirs(session));
-    return { roleWorkdirs, ...workerWorkspace(session.home_dir!, this.opts.sharedWorkdirs, this.h.grantedDirs(session.staff_id), roleWorkdirs) };
+    const additionalWorkdirs = this.h.sessionAdditionalWorkdirs(session);
+    return { roleWorkdirs, additionalWorkdirs, ...workerWorkspace(session.home_dir!, this.opts.sharedWorkdirs,
+      this.h.grantedDirs(session.staff_id), [...roleWorkdirs, ...additionalWorkdirs]) };
   }
 
   /** T-8: the network this session gets on its next turn, from its role (the session's position, else the first seat) and the operator ceiling. */
@@ -902,7 +905,7 @@ export class Host {
       status: 'configured' as const };
   }
 
-  private policy(sessionId: number): CanUseTool {
+  private policy(sessionId: number, extra = this.h.sessionAdditionalWorkdirs(this.h.session(sessionId))): CanUseTool {
     return async (toolName, input, o) => {
       if (toolName.startsWith('mcp__harness__')) return { behavior: 'allow' };
       const session = this.h.session(sessionId);
@@ -910,12 +913,13 @@ export class Host {
       const roleWorkdirs = availableRoleWorkdirs(this.h.sessionRoleWorkdirs(session));
       const ok = (p: string) => {
         if (allowed.some(d => inside(d, p))) return true;
+        if (this.h.additionalWorkdirContains(extra, p)) return true;
         if (!roleWorkdirs.some(d => inside(d, p))) return false;
         const canonical = canonicalIfAvailable(p);
         return !!canonical && roleWorkdirs.some(d => inside(d, p) && inside(d, canonical));
       };
       const deny = (p: string) => ({ behavior: 'deny' as const,
-        message: `${p} is outside your workspace. You may write in your home directory and your assigned-ticket/operator-configured work directories (${[...new Set([...allowed, ...roleWorkdirs])].join(', ')}). If the task needs another location, ask the ticket owner to grant it, or escalate.` });
+        message: `${p} is outside your workspace. You may write in your home directory and your assigned-ticket/operator-configured work directories (${[...new Set([...allowed, ...roleWorkdirs, ...extra])].join(', ')}). If the task needs another location, ask the ticket owner to grant it, or escalate.` });
       if (FILE_WRITE_TOOLS.has(toolName)) {
         const target = String(input.file_path ?? input.notebook_path ?? '');
         return target && ok(resolve(cwd, target)) ? { behavior: 'allow' } : deny(target || '(no path)');
@@ -1111,9 +1115,13 @@ export class Host {
     const sandbox = this.sessionSandbox(s);
     const network = coordinated ? undefined : this.network(s, sandbox);
     const networkLine = network && networkNotice(s.network_told, network);
+    const workspace = this.workspace(s);
+    const reportedWorkdirs = JSON.stringify(workspace.additionalWorkdirs);
+    const workdirsLine = reportedWorkdirs !== (s.workdirs_told ?? '[]')
+      ? `[Project, worker and session write folders for this turn: ${reportedWorkdirs}. Home and other grants are separate.]` : '';
     const providerPrompt = (hasUnreadBroadcast
       ? prompt + '\n\n[There are unread announcements in your Inbox. Use inbox(broadcasts_only=true, mark_read=true) to read them. No acknowledgement or reply is expected.]'
-      : prompt) + (networkLine ? '\n\n' + networkLine : '');
+      : prompt) + (networkLine ? '\n\n' + networkLine : '') + (workdirsLine ? '\n\n' + workdirsLine : '');
     this.opts.log(`${tag} turn ${s.turns + 1} (${s.runtime ?? 'claude'}${s.model ? ` ${s.model}` : ''}${account ? `, ${account.name}` : ''})${` ← ${prompt.split('\n')[0].slice(0, 120)}`}`);
     this.transcript(sessionId, `PROMPT ${providerPrompt}`);
     try {
@@ -1140,7 +1148,7 @@ export class Host {
         this.reportedEffortFallback.set(s.id, unsupported);
         this.opts.log(`${tag} effort "${unsupported}" unavailable for ${s.model ?? 'the active model'}; using runtime default`);
       } else if (!unsupported) this.reportedEffortFallback.delete(s.id);
-      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, network, sandbox, effort: value ?? undefined };
+      const turn: Turn = { s, me, prompt: providerPrompt, home, account, tag, network, sandbox, effort: value ?? undefined, workspace };
       if (coordinated) {
         // Retain the fully prepared input (including switch/start context), once.
         h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs, wake: startWake }), sessionId);
@@ -1150,7 +1158,7 @@ export class Host {
         else result = await enterProviderTurn(h, {
           company: h.context.id, companyHome: h.context.home, request: `S-${s.id}:turn-${s.turns + 1}`,
           reason: 'turn', session: s.id, turn: s.turns + 1, account: account.id, runtime: s.runtime,
-          model: s.model, effort: turn.effort, home, prompt: providerPrompt, workdirs: this.workspace(s).writableDirectories,
+          model: s.model, effort: turn.effort, home, prompt: providerPrompt, workdirs: workspace.writableDirectories,
         }, { signal: entryAbort.signal, onLive: live => {
           if (typeof live?.abort !== 'function' || (live.steer !== undefined && typeof live.steer !== 'function'))
             throw Error('Invalid coordinated runtime control');
@@ -1254,6 +1262,7 @@ export class Host {
     if (out.quotaCluster != null) try { this.quota.end(out.quotaCluster, ledgerId); }
       catch (e) { this.opts.log(`${tag} could not close the turn's quota cluster: ${(e as Error).message}`); }
     // T-8: only a turn that completed has shown the agent its network line; a failed one announces it again next time
+    if (workdirsLine && !out.error) h.db.run('UPDATE sessions SET workdirs_told=? WHERE id=?', reportedWorkdirs, sessionId);
     if (network && network.label !== s.network_told && !out.error) try { h.db.run('UPDATE sessions SET network_told=? WHERE id=?', network!.label, sessionId); }
     catch (e) { this.opts.log(`${tag} could not record the network notice: ${(e as Error).message}`); }
     // What happens to the session is decided once, before anything is written, by afterTurn(). The normal path applies it with
@@ -1349,7 +1358,7 @@ export class Host {
   }
 
   /** A turn in Claude Code, through the Agent SDK. The harness tools are served in-process. */
-  private async runClaude({ s, me, prompt, home, account, tag, effort, sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
+  private async runClaude({ s, me, prompt, home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, ac = new AbortController();
     const ctx: Ctx = { h, staffId: me.id, sessionId, home };
     const server = createSdkMcpServer({
@@ -1431,10 +1440,10 @@ export class Host {
         prompt: input(),
         options: {
           cwd: home,
-          additionalDirectories: this.workspace(s).additionalDirectories,
-          systemPrompt: { type: 'preset', preset: 'claude_code', append: buildSystemPrompt(h, s, this.opts.sharedWorkdirs) },
+          additionalDirectories: workspace.additionalDirectories,
+          systemPrompt: { type: 'preset', preset: 'claude_code', append: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, undefined, workspace.additionalWorkdirs) },
           mcpServers: { harness: server },
-          canUseTool: this.policy(sessionId),
+          canUseTool: this.policy(sessionId, workspace.additionalWorkdirs),
           // A hook, not canUseTool: Claude Code auto-allows read-only commands (e.g. `sleep`) without asking canUseTool.
           hooks: { PreToolUse: [{ hooks: [async (i) => noBackground(i)] }] },
           permissionMode: 'default',
@@ -1507,7 +1516,7 @@ export class Host {
   }
 
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
-  private async runCodex({ s, me, prompt, home, account, tag, effort, sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
+  private async runCodex({ s, me, prompt, home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     // Only the four variables the harness MCP child needs (env_vars below); its shells get none of them (T-303).
@@ -1588,7 +1597,7 @@ export class Host {
       if (aborted) throw new Error('aborted by host');
       const backendDefault = h.switchState(s).backend_default;
       // Supply the pinned model on resume so Codex reloads its profile defaults instead of restoring prior reasoning settings.
-      const common = { cwd: home, approvalPolicy: 'never', sandbox: sandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, sandbox), model: s.model ?? (backendDefault ? undefined : process.env.HARNESS_CODEX_MODEL) };
+      const common = { cwd: home, approvalPolicy: 'never', sandbox: sandbox === 'full' ? 'danger-full-access' : 'workspace-write', developerInstructions: buildSystemPrompt(h, s, this.opts.sharedWorkdirs, sandbox, workspace.additionalWorkdirs), model: s.model ?? (backendDefault ? undefined : process.env.HARNESS_CODEX_MODEL) };
       type ThreadResult = { thread: { id: string; path?: string | null }; model?: string };
       const openThread = async (method: 'thread/start' | 'thread/resume', params: object) => {
         const result = await srv.request<ThreadResult>(method, params);
@@ -1638,7 +1647,7 @@ export class Host {
         }
       }
       if (thread?.path) this.codexPaths.set(threadId, thread.path);
-      const extra = this.workspace(s).additionalDirectories;
+      const extra = workspace.additionalDirectories;
       if (aborted) throw new Error('aborted by host');
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }], effort: effort ?? null,
         sandboxPolicy: sandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, network.on) })).turn.id;
@@ -1665,7 +1674,7 @@ export class Host {
    * tools come from the same session-scoped MCP child Codex uses, whose credentials go only to that child. The ACP session ID is
    * kept bound to this session's account and home: a session never resumes on another profile (applySwitch refuses it).
    */
-  private async runGemini({ s, prompt, home, account, effort }: Turn): Promise<Outcome> {
+  private async runGemini({ s, prompt, home, account, effort, workspace = this.workspace(s) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id;
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     const { env: accountEnvironment, error: envError } = accountProcessEnv(h, account);
@@ -1694,7 +1703,7 @@ export class Host {
       ].join('\n');
       result = await Promise.race([
         runAcpTurn({ proc, cwd: home, prompt, resumeId: s.sdk_session_id, model: s.model, effort: effort ?? null, signal: ctl.signal, nativeTools,
-          systemPrompt: `${buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox)}\n\n${schemaGuide}`,
+          systemPrompt: `${buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox, workspace.additionalWorkdirs)}\n\n${schemaGuide}`,
           // A name no other configured server can share (stable per session, so agy's per-server cache does not grow per turn),
           // and the exact tools the bridge serves this staff member (gemini-runtime bridgeCall).
           mcp: { name: bridge, tools: [TOOL_SCHEMA_LOOKUP, ...toolsFor(h, s.staff_id).map(t => t.name)], command: process.execPath, args: ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'],

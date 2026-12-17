@@ -470,6 +470,18 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const c = webConversation(h, meId, Number(m[1]), raw === null ? undefined : Number(raw));
       return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
     }],
+    ['GET /api/project/:slug/workdirs', /^\/api\/project\/([\w-]+)\/workdirs$/, m =>
+      h.additionalWorkdirs(meId, 'project', m[1])],
+    ['POST /api/project/:slug/workdirs', /^\/api\/project\/([\w-]+)\/workdirs$/, (m, body) =>
+      h.saveAdditionalWorkdirs(meId, 'project', m[1], body?.folders, body?.version)],
+    ['GET /api/staff/:handle/workdirs', /^\/api\/staff\/([\w-]+)\/workdirs$/, m =>
+      h.additionalWorkdirs(meId, 'worker', m[1])],
+    ['GET /api/session/:id/workdirs', /^\/api\/session\/S?-?(\d+)\/workdirs$/, m =>
+      h.additionalWorkdirs(meId, 'session', Number(m[1]))],
+    ['POST /api/staff/:handle/workdirs', /^\/api\/staff\/([\w-]+)\/workdirs$/, (m, body) =>
+      h.saveAdditionalWorkdirs(meId, 'worker', m[1], body?.folders, body?.version)],
+    ['POST /api/session/:id/workdirs', /^\/api\/session\/S?-?(\d+)\/workdirs$/, (m, body) =>
+      h.saveAdditionalWorkdirs(meId, 'session', Number(m[1]), body?.folders, body?.version)],
     ['GET /api/projects', /^\/api\/projects$/, () => projectSummary(h)],
     ['GET /api/positions', /^\/api\/positions$/, () => h.positions().map(p => ({
       slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage, network: p.network ?? null, network_applies: !hasProviderEntry(h), exhaustion_migration: p.exhaustion_migration ?? 'off',

@@ -25,7 +25,7 @@ import { ghPrHead, githubPrUrl } from './pr-heads.ts';
 import type { PrHeadReader } from './pr-heads.ts';
 import { renderEntry } from './startup-documents.ts';
 import type { CodexSandbox } from './codex-sandbox.ts';
-import { sharedWorkerWorkdirs } from './worker-workdirs.ts';
+import { availableRoleWorkdirs, canonicalIfAvailable, containsPath, isProtectedWorkdir, sharedWorkerWorkdirs } from './worker-workdirs.ts';
 import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
 import type { CodeRef, CodeRefFields } from './code-refs.ts';
 import { awarenessNoticeSql, batchedNoticeSql, QUIET_TYPES } from './notices.ts';
@@ -71,7 +71,11 @@ export const BROADCAST_TYPE = 'notice.broadcast';
 /** T-237: a deleted worker's tombstone is renamed to this prefix plus its id, and shown as "Deleted worker". */
 export const DELETED_HANDLE_PREFIX = 'deleted-worker-', DELETED_WORKER_NAME = 'Deleted worker';
 export const BROADCAST_DELIVERIES = ['next_turn', 'wake_related_idle', 'wake_all_idle'] as const;
+export type WorkdirScope = 'project' | 'worker' | 'session';
+const WORKDIR_TABLE = { project: 'projects', worker: 'staff', session: 'sessions' } as const;
+
 export type Session = {
+  workdirs_told?: string | null;
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   private_broadcast: number;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
@@ -223,6 +227,86 @@ export class Harness {
   /** Whether this instance applies the CI gate. Stored gate rows are staged policy only: normal Serve and MCP never pass
    *  activation, so they keep the ungated lifecycle until a trusted activation path exists. */
   readonly ciActivated: boolean;
+  private peerCompanyHomes: readonly string[] = [];
+
+  // Supplied by the verified company registry during startup, never from a request.
+  setPeerCompanyHomes(homes: readonly string[]): void {
+    this.peerCompanyHomes = [...homes];
+  }
+
+  private protectedWorkdir(path: string): boolean {
+    const homes = [this.context.home, ...this.peerCompanyHomes].map(home => canonicalIfAvailable(home) ?? home);
+    return isProtectedWorkdir(path, homes);
+  }
+
+  private availableAdditionalWorkdirs(paths: readonly string[]) {
+    return availableRoleWorkdirs(paths).filter(path => !this.protectedWorkdir(path));
+  }
+
+  private workdirRecord(scope: WorkdirScope, ref: string | number) {
+    const id = scope === 'project' ? this.project(ref).id : scope === 'session' ? this.sessionRef(ref).id : this.staff(ref).id;
+    const table = WORKDIR_TABLE[scope];
+    const row = this.db.get<{ additional_workdirs: string; workdirs_version: number }>(
+      `SELECT additional_workdirs,workdirs_version FROM ${table} WHERE id=?`, id)!;
+    return { id, table, configured: JSON.parse(row.additional_workdirs) as string[], version: row.workdirs_version };
+  }
+
+  canManageAdditionalWorkdirs(by: number): boolean {
+    const actor = this.staff(by);
+    return actor.kind === 'human' && actor.status === 'active' && this.canManage(actor);
+  }
+
+  additionalWorkdirs(by: number, scope: WorkdirScope, ref: string | number) {
+    if (!this.canManageAdditionalWorkdirs(by)) fail('Only a human manager can manage additional working folders.');
+    const { configured, version } = this.workdirRecord(scope, ref);
+    return { configured, available: this.availableAdditionalWorkdirs(configured), version };
+  }
+
+  saveAdditionalWorkdirs(by: number, scope: WorkdirScope, ref: string | number, input: unknown, version: unknown) {
+    if (!this.canManageAdditionalWorkdirs(by)) fail('Only a human manager can manage additional working folders.');
+    if (!Array.isArray(input) || input.length > 64) fail('Additional folders must be a list of up to 64 absolute directory paths.');
+    return this.db.tx(() => {
+      const record = this.workdirRecord(scope, ref);
+      if (version !== record.version) fail('The folder list changed. Reload before saving.');
+      if (scope === 'worker' && this.staff(record.id).kind !== 'agent') fail('Only workers have additional working folders.');
+      if (scope === 'session' && this.session(record.id).status === 'done') fail('This session has ended.');
+      const paths = new Set<string>();
+      for (const candidate of input as unknown[]) {
+        let path: string;
+        try {
+          // An unavailable saved entry can be kept while other entries are edited.
+          path = typeof candidate === 'string' && record.configured.includes(candidate)
+            ? candidate : sharedWorkerWorkdirs([candidate])[0];
+        } catch (error) { return fail((error as Error).message); }
+        if (this.protectedWorkdir(path) || this.protectedWorkdir(canonicalIfAvailable(path) ?? path))
+          fail('Additional folders cannot include a filesystem root, a company database folder, or an ancestor of one.');
+        paths.add(path);
+      }
+      const configured = [...paths];
+      if (JSON.stringify(configured) === JSON.stringify(record.configured))
+        return { configured, available: this.availableAdditionalWorkdirs(configured), version: record.version };
+      this.db.run(`UPDATE ${record.table} SET additional_workdirs=?,workdirs_version=workdirs_version+1 WHERE id=?`, JSON.stringify(configured), record.id);
+      return { configured, available: this.availableAdditionalWorkdirs(configured), version: record.version + 1 };
+    });
+  }
+
+  sessionAdditionalWorkdirs(session: Session): string[] {
+    const roleProject = (session.position_id ? this.position(session.position_id) : this.seatsOf(session.staff_id)[0])?.project_id;
+    const ticket = session.ticket_id ? this.ticket(session.ticket_id) : undefined;
+    const projects = new Set([roleProject, ticket?.assignee_id === session.staff_id && ticket.status !== 'done' && ticket.status !== 'cancelled' ? ticket.project_id : null]);
+    const paths = this.workdirRecord('worker', session.staff_id).configured;
+    if (session.id) paths.push(...this.workdirRecord('session', session.id).configured);
+    for (const project of projects) if (project != null) paths.push(...this.workdirRecord('project', project).configured);
+    return this.availableAdditionalWorkdirs([...new Set(paths)]);
+  }
+
+  // A file path may enter a protected company location through a descendant alias.
+  additionalWorkdirContains(roots: readonly string[], path: string): boolean {
+    const actual = canonicalIfAvailable(path);
+    if (!actual || this.protectedWorkdir(actual)) return false;
+    return this.availableAdditionalWorkdirs(roots).some(root => containsPath(root, path) && containsPath(root, actual));
+  }
+
   constructor(db: DB = new DB(), ciActivated = false) {
     this.db = db;
     this.ciActivated = ciActivated;
@@ -3661,6 +3745,9 @@ export class Harness {
       const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,prompt_wake,ticket_id,home_dir,switch_json,runtime,model,account_id,effort,first_prompt_state,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', mergeWake(['start', 'handover'], s.prompt ? s.prompt_wake : null), s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, ho ? ho.effort ?? null : reselected ? null : s.effort ?? null, carriedFirstPrompt ? 1 : 0,
         this.snapshotRoleWorkdirs(s.position_id), now(), now());
+      // Only this same-worker replacement inherits the session list. The live
+      // transfer between workers follows its target session's own settings.
+      this.db.run(`UPDATE sessions SET additional_workdirs=(SELECT additional_workdirs FROM sessions WHERE id=?) WHERE id=?`, s.id, to);
       if (reselected?.choice) this.emitSelected(to, me.id, reselected);
       this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', prompt_wake='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
       // a session that is not mid-turn has no turn end to close it: close it now

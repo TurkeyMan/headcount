@@ -791,8 +791,12 @@ function mountNormalProjects(company) {
     const encoded=encodeURIComponent(slug);
     const path='project/'+encoded+'/forge';
     const write=(name,args)=>tool(name,args,'#/projects/'+encoded);
-    const forgeHost=el('section'),policyHost=el('section'),ciHost=el('section'),criteriaHost=el('section');
-    settings.replaceChildren(forgeHost,el('section',{},el('h2',{},'Landing requirements'),policyHost,ciHost,criteriaHost));
+    const forgeHost=el('section'),policyHost=el('section'),ciHost=el('section'),criteriaHost=el('section'),foldersHost=el('section');
+    void mountWorkdirEditor(foldersHost, 'project/'+encoded+'/workdirs', {
+      title:'Project folders',description:'Workers on this project inherit these folders from their role or assigned session ticket. Changes take effect on the next turn.',
+      current:isCurrent,
+    });
+    settings.replaceChildren(forgeHost,foldersHost,el('section',{},el('h2',{},'Landing requirements'),policyHost,ciHost,criteriaHost));
     const ci=mountProjectForgeCi({host:ciHost,slug,read:()=>api(path),write,current:isCurrent});
     mountProjectForge({host:forgeHost,slug,read:()=>api(path),write,current:isCurrent,
       onSave:()=>{void ci.then(view=>view.refresh()).catch(()=>{});}});
@@ -2351,13 +2355,22 @@ async function viewStaff(handle, tab) {
     let current = d.sessions[0].id, count = -1;
     const log = el('div', { class: 'log' });
     const progress = workerProgressLine();
-    const picker = el('select', { style: 'width:auto;max-width:100%', onchange: () => { current = picker.value; count = -1; progress.update(null); load(); } },
+    const picker = el('select', { 'aria-label': 'Session', style: 'width:auto;max-width:100%', onchange: () => {
+      current = picker.value;
+      folderSelection = undefined;
+      foldersHost.replaceChildren();
+      count = -1;
+      progress.update(null);
+      load();
+    } },
       d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · ${sessionCostLabel(s)}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
     const info = el('div', { class: 'muted', style: 'margin-top:8px' });
     // T-304: burn over time for the selected session and the whole worker; the session link follows the picker.
     const sessionBurn = burnLink(current, 'session burn');
     sessionBurn.addEventListener('click', () => { sessionBurn.href = '#/burn/' + encodeURIComponent(current); });
     const burnLinks = el('span', { style: 'margin-left:10px' }, sessionBurn, ' ', burnLink('@' + handle, 'worker burn'));
+    const foldersHost = el('div');
+    let folderSelection;
     const KIND = { PROMPT: 'received', STEER: 'received while working', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
     // T-7: the activity log (the harness's short notes) or the full record (every message, call and result, across runtimes)
     let view = 'log';
@@ -2365,6 +2378,17 @@ async function viewStaff(handle, tab) {
       el('button', { 'data-v': v, class: v === view ? 'on' : '', onclick: () => { view = v; count = -1; views.querySelectorAll('button').forEach(b => b.className = b.dataset.v === view ? 'on' : ''); load(); } }, label)));
     const RKIND = { text: r => r === 'user' ? 'received' : 'said', call: () => 'called', result: () => 'result' };
     const mb = n => n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' kB';
+    function syncFolders(session) {
+      const key = session.id + (session.status === 'done' ? ':done' : ':live');
+      if (calls.origin || folderSelection === key) return;
+      folderSelection = key;
+      const editor = el('div');
+      foldersHost.replaceChildren(editor);
+      void mountWorkdirEditor(editor,`session/${session.id}/workdirs`,{
+        title:'Session folders',description:'These folders apply to this session and carry over when the same worker hands over to a new session. Changes take effect on its next turn.',
+        current:()=>isCurrent()&&editor.isConnected&&current===session.id, editable:session.status!=='done',
+      });
+    }
     let loads = 0;   // T-78: newest selection/view/poll wins, including full-record loads
     async function load() {
       const want = current, wantView = view, mine = ++loads;
@@ -2374,6 +2398,7 @@ async function viewStaff(handle, tab) {
       if (i < 0) return;
       const s = d.sessions[i] = fresh, sw = s.switching || {};
       progress.update(s.progress);
+      syncFolders(s);
       info.replaceChildren(spendChip(s.spend, 'session'), ' A session is the agent\'s private working context; nobody else reads it. ',
         `Runs in ${({ codex: 'Codex', gemini: 'Gemini' })[s.runtime] || 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.selection ? `Selected at creation: ${s.selection.model ?? 'the provider default'} on ${s.selection.account}. ${s.selection.reason}. ` : '', ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
         s.record_bytes ? `Record ${mb(s.record_bytes)}. ` : '', sw.from ? `Took over from ${sw.from}. ` : '', sw.to ? `Handed over to ${sw.to}. ` : '',
@@ -2433,7 +2458,7 @@ async function viewStaff(handle, tab) {
     const earlier = d.sessions.length > 1 ? el('div', { class: 'muted', style: 'margin:4px 0' }, `${d.sessions.length - 1} earlier session${d.sessions.length > 2 ? 's' : ''} for this agent: ${d.sessions.slice(1).map(x => `${x.id} (${x.turns} turns${x.error ? ', ' + x.error.slice(0, 40) : ''})`).join(', ')}. Pick one above to read it.`) : null;
     // Keep progress above the scroller so it is visible when the transcript opens at the latest entry.
     body.before(progress.node);
-    body.append(el('div', { class: 'sesshead' }, el('label', { style: 'font-weight:600;margin-right:6px' }, 'Session'), picker, views, burnLinks, earlier, info, moveBox), log); main.append(composer);
+    body.append(el('div', { class: 'sesshead' }, el('label', { style: 'font-weight:600;margin-right:6px' }, 'Session'), picker, views, burnLinks, earlier, info, moveBox), foldersHost, log); main.append(composer);
     try { await load(); }
     catch (e) { if (isCurrent()) throw e; }
     if (isCurrent()) { body.scrollTop = body.scrollHeight; every(load); }
@@ -2456,6 +2481,13 @@ async function viewStaff(handle, tab) {
       d.persona ? [el('h2', {}, 'Persona'), el('div', { class: 'card' }, el('pre', {}, d.persona))] : null,
       agent ? [el('h2', {}, 'Standing prompt for the next turn'), el('div', { class: 'card' }, el('pre', {}, d.system_prompt))] : null].flat(Infinity).filter(Boolean));
   } else if (tab === 'settings') {
+    if (!calls.origin) {
+      const foldersHost = el('div');
+      body.append(foldersHost);
+      void mountWorkdirEditor(foldersHost,`staff/${encodeURIComponent(handle)}/workdirs`,{
+        title:'Worker folders',description:'These folders follow this worker across sessions. Changes take effect on the next turn.',current:isCurrent,
+      });
+    }
     const name = el('input', { value: d.name });
     const runtime = await runtimePicker(d.account, d.model, { ...d.fallback, by_account: d.by_account, savedEffort: d.effort }, [], api);
     const { account, model, says, effortField } = runtime;
@@ -3360,23 +3392,38 @@ function roleRuntimeEditor(p, accounts, recentPairs = []) {
   };
 }
 
-function roleWorkdirsView(workdirs, saveFolders) {
+async function mountWorkdirEditor(host, path, {title,description,current,editable=true}) {
+  try {
+    const view = await api(path);
+    if (!current() || !view) return;
+    const save = editable ? (folders, version) => {
+      if (!current()) throw new Error('This folder editor is no longer active.');
+      return api(path,{folders,version});
+    } : undefined;
+    host.replaceChildren(roleWorkdirsView(view,save,{title,description}));
+  } catch (error) {
+    if (current()) host.replaceChildren(el('p',{class:'muted'},error.message));
+  }
+}
+
+function roleWorkdirsView(workdirs, saveFolders, {title='Additional folders',
+  description='Sessions start in their own home folder. New sessions also inherit these folders from their role. Removing a folder takes effect on the next turn. Shared and assigned ticket folders can grant access separately.'} = {}) {
   const roots = list => list.length ? el('ul', {}, list.map(path => el('li', {}, el('code', {}, path))))
     : el('p', { class: 'muted' }, 'No additional folders.');
   const preview = view => el('div', {},
     view.configured.some(path => !view.available.includes(path))
       ? el('p', { class: 'muted' }, 'Unavailable or redirected folders are skipped.') : null,
-    el('h3', {}, 'Shared across roles'), roots(view.shared),
+    view.shared ? [el('h3', {}, 'Shared across roles'), roots(view.shared),
     el('details', {}, el('summary', {}, 'Folders sent to each backend'),
       el('h3', {}, 'Claude'), roots(view.claude),
       el('p', { class: 'muted' }, 'Used by the SDK and Harness file-tool checks. Shell confinement depends on the host.'),
       el('h3', {}, 'Codex'), view.codex === null
-        ? el('p', { class: 'muted' }, 'Full access is enabled. Codex does not receive a writable-root policy.') : roots(view.codex)));
+        ? el('p', { class: 'muted' }, 'Full access is enabled. Codex does not receive a writable-root policy.') : roots(view.codex))] : null);
   const report = el('div', {}, preview(workdirs));
   const paths = [...workdirs.configured];
   let version = workdirs.version;
-  const selected = el('select', { size: '4', 'aria-label': 'Role folders' });
-  const path = el('input', { id: 'role-folder-path', placeholder: 'Absolute folder path' });
+  const selected = el('select', { size: '4', 'aria-label': workdirs.shared ? 'Role folders' : title });
+  const path = el('input', { id: workdirs.shared ? 'role-folder-path' : title.toLowerCase().replaceAll(' ', '-') + '-path', placeholder: 'Absolute folder path' });
   const add = act('Add folder', () => change('add'), '');
   const edit = act('Update selected', () => change('edit'), '');
   const remove = act('Remove selected', () => change('remove'), '');
@@ -3411,8 +3458,8 @@ function roleWorkdirsView(workdirs, saveFolders) {
   };
   selected.addEventListener('change', () => { path.value = selected.value; });
   draw();
-  return el('section', { class: 'card' }, el('h2', {}, 'Additional folders'),
-    el('p', { class: 'muted' }, 'Sessions start in their own home folder. New sessions also inherit these folders from their role. Removing a folder takes effect on the next turn. Shared and assigned ticket folders can grant access separately.'),
+  return el('section', { class: 'card' }, el('h2', {}, title),
+    el('p', { class: 'muted' }, description),
     saveFolders ? controls : roots(paths), report);
 }
 
