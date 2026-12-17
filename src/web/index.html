@@ -320,6 +320,7 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 <script type="module">
 import { octicon } from "/assets/octicons.js";
 import { prControl, prChoices, prLinks } from "/assets/pr-status.js";
+import { linkPrRefs, setKnownPrRepos, withPrContext } from "/assets/pr-ref.js";
 import { createManagementApplication } from "/assets/management-application.js";
 import { loadRoleAccess, renderRoleUnavailable, scopedRoleRuntimePicker } from "/assets/role-access.js";
 import { mountRoleCreate } from "/assets/role-create.js";
@@ -548,9 +549,9 @@ function linkify(text, ticketRefs) {
   const frag = document.createDocumentFragment(); let last = 0;
   for (const m of String(text).matchAll(/\b(T-\d+|C-\d+(?::[1-9]\d*\b)?|kb:[a-z0-9-]+)|(?<![\w.])@[a-z0-9][a-z0-9_-]*/g)) {
     const ref = m[0], t = ticketRefs && !/\w/.test(text[m.index + ref.length] || '') && Object.hasOwn(ticketRefs, ref) ? ticketRefs[ref] : null;
-    frag.append(text.slice(last, m.index), isDeletedRef(ref) ? deletedWorker() : el('a', { href: hrefFor(ref), title: t ? `${ref} ${t.title}` : null }, t && t.short ? `${ref} ${t.short}` : ref)); last = m.index + ref.length;
+    frag.append(linkPrRefs(text.slice(last, m.index)), isDeletedRef(ref) ? deletedWorker() : el('a', { href: hrefFor(ref), title: t ? `${ref} ${t.title}` : null }, t && t.short ? `${ref} ${t.short}` : ref)); last = m.index + ref.length;
   }
-  frag.append(text.slice(last)); return frag;
+  frag.append(linkPrRefs(text.slice(last))); return frag;
 }
 /** Long-form text as markdown (T-272), with refs still linked. `compact` keeps a one-paragraph text inline. */
 const md = (text, compact = false) => renderMarkdown(text, { inline: linkify, refHref: hrefFor, compact });
@@ -1842,7 +1843,7 @@ document.addEventListener('keydown', e => {
 addEventListener('hashchange', closeMenu);
 addEventListener('resize', closeMenu);
 document.getElementById('side')?.addEventListener('scroll', closeMenu);
-async function refresh() { if(injectedContext===null)return;const state=await api('state');S=state;renderSide();syncStartbar(); }
+async function refresh() { if(injectedContext===null)return;const state=await api('state');S=state;setKnownPrRepos(state.pr_repos);renderSide();syncStartbar(); }
 
 async function route() {
   const epoch=contextEpoch,sequence=++routeEpoch;
@@ -2780,7 +2781,7 @@ async function viewTickets(id) {
     try{
       const ticket=await api('ticket/'+id,undefined,abort.signal);if(!current()||request!==detailRequest)return;
       detailError.textContent='';const json=JSON.stringify(ticket);
-      if(json!==seenDetail){seenDetail=json;detailBody.replaceChildren(renderTicket(ticket));}
+      if(json!==seenDetail){seenDetail=json;detailBody.replaceChildren(withPrContext(ticket,()=>renderTicket(ticket)));}
     }catch(error){if(current()&&request===detailRequest)detailError.textContent=String(error.message||error);}
   }
   await Promise.all([loadList(),loadDetail()]);if(current())every(loadDetail,4000);

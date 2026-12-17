@@ -20,13 +20,13 @@ const html=fs.readFileSync(new URL('../src/web/index.html',import.meta.url),'utf
 const source=html.slice(html.indexOf('const ticketFilterStates=new Map();'),html.indexOf('// ── knowledge base'));
 assert.equal((source.match(/await import\('\/assets\/ticket-filters.js'\)/g)||[]).length,1);
 const pending=[],main=el('main'),sidebar=el('aside'),root=el('div',{},main,sidebar),polls=[],renders=[];
-const factory=new Function('filterModule','el','main','document','fetch','every','ticketRow','renderTicket','shell',
+const factory=new Function('filterModule','el','main','document','fetch','every','ticketRow','renderTicket','shell','withPrContext',
  `let contextEpoch=0,routeEpoch=1,injectedContext,COMPANY=null,ticketView=null;const editTicket=()=>{};const api=(path,body,signal)=>fetch('/api/'+path,{signal}).then(async response=>{const value=await response.json();if(!response.ok)throw Error(value.error);return value;});${source.replace("await import('/assets/ticket-filters.js')",'await Promise.resolve(filterModule)')}
  return {viewTickets,dispose:()=>invalidateTicketFilters(),snapshot:()=>ticketFilterStates.get('legacy')};`);
 const control=factory({createTicketFilters,ticketFilterParams},el,main,document,
  (url,options)=>new Promise(resolve=>pending.push({url,signal:options.signal,resolve,done:false})),fn=>polls.push(fn),
  (t,on,href)=>el('a',{href,'data-ticket-ref':t.ref},t.ref),
- t=>{const node=el('article',{},t.ref),draft=el('input');draft.value='unsaved selected detail';node.append(draft);renders.push(node);return node;},{setSidebar:(_view,node)=>sidebar.replaceChildren(node)});
+ t=>{const node=el('article',{},t.ref),draft=el('input');draft.value='unsaved selected detail';node.append(draft);renders.push(node);return node;},{setSidebar:(_view,node)=>sidebar.replaceChildren(node)},(_ticket,render)=>render());
 let rows=[{ref:'T-1',title:'One',status:'open',tags:['alpha','beta']},{ref:'T-2',title:'Two',status:'done',tags:['beta']},{ref:'T-3',title:'Three',status:'cancelled',tags:['alpha','beta']}],paged=false;
 const detail={ref:'T-1',title:'One'},flush=()=>new Promise(ok=>setImmediate(ok));
 const isList=request=>request.url.startsWith('/api/tickets?');

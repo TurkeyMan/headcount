@@ -65,9 +65,10 @@ const document = {createElement:(tag:string)=>new Node(tag), createTextNode:(s:s
 // Chat text goes through the real markdown renderer, which builds nodes on the global document.
 (globalThis as any).document = document;
 const { renderMarkdown } = await import(new URL('../src/web/markdown.js', import.meta.url).href);
+const { linkPrRefs } = await import(new URL('../src/web/pr-ref.js', import.meta.url).href);
 let payload:any = {messages:[{id:1,author:'@other',at:'now',body}],ticket_refs:structuredClone(refs)};
 const pending: (()=>void)[]=[];
-const context = vm.createContext({renderMarkdown,contextReadAbort:new AbortController(),document, console, location:{hash:'#/conversations/C-1'}, S:{me:'manu'},
+const context = vm.createContext({renderMarkdown,linkPrRefs,contextReadAbort:new AbortController(),document, console, location:{hash:'#/conversations/C-1'}, S:{me:'manu'},
   api:async()=>structuredClone(payload), when:()=>'', keepDraft:()=>()=>{}, chatDraft:()=>({}), watchDraft:()=>{}, imageTray:()=>({strip:new Node(),count:()=>0}),
   setInterval:(fn:()=>void)=>{pending.push(fn);return 1;}, clearInterval:()=>{}, refresh:()=>{}, sendsOnEnter:()=>false });
 const script = inline;

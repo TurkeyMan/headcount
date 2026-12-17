@@ -1,6 +1,7 @@
 // T-103 standalone no-build ticket view. Preparation composition: T6/T62/T84.
 // Context is routing, never authorization. The injected API/tool adapter must bind it.
 import { renderMarkdown } from './markdown.js';
+import { linkPrRefs, withPrContext } from './pr-ref.js';
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -48,9 +49,9 @@ const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : /^D-\d+$/.tes
 function linkify(text) {
   const frag = document.createDocumentFragment(); let last = 0;
   for (const m of String(text).matchAll(/\b(T-\d+|C-\d+|kb:[a-z0-9-]+)|(?<![\w.])@[a-z0-9][a-z0-9_-]*/g)) {
-    frag.append(text.slice(last, m.index), el('a', { href: hrefFor(m[0]) }, m[0])); last = m.index + m[0].length;
+    frag.append(linkPrRefs(text.slice(last, m.index)), el('a', { href: hrefFor(m[0]) }, m[0])); last = m.index + m[0].length;
   }
-  frag.append(text.slice(last)); return frag;
+  frag.append(linkPrRefs(text.slice(last))); return frag;
 }
 
 const md = (text, compact = false) => renderMarkdown(text, { inline: linkify, refHref: hrefFor, compact });
@@ -346,7 +347,7 @@ export function createTicketsView({sidebarHost,detailHost,context,api,tool,repor
     } else {sidebarHost.querySelector('.ticket-error')?.remove();sidebarHost.append(errorNode(listResult.reason,refresh));}
     if(detailResult.status==='fulfilled') {
       const next=detailResult.value,changed=JSON.stringify(next)!==JSON.stringify(state.ticket);state.ticket=next;
-      if(next) {if(changed||!detailHost.querySelector('.ticket-detail'))renderDetail(next);else detailHost.querySelector('.ticket-error')?.remove();}
+      if(next) {if(changed||!detailHost.querySelector('.ticket-detail'))withPrContext(next,()=>renderDetail(next));else detailHost.querySelector('.ticket-error')?.remove();}
       else detailHost.replaceChildren(el('p',{class:'ticket-empty'},'Pick a ticket.'));
     } else {detailHost.querySelector('.ticket-error')?.remove();detailHost.append(errorNode(detailResult.reason,refresh));}
     clearTimeout(timer);timer=setTimeout(refresh,pollMs);

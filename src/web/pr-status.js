@@ -11,7 +11,8 @@ export function prLinks(values) {
     const url = `https://github.com/${match[1]}/${match[2]}/pull/${Number(match[3])}`;
     const state = input.stale === false && Object.hasOwn(names,input.state) ? input.state : 'unknown';
     const age = Number.isSafeInteger(input.age_seconds) && input.age_seconds >= 0 ? input.age_seconds : null;
-    unique.set(url.toLowerCase(), { url, number:Number(match[3]), repository:match[1]+'/'+match[2], state, age });
+    const shorthand = typeof input.label === 'string' && /^(?:[A-Za-z0-9][\w.-]*\/)?(?:[A-Za-z0-9][\w.-]*)?#[1-9][0-9]*$/.test(input.label) ? input.label : null;
+    unique.set(url.toLowerCase(), { url, number:Number(match[3]), repository:match[1]+'/'+match[2], state, age, shorthand });
   }
   return [...unique.values()];
 }
@@ -33,7 +34,7 @@ function guard(node,current) {
 function anchor(link,{doc,current},compact) {
   const a=doc.createElement('a');a.className=(compact?'row-pr ':'pr-choice ')+'pr-'+link.state;
   a.href=link.url;a.target='_blank';a.rel='noopener noreferrer';a.title=label(link);a.setAttribute('aria-label',label(link));
-  a.append(picture(link,doc));if(!compact)a.append(doc.createTextNode(`${link.repository} #${link.number} · ${names[link.state]}`));
+  a.append(picture(link,doc));if(!compact)a.append(doc.createTextNode(`${link.shorthand ?? `${link.repository}#${link.number}`} · ${names[link.state]}`));
   guard(a,current);return a;
 }
 export function prControl(values,{doc=document,current=()=>true,choose}) {
