@@ -64,6 +64,29 @@ try {
     await page.getByLabel('Local human handle').fill('reader');
     await page.getByRole('button', { name: 'Save grant' }).click();
     await page.getByRole('listitem').getByText(/limited.*Secondary fixture/).waitFor();
+    const tokens = page.getByRole('region', { name: 'Access Tokens' });
+    await tokens.getByLabel('Token label').fill('Chromium token');
+    await tokens.getByLabel('Limit to selected companies').check();
+    await tokens.getByRole('checkbox', { name: 'Primary fixture' }).check();
+    await tokens.getByRole('button', { name: 'Create access token' }).click();
+    const tokenField = tokens.getByLabel('New access token');
+    await tokenField.waitFor();
+    const token = await tokenField.inputValue();
+    assert.match(token, /^hc_pat_[A-Za-z0-9_-]{43}$/);
+    const headers = { authorization: 'Bearer ' + token };
+    assert.equal((await fetch(web.url + '/api/company/primary/state', { headers })).status, 200);
+    assert.equal((await fetch(web.url + '/api/company/secondary/state', { headers })).status, 404);
+    await page.goto(web.url + '/c/primary/#/team');
+    await page.getByRole('link', { name: '@operator' }).waitFor();
+    await page.goBack({ waitUntil: 'domcontentloaded' });
+    const tokenRow = tokens.getByRole('listitem').filter({ hasText: 'Chromium token' });
+    await tokenRow.waitFor();
+    assert.equal(await tokenField.isVisible(), false);
+    assert.equal(await tokenField.inputValue(), '');
+    assert.ok(!(await tokenRow.innerText()).includes(token));
+    await tokenRow.getByRole('button', { name: 'Revoke token' }).click();
+    await tokenRow.getByText(/Revoked/).waitFor();
+    assert.equal((await fetch(web.url + '/api/company/primary/state', { headers })).status, 401);
     await page.getByRole('button', { name: 'Sign out' }).click();
     await page.getByRole('heading', { name: 'Sign in to Headcount' }).waitFor();
     assert.ok(!(await context.cookies()).some(cookie => cookie.name === 'headcount_session'));
@@ -110,7 +133,7 @@ try {
     } finally {
       await new Promise<void>((resolve, reject) => secondOrigin.close(error => error ? reject(error) : resolve()));
     }
-    console.log('PASS direct Chromium sign-in, HttpOnly cookie, logout, grant filtering, company and admin denial, and cross-origin write rejection');
+    console.log('PASS direct Chromium sign-in, HttpOnly cookie, logout, grant filtering, company and admin denial, cross-origin write rejection, and one-time access token display and revocation');
   } finally { await browser.close(); }
 } finally {
   await web?.close();
