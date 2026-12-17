@@ -19,7 +19,7 @@ try {
   h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
   h.definePosition({ slug: 'coder', title: 'Coder', kind: 'worker' });
   h.definePosition({ slug: 'reviewer', title: 'Reviewer', kind: 'worker' });
-  for (const handle of ['owner', 'watcher', 'other-merger']) h.hire({ handle, kind: 'human', position: 'manager' });
+  for (const handle of ['owner', 'watcher', 'other-merger', 'triage', 'global-triage']) h.hire({ handle, kind: 'human', position: 'manager' });
   for (const handle of ['author', 'replacement', 'parked']) h.hire({ handle, kind: 'agent', position: 'coder', manager: 'owner' });
   const id = (handle: string) => h.staff(handle).id;
   const owner = id('owner'), watcher = id('watcher'), merger = id('other-merger'), author = id('author'), replacement = id('replacement');
@@ -50,6 +50,57 @@ try {
   assert.equal(count(owner, ticket, 'ticket.created'), 0);
   assert.equal(count(author, ticket, 'ticket.created'), 1);
   assert.equal(h.subscriptions(author).length, 0, 'assignment creates no watch');
+  flush();
+
+  const triage = id('triage'), globalTriage = id('global-triage');
+  const subscribe = (staffId: number, options: { project?: string; unassigned_only?: boolean } = {}) =>
+    call(staffId, 'subscribe', { target_type: 'event_type', target: 'ticket.created', ...options });
+  const scoped = { project: 'P:workflow', unassigned_only: true };
+  assert.match(subscribe(triage, scoped), /P:workflow \(unassigned only\)/);
+  subscribe(triage, scoped);
+  subscribe(globalTriage, { unassigned_only: true });
+  subscribe(merger);
+  for (const target of ['*', 'ticket.*', 'ticket.assigned'])
+    assert.throws(() => call(triage, 'subscribe', { target_type: 'event_type', target, unassigned_only: true }), /exact ticket.created/);
+  assert.throws(() => call(triage, 'subscribe', { target_type: 'project', target: 'P:workflow', unassigned_only: true }), /exact ticket.created/);
+
+  const file = (staffId: number, tool: 'ticket_create' | 'issue_file', args: Record<string, unknown>) =>
+    Number(call(staffId, tool, args).match(/\bT-(\d+)\b/)![1]);
+  const createdCount = (staffId: number, ticketId: number) => count(staffId, ticketId, 'ticket.created');
+  const create = (title: string, args: Record<string, unknown> = {}) =>
+    file(author, 'ticket_create', { project: 'P:workflow', title, ...args });
+  const unassigned = create('Unassigned task');
+  const assigned = create('Task assigned at filing', { assignee: 'replacement' });
+  const selfAssigned = create('Self-assigned task', { assignee: 'author' });
+  const issue = file(author, 'issue_file', { title: 'Triage issue', project: 'P:workflow' });
+  const outOfScope = create('Task in another project', { project: 'P:other' });
+  const own = file(triage, 'ticket_create', { title: 'Triage watcher files a task', project: 'P:workflow' });
+  const filed = [unassigned, assigned, selfAssigned, issue, outOfScope, own];
+  assert.deepEqual(filed.map(t => createdCount(triage, t)), [1, 0, 0, 1, 0, 0]);
+  assert.deepEqual(filed.map(t => createdCount(globalTriage, t)), [1, 0, 0, 1, 1, 1]);
+  assert.deepEqual(filed.map(t => createdCount(watcher, t)), [1, 1, 1, 1, 0, 1]);
+  assert.deepEqual(filed.map(t => createdCount(merger, t)), [1, 1, 1, 1, 1, 1]);
+  assert.equal(createdCount(replacement, assigned), 1, 'the assignee receives its automatic notice');
+  h.updateTicket(assigned, owner, { assignee: '' });
+  assert.equal(createdCount(triage, assigned), 0, 'unassigning later does not create a filing notice');
+
+  subscribe(triage, { project: 'P:workflow' });
+  subscribe(triage, { project: 'P:workflow', unassigned_only: false });
+  const watches = JSON.parse(call(triage, 'subscriptions', {}));
+  assert.equal(watches.length, 2);
+  assert.deepEqual(watches[0], {
+    id: watches[0].id, target_type: 'event_type', target: 'ticket.created', ...scoped,
+  });
+  assert.deepEqual(watches[1], {
+    id: watches[1].id, target_type: 'event_type', target: 'ticket.created', project: 'P:workflow',
+  });
+  assert.notEqual(watches[0].id, watches[1].id);
+  assert.equal(createdCount(triage, create('Overlapping creation watches')), 1);
+  assert.equal(createdCount(triage, create('Unfiltered watch also receives assigned tasks', { assignee: 'author' })), 1);
+  call(triage, 'unsubscribe', { id: watches[1].id });
+  assert.deepEqual(JSON.parse(call(triage, 'subscriptions', {})), [watches[0]]);
+  assert.equal(createdCount(triage, create('Filtered watch survives removal')), 1);
+  assert.equal(createdCount(triage, create('Assigned task after removal', { assignee: 'author' })), 0);
   flush();
 
   h.updateTicket(ticket, author, { status: 'in_progress' });
@@ -184,6 +235,7 @@ try {
   assert.equal(guide.match(/### Notification subscriptions/g)?.length, 1);
   assert.match(guide, /ticket\.created.+project="P:server"/);
   assert.match(guide, /ticket_sign_off/);
+  assert.match(guide, /unassigned_only=true.+ticket\.created/);
   assert.match(TOOLS.find(tool => tool.name === 'land_request')?.description ?? '', /legacy host landing mode only.*GitHub follower mode/);
   console.log('Ticket roles, project watches, sign-off, landing, durable batches and startup guidance passed.');
 
@@ -198,7 +250,40 @@ try {
     assert.deepEqual({ ...migrated.get<{ id: number; staff_id: number; project_id: number | null }>('SELECT id, staff_id, project_id FROM subscriptions') }, { id: 28, staff_id: 42, project_id: null });
     assert.throws(() => migrated.run("INSERT INTO subscriptions (staff_id,target_type,target,created_at) VALUES (42,'event_type','ticket.created',?)", new Date().toISOString()), /UNIQUE/);
   } finally { migrated.raw.close(); }
-  console.log('Legacy subscription migration preserves watch IDs and global uniqueness.');
+  const scopedPath = join(home, 'project-watches.db');
+  const preFilter = new DB(scopedPath);
+  preFilter.raw.exec(`DROP INDEX subscriptions_global_filter;
+    DROP INDEX subscriptions_project_filter;
+    ALTER TABLE subscriptions DROP COLUMN unassigned_only;
+    CREATE UNIQUE INDEX subscriptions_global
+      ON subscriptions(target_type, target, staff_id) WHERE project_id IS NULL;
+    CREATE UNIQUE INDEX subscriptions_project
+      ON subscriptions(target_type, target, project_id, staff_id) WHERE project_id IS NOT NULL;`);
+  preFilter.run("INSERT INTO staff (id,handle,name,kind,created_at) VALUES (42,'legacy','Legacy','human',?)", new Date().toISOString());
+  preFilter.run("INSERT INTO projects (id,slug,name,created_at,updated_at) VALUES (6,'workflow','Workflow',?,?)",
+    new Date().toISOString(), new Date().toISOString());
+  preFilter.run(`INSERT INTO subscriptions (id,staff_id,target_type,target,created_at,project_id)
+    VALUES (40,42,'event_type','ticket.created',?,NULL), (41,42,'event_type','ticket.created',?,6)`,
+    new Date().toISOString(), new Date().toISOString());
+  preFilter.raw.close();
+
+  const upgraded = new DB(scopedPath);
+  try {
+    const watches = () => upgraded.all('SELECT id, project_id, unassigned_only FROM subscriptions ORDER BY id').map(r => ({ ...r }));
+    assert.deepEqual(watches(), [
+      { id: 40, project_id: null, unassigned_only: 0 },
+      { id: 41, project_id: 6, unassigned_only: 0 },
+    ]);
+    const add = (project: number | null) => upgraded.run(`INSERT OR IGNORE INTO subscriptions
+      (staff_id,target_type,target,created_at,project_id,unassigned_only) VALUES (42,'event_type','ticket.created',?,?,1)`,
+      new Date().toISOString(), project);
+    for (const project of [null, 6]) {
+      assert.equal(add(project).changes, 1);
+      assert.equal(add(project).changes, 0);
+    }
+    assert.deepEqual(watches().map(w => w.id), [40, 41, 42, 43]);
+  } finally { upgraded.raw.close(); }
+  console.log('Subscription migrations preserve existing watch IDs and allow separate filtered watches.');
 } finally {
   for (const host of hosts) await host.stop(0);
   h.db.raw.close();

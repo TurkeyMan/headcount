@@ -591,10 +591,11 @@ tool('escalate', 'Raise a question, concern or problem you cannot or should not 
 }, (c, a) => c.h.escalate({ ...a, by: c.staffId, ticket_id: a.ticket ? parseId(a.ticket) : undefined }));
 
 // ── events ──
-tool('subscribe', 'Get notices automatically when something happens. target_type: ticket (T-12), conversation (C-5), kb_article (kb:slug), project (P:slug), tag (any record carrying it, e.g. a knowledge topic), staff (anything a person does), event_type (e.g. "ticket.status", "kb.*"). Add project to an event_type watch to match only that project. Ownership, assignment and conversation membership already provide automatic notices.', {
+tool('subscribe', 'Get notices automatically when something happens. target_type: ticket (T-12), conversation (C-5), kb_article (kb:slug), project (P:slug), tag (any record carrying it, e.g. a knowledge topic), staff (anything a person does), event_type (e.g. "ticket.status", "kb.*"). Add project to an event_type watch to match only that project. Set unassigned_only on an exact ticket.created watch to match only tickets filed without an assignee. Ownership, assignment and conversation membership already provide automatic notices.', {
   target_type: z.enum(['ticket', 'conversation', 'kb_article', 'project', 'tag', 'staff', 'event_type']), target: z.string(),
   project: z.string().optional().describe('Project filter for event_type only, e.g. P:server'),
-}, (c, a) => c.h.subscribe(c.staffId, a.target_type, a.target, a.project));
+  unassigned_only: z.boolean().optional().describe('Exact ticket.created watches only. True matches tickets filed without an assignee.'),
+}, (c, a) => c.h.subscribe(c.staffId, a.target_type, a.target, a.project, a.unassigned_only));
 tool('unsubscribe', 'Remove a subscription by its id (see subscriptions).', { id: z.number() }, (c, a) => { c.h.unsubscribe(c.staffId, a.id); return 'Unsubscribed'; });
 tool('subscriptions', 'Your current subscriptions.', {}, c => c.h.subscriptions(c.staffId));
 const broadcastTicket = z.union([z.string().trim().regex(/^(?:T-)?[0-9]+$/i), z.number().int().positive()]);
