@@ -220,6 +220,7 @@ async function main() {
       const forgeService = cmd === 'serve' ? (await import('./forge-windows-client.ts')).openWindowsForgeClient() : undefined;
       let prStatuses: import('./pr-status.ts').PrStatusCache | undefined;
       let host: import('./host.ts').Host | undefined;
+      let companyHosts: import('./serve-companies.ts').ServeCompanies | undefined;
       let pilot: ReturnType<typeof import('./serve-pilot.ts').openServePilot>;
       let prLifecycle: import('./pr-lifecycle.ts').PrLifecycle | undefined;
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
@@ -236,10 +237,14 @@ async function main() {
           if (!closed) { prStatuses?.dispose(); companies?.close(); }
           // T-247: no GitHub action starts after this; the pass in flight is drained (its gh killed) before the DB closes.
           const lifecycle = prLifecycle?.stop();
-          await host?.stop(500, 20_000, [closed, lifecycle, pilotStopped].filter(p => p !== undefined));
+          // Every company drains together; the Serve company's clean marker waits for all of them.
+          const companiesStopped = companyHosts?.stop(500, 20_000);
+          await host?.stop(500, 20_000, [closed, lifecycle, pilotStopped, companiesStopped].filter(p => p !== undefined));
           await pilotStopped;
           await lifecycle;
           await closed;
+          await companiesStopped;
+          companyHosts?.close();
           if (!host) h.db.get('PRAGMA wal_checkpoint(TRUNCATE)');
           h.db.raw.close();
           process.exit(0);
@@ -341,25 +346,55 @@ async function main() {
           forge = new ForgeScheduler(h, forgeServiceTransport(h, forgeService));
         }
         const maxFlag = flag('max');
-        host = new Host(h, { ...(maxFlag === undefined ? {} : { maxConcurrent: Number(maxFlag) }), onRestart: () => {
+        // Serve schedules every registered company on one cap. An enabled one-turn pilot, or one still in custody, keeps its company off it.
+        let scheduled = cmd === 'serve' ? companies?.list.filter(c => !c.primary) ?? [] : [];
+        let pilotSuperseded = false;
+        if (scheduled.length) {
+          const { pilotCustodyClear, retirePilotCustody } = await import('./serve-pilot.ts');
+          const custody = pilotCustodyClear(h, companies!, startupConfig!);
+          if (custody.clear && scheduled.some(c => c.id === 'beautifulcode')) {
+            try { retirePilotCustody(h); }
+            catch (error) { Object.assign(custody, { clear: false, reason: `pilot custody could not be retired: ${(error as Error).message}` }); }
+          }
+          if (custody.clear) pilotSuperseded = scheduled.some(c => c.id === 'beautifulcode');
+          else {
+            console.error(`[host] beautifulcode stays on its pilot: ${custody.reason}. Disable the pilot and release its turn to schedule it normally.`);
+            scheduled = scheduled.filter(c => c.id !== 'beautifulcode');
+          }
+        }
+        const { HOST_DEFAULTS } = await import('./settings.ts');
+        const group = scheduled.length ? new (await import('./serve-companies.ts')).ServeCompanies({
+          maxConcurrent: maxFlag === undefined ? HOST_DEFAULTS.maxConcurrent : Number(maxFlag),
+          extraLoad: () => pilot?.load() ?? 0, stopping: () => stopping || preparingLandingRestart }) : undefined;
+        const primaryOptions = (shared: import('./host.ts').HostOptions = {}): import('./host.ts').HostOptions => ({ ...shared,
+          ...(maxFlag === undefined ? {} : { maxConcurrent: Number(maxFlag) }), onRestart: () => {
           if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
           // Plain restart: same invocation and child environment, replacement output to host.log as before.
           else void replaceServe({ execPath: process.execPath, execArgv: process.execArgv, argv: process.argv.slice(1),
             cwd: process.cwd(), env: h.context.childEnv(process.env) }, join(h.context.home, 'host.log'))
             .catch(error => console.error('[host] restart handoff failed:', error));
         },
-          restartAllowed: () => !preparingLandingRestart, worktreeQueue, forge, otherLoad: () => pilot?.load() ?? 0,
+          restartAllowed: () => !preparingLandingRestart, worktreeQueue, forge, otherLoad: shared.otherLoad ?? (() => pilot?.load() ?? 0),
           landingTick: () => { if (!stopping) void landings?.tick(); if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
+        host = group ? group.primary(h, shared => new Host(h, primaryOptions(shared))) : new Host(h, primaryOptions());
+        for (const company of scheduled) {
+          try { group!.company(company, (ch, shared) => new Host(ch, shared)); }
+          catch (error) { console.error(`[host] ${company.id} is not scheduled: ${(error as Error).message}`); }
+        }
+        companyHosts = group;
         if (cmd === 'serve') {
           const { openServePilot } = await import('./serve-pilot.ts');
-          pilot = openServePilot(h, startupConfig!, {
-            companies: companies!, primaryLoad: () => host!.busy, maxConcurrent: host.settings().values.maxConcurrent,
+          if (pilotSuperseded) console.error('[pilot] beautifulcode is scheduled normally; the one-turn pilot is not activated');
+          else pilot = openServePilot(h, startupConfig!, {
+            companies: companies!, primaryLoad: () => group ? group.hosts.reduce((n, x) => n + x.busy, 0) : host!.busy,
+            maxConcurrent: host.settings().values.maxConcurrent,
             primaryHold: () => stopping || preparingLandingRestart || !!h.hostHold(),
           });
         }
         // T-307: before the first tick, which may already start gh; an unhandled SIGTERM there killed the host with no drain.
         handleSignals();
         host.start();
+        group?.start();
         console.log(`[host] running; data in ${h.context.home}. Ctrl+C to stop.`);
       }
       handleSignals();

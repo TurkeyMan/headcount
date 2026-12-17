@@ -56,14 +56,15 @@ Each write is journalled in `localStorage` (`headcount.writes`) before it is sen
 
 ## Secondary action table
 
-Headcount keeps every route and tool unchanged. A secondary company has no Host, so nothing may queue, wake, restart or
-probe a runtime for it. The table lives in `SECONDARY_ROUTES` and `SECONDARY_TOOLS` in `src/web-companies.ts`. It is an
+Headcount keeps every route and tool unchanged. Through the web app, nothing may queue, wake, restart or probe a runtime
+for a secondary company. When `serve` schedules the company (see stage C of `company-rollout-runbook.md`), its own Host
+does that work on a separate database handle, and the web keeps this fenced one. The table lives in `SECONDARY_ROUTES` and `SECONDARY_TOOLS` in `src/web-companies.ts`. It is an
 allowlist: any route or tool missing from it, including tools added later, is refused with **403 before its handler runs**,
 before any DB access for that request.
 
 Classes:
 - **read:** no writes.
-- **record:** writes rows or files in that company's own DB/home only. Stored events and notices stay local records with no Host to deliver them. Since T-221, a Host starts any agent with no live session when a human sends it a direct message or @mention. That logic is Host-only, so in a secondary the message and notice are only stored (tested). Those undelivered notices would start agents if a Host were ever attached to that database, which belongs to the T-92 dispatch decision.
+- **record:** writes rows or files in that company's own DB/home only. The web request itself starts nothing. Since T-221, a Host starts any agent with no live session when a human sends it a direct message or @mention. Under `serve`, that company's Host delivers the stored notices as it does for Headcount. While the company is paused, or under `daemon` or `web` alone, they stay stored.
 
 Two layers sit behind the table:
 

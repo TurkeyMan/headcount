@@ -87,7 +87,8 @@ Only after stage A is verified and Morgan has approved the secondary scope (see 
    - A runtime action in a secondary (for example spawning a worker) is refused with "Not available for company …".
    - Headcount still behaves exactly as in stage A.
 
-Secondaries have no Host, so messages and mentions there are stored as undelivered notices. Before any later step attaches a Host to a secondary (T-92), review those notices: under T-221 a human's direct message or mention starts the addressed agent.
+From the build that schedules registered companies (stage C), `serve` runs a Host for every registered company. Before
+registering a company on that build, pause it in its own database as stage C describes.
 
 **Rollback for B:** remove `companyRegistryPath` from the primary `config.json`, preserving all other keys. If the Serve
 invocation also passes `--companies`, remove that flag and its argument through the approved launcher procedure. Clear both
@@ -99,3 +100,43 @@ After restart, verify the new process logs `[web] company registry source: none 
 `/api/company-registry` lists only the registered Headcount ID. Confirm the selector agrees. Retain the registry file, all
 company homes and databases, and committed records. To remove just one company, remove its entry from the effective registry
 and restart.
+
+## Stage C — schedule the registered companies
+
+One Serve runs a Host for each registered company. Each Host uses its own database, homes, markers and recovery. These
+are shared across the Serve:
+
+- **Worker cap.** One `maxConcurrent` covers every company. When the cap is full, companies get freed slots in the order
+  they started waiting.
+- **Pause.** The Serve company's pause (`host_pause`) holds every company. A registered company's own pause holds only
+  that company.
+- **Sign-ins.** A usage limit on a sign-in holds it in every company that uses it. One company probes each sign-in, and the
+  others store a copy of its reading. That copy records no usage history and sends no reset alerts.
+- **Process duties.** Restarts, landings, pull request upkeep, worktree requests and forge observation stay on the Serve
+  company. `host_restart` from a registered company is refused.
+
+The `serve` command schedules registered companies; `daemon` and `web` do not. An enabled one-turn pilot (`companyPilotPath`
+without its `disabled` marker) or a pilot turn still held in custody keeps BeautifulCode off the scheduler, and the log
+says why. Custody is held by an occupancy record, a running or claimed BeautifulCode session, or a custody directory that
+cannot be read or has moved. Disable the pilot and release its turn first. Then ordinary scheduling replaces the pilot, the
+pilot is not activated, and the custody locator is kept as `company-pilot-state.released`. From then on, an unclean stop
+is recovered by BeautifulCode's own Host.
+
+**Before the enabling restart.** Every queued session and undelivered notice already in a registered company runs as soon
+as its Host starts. A human's direct message or @mention can start an agent that has no live session. For each registered
+company:
+
+1. Pause that company in its own database, for example
+   `harness host_pause paused=true` with `HARNESS_HOME`/`HARNESS_COMPANY` set to that company.
+2. After the restart, check the company's Host heartbeat (`host.alive` names the Serve company as `serveCompany`). Then
+   review its queued sessions and undelivered notices, and close or cancel anything that should not run.
+3. Resume the company (`host_pause paused=false`). Verify one ordinary hire, a direct message wake and a turn in each
+   company. Confirm that the Serve-wide running count stays within the cap.
+
+**Recovery.** A Serve drain stops every company together. Each company writes its own clean marker, and the Serve company's
+marker waits for all of them. At the next start, each Host requeues its own interrupted turns once and releases its claimed
+notices.
+
+**Rollback for C:** pause each registered company in its own database (`host_pause paused=true`). Nothing new starts there
+and turns in progress finish. To stop scheduling them altogether, revert to the previous build and restart. Their records
+stay mounted, and queued work and notices stay stored. Company homes and databases are never removed by either step.

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { companyRootKey } from './company.ts';
@@ -6,9 +6,50 @@ import type { Harness } from './harness.ts';
 import { pilotOccupancy, readPilotBinding, SecondaryPilot } from './pilot.ts';
 import type { PilotOptions } from './pilot.ts';
 import type { StartupConfig } from './startup-config.ts';
+import type { WebCompanies } from './web-companies.ts';
 
 const companyId = 'beautifulcode';
 const locatorSchema = z.strictObject({ dir: z.string(), home: z.string() });
+
+/**
+ * Ordinary scheduling replaces the one-turn pilot for its company once the pilot is off and holds no turn. A configured
+ * pilot directory without its disabled marker keeps the pilot in charge. So does retained custody that fails the pilot's own
+ * checks or occupancy rule: an occupancy record the operator has not released, a running or claimed session in the company,
+ * or custody that cannot be read or has moved.
+ */
+export function pilotCustodyClear(primary: Harness, companies: WebCompanies, config: StartupConfig): { clear: boolean; reason?: string } {
+  const company = companies.get(companyId);
+  if (!company || company.primary) return { clear: true };
+  const setting = config.value.companyPilotPath;
+  if (setting !== undefined && !(typeof setting === 'string' && existsSync(join(setting, 'disabled'))))
+    return { clear: false, reason: 'the one-turn pilot is enabled (companyPilotPath without its disabled marker)' };
+  let raw: string;
+  try { raw = readFileSync(join(primary.context.home, 'company-pilot-state'), 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { clear: true };
+    return { clear: false, reason: `pilot custody unreadable: ${(error as Error).message}` };
+  }
+  try {
+    const state = locatorSchema.parse(JSON.parse(raw));
+    if (!isAbsolute(state.dir) || !isAbsolute(state.home)) return { clear: false, reason: 'pilot custody paths are not absolute' };
+    if (companyRootKey(state.home) !== companyRootKey(company.h.context.home)) return { clear: false, reason: 'pilot custody names another home' };
+    if (companyRootKey(realpathSync.native(state.dir)) !== companyRootKey(state.dir)) return { clear: false, reason: 'pilot custody directory has moved' };
+    if (pilotOccupancy(state.dir, company.h)) {
+      const occupied = readdirSync(join(state.dir, 'occupied'));
+      return { clear: false, reason: occupied.length ? `pilot custody holds ${occupied.join(', ')}` : `${companyId} has a running or claimed session` };
+    }
+    return { clear: true };
+  } catch (error) { return { clear: false, reason: `pilot custody unreadable: ${(error as Error).message}` }; }
+}
+
+/**
+ * After a verified release, ordinary scheduling owns the company: the retained custody locator is kept beside it as a record
+ * and no longer read, so a later unclean stop under ordinary scheduling is recovered by that company's Host, not the pilot.
+ */
+export function retirePilotCustody(primary: Harness): void {
+  const locator = join(primary.context.home, 'company-pilot-state');
+  if (existsSync(locator)) renameSync(locator, `${locator}.released`);
+}
 
 /** Keep custody discoverable after disable or a bad rebind, before the primary Host takes its first slot. */
 export function openServePilot(primary: Harness, config: StartupConfig, opts: Omit<PilotOptions, 'dir' | 'serveBinding'>) {
