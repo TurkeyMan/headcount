@@ -1967,7 +1967,7 @@ export class Harness {
     return value;
   }
 
-  readConversation(convId: number, readerId: number, opts: { after_id?: number; before_id?: number; limit?: number; around_id?: number; before?: number; after?: number } = {}) {
+  readConversation(convId: number, readerId: number, opts: { after_id?: number; before_id?: number; limit?: number; around_id?: number; before?: number; after?: number; trackRead?: boolean } = {}) {
     if (opts.around_id !== undefined) return this.readConversationAround(convId, readerId, opts.around_id, opts);
     if (opts.before !== undefined || opts.after !== undefined) fail('before and after counts need around_id (a message ID).');
     // T-313: every page bound is checked here, so no caller can hand SQLite a negative (unbounded) LIMIT. limit 0 is a metadata-only read.
@@ -1977,7 +1977,7 @@ export class Harness {
     const c = this.conversation(convId);
     // signal for branching (T-40 design): an outsider mentioned here found its context window too short
     const reader = this.staff(readerId);
-    if (reader.kind === 'agent' && !this.isMember(convId, readerId) && this.everMentioned(convId, reader))
+    if (opts.trackRead !== false && reader.kind === 'agent' && !this.isMember(convId, readerId) && this.everMentioned(convId, reader))
       this.emit({ type: 'mention.paged', entity: ['conversation', convId], actor: readerId,
         summary: `@${reader.handle}, mentioned in C-${convId} from outside, read further back${opts.before_id ? ` (before ${opts.before_id})` : ''}` });
     let msgs = this.db.all<{ id: number; author: string; at: string; body: string }>(
@@ -1985,7 +1985,7 @@ export class Harness {
        WHERE m.conversation_id=? AND m.id>? AND m.id<? ORDER BY m.id ${opts.after_id ? 'ASC' : 'DESC'} LIMIT ?`,
       convId, opts.after_id ?? 0, opts.before_id ?? Number.MAX_SAFE_INTEGER, limit);
     if (!opts.after_id) msgs = msgs.reverse();
-    if (msgs.length) this.db.run('UPDATE conversation_members SET last_read_id=MAX(last_read_id,?) WHERE conversation_id=? AND staff_id=?', msgs[msgs.length - 1].id, convId, readerId);
+    if (opts.trackRead !== false && msgs.length) this.db.run('UPDATE conversation_members SET last_read_id=MAX(last_read_id,?) WHERE conversation_id=? AND staff_id=?', msgs[msgs.length - 1].id, convId, readerId);
     return { ...this.conversationHeader(c), messages: msgs };
   }
 
@@ -2000,7 +2000,7 @@ export class Harness {
   /** T-314: the target message plus at most `before` older and `after` newer messages of the same conversation, oldest first.
    *  The target must belong to convId (in this company's database); otherwise nothing of the transcript is returned. */
   private readConversationAround(convId: number, readerId: number, aroundId: number,
-      opts: { after_id?: number; before_id?: number; limit?: number; before?: number; after?: number }) {
+      opts: { after_id?: number; before_id?: number; limit?: number; before?: number; after?: number; trackRead?: boolean }) {
     if (opts.after_id !== undefined || opts.before_id !== undefined || opts.limit !== undefined)
       fail('around_id reads a window by itself; use before and after counts instead of before_id, after_id or limit.');
     if (!Number.isSafeInteger(aroundId) || aroundId < 1) fail('around_id must be a message ID (a positive whole number).');
@@ -2009,7 +2009,7 @@ export class Harness {
     if (!this.db.get('SELECT 1 FROM messages WHERE id=? AND conversation_id=?', aroundId, convId))
       fail(`Message ${aroundId} is not in C-${convId}. Check the conversation and message ID (conv_read returns "id"; search returns "message_id").`);
     const reader = this.staff(readerId);
-    if (reader.kind === 'agent' && !this.isMember(convId, readerId) && this.everMentioned(convId, reader))
+    if (opts.trackRead !== false && reader.kind === 'agent' && !this.isMember(convId, readerId) && this.everMentioned(convId, reader))
       this.emit({ type: 'mention.paged', entity: ['conversation', convId], actor: readerId,
         summary: `@${reader.handle}, mentioned in C-${convId} from outside, read around message ${aroundId}` });
     type Row = { id: number; author: string; at: string; body: string };

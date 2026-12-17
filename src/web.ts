@@ -101,7 +101,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const forgeConnect = opts.forgeService && new ForgeConnect(opts.forgeService);
   /** T-219: the same routes for every company, bound to that company's Harness and the request's local human.
    *  Only Headcount (primary) sees host settings and refreshes remote PR status; secondaries have no Host. */
-  const companyApp = (h: Harness, meId: number, primary: boolean, serverAdmin: boolean) => {
+  const companyApp = (h: Harness, meId: number, primary: boolean, serverAdmin: boolean, trackConversationRead: boolean) => {
   const { recordView, recordSize } = recordsFor(h.context);
   const prStatuses = primary ? opts.prStatuses : undefined, hostSettings = primary ? opts.hostSettings : undefined;
   const sharedWorkdirs = workerWorkdirsFromEnv();
@@ -483,11 +483,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       if (around !== null) {
         if (!/^[1-9]\d*$/.test(around) || !Number.isSafeInteger(Number(around))) throw new HarnessError('Invalid around_id');
         if (raw !== null) throw new HarnessError('around_id cannot be combined with before_id');
-        const c = webConversationAround(h, meId, Number(m[1]), Number(around), count('before'), count('after'));
+        const c = webConversationAround(h, meId, Number(m[1]), Number(around), count('before'), count('after'), trackConversationRead);
         return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
       }
       if (url.searchParams.has('before') || url.searchParams.has('after')) throw new HarnessError('before and after counts need around_id');
-      const c = webConversation(h, meId, Number(m[1]), raw === null ? undefined : Number(raw));
+      const c = webConversation(h, meId, Number(m[1]), raw === null ? undefined : Number(raw), trackConversationRead);
       return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
     }],
     ['GET /api/project/:slug/workdirs', /^\/api\/project\/([\w-]+)\/workdirs$/, m =>
@@ -600,7 +600,16 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const pathname = url.pathname;
       const isApi = pathname === '/api' || pathname.startsWith('/api/');
       const login = pathname === '/api/auth/login' && req.method === 'POST';
-      const actor = auth.principal(req, true);
+      const hasAuthorization = req.headers.authorization !== undefined;
+      const actor = isApi ? auth.apiPrincipal(req, true) : auth.principal(req, true);
+      const pat = actor && 'pat_id' in actor ? actor : null;
+      if (isApi && hasAuthorization && !pat) {
+        res.setHeader('WWW-Authenticate', 'Bearer realm="Headcount", error="invalid_token"');
+        return send(res, 401, { ok: false, error: 'Invalid access token' });
+      }
+      const requestMethod = pat && req.method === 'HEAD' ? 'GET' : req.method;
+      if (pat && pat.scope === 'read' && requestMethod !== 'GET')
+        return send(res, 403, { ok: false, error: 'Read-only access token' });
       // The deployed successor probe requires a non-redirecting response from the root.
       if (req.method === 'GET' && (pathname === '/login' || (pathname === '/' && !actor))) {
         res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'");
@@ -612,17 +621,23 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         res.writeHead(303, { location: '/login' + next, 'cache-control': 'no-store' });
         return res.end();
       }
-      if ((req.headers.origin !== undefined || req.method === 'POST') && req.headers.origin !== origin)
+      if (!pat && (req.headers.origin !== undefined || req.method === 'POST') && req.headers.origin !== origin)
         return send(res, 403, { ok: false, error: 'Cross-origin request refused' });
       if (req.method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? ''))
         return send(res, 415, { ok: false, error: 'JSON only' });
-      if (!login && req.headers['x-headcount-user'] !== undefined && req.headers['x-headcount-user'] !== String(actor?.id))
+      if (!pat && !login && req.headers['x-headcount-user'] !== undefined && req.headers['x-headcount-user'] !== String(actor?.id))
         return send(res, 401, { ok: false, error: 'Browser account changed. Sign in again.' });
-      if (pathname.startsWith('/api/auth/'))
-        return await auth.accountRoute(req, res, pathname, origin, actor, send, async () => JSON.parse(await readBody(req, 16_384)));
+      if (pathname.startsWith('/api/auth/')) {
+        if (pat) {
+          if (pathname === '/api/auth/me' && requestMethod === 'GET')
+            return send(res, 200, { id: pat.id, username: pat.username, display_name: pat.display_name, pat_id: pat.pat_id, scope: pat.scope });
+          return send(res, 403, { ok: false, error: 'Browser sign-in required' });
+        }
+        return await auth.accountRoute(req, res, pathname, origin, auth.principal(req), send, async () => JSON.parse(await readBody(req, 16_384)));
+      }
       if (!actor) return send(res, 401, { ok: false, error: 'Sign in required' });
       const visible = () => auth.visible(actor).filter(c => registry.has(c.id));
-      if (req.method === 'GET' && (pathname === '/api/companies' || pathname === '/api/company-registry')) {
+      if (requestMethod === 'GET' && (pathname === '/api/companies' || pathname === '/api/company-registry')) {
         return send(res, 200, { companies: visible().map(c => ({ id: c.id, name: c.name, primary: c.primary })) });
       }
       const scoped = /^\/api\/company\/([a-zA-Z0-9._-]+)(\/.*)?$/.exec(pathname);
@@ -701,25 +716,30 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       }
       if (!company || !staff) return send(res, 404, { ok: false, error: 'Unknown company' });
       if (req.method === 'GET' && path === '/api/events') return auth.stream(req, res, actor, company, staff.id);
-      const routes = companyApp(company.h, staff.id, company.primary, !!actor.is_server_admin);
+      const routes = companyApp(company.h, staff.id, company.primary, !!actor.is_server_admin, pat?.scope !== 'read' && req.method !== 'HEAD');
       for (const [key, pattern, handler] of routes) {
         const method = key.slice(0, key.indexOf(' '));
-        const m = req.method === method ? pattern.exec(path) : null;
+        const m = requestMethod === method ? pattern.exec(path) : null;
         if (!m) continue;
         // posting with images (T-22): up to 4 × 5 MB as base64, plus the message; every other route keeps the 2 MB cap
         const raw = method === 'POST' ? await readBody(req, /^\/api\/tool\/conv_(post|open)$/.test(path) ? 30_000_000 : 2_000_000) : '';
         const body = raw ? JSON.parse(raw) : undefined;
         // A grant or local staff identity may have changed while a client was uploading a request body.
         if (method === 'POST') {
-          const current = auth.principal(req);
+          const current = auth.apiPrincipal(req);
           if (!current) return send(res, 401, { ok: false, error: 'Sign in required' });
           if (auth.staff(current, company)?.id !== staff.id) return send(res, 404, { ok: false, error: 'Unknown company' });
+          if (pat && key === 'POST /api/tool/:name' && /^forge_(?:account_stage|connection_set|connection_clear)$/.test(m[1]))
+            return send(res, 403, { ok: false, error: 'Browser sign-in required' });
           if ((/^\/api\/tool\/(?:host_restart|host_pause|host_hold_release)$/.test(path) || path.startsWith('/api/forge/connect/')) && !current.is_server_admin)
             return send(res, 403, { ok: false, error: 'Serve administrator required' });
         }
         // Secondary companies: only classified database operations; everything else stops here, before its handler.
         if (company && !company.primary && !secondaryAllows(key, key === 'POST /api/tool/:name' ? m[1] : undefined, body ?? {}))
           return send(res, 403, { ok: false, error: `Not available for company ${company.id}: it has no runtime here` });
+        if (pat && method === 'POST') store.auditPat(pat.pat_id, pat.id, 'write', {
+          company_id: company.id, route: key,
+        });
         const out = await handler(m, body, url);
         if (out instanceof FileReply) {
           res.writeHead(200, { 'content-type': out.mime, 'content-length': out.data.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'" });

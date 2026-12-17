@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { browserCookie, browserToken, grantInput, loginInput, ServeAuth, ServeAuthError, userRegistration, type Principal } from './serve-auth.ts';
+import { browserCookie, browserToken, grantInput, loginInput, patInput, ServeAuth, ServeAuthError, userRegistration, type Principal, type ServePrincipal } from './serve-auth.ts';
 import type { WebCompany } from './web-companies.ts';
 
 type Reply = (res: ServerResponse, code: number, body: unknown, type?: string) => void;
@@ -10,6 +10,12 @@ const userId = z.number().int().positive();
 const disableInput = z.strictObject({ user_id: userId, disabled: z.boolean() });
 const removeGrantInput = grantInput.omit({ staff_handle: true });
 const revokeInput = z.strictObject({ session_id: userId });
+const patRevocation = z.strictObject({ token_id: userId.optional() });
+const adminPatRevocation = patRevocation.extend({ user_id: userId });
+
+function credentialKey(principal: ServePrincipal) {
+  return 'pat_id' in principal ? 'pat:' + principal.pat_id : 'session:' + principal.session_id;
+}
 
 export function publicOrigin(value?: string) {
   if (!value) return undefined;
@@ -28,7 +34,7 @@ export function activeHuman(company: WebCompany, ref: string | number) {
 }
 
 export class WebAuth {
-  private readonly streams = new Map<ServerResponse, { valid(): boolean; principal: Principal; timer: ReturnType<typeof setInterval> }>();
+  private readonly streams = new Map<ServerResponse, { valid(): boolean; credential: string; timer: ReturnType<typeof setInterval> }>();
   readonly store: ServeAuth;
   private readonly companies: readonly WebCompany[];
   private readonly configuredOrigin?: URL;
@@ -50,12 +56,20 @@ export class WebAuth {
 
   principal(req: IncomingMessage, touch = false) { return this.store.principal(browserToken(req.headers.cookie), touch); }
 
-  staff(principal: Principal, company: WebCompany) {
+  apiPrincipal(req: IncomingMessage, touch = false): ServePrincipal | null {
+    if (req.headers.authorization === undefined) return this.principal(req, touch);
+    if (req.headersDistinct.authorization?.length !== 1) return null;
+    const token = /^Bearer (hc_pat_[A-Za-z0-9_-]{43})$/i.exec(req.headers.authorization)?.[1];
+    return this.store.patPrincipal(token, touch);
+  }
+
+  staff(principal: ServePrincipal, company: WebCompany) {
+    if ('pat_id' in principal && principal.company_ids && !principal.company_ids.includes(company.id)) return null;
     const id = this.store.staffGrant(principal.id, company.id);
     return id === undefined ? null : activeHuman(company, id);
   }
 
-  visible(principal: Principal) {
+  visible(principal: ServePrincipal) {
     return this.companies.filter(company => this.staff(principal, company));
   }
 
@@ -72,6 +86,7 @@ export class WebAuth {
       const current = this.principal(req);
       if (!current) throw new ServeAuthError('Sign in required', 401);
       if (!current.is_server_admin) throw new ServeAuthError('Serve administrator required', 403);
+      return current;
     };
     if (path === '/api/auth/login' && method === 'POST') {
       const input = loginInput.parse(await body());
@@ -100,6 +115,26 @@ export class WebAuth {
       if (session_id === current.session_id) res.setHeader('Set-Cookie', browserCookie('', origin.startsWith('https:')));
       return send(res, 200, { ok: true });
     }
+    if (path === '/api/auth/tokens' && method === 'GET') return send(res, 200, {
+      tokens: this.store.pats(actor.id), companies: this.visible(actor).map(({ id, name }) => ({ id, name })),
+    });
+    if (path === '/api/auth/tokens' && method === 'POST') {
+      const input = patInput.parse(await body());
+      const current = this.principal(req);
+      if (!current) throw new ServeAuthError('Sign in required', 401);
+      const active = new Set(this.visible(current).map(company => company.id));
+      if (input.company_ids?.some(company => !active.has(company)))
+        throw new ServeAuthError('Choose only companies you can access.', 403);
+      return send(res, 201, this.store.createPat(current.id, input));
+    }
+    if (path === '/api/auth/tokens/revoke' && method === 'POST') {
+      const { token_id } = patRevocation.parse(await body());
+      const current = this.principal(req);
+      if (!current) throw new ServeAuthError('Sign in required', 401);
+      const revoked = this.store.revokePats(current.id, current.id, token_id);
+      this.sweepStreams();
+      return send(res, 200, { revoked });
+    }
     if (path.startsWith('/api/auth/admin')) {
       admin();
       if (path === '/api/auth/admin' && method === 'GET') return send(res, 200, {
@@ -112,10 +147,21 @@ export class WebAuth {
       }
       if (path === '/api/auth/admin/users/disabled' && method === 'POST') {
         const input = disableInput.parse(await body());
-        admin();
-        this.store.setDisabled(input.user_id, input.disabled);
+        const current = admin();
+        this.store.setDisabled(input.user_id, input.disabled, current.id);
         this.sweepStreams();
         return send(res, 200, { ok: true });
+      }
+      if (/^\/api\/auth\/admin\/users\/[1-9]\d*\/tokens$/.test(path) && method === 'GET') {
+        const id = userId.parse(Number(path.split('/').at(-2)));
+        return send(res, 200, { tokens: this.store.pats(id) });
+      }
+      if (path === '/api/auth/admin/tokens/revoke' && method === 'POST') {
+        const { user_id, token_id } = adminPatRevocation.parse(await body());
+        const current = admin();
+        const revoked = this.store.revokePats(current.id, user_id, token_id);
+        this.sweepStreams();
+        return send(res, 200, { revoked });
       }
       if (path === '/api/auth/admin/grants' && method === 'POST') {
         const input = grantInput.parse(await body());
@@ -137,12 +183,13 @@ export class WebAuth {
     return send(res, 404, { ok: false, error: 'Not found' });
   }
 
-  stream(req: IncomingMessage, res: ServerResponse, principal: Principal, company: WebCompany, staffId: number) {
-    if (this.streams.size >= 64 || [...this.streams.values()].filter(s => s.principal.session_id === principal.session_id).length >= 4)
+  stream(req: IncomingMessage, res: ServerResponse, principal: ServePrincipal, company: WebCompany, staffId: number) {
+    const credential = credentialKey(principal);
+    if (this.streams.size >= 64 || [...this.streams.values()].filter(s => s.credential === credential).length >= 4)
       throw new ServeAuthError('Too many event connections', 429);
     const valid = () => {
-      const current = this.principal(req);
-      return !!current && current.session_id === principal.session_id && this.staff(current, company)?.id === staffId;
+      const current = this.apiPrincipal(req);
+      return !!current && credentialKey(current) === credential && this.staff(current, company)?.id === staffId;
     };
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
     res.write('event: ready\ndata: {}\n\n');
@@ -150,7 +197,7 @@ export class WebAuth {
       try { if (valid() && res.write(': heartbeat\n\n')) return; } catch { /* refuse to stream if the store cannot be checked */ }
       res.end();
     }, 3000);
-    this.streams.set(res, { valid, principal, timer });
+    this.streams.set(res, { valid, credential, timer });
     res.once('close', () => { clearInterval(timer); this.streams.delete(res); });
   }
 

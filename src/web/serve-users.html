@@ -10,6 +10,7 @@
   label { display: block; margin-block: .75rem; }
   input, select, button { font: inherit; padding: .35rem; }
   li { margin-block: .5rem; }
+  textarea { box-sizing: border-box; width: 100%; font: 1rem monospace; }
 </style>
 <main>
   <a href="/">Open Headcount</a>
@@ -21,9 +22,32 @@
     <h2>Browser sessions</h2>
     <ul id="sessions"></ul>
   </section>
+  <section aria-labelledby="tokens-title">
+    <h2 id="tokens-title">Access Tokens</h2>
+    <form id="create-token" method="post">
+      <label>Token label <input name="label" required maxlength="100"></label>
+      <label>Token permissions <select name="scope"><option value="read">Read only</option><option value="read_write">Read and write</option></select></label>
+      <label>Token expiry <input name="expiry" type="datetime-local"></label>
+      <label><input type="checkbox" name="restrict"> Limit to selected companies</label>
+      <fieldset id="token-companies" hidden><legend>Allowed companies</legend></fieldset>
+      <button type="submit">Create access token</button>
+    </form>
+    <div id="new-token" hidden>
+      <p>Copy this token now. Serve only shows the secret once.</p>
+      <label>New access token <textarea id="token-secret" rows="2" readonly></textarea></label>
+      <button type="button" id="hide-token">Hide token</button>
+    </div>
+    <ul id="tokens" aria-label="Your access tokens"></ul>
+    <button type="button" id="revoke-all-tokens">Revoke all access tokens</button>
+  </section>
   <section id="administration" hidden>
     <h2>Serve users</h2>
     <ul id="users"></ul>
+    <div id="managed-tokens" hidden>
+      <h3 id="managed-token-label"></h3>
+      <ul aria-labelledby="managed-token-label" id="managed-token-list"></ul>
+      <button type="button" id="revoke-managed-tokens">Revoke all tokens for this user</button>
+    </div>
     <form id="create" method="post">
       <label>Username <input name="username" required maxlength="64"></label>
       <label>Display name <input name="display_name" required maxlength="100"></label>
@@ -74,6 +98,43 @@ function row(text, button) {
   return node;
 }
 const create = document.getElementById('create'), grant = document.getElementById('grant');
+const tokenForm = document.getElementById('create-token'), companyChoices = document.getElementById('token-companies');
+const secret = document.getElementById('token-secret'), newToken = document.getElementById('new-token');
+const revokeAll = document.getElementById('revoke-all-tokens'), revokeManaged = document.getElementById('revoke-managed-tokens');
+let managedUser;
+const date = value => new Date(value).toLocaleString();
+function hideToken() { secret.value = ''; newToken.hidden = true; }
+function renderTokens(list, tokens, revoke, revokeButton) {
+  list.replaceChildren(...tokens.map(token => {
+    const text = [token.label, token.prefix + '…', token.scope === 'read' ? 'Read only' : 'Read and write',
+      token.company_ids ? token.company_ids.join(', ') : 'All granted companies',
+      'Created ' + date(token.created_at), token.last_used_at ? 'Last used ' + date(token.last_used_at) : 'Unused',
+      token.expires_at ? 'Expires ' + date(token.expires_at) : 'No expiry', token.revoked_at ? 'Revoked ' + date(token.revoked_at) : ''].filter(Boolean).join(' · ');
+    return token.revoked_at ? row(text, '') : row(text, action('Revoke token', async () => { await revoke(token.id); await refresh(); }));
+  }));
+  revokeButton.disabled = !tokens.some(token => !token.revoked_at);
+}
+async function refreshTokens() {
+  const { tokens, companies } = await api('tokens');
+  const selected = new Set(new FormData(tokenForm).getAll('companies'));
+  for (const existing of companyChoices.querySelectorAll('label')) existing.remove();
+  for (const company of companies) {
+    const label = document.createElement('label'), input = document.createElement('input');
+    input.type = 'checkbox'; input.name = 'companies'; input.value = company.id; input.checked = selected.has(company.id);
+    label.append(input, ' ', company.name); companyChoices.append(label);
+  }
+  companyChoices.hidden = !tokenForm.elements.restrict.checked;
+  renderTokens(document.getElementById('tokens'), tokens, token_id => api('tokens/revoke', { token_id }), revokeAll);
+}
+async function refreshManagedTokens() {
+  if (!managedUser) return;
+  const { id, username } = managedUser;
+  const { tokens } = await api(`admin/users/${id}/tokens`);
+  document.getElementById('managed-tokens').hidden = false;
+  document.getElementById('managed-token-label').textContent = 'Access tokens for ' + username;
+  renderTokens(document.getElementById('managed-token-list'), tokens,
+    token_id => api('admin/tokens/revoke', { user_id: id, token_id }), revokeManaged);
+}
 async function refresh() {
   const { sessions, current } = await api('sessions');
   document.getElementById('sessions').replaceChildren(...sessions.map(session => row(
@@ -83,16 +144,22 @@ async function refresh() {
       if (session.id === current) location.replace('/login'); else await refresh();
     }),
   )));
+  await refreshTokens();
   if (!identity.is_server_admin) return;
   const { users, companies, grants } = await api('admin');
   document.getElementById('administration').hidden = false;
-  document.getElementById('users').replaceChildren(...users.map(user => row(
+  document.getElementById('users').replaceChildren(...users.map(user => {
+    const entry = row(
     `${user.display_name} (${user.username})${user.is_server_admin ? ' · administrator' : ''}${user.disabled_at ? ' · disabled' : ''}`,
     action(user.disabled_at ? 'Enable user' : 'Disable user', async () => {
       await api('admin/users/disabled', { user_id: user.id, disabled: !user.disabled_at });
       await refresh();
     }),
-  )));
+    );
+    entry.append(' ', action('Manage access tokens', async () => { managedUser = user; await refreshManagedTokens(); }));
+    return entry;
+  }));
+  await refreshManagedTokens();
   grant.elements.user_id.replaceChildren(...users.map(user => new Option(user.username, user.id)));
   grant.elements.company_id.replaceChildren(...companies.map(company => new Option(company.name, company.id)));
   document.getElementById('grants').replaceChildren(...grants.map(entry => row(
@@ -120,7 +187,35 @@ submit(create, async data => {
   finally { create.elements.password.value = ''; }
 });
 submit(grant, data => api('admin/grants', { ...data, user_id: Number(data.user_id) }));
+tokenForm.elements.restrict.addEventListener('change', () => { companyChoices.hidden = !tokenForm.elements.restrict.checked; });
+submit(tokenForm, async data => {
+  hideToken();
+  const companyIds = new FormData(tokenForm).getAll('companies');
+  if (data.restrict && !companyIds.length) throw new Error('Select at least one company.');
+  const created = await api('tokens', { label: data.label, scope: data.scope,
+    ...(data.expiry ? { expires_at: new Date(data.expiry).toISOString() } : {}),
+    ...(data.restrict ? { company_ids: companyIds } : {}),
+  });
+  secret.value = created.token;
+  newToken.hidden = false;
+  secret.focus();
+  secret.select();
+});
+document.getElementById('hide-token').addEventListener('click', hideToken);
+window.addEventListener('pagehide', hideToken);
+revokeAll.addEventListener('click', () => run(async () => {
+  if (!confirm('Revoke all your access tokens?')) return;
+  hideToken();
+  await api('tokens/revoke', {});
+  await refresh();
+}));
+revokeManaged.addEventListener('click', () => run(async () => {
+  if (!managedUser || !confirm('Revoke all access tokens for this user?')) return;
+  await api('admin/tokens/revoke', { user_id: managedUser.id });
+  await refresh();
+}));
 document.getElementById('logout').addEventListener('click', () => run(async () => {
+  hideToken();
   await api('logout', {});
   location.replace('/login');
 }));

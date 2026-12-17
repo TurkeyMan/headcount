@@ -8,6 +8,7 @@ export const SESSION_COOKIE = 'headcount_session';
 export const SESSION_TTL_MS = 12 * 60 * 60_000;
 const AUTH_DB_ID = 0x48434155;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
+const PAT = /^hc_pat_[A-Za-z0-9_-]{43}$/;
 const SCRYPT = { N: 32768, r: 8, p: 3, maxmem: 48 * 1024 * 1024 };
 const now = () => new Date().toISOString();
 const digest = (token: string) => createHash('sha256').update(token).digest('hex');
@@ -24,6 +25,22 @@ export const userRegistration = z.strictObject({
 export const loginInput = z.strictObject({ login: z.string().trim().toLowerCase().min(1).max(254), password: z.string().min(1).max(256) });
 export const grantInput = z.strictObject({ user_id: z.number().int().positive(), company_id: z.string().min(1).max(128),
   staff_handle: z.string().min(1).max(100) });
+export const patInput = z.strictObject({
+  label: z.string().trim().min(1).max(100),
+  scope: z.enum(['read', 'read_write']),
+  company_ids: z.array(grantInput.shape.company_id).min(1).max(100).optional(),
+  expires_at: z.iso.datetime({ offset: true }).optional(),
+});
+type PatInput = z.infer<typeof patInput>;
+export type PatPrincipal = Omit<Principal, 'session_id' | 'is_server_admin'> & {
+  pat_id: number; is_server_admin: 0; scope: PatInput['scope']; company_ids: string[] | null;
+};
+export type ServePrincipal = Principal | PatPrincipal;
+type PatMetadata = { id: number; label: string; prefix: string; scope: PatInput['scope']; company_ids: string | null;
+  created_at: string; last_used_at: string | null; expires_at: string | null; revoked_at: string | null };
+function patMetadata(row: PatMetadata) {
+  return { ...row, company_ids: row.company_ids === null ? null : JSON.parse(row.company_ids) as string[] };
+}
 type Registration = z.infer<typeof userRegistration>;
 export type Principal = { id: number; username: string; display_name: string; is_server_admin: number; session_id: number };
 export type CompanyGrant = { company_id: string; staff_id: number };
@@ -54,10 +71,9 @@ export class ServeAuth {
       this.db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;');
       this.transaction(() => {
         const id = Number(this.db.prepare('PRAGMA application_id').get()?.application_id);
-        if (id === AUTH_DB_ID) return;
-        if (id !== 0 || this.db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get())
+        if (id !== AUTH_DB_ID && (id !== 0 || this.db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()))
           throw new ServeAuthError('The auth database path points to a different SQLite application.');
-        this.db.exec(`
+        if (id === 0) this.db.exec(`
           PRAGMA application_id=${AUTH_DB_ID};
           CREATE TABLE users (
             id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, email TEXT UNIQUE, display_name TEXT NOT NULL,
@@ -73,6 +89,19 @@ export class ServeAuth {
             created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT, device TEXT NOT NULL
           );
           CREATE INDEX browser_sessions_expiry ON browser_sessions(expires_at);
+        `);
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS personal_access_tokens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE,
+            user_id INTEGER NOT NULL REFERENCES users(id), prefix TEXT NOT NULL, label TEXT NOT NULL,
+            scope TEXT NOT NULL CHECK(scope IN ('read','read_write')), company_ids TEXT,
+            created_at TEXT NOT NULL, last_used_at TEXT, expires_at TEXT, revoked_at TEXT
+          );
+          CREATE INDEX IF NOT EXISTS personal_access_tokens_user ON personal_access_tokens(user_id);
+          CREATE TABLE IF NOT EXISTS pat_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, pat_id INTEGER NOT NULL REFERENCES personal_access_tokens(id),
+            actor_user_id INTEGER NOT NULL REFERENCES users(id), action TEXT NOT NULL, at TEXT NOT NULL, detail TEXT NOT NULL
+          );
         `);
       });
     } catch (error) { this.db.close(); throw error; }
@@ -108,7 +137,7 @@ export class ServeAuth {
     return this.db.prepare('SELECT id, username, email, display_name, is_server_admin, disabled_at FROM users ORDER BY username').all();
   }
 
-  setDisabled(id: number, disabled: boolean) {
+  setDisabled(id: number, disabled: boolean, actor = id) {
     this.transaction(() => {
       const user = this.db.prepare('SELECT is_server_admin, disabled_at FROM users WHERE id=?').get(id);
       if (!user) throw new ServeAuthError('Unknown Serve user', 404);
@@ -116,7 +145,10 @@ export class ServeAuth {
         !this.db.prepare('SELECT 1 FROM users WHERE id<>? AND is_server_admin=1 AND disabled_at IS NULL').get(id))
         throw new ServeAuthError('Keep at least one active Serve administrator.');
       this.db.prepare('UPDATE users SET disabled_at=?, updated_at=? WHERE id=?').run(disabled ? now() : null, now(), id);
-      if (disabled) this.db.prepare('UPDATE browser_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL').run(now(), id);
+      if (disabled) {
+        this.db.prepare('UPDATE browser_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL').run(now(), id);
+        this.revokePatRows(actor, id);
+      }
     });
   }
 
@@ -169,6 +201,63 @@ export class ServeAuth {
     if (touch && Date.now() - Date.parse(last_seen_at) >= 60_000)
       this.db.prepare('UPDATE browser_sessions SET last_seen_at=? WHERE id=?').run(at, row.session_id);
     return principal;
+  }
+
+  createPat(user: number, input: PatInput) {
+    const created = now(), expires = input.expires_at ? new Date(input.expires_at).toISOString() : null;
+    if (expires && expires <= created) throw new ServeAuthError('Choose an expiry in the future.');
+    const companies = input.company_ids ? [...new Set(input.company_ids)].sort() : null;
+    const token = 'hc_pat_' + randomBytes(32).toString('base64url');
+    return this.transaction(() => {
+      if (!this.db.prepare('SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL').get(user))
+        throw new ServeAuthError('Sign in required', 401);
+      if (companies?.some(company => this.staffGrant(user, company) === undefined))
+        throw new ServeAuthError('Choose only companies you can access.', 403);
+      const prefix = token.slice(0, 15);
+      const id = Number(this.db.prepare(`INSERT INTO personal_access_tokens
+        (token_hash,user_id,prefix,label,scope,company_ids,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?)`)
+        .run(digest(token), user, prefix, input.label, input.scope, companies && JSON.stringify(companies), created, expires).lastInsertRowid);
+      this.auditPat(id, user, 'created', { prefix, scope: input.scope, company_ids: companies, expires_at: expires });
+      return { id, token };
+    });
+  }
+
+  pats(user: number) {
+    return (this.db.prepare(`SELECT id,label,prefix,scope,company_ids,created_at,last_used_at,expires_at,revoked_at
+      FROM personal_access_tokens WHERE user_id=? ORDER BY id DESC`).all(user) as PatMetadata[]).map(patMetadata);
+  }
+
+  patPrincipal(token: string | undefined, touch = false): PatPrincipal | null {
+    if (!token || !PAT.test(token)) return null;
+    const at = now();
+    const row = this.db.prepare(`SELECT u.id,u.username,u.display_name,0 is_server_admin,p.id pat_id,p.scope,p.company_ids,p.last_used_at
+      FROM personal_access_tokens p JOIN users u ON u.id=p.user_id WHERE p.token_hash=? AND p.revoked_at IS NULL
+      AND (p.expires_at IS NULL OR p.expires_at>?) AND u.disabled_at IS NULL`).get(digest(token), at) as
+      (Omit<PatPrincipal, 'company_ids'> & { company_ids: string | null; last_used_at: string | null }) | undefined;
+    if (!row) return null;
+    const { last_used_at, company_ids, ...principal } = row;
+    if (touch && (!last_used_at || Date.now() - Date.parse(last_used_at) >= 60_000))
+      this.db.prepare('UPDATE personal_access_tokens SET last_used_at=? WHERE id=?').run(at, row.pat_id);
+    return { ...principal, company_ids: company_ids === null ? null : JSON.parse(company_ids) as string[] };
+  }
+
+  revokePats(actor: number, user: number, tokenId?: number) {
+    return this.transaction(() => this.revokePatRows(actor, user, tokenId));
+  }
+
+  private revokePatRows(actor: number, user: number, tokenId?: number) {
+    const rows = this.pats(user).filter(row => !row.revoked_at && (tokenId === undefined || row.id === tokenId));
+    const revoked = now();
+    for (const { id, prefix, scope, company_ids, expires_at } of rows) {
+      this.db.prepare('UPDATE personal_access_tokens SET revoked_at=? WHERE id=?').run(revoked, id);
+      this.auditPat(id, actor, 'revoked', { prefix, scope, company_ids, expires_at });
+    }
+    return rows.length;
+  }
+
+  auditPat(patId: number, actor: number, action: 'created' | 'revoked' | 'write', detail: object) {
+    this.db.prepare('INSERT INTO pat_audit (pat_id,actor_user_id,action,at,detail) VALUES (?,?,?,?,?)')
+      .run(patId, actor, action, now(), JSON.stringify(detail));
   }
 
   sessions(user: number) {
