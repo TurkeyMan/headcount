@@ -869,13 +869,27 @@ export class Harness {
     });
   }
 
+  /**
+   * Set while a Serve shares this company's sign-ins with other companies. Admission there relies on the latest successful
+   * reading, so a failed probe is noted beside it rather than replacing it; it still ages out by its own checked_at.
+   */
+  keepSuccessfulUsage = false;
+
   /** Store a usage reading. A pause set by the host (the account hit a limit) survives the new reading until it runs out. */
-  setAccountUsage(id: number, usage: object) {
+  setAccountUsage(id: number, usage: object, opts: { shared?: boolean } = {}) {
     // T-57: observation, inferred resets, notices and latest reading commit together.
+    // A reading shared from another company's probe of the same sign-in is stored only: that company records its history and alerts.
     this.db.tx(() => {
       const account = this.account(id), held = this.accountPause(account);
       const reading = usage as Partial<AccountUsage>;
       const previous = this.accountView(account).usage;
+      if (this.keepSuccessfulUsage && reading.ok !== true && previous?.ok === true) {
+        if (!opts.shared) recordUsage(this, account, reading);
+        const { failed_probe: _, ...kept } = JSON.parse(account.usage_json!);
+        this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...kept,
+          failed_probe: { at: reading.checked_at ?? now(), error: reading.error ?? 'probe failed' } }), now(), id);
+        return;
+      }
       const baseline = previous?.model_first_seen ?? Object.fromEntries(
         (previous?.ok ? previous.models ?? [] : []).map(model => [model.id, null]));
       const firstSeen = new Map(Object.entries(baseline));
@@ -883,7 +897,7 @@ export class Harness {
       if (reading.ok) for (const model of reading.models ?? []) {
         if (model.id && !firstSeen.has(model.id)) firstSeen.set(model.id, seenAt);
       }
-      recordUsage(this, account, reading);
+      if (!opts.shared) recordUsage(this, account, reading);
       this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...usage, model_first_seen: Object.fromEntries(firstSeen), ...(held ? { paused_until: held.until, paused_reason: held.reason } : {}) }), now(), id);
     });
   }

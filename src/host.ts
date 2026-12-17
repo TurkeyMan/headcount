@@ -102,7 +102,26 @@ export type HostOptions = {
   otherLoad?: () => number;
   /** false: this host never probes accounts. */
   accountProbes?: boolean;
+  /** A hold from outside this company's database (a Serve-wide pause or a Serve stopping). It acts like this company's own pause. */
+  serveHold?: () => boolean;
+  /** Another host in this process is still handing a message to a runtime: this company's own pause is not reported in effect yet. */
+  othersInFlight?: () => boolean;
+  /** This host held an account for a usage limit. The Serve applies the same hold to that sign-in in its other companies. */
+  onAccountLimited?: (a: Account, until: string, reason: string) => void;
+  /** Read one account's usage (default: probe it). The Serve probes a sign-in once and shares the reading with its other companies. */
+  refreshUsage?: (a: Account) => Promise<unknown>;
+  /** Antigravity read slots for a sign-in (default: this host's own). The Serve shares them, so companies cannot stack reads. */
+  readSlots?: (a: Account) => ReadSlots;
+  /** Order between hosts sharing one cap: behind() is true while another company has waited longer for a slot. */
+  slotQueue?: { behind(): boolean; wait(waiting: boolean): void };
+  /** This company is scheduled inside the Serve of the named company, which alone restarts it. */
+  serveCompany?: string;
+  /** Run before each tick decides anything: the Serve brings holds and readings from the same sign-ins in other companies into this one. */
+  syncShared?: () => void;
 };
+
+type OptionalHostOption = 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs'
+  | 'serveHold' | 'othersInFlight' | 'onAccountLimited' | 'refreshUsage' | 'readSlots' | 'slotQueue' | 'serveCompany' | 'syncShared';
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
 type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
@@ -256,8 +275,7 @@ export class Host {
   h: Harness;
   private running = new Map<number, Live>();
   private timer?: ReturnType<typeof setInterval>;
-  private opts: Required<Omit<HostOptions, 'onRestart' | 'coordinated' | 'backends' | 'otherLoad' | 'worktreeQueue' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs'>>
-    & Pick<HostOptions, 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs'>;
+  private opts: Required<Omit<HostOptions, OptionalHostOption | 'backends'>> & Pick<HostOptions, OptionalHostOption>;
   private backends: WorkerBackends;
   /** Antigravity plan allocation: clusters of overlapping turns per sign-in and their quota probes. */
   readonly quota: QuotaClusters;
@@ -320,7 +338,7 @@ export class Host {
   private marker(clean: boolean) {
     mkdirSync(this.h.context.home, { recursive: true });
     writeFileSync(this.h.context.hostAlivePath, JSON.stringify({ pid: process.pid, at: now(), running: this.running.size, clean, restartable: !!this.opts.onRestart,
-      worktreeProjects: this.opts.worktreeQueue?.projects() }));
+      worktreeProjects: this.opts.worktreeQueue?.projects(), ...(this.opts.serveCompany ? { serveCompany: this.opts.serveCompany } : {}) }));
   }
 
   constructor(h: Harness, opts: HostOptions = {}) {
@@ -339,7 +357,7 @@ export class Host {
     // One set of read slots per sign-in (not per account record), held until each agy process ends, so probes never stack
     // processes past the cap.
     const slots = new Map<string, ReadSlots>();
-    const slotsFor = (a: Account) => { const key = signInKey(a); let s = slots.get(key); if (!s) slots.set(key, s = new ReadSlots(3)); return s; };
+    const slotsFor = opts.readSlots ?? ((a: Account) => { const key = signInKey(a); let s = slots.get(key); if (!s) slots.set(key, s = new ReadSlots(3)); return s; });
     this.quota = new QuotaClusters(h, a => probeQuota(() => quotaRead(a), { slots: slotsFor(a), budgetMs: opts.agyProbeBudgetMs }), { settleMs: opts.agySettleMs ?? 0, log: line => this.opts.log(`[host] ${line}`) });
     this.opts = { ...HOST_DEFAULTS, log: line => console.log(line), restartAllowed: () => true, landingTick: () => {}, accountProbes: true, ...opts,
       sharedWorkdirs: opts.sharedWorkdirs === undefined ? workerWorkdirsFromEnv() : sharedWorkerWorkdirs(opts.sharedWorkdirs),
@@ -352,6 +370,11 @@ export class Host {
   }
 
   get busy() { return this.running.size; }
+  /** A message that passed the pause check is still on its way to a runtime. */
+  get inFlight() { return this.handoffs.size > 0; }
+
+  /** This company's own pause, or a hold the Serve applies from outside it. Read inside each claiming transaction. */
+  private held(): boolean { return !!this.h.hostHold() || !!this.opts.serveHold?.(); }
 
   /** Read-only resolved options for this exact home; never infer them from a heartbeat. */
   settings(): HostObservation {
@@ -491,15 +514,19 @@ export class Host {
     // T-238: finish live handovers whose brief has reached its target, before this tick delivers what they pass on
     try { for (const line of this.h.completeLiveHandovers()) this.opts.log(`[host] ${line}`); }
     catch (e) { this.opts.log(`[host] live handover completion failed: ${(e as Error).message}`); }
+    try { this.opts.syncShared?.(); }
+    catch (e) { this.opts.log(`[host] shared sign-in sync failed: ${(e as Error).message}`); }
     const time = Date.now();
     const cutoff = new Date(time - this.opts.debounceMs).toISOString();
     const batchCutoff = new Date(time - this.opts.batchMs).toISOString();
     // T-266 global pause: turns in progress run to the end; nothing new is delivered (no steering, wake-ups or announcements), no queued
     // session starts, and no nudge or idle sweep acts on agents that are idle only because of the hold. "Pause now" stops still apply.
-    const hold = this.h.hostHold(), globalHold = !!hold;
+    const hold = this.h.hostHold(), globalHold = !!hold || !!this.opts.serveHold?.();
     // Two-phase pause: the row stops new decisions at once; it is confirmed (reported in effect) only when no message that passed the
     // check is still on its way to a runtime. Every handoff checks the row synchronously before registering, so none can start after this.
-    if (hold && !hold.confirmed_at && !this.handoffs.size && this.h.confirmHostHold()) this.opts.log('[host] global pause in effect');
+    // A Serve-wide pause also holds the other companies' hosts, so their handoffs count too.
+    if (hold && !hold.confirmed_at && !this.handoffs.size && !this.opts.othersInFlight?.() && this.h.confirmHostHold())
+      this.opts.log('[host] global pause in effect');
     // Derive the deadline from durable notices so later arrivals and restarts cannot postpone a batched wake.
     const awareness = awarenessNoticeSql(QUIET_TYPES), batched = batchedNoticeSql();
     const pending = globalHold ? [] : this.h.db.all<{ staff_id: number; last: number; newest: string | null; oldest_batch: string | null; urgent: number }>(
@@ -518,7 +545,7 @@ export class Host {
         if (!steer) continue;                                    // still starting up
         // T-266: re-checked in the claiming transaction (BEGIN IMMEDIATE serializes with host_pause): a pause committed since the
         // tick's first read takes nothing, so nothing is steered after the pause was acknowledged
-        const notices = this.h.db.tx(() => this.h.hostHold() ? undefined : this.h.takeNotices(p.staff_id, live.id));
+        const notices = this.h.db.tx(() => this.held() ? undefined : this.h.takeNotices(p.staff_id, live.id));
         if (!notices) continue;
         const ids = notices.map(n => n.id);
         const text = deliveryText(notices, true, live.id);
@@ -547,7 +574,7 @@ export class Host {
       // Atomic idle wake-up: notice acknowledgement cannot outlive its queued prompt.
       try {
         this.h.db.tx(() => {
-          if (this.h.hostHold()) return;                  // T-266: paused since the tick's first read; nothing is taken
+          if (this.held()) return;                        // T-266: paused since the tick's first read; nothing is taken
           let notices = this.h.takeNotices(p.staff_id);   // may include rows that arrived since the peek: harmless, not re-decided
           let more = '';
           if (reviving) {
@@ -586,8 +613,10 @@ export class Host {
     }
     const held = new Map<number, boolean>();
     // a paused agent's queued session waits, including a worker's first one (T-43)
+    // With other companies' hosts on the same cap, a company that found no free slot is first for the next one.
+    let waiting = false;
     for (const s of globalHold ? [] : this.h.db.all<Session>(`SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at`)) {
-      if (this.running.size + (this.opts.otherLoad?.() ?? 0) >= this.opts.maxConcurrent) break;
+      if (this.running.size + (this.opts.otherLoad?.() ?? 0) >= this.opts.maxConcurrent || this.opts.slotQueue?.behind()) { waiting = true; break; }
       if (this.running.has(s.id)) continue;
       if (this.guidanceBlocked.has(s.id) && this.guidanceProblem(s)) continue;   // waits for its guidance to be corrected
       this.guidanceBlocked.delete(s.id);
@@ -605,7 +634,9 @@ export class Host {
       this.exhaustionWait.delete(s.id);
       this.migrationWait.delete(s.id);
       void this.runTurn(s.id);
+      this.opts.slotQueue?.wait(false);   // served: any further turn queues behind the companies already waiting
     }
+    this.opts.slotQueue?.wait(waiting);
     for (const dir of [...this.leftovers.keys()]) this.removeHome(dir);
     if (!globalHold) this.sweep();
     this.compressRecords();
@@ -616,7 +647,9 @@ export class Host {
     }
     if (this.opts.accountProbes && Date.now() >= this.usageDue) {
       this.usageDue = Date.now() + this.opts.usageEveryMs;
-      this.track(refreshAccounts(this.h).catch(e => this.opts.log(`[host] usage check failed: ${e}`)));
+      const refresh = this.opts.refreshUsage;
+      this.track((refresh ? Promise.all(this.h.accounts().filter(a => !a.disabled_at).map(a => refresh(a))) : refreshAccounts(this.h))
+        .catch(e => this.opts.log(`[host] usage check failed: ${e}`)));
     }
   }
 
@@ -624,7 +657,7 @@ export class Host {
     const { db } = this.h;
     for (const { staff_id } of db.all<{ staff_id: number }>('SELECT DISTINCT staff_id FROM notices WHERE broadcast_pending=1')) {
       db.tx(() => {
-        if (this.h.hostHold()) return;   // T-266: paused since the tick's first read
+        if (this.held()) return;   // T-266: paused since the tick's first read
         const recipient = this.h.staff(staff_id);
         const live = recipient.kind === 'agent' && recipient.status === 'active' ? this.h.activeSession(staff_id) : undefined;
         if (live?.status === 'idle' && !live.end_requested) {
@@ -860,16 +893,25 @@ export class Host {
     const h = this.h, already = h.accountPause(a);
     const until = limited.until ?? already?.until ?? new Date(Date.now() + 15 * 60_000).toISOString();
     h.pauseAccount(a.id, until, limited.reason);
+    this.shareLimit(a, until, limited.reason);
     if (!already) {
       this.opts.log(`[host] ${a.name}: usage limit reached (${limited.reason}); holding its sessions until ${until}`);
       h.emit({ type: 'account.limited', entity: ['account', a.id], actor: me.id, urgent: true,
         notify: h.staffList().filter(x => x.kind === 'human' && x.status === 'active').map(x => x.id),
         summary: `The ${a.name} account reached its usage limit (${limited.reason}). Its agents are paused until ${new Date(until).toLocaleString()} and resume by themselves.` });
     }
-    if (!limited.until && this.opts.accountProbes) this.track(refreshAccount(h, a).then(() => {
+    if (!limited.until && this.opts.accountProbes) this.track((this.opts.refreshUsage ?? (x => refreshAccount(h, x)))(a).then(() => {
       const u = h.accountView(h.account(a.id)).usage, out = (u?.windows ?? []).filter(w => (w.used_pct ?? 0) >= 99 && w.resets_at && Date.parse(w.resets_at) > Date.now());
-      if (out.length) h.pauseAccount(a.id, out.map(w => w.resets_at!).sort().pop()!, limited.reason);
+      if (!out.length) return;
+      const reset = out.map(w => w.resets_at!).sort().pop()!;
+      h.pauseAccount(a.id, reset, limited.reason);
+      this.shareLimit(a, reset, limited.reason);
     }).catch(() => { /* keep the provisional pause */ }));
+  }
+
+  private shareLimit(a: Account, until: string, reason: string) {
+    try { this.opts.onAccountLimited?.(a, until, reason); }
+    catch (e) { this.opts.log(`[host] ${a.name}: could not hold the same sign-in in other companies: ${(e as Error).message}`); }
   }
 
   private usageSoon() { this.usageDue = Math.min(this.usageDue, Date.now() + 60_000); }
@@ -1039,7 +1081,7 @@ export class Host {
         s = h.session(sessionId);
         // T-266: the durable boundary for the global pause. host_pause commits in its own BEGIN IMMEDIATE transaction, so a turn is
         // claimed only if no pause committed first; one committed after this is a turn already in progress, which finishes.
-        if (s.status !== 'queued' || h.hostHold()) return;
+        if (s.status !== 'queued' || this.held()) return;
         // T-234: a session that resolves its account now (not pinned at queue time) never starts on a disabled one,
         // nor on a substitute. It stays queued with its input and its notices stay pending; the reason is reported below.
         // Eligibility and pinning share this claim's BEGIN IMMEDIATE transaction, serialized with account disabling: either the
@@ -1414,7 +1456,7 @@ export class Host {
     const withheld = new Set<string>();
     let completedNormally = false;
     let settled = false;   // a successful result arrived while messages were still unread
-    const held = () => !!this.h.hostHold();
+    const held = () => this.held();
     const handoffs = this.handoffs, mine = new Set<object>();
     async function* input(): AsyncGenerator<SDKUserMessage> {
       for (;;) {
@@ -1603,7 +1645,7 @@ export class Host {
         // transaction, so host_pause cannot commit between them: a steer is either written before the pause commits or not at all.
         // Refused, it returns false and the caller requeues the text as the next turn, which waits for the resume.
         let sent: Promise<unknown> | undefined;
-        if (!this.h.db.tx(() => { if (this.h.hostHold()) return false; sent = srv.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] }, 15_000); return true; }))
+        if (!this.h.db.tx(() => { if (this.held()) return false; sent = srv.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text }] }, 15_000); return true; }))
           return false;
         const entry = { asPrompt, convs, accepted: false }; steers.push(entry);
         const request = (async () => {
