@@ -319,7 +319,9 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 <main id="main"></main>
 <link rel="stylesheet" href="/assets/projects.css">
 <script type="module">
+import { installAutofillSuppression } from "/assets/autofill.js";
 import { octicon } from "/assets/octicons.js";
+installAutofillSuppression();
 import { prControl, prChoices, prLinks } from "/assets/pr-status.js";
 import { linkPrRefs, setKnownPrRepos, withPrContext } from "/assets/pr-ref.js";
 import { createManagementApplication } from "/assets/management-application.js";

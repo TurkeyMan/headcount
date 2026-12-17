@@ -690,6 +690,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         '/assets/burn.js': ['burn.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.js': ['member-activity.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],
+        '/assets/autofill.js': ['autofill.js', 'text/javascript; charset=utf-8'],
         '/assets/octicons.js': ['octicons.js', 'text/javascript; charset=utf-8'],
         '/assets/pr-status.js': ['pr-status.js', 'text/javascript; charset=utf-8'],
         '/assets/pr-ref.js': ['pr-ref.js', 'text/javascript; charset=utf-8'],
