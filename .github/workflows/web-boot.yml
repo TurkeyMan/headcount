@@ -28,6 +28,7 @@ jobs:
       - name: Test Serve sign-in and company grants in Chromium
         run: node --disable-warning=ExperimentalWarning test/browser/serve-auth.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/forge-admin.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/github-forge.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/company-settings-scroll.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/effort.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/web-companies.ts
@@ -80,4 +81,4 @@ jobs:
           node-version: '24.11.0'
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: node --disable-warning=ExperimentalWarning test/forge-serve-windows.ts
+      - run: node --disable-warning=ExperimentalWarning test/github-forge.ts

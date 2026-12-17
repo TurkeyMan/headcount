@@ -217,7 +217,7 @@ async function main() {
       // T-219: Headcount (this database) plus any registered company databases, each verified against its own company record.
       const companies = cmd === 'daemon' ? undefined : (await import('./web-companies.ts')).openStartupWebCompanies(
         h, h.staff(me()).handle, companyConfig, startupConfig);
-      const forgeService = cmd === 'serve' ? (await import('./forge-windows-client.ts')).openWindowsForgeClient() : undefined;
+      const githubForge = cmd === 'serve' ? (await import('./github-forge.ts')).openGithubForge(h, startupConfig!) : undefined;
       let prStatuses: import('./pr-status.ts').PrStatusCache | undefined;
       let host: import('./host.ts').Host | undefined;
       let companyHosts: import('./serve-companies.ts').ServeCompanies | undefined;
@@ -340,10 +340,10 @@ async function main() {
           } catch (error) { console.error('[host] worktree requests disabled: ' + (error as Error).message); }
         }
         let forge: import('./forge-host.ts').ForgeScheduler | undefined;
-        if (forgeService) {
+        if (githubForge) {
           const { ForgeScheduler } = await import('./forge-host.ts');
           const { forgeServiceTransport } = await import('./forge-service.ts');
-          forge = new ForgeScheduler(h, forgeServiceTransport(h, forgeService));
+          forge = new ForgeScheduler(h, forgeServiceTransport(h, githubForge));
         }
         const maxFlag = flag('max');
         // Serve schedules every registered company on one cap. An enabled one-turn pilot, or one still in custody, keeps its company off it.
@@ -407,7 +407,7 @@ async function main() {
         const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
         prStatuses = openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
         const scheduledCompanies = companyHosts;
-        try { web = startWeb(h, { me: who, port, companies, prStatuses, forgeService, authDb,
+        try { web = startWeb(h, { me: who, port, companies, prStatuses, githubForge, authDb,
           scheduled: scheduledCompanies ? id => scheduledCompanies.harnessOf(id) : undefined, onListening: () => {
           if (!stopping) { landings?.markServeReady(); pilot?.start(); }
         },
