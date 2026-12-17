@@ -303,7 +303,7 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
     ['tool/host_restart', { dry_run: false }], ['tool/review_request', { ticket: 'T-1' }], ['tool/review_rebase', { ticket: 'T-1' }],
     ['tool/land_request', {}], ['tool/account_define', { name: 'x' }], ['tool/account_delete', { name: 'claude' }],
     ['tool/vault_store', {}], ['tool/vault_fetch', {}], ['tool/pr_policy_set', {}], ['tool/future_tool', {}],
-    ['tool/position_define', { slug: 'manager', codex_sandbox: 'full' }], ['accounts/refresh', {}], ['session-import', {}],
+    ['tool/position_define', { slug: 'manager', codex_sandbox: 'full' }], ['accounts/refresh', {}],
   ];
   const bcBefore = counts(bcRun);
   for (const [path, body] of serveOnly) {
@@ -312,6 +312,13 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
     assert.match(r.json.error, /belongs to the headcount Serve company/, path);
   }
   assert.equal(counts(bcRun), bcBefore);
+  for (const prefix of ['/api/company', '/api/companies']) {
+    const path = prefix + '/openwatt/session-import';
+    assert.equal((await call(path + '/accounts')).status, 403);
+    assert.equal((await call(path + '/list?account=codex')).status, 403);
+    assert.equal((await call(path, {})).status, 403);
+  }
+  assert.equal((await call('/api/company/openwatt/state')).json.can_import_session, false);
   // An unscheduled mount keeps refusing runtime actions, with its own reason.
   for (const [tool, args] of [['worker_spawn', { position: 'coder' }], ['staff_hire', { handle: 'helper', kind: 'agent', position: 'manager' }], ['host_pause', { paused: true }]] as const) {
     const r = await call(`/api/company/openwatt/tool/${tool}`, args);

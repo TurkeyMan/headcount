@@ -1557,7 +1557,7 @@ async function openPoolAdd(pos, trigger) {
   const importButton = el('button', { type: 'button', hidden: true }, 'Import session');
   const dialog = el('dialog', { class: 'pool-add-dialog', 'aria-labelledby': 'pool-add-title' },
     el('h2', { id: 'pool-add-title' }, `Add an agent to the ${pos.title} pool`), importButton, form);
-  if (!companyBinding) void api('session-import/accounts').then(accounts => {
+  if (S.can_import_session) void api('session-import/accounts').then(accounts => {
     if (epochAtOpen !== contextEpoch || !dialog.open || !accounts.length) return;
     importButton.hidden = false;
     importButton.onclick = () => {

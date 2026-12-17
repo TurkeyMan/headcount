@@ -236,7 +236,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
  * that company's own staff, sessions and pause, which its own Host carries out. These tools are allowed there in full,
  * including the arguments the record rules above refuse (agent hires, wake deliveries, deleting an occupied role).
  * Everything else keeps the record boundary: restarts, landings, reviews, forge, account administration, Shell access,
- * session imports, usage probes and the vault stay with the Serve company.
+ * usage probes and the vault stay with the Serve company.
  */
 export const SCHEDULED_TOOLS: ReadonlySet<string> = new Set([
   'staff_hire', 'worker_spawn', 'staff_pause', 'staff_retire', 'staff_delete', 'staff_handover', 'handover_give',
@@ -244,11 +244,16 @@ export const SCHEDULED_TOOLS: ReadonlySet<string> = new Set([
   'position_delete', 'broadcast_notice', 'host_pause',
 ]);
 
+const SCHEDULED_ROUTES = new Set([
+  'GET /api/session-import/accounts', 'GET /api/session-import/list', 'POST /api/session-import',
+]);
+
 /**
  * Whether a secondary company may run this route (route key as in SECONDARY_ROUTES) and, for tools, this tool with these args.
- * scheduled: this Serve runs the company's Host, so the runtime actions in SCHEDULED_TOOLS are allowed too.
+ * scheduled: this Serve runs the company's Host, so the runtime actions in SCHEDULED_TOOLS and SCHEDULED_ROUTES are allowed too.
  */
 export function secondaryAllows(routeKey: string, tool?: string, args?: unknown, scheduled = false): boolean {
+  if (SCHEDULED_ROUTES.has(routeKey)) return scheduled;
   if (!Object.hasOwn(SECONDARY_ROUTES, routeKey)) return false;
   if (routeKey !== 'POST /api/tool/:name') return true;
   if (tool && scheduled && SCHEDULED_TOOLS.has(tool)) return true;
