@@ -1268,6 +1268,26 @@ export class Harness {
   }
 
   /**
+   * Withdraw every open request a retiring worker asked: nobody is left to act on the answer. Runs inside the retirement
+   * transaction after every guard has passed, so a refused retirement leaves them open. Each side-chat is concluded and the
+   * decider is told, as for a manual withdrawal; the actor is whoever retired the worker. Returns the request refs.
+   */
+  private withdrawRequestsOf(asker: Staff, by: number): string[] {
+    const reason = `Withdrawn automatically when @${asker.handle} retired.`;
+    return this.db.all<Request>("SELECT * FROM requests WHERE status='open' AND asker_id=? ORDER BY id", asker.id).map(r => {
+      this.db.run(`UPDATE requests SET status='withdrawn', answered_at=? WHERE id=? AND status='open'`, now(), r.id);
+      if (r.conversation_id) this.concludeConversation(r.conversation_id, by, reason);
+      // The decider's request notices not yet delivered are stale: the withdrawal notice below replaces them.
+      const at = now();
+      this.db.run(`UPDATE notices SET delivered_at=?, read_at=COALESCE(read_at,?), broadcast_pending=0 WHERE staff_id=? AND delivered_at IS NULL
+        AND claimed_session IS NULL AND event_id IN (SELECT id FROM events WHERE entity_type='request' AND entity_id=?)`, at, at, r.to_id, r.id);
+      this.emit({ type: `${r.kind === 'assistance' ? 'assistance' : 'decision'}.withdrawn`, entity: ['request', r.id], actor: by, notify: [r.to_id],
+        summary: `D-${r.id} ("${excerpt(r.question, 80)}") no longer needs an answer. ${reason}` });
+      return `D-${r.id}`;
+    });
+  }
+
+  /**
    * T-32: the asker revises an open request in place, usually after a question in its side-chat. The version they read must still
    * be current (expected_card), so two edits cannot silently overwrite each other. The previous version is kept in the
    * decision.revised event and in a side-chat note; the decider is told, and any answer to the older card is refused.
@@ -3220,7 +3240,7 @@ export class Harness {
    * T-275: Delete calls this too, so deleting a worker who is not yet retired is one step with the same guards; act names
    * the action in each refusal.
    */
-  private retireChecked(me: Staff, who: Staff, act: 'retire' | 'delete'): { retired: string; closed_session: string | null } {
+  private retireChecked(me: Staff, who: Staff, act: 'retire' | 'delete'): { retired: string; closed_session: string | null; withdrawn?: string[] } {
     const by = me.id, Act = act === 'retire' ? 'Retire' : 'Delete', ing = act === 'retire' ? 'retiring' : 'deleting';
     const standing = this.seatsOf(who.id).find(p => p.kind !== 'worker');
     if (standing) fail(`@${who.handle} holds the standing role ${standing.slug}. End that seat first; ${Act} is for temporary workers.`);
@@ -3231,8 +3251,9 @@ export class Harness {
           WHERE i.owner_type='ticket' AND i.owner_id=t.id AND i.reviewer_id=? AND i.state='open')) ORDER BY t.id`,
       who.id, who.id, who.id, who.id, who.id);
     if (ticket) fail(`@${who.handle} is ${ticket.how} open ticket T-${ticket.id}. Reassign it or close it before ${ing} them.`);
-    const request = this.db.get<{ id: number }>("SELECT id FROM requests WHERE status='open' AND (asker_id=? OR to_id=?) ORDER BY id", who.id, who.id);
-    if (request) fail(`@${who.handle} has open request D-${request.id}. Answer or withdraw it before ${ing} them.`);
+    // Requests they asked are withdrawn below once every guard passes; one waiting on their answer still needs a decider.
+    const request = this.db.get<{ id: number }>("SELECT id FROM requests WHERE status='open' AND to_id=? ORDER BY id", who.id);
+    if (request) fail(`@${who.handle} has open request D-${request.id} waiting on their answer. Answer or withdraw it before ${ing} them.`);
     const project = this.db.get<{ slug: string }>('SELECT slug FROM projects WHERE lead_id=?', who.id);
     if (project) fail(`@${who.handle} leads project P:${project.slug}. Give it a new lead before ${ing} them.`);
     // The full management graph (explicit manager_id, else occupants of the positions above): retiring them would orphan the report.
@@ -3256,6 +3277,7 @@ export class Harness {
         : `@${who.handle} has notices waiting to be delivered. Try again once they have been delivered.`);
 
     const at = now();
+    const withdrawn = this.withdrawRequestsOf(who, by);
     for (const session of sessions) {
       this.db.run('UPDATE sessions SET keep_home=1 WHERE id=?', session.id);
       this.closeSession(session.id, undefined, by);
@@ -3266,8 +3288,9 @@ export class Harness {
     this.db.run('UPDATE notices SET delivered_at=?, read_at=COALESCE(read_at,?), broadcast_pending=0 WHERE staff_id=? AND delivered_at IS NULL', at, at, who.id);
     this.db.run('DELETE FROM subscriptions WHERE staff_id=?', who.id);
     this.emit({ type: 'staff.retired', entity: ['staff', who.id], actor: by, notify: this.managersOf(who).map(m => m.id),
-      summary: `@${me.handle} retired @${who.handle}${sessions.length ? ` and closed S-${sessions[0].id}` : ''}. They will not be revived automatically.` });
-    return { retired: '@' + who.handle, closed_session: sessions.length ? `S-${sessions[0].id}` : null };
+      payload: withdrawn.length ? { withdrawn } : undefined,
+      summary: `@${me.handle} retired @${who.handle}${sessions.length ? ` and closed S-${sessions[0].id}` : ''}${withdrawn.length ? `, withdrawing ${withdrawn.join(', ')}` : ''}. They will not be revived automatically.` });
+    return { retired: '@' + who.handle, closed_session: sessions.length ? `S-${sessions[0].id}` : null, ...(withdrawn.length ? { withdrawn } : {}) };
   }
 
   /**

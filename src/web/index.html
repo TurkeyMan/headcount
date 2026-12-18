@@ -1913,7 +1913,8 @@ function openRetire(p) {
     body: [el('p', {}, `@${p.handle} stops for good. Messages, mentions and new assignments will no longer start a session for them.`),
       el('ul', {}, el('li', {}, 'Their conversations, tickets, sessions and records stay as they are.'),
         el('li', {}, 'An idle session is closed; its home folder is kept.'),
-        el('li', {}, 'This is refused while they are working or have open tickets, review checks, decisions or undelivered notices. Reassign or finish those first.'))],
+        el('li', {}, 'Open decisions and assistance requests they asked are withdrawn.'),
+        el('li', {}, 'This is refused while they are working or have open tickets, review checks, decisions waiting on their answer or undelivered notices. Reassign or finish those first.'))],
     onSubmit: () => tool('staff_retire', { handle: p.handle }) });
 }
 
