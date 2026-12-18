@@ -122,6 +122,9 @@ export function refLabels(h: Harness, refs: string[]) {
   return out;
 }
 
+const MEMORY_IMPORT_ROUTES = new Set(['POST /api/session-import/memories', 'POST /api/claude-memories/folders',
+  'POST /api/claude-memories/preview', 'POST /api/claude-memories/import']);
+
 export function startWeb(primaryHarness: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
   companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService; githubForge?: GithubForge; sessionImports?: SessionImports;
   authDb?: string; publicOrigin?: string;
@@ -437,6 +440,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['GET /api/session-import/list', /^\/api\/session-import\/list$/, (_m, _b, url) =>
       sessionImports().list(h, meId, url.searchParams.get('account') ?? '', url.searchParams.get('q') ?? '')],
     ['POST /api/session-import', /^\/api\/session-import$/, (_m, body) => sessionImports().import(h, meId, body)],
+    // Claude project memories read host files, so they are POST-only browser actions (see MEMORY_IMPORT_ROUTES).
+    ['POST /api/session-import/memories', /^\/api\/session-import\/memories$/, (_m, body) => sessionImports().memoryPreview(h, meId, body)],
+    ['POST /api/claude-memories/folders', /^\/api\/claude-memories\/folders$/, (_m, body) => sessionImports().memoryFolders(h, meId, body)],
+    ['POST /api/claude-memories/preview', /^\/api\/claude-memories\/preview$/, (_m, body) => sessionImports().memoryFolderPreview(h, meId, body)],
+    ['POST /api/claude-memories/import', /^\/api\/claude-memories\/import$/, (_m, body) => sessionImports().memoryFolderImport(h, meId, body)],
     ['GET /api/forge/accounts', /^\/api\/forge\/accounts$/, () => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer forge accounts');
       return { accounts: forgeConnectionView(h).accounts, can_connect: !!forgeConnect && serverAdmin && !!forgeBrowser,
@@ -748,7 +756,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         return send(res, 200, { companies: visible().map(c => ({ id: c.id, name: c.name })) });
       }
       const scoped = /^\/api\/company\/([a-zA-Z0-9._-]+)(\/.*)?$/.exec(pathname)
-        ?? /^\/api\/companies\/([a-zA-Z0-9._-]+)(\/session-import(?:\/accounts|\/list)?)$/.exec(pathname);
+        ?? /^\/api\/companies\/([a-zA-Z0-9._-]+)(\/session-import(?:\/accounts|\/list|\/memories)?)$/.exec(pathname);
       const page = /^\/c\/([a-zA-Z0-9._-]+)(\/.*)?$/.exec(pathname);
       const selected = scoped ?? page;
       const company = selected ? registry.get(selected[1]) : primary;
@@ -860,6 +868,10 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
           if (tokenMutation && !tokenAuthorized())
             return send(res, 403, { ok: false, error: 'Browser sign-in as a company manager required' });
           if (pat && key === 'POST /api/tool/:name' && /^forge_(?:account_stage|connection_set|connection_clear)$/.test(m[1]))
+            return send(res, 403, { ok: false, error: 'Browser sign-in required' });
+          // Memory imports read host files: only a signed-in browser (whose Origin was checked above) may ask.
+          if ((MEMORY_IMPORT_ROUTES.has(key) || (key === 'POST /api/session-import' && body?.memories !== undefined))
+              && (pat || !('session_id' in current)))
             return send(res, 403, { ok: false, error: 'Browser sign-in required' });
           if (path.startsWith('/api/forge/connect/') && (!forgeBrowser || !stillAuthorized()))
             return send(res, 403, { ok: false, error: 'Browser administrator sign-in on the GitHub callback origin required' });
