@@ -129,6 +129,8 @@ export class ForgeMergePoller {
   private readonly canRead: (key: PullKey) => boolean;
   private readonly read: ReadPull;
   private readonly clock: () => number;
+  /** Called once per newly observed verified merge, for example to advance a repository mirror. */
+  onMerge?: (merge: VerifiedMerge) => void;
 
   constructor(h: Harness, connection: (project: number | null) => ForgeConnections | undefined, read: ReadPull,
     clock: () => number, canRead: (key: PullKey) => boolean = () => true) {
@@ -192,6 +194,9 @@ export class ForgeMergePoller {
       if (response.status === 200) {
         const merge = normalizeMerge(target, response.body, now);
         this.observations.set(key, { dueAt: next, merge, etag: response.etag });
+        if (merge && previous?.merge?.mergeCommit !== merge.mergeCommit) {
+          try { this.onMerge?.(merge); } catch { /* observers never hold up completion */ }
+        }
       } else if (response.status === 304 && previous?.etag) {
         this.observations.set(key, { ...previous, dueAt: next });
       } else {

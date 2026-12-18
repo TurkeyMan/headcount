@@ -78,7 +78,7 @@ jobs:
   windows-forge-serve:
     name: Windows forge Serve integration
     runs-on: windows-2022
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
@@ -89,3 +89,8 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --disable-warning=ExperimentalWarning test/github-forge.ts
+      - name: Test managed worktrees on native Windows (junctions, credential isolation)
+        shell: pwsh
+        run: |
+          $env:HARNESS_HOME = Join-Path ([IO.Path]::GetTempPath()) ('managed-worktrees-home-' + [guid]::NewGuid())
+          node --disable-warning=ExperimentalWarning test/managed-worktrees.ts

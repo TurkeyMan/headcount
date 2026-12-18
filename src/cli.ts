@@ -345,6 +345,15 @@ async function main() {
           const { forgeServiceTransport } = await import('./forge-service.ts');
           forge = new ForgeScheduler(h, forgeServiceTransport(h, githubForge));
         }
+        // Serve-managed mirrors and worktrees, one set per scheduled company, all reading through Serve's forge credentials.
+        const { ManagedWorktrees } = await import('./managed-worktrees.ts');
+        const managedWorktrees = (company: typeof h) => {
+          if (cmd !== 'serve' || !githubForge) return undefined;
+          try { return new ManagedWorktrees(company, { credentials: (ch, account, repo) => githubForge.gitToken(ch, account, repo) }); }
+          catch (error) { console.error(`[host] managed worktrees disabled for ${company.context.id}: ${(error as Error).message}`); }
+        };
+        const primaryWorktrees = managedWorktrees(h);
+        if (forge && primaryWorktrees) forge.onMerge = merge => primaryWorktrees.advance(merge.key.connection, merge.key.repository);
         const maxFlag = flag('max');
         // Serve schedules every registered company on one cap. An enabled one-turn pilot, or one still in custody, keeps its company off it.
         let scheduled = cmd === 'serve' ? companies?.list.filter(c => !c.primary) ?? [] : [];
@@ -374,11 +383,11 @@ async function main() {
             cwd: process.cwd(), env: h.context.childEnv(process.env) }, join(h.context.home, 'host.log'))
             .catch(error => console.error('[host] restart handoff failed:', error));
         },
-          restartAllowed: () => !preparingLandingRestart, worktreeQueue, forge, otherLoad: shared.otherLoad ?? (() => pilot?.load() ?? 0),
+          restartAllowed: () => !preparingLandingRestart, worktreeQueue, managedWorktrees: primaryWorktrees, forge, otherLoad: shared.otherLoad ?? (() => pilot?.load() ?? 0),
           landingTick: () => { if (!stopping) void landings?.tick(); if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
         host = group ? group.primary(h, shared => new Host(h, primaryOptions(shared))) : new Host(h, primaryOptions());
         for (const company of scheduled) {
-          try { group!.company(company, (ch, shared) => new Host(ch, shared)); }
+          try { group!.company(company, (ch, shared) => new Host(ch, { ...shared, managedWorktrees: managedWorktrees(ch) })); }
           catch (error) { console.error(`[host] ${company.id} is not scheduled: ${(error as Error).message}`); }
         }
         companyHosts = group;

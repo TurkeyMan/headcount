@@ -25,7 +25,7 @@ const refuse = (why: string): never => { throw new HarnessError(why); };
 const samePath = (a: string, b: string) => companyRootKey(a) === companyRootKey(b);
 const topic = (ticket: number) => 'ticket/T-' + ticket;
 
-function directory(path: string, allowMissing = false) {
+export function directory(path: string, allowMissing = false) {
   const resolved = resolve(path), root = parse(resolved).root;
   const parts = relative(root, resolved).split(sep).filter(Boolean);
   let current = root;
@@ -132,7 +132,7 @@ function registeredWorktree(repo: string, destination: string) {
     .find(fields => fields[0]?.startsWith('worktree ') && samePath(fields[0].slice(9), destination));
 }
 
-function checkGitLink(common: string, destination: string) {
+export function checkGitLink(common: string, destination: string) {
   const dotGit = join(destination, '.git');
   const entry = lstatSync(dotGit);
   if (!entry.isFile() || entry.size > 4096) refuse('The existing directory has unrelated Git metadata.');

@@ -1,5 +1,5 @@
 import type { Harness } from './harness.ts';
-import { ForgeMergePoller, type ForgeTarget, type PullKey, type PullResponse, type ReadPull } from './forge-merge.ts';
+import { ForgeMergePoller, type ForgeTarget, type PullKey, type PullResponse, type ReadPull, type VerifiedMerge } from './forge-merge.ts';
 import { pollForgeCi, type CheckObservation, type CiTransport, type PullState } from './forge-ci.ts';
 import { canReadForgeAccount, forgeCiRules, forgeProjectConnections, hasReadyForgeAccount, recordForgeHealth } from './forge-config.ts';
 import { ForgeFeedbackPoller, type ReadFeedback } from './forge-feedback.ts';
@@ -64,6 +64,9 @@ export class ForgeScheduler {
       }
     }, project => this.stopped ? undefined : forgeProjectConnections(h, project), clock, key => this.canRead(key));
   }
+
+  /** Observe each newly verified merge, for example to advance the merged repository's mirror. */
+  set onMerge(observer: ((merge: VerifiedMerge) => void) | undefined) { this.merge.onMerge = observer; }
 
   tick(): Promise<void> | undefined {
     if (this.stopped || this.inflight || !hasReadyForgeAccount(this.h, this.clock())) return;

@@ -379,18 +379,21 @@ export class GithubForge implements ForgeService {
       'SELECT repo_id AS id,name,base FROM forge_account_repositories WHERE account_id=?', row.id) };
   }
 
-  private async installationToken(installationId: string, repoId: string, signal: AbortSignal) {
-    const key = installationId + ':' + repoId;
+  private async installationToken(installationId: string, repoId: string, signal: AbortSignal,
+    permissions: Record<string, 'read'> = { pull_requests: 'read', checks: 'read' }) {
+    const key = installationId + ':' + repoId + ':' + Object.keys(permissions).sort().join(',');
     const current = this.tokens.get(key);
     if (current && current.expires > this.clock() + 60_000) return current.token;
     for (const [id, cached] of this.tokens) if (cached.expires <= this.clock() + 60_000) this.tokens.delete(id);
     const body = await this.body('/app/installations/' + checked(installationId, ID) + '/access_tokens', this.appJwt(), {
       method: 'POST', signal, headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ repository_ids: [Number(repoId)], permissions: { pull_requests: 'read', checks: 'read' } }),
+      body: JSON.stringify({ repository_ids: [Number(repoId)], permissions }),
     });
     const expires = Date.parse(body.expires_at);
+    const granted = body.permissions as Record<string, unknown> | undefined;
     if (!Array.isArray(body.repositories) || body.repositories.length !== 1 || idOf(body.repositories[0].id) !== repoId ||
-        !this.readOnly(body.permissions) || !Number.isFinite(expires) || expires <= this.clock()) throw new ForgeTransportError(403);
+        !granted || !Object.keys(permissions).every(name => granted[name] === 'read') || !Object.values(granted).every(value => value === 'read')
+        || !Number.isFinite(expires) || expires <= this.clock()) throw new ForgeTransportError(403);
     const token = checked(body.token, TOKEN);
     if (this.tokens.size >= 128) for (const oldest of this.tokens.keys()) { this.tokens.delete(oldest); break; }
     this.tokens.set(key, { token, expires });
@@ -411,6 +414,28 @@ export class GithubForge implements ForgeService {
     if (idOf(repo.id) !== id || /\/\.{1,2}$/.test(repo.full_name)) throw new ForgeTransportError(403);
     const name = checked(repo.full_name, REPO);
     return { path: '/repos/' + name, name, token, signal };
+  }
+
+  /**
+   * A token for Serve's own Git reads of one linked repository in any company this Serve schedules. Token accounts use their
+   * stored token; App accounts mint a repository-scoped installation token with Contents: Read. Never passed to workers.
+   */
+  async gitToken(h: Harness, accountId: number, repoId: string): Promise<string> {
+    const row = h.db.get<{ provider: string; credential_ref: string | null; owner_id: string | null; state: string; installation_id: string }>(
+      'SELECT provider,credential_ref,owner_id,state,installation_id FROM forge_accounts WHERE id=?', accountId);
+    if (!row?.credential_ref || !row.owner_id || row.state === 'disconnected')
+      throw new HarnessError('The forge account for this repository is not connected. A manager reconnects it in Company Settings.');
+    if (!ID.test(repoId) || !h.db.get('SELECT 1 FROM forge_account_repositories WHERE account_id=? AND repo_id=?', accountId, repoId))
+      throw new HarnessError('The forge account no longer lists this repository.');
+    if (row.provider === GITHUB_PAT) {
+      const token = this.tokenStore?.read(h.context.id, row.credential_ref);
+      if (!token) throw new HarnessError('Serve has no stored GitHub token for this account. Reconnect it in Company Settings.');
+      return token;
+    }
+    if (h !== this.h) throw new HarnessError('GitHub App repository reads are available to the Serve company only.');
+    this.binding(row.credential_ref);
+    try { return await this.installationToken(row.installation_id, repoId, AbortSignal.timeout(7500), { contents: 'read', metadata: 'read' }); }
+    catch { throw new HarnessError('GitHub did not issue a repository read token. The GitHub App needs Contents: Read on this repository.'); }
   }
 
   async readPull(p: Parameters<ForgeService['readPull']>[0]): Promise<PullResponse> {
