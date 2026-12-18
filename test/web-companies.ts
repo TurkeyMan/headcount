@@ -67,7 +67,7 @@ const headcount = company('headcount');
   const companies = openWebCompanies(headcount.h, 'operator', undefined);
   assert.deepEqual(companies.list.map(c => [c.id, c.name, c.primary]), [['headcount', 'Headcount', true]]);
   const { web, call } = await listen(headcount.h, companies);
-  assert.deepEqual((await call('/api/company-registry')).json, { companies: [{ id: 'headcount', name: 'Headcount', primary: true }] });
+  assert.deepEqual((await call('/api/company-registry')).json, { companies: [{ id: 'headcount', name: 'Headcount' }] });
   for (const path of ['state', 'ticket/T-1', 'tickets', 'positions', 'conversation-page', 'inbox', 'accounts', 'settings', 'staff/operator']) {
     const [plain, scoped] = [await call('/api/' + path), await call('/api/company/headcount/' + path)];
     assert.equal(scoped.status, 200, path);

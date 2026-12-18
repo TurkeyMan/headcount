@@ -136,8 +136,9 @@ const HELP = `harness — agent cooperation harness
   init --company-name "Company" [--me handle] [--name "Your Name"]  create the database with a company record and a starter org
   company-register --name "Company" --owner handle  register the existing owning DB; never rename runtime ID
   company-check                            read-only existing DB company identity check
-  auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]
-                                             create the first Serve admin (password from standard input)
+  auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]... [--grant-all <handle>]
+                                             create the first Serve admin (password from standard input); with several
+                                             registered companies, name each grant or grant one handle everywhere
   serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional extra company databases in the selector
   restart [--dry-run]                       gracefully restart the running host (manager only)
   pilot-request <pilot-directory>            submit the enrolled request to an enabled Serve
@@ -172,26 +173,36 @@ async function main() {
       const { activeHuman } = await import('./web-auth.ts');
       const { openStartupWebCompanies } = await import('./web-companies.ts');
       const username = flag('username'), email = flag('email'), name = flag('name'), requested: string[] = [];
-      const authDb = flag('auth-db'), registry = flag('companies');
+      const authDb = flag('auth-db'), registry = flag('companies'), grantAll = flag('grant-all');
       while (argv.includes('--grant')) {
         const value = flag('grant');
         if (!value) throw new HarnessError('Use --grant <company>:<handle>.');
         requested.push(value);
       }
-      if (!username || argv.length !== 1) throw new HarnessError('Usage: harness auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]');
+      if (!username || argv.length !== 1) throw new HarnessError('Usage: harness auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]... [--grant-all <handle>]');
       const operator = h.staff(me()).handle;
       const companies = openStartupWebCompanies(h, operator, registry);
       try {
-        const primary = companies.list.find(c => c.primary) ?? { id: h.context.id, name: 'Headcount', primary: true, operator, h };
-        const person = activeHuman(primary, operator);
-        const grants = new Map(person ? [[primary.id, person.id]] : []);
+        // Every registered company is granted the same way. Without a registry, Serve serves just this database.
+        const all = companies.list.length ? companies.list : [{ id: h.context.id, name: 'Headcount', primary: true, operator, h }];
+        const grants = new Map<string, number>();
+        let person: { name: string } | undefined;
+        const grant = (company: (typeof all)[number], handle: string) => {
+          const local = activeHuman(company, handle);
+          if (!local) throw new HarnessError(`Company ${company.id} has no active local human @${handle}.`);
+          grants.set(company.id, local.id);
+          person ??= local;
+        };
+        if (grantAll) for (const company of all) grant(company, grantAll);
         for (const value of requested) {
           const [companyId, handle, extra] = value.split(':');
-          const company = companyId === primary.id ? primary : companies.get(companyId);
-          const local = company && handle && !extra ? activeHuman(company, handle) : null;
-          if (!local) throw new HarnessError('Each grant must name a mounted company and an active local human.');
-          grants.set(companyId, local.id);
+          const company = all.find(c => c.id === companyId);
+          if (!company || !handle || extra) throw new HarnessError('Each grant must name a mounted company and an active local human.');
+          grant(company, handle);
         }
+        // A single company needs no grant flag: the operator is granted there, as a peer list of one.
+        if (!grants.size && all.length === 1) grant(all[0], operator);
+        if (!grants.size) throw new HarnessError('Name the companies this user may open: --grant <company>:<handle> or --grant-all <handle>.');
         const auth = new ServeAuth(serveAuthPath(h.context.home, authDb));
         try {
           if (auth.hasUsers()) throw new HarnessError('The first Serve user already exists.');

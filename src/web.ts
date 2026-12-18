@@ -745,7 +745,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       }
       const visible = () => auth.visible(actor).filter(c => registry.has(c.id));
       if (requestMethod === 'GET' && (pathname === '/api/companies' || pathname === '/api/company-registry')) {
-        return send(res, 200, { companies: visible().map(c => ({ id: c.id, name: c.name, primary: c.primary })) });
+        return send(res, 200, { companies: visible().map(c => ({ id: c.id, name: c.name })) });
       }
       const scoped = /^\/api\/company\/([a-zA-Z0-9._-]+)(\/.*)?$/.exec(pathname)
         ?? /^\/api\/companies\/([a-zA-Z0-9._-]+)(\/session-import(?:\/accounts|\/list)?)$/.exec(pathname);
