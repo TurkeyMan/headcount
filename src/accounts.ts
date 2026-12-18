@@ -192,13 +192,14 @@ export function parseAgyUsage(text: string): { windows: UsageWindow[]; groups: {
 /** An agy sign-in: its model catalogue (agy models) and quota (agy usage --json). Token use per turn is recorded by sessions. */
 export async function probeAgy(h: Harness, a: Account): Promise<AccountUsage> {
   const fail = (error: string): AccountUsage => ({ ok: false, checked_at: now(), windows: [], models: [], error });
+  const checked_at = now();
   const [models, usage] = await Promise.all([runAgy(h, a, ['models']), runAgy(h, a, ['usage', '--json'])]);
   if (models.error) return fail(models.error);
   const list = parseAgyModels(models.out);
   if (!list.length) return fail('agy reported no models');
   const quota = usage.error ? { windows: [], groups: [], error: usage.error } : parseAgyUsage(usage.out);
   // agy reports no tier; the plan set on the account names it (Harness.accountView).
-  return { ok: true, checked_at: now(), windows: quota.windows, models: list,
+  return { ok: true, checked_at, windows: quota.windows, models: list,
     ...(quota.error ? { unavailable: [{ field: 'quota' as const, reason: `agy usage failed: ${quota.error}` }] } : {}),
     not_applicable: [{ field: 'credits', reason: 'subscription quota. An Antigravity plan has weekly and 5-hour limits, not a credit balance.' }],
     ...(quota.groups.length ? { quota_groups: quota.groups } : {}),
@@ -278,6 +279,7 @@ async function probeCodex(h: Harness, a: Account): Promise<AccountUsage> {
     await srv.init();
     const acct = (await srv.request('account/read', {})).account;
     if (!acct) return { ok: false, checked_at: now(), windows: [], models: [], error: 'Not signed in' };
+    const checked_at = now();
     const [limits, models] = await Promise.all([srv.request('account/rateLimits/read').catch(() => null), codexPickerModels(srv).catch(() => [])]);
     const windows: UsageWindow[] = [], notes: string[] = [];
     const byId = Object.entries((limits?.rateLimitsByLimitId ?? (limits?.rateLimits ? { codex: limits.rateLimits } : {})) as Record<string, any>);
@@ -287,7 +289,7 @@ async function probeCodex(h: Harness, a: Account): Promise<AccountUsage> {
       if (l.rateLimitReachedType) notes.push(String(l.rateLimitReachedType).replace(/_/g, ' '));
       if (l.credits?.hasCredits) notes.push(l.credits.unlimited ? 'unlimited credits' : `credits ${l.credits.balance}`);
     }
-    return { ok: true, checked_at: now(), identity: acct.email ?? acct.type, plan: acct.planType ?? acct.type, windows,
+    return { ok: true, checked_at, identity: acct.email ?? acct.type, plan: acct.planType ?? acct.type, windows,
       models: models.flatMap(m => { const id = m.id ?? m.model; return id ? [{ id, name: m.displayName, default: !!m.isDefault,
         effort_levels: m.supportedReasoningEfforts?.map(option => option.reasoningEffort), default_effort: m.defaultReasoningEffort }] : []; }),
       default_model: models.find(m => m.isDefault)?.id ?? models.find(m => m.isDefault)?.model, note: notes.join('; ') || undefined };
@@ -306,6 +308,7 @@ async function probeClaude(h: Harness, a: Account): Promise<AccountUsage> {
   void (async () => { try { for await (const _ of q) { /* drain */ } } catch { /* closed */ } })();
   const within = <T>(p: Promise<T>) => Promise.race([p, new Promise<T>((_, bad) => setTimeout(() => bad(new Error('timed out')), 45_000))]);
   try {
+    const checked_at = now();
     const u = await within(q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }));
     const [info, models] = await Promise.all([within(q.accountInfo()).catch(() => null), within(q.supportedModels()).catch(() => [])]);
     const windows: UsageWindow[] = [], rl = u.rate_limits as Record<string, any> | null;
@@ -315,7 +318,7 @@ async function probeClaude(h: Harness, a: Account): Promise<AccountUsage> {
       for (const m of rl.model_scoped ?? []) add(m.display_name, m, `model:${m.model ?? m.display_name}`);
       if (rl.extra_usage?.is_enabled) add('Extra usage', rl.extra_usage, 'extra_usage');
     }
-    return { ok: true, checked_at: now(), identity: info?.email ?? info?.organization ?? undefined, plan: u.subscription_type ?? info?.subscriptionType ?? (info?.apiKeySource ? 'API key' : undefined), windows,
+    return { ok: true, checked_at, identity: info?.email ?? info?.organization ?? undefined, plan: u.subscription_type ?? info?.subscriptionType ?? (info?.apiKeySource ? 'API key' : undefined), windows,
       models: (models ?? []).filter(m => m.value !== 'default').map(m => ({ id: m.resolvedModel || m.value, name: m.displayName,
         effort_levels: m.supportsEffort === false ? undefined : m.supportedEffortLevels })).filter((m, i, all) => all.findIndex(x => x.id === m.id) === i),
       default_model: (d => d?.resolvedModel || d?.description?.replace(/\s*[·•|].*$/, '').trim() || undefined)((models ?? []).find(m => m.value === 'default')),

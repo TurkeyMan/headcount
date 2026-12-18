@@ -11,6 +11,7 @@ import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
 import { checkPlan, resolvePlan } from './agy-quota.ts';
 import type { AccountUsage } from './accounts.ts';
+import { longestQuotaHold, quotaHoldFields, reconcileQuotaHold, type QuotaHold, type StoredQuotaHolds } from './quota-hold.ts';
 import { isAgySignIn, markAgyAliases } from './model-options.ts';
 import { addAgyCompanion, agyBucket, agyModelBucket, signInKey, validateAgyUsage } from './agy-accounts.ts';
 import { freshReading, selectWorker } from './worker-selection.ts';
@@ -911,18 +912,22 @@ export class Harness {
    */
   keepSuccessfulUsage = false;
 
-  /** Store a usage reading. A pause set by the host (the account hit a limit) survives the new reading until it runs out. */
+  /** Store a usage reading and reconcile each outstanding runtime hold. */
   setAccountUsage(id: number, usage: object, opts: { shared?: boolean } = {}) {
     // T-57: observation, inferred resets, notices and latest reading commit together.
     // A reading shared from another company's probe of the same sign-in is stored only: that company records its history and alerts.
     this.db.tx(() => {
-      const account = this.account(id), held = this.accountPause(account);
-      const reading = usage as Partial<AccountUsage>;
+      const account = this.account(id), holds = this.accountHolds(account);
+      const { paused_until: _until, paused_reason: _reason, quota_holds: _holds, ...reading } =
+        usage as Partial<AccountUsage> & StoredQuotaHolds;
       const previous = this.accountView(account).usage;
+      if (holds.length && reading.ok === true && previous?.ok === true && Date.parse(reading.checked_at ?? '') < Date.parse(previous.checked_at)) return;
+      const holdFields = quotaHoldFields(holds.map(hold => reconcileQuotaHold(hold, previous ?? undefined, reading))
+        .filter(hold => hold !== null));
       if (this.keepSuccessfulUsage && reading.ok !== true && previous?.ok === true) {
         if (!opts.shared) recordUsage(this, account, reading);
-        const { failed_probe: _, ...kept } = JSON.parse(account.usage_json!);
-        this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...kept,
+        const { paused_until, paused_reason, quota_holds, failed_probe, ...kept } = JSON.parse(account.usage_json!);
+        this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...kept, ...holdFields,
           failed_probe: { at: reading.checked_at ?? now(), error: reading.error ?? 'probe failed' } }), now(), id);
         return;
       }
@@ -934,7 +939,7 @@ export class Harness {
         if (model.id && !firstSeen.has(model.id)) firstSeen.set(model.id, seenAt);
       }
       if (!opts.shared) recordUsage(this, account, reading);
-      this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...usage, model_first_seen: Object.fromEntries(firstSeen), ...(held ? { paused_until: held.until, paused_reason: held.reason } : {}) }), now(), id);
+      this.db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify({ ...reading, model_first_seen: Object.fromEntries(firstSeen), ...holdFields }), now(), id);
     });
   }
 
@@ -942,18 +947,27 @@ export class Harness {
   archivedUsage() { return archivedUsage(this); }
 
   /** The pause on an account, if it hit a usage limit and the reset time has not come yet. */
-  accountPause(a: Account | null | undefined): { until: string; reason: string } | null {
-    if (!a?.usage_json) return null;
-    const u = JSON.parse(a.usage_json) as { paused_until?: string; paused_reason?: string };
-    return u.paused_until && Date.parse(u.paused_until) > Date.now() ? { until: u.paused_until, reason: u.paused_reason ?? 'usage limit reached' } : null;
+  accountPause(a: Account | null | undefined): QuotaHold | null {
+    return longestQuotaHold(this.accountHolds(a));
+  }
+
+  accountHolds(a: Account | null | undefined): QuotaHold[] {
+    if (!a?.usage_json) return [];
+    const u = JSON.parse(a.usage_json) as StoredQuotaHolds;
+    const holds = u.quota_holds ?? (u.paused_until ? [{ until: u.paused_until, reason: u.paused_reason ?? 'usage limit reached' }] : []);
+    const at = Date.now();
+    return holds.filter(hold => Date.parse(hold.until) > at);
   }
 
   /** Hold every session on this account until `until` (null lifts the hold). Kept with the usage reading, so the UI can show it. */
-  pauseAccount(id: number, until: string | null, reason = '') {
-    const a = this.account(id), u = a.usage_json ? JSON.parse(a.usage_json) : {};
-    delete u.paused_until; delete u.paused_reason;
-    if (until) Object.assign(u, { paused_until: until, paused_reason: reason });
-    this.db.run('UPDATE accounts SET usage_json=? WHERE id=?', JSON.stringify(u), id);
+  pauseAccount(id: number, until: string | null, reason = '', quota?: QuotaHold['quota']) {
+    this.setAccountHolds(id, until ? [{ until, reason, ...(quota ? { quota } : {}) }] : []);
+  }
+
+  setAccountHolds(id: number, holds: QuotaHold[]) {
+    const a = this.account(id);
+    const { paused_until, paused_reason, quota_holds, ...usage } = JSON.parse(a.usage_json ?? '{}');
+    this.db.run('UPDATE accounts SET usage_json=? WHERE id=?', JSON.stringify({ ...usage, ...quotaHoldFields(holds) }), id);
   }
 
   /** An account as shown to people and agents: where it points, how to sign it in, and its last usage reading. */
@@ -3642,6 +3656,17 @@ export class Harness {
     if (s.runtime) return { runtime: s.runtime, model: s.model, account_id: s.account_id };
     const rt = this.runtimeFor(this.staff(s.staff_id), s.position_id ? this.position(s.position_id) : undefined);
     return { runtime: rt.provider, model: rt.model, account_id: (rt.account ?? this.defaultAccount())?.id ?? null };
+  }
+
+  /** The account the next turn would start on, including the target of a pending switch. */
+  dispatchAccount(s: Session): Account | null {
+    const pending = this.switchState(s).pending;
+    if (pending?.account_id) {
+      try { return this.resolveSessionTarget(s, pending).account; }
+      catch { /* applySwitch reports an invalid target when the turn starts */ }
+    }
+    return s.account_id ? this.account(s.account_id) :
+      this.runtimeFor(this.staff(s.staff_id), s.position_id ? this.position(s.position_id) : undefined).account ?? this.defaultAccount() ?? null;
   }
 
   /** Resolve and validate a stored target against the execution settings in force now, before lifecycle writes. */

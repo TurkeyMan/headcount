@@ -175,7 +175,7 @@ assert.ok(!started.includes(pinnedId), 'an active exhausted window behind an exp
 assert.equal(h.session(pinnedId).status, 'queued');
 h.setAccountUsage(b.id, usage(40)); gate.tick(); assert.ok(started.includes(pinnedId));
 // A held account (runtime limit pause) also holds it.
-started.length = 0; h.setAccountUsage(b.id, usage(40, model, { paused_until: reset }));
+started.length = 0; h.setAccountUsage(b.id, usage(40)); h.pauseAccount(b.id, reset);
 gate.tick(); assert.ok(!started.includes(pinnedId), 'waits on a held account');
 h.pauseAccount(b.id, null); h.setAccountUsage(b.id, usage(20));
 // Window applicability: a Claude model bucket holds only its own models; an expired window holds nothing.

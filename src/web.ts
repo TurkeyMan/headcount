@@ -19,6 +19,7 @@ import { refreshAccounts } from './accounts.ts';
 import { recordsFor } from './records.ts';
 import { restOf, waitInputs, waitingOn } from './waiting.ts';
 import { modelOptions } from './model-options.ts';
+import { knownExhaustion } from './worker-selection.ts';
 import { settingsView } from './settings.ts';
 import type { HostObservation } from './settings.ts';
 export type HostObservationCallback = () => HostObservation;
@@ -131,8 +132,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     // working: mid-turn. queued: about to start. needs_input: has asked someone for a decision and is waiting on it.
     // stopped: finished a turn recently and will wake on the next notice. sleeping: nothing for a long while, or no session at all.
     const asking = h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM requests WHERE asker_id=? AND status='open'`, s.id)!.n;
-    // held: queued, but its account is paused at a usage limit until the reset
-    const pause = live?.status === 'queued' ? h.accountPause(live.account_id ? h.account(live.account_id) : h.runtimeFor(s).account ?? h.defaultAccount()) : null;
+    // Held work waits on the account it would dispatch on, including the target of a queued switch.
+    const account = live?.status === 'queued' ? h.dispatchAccount(live) : null;
+    const sw = live && h.switchState(live);
+    const exhausted = live && account && sw?.explicit && !sw.pending ? knownExhaustion(account, live.model) : null;
+    const pause = h.accountPause(account) ?? (exhausted ? { until: exhausted.resets_at } : null);
     // T-43: paused by a person (staff.status); pausing = paused, but the turn in progress is still finishing
     const state = s.status === 'retired' ? 'retired' : s.status === 'paused' ? (live?.status === 'running' ? 'pausing' : 'paused')
       : live?.status === 'running' ? 'working' : pause ? 'held' : live?.status === 'queued' ? 'queued' : asking ? 'needs_input'
