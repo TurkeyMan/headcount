@@ -208,5 +208,9 @@ for (const change of ['account', 'runtime', 'no-longer-agy']) {
   const f = agyFixture(); f.state.active.provider = 'claude'; f.state.active.account = 'claude'; await f.open();
   f.choose(neon.id); f.find(n => n.tag === 'select' && n.id === 'switch-account').value = 'agy';
   assert.equal(shown(f).actions, true, 'moving onto agy from another runtime keeps both choices');
+  assert.match(f.dialog().textContent, /Antigravity receives earlier messages and tool activity in its first prompt/);
+  f.action('session_switch');
+  await f.button('Commit').onclick!();
+  assert.deepEqual(f.posts, [['session_switch', { session: 'S-1', model: neon.id, account: 'agy' }]]);
 }
 console.log('PASS agy same-session change: single action and wording, choices restored off that path, path rechecked on Commit');

@@ -1,7 +1,7 @@
 // Gemini (agy) sessions in the session record: live ACP turns, history replayed into a fork, record_read, and a lost agy
 // session restored from the record. Disposable fixtures only: the agent is an in-process fake built with the ACP library.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agent, methods, RequestError } from '@agentclientprotocol/sdk';
@@ -17,6 +17,7 @@ const { recordsFor } = await import('../src/records.ts');
 const { callTool } = await import('../src/tools.ts');
 const { nativeSessionProfile } = await import('../src/native-session-profile.ts');
 import type { WorkerBackends } from '../src/host.ts';
+import type { CodexServer } from '../src/accounts.ts';
 
 // ── the recorder: ACP updates become visible entries ──
 {
@@ -86,11 +87,48 @@ try {
     .onRequest(methods.agent.session.setConfigOption, () => ({ configOptions: CONFIG }))
     .onNotification(methods.agent.session.cancel, () => {})
     .onRequest(methods.agent.session.prompt, async ctx => { seen.push({ method: 'session/prompt', params: ctx.params }); return script(ctx.client, ctx.params.sessionId); });
-  const backends: WorkerBackends = { gemini: () => {
-    let exit!: () => void;
-    const exited = new Promise<void>(r => { exit = r; });
-    return { target: fakeAgent(), kill: () => exit(), exited, stderr: () => '' };
-  }, agyQuota: async () => ({ buckets: {} }) };
+  let claudeHistory: unknown;
+  let targetPrompt: unknown;
+  let injected: unknown[] = [];
+  let refuseInjection = false, threadCount = 0;
+  const backends: WorkerBackends = {
+    query: (({ options, prompt }: any) => (async function* () {
+      claudeHistory = await options.sessionStore.load({ sessionId: options.resume });
+      const input = (await prompt[Symbol.asyncIterator]().next()).value;
+      targetPrompt = input.message.content;
+      yield { type: 'system', subtype: 'init', model: options.model, session_id: options.resume };
+      yield { type: 'result', subtype: 'success', is_error: false, result: '', user_message_uuids: [input.uuid] };
+    })()) as WorkerBackends['query'],
+    codex: () => {
+      let exit!: () => void;
+      const app = {
+        onNotify: (_method: string, _params: object) => {},
+        async init() {},
+        exited: new Promise<void>(resolve => { exit = resolve; }),
+        kill: () => exit(),
+        async request(method: string, params: { threadId?: string; items?: unknown[]; input?: unknown }) {
+          if (method === 'thread/start') return { thread: { id: `codex-${++threadCount}` } };
+          if (method === 'thread/inject_items') {
+            if (refuseInjection) throw new Error('fixture refused injection');
+            injected = params.items!;
+          }
+          if (method === 'turn/start') {
+            targetPrompt = params.input;
+            setTimeout(() => app.onNotify('turn/completed', { threadId: params.threadId, turn: { id: 'turn', status: 'completed' } }), 0);
+            return { turn: { id: 'turn' } };
+          }
+          return {};
+        },
+      };
+      return app as unknown as CodexServer;
+    },
+    gemini: () => {
+      let exit!: () => void;
+      const exited = new Promise<void>(r => { exit = r; });
+      return { target: fakeAgent(), kill: () => exit(), exited, stderr: () => '' };
+    },
+    agyQuota: async () => ({ buckets: {} }),
+  };
   const host = new Host(h, { backends, log: () => {} });
   const prepare = (id: number) => {
     const s = h.session(id);
@@ -282,6 +320,137 @@ try {
   assert.equal(h.session(missing).import_pending, 1);
   assert.deepEqual(records.segments(missing), []);
   console.log('PASS pending import: a failed fork leaves the import pending and opens no blank session');
+
+  // Exercise the actual switch tool and Host.runTurn with ACP, Claude and Codex fixtures.
+  const claudeModel = 'claude-opus-5-5', codexModel = 'gpt-6-sol', geminiModel = 'gemini-4-neon';
+  const switchTo = (id: number, account: string, model: string) =>
+    callTool({ h, staffId: boss }, 'session_switch', { session: `S-${id}`, account, model });
+  const nextTurn = async (id: number, prompt?: string) => {
+    if (prompt) assert.equal(h.queuePrompt(h.session(id).staff_id, prompt, { position: 'worker' }), id);
+    seen.length = 0;
+    await host.runTurn(id);
+    return h.session(id);
+  };
+  const seededPrompt = () => seen.find(x => x.method === 'session/prompt')!.params.prompt[0].text as string;
+  const recordedSource = (handle: string, runtime: 'claude' | 'codex' | 'gemini', account: number, model: string) => {
+    const who = h.hire({ handle, kind: 'agent', position: 'worker' });
+    const id = h.queuePrompt(who.id, 'Continue the work', { position: 'worker' });
+    const nid = `source-${handle}`;
+    h.db.run('UPDATE sessions SET runtime=?,account_id=?,model=?,sdk_session_id=? WHERE id=?', runtime, account, model, nid, id);
+    return { id, nid };
+  };
+
+  const legacy = recordedSource('legacy-agy', 'gemini', gem.id, geminiModel);
+  assert.throws(() => switchTo(legacy.id, 'claude', claudeModel), /no recorded history.*session_handover/);
+  assert.equal(h.switchState(h.session(legacy.id)).pending, undefined);
+  assert.equal(h.session(legacy.id).sdk_session_id, legacy.nid);
+
+  switchTo(first.id, 'claude', claudeModel);
+  const onClaude = await nextTurn(first.id, 'Read what Gemini said');
+  assert.equal(onClaude.error, null);
+  assert.equal(onClaude.runtime, 'claude');
+  assert.match(JSON.stringify(claudeHistory), /Blank answer/);
+  assert.equal(seen.length, 0, 'the target never resumes the source ACP session');
+
+  const original = recordedSource('claude-to-agy', 'claude', h.account('claude').id, claudeModel);
+  const history = [
+    { role: 'user' as const, kind: 'text' as const, text: 'Original Claude question' },
+    { role: 'assistant' as const, kind: 'text' as const, text: 'Original Claude answer' },
+  ];
+  const { entries } = records.toClaudeEntries(history, { cwd: dir, nid: original.nid });
+  records.appendClaude(original.id, original.nid, entries);
+  switchTo(original.id, gem.name, geminiModel);
+  script = async () => { throw RequestError.internalError(); };
+  const rejected = await nextTurn(original.id);
+  assert.match(rejected.error ?? '', /Internal error/);
+  assert.equal(rejected.runtime, 'gemini');
+  assert.equal(rejected.sdk_session_id, null, 'a rejected prompt cannot publish an empty ACP session');
+  assert.deepEqual(h.switchState(rejected).seed, { from_nid: original.nid, mode: 'translated' });
+  assert.deepEqual(records.segments(original.id).map(s => s.src), ['claude']);
+
+  // A pending seed survives another model-setting request before the first successful turn.
+  switchTo(original.id, gem.name, geminiModel);
+  script = reply('Gemini continued the work');
+  const onGemini = await nextTurn(original.id);
+  assert.equal(onGemini.error, null);
+  assert.ok(onGemini.sdk_session_id);
+  assert.deepEqual(seen.map(x => x.method), ['session/new', 'session/prompt']);
+  assert.match(seededPrompt(), /^\[Earlier conversation history[\s\S]*Original Claude answer[\s\S]*End of earlier history/);
+  assert.ok(!seen[0].params._meta.antigravity.systemPrompt.append.includes('Earlier conversation history'));
+  assert.equal(h.switchState(onGemini).seed, undefined);
+  assert.deepEqual(records.history(original.id, onGemini.sdk_session_id).slice(0, history.length), history);
+  assert.equal(records.recordView(original.id).filter(t => t.kind === 'text' && t.text.includes('Original Claude answer')).length, 1);
+
+  script = reply('Gemini resumed the work');
+  const resumed = await nextTurn(original.id, 'Continue natively');
+  assert.equal(resumed.sdk_session_id, onGemini.sdk_session_id);
+  assert.deepEqual(seen.map(x => x.method), ['session/resume', 'session/prompt']);
+  assert.ok(!seededPrompt().includes('Earlier conversation history'));
+
+  switchTo(original.id, 'codex', codexModel);
+  refuseInjection = true;
+  const rejectCodex = await nextTurn(original.id, 'Finish in Codex');
+  assert.match(rejectCodex.error ?? '', /fixture refused injection/);
+  assert.equal(rejectCodex.sdk_session_id, null);
+  assert.deepEqual(h.switchState(rejectCodex).seed, { from_nid: onGemini.sdk_session_id, mode: 'translated' });
+  refuseInjection = false;
+  const onCodex = await nextTurn(original.id);
+  assert.equal(onCodex.error, null);
+  assert.equal(onCodex.runtime, 'codex');
+  assert.equal(h.switchState(onCodex).seed, undefined);
+  assert.match(JSON.stringify(injected), /Original Claude answer[\s\S]*Gemini continued the work[\s\S]*Gemini resumed the work/);
+
+  // A caller can move the pending history to a different runtime after the first seed was rejected.
+  for (const [runtime, model] of [['claude', claudeModel], ['codex', codexModel]] as const) {
+    const source = recordedSource(`retarget-to-${runtime}`, 'claude', h.account('claude').id, claudeModel);
+    const { entries } = records.toClaudeEntries(history, { cwd: dir, nid: source.nid });
+    records.appendClaude(source.id, source.nid, entries);
+    switchTo(source.id, gem.name, geminiModel);
+    script = async () => { throw RequestError.internalError(); };
+    const failed = await nextTurn(source.id);
+    assert.equal(failed.error, 'Internal error');
+    assert.equal(failed.sdk_session_id, null);
+    assert.deepEqual(h.switchState(failed).seed, { from_nid: source.nid, mode: 'translated' });
+
+    targetPrompt = undefined;
+    if (runtime === 'claude') claudeHistory = undefined;
+    else injected = [];
+    assert.match(switchTo(source.id, runtime, model), /switches to/);
+    const retargeted = await nextTurn(source.id);
+    assert.equal(retargeted.error, null);
+    assert.equal(retargeted.runtime, runtime);
+    assert.ok(retargeted.sdk_session_id && retargeted.sdk_session_id !== source.nid);
+    assert.equal(h.switchState(retargeted).seed, undefined);
+    assert.equal(seen.length, 0, 'the rejected Gemini target was never retried');
+    assert.match(JSON.stringify(runtime === 'claude' ? claudeHistory : injected), /Original Claude answer/);
+    assert.match(JSON.stringify(targetPrompt), /Continue the work/, 'the unanswered input followed the seed');
+  }
+
+  const codexSource = recordedSource('codex-to-agy', 'codex', h.account('codex').id, codexModel);
+  const rollout = join(dir, 'fixture-codex.jsonl');
+  writeFileSync(rollout, JSON.stringify({ type: 'response_item', payload: {
+    type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Original Codex answer' }],
+  } }) + '\n');
+  records.captureCodex(codexSource.id, codexSource.nid, rollout);
+  switchTo(codexSource.id, gem.name, geminiModel);
+  script = reply('Gemini picked up the Codex history');
+  assert.equal((await nextTurn(codexSource.id)).error, null);
+  assert.match(seededPrompt(), /Earlier conversation history[\s\S]*Original Codex answer/);
+
+  // Model the recorded side of an older profile session. The machine sign-in is the runnable target.
+  const profile = h.defineAccount({ name: 'fixture-profile', provider: 'gemini', kind: 'config_dir', value: join(dir, 'profile') });
+  const crossSignIn = recordedSource('agy-to-agy', 'gemini', profile.id, geminiModel);
+  records.appendGemini(crossSignIn.id, crossSignIn.nid, [{ role: 'assistant', kind: 'text', text: 'Previous profile answer' }]);
+  h.definePosition({ slug: 'worker', title: 'Worker', exhaustion_migration: 'swap',
+    worker_model_pairs: [{ account_id: gem.id, model: geminiModel }] });
+  assert.equal(h.migrateExhausted(crossSignIn.id, { account_id: profile.id, reason: 'fixture quota' }).outcome, 'swap');
+  const onMachine = await nextTurn(crossSignIn.id);
+  assert.equal(onMachine.error, null);
+  assert.equal(onMachine.account_id, gem.id);
+  assert.notEqual(onMachine.sdk_session_id, crossSignIn.nid);
+  assert.deepEqual(seen.map(x => x.method), ['session/new', 'session/prompt']);
+  assert.match(seededPrompt(), /Earlier conversation history[\s\S]*Previous profile answer/);
+  console.log('PASS switches: Gemini ↔ Claude/Codex, cross-sign-in history, retry, native resume, and round-trip retention');
 } finally {
   try { (h.db as any).raw?.close?.(); } catch { /* closing */ }
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may hold files briefly */ }

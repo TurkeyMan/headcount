@@ -100,7 +100,7 @@ export type SwitchState = {
   explicit?: true;                                                                    // the person's own account|model pair, used as chosen: waits while that account is held or known exhausted
   // applied by the host at the start of the next turn; by is null when the host itself moved the session (auto says why)
   pending?: { model?: string | null; account_id?: number; effort?: string | null; by: number | null; at: string; auto?: { reason: string; from: string } };
-  seed?: { from_nid: string; mode: 'raw' | 'translated' };                           // Codex: seed the new thread from this recorded segment
+  seed?: { from_nid: string; mode: 'raw' | 'translated' };                           // Seed a fresh Codex or Gemini session from this segment
   handover?: { model?: string | null; account_id?: number; effort?: string | null; by: number | null; note?: string; failure?: string }; // a rejected target needs a fresh request
   live_handover?: LiveHandover;                                                       // T-238: handing work over to another, live agent
   from_session?: number;                                                              // this session took over from that one
@@ -3710,27 +3710,20 @@ export class Harness {
     if (target.provider && target.provider !== runtime) fail(`${s.model} is not a ${runtime} model.`);
   }
 
-  /**
-   * Change the model (and optionally the account) a session runs on, keeping its whole history. Applied by the host when the
-   * session's next turn starts, so a turn in progress is never cut. Within one runtime the session resumes as it was on the new
-   * model; across runtimes its visible history is translated (reasoning stays behind). The new model reads the whole context
-   * uncached on its first turn: that is the price of fidelity. For a cheap fresh start use session_handover.
-   */
-  /**
-   * Why a session that has run cannot move in place to this target, or null. Antigravity keeps a Gemini session's history in
-   * the profile that ran it, and the record holds no native copy to carry, so a Gemini session never moves to another runtime or
-   * profile, and another runtime's session never moves onto Gemini. A handover (a fresh session from a brief) does both.
-   */
+  /** A Gemini session created before ACP recording may have no history to carry outside its sign-in. */
   swapRefusal(s: Session, target: { runtime: Runtime; account: Account | null }): string | null {
-    const source = this.sourceExecution(s);
-    if (!s.sdk_session_id) return null;   // nothing ran natively yet: it simply starts on the target
-    const sourceAccount = source.runtime === 'gemini' && source.account_id ? this.account(source.account_id) : null;
-    const crossing = source.runtime !== target.runtime || (source.runtime === 'gemini'
-      && (!sourceAccount || !target.account || signInKey(sourceAccount) !== signInKey(target.account)));
-    if (!crossing || (source.runtime !== 'gemini' && target.runtime !== 'gemini')) return null;
-    return `a Gemini session cannot move in place ${source.runtime === 'gemini' ? 'to another runtime or account' : 'from another runtime'}; use session_handover to continue on ${target.account?.name ?? 'that account'} from a brief`;
+    // A running turn can still populate the record before the switch applies. The host checks again then.
+    if (s.runtime !== 'gemini' || !s.sdk_session_id || s.status === 'running' || this.keepsAgySession(s, target)) return null;
+    return recordsFor(this.context).history(s.id, s.sdk_session_id).length ? null
+      : 'this Gemini session has no recorded history to carry over; use session_handover to continue from a brief';
   }
 
+  keepsAgySession(s: Session, target: { runtime: Runtime; account: Account | null }): boolean {
+    return s.runtime === 'gemini' && target.runtime === 'gemini' && !!s.account_id && !!target.account
+      && signInKey(this.account(s.account_id)) === signInKey(target.account);
+  }
+
+  /** Queue a model/account change for the next turn, keeping the Headcount session. */
   requestSwitch(by: number, ref: string | number, opts: { model?: string; account?: string; effort?: string | null }): string {
     const s = this.sessionRef(ref);
     this.mayDirect(by, s);
@@ -3753,7 +3746,10 @@ export class Harness {
     const who = this.staff(s.staff_id), me = this.staff(by);
     this.emit({ type: 'session.switch_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
       summary: `@${me.handle} asked S-${s.id} (@${who.handle}) to switch to ${t.described}` });
-    return `S-${s.id} switches to ${t.described} when its next turn starts${s.status === 'running' ? ' (the turn in progress finishes first)' : ''}. Its full history goes with it; the first turn on the new model reads that history uncached.`;
+    const context = s.sdk_session_id && this.keepsAgySession(s, target) ? 'It resumes the same Antigravity session with its conversation context.'
+      : target.runtime === 'gemini' ? 'Earlier history is carried into the first prompt. Older exchanges may need to be read from the record.'
+      : 'Its history goes with it. The first turn on the new model may need to read that history uncached.';
+    return `S-${s.id} switches to ${t.described} when its next turn starts${s.status === 'running' ? ' (the turn in progress finishes first)' : ''}. ${context}`;
   }
 
   /**

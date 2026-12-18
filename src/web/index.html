@@ -2242,7 +2242,7 @@ async function openModelDialog(d) {
     const swap = el('input', { type: 'radio', name: 'model-change-action', value: 'session_switch', checked: true });
     const handover = el('input', { type: 'radio', name: 'model-change-action', value: 'session_handover' });
     actions.append(el('label', {}, swap, 'Direct swap'), el('label', {}, handover, 'Hand over'));
-    const swapText = el('p', {}, 'Direct swap: keeps this session and applies at the next turn, after any turn in progress. Same runtime resumes its context; across runtimes, visible history is translated and reasoning stays behind. The new model may incur a full context read.');
+    const swapText = el('p');
     const handoverText = el('p', {}, 'Hand over: asks this agent to write a brief, then starts a fresh session of the same agent and home. The brief and waiting prompt carry over; the earlier record remains available for detail. Full context is not replayed.');
     const keptText = el('p', { hidden: true }, 'Applies on the next turn in this session. Conversation context is kept.');
     // An agy session's model and effort are settings of that session: a change on the same sign-in needs no swap or handover
@@ -2250,11 +2250,21 @@ async function openModelDialog(d) {
     const inSession = (active, catalogue, provider, target) => !!active && active.provider === 'gemini' && provider === 'gemini'
       && !!target && (catalogue.agy_same_sign_in?.[active.account]?.includes(target)
         ?? (active.account === target && (catalogue.agy_accounts ?? []).includes(target)));
-    const sameSession = () => inSession(session, data, selected?.provider, account.value);
+    const swapPath = (active, catalogue, provider, target) => {
+      if (inSession(active, catalogue, provider, target)) return 'agy-resume';
+      if (provider === 'gemini') return 'agy-seed';
+      return active?.provider === provider ? 'same-runtime' : 'translated';
+    };
+    const draftPath = () => swapPath(session, data, selected?.provider, account.value);
     const syncPath = () => {
-      const kept = sameSession();
+      const path = draftPath(), kept = path === 'agy-resume';
       actions.hidden = swapText.hidden = handoverText.hidden = kept;
       keptText.hidden = !kept;
+      const context = path === 'agy-seed'
+        ? 'Antigravity receives earlier messages and tool activity in its first prompt. Older exchanges remain available in the record.'
+        : path === 'translated' ? 'Messages and tool activity carry over as text. The new model may incur a full context read.'
+          : 'Conversation context is kept. The new model may incur a full context read.';
+      swapText.textContent = 'Direct swap: keeps this session and applies at the next turn, after any turn in progress. ' + context;
     };
     const ready = () => { commit.disabled = busy || committed || !selected || !account.value; };
     const edited = () => { if (busy || committed) return; status.className = ''; status.textContent = 'Selection is not applied until you choose Commit.'; ready(); };
@@ -2262,8 +2272,8 @@ async function openModelDialog(d) {
     commit.onclick = async () => {
       if (!dialogCurrent() || busy || committed || pendingModelCommits.has(commitKey) || !selected || !account.value) return;
       // Capture the complete draft before any asynchronous validation or request.
-      const kept = sameSession();
-      const name = !kept && handover.checked ? 'session_handover' : 'session_switch';
+      const path = draftPath();
+      const name = path !== 'agy-resume' && handover.checked ? 'session_handover' : 'session_switch';
       const target = { session: session.session, model: selected.id, account: account.value, ...(effort.value ? { effort: effort.value } : {}) };
       const provider = selected.provider;
       busy = true; pendingModelCommits.add(commitKey); ready(); cancel.disabled = true;
@@ -2275,7 +2285,7 @@ async function openModelDialog(d) {
         const pending = current.sessions.find(s => s.id === target.session)?.switching;
         if (current.active?.session !== target.session || pending?.pending || pending?.handover)
           throw Error('This session changed or already has a pending request. Close and reopen the dialog.');
-        if (inSession(current.active, catalogue, provider, target.account) !== kept)
+        if (swapPath(current.active, catalogue, provider, target.account) !== path)
           throw Error('This session’s account or runtime changed since the dialog opened. Close and reopen it to choose how to apply the change.');
         const choice = catalogue.models.find(m => m.id === target.model && m.provider === provider && m.accounts.includes(target.account));
         if (!choice)

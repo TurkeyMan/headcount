@@ -315,8 +315,8 @@ try {
   delete process.env.GEMINI_KEY_FIXTURE;
   console.log('PASS native ACP approvals follow the current explicit role access on resume, with the bridge and environment filtered');
 
-  // In-place moves across runtime or profile are refused at request time, with a handover hint.
-  assert.match(h.requestSwitch(boss, 'S-' + first.id, { account: third.name, model: 'claude-opus-5-5-high' }), /switches to/);
+  // The two quota accounts share the same sign-in and ACP session.
+  assert.match(h.requestSwitch(boss, 'S-' + first.id, { account: third.name, model: 'claude-opus-5-5-high' }), /resumes the same Antigravity session/);
   const kept = first.sdk_session_id;
   h.queuePrompt(h.staff('gw').id, 'Switch quota buckets', { position: 'worker' });
   seen.length = 0;
@@ -325,11 +325,10 @@ try {
   assert.equal(h.session(first.id).account_id, third.id);
   assert.equal(h.session(first.id).sdk_session_id, kept);
   assert.ok(seen.some(x => x.method === 'session/resume' && x.params.sessionId === kept));
-  assert.throws(() => h.requestSwitch(boss, `S-${first.id}`, { account: 'claude', model: 'claude-opus-5-5' }), /session_handover/);
-  assert.match(h.swapRefusal(h.session(first.id), { account: gemProfile, runtime: 'gemini' }) ?? '', /session_handover/);
+  assert.throws(() => h.requestSwitch(boss, first.id, { account: gemProfile.name }), /separate Antigravity profiles/);
   assert.match(h.requestSwitch(boss, `S-${first.id}`, { account: 'gem-b', model: 'gemini-4-neon' }), /switches to/, 'a model change on the same profile is fine');
   assert.ok(h.requestHandover(boss, `S-${first.id}`, { account: 'claude', model: 'claude-opus-5-5' }), 'handover to another runtime is allowed');
-  console.log('PASS swaps: cross-runtime and cross-profile refused in place with a handover hint; same-profile switch allowed');
+  console.log('PASS same-sign-in swap resumes the ACP session across buckets; profile execution remains gated');
 
   // Abort mid-prompt: the agent is told to cancel, the outcome is the host's.
   script = async (_client, sid) => { await new Promise(r => setTimeout(r, 300)); return { stopReason: seen.some(x => x.method === 'cancel' && x.params.sessionId === sid) ? 'cancelled' : 'end_turn' }; };

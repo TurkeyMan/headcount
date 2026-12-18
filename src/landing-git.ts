@@ -202,7 +202,7 @@ export async function prepareCandidate(source: string, target: string, scratch: 
 
 const manualFixtures = new Set([
   'browser-restart.ts', 'codex-cost-browser.ts', 'draft-fixture.ts',
-  'live-shutdown.ts', 'migrate-live-copy.ts', 'shutdown-child.ts',
+  'gemini-switch-live.ts', 'live-shutdown.ts', 'migrate-live-copy.ts', 'shutdown-child.ts',
 ]);
 // These fixtures choose loopback ports outside the runner, some from overlapping ranges.
 const listenerSuites = new Set([
