@@ -33,6 +33,7 @@ import { SessionImports } from './external-session-import.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
 import { forgeConnectionView, projectForgeRepositories } from './forge-config.ts';
+import { activeWorktrees } from './managed-worktrees.ts';
 import { prRefLabel } from './web/pr-ref.js';
 import { GITHUB_CALLBACK, type GithubForge } from './github-forge.ts';
 import { ForgeConnect, type ForgeBrowser, type ForgeService } from './forge-service.ts';
@@ -498,6 +499,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
           roleCodexSandbox((current?.position_id ? h.position(current.position_id) : h.seatsOf(s.id)[0])?.codex_sandbox, codexMode)); } catch (e) { return `(The system prompt cannot be rendered: ${(e as Error).message})`; } })() : null,
         sessions: sessions.map(sessionRow),
         tickets: h.findTickets({ assignee: s.handle, open_only: true }).map(ticketSummary), owned: h.findTickets({ owner: s.handle, open_only: true }).map(ticketSummary),
+        worktrees: activeWorktrees(h, s.id),
       };
     }],
     ['GET /api/staff/:handle/progress', /^\/api\/staff\/([\w-]+)\/progress$/, m => {

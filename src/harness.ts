@@ -1438,6 +1438,11 @@ export class Harness {
 
   retire(staffId: number) {
     this.db.run(`UPDATE staff SET status='retired' WHERE id=?`, staffId);
+    // Their managed worktrees are removed by the Host when clean; uncommitted work and unpublished branches stay.
+    this.db.run(`INSERT INTO managed_worktree_ops (op,staff_id,session_id,project_id,ticket_id,account_id,repo_id,worktree_id,branch,cleanup,delete_branch,created_at)
+      SELECT 'remove',w.staff_id,w.session_id,w.project_id,w.ticket_id,w.account_id,w.repo_id,w.id,w.branch,1,1,? FROM managed_worktrees w
+      WHERE w.staff_id=? AND w.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM managed_worktree_ops o
+        WHERE o.worktree_id=w.id AND o.op='remove' AND o.state='pending')`, now(), staffId);
     // Keep conversations and history: retirement is reversible (T-64).
     this.db.run(`UPDATE seats SET until=? WHERE staff_id=? AND (until IS NULL OR until>?)`, now(), staffId, now());
   }

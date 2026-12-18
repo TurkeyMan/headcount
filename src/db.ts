@@ -194,6 +194,25 @@ CREATE TABLE IF NOT EXISTS worktree_requests (
 );
 CREATE INDEX IF NOT EXISTS worktree_requests_pending ON worktree_requests(company_id, id) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS worktree_requests_ticket ON worktree_requests(company_id, ticket_id, id);
+-- Worktrees of Serve-managed repository mirrors, placed in a session home. Operations are queued for the Host, which alone
+-- holds forge credentials; result is the JSON answer worktree_status returns.
+CREATE TABLE IF NOT EXISTS managed_worktree_ops (
+  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK(op IN ('create','fetch','remove')),
+  staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER NOT NULL, project_id INTEGER NOT NULL REFERENCES projects(id),
+  ticket_id INTEGER REFERENCES tickets(id), account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, worktree_id INTEGER,
+  name TEXT, branch TEXT, force INTEGER NOT NULL DEFAULT 0, delete_branch INTEGER NOT NULL DEFAULT 0,
+  cleanup INTEGER NOT NULL DEFAULT 0,   -- 1: queued by retirement; keeps dirty work and unpublished branches
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','ready','failed')),
+  result TEXT, error TEXT, created_at TEXT NOT NULL, finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS managed_worktree_ops_pending ON managed_worktree_ops(id) WHERE state='pending';
+CREATE TABLE IF NOT EXISTS managed_worktrees (
+  id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER NOT NULL,
+  project_id INTEGER NOT NULL REFERENCES projects(id), ticket_id INTEGER REFERENCES tickets(id),
+  account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, home TEXT NOT NULL, path TEXT NOT NULL, branch TEXT NOT NULL,
+  base_ref TEXT NOT NULL, base TEXT NOT NULL, created_at TEXT NOT NULL, removed_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS managed_worktrees_live ON managed_worktrees(path) WHERE removed_at IS NULL;
 -- structured state of a ticket or project: what is in scope, the risks and considerations, checklist entries.
 -- open -> done when addressed; struck when the assessment turned out wrong (kept, crossed out, with the reason).
 CREATE TABLE IF NOT EXISTS items (

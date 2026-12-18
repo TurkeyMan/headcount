@@ -13,6 +13,7 @@ import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { FEEDBACK_KINDS, prComments } from './forge-feedback.ts';
 import { requestRestart } from './host-control.ts';
 import { requestWorktree, worktreeStatus } from './worktree-requests.ts';
+import { activeWorktrees, createManagedWorktree, fetchManagedWorktree, managedWorktreeStatus, removeManagedWorktree } from './managed-worktrees.ts';
 import { approveLanding, assertLandingRebase, requestLanding, landingStatus } from './landing-queue.ts';
 import { reviewPacketSchema, reviewVerdictSchema, reviewCriteriaSchema } from './reviews.ts';
 import { backfillSessionInstructions } from './home-bootstrap.ts';
@@ -189,6 +190,7 @@ tool('whoami', 'Your identity, seats, managers, reports, side-context, assigned 
     ...whoamiMemory(c.h, me.id, c.sessionId ? c.h.session(c.sessionId) : undefined),
     assigned_tickets: c.h.listTickets({ assignee: me.handle, open_only: true }),
     owned_tickets: c.h.listTickets({ owner: me.handle, open_only: true }),
+    worktrees: activeWorktrees(c.h, me.id),
     unread_notices: c.h.inbox(me.id).length,
   };
 });
@@ -430,9 +432,32 @@ tool('ticket_list', 'List tickets, soonest due and highest priority first. With 
 tool('worktree_request', 'Ask primary Serve to create this ticket’s Git worktree in a project destination within an existing write grant. Use the returned request number with worktree_status. An exact retry preserves a matching checkout and local changes. On Windows, Confined can edit checkout files, but Git add and commit hit the protected index.lock. Git publication is verified under Full access.', {
   ticket: id('T-12'), path: z.string().min(1).max(1024).describe('Absolute destination directory'),
 }, (c, a) => requestWorktree(c.h, parseId(a.ticket), c.staffId, c.sessionId, a.path), true);
-tool('worktree_status', 'Read a worktree request. When ready, returns the actual path, topic branch, base ref and pinned base commit.', {
-  request: z.number().int().positive(),
-}, (c, a) => worktreeStatus(c.h, a.request, c.staffId), true);
+tool('worktree_status', 'Read a worktree_request result (request) or a worktree_create, worktree_fetch or worktree_remove result (operation). When ready, a create returns the path, branch, repository and pinned base commit.', {
+  request: z.number().int().positive().optional().describe('Number returned by worktree_request'),
+  operation: z.number().int().positive().optional().describe('Number returned by worktree_create, worktree_fetch or worktree_remove'),
+}, (c, a) => {
+  if ((a.request === undefined) === (a.operation === undefined)) throw new HarnessError('Give either request or operation.');
+  return a.request !== undefined ? worktreeStatus(c.h, a.request, c.staffId) : managedWorktreeStatus(c.h, a.operation!, c.staffId);
+}, true);
+const worktreeRepo = {
+  project: z.string().max(80).optional().describe('P:slug. Default: the ticket\'s project, else your role\'s project'),
+  repo: z.string().max(200).optional().describe('owner/name of a repository linked to the project. Default: its only linked repository'),
+  ticket: id('An open ticket assigned to you. Default: your session\'s ticket').optional(),
+};
+tool('worktree_create', 'Create a Git worktree of a project\'s linked repository in a folder of your session home, from Serve\'s mirror of it. Serve fetches the base first, so you need no GitHub credentials. Returns an operation number; worktree_status(operation) then gives the path, branch, repository and pinned base commit. Commit with Full access; on Windows, Confined Git writes are denied.', {
+  ...worktreeRepo,
+  name: z.string().max(64).optional().describe('Folder name in your session home. Default: the repository name'),
+  branch: z.string().max(200).optional().describe('Topic branch. Default: ticket/T-n for a ticket, else <handle>/<name>. An existing branch is checked out as it is'),
+}, (c, a) => createManagedWorktree(c.h, c.staffId, c.sessionId, { ...a, ticket: a.ticket === undefined ? undefined : parseId(a.ticket) }), true);
+tool('worktree_fetch', 'Refresh origin/* in Serve\'s mirror of a linked repository, so your worktrees can rebase and diff against current GitHub branches. Name one of your worktrees, or the repository as for worktree_create. Returns an operation number for worktree_status.', {
+  ...worktreeRepo,
+  name: z.string().max(64).optional().describe('One of your managed worktrees'),
+}, (c, a) => fetchManagedWorktree(c.h, c.staffId, c.sessionId, { ...a, ticket: a.ticket === undefined ? undefined : parseId(a.ticket) }), true);
+tool('worktree_remove', 'Remove one of your managed worktrees from your session home. Links inside it, such as a node_modules junction, are unlinked first and never followed. Refuses uncommitted or untracked changes unless force is true. Returns an operation number for worktree_status.', {
+  name: z.string().max(64).describe('The worktree folder name'),
+  force: z.boolean().optional().describe('Discard uncommitted and untracked changes'),
+  delete_branch: z.boolean().optional().describe('Also delete its local branch from the mirror'),
+}, (c, a) => removeManagedWorktree(c.h, c.staffId, c.sessionId, a), true);
 tool('ticket_update', 'Change a ticket. Keep `now` current: one line saying where the work is at this moment (it is overwritten, not appended). Use review_request for independent review or ticket_sign_off when review is unnecessary. Approval moves the ticket to signed_off. The owner or a manager records done after landing.', {
   ticket: id('e.g. T-12'), now: z.string().optional().describe('One line: where it is at right now'), status: z.enum(TICKET_STATUSES).optional(),
   result: z.string().optional().describe('Outcome and where the deliverable is (branch, PR, vault item, files)'), title: z.string().optional(),

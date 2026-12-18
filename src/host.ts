@@ -29,6 +29,7 @@ import { enclosingCheckout, prepareSessionHome, workerEnv } from './home-bootstr
 import { startupDocuments, StartupGuidanceError } from './startup-documents.ts';
 import { availableRoleWorkdirs, canonicalIfAvailable, sharedWorkerWorkdirs, workerWorkdirsFromEnv, workerWorkspace, codexWorkspacePolicy, containsPath } from './worker-workdirs.ts';
 import type { WorktreeQueue } from './worktree-requests.ts';
+import type { ManagedWorktrees } from './managed-worktrees.ts';
 import { codexSandbox, codexSandboxNotice, roleCodexSandbox } from './codex-sandbox.ts';
 import { CLAUDE_WEB_TOOLS, effectiveNetwork, networkNotice } from './network.ts';
 import type { NetworkAccess } from './network.ts';
@@ -97,6 +98,8 @@ export type HostOptions = {
   idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
   onRestart?: () => void; restartAllowed?: () => boolean; landingTick?: () => void; coordinated?: CoordinatedProviderEntry;
   worktreeQueue?: WorktreeQueue;
+  /** Serve-managed repository mirrors and the worktree operations agents queue against them, for this company. */
+  managedWorktrees?: ManagedWorktrees;
   /** Forge merge and CI observation. Absent unless the operator supplies a broker transport; primary Serve only. */
   forge?: ForgeScheduler;
   /** Turns another host in this process holds against the same maxConcurrent (one Serve-wide cap). */
@@ -121,7 +124,7 @@ export type HostOptions = {
   syncShared?: () => void;
 };
 
-type OptionalHostOption = 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs'
+type OptionalHostOption = 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'managedWorktrees' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs'
   | 'serveHold' | 'othersInFlight' | 'onAccountLimited' | 'refreshUsage' | 'readSlots' | 'slotQueue' | 'serveCompany' | 'syncShared';
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
@@ -352,6 +355,7 @@ export class Host {
     if (opts.coordinated && opts.worktreeQueue) throw new HarnessError('Worktree requests require primary Serve');
     if (opts.coordinated && opts.forge) throw new HarnessError('Forge observation requires primary Serve');
     if (opts.forge && opts.forge.h !== h) throw new HarnessError('Forge observation must use the host company');
+    if (opts.managedWorktrees && opts.managedWorktrees.h !== h) throw new HarnessError('Managed worktrees must use the host company');
     this.h = h;
     if (opts.coordinated) installProviderEntry(h, opts.coordinated);
     else if (hasProviderEntry(h) || isProviderHome(h)) throw Error('Bound Harness requires its coordinated Host; no legacy fallback');
@@ -458,6 +462,7 @@ export class Host {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     if (this.opts.forge) this.track(this.opts.forge.stop());
+    if (this.opts.managedWorktrees) this.track(this.opts.managedWorktrees.stop());
     this.stopTask = (async () => {
       const wait = async (ms: number) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -524,6 +529,11 @@ export class Host {
         return s.home_dir ? [s.home_dir, ...shared, ...availableRoleWorkdirs(this.h.sessionRoleWorkdirs(s))] : [];
       });
     } catch (error) { this.opts.log('[host] worktree request failed: ' + (error as Error).message); }
+    // One managed worktree operation at a time per company, asynchronously; stop() aborts it and it reruns after restart.
+    try {
+      const work = this.opts.managedWorktrees?.tick();
+      if (work) this.track(work);
+    } catch (error) { this.opts.log('[host] managed worktree work failed: ' + (error as Error).message); }
     // At most one forge cycle runs at a time; stop() drains it.
     try {
       const cycle = this.opts.forge?.tick();
@@ -721,6 +731,8 @@ export class Host {
    */
   private leftovers = new Map<string, number>();
   private removeHome(dir: string) {
+    try { this.opts.managedWorktrees?.releaseHome(dir); }
+    catch (e) { this.opts.log(`[host] could not release managed worktrees in ${dir}: ${(e as Error).message}`); }
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); this.leftovers.delete(dir); }
     catch (e) {
       const tries = (this.leftovers.get(dir) ?? 0) + 1;
