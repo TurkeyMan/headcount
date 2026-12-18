@@ -334,7 +334,7 @@ import { mountRoleCreate } from "/assets/role-create.js";
 import { mountProjects } from "/assets/projects.js";
 import { createCompanyBinding } from "/assets/company-binding.js";
 import { createTicketsView } from "/assets/tickets.js";
-import { codeRefFor, createRefLabels, linkPaths, renderMarkdown, retitleTicket } from "/assets/markdown.js";
+import { codeRefFor, createRefLabels, linkPaths, pathNode, renderMarkdown, retitleTicket } from "/assets/markdown.js";
 import { createShell } from "/assets/shell.js";
 import { mountPanelResizer } from "/assets/panel-resizer.js";
 import { createAttentionBinding } from "/assets/attention-binding.js";
@@ -2727,6 +2727,11 @@ async function viewStaff(handle, tab) {
       el('h2', {}, 'Open work'), d.tickets.length || d.owned.length ? el('div', { class: 'card flushrows' },
         d.tickets.length ? [el('div', { class: 'cap2' }, 'Assigned'), d.tickets.map(t => ticketRow(t))] : null,
         d.owned.length ? [el('div', { class: 'cap2' }, 'Owns'), d.owned.map(t => ticketRow(t))] : null) : el('div', { class: 'card muted' }, 'Nothing open.'),
+      // Checkouts Serve manages for this person; none (e.g. after retirement cleanup) leaves no section at all.
+      d.worktrees?.length ? [el('h2', {}, 'Worktrees'), el('div', { class: 'card worktrees' }, el('table', { class: 'stoptable' },
+        el('tr', {}, ['Repository', 'Branch', 'Path', 'Ticket', 'State'].map(x => el('th', {}, x))),
+        d.worktrees.map(w => el('tr', { 'data-worktree': w.name }, el('td', {}, w.repo), el('td', {}, el('code', {}, w.branch)), el('td', {}, pathNode(w.path, true)),
+          el('td', {}, w.ticket ? el('a', { href: hrefFor(w.ticket) }, w.ticket) : el('span', { class: 'muted' }, 'none')), el('td', {}, w.state)))))] : null,
       d.persona ? [el('h2', {}, 'Persona'), el('div', { class: 'card' }, el('pre', {}, d.persona))] : null,
       agent ? [el('h2', {}, 'Standing prompt for the next turn'), el('div', { class: 'card' }, el('pre', {}, d.system_prompt))] : null].flat(Infinity).filter(Boolean));
     // Personal memories are editable here; the role and project memories this person works with are listed read-only.
