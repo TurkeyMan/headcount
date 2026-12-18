@@ -41,7 +41,10 @@ export async function inServeForgeFixture(configured = true) {
   const installation = { id: 40, app_id: 100, account: { id: 30 }, repository_selection: 'selected',
     permissions: { checks: 'read', pull_requests: 'read', metadata: 'read' } };
   const calls: { path: string; method: string; etag?: string }[] = [];
-  let challenge = '', merged = false;
+  let challenge = '';
+  // GitHub reports one fixed merge time. Restamping it per response would sit in Serve's future whenever the child's clock
+  // reads a few ms behind this process, as Windows runners do, and the merge would never verify.
+  let mergedAt: string | undefined;
   const mock = async (input: string | URL | Request, options?: RequestInit) => {
     const url = new URL(String(input)), path = url.pathname;
     const method = options?.method ?? 'GET';
@@ -73,8 +76,9 @@ export async function inServeForgeFixture(configured = true) {
     assert.equal(headers.get('authorization'), 'Bearer fixture-installation-token');
     if (path === '/repositories/42') return json(REPO);
     if (path === '/repos/example/repository/pulls/7') {
+      const merged = mergedAt !== undefined;
       if (headers.has('if-none-match') && !merged) return new Response(null, { status: 304 });
-      return Response.json({ number: 7, merged, merged_at: merged ? new Date().toISOString() : null, merge_commit_sha: merged ? 'b'.repeat(40) : null,
+      return Response.json({ number: 7, merged, merged_at: mergedAt ?? null, merge_commit_sha: merged ? 'b'.repeat(40) : null,
         head: { sha: HEAD }, base: { ref: 'main', repo: { id: 42 } } }, { headers: { etag: '"fixture"' } });
     }
     if (path === '/repos/example/repository/commits/' + HEAD + '/check-runs') return json({ total_count: 1, check_runs: [{
@@ -89,7 +93,7 @@ export async function inServeForgeFixture(configured = true) {
     publicOrigin: '', githubForge: forge, onListening }); });
   return { h, web, operator, credentials, authDb, forge, calls, root, config, configPath, mock: mock as typeof fetch,
     challenge(url: URL) { challenge = url.searchParams.get('code_challenge') ?? ''; },
-    merged() { merged = true; },
+    merged() { mergedAt = new Date().toISOString(); },
     async close() { await web.close(); h.db.raw.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); },
   };
 }
