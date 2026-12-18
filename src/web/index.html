@@ -286,6 +286,7 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 1.1em 0 .4em; color: var(--ink); text-transform: none; letter-spacing: 0; font-weight: 650; line-height: 1.3; }
 .md h2 { font-size: 1.3em; } .md h3 { font-size: 1.12em; } .md h4, .md h5, .md h6 { font-size: 1em; }
 .md ul, .md ol { padding-left: 1.6em; } .md li > ul, .md li > ol { margin: .2em 0; } .md li + li { margin-top: .15em; }
+.path-ref { font: inherit; padding: 0; border: 0; background: none; color: var(--accent); cursor: copy; overflow-wrap: anywhere; text-align: left; } .path-ref:hover { text-decoration: underline; } .path-ref.copied { color: var(--good); }
 .md code { font: .9em var(--mono); background: var(--soft); border: 1px solid var(--line); border-radius: 4px; padding: 0 .3em; }
 .md pre { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; overflow: auto; white-space: pre; }
 .md pre code { background: none; border: 0; padding: 0; font-size: 12.5px; }
@@ -330,7 +331,7 @@ import { mountRoleCreate } from "/assets/role-create.js";
 import { mountProjects } from "/assets/projects.js";
 import { createCompanyBinding } from "/assets/company-binding.js";
 import { createTicketsView } from "/assets/tickets.js";
-import { renderMarkdown } from "/assets/markdown.js";
+import { codeRefFor, createRefLabels, linkPaths, renderMarkdown, retitleTicket } from "/assets/markdown.js";
 import { createShell } from "/assets/shell.js";
 import { mountPanelResizer } from "/assets/panel-resizer.js";
 import { createAttentionBinding } from "/assets/attention-binding.js";
@@ -554,17 +555,31 @@ const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : /^D-\d+$/.tes
 const isDeletedRef = ref => /^@deleted-worker-\d+$/.test(ref || '');
 const deletedWorker = () => el('span', { class: 'muted', title: 'This worker and their records were deleted' }, 'Deleted worker');
 const personLink = ref => isDeletedRef(ref) ? deletedWorker() : el('a', { href: hrefFor(ref) }, ref);
-/** Text with T-12, C-5, C-5:812 (one post), kb:slug and @handle turned into links. */
-function linkify(text, ticketRefs) {
+/** An @handle opens that agent's latest session; a person with no session (or a human) opens their page. */
+const personHref = ref => { const s = S.staff?.find(x => x.handle === ref.slice(1)); return s?.kind === 'agent' && s.session ? `#/team/${encodeURIComponent(s.handle)}/session` : hrefFor(ref); };
+/** Text with T-12, C-5, C-5:812 (one post), kb:slug, @handle, pull requests and filesystem paths turned into links. */
+function linkify(text, ticketRefs, labels) { return linkPaths(text, run => linkRefs(run, ticketRefs, labels)); }
+/** `labels` (long-form text only) fills in the titles of tickets the caller was given no labels for, as they arrive. */
+function linkRefs(text, ticketRefs, labels) {
   const frag = document.createDocumentFragment(); let last = 0;
   for (const m of String(text).matchAll(/\b(T-\d+|C-\d+(?::[1-9]\d*\b)?|kb:[a-z0-9-]+)|(?<![\w.])@[a-z0-9][a-z0-9_-]*/g)) {
-    const ref = m[0], t = ticketRefs && !/\w/.test(text[m.index + ref.length] || '') && Object.hasOwn(ticketRefs, ref) ? ticketRefs[ref] : null;
-    frag.append(linkPrRefs(text.slice(last, m.index)), isDeletedRef(ref) ? deletedWorker() : el('a', { href: hrefFor(ref), title: t ? `${ref} ${t.title}` : null }, t && t.short ? `${ref} ${t.short}` : ref)); last = m.index + ref.length;
+    const ref = m[0], whole = !/\w/.test(text[m.index + ref.length] || '');
+    let t = ticketRefs && whole && Object.hasOwn(ticketRefs, ref) ? ticketRefs[ref] : null;
+    if (!ticketRefs && labels && whole && ref[0] === 'T') t = labels.get(ref);
+    const link = isDeletedRef(ref) ? deletedWorker() : el('a', { href: ref[0] === '@' ? personHref(ref) : hrefFor(ref), title: t ? `${ref} ${t.title}` : null }, t && t.short ? `${ref} ${t.short}` : ref);
+    if (!ticketRefs && labels && whole && ref[0] === 'T' && t === undefined) labels.track(ref, link, (a, label) => retitleTicket(a, ref, label));
+    frag.append(linkPrRefs(text.slice(last, m.index)), link); last = m.index + ref.length;
   }
   frag.append(linkPrRefs(text.slice(last))); return frag;
 }
-/** Long-form text as markdown (T-272), with refs still linked. `compact` keeps a one-paragraph text inline. */
-const md = (text, compact = false) => renderMarkdown(text, { inline: linkify, refHref: hrefFor, compact });
+/** Long-form text as markdown (T-272), with refs still linked and ticket titles filled in. `compact` keeps a one-paragraph text inline. */
+let refLabels = null, refLabelsEpoch = -1;   // one resolver per company context
+const companyRefLabels = () => refLabelsEpoch === contextEpoch ? refLabels
+  : (refLabelsEpoch = contextEpoch, refLabels = createRefLabels(refs => api('ref-labels?refs=' + encodeURIComponent(refs.join(',')))));
+const md = (text, compact = false) => {
+  const link = run => linkify(run, undefined, companyRefLabels());
+  return renderMarkdown(text, { inline: link, codeRef: codeRefFor(link), refHref: hrefFor, compact });
+};
 /** A ticket shown beside a person (T-37, D-5): "T-n label", the full title on hover, opens the ticket.
  *  Inside another link (a team-list row) a nested <a> is invalid HTML, so it is a span that navigates itself. */
 function ticketRef(ref, label, title, nested) {
@@ -584,7 +599,7 @@ function tickRefsIn(text) {
 function richText(text, ticketRefs, imageContext, messageId) {
   const frag = document.createDocumentFragment(); let last = 0; text = String(text);
   let occurrence = 0;
-  const prose = s => { if (s.trim()) frag.append(renderMarkdown(s, { inline: run => linkify(run, ticketRefs), refHref: hrefFor })); };
+  const prose = s => { if (s.trim()) frag.append(renderMarkdown(s, { inline: run => linkify(run, ticketRefs), codeRef: codeRefFor(run => linkify(run, ticketRefs)), refHref: hrefFor })); };
   for (const m of text.matchAll(/\[image A-(\d+): ([^\]\n]*)\]\n?/g)) {
     const key = `${messageId}:${occurrence++}`;
     const button = el('button', { type: 'button', class: 'att-open', 'data-image-key': key, title: `View A-${m[1]}: ${m[2]}`, 'aria-label': `View image: ${m[2] || 'A-' + m[1]}`,

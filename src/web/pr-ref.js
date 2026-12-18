@@ -37,22 +37,32 @@ export function withPrContext(ticket, render) {
 }
 
 const ITEM_WORD = /\b(?:items?|checks?|checklist|considerations?|risks?|scope)\s*[:,]?\s*$/i;
+const PR_WORD = /\b(?:PRs?|pull requests?)\s+$/i;
 const SHORTHAND = /(?<![\w./#&:-])(?:([A-Za-z0-9][\w.-]*(?:\/[\w.-]+)?)#|#)([1-9][0-9]{0,9})(?![\w#])/g;
 
+/** The one repository every known repository agrees on, or null when there are none or several. */
+const soleRepo = repos => { const all = [...new Set(repos.map(r => r.toLowerCase()))]; return all.length === 1 ? all[0] : null; };
+
 /** Text with pull request shorthand turned into links: `repo#123` and `owner/repo#123` naming a known repository,
- *  and naked `#123` inside a ticket whose project has one linked repository (unless it is one of that ticket's items). */
+ *  naked `#123` inside a ticket whose project has one linked repository (unless it is one of that ticket's items),
+ *  and `PR #123` / `pull request #123`, which asks for a pull request outright and so also resolves when only
+ *  one repository is known at all. */
 export function linkPrRefs(text, doc = document, repos = knownRepos) {
   const frag = doc.createDocumentFragment(); let last = 0;
   for (const m of String(text).matchAll(SHORTHAND)) {
     const number = Number(m[2]);
     // An explicit item reference ("item #4", "T-2 item #4", "checklist #4") is never a pull request, whichever ticket owns it.
     const itemRef = m[1] === undefined && ITEM_WORD.test(text.slice(0, m.index));
-    const repo = m[1] === undefined ? (context && !itemRef && !context.items.has(number) ? context.repo : null) : resolvePrRepo(m[1], repos);
+    const word = m[1] === undefined ? PR_WORD.exec(text.slice(0, m.index)) : null;
+    const repo = m[1] !== undefined ? resolvePrRepo(m[1], repos)
+      : word ? (context?.repo ?? soleRepo(repos))
+      : context && !itemRef && !context.items.has(number) ? context.repo : null;
     if (!repo) continue;
+    const start = Math.max(last, word ? word.index : m.index), end = m.index + m[0].length;
     const a = doc.createElement('a');
     a.href = `https://github.com/${repo}/pull/${number}`; a.target = '_blank'; a.rel = 'noopener noreferrer';
-    a.textContent = m[1] === undefined ? `#${number}` : prRefLabel(repo, number, [], repos);
-    frag.append(text.slice(last, m.index), a); last = m.index + m[0].length;
+    a.textContent = word ? text.slice(start, end) : m[1] === undefined ? `#${number}` : prRefLabel(repo, number, [], repos);
+    frag.append(text.slice(last, start), a); last = end;
   }
   frag.append(text.slice(last)); return frag;
 }

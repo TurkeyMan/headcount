@@ -87,7 +87,7 @@ try {
             pwned: (window as any).__pwned ?? null,
           }));
           assert.equal(kb.strong, 'bold'); assert.equal(kb.em, 'em'); assert.equal(kb.code, 'code <b>x</b>'); assert.ok(kb.br, 'single newline kept as a break');
-          assert.equal(kb.ticketLink, 'T-1', 'refs in text stay linked');
+          assert.match(String(kb.ticketLink), /^T-1( Markdown ticket)?$/, 'refs in text stay linked, with the title filled in once read');
           assert.equal(kb.heading, 'Section heading');
           assert.equal(kb.bullets, 2); assert.equal(kb.nested, 'nested item'); assert.equal(kb.kbLink, 'kb:other-article');
           assert.deepEqual(kb.ordered, ['one', 'two']); assert.equal(kb.quote, 'quoted');
@@ -122,7 +122,7 @@ try {
           assert.equal(tk.heading, 'Problem'); assert.deepEqual(tk.items, ['point one', 'point two']); assert.equal(tk.strong, 'one');
           assert.equal(tk.kb, 'kb:md-article'); assert.equal(tk.post, 'the post', 'a markdown link to one message routes to it');
           assert.ok(tk.resultInline && !tk.resultBlock, 'a one-paragraph result stays inline beside its caption');
-          assert.match(tk.resultText ?? '', /Done in src\/web\/markdown\.js, see T-\d+\./);
+          assert.match(tk.resultText ?? '', /Done in src\/web\/markdown\.js, see T-\d+( Markdown ticket)?\./);
           const review = await page.evaluate(() => { const s = [...document.querySelectorAll('.tk section')].find(n => n.querySelector('h3')?.textContent?.startsWith('Review round'));
             return s && { items: [...s.querySelectorAll('.md ol > li')].map(li => li.textContent), strong: s.querySelector('.md strong')?.textContent, code: s.querySelector('.md code')?.textContent }; });
           assert.deepEqual(review, { items: ['Fix parens in markdown.js', 'Add tests'], strong: 'parens', code: 'markdown.js' }, 'ordinary view review outcome (synthetic record)');

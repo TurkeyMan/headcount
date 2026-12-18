@@ -1,6 +1,6 @@
 // T-103 standalone no-build ticket view. Preparation composition: T6/T62/T84.
 // Context is routing, never authorization. The injected API/tool adapter must bind it.
-import { renderMarkdown } from './markdown.js';
+import { codeRefFor, createRefLabels, linkPaths, renderMarkdown, retitleTicket } from './markdown.js';
 import { linkPrRefs, withPrContext } from './pr-ref.js';
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -45,16 +45,26 @@ function spendChip(sp, what) {
 return spendChip;
 }
 const hrefFor = ref => ref[0] === '@' ? '#/team/' + ref.slice(1) : /^D-\d+$/.test(ref) ? '#/decisions' : ref.startsWith('T-') ? '#/tickets/' + ref : ref.startsWith('C-') ? '#/conversations/' + ref.replace(':', '/message/') : '#/kb/' + ref.slice(3);   // C-n:m is one post
-/** Text with T-12, C-5, kb:slug and @handle turned into links. */
-function linkify(text) {
+/** Text with T-12, C-5, kb:slug, @handle, pull requests and filesystem paths turned into links. `labels` (long-form text
+ *  only) fills in ticket titles and an agent's session as they arrive from the server. */
+function linkify(text, labels) { return linkPaths(text, run => linkRefs(run, labels)); }
+function linkRefs(text, labels) {
   const frag = document.createDocumentFragment(); let last = 0;
   for (const m of String(text).matchAll(/\b(T-\d+|C-\d+|kb:[a-z0-9-]+)|(?<![\w.])@[a-z0-9][a-z0-9_-]*/g)) {
-    frag.append(linkPrRefs(text.slice(last, m.index)), el('a', { href: hrefFor(m[0]) }, m[0])); last = m.index + m[0].length;
+    const ref = m[0], label = labels && /^[T@]/.test(ref) && !/\w/.test(text[m.index + ref.length] || '') ? labels.get(ref) : undefined;
+    const link = el('a', { href: hrefFor(ref) }, ref);
+    if (label) fillRef(link, ref, label);
+    else if (label === undefined && labels && /^[T@]/.test(ref)) labels.track(ref, link, (a, l) => fillRef(a, ref, l));
+    frag.append(linkPrRefs(text.slice(last, m.index)), link); last = m.index + ref.length;
   }
   frag.append(linkPrRefs(text.slice(last))); return frag;
 }
+/** A ticket gets its title and short label; an agent with a session opens it. */
+function fillRef(link, ref, label) {
+  if (ref[0] === 'T') retitleTicket(link, ref, label);
+  else if (label.session) link.href = `#/team/${ref.slice(1)}/session`;
+}
 
-const md = (text, compact = false) => renderMarkdown(text, { inline: linkify, refHref: hrefFor, compact });
 const ITEM_KINDS = [['scope','Scope'],['risk','Risks'],['consideration','Considerations'],['check','Checklist']];
 const statusChip = s => el('span', {class: 'st ' + s}, s.replaceAll('_', ' '));
 const field = (label, control) => el('label', {}, label, control);
@@ -205,6 +215,18 @@ export function createTicketsView({sidebarHost,detailHost,context,api,tool,repor
     if (!states.has(key)) states.set(key,{ticketId:null,includeClosed:false,query:'',disclosures:{},list:[],ticket:null,renderSpend:createSpendRenderer(new Set())});
     return states.get(key);
   };
+  // Long-form text fills in ticket titles and agent sessions from the server, once per company.
+  const labelsByCompany = new Map();
+  const refLabels = () => {
+    const bound = currentContext.companyId;
+    if (!labelsByCompany.has(bound)) labelsByCompany.set(bound, createRefLabels(refs => {
+      if (disposed || currentContext.companyId !== bound) throw new Error('Obsolete company read');
+      return api('ref-labels?refs=' + encodeURIComponent(refs.join(',')), {context: Object.freeze({...currentContext, ticketId: stateFor().ticketId, epoch})});
+    }));
+    return labelsByCompany.get(bound);
+  };
+  const mdLink = run => linkify(run, refLabels());
+  const md = (text, compact = false) => renderMarkdown(text, { inline: mdLink, codeRef: codeRefFor(mdLink), refHref: hrefFor, compact });
   const routeOf = state => Object.freeze({ticketId:state.ticketId,includeClosed:state.includeClosed});
   const snapshot = () => Object.freeze({companyId:currentContext.companyId,...routeOf(stateFor()),query:stateFor().query,suspended});
   const originFor = () => Object.freeze({...currentContext,ticketId:stateFor().ticketId,epoch});

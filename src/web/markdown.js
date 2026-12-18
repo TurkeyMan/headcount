@@ -4,8 +4,10 @@
 // are shown as links (no remote loads). Single newlines inside a paragraph are kept as line breaks, as the plain
 // pre-wrap rendering did, because briefs are often written line by line.
 //
-// renderMarkdown(text, { inline, refHref, compact })
+// renderMarkdown(text, { inline, codeRef, refHref, compact })
 //   inline(text)  → Node for a plain text run (e.g. linkify for T-12 / @handle); default: a text node.
+//   codeRef(text) → Node or null for an inline code span that is nothing but one reference, e.g. `T-12` or `PR #7`;
+//                   see codeRefFor. An http(s) URL alone in a code span is always linked.
 //   refHref(ref)  → href for a harness ref used as a link target, e.g. [the article](kb:harness-web-ui).
 //   compact       → when the whole text is one paragraph, return its inline content in a span (for one-liners).
 
@@ -32,6 +34,141 @@ const startsBlock = (lines, i) => {
   return FENCE.test(l) || HEADING.test(l) || HR.test(l) || QUOTE.test(l) || MARKER.test(l) || isTableStart(lines, i);
 };
 
+// Filesystem paths. A browser cannot open a local file from a page, so a path becomes a button that copies it.
+// Prose only takes shapes that are unmistakably paths: a drive path, a POSIX path of two or more segments, or a
+// relative path whose last segment has an extension. Alone in a code span the looser forms below also count.
+const SEG = String.raw`[\w.@+-]+`;
+const WIN_PATH = String.raw`(?<![\w/\\.:-])[A-Za-z]:[\\/][^\s<>"'|*?\x60]*`;
+const PATH_BEFORE = String.raw`(?<![\w/\\.:~@#$%&=+-])`;
+const PROSE_PATH = new RegExp([WIN_PATH,
+  String.raw`${PATH_BEFORE}(?:~(?:\/${SEG})+|(?:\/${SEG}){2,})\/?`,
+  String.raw`${PATH_BEFORE}(?:\.{1,2}|\.?[\w@+-]+)(?:[\\/]${SEG})*[\\/][\w.@+-]*\.[A-Za-z][A-Za-z0-9]*(?::\d+(?::\d+)?)?(?![\w]|#\d)`].join('|'), 'g');
+const PATH_TAIL = /[.,;:!?)\]}]+$/;
+const CODE_WIN_PATH = /^[A-Za-z]:[\\/][^<>"|*?]*$/;
+const CODE_PATH = new RegExp(String.raw`^(?:~|\.{1,2})?(?:[\\/]${SEG})+[\\/]?$|^${SEG}(?:[\\/]${SEG})+[\\/]?$`);
+export const isCodePath = s => {
+  if (CODE_WIN_PATH.test(s)) return true;
+  const bare = s.replace(/:\d+(?::\d+)?$/, '');
+  if (/\s/.test(bare) || !CODE_PATH.test(bare)) return false;
+  return /^(?:~|\.{1,2}|[\\/])/.test(bare) || /[\\/]$/.test(bare) || /\.[A-Za-z][A-Za-z0-9]*$/.test(bare) || (bare.match(/[\\/]/g) || []).length > 1;
+};
+
+function copyText(text) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  return new Promise((resolve, reject) => {
+    const box = document.createElement('textarea');
+    box.value = text; box.setAttribute('readonly', ''); box.style.cssText = 'position:fixed;opacity:0';
+    document.body.append(box); box.select();
+    try { document.execCommand('copy') ? resolve() : reject(new Error('copy refused')); } catch (e) { reject(e); } finally { box.remove(); }
+  });
+}
+
+/** A path as a button that copies it. `code` shows it in a code face, for a path that was written in a code span. */
+export function pathNode(path, code = false) {
+  const b = h('button', { type: 'button', class: 'path-ref', title: 'Copy path', 'aria-label': 'Copy path ' + path, 'data-path': path }, [code ? h('code', {}, [path]) : path]);
+  b.addEventListener('click', event => {
+    event.preventDefault(); event.stopPropagation();
+    copyText(path).then(() => 'Copied', () => 'Copy failed').then(note => {
+      b.title = note; b.classList.toggle('copied', note === 'Copied');
+      setTimeout(() => { b.title = 'Copy path'; b.classList.remove('copied'); }, 1500);
+    });
+  });
+  return b;
+}
+
+/** The paths in prose, as [start, end) spans, trailing punctuation left out. */
+export function pathSpans(text) {
+  const spans = [];
+  for (const m of String(text).matchAll(PROSE_PATH)) {
+    const path = m[0].replace(PATH_TAIL, '');
+    if (path.length >= 3) spans.push([m.index, m.index + path.length]);
+  }
+  return spans;
+}
+
+/** `text` with its paths as copy buttons; everything between them goes through plain(segment), so a ref such as
+ *  T-336 inside D:\work\T-336\x.ps1 is never picked out of the path. */
+export function linkPaths(text, plain) {
+  text = String(text);
+  const frag = document.createDocumentFragment(); let last = 0;
+  for (const [start, end] of pathSpans(text)) {
+    frag.append(plain(text.slice(last, start)), pathNode(text.slice(start, end))); last = end;
+  }
+  frag.append(plain(text.slice(last))); return frag;
+}
+
+/** A codeRef for renderMarkdown: a code span that is exactly one reference becomes that link around its code face.
+ *  `linkify(text)` is the caller's own text-to-links function, so every ref it knows is honoured, titles included. */
+export function codeRefFor(linkify) {
+  return code => {
+    const text = code.trim();
+    if (!text) return null;
+    if (isCodePath(text)) return pathNode(text, true);
+    const parts = [...linkify(text).childNodes].filter(n => n.nodeType !== 3 || n.data);
+    const link = parts.length === 1 && /^(?:A|BUTTON)$/.test(parts[0].tagName) ? parts[0] : null;
+    if (!link) return null;
+    link.replaceChildren(h('code', {}, [...link.childNodes]));
+    return link;
+  };
+}
+
+function urlCode(code) {
+  const text = code.trim();
+  if (!/^https?:\/\/[^\s<>]+$/i.test(text)) return null;
+  try { if (!/^https?:$/.test(new URL(text).protocol)) return null; } catch { return null; }
+  return h('a', { href: text, target: '_blank', rel: 'noopener noreferrer' }, [h('code', {}, [text])]);
+}
+
+/** A ticket link given its label: the title on hover and the short label after the id (inside the code face when the
+ *  link wraps a code span). */
+export function retitleTicket(link, ref, label) {
+  link.title = `${ref} ${label.title}`;
+  (link.querySelector(':scope > code') ?? link).textContent = label.short ? `${ref} ${label.short}` : ref;
+}
+
+/** Labels for refs the page was not given: `load(refs)` answers with an object keyed by ref (see the server's
+ *  ref-labels route). A link built before its label is known is passed to `track(ref, node, update)` and is updated
+ *  when the label arrives, so text can render at once and fill in. Labels are kept for `ttl` ms. A failed load
+ *  leaves the plain link as it is. */
+export function createRefLabels(load, ttl = 60_000) {
+  const known = new Map(), tracked = new Map(), inflight = new Set();
+  let queue = new Set(), timer = null;
+  const flush = async () => {
+    timer = null;
+    const refs = [...queue]; queue = new Set();
+    for (let i = 0; i < refs.length; i += 256) {
+      const chunk = refs.slice(i, i + 256);
+      let found = null;
+      try { found = await load(chunk); } catch { /* keep plain links */ }
+      for (const ref of chunk) {
+        inflight.delete(ref);
+        const label = found && Object.hasOwn(found, ref) ? found[ref] : null;
+        known.set(ref, { label: label ?? (found ? null : known.get(ref)?.label ?? null), at: Date.now() });
+        for (const { node, update } of tracked.get(ref) ?? []) { const n = node.deref(); if (n && label) update(n, label); }
+        tracked.delete(ref);
+      }
+    }
+  };
+  const want = ref => {
+    if (inflight.has(ref)) return;
+    inflight.add(ref); queue.add(ref); timer ??= setTimeout(flush, 0);
+  };
+  return {
+    /** The label for ref: undefined while unknown (it is then fetched), null when the server has none, and a stale
+     *  label is returned while it is refreshed. */
+    get(ref) {
+      const e = known.get(ref);
+      if (!e || Date.now() - e.at > ttl) want(ref);
+      return e ? e.label : undefined;
+    },
+    track(ref, node, update) {
+      if (!tracked.has(ref)) tracked.set(ref, []);
+      tracked.get(ref).push({ node: new WeakRef(node), update });
+      want(ref);
+    },
+  };
+}
+
 export function safeHref(url, refHref) {
   const u = String(url).trim();
   if (REF.test(u)) return refHref ? refHref(u) : null;
@@ -47,12 +184,12 @@ function inlineNodes(text, opt, out, linkText = false) {
       if (p) out.push(linkText ? document.createTextNode(p) : opt.inline(p));
     });
   };
-  const re = /\\([\\`*_{}[\]()#+\-.!~|>])|(`+)([^`]|[^`][\s\S]*?[^`])\2(?!`)|(!?)\[([^\]\n]+)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+"[^"\n]*")?\s*\)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<!\w)__(?=\S)([\s\S]*?\S)__(?!\w)|~~(?=\S)([\s\S]*?\S)~~|\*(?=[^\s*])([\s\S]*?[^\s*])\*|(?<!\w)_(?=[^\s_])([\s\S]*?[^\s_])_(?!\w)|<((?:https?:\/\/|mailto:)[^\s>]+)>|(https?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))*(?:[^\s<>().,;:!?'"\]]|\([^\s<>()]*\)))/g;
+  const re = /\\([\\`*_{}[\]()#+\-.!~|>])|(`+)([^`]|[^`][\s\S]*?[^`])\2(?!`)|(!?)\[([^\]\n]+)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+"[^"\n]*")?\s*\)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<!\w)__(?=\S)([\s\S]*?\S)__(?!\w)|~~(?=\S)([\s\S]*?\S)~~|\*(?=[^\s*])([\s\S]*?[^\s*])\*|(?<!\w)_(?=[^\s_])([\s\S]*?[^\s_])_(?!\w)|<((?:https?:\/\/|mailto:)[^\s>]+)>|(https?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))*(?:[^\s<>().,;:!?'"\]]|\([^\s<>()]*\)))|(?<![\w/\\.:-])([A-Za-z]:[\\/][^\s<>"'|*?`]*)/g;
   let last = 0;
   for (const m of text.matchAll(re)) {
     plain(text.slice(last, m.index)); last = m.index + m[0].length;
     if (m[1] != null) out.push(document.createTextNode(m[1]));
-    else if (m[2] != null) out.push(h('code', {}, [m[3].replace(/\n/g, ' ')]));
+    else if (m[2] != null) { const code = m[3].replace(/\n/g, ' '); out.push((!linkText && (urlCode(code) || opt.codeRef?.(code))) || h('code', {}, [code])); }
     else if (m[5] != null) {
       const dest = m[6] ?? m[7], href = linkText ? null : safeHref(dest, opt.refHref), label = [];
       inlineNodes(m[5], opt, label, true);
@@ -63,6 +200,7 @@ function inlineNodes(text, opt, out, linkText = false) {
     else if (m[8] != null || m[9] != null) { const k = []; inlineNodes(m[8] ?? m[9], opt, k, linkText); out.push(h('strong', {}, k)); }
     else if (m[10] != null) { const k = []; inlineNodes(m[10], opt, k, linkText); out.push(h('del', {}, k)); }
     else if (m[11] != null || m[12] != null) { const k = []; inlineNodes(m[11] ?? m[12], opt, k, linkText); out.push(h('em', {}, k)); }
+    else if (m[15] != null) plain(m[15]);   // a drive path: its backslashes are not escapes
     else {
       const url = m[13] ?? m[14];
       out.push(linkText ? document.createTextNode(url) : h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, [url]));
