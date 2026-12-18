@@ -1731,6 +1731,60 @@ ok('runtime outages: durable backoff, preserved input, transactional history and
   ok('staff_retire: sticky single-worker retirement, blocked while working, queued, delivering or holding open work');
 }
 
+{
+  // Requests a retiring worker asked are withdrawn with the retirement, never before it; one waiting on their answer still blocks.
+  const asker = h.hire({ handle: 'menu-asker', kind: 'agent', position: 'coder', manager: 'morgan' });
+  const other = h.hire({ handle: 'menu-other', kind: 'agent', position: 'coder', manager: 'morgan' });
+  const A = as(asker.handle);
+  const decision = JSON.parse(A('ask_decision', { to: 'manu', working_on: 'Choosing the retry policy for the uploader hardening work in transfers.',
+    why_yours: 'It changes what we committed to the vendor.', context: 'Retries are capped at 3; the vendor asks for 5.', question: 'Which cap do we ship?', options: ['Keep 3', 'Raise to 5'] }));
+  const help = JSON.parse(A('ask_assistance', { to: 'sam', working_on: 'Flashing firmware onto the test board for the uploader project.',
+    summary: 'Plug the test board into the build machine', instructions: 'Plug it into USB port 3.' }));
+  const incoming = JSON.parse(as(other.handle)('ask_decision', { to: asker.handle, working_on: 'Splitting the uploader retry work between two workers.',
+    why_yours: 'You own the retry design.', context: 'Both halves touch the same queue.', question: 'Which half do you take?', options: ['Queue', 'Policy'] }));
+  const id = (ref: string) => Number(ref.slice(2));
+  const asked = [decision, help].map(r => ({ id: id(r.request), conv: id(r.side_chat) }));
+  const status = (rid: number) => h.request(rid).status;
+  const convStatus = (cid: number) => h.conversation(cid).status;
+  const untouched = () => {
+    for (const r of asked) { assert.equal(status(r.id), 'open'); assert.equal(convStatus(r.conv), 'open'); }
+    assert.equal(h.staff(asker.id).admin_retired_at, null);
+  };
+  h.takeNotices(asker.id);
+
+  // A refused retirement (open ticket, then a request waiting on their answer) withdraws nothing: the transaction rolls back.
+  const ticket = h.createTicket({ by: h.staff('morgan').id, title: 'Asker still holds work', assignee: asker.handle });
+  throws(() => morgan('staff_retire', { handle: asker.handle }), new RegExp(`assigned to open ticket T-${ticket}`));
+  untouched();
+  morgan('ticket_update', { ticket, status: 'cancelled' });
+  h.takeNotices(asker.id);
+  throws(() => morgan('staff_retire', { handle: asker.handle }), new RegExp(`open request ${incoming.request} waiting on their answer`));
+  untouched();
+  as(other.handle)('decision_withdraw', { request: incoming.request });
+  h.takeNotices(asker.id);
+  const requestNoticesFor = (handle: string, rid: number, delivered: boolean) => h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM notices n JOIN events e ON e.id=n.event_id
+    WHERE n.staff_id=? AND e.entity_type='request' AND e.entity_id=? AND e.type LIKE '%.requested' AND (n.delivered_at IS NOT NULL)=?`, h.staff(handle).id, rid, Number(delivered))!.n;
+  assert.ok(requestNoticesFor('sam', asked[1].id, false) > 0, 'the decider has an undelivered request notice');
+
+  const result = JSON.parse(morgan('staff_retire', { handle: asker.handle }));
+  assert.deepEqual(result, { retired: '@menu-asker', closed_session: null, withdrawn: [decision.request, help.request] });
+  for (const r of asked) {
+    assert.equal(status(r.id), 'withdrawn');
+    assert.equal(convStatus(r.conv), 'concluded');
+    assert.equal(h.conversation(r.conv).summary, 'Withdrawn automatically when @menu-asker retired.');
+  }
+  assert.equal(status(id(incoming.request)), 'withdrawn', 'the request they were asked keeps its own withdrawal');
+  assert.equal(requestNoticesFor('sam', asked[1].id, false), 0, 'stale request notices are cleared for the decider');
+  assert.ok(notices('manu').some(b => b.includes(`${decision.request} ("Which cap do we ship?") no longer needs an answer. Withdrawn automatically when @menu-asker retired.`)));
+  assert.ok(notices('sam').some(b => b.includes(`${help.request} ("Plug the test board into the build machine") no longer needs an answer.`)));
+  const retired = h.db.get<{ summary: string; payload: string }>("SELECT summary, payload FROM events WHERE type='staff.retired' AND entity_id=? ORDER BY id DESC", asker.id)!;
+  assert.match(retired.summary, new RegExp(`@morgan retired @menu-asker, withdrawing ${decision.request}, ${help.request}\\.`));
+  assert.deepEqual(JSON.parse(retired.payload).withdrawn, [decision.request, help.request]);
+  throws(() => manu('decision_answer', { request: decision.request, choice: 'a', expected_card: 'x' }), /already withdrawn/);
+  assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL', asker.id)!.n, 0);
+  ok('staff_retire: withdraws the open requests the worker asked, atomically with the retirement');
+}
+
 assert.ok(TOOLS.length > 40);
 const { checkClock } = await import('./clock.ts');
 checkClock();
