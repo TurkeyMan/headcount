@@ -1105,7 +1105,7 @@ export class Host {
         try {
           h.importedSessionCwd(s);
           if (s.import_pending) h.validateImportProfile(s, this.accountOf(s));
-          else if (s.import_fork) h.validateImportProfile(s, this.dispatchAccount(s));
+          else if (s.import_fork) h.validateImportProfile(s, h.dispatchAccount(s));
         } catch (error) { refusal = (error as Error).message; return; }
         const claimed = this.claimTurn(s, me, tag);
         // A session that starts settles any earlier start failure: this one never passes through queuePrompt again.
