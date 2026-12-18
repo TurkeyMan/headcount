@@ -760,7 +760,7 @@ export class Host {
    */
   captureRecord(s: Session) {
     const nid = s.sdk_session_id;
-    if (!nid || s.runtime === 'gemini') return;   // Antigravity keeps its own conversations; the record holds transcript lines only
+    if (!nid || s.runtime === 'gemini') return;   // Gemini turns are written to the record as they run: there is no native copy to import
     try {
       const { file } = this.records.captureSession(s.launch_cwd ? { ...s, home_dir: s.launch_cwd } : s, this.profileDir(s), this.codexPaths.get(nid));
       if (file) this.codexPaths.set(nid, file);
@@ -1791,6 +1791,8 @@ export class Host {
    */
   private async runGemini({ s, prompt, home, cwd = home, account, effort, workspace = this.workspace(s) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id;
+    const importSource = s.import_pending ? s.import_source : null;
+    if (s.import_pending && !importSource) return { error: 'The pending Antigravity import has no source session.', retryable: false };
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     const { env: accountEnvironment, error: envError } = accountProcessEnv(h, account);
     if (envError) return { error: envError, retryable: false };
@@ -1817,7 +1819,7 @@ export class Host {
         'Use the returned inputSchema to construct Arguments for that tool on the same server. Use this lookup for Headcount schemas instead of reading Antigravity’s cached schema files or guessing parameters.',
       ].join('\n');
       result = await Promise.race([
-        runAcpTurn({ proc, cwd, prompt, resumeId: s.sdk_session_id, importSource: s.import_source, model: s.model, effort: effort ?? null, signal: ctl.signal, nativeTools,
+        runAcpTurn({ proc, cwd, prompt, resumeId: s.sdk_session_id, importSource, model: s.model, effort: effort ?? null, signal: ctl.signal, nativeTools,
           systemPrompt: `${buildSystemPrompt(h, s, this.opts.sharedWorkdirs, this.opts.codexSandbox, workspace.additionalWorkdirs)}\n\n${schemaGuide}`,
           // A name no other configured server can share (stable per session, so agy's per-server cache does not grow per turn),
           // and the exact tools the bridge serves this staff member (gemini-runtime bridgeCall).
@@ -1833,7 +1835,24 @@ export class Host {
             if (nid !== h.session(sessionId).sdk_session_id) h.db.run('UPDATE sessions SET sdk_session_id=?, import_pending=0 WHERE id=?', nid, sessionId);
             if (how !== 'resume' && how !== 'load') try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'gemini', nid, model: s.model ?? null, account: account?.name ?? null, cwd: home }); } catch { /* bookkeeping */ }
           },
-          onTranscript: line => this.transcript(sessionId, line) }),
+          onTranscript: line => this.transcript(sessionId, line),
+          record: (nid, entries) => {
+            try { this.records.appendGemini(sessionId, nid, entries); }
+            catch (e) { this.opts.log(`[S-${sessionId}] could not update its record: ${(e as Error).message}`); }
+          },
+          restore: (lost, nid) => {
+            const hist = this.records.history(sessionId, lost);
+            if (!hist.length) return null;
+            return {
+              prefix: this.records.seedText(hist, { sessionId, why: 'restored from this session\'s record because Antigravity no longer had the session' }),
+              accepted: () => {
+                try {
+                  this.records.appendGemini(sessionId, nid, hist, { seeded: true });
+                  this.records.recordMark(sessionId, { type: 'restore', from_nid: lost, items: hist.length });
+                } catch (e) { this.opts.log(`[S-${sessionId}] could not record restored history: ${(e as Error).message}`); }
+              },
+            };
+          } }),
         proc.exited.then((): AcpTurnResult => ({ sessionId: null, error: `Antigravity exited unexpectedly: ${proc.stderr().replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').pop()?.slice(0, 300) ?? ''}` })),
       ]);
     } catch (e) {

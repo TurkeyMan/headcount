@@ -2,10 +2,14 @@
  * T-7: the harness's own durable record of every agent session, and the ways to bring a session back from it.
  *
  * A record is `data/records/S-<n>.jsonl`, one line per entry:
- *   { seq, at, src: 'claude' | 'codex' | 'harness', nid?, sub?, e }
+ *   { seq, at, src: 'claude' | 'codex' | 'gemini' | 'harness', nid?, sub?, e }
  * - `src: 'claude'`: `e` is a Claude Code transcript entry exactly as the SDK handed it over (SessionStore.append), thinking
  *   signatures included. `nid` is the Claude session id it belongs to; `sub` the subagent subpath, if any.
  * - `src: 'codex'`: `e` is a line of the Codex rollout file, exactly as written (encrypted reasoning included). `nid` is the thread id.
+ * - `src: 'gemini'`: `e` is one visible entry of an Antigravity (agy) ACP session, as a Turnlet: the prompt sent, the agent's text,
+ *   a tool call or its result. agy keeps its own conversation store, which ACP does not expose, so the host writes these from the
+ *   ACP stream as each turn runs (and from the history agy replays when it forks an external session). `nid` is the ACP session id.
+ *   `seeded: true` marks history copied into a new ACP session from an earlier one, shown once in the record's own view.
  * - `src: 'harness'`: the harness's own markers (`e.type`: 'segment', 'switch', 'handover', ...).
  * A session can span several native sessions (after a model switch to the other runtime, or a move to another account): each run
  * of lines with one `nid` is a segment.
@@ -15,6 +19,8 @@
  *   resumes exactly where it was, whatever has happened to its own copy (its 30-day sweep, another account's profile).
  * - Codex resumes from its own rollout while it still has it; otherwise a new thread is seeded with the recorded items
  *   (`thread/inject_items`), which are Responses API items, so the model-visible history comes back as it was.
+ * - Gemini resumes natively while agy still has the session; otherwise a new ACP session's first prompt carries the recorded
+ *   history as text (ACP has no way to inject items), and agy keeps it in the conversation from then on.
  * - Across runtimes nothing native carries over: the visible history (text, tool calls and results) is translated, and reasoning
  *   is left behind, because each provider's is readable only by itself.
  */
@@ -26,7 +32,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { CompanyContext, DEFAULT_COMPANY } from './company.ts';
 
 
-export type RecordLine = { seq: number; at: string; src: 'claude' | 'codex' | 'harness'; nid?: string; sub?: string; e: any };
+export type RecordLine = { seq: number; at: string; src: 'claude' | 'codex' | 'gemini' | 'harness'; nid?: string; sub?: string; e: any };
 type Entry = { type: string; uuid?: string; timestamp?: string; [k: string]: unknown };
 export type Turnlet =
   | { role: 'user' | 'assistant'; kind: 'text'; text: string }
@@ -49,17 +55,18 @@ const RECORD_DORMANT_MS = 6 * 3_600_000;
 
 const recordPath = (sessionId: number) => join(RECORDS_DIR, `S-${sessionId}.jsonl`);
 
-/** What we know of each record without reading it again: next seq, claude uuids seen, codex lines per thread. */
-const cache = new Map<number, { seq: number; uuids: Set<string>; codex: Map<string, number> }>();
+/** What we know of each record without reading it again: next seq, claude uuids seen, codex and gemini lines per native session. */
+const cache = new Map<number, { seq: number; uuids: Set<string>; codex: Map<string, number>; gemini: Map<string, number> }>();
 
 function state(sessionId: number) {
   let st = cache.get(sessionId);
   if (!st) {
-    st = { seq: 0, uuids: new Set(), codex: new Map() };
+    st = { seq: 0, uuids: new Set(), codex: new Map(), gemini: new Map() };
     for (const l of readRecord(sessionId)) {
       st.seq = Math.max(st.seq, l.seq);
       if (l.src === 'claude' && l.nid) st.uuids.add(entryKey(l.nid, l.sub, l.e));
       if (l.src === 'codex' && l.nid) st.codex.set(l.nid, (st.codex.get(l.nid) ?? 0) + 1);
+      if (l.src === 'gemini' && l.nid) st.gemini.set(l.nid, (st.gemini.get(l.nid) ?? 0) + 1);
     }
     cache.set(sessionId, st);
   }
@@ -244,10 +251,20 @@ function codexItems(sessionId: number, nid: string, opts: { reasoning?: boolean;
   return items;
 }
 
+// ─────────────────────────────── Gemini ───────────────────────────────
+
+/** Visible entries of an agy ACP session, written as the host sees them. `seeded`: history copied in from an earlier session. */
+function appendGemini(sessionId: number, nid: string, entries: Turnlet[], opts: { seeded?: boolean } = {}): number {
+  const st = state(sessionId);
+  append(sessionId, entries.map(t => ({ src: 'gemini' as const, nid, e: opts.seeded ? { ...t, seeded: true } : t })));
+  st.gemini.set(nid, (st.gemini.get(nid) ?? 0) + entries.length);
+  return entries.length;
+}
+
 /** Does the record hold anything of this native session yet? */
 function hasSegment(sessionId: number, nid: string): boolean {
   const st = state(sessionId);
-  if ((st.codex.get(nid) ?? 0) > 0) return true;
+  if ((st.codex.get(nid) ?? 0) > 0 || (st.gemini.get(nid) ?? 0) > 0) return true;
   for (const k of st.uuids) if (k.startsWith(`${nid}/`)) return true;
   return false;
 }
@@ -273,8 +290,8 @@ const asText = (c: unknown): string => typeof c === 'string' ? c
   : c == null ? '' : JSON.stringify(c);
 
 /** The segments of a record, in order: each native session it ran as. */
-function segments(sessionId: number): { src: 'claude' | 'codex'; nid: string; lines: number }[] {
-  const out: { src: 'claude' | 'codex'; nid: string; lines: number }[] = [];
+function segments(sessionId: number): { src: 'claude' | 'codex' | 'gemini'; nid: string; lines: number }[] {
+  const out: { src: 'claude' | 'codex' | 'gemini'; nid: string; lines: number }[] = [];
   for (const l of readRecord(sessionId)) {
     if (l.src === 'harness' || !l.nid || l.sub) continue;
     const last = out[out.length - 1];
@@ -285,12 +302,22 @@ function segments(sessionId: number): { src: 'claude' | 'codex'; nid: string; li
   return out;
 }
 
-/** The visible history of one segment. Claude: from its last compaction on. Codex: the model's own items. */
-function history(sessionId: number, nid: string): Turnlet[] {
+/**
+ * The visible history of one segment. Claude: from its last compaction on. Codex: the model's own items. Gemini: the entries as
+ * recorded, including history seeded from an earlier session unless `seeded: false`.
+ */
+function history(sessionId: number, nid: string, opts: { seeded?: boolean } = {}): Turnlet[] {
   const lines = readRecord(sessionId).filter(l => l.nid === nid && !l.sub && l.src !== 'harness');
   if (!lines.length) return [];
   const out: Turnlet[] = [], names = new Map<string, string>();
-  if (lines[0].src === 'claude') {
+  if (lines[0].src === 'gemini') {
+    for (const { e } of lines) {
+      if (!e || (opts.seeded === false && e.seeded)) continue;
+      if (e.kind === 'text' && (e.role === 'user' || e.role === 'assistant')) out.push({ role: e.role, kind: 'text', text: String(e.text ?? '') });
+      else if (e.kind === 'call') out.push({ role: 'assistant', kind: 'call', id: String(e.id ?? ''), name: String(e.name ?? 'tool'), input: String(e.input ?? '') });
+      else if (e.kind === 'result') out.push({ role: 'tool', kind: 'result', id: String(e.id ?? ''), name: String(e.name ?? 'tool'), output: String(e.output ?? '') });
+    }
+  } else if (lines[0].src === 'claude') {
     let es = lines.map(l => l.e as any).filter(e => (e.type === 'user' || e.type === 'assistant' || (e.type === 'system' && e.subtype === 'compact_boundary')) && !e.isSidechain);
     const cut = es.map(e => e.type === 'system').lastIndexOf(true);
     if (cut >= 0) es = es.slice(cut + 1);
@@ -329,8 +356,8 @@ function history(sessionId: number, nid: string): Turnlet[] {
   return out;
 }
 
-/** The whole record's visible history, every segment in order. */
-function fullHistory(sessionId: number): Turnlet[] { return segments(sessionId).flatMap(s => history(sessionId, s.nid)); }
+/** The whole record's visible history, every segment in order. History seeded into a later segment appears once, where it ran. */
+function fullHistory(sessionId: number): Turnlet[] { return segments(sessionId).flatMap(s => history(sessionId, s.nid, { seeded: false })); }
 
 /** Hide broadcast arguments already recorded by the runtime before the tool handler can mark its session private. */
 function recordView(sessionId: number): Turnlet[] {
@@ -358,6 +385,26 @@ function asDialogue(h: Turnlet[]): { role: 'user' | 'assistant'; text: string }[
   }
   if (out[0]?.role === 'assistant') out.unshift({ role: 'user', text: '(Earlier history begins here.)' });
   return out;
+}
+
+/** How much recorded history a seeded prompt carries, in characters; older exchanges beyond it are left to record_read. */
+const SEED_CAP = 120_000;
+
+/**
+ * History as a framed text block to put before a new session's first prompt, for a runtime that cannot be handed items (agy over
+ * ACP). The most recent exchanges are kept whole up to `maxChars`; the reader is told how many older ones were left out and where
+ * to read them.
+ */
+function seedText(h: Turnlet[], opts: { sessionId: number; why: string; maxChars?: number }): string {
+  const max = opts.maxChars ?? SEED_CAP;
+  const blocks = asDialogue(h).map(d => `${d.role === 'user' ? 'User' : 'Assistant'}:\n${d.text}`);
+  let keep = blocks.length, used = 0;
+  while (keep > 0 && used + blocks[keep - 1].length + 2 <= max) used += blocks[--keep].length + 2;
+  let kept = blocks.slice(keep);
+  if (!kept.length && blocks.length) { kept = [cap(blocks[blocks.length - 1], max)]; keep = blocks.length - 1; }
+  const left = keep ? ` The ${keep} oldest exchange${keep === 1 ? ' was' : 's were'} left out for length; read them with record_read (session S-${opts.sessionId}) if you need them.` : '';
+  return `[Earlier conversation history, ${opts.why}. Past tool calls and results are written out as text and earlier reasoning is not included.${left}]\n\n`
+    + `<earlier-history>\n${kept.join('\n\n')}\n</earlier-history>\n\n[End of earlier history. The current message follows.]\n\n`;
 }
 
 /** History for a Codex thread: Responses API message items for `thread/inject_items`. */
@@ -406,8 +453,8 @@ function recordSize(sessionId: number): number {
   return [recordPath(sessionId), compressedPath(sessionId)].reduce((n, p) => n + (existsSync(p) ? statSync(p).size : 0), 0);
 }
 
-return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, captureCodex, codexItems, hasSegment, captureSession, segments, history, fullHistory, recordView, asDialogue, toCodexItems, toClaudeEntries, renderHistory, recordSize });
+return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, captureCodex, codexItems, appendGemini, hasSegment, captureSession, segments, history, fullHistory, recordView, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
 }
 
 // Legacy single-home API uses the same explicit default context.
-export const { RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, captureCodex, codexItems, hasSegment, captureSession, segments, history, fullHistory, recordView, asDialogue, toCodexItems, toClaudeEntries, renderHistory, recordSize } = recordsFor(DEFAULT_COMPANY);
+export const { RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, captureCodex, codexItems, appendGemini, hasSegment, captureSession, segments, history, fullHistory, recordView, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize } = recordsFor(DEFAULT_COMPANY);
