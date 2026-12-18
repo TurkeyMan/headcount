@@ -93,7 +93,7 @@ Two layers sit behind the table:
 | `GET /api/state`, `/settings`, `/model-options`, `/staff/:handle`, `/staff/:handle/activity`, `/staff/:handle/progress` | read |
 | `GET /api/session/:id`, `/session/:id/log`, `/session/:id/record` | read |
 | `GET /api/conversations`, `/conversation/:id`, `/conversation-page`, `/inbox` | read |
-| `GET /api/positions`, `/graveyard`, `/stoppages`, `/tickets`, `/ticket/:id`, `/tickets/:id/reviews/:round/report` | read |
+| `GET /api/positions`, `/memory`, `/graveyard`, `/stoppages`, `/tickets`, `/ticket/:id`, `/tickets/:id/reviews/:round/report` | read |
 | `GET /api/accounts`, `/usage-history`, `/accounts/:name/history` | read (DB rows only) |
 | `GET /api/command-result/:id/:file`, `/attachment/:id` | read |
 | `POST /api/inbox/read` | record |
@@ -105,7 +105,7 @@ For secondaries, PR status refresh and Host settings observation are not wired a
 
 ### Tools
 
-- **read:** account_list, attachment_view, command_result_view, conv_list, conv_read, decision_get, decision_list, events_recent,
+- **read:** account_list, attachment_view, command_result_view, context_get, conv_list, conv_read, decision_get, decision_list, events_recent,
   kb_history, kb_read, knowledge_query, org_chart, project_list, project_status, record_read, review_get, search,
   sessions_list, sessions_summary, staff_list, stoppages, subscriptions, tags_list, template_list, ticket_get, ticket_list,
   vault_search, who_knows, whoami.

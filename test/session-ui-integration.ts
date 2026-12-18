@@ -110,6 +110,7 @@ const staffView = new Script(`${script[1].slice(effortBegin, effortEnd)}\n${scri
     local: { set() {} }, parts: () => location.hash.slice(2).split('/'),
     STATE_HELP: {}, STATE_LABEL: {}, linkify: (text: string) => text,
     mountStartbar: () => null,   // T-222: the start-failure banner is not under test here
+    memoryTable: async () => {},   // memory tables have their own browser test
     main: {
       replaceChildren(...children: Element[]) {
         for (const child of mounted) child.isConnected = false;
@@ -125,7 +126,7 @@ const staffView = new Script(`${script[1].slice(effortBegin, effortEnd)}\n${scri
       assert.ok(staffData[handle]);
       return {
         handle, kind: 'agent', name: handle, positions: [], state: 'idle', resolved: {}, runtime: {},
-        reports_to: [], reports: [], tickets: [], owned: [], context: { personal: [], positions: [] },
+        reports_to: [], reports: [], tickets: [], owned: [], context: { personal: [], positions: [], projects: [] },
         ...staffData[handle],
       };
     } }),

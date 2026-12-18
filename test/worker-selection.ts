@@ -427,7 +427,7 @@ const shell = { setSidebar(view: string, host: any) { assert.equal(view, 'roles'
 const read = async (path: string) => (await fetch(base + '/' + path)).json();
 let spawned: any;
 const viewRoles = new Function('api', 'tool', 'el', 'main', 'refresh', 'route', 'list', 'location', 'shell',
-  'const companyBinding = undefined, routeEpoch = 0, contextEpoch = 0, injectedContext = undefined;\n' + managementSource + pickerSource + formHelpers + roleSource + '; return viewRoles;')(
+  'const companyBinding = undefined, routeEpoch = 0, contextEpoch = 0, injectedContext = undefined, memoryTable = async () => {};\n' + managementSource + pickerSource + formHelpers + roleSource + '; return viewRoles;')(
     read, async (name: string, args: object) => {
       const result = await callTool(name, args);
       if (!result.ok) throw Error(result.error);

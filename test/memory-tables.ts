@@ -1,5 +1,5 @@
 // Side-context memories in three scopes (personal, role, project): CRUD with summaries and the raised body cap, write and
-// read permissions, context_get, the index-only whoami and startup prompt, and legacy short notes.
+// read permissions, context_get, the index-only whoami and startup prompt, legacy short notes, and the company web route.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,9 @@ import { CTX_MAX, Harness } from '../src/harness.ts';
 import { callTool } from '../src/tools.ts';
 import { startupDocuments } from '../src/startup-documents.ts';
 import { INDEX_SCOPE_MAX, INDEX_TOTAL_MAX } from '../src/memory-index.ts';
+import { startWeb } from './fixtures/web-authenticated.ts';
+import { registerCompany } from '../src/company-registration.ts';
+import { openWebCompanies } from '../src/web-companies.ts';
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'headcount-memory-tables-'));
@@ -186,6 +189,25 @@ try {
     '@operator added project memory "lead-note" in P:other.', '@ada removed project memory "importer" in P:ifrit.']);
   ok('deletes and project memory events');
 
+  // ── company web route: index and body, with the same permissions ──
+  registerCompany(h.db, { name: 'Headcount', owner: 'operator' });
+  let web!: ReturnType<typeof startWeb>;
+  await new Promise<void>(onListening => { web = startWeb(h, { me: 'operator', port: 0, companies: openWebCompanies(h, 'operator', undefined), onListening }); });
+  try {
+    const get = async (query: string) => { const r = await fetch(`${web.url}/api/company/headcount/memory?${query}`); return { status: r.status, body: await r.json() }; };
+    const projectIndex = await get('scope=' + encodeURIComponent('P:ifrit'));
+    assert.equal(projectIndex.status, 200);
+    assert.deepEqual(projectIndex.body.entries.map((e: { key: string }) => e.key), ['build']);
+    assert.ok((await get('scope=' + encodeURIComponent('P:ifrit') + '&key=build')).body.value === long, 'web body read in full');
+    assert.equal((await get('scope=' + encodeURIComponent('@ada') + '&key=focus')).body.value, 'finish the importer');
+    assert.match((await get('scope=builder&key=nope')).body.error, /No memory "nope" in builder/);
+    const staff = await (await fetch(`${web.url}/api/company/headcount/staff/ada`)).json();
+    assert.deepEqual(staff.context.projects.map((p: { slug: string }) => p.slug), ['ifrit']);
+    assert.ok(!JSON.stringify(staff.context).includes('x'.repeat(100)), 'the member page receives the index only');
+    const positions = await (await fetch(`${web.url}/api/company/headcount/positions`)).json();
+    assert.deepEqual(positions.find((p: { slug: string }) => p.slug === 'builder').context.map((e: { key: string; summary: string }) => [e.key, e.summary]), [['ci', 'How CI runs for builders']]);
+    ok('GET /api/memory serves indexes and bodies; member and role reads carry indexes only');
+  } finally { await web.close(); }
   console.log(`all ${step} memory table checks passed`);
 } finally {
   try { h?.db.raw.close(); } catch { /* already closed */ }

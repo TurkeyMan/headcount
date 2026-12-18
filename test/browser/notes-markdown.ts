@@ -1,5 +1,5 @@
 // Authored workflow notes render as compact markdown on the ordinary registered-company page: conversation agenda and
-// outcome, personal and role side-context, a decision's revision note and ticket item outcomes (ordinary and standalone
+// outcome, personal and role memories (expanded from their tables), a decision's revision note and ticket item outcomes (ordinary and standalone
 // ticket views). Generated labels stay plain. Raw HTML stays literal. Desktop and 400px.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -74,8 +74,15 @@ try {
       assert.deepEqual(seen.items, list ? ['first', 'second'] : [], where);
       assert.equal(seen.inline, !list, `${where}: one paragraph stays inline`);
     };
-    const show = async (page: Page, route: string, what: string) => {
+    const show = async (page: Page, route: string, what: string, memories = false) => {
       await page.goto(base + route);
+      if (memories) {
+        // Memory tables list key and summary; each body renders when its row is expanded.
+        await page.waitForSelector('button[data-memory-key]', { timeout: 10_000 });
+        const closed = page.locator('button[data-memory-key][aria-expanded="false"]');
+        while (await closed.count()) await closed.first().click();
+        await page.waitForFunction(() => [...document.querySelectorAll('[data-memory-detail]')].every(row => row.querySelector('.memory-body')), undefined, { timeout: 10_000 });
+      }
       await page.waitForFunction(what => [...document.querySelectorAll('.md code')].some(c => c.textContent === `src/${what}.ts`), what, { timeout: 10_000 });
     };
     // How far any rendered note reaches past the viewport (the notes themselves, not unrelated page chrome).
@@ -91,14 +98,14 @@ try {
       await page.close();
 
       page = await open(width, height);
-      await show(page, '#/team/ada/context', 'personal');
+      await show(page, '#/team/ada/context', 'personal', true);
       expectNote(await rendered(page, 'personal'), at('personal side-context'), true);
       expectNote(await rendered(page, 'role'), at('role side-context on the member page'));
       assert.ok(await overflow(page) <= 1, at('context notes fit the width'));
       await page.close();
 
       page = await open(width, height);
-      await show(page, '#/roles/builder', 'role');
+      await show(page, '#/roles/builder', 'role', true);
       expectNote(await rendered(page, 'role'), at('role side-context on the role page'));
       await page.close();
 
