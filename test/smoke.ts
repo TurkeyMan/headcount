@@ -1605,12 +1605,21 @@ ok('runtime outages: durable backoff, preserved input, transactional history and
 
   throws(() => morgan('worker_spawn', { position: role, brief: 'No new sessions' }), /No such position/);
   throws(() => morgan('seat_assign', { handle: 'morgan', position: role }), /No such position/);
-  throws(() => morgan('position_define', { slug: 'Fixture Helper', title: 'Cannot reuse the archived identity' }), /slug is reserved/);
+  // The slug is free again, but the new pool is a different role: the old pool's history and workers stay with the old ID.
+  morgan('position_define', { slug: 'Fixture Helper', title: 'Fixture Helper reborn', kind: 'worker', reports_to: 'eng-manager' });
+  const reborn = h.position(role);
+  assert.notEqual(reborn.id, position.id);
+  assert.equal(h.position(position.id).title, 'Fixture Helper');
+  assert.ok(h.position(position.id).deleted_at);
+  assert.equal(h.session(sid).position_id, position.id);
+  assert.deepEqual(h.occupants(reborn.id), []);
+  throws(() => morgan('seat_assign', { handle: idle.handle, position: role }), /administratively retired/);
   throws(() => morgan('seat_assign', { handle: idle.handle, position: 'coder' }), /administratively retired/);
   throws(() => h.queuePrompt(idle.id, 'Direct queue should fail'), /is retired/);
   manu('conv_post', { conversation: chat, message: '@fixture-idle @fixture-older archived mentions' });
   assert.equal(h.activeSession(idle.id), undefined);
   assert.equal(h.activeSession(older.id), undefined);
+  assert.deepEqual(h.occupants(reborn.id), [], 'mentions do not revive the old pool\'s workers into the new one');
 
   const reassignment = h.createTicket({ by: h.staff('morgan').id, title: 'Verify assignment after pool removal', assignee: 'morgan' });
   const before = h.ticket(reassignment);
@@ -1625,7 +1634,7 @@ ok('runtime outages: durable backoff, preserved input, transactional history and
       assert.equal(h.activeSession(worker.id), undefined);
     }
   }
-  ok('pool removal preserves history and rejects revival or new assignments to its retired workers');
+  ok('pool removal preserves history, frees the slug for a new pool, and rejects revival or new assignments to its retired workers');
 }
 
 {

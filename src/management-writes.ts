@@ -58,7 +58,7 @@ export function describeMutation(h: Harness, command: ManagedCommand): MutationS
     related.set(JSON.stringify([kind,key]), Object.freeze({kind,key,id}));
   };
   const role = (value: unknown) => {
-    const key = slug(value), row = h.db.get<{id:number}>('SELECT id FROM positions WHERE slug=?',key);
+    const key = slug(value), row = h.db.get<{id:number}>('SELECT id FROM positions WHERE slug=? AND deleted_at IS NULL',key);
     link('role',key,row?.id??null); return key;
   };
   const staff = (value: unknown) => {
@@ -73,7 +73,7 @@ export function describeMutation(h: Harness, command: ManagedCommand): MutationS
   let target: string, entityId: number|null, intent: MutationScope['intent'], project: ProjectRebinding|undefined;
   if (name === 'position_define') {
     target=slug(args.slug);
-    const old=h.db.get<{id:number;reports_to:number|null;account_id:number|null;project_id:number|null}>('SELECT id,reports_to,account_id,project_id FROM positions WHERE slug=?',target);
+    const old=h.db.get<{id:number;reports_to:number|null;account_id:number|null;project_id:number|null}>('SELECT id,reports_to,account_id,project_id FROM positions WHERE slug=? AND deleted_at IS NULL',target);
     entityId=old?.id??null;intent=old?'update':'create';
     if (Object.hasOwn(args,'reports_to')) {
       if (old?.reports_to) role(h.position(old.reports_to).slug);

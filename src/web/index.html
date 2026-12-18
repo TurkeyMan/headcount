@@ -3678,12 +3678,12 @@ function roleManageActions(p, positions, isCurrent) {
     if (p.occupants.length) return say(`${p.title} still has ${p.occupants.length === 1 ? 'an occupant' : p.occupants.length + ' occupants'} (${p.occupants.map(h => '@' + h).join(', ')}). Remove ${p.occupants.length === 1 ? 'them' : 'everyone'} from the role before deleting it.`);
     if (reports.length) return say(`${reports.map(x => x.title).join(', ')} ${reports.length === 1 ? 'reports' : 'report'} to ${p.title}. Change ${reports.length === 1 ? 'that reporting line' : 'those reporting lines'} before deleting it.`);
     roleDialog({ cls: 'role-delete-dialog', title: `Delete ${p.title}?`, submit: 'Delete role', danger: true, opener: remove,
-      body: [el('p', {}, `The role @[${p.slug}] is removed from the org chart and its ID cannot be used again.`),
+      body: [el('p', {}, `The role @[${p.slug}] is removed from the org chart. A new role can use the same slug and will get a new ID.`),
         el('ul', {}, el('li', {}, 'Past seats, sessions and tickets keep their history.'),
           el('li', {}, 'Its model choices, extra folders and reporting line are cleared.'))],
       onSubmit: async () => {
         if (!isCurrent()) throw new Error('The page moved on; open the role again.');
-        await tool('position_delete', { slug: p.slug }, '#/roles/' + p.slug);
+        await tool('position_delete', { slug: p.slug, expected_position_id: p.id }, '#/roles/' + p.slug);
         return () => { refresh(); location.hash = '#/roles'; };
       } });
   } }, 'Delete…');

@@ -212,6 +212,60 @@ if (!isMainThread) {
     db.raw.close(); inspect(rebuildPath);
     console.log('ok - concurrent legacy archive rebuild preserves rows, backfill and nullable IDs');
 
+    // Older databases declared positions.slug UNIQUE, so a deleted role held its slug forever. Opening one rebuilds the
+    // table so that only active roles reserve a slug, keeping every row, ID and reference.
+    const legacySlugs = (path: string) => {
+      const db = new DB(path);
+      db.run("INSERT INTO staff(id,handle,name,kind,created_at) VALUES(1,'sentinel','Preserved','human','fixture')");
+      db.run("INSERT INTO positions(id,slug,title,created_at) VALUES(5,'lead','Lead','fixture')");
+      db.run("INSERT INTO positions(id,slug,title,reports_to,created_at,deleted_at) VALUES(7,'helper','Old helper',5,'fixture','gone')");
+      db.run("INSERT INTO seats(id,staff_id,position_id,since,until) VALUES(3,1,7,'fixture','gone')");
+      db.run("INSERT INTO sessions(id,staff_id,position_id,status,created_at,updated_at) VALUES(9,1,7,'done','fixture','fixture')");
+      const sql = db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name='positions'")!.sql;
+      db.raw.exec(`PRAGMA foreign_keys=OFF; DROP INDEX positions_active_slug;
+        ${sql.replace(/CREATE TABLE positions/, 'CREATE TABLE legacy_positions').replace(/slug TEXT NOT NULL/, 'slug TEXT UNIQUE NOT NULL')};
+        INSERT INTO legacy_positions SELECT * FROM positions; DROP TABLE positions; ALTER TABLE legacy_positions RENAME TO positions;`);
+      assert.throws(() => db.run("INSERT INTO positions(slug,title,created_at) VALUES('helper','New helper','fixture')"), /UNIQUE/);
+      db.raw.close();
+    };
+    const slugPath = join(root, 'legacy-slugs.db');
+    legacySlugs(slugPath);
+    await concurrent(Array(4).fill(slugPath));
+    db = new DB(slugPath);
+    assert.equal(db.get<{ foreign_keys: number }>('PRAGMA foreign_keys')!.foreign_keys, 1);
+    assert.ok(!db.all<{ origin: string }>('PRAGMA index_list(positions)').some(index => index.origin === 'u'), 'the table-level UNIQUE is gone');
+    assert.match(db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name='positions'")!.sql, /^CREATE TABLE "?positions"? \(/);
+    assert.deepEqual(db.all('SELECT id,slug,title,reports_to,deleted_at FROM positions ORDER BY id').map(row => ({ ...row })), [
+      { id: 5, slug: 'lead', title: 'Lead', reports_to: null, deleted_at: null },
+      { id: 7, slug: 'helper', title: 'Old helper', reports_to: 5, deleted_at: 'gone' }]);
+    db.run("INSERT INTO positions(id,slug,title,created_at) VALUES(8,'helper','New helper','fixture')");
+    assert.throws(() => db.run("INSERT INTO positions(slug,title,created_at) VALUES('helper','Third helper','fixture')"), /UNIQUE/, 'active slugs stay unique');
+    assert.deepEqual([db.get<{ position_id: number }>('SELECT position_id FROM seats WHERE id=3')!.position_id,
+      db.get<{ position_id: number }>('SELECT position_id FROM sessions WHERE id=9')!.position_id], [7, 7], 'history keeps the old ID');
+    assert.throws(() => db.run('DELETE FROM positions WHERE id=7'), /FOREIGN KEY/, 'references to the rebuilt table are enforced');
+    assert.throws(() => db.run("INSERT INTO seats(staff_id,position_id,since) VALUES(1,99,'fixture')"), /FOREIGN KEY/);
+    db.raw.close(); inspect(slugPath, true);
+    console.log('ok - concurrent legacy slug rebuild frees deleted slugs and keeps IDs, history and foreign keys');
+
+    // Failure installing the replacement index must roll back the entire table rebuild.
+    const slugFailure = join(root, 'legacy-slugs-failure.db');
+    legacySlugs(slugFailure);
+    const legacyRaw = new DatabaseSync(slugFailure), slugBefore = legacyRaw.prepare('SELECT name,sql FROM sqlite_master ORDER BY name').all();
+    legacyRaw.close();
+    let failedOpen: DatabaseSync | undefined;
+    try {
+      DatabaseSync.prototype.exec = function(sql: string) {
+        if (sql.includes('CREATE UNIQUE INDEX IF NOT EXISTS positions_active_slug')) { failedOpen = this; throw Error('injected rebuild failure'); }
+        return exec.call(this, sql);
+      };
+      assert.throws(() => new DB(slugFailure), /injected rebuild failure/);
+    } finally { DatabaseSync.prototype.exec = exec; }
+    assert.equal(failedOpen?.isOpen, false, 'the failed opener closed its connection');
+    const afterFailure = new DatabaseSync(slugFailure);
+    assert.deepEqual(afterFailure.prepare('SELECT name,sql FROM sqlite_master ORDER BY name').all(), slugBefore);
+    afterFailure.close(); inspect(slugFailure, true);
+    console.log('ok - failed slug rebuild rolls back and a later open completes it');
+
     db = new DB(path); db.raw.exec('BEGIN IMMEDIATE');
     const timeoutGate = new SharedArrayBuffer(4), blocked = launch(path, timeoutGate, true);
     await blocked.ready; release(timeoutGate); await blocked.entering;
