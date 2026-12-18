@@ -372,6 +372,16 @@ async function api(path, body, signal) {
   if(epoch!==contextEpoch)throw new Error('Obsolete company read');
   if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
+/** A read that must be a same-origin POST (host-file previews refuse GET and access tokens). Not journaled: nothing changes. */
+async function readPost(path, body) {
+  const epoch=contextEpoch;
+  if(companyBinding||injectedContext===null)throw new Error('Company context unavailable');
+  const r = await fetch(API + path, {method:'POST',headers:{...userHeaders,'content-type':'application/json'},body:JSON.stringify(body),signal:contextReadAbort.signal});
+  const j = await r.json();
+  if (r.status === 401 && SERVE_USER) signInAgain();
+  if(epoch!==contextEpoch)throw new Error('Obsolete company read');
+  if (!r.ok) throw new Error(j.error || r.statusText); return j;
+}
 async function tool(name, args, recoveryRoute, draftOwner) {
   if(companyBinding)return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).tool(name,args);
   return (await sendWrite(API + 'tool/' + name, args || {}, `${name} ${writeRefs(args)}`.trim(), acceptTool, recoveryRoute, draftOwner)).result;
@@ -831,8 +841,22 @@ function mountNormalProjects(company) {
     });
     const memoryHost=el('section');
     settings.replaceChildren(memoryHost,forgeHost,foldersHost,el('section',{},el('h2',{},'Landing requirements'),policyHost,ciHost,criteriaHost));
-    void memoryTable(memoryHost,{title:'Project memories',scope:'P:'+slug,editable:true,isCurrent,
+    const projectMemories=memoryTable(memoryHost,{title:'Project memories',scope:'P:'+slug,editable:true,isCurrent,
       intro:'Shared by everyone on this project. Sessions see each key and summary; the body is read on demand.'});
+    if(S.can_import_session)void api('session-import/accounts').then(accounts=>{
+      const claude=accounts.filter(a=>a.provider==='claude');
+      if(!claude.length||!isCurrent())return;
+      const open=el('button',{type:'button','data-action':'import-claude-memories'},'Import Claude memories…');
+      open.onclick=async()=>{
+        const {openClaudeMemoryImport}=await import('/assets/claude-memory-import.js');
+        if(!isCurrent())return;
+        const name=(await api('projects').catch(()=>[])).find?.(p=>p.slug===slug)?.name||slug;
+        await openClaudeMemoryImport({slug,projectName:name,accounts:claude,read:readPost,write:(path,body)=>api(path,body),
+          onImported:()=>{void projectMemories.then(t=>t.refresh()).catch(()=>{});}});
+        if(open.isConnected)open.focus();
+      };
+      memoryHost.append(el('div',{class:'actions'},open));
+    }).catch(()=>{});
     const ci=mountProjectForgeCi({host:ciHost,slug,read:()=>api(path),write,current:isCurrent});
     mountProjectForge({host:forgeHost,slug,read:()=>api(path),write,current:isCurrent,
       onSave:()=>{void ci.then(view=>view.refresh()).catch(()=>{});}});
@@ -1613,14 +1637,40 @@ function poolSessionImport(pos, accounts, dialog, current, setBusy, back) {
     maxlength:256, autocomplete:'off', disabled:true });
   const name = el('input', { id:'import-worker-name', maxlength:80, autocomplete:'off' });
   const details = el('div', { 'aria-live':'polite' });
+  const memories = el('div', { class:'import-memories' });
   const notice = el('p', { role:'status' });
   const confirm = el('input', { type:'checkbox', disabled:true });
   const submit = el('button', { type:'submit', class:'primary', disabled:true }, 'Import worker');
   const cancel = el('button', { type:'button', onclick:back }, 'Back');
   let initial = [], candidates = [], generation = 0, saving = false, searchTimer;
+  // Claude project memories for the selected session's folder: {include, scope, keys} or null when there are none.
+  let memoryChoice = null, memoryVersion = 0;
+  async function loadMemories(row, scope) {
+    const version = ++memoryVersion;
+    memoryChoice = null; memories.replaceChildren();
+    if (!row || accounts.find(a => a.name === account.value)?.provider !== 'claude') return;
+    let result;
+    try { result = await readPost('session-import/memories', { account:account.value, cwd:row.cwd, position:pos.slug, ...(scope ? { scope } : {}) }); }
+    catch (error) { if (active() && version === memoryVersion) memories.replaceChildren(el('p',{class:'err'},error.message)); return; }
+    if (!active() || version !== memoryVersion || selection() !== row || !result.folder) return;
+    const { importableKeys, memoryCounts, memoryPreviewTable } = await import('/assets/claude-memory-import.js');
+    if (!active() || version !== memoryVersion) return;
+    const keys = importableKeys(result.rows);
+    if (!result.rows.length) return;
+    const include = el('input', { type:'checkbox', 'aria-label':'Import project memories' });
+    include.checked = keys.length > 0; include.disabled = !keys.length;
+    const where = el('select', { 'aria-label':'Memory destination' }, result.scopes.map(s => el('option',{value:s.scope},s.label)));
+    where.value = result.scope;
+    memoryChoice = { include, scope:result.scope, keys };
+    where.addEventListener('change', () => { void loadMemories(row, where.value); });
+    memories.replaceChildren(
+      el('label',{},include,` Import ${keys.length} project ${keys.length === 1 ? 'memory' : 'memories'} from Claude Code`),
+      field('Memory destination', where),
+      el('details',{},el('summary',{},memoryCounts(result.rows)), memoryPreviewTable(document, result.rows)));
+  }
   const pane = el('form', {},
     field('Account',account), field('Search sessions',search), field('Session',sessions),
-    el('label',{for:name.id},'Worker name'), name, details,
+    el('label',{for:name.id},'Worker name'), name, details, memories,
     el('label',{},confirm,' I confirm the working directory shown above.'), notice,
     el('div',{class:'actions'},submit,cancel));
   const active = () => current() && pane.isConnected;
@@ -1641,6 +1691,7 @@ function poolSessionImport(pos, accounts, dialog, current, setBusy, back) {
     sessions.disabled = !rows.length;
     if (!same) {
       details.replaceChildren();
+      ++memoryVersion; memoryChoice = null; memories.replaceChildren();
       confirm.checked = false;
     }
     update();
@@ -1694,6 +1745,7 @@ function poolSessionImport(pos, accounts, dialog, current, setBusy, back) {
     const row = selection();
     confirm.checked = false;
     details.replaceChildren();
+    void loadMemories(row);
     if (row) {
       details.append(el('p',{},'Original working directory ',el('code',{},row.cwd)),
         el('p',{class:'muted'},row.model || 'Model reported on import when available', row.effort ? ' · '+row.effort : '',
@@ -1715,7 +1767,8 @@ function poolSessionImport(pos, accounts, dialog, current, setBusy, back) {
     notice.textContent='Importing session…';
     let result;
     try { result=await api('session-import',{ position:pos.slug, name:name.value.trim(), handle, account:account.value,
-      id:row.id, profile:row.profile, cwd:row.cwd, launch:row.launch, confirmed:true }); }
+      id:row.id, profile:row.profile, cwd:row.cwd, launch:row.launch, confirmed:true,
+      ...(memoryChoice?.include.checked && memoryChoice.keys.length ? { memories:{ scope:memoryChoice.scope, keys:memoryChoice.keys } } : {}) }); }
     catch(error) {
       if (active()) notice.textContent=error.message;
       return;
@@ -1723,8 +1776,16 @@ function poolSessionImport(pos, accounts, dialog, current, setBusy, back) {
       saving=false; setBusy(false); account.disabled=search.disabled=sessions.disabled=name.disabled=cancel.disabled=false; update();
     }
     if (!active()) return;
-    dialog.close();
-    location.hash='#/team/'+encodeURIComponent(result.worker.slice(1))+'/session';
+    const go = () => { dialog.close(); location.hash='#/team/'+encodeURIComponent(result.worker.slice(1))+'/session'; };
+    if (result.memories?.error) {
+      // The worker was imported; only its memories failed. Say so before leaving the dialog.
+      void refresh().catch(()=>{});
+      pane.replaceChildren(el('p',{class:'okmsg',role:'status'},`Imported ${result.worker}.`),
+        el('p',{class:'err'},`Its Claude memories were not imported: ${result.memories.error} Retry from Project Settings → Import Claude memories.`),
+        el('div',{class:'actions'},el('button',{type:'button',class:'primary',onclick:go},`Open ${result.worker}`)));
+      return;
+    }
+    go();
     void refresh().catch(()=>{});
   });
   return pane;

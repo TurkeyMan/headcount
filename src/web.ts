@@ -778,6 +778,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         '/assets/company-guidance.js': ['company-guidance.js', 'text/javascript; charset=utf-8'],
         '/assets/review-criteria.js': ['review-criteria.js', 'text/javascript; charset=utf-8'],
         '/assets/memory-table.js': ['memory-table.js', 'text/javascript; charset=utf-8'],
+        '/assets/claude-memory-import.js': ['claude-memory-import.js', 'text/javascript; charset=utf-8'],
         '/assets/burn.js': ['burn.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.js': ['member-activity.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],
