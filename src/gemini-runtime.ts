@@ -57,6 +57,8 @@ export function bridgeCall(p: any, activeSession: string | null, mcp: Pick<AcpMc
   return !!activeSession && p?.sessionId === activeSession && call?.name === 'call_mcp_tool' && !!raw && typeof raw === 'object'
     && raw.ServerName === mcp.name && typeof raw.ToolName === 'string' && mcp.tools.includes(raw.ToolName);
 }
+type AcpHistorySeed = { prefix: string; accepted(): void };
+
 export type AcpTurnInput = {
   proc: AcpProcess; cwd: string; mcp: AcpMcpServer; systemPrompt: string; prompt: string;
   nativeTools: readonly string[];
@@ -65,12 +67,14 @@ export type AcpTurnInput = {
   beforeFork?(): void;
   onForkSettings?(model: string | null, effort: string | null): void;
   /** Called once the session is known. A seeded replacement is published only when ACP accepts its prompt. */
-  onSession(id: string, how: 'new' | 'resume' | 'load' | 'replaced' | 'fork'): void;
+  onSession(id: string, how: 'new' | 'resume' | 'load' | 'replaced' | 'fork' | 'seeded'): void;
   onTranscript(line: string): void;
   /** Visible entries of an ACP session for the session record: this turn's, or the history agy replays into a fork. */
   record?(sessionId: string, entries: Turnlet[]): void;
   /** Prepare recorded history for a replacement. Copy it into the new segment after ACP accepts the prompt. */
-  restore?(lostId: string, newId: string): { prefix: string; accepted(): void } | null;
+  restore?(lostId: string, newId: string): AcpHistorySeed | null;
+  /** Prepare history for a fresh session after a switch. */
+  seed?(newId: string): AcpHistorySeed;
   signal: AbortSignal;
 };
 export type AcpTurnResult = { sessionId: string | null; stopReason?: string; usage?: AcpUsage; error?: string; authRequired?: true; model?: string | null };
@@ -161,10 +165,10 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
   // The record never stops a turn: a failure to write it is the caller's to report.
   const record = (id: string | null, entries: Turnlet[]) => { if (id && entries.length) try { input.record?.(id, entries); } catch { /* bookkeeping */ } };
   const live = acpRecorder(mcp.name), replayed = acpRecorder(mcp.name);
-  let confirmRestore: (() => void) | undefined;
-  const acceptRestore = () => {
-    const confirm = confirmRestore;
-    confirmRestore = undefined;
+  let confirmHistory: (() => void) | undefined;
+  const acceptHistory = () => {
+    const confirm = confirmHistory;
+    confirmHistory = undefined;
     confirm?.();
   };
   const app = client({ name: 'headcount-harness' })
@@ -173,8 +177,8 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       if (replaying) { if (forking) replayed.update(params.update); return; }
       if (!prompting || params.sessionId !== sessionId) return;
       const u: any = params.update;
-      if (confirmRestore && ['user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(u?.sessionUpdate))
-        acceptRestore();
+      if (confirmHistory && ['user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(u?.sessionUpdate))
+        acceptHistory();
       live.update(u);
       record(sessionId, live.take());
       if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') said += u.content.text ?? '';
@@ -218,6 +222,15 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
         opened = await call(ctx.request(methods.agent.session.new, { cwd, mcpServers, ...meta } as any));
         return sessionId = String(opened.sessionId);
       };
+      const carryHistory = (nid: string, how: 'seeded' | 'replaced', seed: AcpHistorySeed) => {
+        // Publish the new ID only after ACP has accepted the prompt carrying the history.
+        earlier = seed.prefix;
+        confirmHistory = () => {
+          input.onSession(nid, how);
+          seed.accepted();
+          record(nid, [entry]);
+        };
+      };
       const replace = async (why: string) => {
         const nid = await fresh();
         const seed = input.restore?.(input.resumeId!, nid);
@@ -226,14 +239,10 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
           input.onTranscript(`${why}; starting a new one without recorded history`);
           return;
         }
-        // Keep the old native ID as the recovery source until the new session accepts the seeded prompt.
-        earlier = seed.prefix;
-        confirmRestore = () => {
-          input.onSession(nid, 'replaced');
+        carryHistory(nid, 'replaced', { prefix: seed.prefix, accepted: () => {
           seed.accepted();
-          record(nid, [entry]);
           input.onTranscript(`${why}; started a new one carrying the recorded history`);
-        };
+        } });
       };
       if (input.importSource && !input.resumeId) {
         if (!sessionCaps.fork) throw new Error('This Antigravity CLI does not support native session forks.');
@@ -271,7 +280,11 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       } else {
         if (input.resumeId && input.importSource) throw new Error('This Antigravity CLI cannot resume the imported session.');
         if (input.resumeId) await replace('Antigravity cannot resume sessions');
-        else input.onSession(await fresh(), 'new');
+        else {
+          const nid = await fresh();
+          if (input.seed) carryHistory(nid, 'seeded', input.seed(nid));
+          else input.onSession(nid, 'new');
+        }
       }
       const config = modelConfig(opened?.configOptions, input.model, input.effort);
       if (config.error) return { sessionId, error: config.error };
@@ -280,10 +293,10 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       const onAbort = () => { if (sessionId) void ctx.notify(methods.agent.session.cancel, { sessionId }).catch(() => {}); };
       signal.addEventListener('abort', onAbort, { once: true });
       prompting = true;
-      if (!confirmRestore) record(sessionId, [entry]);
+      if (!confirmHistory) record(sessionId, [entry]);
       try {
         const r: any = await ctx.request(methods.agent.session.prompt, { sessionId: sessionId!, prompt: [{ type: 'text', text: earlier + input.prompt }] });
-        acceptRestore();
+        if (r?.stopReason !== 'cancelled') acceptHistory();
         flush();
         return { sessionId, stopReason: String(r?.stopReason ?? 'unknown'), usage: r?.usage ?? undefined };
       } finally { prompting = false; signal.removeEventListener('abort', onAbort); record(sessionId, live.drain()); }

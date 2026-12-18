@@ -12,6 +12,7 @@ try {
   const { Harness } = await import('../../src/harness.ts');
   const { startWeb } = await import('../fixtures/web-authenticated.ts');
   const { parseAgyModels } = await import('../../src/accounts.ts');
+  const { recordsFor } = await import('../../src/records.ts');
   const h = new Harness();
   try {
     h.definePosition({ slug: 'operator', title: 'Operator', can_manage: true });
@@ -30,6 +31,7 @@ try {
     const agent = h.hire({ handle: 'worker', kind: 'agent', position: 'worker' });
     const sid = h.queuePrompt(agent.id, 'Fixture turn');
     h.db.run(`UPDATE sessions SET runtime='gemini', account_id=?, model='gemini-4-carbon-medium', sdk_session_id='fixture-acp' WHERE id=?`, agy.id, sid);
+    recordsFor(h.context).appendGemini(sid, 'fixture-acp', [{ role: 'user', kind: 'text', text: 'Recorded Gemini prompt' }]);
 
     let web!: ReturnType<typeof startWeb>;
     await new Promise<void>(onListening => { web = startWeb(h, { me: 'operator', port: 0, onListening }); });
@@ -88,6 +90,18 @@ try {
         assert.equal(state.pending?.account_id, third.id);
         assert.equal(state.pending?.effort, 'low');
         assert.equal(state.handover, undefined);
+
+        await dialog.getByRole('button', { name: 'Close' }).click();
+        h.cancelSwitch(h.staff('operator').id, sid);
+        await page.locator('.model-action').click();
+        await dialog.getByText(/All available models/).click();
+        await model('claude-opus-fixture').click();
+        await dialog.getByText(/Messages and tool activity carry over as text/).waitFor();
+        await dialog.getByRole('radio', { name: 'Direct swap' }).check();
+        await dialog.getByRole('button', { name: 'Commit' }).click();
+        await dialog.getByRole('button', { name: 'Close' }).waitFor();
+        assert.equal(h.switchState(h.session(sid)).pending?.account_id, claude.id);
+        assert.equal(h.switchState(h.session(sid)).handover, undefined);
         assert.deepEqual(errors, []);
         console.log('PASS agy pickers: base models with slider, saved combined ID kept, single same-sign-in action, choices restored');
       } finally { await browser.close(); }

@@ -224,7 +224,7 @@ export type Decision = { kind: 'requeue' | 'interrupted' | 'limited' | 'hold' | 
  * as long as its work does, and the runtime compacts its context when it grows.
  * Steered messages the turn never answered go ahead of anything queued since (they arrived earlier), unless already there (T-33).
  */
-export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 'sdk_session_id' | 'end_requested'>, attempts = 0): Decision {
+export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 'sdk_session_id' | 'end_requested'>, attempts = 0, waitingForSeed = false): Decision {
   const { error } = out;
   // No de-duplication: nothing writes unanswered steers before this decision (one UPDATE applies it), and the catch re-applies
   // the same Decision, so equal text in s.prompt is a distinct input (e.g. a refused steer with the same notices), not this one.
@@ -240,7 +240,7 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
   if (error && out.transient && out.retryable !== false && !s.end_requested)
     return { kind: attempts < OUTAGE_BACKOFF.length ? 'hold' : 'fail', status: attempts < OUTAGE_BACKOFF.length ? 'queued' : 'failed', error,
       prompt: [OUTAGE_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
-  if (error && out.retryable !== false && s.sdk_session_id && !s.error && !s.end_requested)
+  if (error && out.retryable !== false && (s.sdk_session_id || waitingForSeed) && !s.error && !s.end_requested)
     // s.error stays set until a turn succeeds, so a second error in a row fails the session
     return { kind: 'retry', status: 'queued', error, prompt: `Your last turn ended with an error in the runtime (${error}). Your session was resumed. Check where your ticket and conversations stand, then carry on.` + (prompt ? `\n\n${prompt}` : '') };
   if (error) return { kind: 'fail', status: 'failed', error, prompt };
@@ -772,47 +772,53 @@ export class Host {
   /**
    * Apply a pending model/account change before a turn. Same runtime: the session resumes on the new model with its history as
    * it is (Claude resumes from the record, so another account works too; Codex on another account gets a new thread seeded with
-   * the recorded items, minus reasoning that only the old account can read). Other runtime: the visible history is translated
-   * into a new native session. Returns a note for the agent, or nothing if there was nothing to apply.
+   * the recorded items, minus reasoning that only the old account can read). Across runtimes or Antigravity sign-ins, visible
+   * history is translated into a new native session. Returns a note for the agent, or nothing if there was nothing to apply.
    */
   private async applySwitch(s: Session, home: string, me: Staff): Promise<string | undefined> {
     const h = this.h, st = h.switchState(s), p = st.pending;
     if (!p) return;
     if (s.import_pending) throw new Error('Finish importing the native session before changing its model or account.');
     const fromRt = s.runtime ?? 'claude', fromAcct = s.account_id ? h.account(s.account_id) : null;
-    const { account: acct, runtime: toRt, model } = h.resolveSessionTarget(s, p);
+    const target = h.resolveSessionTarget(s, p);
+    const { account: acct, runtime: toRt, model } = target;
     const nid = s.sdk_session_id;
+    const historyNid = nid ?? st.seed?.from_nid;
     const say = (rt: string, m: string | null, a: Account | null) => `${m ?? 'its default model'} (${rt}${a ? `, account ${a.name}` : ''})`;
     const set = (cols: Record<string, string | number | null>, extra: Partial<SwitchState> = {}) => {
       cols.effort = p.effort ?? null;
       const keys = Object.keys(cols);
-      h.db.run(`UPDATE sessions SET ${keys.map(k => `${k}=?`).join(', ')} WHERE id=?`, ...keys.map(k => cols[k]), s.id);
-      // A requested switch replaces the person's own pair, so the session no longer waits on that pair's account.
-      h.setSwitchState(s.id, { ...st, pending: undefined, explicit: undefined, backend_default: p.model === null ? true : p.model === undefined && acct?.id === s.account_id ? st.backend_default : undefined, ...extra });
+      h.db.tx(() => {
+        h.db.run(`UPDATE sessions SET ${keys.map(k => `${k}=?`).join(', ')} WHERE id=?`, ...keys.map(k => cols[k]), s.id);
+        // A requested switch replaces the person's own pair, so the session no longer waits on that pair's account.
+        h.setSwitchState(s.id, { ...st, pending: undefined, explicit: undefined, backend_default: p.model === null ? true : p.model === undefined && acct?.id === s.account_id ? st.backend_default : undefined, ...extra });
+      });
     };
-    if (!nid && !st.seed) {   // nothing has run natively yet: just run on the target from the start
+    if (!historyNid) {   // Nothing has run natively yet: just run on the target from the start.
       set({ model, account_id: acct?.id ?? null, runtime: toRt });
       return;
     }
     if (nid) this.captureRecord(s);
     const from = say(fromRt, s.model, fromAcct), to = say(toRt, model, acct);
     let note: string, mode: string;
-    if (!nid) {   // a seeded Codex thread not started yet: re-aim it
-      if (toRt !== 'codex') throw new Error('this session is waiting to start on Codex from a seed; switch it after its first turn there');
+    if (!nid && toRt === fromRt) {   // A different model or account of the same runtime can use the existing seed.
       set({ model, account_id: acct?.id ?? null });
       note = `[Your session now runs on ${to}.]`; mode = 'retarget';
-    } else if (toRt === fromRt) {
+    } else if (nid && toRt === fromRt && (toRt !== 'gemini' || h.keepsAgySession(s, target))) {
       if (toRt === 'codex' && acct?.id !== s.account_id) set({ model, account_id: acct?.id ?? null, sdk_session_id: null }, { seed: { from_nid: nid, mode: 'raw' } });
       else set({ model, account_id: acct?.id ?? null });
       note = `[Your session was moved from ${from} to ${to}. Your full history came with it.]`; mode = 'resume';
     } else {
-      const hist = this.records.history(s.id, nid);
-      if (!hist.length) throw new Error(`the record holds no history for ${fromRt} session ${nid}`);
+      // A target that never accepted its seed has no history of its own. Translate from the original segment again.
+      const hist = this.records.history(s.id, historyNid);
+      if (!hist.length) throw new Error(nid && fromRt === 'gemini'
+        ? 'this Gemini session has no recorded history to carry over; use session_handover to continue from a brief'
+        : `the record holds no history for native session ${historyNid}`);
       if (toRt === 'claude') {
         const { nid: fresh, entries } = this.records.toClaudeEntries(hist, { cwd: home, model });
         this.records.appendClaude(s.id, fresh, entries);
-        set({ runtime: 'claude', model, account_id: acct?.id ?? null, sdk_session_id: fresh, usage_mark: null });
-      } else set({ runtime: 'codex', model, account_id: acct?.id ?? null, sdk_session_id: null, usage_mark: null }, { seed: { from_nid: nid, mode: 'translated' } });
+        set({ runtime: 'claude', model, account_id: acct?.id ?? null, sdk_session_id: fresh, usage_mark: null }, { seed: undefined });
+      } else set({ runtime: toRt, model, account_id: acct?.id ?? null, sdk_session_id: null, usage_mark: null }, { seed: { from_nid: historyNid, mode: 'translated' } });
       note = `[Your session was moved from ${from} to ${to}. Your earlier history was carried over as text: past tool calls and results are written out, your earlier reasoning did not carry over, and your tools may be named differently now. Check the state of anything you were in the middle of before carrying on.]`;
       mode = 'translated';
     }
@@ -1304,6 +1310,12 @@ export class Host {
       out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])];
       initialCarried = true;
     }
+    // A target that rejected the seed also missed the active prompt. Retry both on the same Headcount session.
+    if (!out.interrupted && !initialCarried && out.error && h.switchState(h.session(sessionId)).seed) {
+      out.unanswered = [dispatch || 'Continue.', ...(out.unanswered ?? [])];
+      out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])];
+      initialCarried = true;
+    }
     // A saved native id does not prove the model consumed its input. Prefer duplicate delivery over loss.
     if (!initialCarried && out.transient && out.error !== 'aborted by host' && !out.limited) {
       out.unanswered = [...(out.unanswered ?? []), dispatch || 'Continue.'];
@@ -1344,7 +1356,7 @@ export class Host {
         interruptedBy = h.staff(row.interrupt_by).handle;
         return afterTurn({ ...steers, interrupted: true }, row);
       }
-      return afterTurn(outcome, row, row.error ? this.outageState(sessionId).attempts : 0);
+      return afterTurn(outcome, row, row.error ? this.outageState(sessionId).attempts : 0, !!h.switchState(row).seed);
     };
     // Retry history joins upstream's state/input/claim/successor transaction, including recovery.
     const recordRetry = (d: Decision, row: Session) => {
@@ -1708,13 +1720,15 @@ export class Host {
         return result.thread;
       };
 
+      const publishThread = () => {
+        h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', threadId, common.model ?? null, sessionId);
+        try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'codex', nid: threadId, model: common.model ?? null }); } catch { /* bookkeeping */ }
+      };
       const start = async () => {
         // without a model named, take the account's own default: the profile's configured model may not be one this sign-in can use
         if (!common.model && !backendDefault) common.model = ((await srv.request('model/list', {}).catch(() => ({ data: [] }))).data as { id: string; isDefault?: boolean }[]).find(m => m.isDefault)?.id;
         const t = await openThread('thread/start', common);
         threadId = t.id;
-        h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', threadId, common.model ?? null, sessionId);
-        try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'codex', nid: threadId, model: common.model ?? null }); } catch { /* bookkeeping */ }
         return t;
       };
       // T-7: history for a new thread, from the record. Responses API items, in batches.
@@ -1743,6 +1757,7 @@ export class Host {
           this.opts.log(`${tag} Codex no longer has thread ${lost}; restoring it from the record (${items.length} items)`);
           thread = await start();
           await inject(items);
+          publishThread();
           this.records.recordMark(sessionId, { type: 'restore', from_nid: lost, items: items.length });
         }
       } else {
@@ -1751,9 +1766,12 @@ export class Host {
         if (seed) {
           const items = seed.mode === 'raw' ? this.records.codexItems(sessionId, seed.from_nid, { strip: true, reasoning: false }) : this.records.toCodexItems(this.records.history(sessionId, seed.from_nid));
           await inject(items);
-          h.setSwitchState(sessionId, { ...h.switchState(h.session(sessionId)), seed: undefined });
+          h.db.tx(() => {
+            publishThread();
+            h.setSwitchState(sessionId, { ...h.switchState(h.session(sessionId)), seed: undefined });
+          });
           this.transcript(sessionId, `SEEDED the new thread with ${items.length} item(s) of history (${seed.mode})`);
-        }
+        } else publishThread();
       }
       if (thread?.path) this.codexPaths.set(threadId, thread.path);
       const extra = cwd === home ? workspace.additionalDirectories : [...workspace.additionalDirectories, home];
@@ -1782,10 +1800,11 @@ export class Host {
   /**
    * A turn on Gemini, through the Antigravity CLI's ACP server (gemini-runtime.ts). agy holds the Google sign-in; the harness
    * tools come from the same session-scoped MCP child Codex uses, whose credentials go only to that child. The ACP session ID is
-   * kept bound to this session's account and home: a session never resumes on another profile (applySwitch refuses it).
+   * kept bound to this session's sign-in and home. A switch from another sign-in or runtime seeds a fresh ACP session.
    */
   private async runGemini({ s, prompt, home, cwd = home, account, effort, workspace = this.workspace(s) }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id;
+    const seed = h.switchState(s).seed;
     const importSource = s.import_pending ? s.import_source : null;
     if (s.import_pending && !importSource) return { error: 'The pending Antigravity import has no source session.', retryable: false };
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
@@ -1827,7 +1846,7 @@ export class Host {
             h.db.run('UPDATE sessions SET model=?,effort=? WHERE id=?', nativeModel, nativeEffort, sessionId);
           },
           onSession: (nid, how) => {
-            if (nid !== h.session(sessionId).sdk_session_id) h.db.run('UPDATE sessions SET sdk_session_id=?, import_pending=0 WHERE id=?', nid, sessionId);
+            if (how !== 'seeded' && nid !== h.session(sessionId).sdk_session_id) h.db.run('UPDATE sessions SET sdk_session_id=?, import_pending=0 WHERE id=?', nid, sessionId);
             if (how !== 'resume' && how !== 'load') try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'gemini', nid, model: s.model ?? null, account: account?.name ?? null, cwd: home }); } catch { /* bookkeeping */ }
           },
           onTranscript: line => this.transcript(sessionId, line),
@@ -1835,6 +1854,21 @@ export class Host {
             try { this.records.appendGemini(sessionId, nid, entries); }
             catch (e) { this.opts.log(`[S-${sessionId}] could not update its record: ${(e as Error).message}`); }
           },
+          seed: seed && (nid => {
+            const hist = this.records.history(sessionId, seed.from_nid);
+            if (!hist.length) throw new Error('The record no longer holds the history for this Antigravity switch.');
+            return {
+              prefix: this.records.seedText(hist, { sessionId, why: 'carried over from the previous runtime session' }),
+              accepted: () => {
+                this.records.appendGemini(sessionId, nid, hist, { seeded: true });
+                h.db.tx(() => {
+                  h.db.run('UPDATE sessions SET sdk_session_id=? WHERE id=?', nid, sessionId);
+                  h.setSwitchState(sessionId, { ...h.switchState(h.session(sessionId)), seed: undefined });
+                });
+                this.transcript(sessionId, `SEEDED the new Antigravity session with ${hist.length} recorded entries`);
+              },
+            };
+          }),
           restore: (lost, nid) => {
             const hist = this.records.history(sessionId, lost);
             if (!hist.length) return null;
