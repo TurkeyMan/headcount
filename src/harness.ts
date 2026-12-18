@@ -79,6 +79,8 @@ const WORKDIR_TABLE = { project: 'projects', worker: 'staff', session: 'sessions
 export type Session = {
   workdirs_told?: string | null;
   import_source?: string | null;
+  import_fork?: string | null;
+  import_account_id?: number | null;
   import_pending?: number;
   import_profile?: string | null;
   launch_cwd?: string | null;
@@ -260,8 +262,12 @@ export class Harness {
   }
 
   validateImportProfile(session: Session, account: Account | null): void {
-    if (session.import_pending && (!account || !session.import_profile || nativeSessionProfile(account) !== session.import_profile))
-      fail('The native account profile changed. Restore the verified profile to continue, or end this queued session and reload the list to reimport.');
+    const resumingEagerFork = !!session.import_fork && session.sdk_session_id === session.import_fork
+      && account?.id === session.import_account_id;
+    if ((session.import_pending || resumingEagerFork) && (!account || !session.import_profile || nativeSessionProfile(account) !== session.import_profile))
+      fail(resumingEagerFork
+        ? 'The native account profile changed. Restore the verified profile to resume, or switch this session to another account.'
+        : 'The native account profile changed. Restore the verified profile to continue, or end this queued session and reload the list to reimport.');
   }
 
   importedSessionCwd(session: Session): string | null {
@@ -3391,7 +3397,7 @@ export class Harness {
         || ids.length && !!this.db.get(`SELECT 1 FROM events WHERE entity_type='session' AND entity_id IN ${list} AND type<>'session.input'`);
       if (linked) {
         const totals = this.db.get<{ turns: number; cost: number; first: string }>(`SELECT COALESCE(SUM(turns),0) turns, COALESCE(SUM(cost_usd),0) cost, MIN(created_at) first FROM sessions WHERE id IN ${list}`)!;
-        stub = this.db.insert(`INSERT INTO sessions (staff_id,status,turns,cost_usd,keep_home,summary,created_at,updated_at,ended_at) VALUES (?,?,?,?,1,?,?,?,?)`,
+        stub = this.db.insertSession(`INSERT INTO sessions (staff_id,status,turns,cost_usd,keep_home,summary,created_at,updated_at,ended_at) VALUES (?,?,?,?,1,?,?,?,?)`,
           id, 'done', totals.turns, totals.cost, `Sessions of a deleted worker (${ids.length}); their transcripts were deleted.`, totals.first ?? at, at, at);
         for (const t of ['ledger', 'command_results', 'requests', 'vault']) this.db.run(`UPDATE ${t} SET session_id=? WHERE session_id IN ${list}`, stub);
         this.db.run(`UPDATE tickets SET origin_session_id=? WHERE origin_session_id IN ${list}`, stub);
@@ -3470,11 +3476,7 @@ export class Harness {
       }
       const pos = opts.position ? this.position(opts.position) : this.seatsOf(staffId)[0];
       const selection = this.selectForNewSession(s, pos);
-      const id = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,prompt_wake,ticket_id,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-        staffId, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), mergeWake(['start'], opts.wake ?? []), opts.ticket_id ?? null,
-        this.snapshotRoleWorkdirs(pos?.id ?? null), now(), now());
-      // T-222: a session was queued, so any earlier start failure no longer applies (rolls back with the caller's transaction).
-      if (s.start_error !== null) this.db.run('UPDATE staff SET start_error=NULL, start_error_at=NULL WHERE id=?', staffId);
+      const id = this.insertQueuedSession(s, pos, prompt, opts);
       if (selection?.choice) {
         const c = selection.choice;
         this.db.run('UPDATE sessions SET account_id=?, model=?, runtime=? WHERE id=?', c.account.id, c.model, this.runtimeOf(c.account), id);
@@ -3490,6 +3492,16 @@ export class Harness {
       }
       return id;
     });
+  }
+
+  private insertQueuedSession(s: Staff, pos: Position | undefined, prompt: string,
+    opts: { conversations?: number[]; wake?: WakeCause[]; ticket_id?: number } = {}): number {
+    const id = this.db.insertSession(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,prompt_wake,ticket_id,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      s.id, pos?.id ?? null, 'queued', prompt, JSON.stringify([...new Set(opts.conversations ?? [])]), mergeWake(['start'], opts.wake ?? []), opts.ticket_id ?? null,
+      this.snapshotRoleWorkdirs(pos?.id ?? null), now(), now());
+    // A queued session supersedes any earlier start failure.
+    if (s.start_error !== null) this.db.run('UPDATE staff SET start_error=NULL, start_error_at=NULL WHERE id=?', s.id);
+    return id;
   }
 
   private emitSelected(id: number, staffId: number, selection: Selection) {
@@ -3918,7 +3930,7 @@ export class Harness {
       // A fresh native session inherits the source's fixed execution settings, not today's staff/role defaults.
       // An already prepared first prompt still waiting in the source queue travels as literal text.
       const carriedFirstPrompt = s.status !== 'running' && s.first_prompt_state === 1 && !!s.prompt;
-      const to = this.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,prompt_wake,ticket_id,home_dir,switch_json,runtime,model,account_id,effort,first_prompt_state,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      const to = this.db.insertSession(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,prompt_wake,ticket_id,home_dir,switch_json,runtime,model,account_id,effort,first_prompt_state,role_workdir_ids,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         s.staff_id, s.position_id, 'queued', prompt, s.prompt_convs || '[]', mergeWake(['start', 'handover'], s.prompt ? s.prompt_wake : null), s.ticket_id, s.home_dir, JSON.stringify(next), execution.runtime, execution.model, execution.account_id, ho ? ho.effort ?? null : reselected ? null : s.effort ?? null, carriedFirstPrompt ? 1 : 0,
         this.snapshotRoleWorkdirs(s.position_id), now(), now());
       // Only this same-worker replacement inherits the session list. The live
@@ -4226,41 +4238,75 @@ export class Harness {
     return { handle: `${pos.slug}-${n}`, name: `${pos.title} #${n}` };
   }
 
-  /** Create a temporary worker in a worker-pool position, hand it a ticket and/or brief, and queue its session. */
-  /** Queue the orientation and its native source as one company-local write. The Host forks before prompting. */
+  /** Publish the worker, native record and queued orientation together. Legacy and Gemini imports can still defer the fork. */
   importWorker(p: { by: number; position: string; name: string; handle: string; account: string; model: string | null;
-    effort: string | null; source: string; profile: string; cwd: string | null }) {
+    effort: string | null; source: string; profile: string; cwd: string | null;
+    fork?: { id: string; path?: string; profileDir?: string; model?: string; effort?: string } }) {
     if (!this.canManageAdditionalWorkdirs(p.by)) fail('Only a human manager can import an external session.');
-    return this.db.tx(() => {
-      const manager = this.staff(p.by), pos = this.position(p.position), account = this.enabledAccount(p.account);
-      if (pos.kind !== 'worker') fail('Select a worker pool.');
-      if (nativeSessionProfile(account) !== p.profile) fail(IMPORT_PROFILE_CHANGED);
-      if (!isRunnable(account) || account.kind === 'api_key_env') fail('Choose a runnable account with a session profile.');
-      if (this.db.get('SELECT id FROM sessions WHERE (import_provider=? AND import_source=? AND (import_pending=0 OR status<>\'done\')) OR (runtime=? AND sdk_session_id=?)', account.provider, p.source, account.provider, p.source))
-        fail('This session is already owned by Headcount.');
-      const worker = this.hire({ handle: p.handle, name: p.name, kind: 'agent', position: pos.slug, manager: manager.handle, by: p.by });
-      this.setStaff(worker.handle, { account: account.name, model: p.model ?? '' });
-      if (p.cwd) this.saveAdditionalWorkdirs(p.by, 'worker', worker.id, [p.cwd], 0);
-      const sid = this.queuePrompt(worker.id, 'Prepare the imported session.', { position: pos.slug });
-      const runtime = this.runtimeOf(account);
-      const model = p.model;
-      if (p.effort && model) this.checkEffort(account, model, p.effort, runtime, false);
-      const home = join(this.context.homesDir, `S-${sid}-${worker.handle}`);
-      const prompt = [
-        `You were imported into Headcount as @${worker.handle}, in the ${pos.title} pool, reporting to @${manager.handle}.`,
-        'Headcount MCP tools are active. Your plain-text replies do not go directly to the user. Use Headcount conversations for messages.',
-        `Your Headcount home is ${home}.`,
-        p.cwd ? `Your original working directory is ${p.cwd}. You can stay there if your state needs it. If a move would help, discuss moving the working set into your Headcount home or a worktree first.`
-          : 'This session will work from its Headcount home.',
-        'Keep your prior context. Confirm readiness with rest_note and wait for instructions.',
-      ].join(' ');
-      this.db.run('UPDATE sessions SET account_id=?,runtime=?,model=?,effort=?,import_source=?,import_provider=?,import_profile=?,import_pending=1,launch_cwd=?,prompt=? WHERE id=?',
-        account.id, runtime, model ?? null, p.effort, p.source, runtime, p.profile, p.cwd, prompt, sid);
-      this.setSwitchState(sid, { explicit: true, ...(model === null ? { backend_default: true as const } : {}) });
-      return { worker: '@' + worker.handle, session: `S-${sid}` };
-    });
+    const records = recordsFor(this.context);
+    const fork = p.fork;
+    let marked: number | undefined;
+    let committed = false;
+    try {
+      const result = this.db.tx(() => {
+        const manager = this.staff(p.by), pos = this.position(p.position), account = this.enabledAccount(p.account);
+        if (pos.kind !== 'worker') fail('Select a worker pool.');
+        if (nativeSessionProfile(account) !== p.profile) fail(IMPORT_PROFILE_CHANGED);
+        if (!isRunnable(account) || account.kind === 'api_key_env') fail('Choose a runnable account with a session profile.');
+        if (p.cwd && this.importWorkdir(p.cwd) !== p.cwd)
+          fail('The working folder changed. Reload the list before importing.');
+        if (this.db.get(`SELECT id FROM sessions WHERE (import_provider=? AND (import_fork=? OR
+            (import_source=? AND (import_pending=0 OR status<>'done')))) OR (runtime=? AND sdk_session_id=?)`,
+          account.provider, p.source, p.source, account.provider, p.source))
+          fail('This session is already owned by Headcount.');
+        const worker = this.hire({ handle: p.handle, name: p.name, kind: 'agent', position: pos.slug, manager: manager.handle, by: p.by });
+        this.setStaff(worker.handle, { account: account.name, model: p.model ?? '' });
+        if (p.cwd) this.saveAdditionalWorkdirs(p.by, 'worker', worker.id, [p.cwd], 0);
+        // The imported profile is already chosen. Its quota affects dispatch, even if the native model is unknown.
+        const sid = this.insertQueuedSession(worker, pos, 'Prepare the imported session.');
+        const runtime = this.runtimeOf(account);
+        const model = p.model ?? fork?.model ?? null;
+        if (p.effort && p.model) this.checkEffort(account, p.model, p.effort, runtime, false);
+        const home = join(this.context.homesDir, `S-${sid}-${worker.handle}`);
+        const prompt = [
+          `You were imported into Headcount as @${worker.handle}, in the ${pos.title} pool, reporting to @${manager.handle}.`,
+          'Headcount MCP tools are active. Your plain-text replies do not go directly to the user. Use Headcount conversations for messages.',
+          `Your Headcount home is ${home}.`,
+          p.cwd ? `Your original working directory is ${p.cwd}. You can stay there if your state needs it. If a move would help, discuss moving the working set into your Headcount home or a worktree first.`
+            : 'This session will work from its Headcount home.',
+          'Keep your prior context. Confirm readiness with rest_note and wait for instructions.',
+        ].join(' ');
+        if (fork) {
+          if (existsSync(records.recordPath(sid)) || existsSync(records.compressedPath(sid)))
+            fail(`A record already exists for S-${sid}.`);
+          records.beginImport(sid, fork.id);
+          marked = sid;
+          const added = runtime === 'claude'
+            ? records.importClaude(sid, fork.id, fork.profileDir, p.cwd, p.source)
+            : records.captureSession({ id: sid, runtime, sdk_session_id: fork.id, home_dir: p.cwd }, fork.profileDir, fork.path).added;
+          if (!added || !records.history(sid, fork.id).length)
+            fail(`The native fork was created but its conversation history could not be read.`);
+          records.recordMark(sid, { type: 'segment', runtime, nid: fork.id, model, account: account.name, cwd: p.cwd });
+        }
+        this.db.run(`UPDATE sessions SET account_id=?,runtime=?,model=?,effort=?,import_source=?,import_provider=?,import_profile=?,
+          import_pending=?,sdk_session_id=?,import_fork=?,import_account_id=?,launch_cwd=?,prompt=? WHERE id=?`,
+          account.id, runtime, model, p.effort ?? fork?.effort ?? null, p.source, runtime, p.profile, fork ? 0 : 1,
+          fork?.id ?? null, fork?.id ?? null, fork ? account.id : null, p.cwd, prompt, sid);
+        this.setSwitchState(sid, { explicit: true, ...(model === null ? { backend_default: true as const } : {}) });
+        return { worker: '@' + worker.handle, session: `S-${sid}` };
+      });
+      committed = true;
+      return result;
+    } finally {
+      if (marked !== undefined && fork) {
+        const sid = marked;
+        try { this.db.tx(() => records.finishImport(sid, fork.id, committed)); }
+        catch { /* The marker allows a later writer to recover cleanup. */ }
+      }
+    }
   }
 
+  /** Create a temporary worker in a worker-pool position, hand it a ticket and/or brief, and queue its session. */
   spawnWorker(p: { by: number; position: string; ticket_id?: number; brief?: string; model?: string; account?: string; effort?: string | null }) {
     return this.db.tx(() => {
       const boss = this.staff(p.by), pos = this.position(p.position);

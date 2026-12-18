@@ -2,12 +2,17 @@ import { disposableHome } from '../fixtures/disposable-home.ts';
 import assert from 'node:assert/strict';
 import { mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { seedModelCatalog } from '../fixtures/model-catalog.ts';
 import { seedFixtureLogin } from '../fixtures/auth-client.ts';
 
 const root = disposableHome('harness-import-browser-');
 process.env.HARNESS_HOME = join(root, 'company');
+process.env.CODEX_HOME = join(root, 'codex-profile');
+process.env.HARNESS_CODEX_BIN = fileURLToPath(new URL('../fixtures/local-codex-fork.cjs', import.meta.url));
+mkdirSync(process.env.CODEX_HOME);
+for (const key of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[key];
 const { Harness } = await import('../../src/harness.ts');
 const { startWeb } = await import('../../src/web.ts');
 const { SessionImports } = await import('../../src/external-session-import.ts');
@@ -16,6 +21,7 @@ const { CompanyContext } = await import('../../src/company.ts');
 const { registerCompany } = await import('../../src/company-registration.ts');
 const { openWebCompanies } = await import('../../src/web-companies.ts');
 const { ServeAuth } = await import('../../src/serve-auth.ts');
+const { Host } = await import('../../src/host.ts');
 const h = new Harness(new DB(new CompanyContext(process.env.HARNESS_HOME, 'primary')));
 const secondary = new Harness(new DB(new CompanyContext(join(root, 'secondary'), 'secondary')));
 const worktree = join(root, 'checkout');
@@ -31,6 +37,8 @@ try {
   secondary.definePosition({ slug: 'pool', title: 'Second pool', kind: 'worker' });
   secondary.defineAccount({ name:'codex', provider:'codex' });
   seedModelCatalog(secondary, 'codex', 'gpt-fixture');
+  secondary.defineAccount({ name:'claude', provider:'claude' });
+  seedModelCatalog(secondary, 'claude', 'claude-fixture');
   for (const company of [h, secondary]) registerCompany(company.db, { name: company.context.id, owner: 'owner' });
   const companies = openWebCompanies(h, 'owner', { version: 2, revision: 'fixture', companies:
     [h, secondary].map(({context}) => ({ id: context.id, home: context.home, operator: 'owner' })) });
@@ -79,11 +87,16 @@ try {
     await dialog.getByRole('checkbox').check();
     await submit.click();
     await page.waitForURL(/#\/team\/imported-worker\/session$/);
+    await page.getByText('Preserved native history', { exact:true }).waitFor();
+    await page.getByText('Preserved native answer', { exact:true }).waitFor();
+    assert.equal(await page.getByLabel('Session', { exact:true }).getByRole('option').count(), 1);
     const worker=h.staff('imported-worker');
     assert.deepEqual(h.additionalWorkdirs(owner.id,'worker',worker.id).configured,[cwd]);
     const pending=h.activeSession(worker.id)!;
     assert.equal(pending.model,'gpt-fixture');
     assert.equal(pending.import_source,'external-one');
+    assert.equal(pending.turns, 0);
+    assert.equal(pending.import_pending, 0);
     assert.match(pending.prompt!,/imported into Headcount.*rest_note/s);
 
     const path = web.url + '/api/companies/secondary/session-import';
@@ -109,6 +122,7 @@ try {
     assert.match((await forged.json()).error, /working folder changed/);
 
     await page.goto(web.url + '/c/secondary/#/team');
+    secondary.pauseAccount(secondary.account('codex').id, '2099-01-01T00:00:00Z', 'limit');
     await page.getByRole('button',{name:'Add an agent to the Second pool pool'}).click();
     await dialog.getByRole('button',{name:'Import session'}).click();
     await dialog.getByRole('combobox',{name:'Import account'}).selectOption('codex');
@@ -117,10 +131,51 @@ try {
     await dialog.getByRole('checkbox').check();
     await submit.click();
     await page.waitForURL(/\/c\/secondary\/#\/team\/imported-worker\/session$/);
+    await page.getByText('Preserved native history', { exact:true }).waitFor();
+    await page.getByText('Preserved native answer', { exact:true }).waitFor();
+    assert.equal(await page.getByLabel('Session', { exact:true }).getByRole('option').count(), 1);
     const second = secondary.staff('imported-worker');
-    assert.equal(secondary.activeSession(second.id)!.import_source, 'external-two');
+    const secondSession = secondary.activeSession(second.id)!;
+    assert.equal(secondSession.import_source, 'external-two');
+    assert.equal(secondSession.turns, 0);
     assert.deepEqual(secondary.additionalWorkdirs(manager.id,'worker',second.id).configured,[cwd]);
     assert.equal(h.activeSession(worker.id)!.import_source, 'external-one');
+
+    const change = page.locator('details').filter({ hasText:'Change model or account' });
+    await change.locator('summary').click();
+    await change.locator('select').first().selectOption('claude');
+    await change.locator('input[list]').fill('claude-fixture');
+    await change.getByRole('button', { name:'Switch, keeping full history' }).click();
+    await change.getByText(/switches to claude-fixture on claude/).waitFor();
+    assert.equal(secondary.session(secondSession.id).turns, 0);
+
+    const host = new Host(secondary, { log:()=>{}, backends:{
+      query: (({options,prompt}:any) => (async function*(){
+        const entries = await options.sessionStore.load({ sessionId:options.resume });
+        assert.match(JSON.stringify(entries), /Preserved native history.*Preserved native answer/s);
+        const input = (await prompt[Symbol.asyncIterator]().next()).value;
+        assert.match(input.message.content, /moved from.*imported into Headcount.*rest_note/s);
+        yield {type:'system',subtype:'init',model:'claude-fixture',session_id:options.resume};
+        yield {...input,isReplay:true};
+        yield {type:'result',subtype:'success',is_error:false,result:'',user_message_uuids:[input.uuid]};
+      })()) as any,
+    } });
+    try { await host.runTurn(secondSession.id); }
+    finally { await host.stop(); }
+    const switched = secondary.session(secondSession.id);
+    assert.equal(switched.runtime, 'claude');
+    assert.equal(switched.turns, 1);
+    assert.equal(switched.error, null);
+    await page.getByText(/Runs in Claude Code on the claude account/).waitFor();
+    assert.equal(await page.getByLabel('Session', { exact:true }).getByRole('option').count(), 1);
+
+    const fallback = await post({ ...protectedRow, position:'pool', name:'Home import', handle:'home-import',
+      account:'codex', confirmed:true });
+    assert.equal(fallback.status(), 200, await fallback.text());
+    const homeSession = secondary.activeSession(secondary.staff('home-import').id)!;
+    assert.equal(homeSession.launch_cwd, null);
+    assert.equal(homeSession.import_pending, 0);
+    assert.deepEqual(secondary.additionalWorkdirs(manager.id,'worker',homeSession.staff_id).configured, []);
     assert.deepEqual(errors,[]);
   } finally { await browser.close();await web.close(); }
 } finally {
@@ -128,4 +183,4 @@ try {
   h.db.raw.close();
   rmSync(root,{recursive:true,force:true,maxRetries:3});
 }
-console.log('PASS pool import confirmation, filtering, cwd and imported worker');
+console.log('PASS pool import confirmation, filtering, immediate history and in-place switching in a scheduled company');

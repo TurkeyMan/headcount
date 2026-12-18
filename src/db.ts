@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { CompanyContext, DEFAULT_COMPANY } from './company.ts';
 import { FINALISATION_METADATA_SCHEMA } from './finalisation-metadata-schema.ts';
 import { validateMetadataHash } from './finalisation-metadata-format.ts';
+import { recordsFor } from './records.ts';
 
 // Compatibility export; runtime consumers use their owning Harness context.
 export const DATA_DIR = DEFAULT_COMPANY.home;
@@ -541,10 +542,14 @@ export class DB {
         this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
         this.ensureColumn('sessions', 'switch_json', 'TEXT');   // T-7: a model/account change or handover waiting to be applied, and how the session came to be (JSON)
         this.ensureColumn('sessions', 'import_source', 'TEXT');
+        this.ensureColumn('sessions', 'import_fork', 'TEXT');
+        this.ensureColumn('sessions', 'import_account_id', 'INTEGER');
         this.ensureColumn('sessions', 'import_provider', 'TEXT');
         this.ensureColumn('sessions', 'import_profile', 'TEXT');
         this.ensureColumn('sessions', 'import_pending', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('sessions', 'launch_cwd', 'TEXT');
+        if (path === this.context.dbPath)
+          recordsFor(this.context).recoverImports(id => !!this.get('SELECT 1 FROM sessions WHERE id=?', id));
         this.raw.exec(`DROP INDEX IF EXISTS session_import_source;
           CREATE UNIQUE INDEX IF NOT EXISTS session_import_reservation ON sessions(import_provider,import_source)
           WHERE import_source IS NOT NULL AND (import_pending=0 OR status<>'done');`);
@@ -669,6 +674,15 @@ export class DB {
 
   run(sql: string, ...p: P[]) { return this.raw.prepare(sql).run(...p); }
   insert(sql: string, ...p: P[]): number { return Number(this.run(sql, ...p).lastInsertRowid); }
+  insertSession(sql: string, ...p: P[]): number {
+    return this.tx(() => {
+      const id = this.insert(sql, ...p);
+      // A newly allocated ID had no committed session. Remove a marked import left by a rolled-back writer
+      // before any session can adopt that ID, including ordinary starts, handovers and pilot sessions.
+      recordsFor(this.context).discardInterruptedImport(id);
+      return id;
+    });
+  }
   get<T = any>(sql: string, ...p: P[]): T | undefined { return this.raw.prepare(sql).get(...p) as T | undefined; }
   all<T = any>(sql: string, ...p: P[]): T[] { return this.raw.prepare(sql).all(...p) as T[]; }
 

@@ -2510,7 +2510,7 @@ async function viewStaff(handle, tab) {
     let folderSelection;
     const KIND = { PROMPT: 'received', STEER: 'received while working', THINKS: 'inner monologue', TOOL: 'harness tool', USES: 'built-in tool' };
     // T-7: the activity log (the harness's short notes) or the full record (every message, call and result, across runtimes)
-    let view = 'log';
+    let view = d.sessions[0].imported ? 'record' : 'log';
     const views = el('span', { class: 'seg', style: 'margin-left:10px' }, [['log', 'Activity'], ['record', 'Full record']].map(([v, label]) =>
       el('button', { 'data-v': v, class: v === view ? 'on' : '', onclick: () => { view = v; count = -1; views.querySelectorAll('button').forEach(b => b.className = b.dataset.v === view ? 'on' : ''); load(); } }, label)));
     const RKIND = { text: r => r === 'user' ? 'received' : 'said', call: () => 'called', result: () => 'result' };

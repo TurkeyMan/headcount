@@ -78,6 +78,42 @@ function forgetRecord(sessionId?: number) { if (sessionId == null) cache.clear()
 
 /** A dormant record, compressed by the sweep: one zstd frame of the whole record (`zstd -d` opens it). */
 const compressedPath = (sessionId: number) => join(RECORDS_DIR, `S-${sessionId}.jsonl.zst`);
+const importMarkers = join(RECORDS_DIR, '.imports');
+const importMarker = (sessionId: number) => join(importMarkers, `S-${sessionId}`);
+
+// Write the marker before writing any transcript bytes. It survives a process exit and names the native fork
+// so cleanup after a database rollback can tell whether a retry already owns the same session ID.
+function beginImport(sessionId: number, nid: string) {
+  mkdirSync(importMarkers, { recursive: true });
+  writeFileSync(importMarker(sessionId), nid, { flag: 'wx' });
+}
+
+function discardInterruptedImport(sessionId: number) {
+  const marker = importMarker(sessionId);
+  if (!existsSync(marker)) return;
+  rmSync(recordPath(sessionId), { force: true });
+  rmSync(compressedPath(sessionId), { force: true });
+  forgetRecord(sessionId);
+  rmSync(marker, { force: true });
+}
+
+function finishImport(sessionId: number, nid: string, committed: boolean) {
+  const marker = importMarker(sessionId);
+  if (!existsSync(marker) || readFileSync(marker, 'utf8') !== nid) return;
+  if (committed) rmSync(marker, { force: true });
+  else discardInterruptedImport(sessionId);
+}
+
+function recoverImports(hasSession: (id: number) => boolean) {
+  if (!existsSync(importMarkers)) return;
+  for (const file of readdirSync(importMarkers)) {
+    const match = /^S-(\d+)$/.exec(file);
+    if (!match) continue;
+    const id = Number(match[1]);
+    if (hasSession(id)) rmSync(importMarker(id), { force: true });
+    else discardInterruptedImport(id);
+  }
+}
 
 /** The record's text: the compressed part (if swept), then the plain part written since. Only whole lines. */
 function recordText(sessionId: number): string {
@@ -128,7 +164,8 @@ function compressRecord(sessionId: number): { before: number; after: number } | 
 function dormantRecords(dormantMs: number): number[] {
   if (!existsSync(RECORDS_DIR)) return [];
   const cutoff = Date.now() - dormantMs;
-  return readdirSync(RECORDS_DIR).map(f => /^S-(\d+)\.jsonl$/.exec(f)).filter(m => m && statSync(join(RECORDS_DIR, m[0])).mtimeMs < cutoff).map(m => Number(m![1]));
+  return readdirSync(RECORDS_DIR).map(f => /^S-(\d+)\.jsonl$/.exec(f))
+    .filter(m => m && !existsSync(importMarker(Number(m[1]))) && statSync(join(RECORDS_DIR, m[0])).mtimeMs < cutoff).map(m => Number(m![1]));
 }
 
 function append(sessionId: number, lines: Omit<RecordLine, 'seq' | 'at'>[]) {
@@ -198,13 +235,18 @@ function claudeNativeFile(configDir: string | undefined, nid: string, cwd?: stri
  * Copy a Claude session Claude Code still holds into the record (sessions that ran before records existed, or anything the mirror
  * missed). Subagent transcripts beside it come too. Returns the number of entries added.
  */
-function importClaude(sessionId: number, nid: string, configDir?: string, cwd?: string | null): number {
+function importClaude(sessionId: number, nid: string, configDir?: string, cwd?: string | null, source?: string): number {
   const file = claudeNativeFile(configDir, nid, cwd);
   if (!file) return 0;
   let n = appendClaude(sessionId, nid, parseJsonl(file));
-  const subdir = join(file.slice(0, -'.jsonl'.length), 'subagents');
-  if (existsSync(subdir)) for (const f of readdirSync(subdir).filter(f => f.endsWith('.jsonl')))
-    n += appendClaude(sessionId, nid, parseJsonl(join(subdir, f)), `subagents/${f.slice(0, -'.jsonl'.length)}`);
+  // The SDK's local fork copies the main transcript. Keep the source's subagent transcripts with the fork as well.
+  const sourceFile = source ? claudeNativeFile(configDir, source, cwd) : undefined;
+  const subdir = join((sourceFile ?? file).slice(0, -'.jsonl'.length), 'subagents');
+  if (existsSync(subdir)) for (const f of readdirSync(subdir).filter(f => f.endsWith('.jsonl'))) {
+    const entries = parseJsonl(join(subdir, f));
+    n += appendClaude(sessionId, nid, sourceFile ? entries.map(e => e.sessionId === source ? { ...e, sessionId: nid } : e) : entries,
+      `subagents/${f.slice(0, -'.jsonl'.length)}`);
+  }
   return n;
 }
 
@@ -453,7 +495,7 @@ function recordSize(sessionId: number): number {
   return [recordPath(sessionId), compressedPath(sessionId)].reduce((n, p) => n + (existsSync(p) ? statSync(p).size : 0), 0);
 }
 
-return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, captureCodex, codexItems, appendGemini, hasSegment, captureSession, segments, history, fullHistory, recordView, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
+return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, beginImport, finishImport, recoverImports, discardInterruptedImport, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, captureCodex, codexItems, appendGemini, hasSegment, captureSession, segments, history, fullHistory, recordView, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
 }
 
 // Legacy single-home API uses the same explicit default context.
