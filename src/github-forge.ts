@@ -7,6 +7,7 @@ import { ForgeTransportError } from './forge-host.ts';
 import type { ForgeBrowser, ForgeConnectStatus, ForgeService } from './forge-service.ts';
 import type { CheckObservation } from './forge-ci.ts';
 import type { PullResponse } from './forge-merge.ts';
+import { BODY_LIMIT, FEEDBACK_KINDS, type FeedbackCursors, type FeedbackItem, type FeedbackKind, type FeedbackRead, type ReviewThread, type ThreadResume } from './forge-feedback.ts';
 import { HarnessError, type Harness } from './harness.ts';
 import type { StartupConfig } from './startup-config.ts';
 import { GITHUB_TOKEN, GithubTokenStore } from './github-token-store.ts';
@@ -29,6 +30,59 @@ const checked = (value: unknown, pattern: RegExp): string => {
   return value;
 };
 
+const ETAG = /^(?:W\/)?"[ -!#-~]{1,160}"$/;
+const NODE = /^[A-Za-z0-9_=-]{1,200}$/;
+const CURSOR = /^[A-Za-z0-9+\/=_:-]{1,400}$/;
+const LOGIN = /^[A-Za-z0-9-]{1,39}(?:\[bot\])?$/;
+const PATH = /^[^\x00-\x1f\x7f]{1,1024}$/;
+const ASSOCIATION = /^[A-Z_]{1,40}$/;
+const REVIEW_STATES = ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED', 'PENDING'];
+const PER_PAGE = 50;
+/** Page reads per feedback read across the three lists; a longer backlog continues on the next read. */
+const PAGES = 12;
+const SWEEP = 10 * 60_000;
+/** 50 bodies of GitHub's maximum length, with JSON escaping. */
+const LIST_BYTES = 24 * 1024 * 1024;
+const PAGE_INFO = 'pageInfo{hasNextPage endCursor}';
+const THREADS_QUERY = 'query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){' +
+  `reviewThreads(first:100,after:$after){${PAGE_INFO} nodes{id isResolved isOutdated path line comments(first:100){${PAGE_INFO} nodes{databaseId}}}}}}}`;
+const THREAD_COMMENTS_QUERY = 'query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{' +
+  `comments(first:100,after:$after){${PAGE_INFO} nodes{databaseId}}}}}`;
+/** GraphQL queries per thread inventory: thread pages plus follow-up pages of long threads. Past it the inventory is partial. */
+const THREAD_QUERIES = 40;
+const timestamp = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
+const githubLink = (value: unknown) => {
+  const url = new URL(checked(value, /^https:\/\/github\.com\/\S{1,1000}$/));
+  if (url.origin !== WEB || url.username || url.password) throw new Error('Invalid GitHub link');
+  return url.href;
+};
+
+/** One list entry, normalized. Identity and links must be valid; descriptive fields fall back rather than fail the read. */
+function feedbackItem(kind: FeedbackKind, raw: any, number: string): FeedbackItem {
+  const id = checked(idOf(raw?.id), ID);
+  const parent = kind === 'issue_comment' ? raw.issue_url : raw.pull_request_url;
+  if (typeof parent === 'string' && !parent.endsWith((kind === 'issue_comment' ? '/issues/' : '/pulls/') + number))
+    throw new Error('GitHub returned feedback for a different pull request');
+  const text = typeof raw.body === 'string' ? raw.body : '';
+  const body = text.length > BODY_LIMIT ? text.slice(0, BODY_LIMIT).replace(/[\ud800-\udbff]$/, '') : text;
+  const created = timestamp(kind === 'review' ? raw.submitted_at : raw.created_at) ?? timestamp(raw.created_at) ?? new Date(0).toISOString();
+  const item: FeedbackItem = { kind, id, node_id: matches(raw.node_id, NODE) ? raw.node_id : null,
+    author: matches(raw.user?.login, LOGIN) ? raw.user.login : 'ghost',
+    association: matches(raw.author_association, ASSOCIATION) ? raw.author_association : 'NONE',
+    body, truncated: body.length < text.length, url: githubLink(raw.html_url), created_at: created, updated_at: timestamp(raw.updated_at) };
+  if (kind === 'review') {
+    item.state = REVIEW_STATES.includes(raw.state) ? raw.state : 'COMMENTED';
+    item.commit_id = matches(raw.commit_id, SHA) ? raw.commit_id : null;
+  }
+  if (kind === 'review_comment') {
+    const line = [raw.line, raw.original_line].find(value => Number.isSafeInteger(value) && value > 0);
+    Object.assign(item, { path: matches(raw.path, PATH) ? raw.path : null, line: line ?? null,
+      in_reply_to: idOf(raw.in_reply_to_id) || null, review_id: idOf(raw.pull_request_review_id) || null,
+      commit_id: matches(raw.commit_id, SHA) ? raw.commit_id : null });
+  }
+  return item;
+}
+
 const configSchema = z.strictObject({
   appId: z.string().regex(ID), clientId: z.string().regex(/^[A-Za-z0-9]{1,100}$/),
   clientSecret: z.string().min(1).max(2048), privateKey: z.string().min(1).max(16_384),
@@ -46,7 +100,7 @@ const tokenInput = accountInput.partial().extend({
   label: z.string().trim().max(80).regex(/^[^\x00-\x1f\x7f]*$/).optional(),
 }).refine(input => (input.account_id === undefined) === (input.expected_generation === undefined));
 
-async function responseJson(response: Response): Promise<any> {
+async function responseJson(response: Response, limit = 2 * 1024 * 1024): Promise<any> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('GitHub returned an empty response');
   const chunks: Uint8Array[] = [];
@@ -56,7 +110,7 @@ async function responseJson(response: Response): Promise<any> {
       const { value, done } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > 2 * 1024 * 1024) throw new Error('GitHub returned an oversized response');
+      if (size > limit) throw new Error('GitHub returned an oversized response');
       chunks.push(value);
     }
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
@@ -343,11 +397,12 @@ export class GithubForge implements ForgeService {
     return token;
   }
 
-  private async repository(p: Pick<Parameters<ForgeService['readPull']>[0], 'company' | 'installationRef' | 'generation' | 'repositoryId'>) {
+  private async repository(p: Pick<Parameters<ForgeService['readPull']>[0], 'company' | 'installationRef' | 'generation' | 'repositoryId'>,
+    timeout = 7500) {
     this.own(p.company);
     const id = checked(p.repositoryId, ID), binding = this.binding(p.installationRef, p.generation);
     if (!binding.repositories.some(repo => repo.id === id)) throw new ForgeTransportError(403);
-    const signal = AbortSignal.timeout(7500);
+    const signal = AbortSignal.timeout(timeout);
     const token = binding.provider === GITHUB_PAT
       ? this.tokenStore?.read(p.company, p.installationRef)
       : await this.installationToken(binding.installationId, id, signal);
@@ -355,7 +410,7 @@ export class GithubForge implements ForgeService {
     const repo = await this.body('/repositories/' + id, token, { signal });
     if (idOf(repo.id) !== id || /\/\.{1,2}$/.test(repo.full_name)) throw new ForgeTransportError(403);
     const name = checked(repo.full_name, REPO);
-    return { path: '/repos/' + name, token, signal };
+    return { path: '/repos/' + name, name, token, signal };
   }
 
   async readPull(p: Parameters<ForgeService['readPull']>[0]): Promise<PullResponse> {
@@ -371,6 +426,138 @@ export class GithubForge implements ForgeService {
       body: { number: body.number, merged: body.merged, merged_at: body.merged_at ?? undefined,
         merge_commit_sha: body.merge_commit_sha ?? undefined, head: { sha: checked(body.head?.sha, SHA) },
         base: { ref: checked(body.base?.ref, REF), repo: { id: Number(p.repositoryId) } } } };
+  }
+
+  /** One GET, conditional on a validator. A 304 has no body; a refusal throws with any rate-limit retry time. */
+  private async conditional(path: string, repo: { token: string; signal: AbortSignal }, etag: string | null | undefined, limit?: number) {
+    const headers: Record<string, string> = etag ? { 'if-none-match': checked(etag, ETAG) } : {};
+    const response = await this.api(path, repo.token, { signal: repo.signal, headers });
+    if (response.status === 304) { await response.body?.cancel(); return { status: 304 as const }; }
+    if (!response.ok) {
+      await response.body?.cancel();
+      const { status, retryAt } = resultStatus(response, this.clock());
+      throw new ForgeTransportError(status, retryAt);
+    }
+    const tag = response.headers.get('etag');
+    return { status: 200 as const, etag: tag && ETAG.test(tag) ? tag : null, body: await responseJson(response, limit),
+      next: /(?:^|,)\s*<[^>]+>;\s*rel="next"/.test(response.headers.get('link') ?? '') };
+  }
+
+  /**
+   * A linked PR's state, then each feedback list from its last known page onward, each page conditional on its own
+   * validator. A full last page always leads to the next one, so items beyond it are never hidden behind an unchanged
+   * page; the lists are swept from page one at SWEEP intervals to notice deletions and edits on earlier pages.
+   */
+  async readFeedback(p: Parameters<NonNullable<ForgeService['readFeedback']>>[0]): Promise<FeedbackRead> {
+    const number = checked(p.pullNumber, ID), repo = await this.repository(p, 30_000);
+    const cursors: FeedbackCursors = structuredClone(p.cursors);
+    const pull = await this.conditional(repo.path + '/pulls/' + number, repo, cursors.pull);
+    if (pull.status === 200) {
+      if (idOf(pull.body.number) !== number || idOf(pull.body.base?.repo?.id) !== p.repositoryId || !['open', 'closed'].includes(pull.body.state))
+        throw new Error('GitHub returned a different pull request');
+      cursors.open = pull.body.state === 'open';
+      cursors.pull = pull.etag ?? undefined;
+    }
+    if (cursors.open === undefined) throw new Error('GitHub did not report the pull request state');
+    if (!cursors.open) return { open: false, cursors, items: [], complete: true };
+    const items: FeedbackItem[] = [];
+    let complete = true, inlineChanged = false, reads = 0;
+    const at = this.clock();
+    for (const kind of FEEDBACK_KINDS) {
+      const base = repo.path + (kind === 'issue_comment' ? '/issues/' : '/pulls/') + number + (kind === 'review' ? '/reviews' : '/comments');
+      const cursor = cursors[kind] ?? { etags: [], counts: [] };
+      const sweep = cursor.sweptAt === undefined || at - cursor.sweptAt >= SWEEP || at < cursor.sweptAt;
+      let page = sweep ? 1 : Math.max(1, cursor.etags.length);
+      if (sweep) cursor.sweptAt = at;
+      for (;;) {
+        if (reads++ >= PAGES) { complete = false; break; }
+        const response = await this.conditional(`${base}?per_page=${PER_PAGE}&page=${page}`, repo, cursor.etags[page - 1], LIST_BYTES);
+        let count = cursor.counts[page - 1] ?? 0, next = count >= PER_PAGE;
+        if (response.status === 200) {
+          if (!Array.isArray(response.body) || response.body.length > PER_PAGE) throw new Error('Invalid GitHub feedback list');
+          const parsed = response.body.map((raw: unknown) => feedbackItem(kind, raw, number));
+          items.push(...parsed);
+          if (kind === 'review_comment' && parsed.length) inlineChanged = true;
+          cursor.etags[page - 1] = response.etag;
+          cursor.counts[page - 1] = count = parsed.length;
+          next = response.next || count >= PER_PAGE;
+        }
+        if (!next || (count === 0 && page > 1)) {
+          // Pages past the end of a list that shrank are forgotten.
+          cursor.etags.length = cursor.counts.length = page;
+          break;
+        }
+        page++;
+      }
+      cursors[kind] = cursor;
+    }
+    let threads: ReviewThread[] | undefined, threadsComplete = true;
+    // An unfinished inventory continues from its saved position before any fresh one starts.
+    if (p.threads || inlineChanged || cursors.threads) {
+      try {
+        const read = await this.reviewThreads(repo, number, cursors.threads);
+        ({ threads, complete: threadsComplete } = read);
+        if (read.resume) cursors.threads = read.resume;
+        else delete cursors.threads;
+      } catch (error) { if (error instanceof ForgeTransportError) throw error; }
+    }
+    return { open: true, cursors, items, complete, ...(threads ? { threads, threadsComplete } : {}) };
+  }
+
+  private async graphql(repo: { token: string; signal: AbortSignal }, query: string, variables: Record<string, unknown>) {
+    const response = await this.api('/graphql', repo.token, { method: 'POST', signal: repo.signal, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query, variables }) });
+    if (!response.ok) {
+      await response.body?.cancel();
+      const { status, retryAt } = resultStatus(response, this.clock());
+      throw new ForgeTransportError(status, retryAt);
+    }
+    const body = await responseJson(response, LIST_BYTES);
+    if (body?.errors || !body?.data) throw new Error('GitHub returned unreadable review threads');
+    return body.data;
+  }
+
+  /**
+   * Review thread IDs and resolution, which only GitHub's GraphQL API reports. Follows thread pages, then each long thread's
+   * comment pages. At the query bound it returns the inventory so far with the position to resume from on the next read.
+   */
+  private async reviewThreads(repo: { name: string; token: string; signal: AbortSignal }, number: string, resume?: ThreadResume) {
+    const [owner, name] = repo.name.split('/');
+    const page = (connection: any) => {
+      const info = connection?.pageInfo;
+      if (!Array.isArray(connection?.nodes) || connection.nodes.length > 100 || typeof info?.hasNextPage !== 'boolean'
+        || (info.hasNextPage && !matches(info.endCursor, CURSOR))) throw new Error('GitHub returned unreadable review threads');
+      return { nodes: connection.nodes as any[], next: info.hasNextPage ? info.endCursor as string : undefined };
+    };
+    const ids = (nodes: any[]) => nodes.map(comment => checked(idOf(comment?.databaseId), ID));
+    const state: ThreadResume = resume ? structuredClone(resume) : { threads: [], started: false, pending: [] };
+    let queries = 0;
+    const partial = () => ({ threads: state.threads, complete: false, resume: state });
+    while (!state.started || state.after) {
+      if (queries++ >= THREAD_QUERIES) return partial();
+      const data = await this.graphql(repo, THREADS_QUERY, { owner, name, number: Number(number), after: state.after ?? null });
+      const result = page(data.repository?.pullRequest?.reviewThreads);
+      for (const node of result.nodes) {
+        if (typeof node?.isResolved !== 'boolean') throw new Error('GitHub returned unreadable review threads');
+        const comments = page(node.comments);
+        const thread: ReviewThread = { node_id: checked(node.id, NODE), resolved: node.isResolved, outdated: node.isOutdated === true,
+          path: typeof node.path === 'string' && PATH.test(node.path) ? node.path : null,
+          line: Number.isSafeInteger(node.line) && node.line > 0 ? node.line : null, comment_ids: ids(comments.nodes) };
+        state.threads.push(thread);
+        if (comments.next) state.pending.push({ node_id: thread.node_id, after: comments.next });
+      }
+      state.started = true;
+      state.after = result.next;
+    }
+    while (state.pending.length) {
+      if (queries++ >= THREAD_QUERIES) return partial();
+      const entry = state.pending[0];
+      const comments = page((await this.graphql(repo, THREAD_COMMENTS_QUERY, { id: entry.node_id, after: entry.after })).node?.comments);
+      state.threads.find(thread => thread.node_id === entry.node_id)?.comment_ids.push(...ids(comments.nodes));
+      if (comments.next) entry.after = comments.next;
+      else state.pending.shift();
+    }
+    return { threads: state.threads, complete: true, resume: undefined };
   }
 
   async readChecks(p: Parameters<ForgeService['readChecks']>[0]): Promise<Omit<CheckObservation, 'key'>> {

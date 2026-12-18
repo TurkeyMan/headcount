@@ -306,6 +306,25 @@ CREATE TABLE IF NOT EXISTS forge_project_repositories (
 CREATE TABLE IF NOT EXISTS forge_ci_projects (
   project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
 );
+-- Linked PRs the feedback observer reads. Cursors hold conditional-read validators for the account, generation and
+-- binding revision that made them; a change of any of those discards them. baselined_at: existing items recorded silently.
+CREATE TABLE IF NOT EXISTS forge_pr_feedback_prs (
+  repo_id TEXT NOT NULL, pr_number INTEGER NOT NULL, url TEXT NOT NULL,
+  account_id INTEGER NOT NULL, generation INTEGER NOT NULL, binding_revision INTEGER,
+  state TEXT CHECK (state IN ('open','closed')), cursors TEXT NOT NULL DEFAULT '{}', tickets TEXT NOT NULL DEFAULT '[]',
+  threads TEXT, threads_at INTEGER, threads_complete INTEGER, baselined_at TEXT, observed_at TEXT, due_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (repo_id, pr_number)
+);
+-- Every PR conversation comment, review and inline review comment seen, by its immutable GitHub ID. Text is external and untrusted.
+CREATE TABLE IF NOT EXISTS forge_pr_feedback (
+  repo_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('issue_comment','review','review_comment')), item_id TEXT NOT NULL,
+  pr_number INTEGER NOT NULL, node_id TEXT, author TEXT NOT NULL, association TEXT NOT NULL, state TEXT,
+  path TEXT, line INTEGER, in_reply_to TEXT, review_id TEXT, commit_id TEXT, url TEXT NOT NULL,
+  body TEXT NOT NULL, truncated INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT,
+  observed_at TEXT NOT NULL, notified_event INTEGER, self_authored INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (repo_id, kind, item_id)
+);
+CREATE INDEX IF NOT EXISTS forge_pr_feedback_pr ON forge_pr_feedback (repo_id, pr_number, kind, created_at);
 CREATE TABLE IF NOT EXISTS github_deployments (
   id INTEGER PRIMARY KEY,
   base_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
