@@ -95,3 +95,5 @@ jobs:
         run: |
           $env:HARNESS_HOME = Join-Path ([IO.Path]::GetTempPath()) ('managed-worktrees-home-' + [guid]::NewGuid())
           node --disable-warning=ExperimentalWarning test/managed-worktrees.ts
+      - name: Session home cleanup on Windows (junctions, linked homes, worktrees)
+        run: node --disable-warning=ExperimentalWarning test/home-cleanup.ts

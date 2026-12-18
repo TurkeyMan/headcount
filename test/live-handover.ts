@@ -120,7 +120,7 @@ try {
   assert.equal(h.ticket(t3).owner_id, boss.id, 'the owner moves only where the source owns it');
   assert.equal(h.ticket(t4).assignee_id, src.id, 'closed tickets stay as history');
   assert.equal(h.session(srcS).status, 'done');
-  assert.equal(h.session(srcS).keep_home, 1);
+  assert.equal(h.session(srcS).keep_home, 0, 'the source home is erased once nothing uses it');
   assert.equal(h.session(srcS).prompt, null);
   assert.match(h.session(srcS).summary ?? '', /Handed over to @tgt/);
   assert.ok(lh(srcS)?.completed_at);

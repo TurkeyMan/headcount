@@ -1394,7 +1394,7 @@ ok('a human types into a live session: delivered as written ahead of wrapped not
   const brief = 'Uploader retry is done and tested; T-9 is in review with reviewer-t9. Next: answer the review, then end. Files: src/upload.ts.';
   assert.match(String(as('rec', S3)('handover_give', { brief })), /Handed over to S-\d+/);
   const old = h.session(S3), fresh = h.activeSession(rec.id)!;
-  assert.equal(old.status, 'done'); assert.equal(old.keep_home, 1); assert.equal(old.prompt, null);
+  assert.equal(old.status, 'done'); assert.equal(old.keep_home, 0); assert.equal(old.prompt, null);
   assert.notEqual(fresh.id, S3);
   assert.equal(fresh.home_dir, old.home_dir);
   assert.match(fresh.prompt!, new RegExp(`taking over from your own previous session \\(S-${S3}\\)[\\s\\S]*Uploader retry[\\s\\S]*a notice`));
@@ -1589,7 +1589,7 @@ ok('runtime outages: durable backoff, preserved input, transactional history and
   assert.deepEqual(retired.retired, ['@fixture-idle', '@fixture-unstarted']);
   assert.deepEqual(retired.closed_sessions, [`S-${sid}`]);
   assert.equal(h.session(sid).status, 'done');
-  assert.equal(h.session(sid).keep_home, 1);
+  assert.equal(h.session(sid).keep_home, 0, 'the home is erased by the host sweep');
   assert.ok(h.session(sid).ended_at);
   assert.equal(h.session(sid).position_id, position.id);
   assert.ok(existsSync(join(home, 'retained.txt')));
@@ -1684,7 +1684,7 @@ ok('runtime outages: durable backoff, preserved input, transactional history and
   assert.equal(after.status, 'retired');
   assert.ok(after.admin_retired_at);
   assert.equal(h.session(sid).status, 'done');
-  assert.equal(h.session(sid).keep_home, 1);
+  assert.equal(h.session(sid).keep_home, 0, 'the home is erased by the host sweep');
   assert.ok(existsSync(join(home, 'kept.txt')));
   assert.deepEqual(h.seatsOf(w.id), []);
   assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM subscriptions WHERE staff_id=?', w.id)!.n, 0);
