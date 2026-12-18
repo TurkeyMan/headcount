@@ -11,6 +11,7 @@ import { companyRootKey } from './company.ts';
 import { DB } from './db.ts';
 import { Harness, type Account } from './harness.ts';
 import type { Host, HostOptions } from './host.ts';
+import { longestQuotaHold, reconcileQuotaHold, type QuotaHold } from './quota-hold.ts';
 import type { WebCompany } from './web-companies.ts';
 
 /** The sign-in an account uses on this machine, the same key in every company. */
@@ -155,7 +156,7 @@ export class ServeCompanies {
           else if (!this.waits.has(m)) this.waits.set(m, ++this.order);
         },
       },
-      onAccountLimited: (a, until, reason) => this.holdSignIn(m, a, until, reason),
+      onAccountLimited: a => this.sync(quotaKey(a), a.disabled_at ? m.h.accountHolds(m.h.account(a.id)) : []),
       syncShared: () => this.sync(),
       refreshUsage: a => this.refresh(m, a),
       readSlots: a => { const key = signInOf(a); let s = this.slots.get(key); if (!s) this.slots.set(key, s = new ReadSlots(3)); return s; },
@@ -170,47 +171,45 @@ export class ServeCompanies {
     return out;
   }
 
-  /** A usage limit holds the same quota bucket in every company until the reset. A longer hold already there is kept. */
-  private holdSignIn(m: Member, a: Account, until: string, reason: string) {
-    for (const { m: o, a: x } of this.sameSignIn(m, a)) {
-      if (quotaKey(x) !== quotaKey(a)) continue;
-      try {
-        const current = o.h.accountPause(o.h.account(x.id));
-        if (current && current.until >= until) continue;
-        o.h.pauseAccount(x.id, until, reason);
-        this.log(`[host] ${o.id}/${x.name}: held until ${until}; the same sign-in reached its limit in ${m.id}`);
-      } catch (error) { this.log(`[host] ${o.id}/${x.name}: could not apply the shared hold: ${(error as Error).message}`); }
-    }
-  }
-
   /**
-   * Bring every quota bucket into line across companies before any of them decides what to start: the longest hold still running
-   * and the newest successful reading on any of its accounts apply to all of them. This covers holds and readings that were
-   * there before the Serve started or were written into one company since, not only limits this Serve's hosts hit. A hold
-   * ends only when it runs out, which happens at the same time everywhere.
+   * Share the newest usage reading and every surviving hold in each bucket. Copy the reading first so existing holds can
+   * use their prior local usage to identify the blocked windows. Keep each hold's own deadline and observation boundary.
    */
-  sync() {
+  sync(onlyQuota?: string, reportedHolds: QuotaHold[] = []) {
     const byQuota = new Map<string, { m: Member; a: Account }[]>();
     for (const m of this.members) for (const a of m.h.accounts()) if (!a.disabled_at) {
-      const key = quotaKey(a), list = byQuota.get(key);
+      const key = quotaKey(a);
+      if (onlyQuota !== undefined && onlyQuota !== key) continue;
+      const list = byQuota.get(key);
       if (list) list.push({ m, a }); else byQuota.set(key, [{ m, a }]);
     }
     for (const list of byQuota.values()) {
-      if (list.length < 2) continue;
-      let hold: { until: string; reason: string; from: Member } | undefined, newest: { at: number; usage: object; from: Member } | undefined;
-      for (const { m, a } of list) {
-        const pause = m.h.accountPause(a);
-        if (pause && (!hold || Date.parse(pause.until) > Date.parse(hold.until))) hold = { ...pause, from: m };
+      if (list.length < 2 && !reportedHolds.length) continue;
+      let newest: { at: number; usage: AccountUsage } | undefined;
+      for (const { a } of list) {
         const at = checkedAt(a);
-        if (at > (newest?.at ?? 0)) newest = { at, usage: JSON.parse(a.usage_json!), from: m };
+        if (at > (newest?.at ?? 0)) newest = { at, usage: JSON.parse(a.usage_json!) };
       }
-      for (const { m, a } of list) {
-        if (newest && checkedAt(a) < newest.at) this.store(m, a, newest.usage);
-        const pause = m.h.accountPause(m.h.account(a.id));
-        if (hold && (!pause || Date.parse(pause.until) < Date.parse(hold.until))) {
+      if (newest) for (const { m, a } of list) if (checkedAt(a) < newest.at) this.store(m, a, newest.usage);
+
+      const holds = list.map(({ m, a }) => m.h.accountHolds(m.h.account(a.id)));
+      const surviving = new Map<string, QuotaHold>();
+      // A disabled registration can still have a pinned turn. Its new holds also apply to enabled peers.
+      for (const hold of [...reportedHolds, ...holds.flat()]) {
+        // A newly discovered hold may reach an account that already has this reading.
+        const reconciled = newest ? reconcileQuotaHold(hold, undefined, newest.usage) : hold;
+        if (reconciled) surviving.set(JSON.stringify(reconciled), reconciled);
+      }
+      const shared = [...surviving.values()];
+      const longest = longestQuotaHold(shared);
+      for (const [i, { m, a }] of list.entries()) {
+        if (JSON.stringify(holds[i]) !== JSON.stringify(shared)) {
           try {
-            m.h.pauseAccount(a.id, hold.until, hold.reason);
-            this.log(`[host] ${m.id}/${a.name}: held until ${hold.until}; the same sign-in is held in ${hold.from.id}`);
+            m.h.setAccountHolds(a.id, shared);
+            const previous = longestQuotaHold(holds[i]);
+            if (longest && (!previous || Date.parse(longest.until) > Date.parse(previous.until))) {
+              this.log(`[host] ${m.id}/${a.name}: shared quota held until ${longest.until}`);
+            }
           } catch (error) { this.log(`[host] ${m.id}/${a.name}: could not apply the shared hold: ${(error as Error).message}`); }
         }
       }
@@ -226,7 +225,7 @@ export class ServeCompanies {
       if (owner.m !== m || owner.a.id !== a.id) {
         const source = this.owner(key, quotaKey(a));
         const current = source?.a;
-        if (current?.usage_at && Date.now() - Date.parse(current.usage_at) <= FRESH_MS && (!isAgySignIn(a) || checkedAt(current))) {
+        if (current?.usage_at && Date.now() - Date.parse(current.usage_at) <= FRESH_MS && Date.now() - checkedAt(current) <= FRESH_MS) {
           const reading = JSON.parse(current.usage_json ?? 'null');
           if (reading?.ok === true && (source?.m !== m || current.id !== a.id)) this.store(m, a, reading);
           return reading;
@@ -255,7 +254,7 @@ export class ServeCompanies {
 
   private store(m: Member, a: Account, usage: object) {
     // Local state stays local: this company's own pause, model history and a failed probe noted where it ran.
-    const { paused_until: _, paused_reason: __, model_first_seen: ___, failed_probe: ____, ...reading } = usage as Record<string, unknown>;
+    const { model_first_seen, failed_probe, ...reading } = usage as Record<string, unknown>;
     try { m.h.setAccountUsage(a.id, reading, { shared: true }); }
     catch (error) { this.log(`[host] ${m.id}/${a.name}: shared usage reading not stored: ${(error as Error).message}`); }
   }

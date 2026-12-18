@@ -10,12 +10,13 @@ import { now } from './db.ts';
 import { BROADCAST_TYPE, Harness, HarnessError, RoleAccountUnavailableError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
 import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
-import { knownExhaustion } from './worker-selection.ts';
+import { freshReading, knownExhaustion } from './worker-selection.ts';
+import { exhaustedQuotaKeys } from './quota-hold.ts';
 import type { Account, MigrationOutcome, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
 import { awarenessNoticeSql, batchedNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
-import { CodexServer, accountProcessEnv, agyCommand, refreshAccount, refreshAccounts, runAgy } from './accounts.ts';
+import { CodexServer, accountProcessEnv, agyCommand, refreshAccounts, runAgy } from './accounts.ts';
 import { parseWeekly, probe as probeQuota, ReadSlots, type QuotaRead } from './agy-quota.ts';
 import { QuotaClusters, signInKey } from './agy-clusters.ts';
 import { forkClaudeSession } from './external-session-import.ts';
@@ -107,7 +108,7 @@ export type HostOptions = {
   /** Another host in this process is still handing a message to a runtime: this company's own pause is not reported in effect yet. */
   othersInFlight?: () => boolean;
   /** This host held an account for a usage limit. The Serve applies the same hold to that sign-in in its other companies. */
-  onAccountLimited?: (a: Account, until: string, reason: string) => void;
+  onAccountLimited?: (a: Account) => void;
   /** Read one account's usage (default: probe it). The Serve probes a sign-in once and shares the reading with its other companies. */
   refreshUsage?: (a: Account) => Promise<unknown>;
   /** Antigravity read slots for a sign-in (default: this host's own). The Serve shares them, so companies cannot stack reads. */
@@ -132,7 +133,7 @@ function executionRole(h: Harness, s: Session) {
 type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; cwd?: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox; workspace?: ReturnType<Host['workspace']> };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
-export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean; interrupted?: boolean;
+export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string; window?: string; initialUnanswered?: boolean }; paused?: boolean; restarting?: boolean; interrupted?: boolean;
   /** The Antigravity quota cluster this turn joined. */
   quotaCluster?: number };   // paused: the host stopped it for a "Pause now" (T-43)   // interrupted: stopped on request (session_interrupt); lands idle   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
 
@@ -235,7 +236,7 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
       prompt: out.paused || out.restarting ? [out.paused ? PAUSE_RESUME : RESTART_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') : prompt ?? 'Your last turn was interrupted when the host stopped. Check where things stand, then carry on.' };
   // A usage limit is the account's state, not the session's: the session waits in the queue until the account's reset, then carries on.
   if (out.limited)
-    return { kind: 'limited', status: 'queued', error: s.error, prompt: [LIMIT_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
+    return { kind: 'limited', status: 'queued', error: null, prompt: [LIMIT_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
   if (error && out.transient && out.retryable !== false && !s.end_requested)
     return { kind: attempts < OUTAGE_BACKOFF.length ? 'hold' : 'fail', status: attempts < OUTAGE_BACKOFF.length ? 'queued' : 'failed', error,
       prompt: [OUTAGE_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
@@ -645,7 +646,7 @@ export class Host {
         const outage = this.outageState(s.id);
         if (outage.heldAt && Date.now() < Date.parse(outage.heldAt) + outageDelay(s.id, outage.attempts)) continue;
       }
-      const a = this.dispatchAccount(s);
+      const a = this.h.dispatchAccount(s);
       if (a) {
         if (!held.has(a.id)) held.set(a.id, this.isHeld(a));
         if (held.get(a.id)) { this.onExhausted(s, a); continue; }   // waits for the reset, or its role moves the work
@@ -841,16 +842,6 @@ export class Host {
     return true;
   }
 
-  /** The account a queued session would start its next turn on: a pending switch's target, resolved as applySwitch will. */
-  private dispatchAccount(s: Session): Account | null {
-    const pending = this.h.switchState(s).pending;
-    if (pending?.account_id) {
-      try { return this.h.resolveSessionTarget(s, pending).account; }
-      catch { /* an invalid target is reported by applySwitch when the turn starts */ }
-    }
-    return this.accountOf(s);
-  }
-
   /** Last reported reason each queued session is still waiting on an exhausted account, so it is reported once per reason. */
   private migrationWait = new Map<number, string>();
 
@@ -907,32 +898,25 @@ export class Host {
   }
 
   /**
-   * The account hit a usage limit: hold everything on it until the reset. The reset time comes from the runtime when it says,
-   * else from a fresh usage reading (the latest reset among exhausted windows), else a retry in 15 minutes.
+   * Hold the account until its reset or a newer quota reading confirms recovery. Without a runtime reset,
+   * hold for at least 15 minutes unless usage confirms recovery, and let the next probe extend that deadline.
    */
-  private pauseFor(a: Account, limited: { until?: string; reason: string }, me: Staff) {
-    const h = this.h, already = h.accountPause(a);
-    const until = limited.until ?? already?.until ?? new Date(Date.now() + 15 * 60_000).toISOString();
-    h.pauseAccount(a.id, until, limited.reason);
-    this.shareLimit(a, until, limited.reason);
-    if (!already) {
+  private pauseFor(a: Account, limited: NonNullable<Outcome['limited']>, me: Staff) {
+    const h = this.h, since = Date.now(), current = h.account(a.id), holds = h.accountHolds(current);
+    const runtimeReset = Date.parse(limited.until ?? '');
+    const provisional = !(runtimeReset > since);
+    const until = new Date(provisional ? since + 15 * 60_000 : runtimeReset).toISOString();
+    const keys = limited.window ? [limited.window] : exhaustedQuotaKeys(freshReading(current, since), since);
+    h.setAccountHolds(a.id, [...holds, { until, reason: limited.reason, quota: { since, keys, provisional } }]);
+    try { this.opts.onAccountLimited?.(a); }
+    catch (e) { this.opts.log(`[host] ${a.name}: could not hold the same sign-in in other companies: ${(e as Error).message}`); }
+    this.usageSoon();
+    if (!holds.length) {
       this.opts.log(`[host] ${a.name}: usage limit reached (${limited.reason}); holding its sessions until ${until}`);
       h.emit({ type: 'account.limited', entity: ['account', a.id], actor: me.id, urgent: true,
         notify: h.staffList().filter(x => x.kind === 'human' && x.status === 'active').map(x => x.id),
         summary: `The ${a.name} account reached its usage limit (${limited.reason}). Its agents are paused until ${new Date(until).toLocaleString()} and resume by themselves.` });
     }
-    if (!limited.until && this.opts.accountProbes) this.track((this.opts.refreshUsage ?? (x => refreshAccount(h, x)))(a).then(() => {
-      const u = h.accountView(h.account(a.id)).usage, out = (u?.windows ?? []).filter(w => (w.used_pct ?? 0) >= 99 && w.resets_at && Date.parse(w.resets_at) > Date.now());
-      if (!out.length) return;
-      const reset = out.map(w => w.resets_at!).sort().pop()!;
-      h.pauseAccount(a.id, reset, limited.reason);
-      this.shareLimit(a, reset, limited.reason);
-    }).catch(() => { /* keep the provisional pause */ }));
-  }
-
-  private shareLimit(a: Account, until: string, reason: string) {
-    try { this.opts.onAccountLimited?.(a, until, reason); }
-    catch (e) { this.opts.log(`[host] ${a.name}: could not hold the same sign-in in other companies: ${(e as Error).message}`); }
   }
 
   private usageSoon() { this.usageDue = Math.min(this.usageDue, Date.now() + 60_000); }
@@ -1308,7 +1292,9 @@ export class Host {
         const acct = this.accountOf(h.session(sessionId));
         if (acct) this.pauseFor(acct, out.limited, me);
         // the turn never got going in the runtime: what it was given must not be lost
-        if (!initialCarried && !h.session(sessionId).sdk_session_id) { out.unanswered = [prompt, ...(out.unanswered ?? [])]; out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])]; initialCarried = true; }
+        if (!initialCarried && (out.limited.initialUnanswered || !h.session(sessionId).sdk_session_id)) {
+          out.unanswered = [prompt, ...(out.unanswered ?? [])]; out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])]; initialCarried = true;
+        }
       } catch (e) { this.opts.log(`${tag} could not pause the account: ${(e as Error).message}`); }
     }
     if (!out.interrupted && firstPromptState === 1 && !initialCarried && out.error && !h.session(sessionId).sdk_session_id) {
@@ -1485,6 +1471,7 @@ export class Host {
       sent.set(uuid, { urgent: priority === 'now', asPrompt, convs });
       queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, ...(priority ? { priority } : {}) } as SDKUserMessage);
       wake?.();
+      return uuid;
     };
     const close = () => { closed = true; wake?.(); };
     // T-266: a steered message is handed to Claude Code only when the generator yields it, and the SDK has taken it once it asks for
@@ -1517,7 +1504,7 @@ export class Host {
       }
     }
     // settingSources stays empty (D-71): standing guidance arrives in the system prompt (buildSystemPrompt), not from home files.
-    push(prompt);
+    const initial = push(prompt);
     this.running.set(sessionId, {
       abort: () => { ac.abort(); close(); },
       steer: async (text, urgent, asPrompt, convs) => { if (closed) return false; push(text, urgent ? 'now' : 'next', asPrompt, convs); return true; },
@@ -1571,6 +1558,7 @@ export class Host {
         else if (m.type === 'user' && 'isReplay' in m && m.isReplay) { if (typeof m.message.content === 'string') { unread = Math.max(0, unread - 1); replayed.add(m.uuid); } }
         else if (m.type === 'rate_limit_event') {
           if (m.rate_limit_info.status === 'rejected') rejected = m.rate_limit_info;
+          else rejected = undefined;
           if (m.rate_limit_info.status !== 'allowed') this.usageSoon();
         }
         else if (m.type === 'assistant') {
@@ -1611,9 +1599,13 @@ export class Host {
     const lost = [...sent].filter(([u, x]) => x.asPrompt && !answered.has(u)).map(([, x]) => x);
     const unanswered = lost.map(x => x.asPrompt!), unansweredConvs = lost.flatMap(x => x.convs ?? []);
     const answeredConvs = [...sent].filter(([u]) => answered.has(u)).flatMap(([, x]) => x.convs ?? []);
-    const limited = error && error !== 'aborted by host' && (rejected || isLimitError(error)) ? {
+    const limitType = rejected?.rateLimitType;
+    const window = limitType && /^(five_hour|seven_day(?:_opus|_sonnet)?)$/.test(limitType) ? `claude:${limitType}` : undefined;
+    const limited = error !== 'aborted by host' && ((rejected && !completedNormally) || isLimitError(error)) ? {
       until: rejected?.resetsAt ? new Date(rejected.resetsAt < 1e12 ? rejected.resetsAt * 1000 : rejected.resetsAt).toISOString() : undefined,
-      reason: rejected?.rateLimitType ? `${LIMIT_NAMES[rejected.rateLimitType] ?? rejected.rateLimitType} limit` : error.replace(/^.*?(you'?ve hit|usage limit|rate limit)/i, '$1').slice(0, 160),
+      reason: limitType ? `${LIMIT_NAMES[limitType] ?? limitType} limit` : error?.replace(/^.*?(you'?ve hit|usage limit|rate limit)/i, '$1').slice(0, 160) ?? 'usage limit reached',
+      window,
+      initialUnanswered: !answered.has(initial),
     } : undefined;
     return { error, ...(completedNormally ? { completedNormally: true as const } : {}), ...(isTransientError(error) ? { transient: true as const } : {}), totals, cache: cacheTap.done(), unanswered, unansweredConvs, answeredConvs, ...(envError ? { retryable: false as const } : {}), ...(limited ? { limited } : {}) };
   }
@@ -1777,6 +1769,7 @@ export class Host {
       if (threadId) this.captureRecord(h.session(sessionId));   // T-7: the turn's rollout lines into the record
     }
     if (aborted) { error = 'aborted by host'; limited = undefined; transient = false; }   // a late failed completion must not replace the host stop
+    else if (!turnId && isLimitError(error)) limited = { reason: error!.slice(0, 160), initialUnanswered: true };
     const accepted = steers.filter(x => x.accepted), answered = succeeded && !error;
     void tag;
     return { error, ...(answered && appServerExited ? { completedNormally: true as const } : {}), ...((transient || isTransientError(error)) ? { transient: true as const } : {}), spend: codexTurnSpend(usageFirst, usageLatest), cache: codexTurnCache(usageFirst, usageLatest, usageAt),

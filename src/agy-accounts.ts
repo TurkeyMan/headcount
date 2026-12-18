@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { now, type DB } from './db.ts';
 import type { Account, Position, Session, Staff, SwitchState, WorkerModelPair } from './harness.ts';
 import type { AccountUsage } from './accounts.ts';
+import type { StoredQuotaHolds } from './quota-hold.ts';
 
 /** Account records for one machine sign-in or one profile share quota probes and ACP conversations. */
 export function signInKey(a: Pick<Account, 'kind' | 'value'>): string {
@@ -46,7 +47,7 @@ export function agyBucketReading(usage: AccountUsage, bucket: Bucket): AccountUs
 // data to selection, display or synchronization, even before the first successful refresh.
 export function validateAgyUsage(a: Account): Account {
   if (!a.usage_json) return a;
-  const usage = JSON.parse(a.usage_json) as AccountUsage & { paused_until?: string; paused_reason?: string };
+  const usage = JSON.parse(a.usage_json) as AccountUsage & StoredQuotaHolds;
   if (!usage?.ok) return a;
   const bucket = agyBucket(a);
   const other = bucket === '3p' ? 'gemini' : '3p';
@@ -54,8 +55,8 @@ export function validateAgyUsage(a: Account): Account {
       && !usage.quota_groups?.some(g => windowBucket(g.key) === other)
       && !usage.models?.some(m => agyModelBucket(m.id, usage) === other)) return a;
   const valid = agyBucketReading(usage, bucket);
-  const { paused_until, paused_reason } = usage;
-  const kept = valid.windows.length || valid.models.length ? valid : paused_until ? { paused_until, paused_reason } : null;
+  const { paused_until, paused_reason, quota_holds } = usage;
+  const kept = valid.windows.length || valid.models.length ? valid : paused_until ? { paused_until, paused_reason, quota_holds } : null;
   return { ...a, usage_at: null, usage_json: kept && JSON.stringify(kept) };
 }
 
@@ -67,7 +68,7 @@ export function addAgyCompanion(db: DB, primary: Account, name: string, backfill
   const usage = primary.usage_json ? JSON.parse(primary.usage_json) as AccountUsage : undefined;
   const thirdParty = (model: string | null | undefined) => !!model && agyModelBucket(model, usage) === '3p';
   if (usage) {
-    const { paused_until: _until, paused_reason: _reason, ...shared } = usage as AccountUsage & { paused_until?: string; paused_reason?: string };
+    const { paused_until: _until, paused_reason: _reason, quota_holds: _holds, ...shared } = usage as AccountUsage & StoredQuotaHolds;
     db.run('UPDATE accounts SET usage_json=?, usage_at=? WHERE id=?', JSON.stringify(agyBucketReading(shared, '3p')), primary.usage_at, id);
     db.run('UPDATE accounts SET usage_json=? WHERE id=?', JSON.stringify(agyBucketReading(usage, 'gemini')), primary.id);
   }

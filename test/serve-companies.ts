@@ -198,9 +198,12 @@ try {
   const third = hc.h.account('gemini-3p'), reset = new Date(Date.now() + 60_000).toISOString();
   assert.equal(shared.get('headcount')!.readSlots!(third), shared.get('openwatt')!.readSlots!(ow.h.account('gemini')));
   hc.h.pauseAccount(third.id, reset);
-  shared.get('headcount')!.onAccountLimited!(third, reset, 'third party limit');
+  // A turn already pinned to a registration can hit its limit after the registration is disabled.
+  hc.h.db.run("UPDATE accounts SET disabled_at=datetime() WHERE id=?", third.id);
+  shared.get('headcount')!.onAccountLimited!(hc.h.account(third.id));
   assert.equal(ow.h.accountPause(ow.h.account('gemini')), null);
   assert.equal(ow.h.accountPause(ow.h.account('gemini-3p'))?.until, reset);
+  hc.h.db.run('UPDATE accounts SET disabled_at=NULL WHERE id=?', third.id);
   ow.h.pauseAccount(ow.h.account('gemini-3p').id, null);
   ow.h.db.run("UPDATE accounts SET usage_json=NULL WHERE name='gemini-3p'");
   group.sync();
@@ -213,6 +216,22 @@ try {
       assert.deepEqual(entry.limits, [`${bucket}: weekly 50% used`]);
       assert.equal(h.accountPause(h.account(name))?.until, bucket === '3p' ? reset : undefined);
     }
+  }
+  // A refreshed 3p reading clears only 3p, including copies whose holds would otherwise be propagated back by sync.
+  for (const id of IDS) {
+    const h = companyH(id);
+    h.pauseAccount(h.account('gemini').id, reset, 'Gemini limit');
+    h.pauseAccount(h.account('gemini-3p').id, reset, '3p limit', { since: Date.now(), keys: ['gemini:3p:weekly'] });
+  }
+  await settle();
+  hc.h.setAccountUsage(third.id, { ok: true, checked_at: new Date().toISOString(),
+    windows: [{ key: 'gemini:3p:weekly', label: '3p', used_pct: 4, resets_at: null }], models: [] });
+  group.sync();
+  group.sync();
+  for (const id of IDS) {
+    const h = companyH(id);
+    assert.equal(h.accountPause(h.account('gemini'))?.until, reset);
+    assert.equal(h.accountPause(h.account('gemini-3p')), null);
     h.deleteAccount('gemini');
   }
   delete process.env.HARNESS_AGY_BIN;
@@ -288,20 +307,91 @@ try {
   // Sign-ins: a limit on the machine Claude sign-in in OpenWatt holds that sign-in in every company; other sign-ins keep running.
   const until = new Date(Date.now() + 3_600_000).toISOString();
   const owClaude = companyH('openwatt').accounts().find(a => a.name === 'claude')!;
-  (hosts.openwatt as any).pauseFor(owClaude, { until, reason: 'fixture limit' }, companyH('openwatt').staff('worker'));
+  const weekly = 'claude:seven_day';
+  hosts.openwatt['pauseFor'](owClaude, { until, reason: 'fixture limit', window: weekly }, companyH('openwatt').staff('worker'));
   for (const id of IDS) assert.equal(companyH(id).accountPause(companyH(id).accounts().find(a => a.name === 'claude'))?.until, until, `${id} claude held`);
   const signIn = work('separate-signin');
   companyH('beautifulcode').defineAccount({ name: 'own', kind: 'config_dir', value: signIn });
   assert.equal(companyH('beautifulcode').accountPause(companyH('beautifulcode').accounts().find(a => a.name === 'own')), null);
-  const heldWork = queue(companyH('headcount'), 'worker', 'claude', 'held by the shared sign-in');
+  const heldWork = IDS.map(id => queue(companyH(id), 'worker', 'claude', 'held by the shared sign-in'));
   const ownWork = queue(companyH('beautifulcode'), 'worker', 'own', 'own sign-in');
   tickAll(); await settle();
-  assert.equal(session(companyH('headcount'), heldWork).turns, 0, 'Headcount waits on the sign-in OpenWatt exhausted');
+  for (const [i, id] of IDS.entries()) assert.equal(session(companyH(id), heldWork[i]).turns, 0, `${id} waits on the shared sign-in`);
   assert.equal(session(companyH('beautifulcode'), ownWork).turns, 1, 'a different sign-in is not held');
-  for (const id of IDS) companyH(id).pauseAccount(companyH(id).accounts().find(a => a.name === 'claude')!.id, null);
+
+  const fiveHour = 'claude:five_hour';
+  let usage = 100, fiveHourUsage: number | undefined, observedAt: string | undefined, claudeProbes = 0;
+  probe = async (h, a) => {
+    const sample: AccountUsage = { ok: true, checked_at: observedAt ?? new Date().toISOString(), models: [{ id: 'claude-fixture' }],
+      windows: a.name === 'claude' ? [
+        { key: weekly, label: 'Weekly', used_pct: usage, resets_at: until },
+        ...(fiveHourUsage === undefined ? [] : [{ key: fiveHour, label: '5-hour', used_pct: fiveHourUsage, resets_at: until }]),
+      ] : [] };
+    if (a.name === 'claude') claudeProbes++;
+    h.setAccountUsage(a.id, sample);
+    return sample;
+  };
+  const owner = hosts.headcount;
+  owner['opts'].accountProbes = true;
+  const poll = async () => {
+    owner['usageDue'] = 0;
+    owner.tick();
+    await Promise.all(owner['background']);
+  };
+  await poll();
+  for (const id of IDS) assert.equal(companyH(id).accountPause(companyH(id).account('claude'))?.until, until);
+
+  await settle();
+  observedAt = new Date().toISOString();
+  await settle();
+  // A second in-flight turn reports a different limit with a shorter deadline.
+  const bcCompany = companyH('beautifulcode'), short = new Date(Date.now() + 1_800_000).toISOString();
+  hosts.beautifulcode['pauseFor'](bcCompany.account('claude'), { until: short, reason: '5-hour limit', window: fiveHour }, bcCompany.staff('worker'));
+  const assertBothHolds = () => {
+    for (const id of IDS) {
+      const h = companyH(id);
+      assert.deepEqual(h.accountHolds(h.account('claude')).map(hold => hold.until).sort(), [short, until]);
+    }
+  };
+  assertBothHolds();
+  // A delayed sample was taken before the 5-hour rejection and cannot clear it.
+  fiveHourUsage = 2;
+  await poll();
+  assertBothHolds();
+  observedAt = undefined;
+  fiveHourUsage = undefined;
+  // A newer, partial poll clears only weekly. The shorter hold still blocks all three companies.
+  usage = 5;
+  await settle();
+  await poll();
   tickAll(); await settle();
-  assert.equal(session(companyH('headcount'), heldWork).turns, 1);
-  pass('a usage limit on a shared sign-in holds it in every company; separate sign-ins are unaffected');
+  for (const [i, id] of IDS.entries()) {
+    const h = companyH(id);
+    assert.equal(h.accountPause(h.account('claude'))?.until, short, `${id} keeps the unmeasured 5-hour hold`);
+    assert.equal(session(h, heldWork[i]).turns, 0, `${id} still waits on the shorter hold`);
+  }
+
+  hold('headcount', true);
+  hold('openwatt', true);
+  fiveHourUsage = 4;
+  await settle();
+  await poll();
+  assert.equal(claudeProbes, 4, 'one Claude probe each time the owner polled');
+  owner['opts'].accountProbes = false;
+  for (const id of IDS) assert.equal(companyH(id).accountPause(companyH(id).account('claude')), null);
+  tickAll(); await settle();
+  for (const [i, id] of IDS.entries()) assert.equal(session(companyH(id), heldWork[i]).turns, 0, 'Serve-wide pause still holds work');
+  hold('headcount', false);
+  tickAll(); await settle();
+  assert.equal(session(companyH('openwatt'), heldWork[2]).turns, 0, 'its own Host pause still holds work');
+  hold('openwatt', false);
+  tickAll(); await settle();
+  for (const [i, id] of IDS.entries()) {
+    assert.equal(session(companyH(id), heldWork[i]).turns, 1, `${id} automatically resumes after quota recovery`);
+    assert.equal(companyH(id).accountPause(companyH(id).account('claude')), null, 'sync does not restore the old hold');
+  }
+  probe = async () => { throw new Error('no provider probe in this test'); };
+  pass('one usage poll releases a shared limit across all companies while Host pauses still govern dispatch');
 
   // Usage readings: the first company on a sign-in owns its reading; the others store a copy without history or alerts.
   const reading = { ok: true, checked_at: new Date().toISOString(), windows: [{ key: 'five_hour', label: '5h', used_pct: 40, resets_at: until }], models: [{ id: 'claude-fixture' }] };

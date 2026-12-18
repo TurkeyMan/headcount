@@ -15,7 +15,12 @@ export const SAME_RESET_MS = 60_000;
 // Windows the provider reports without a duration: Claude model buckets and extra usage.
 const undated = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && (key.startsWith('claude:model:') || key === 'claude:extra_usage');
 // Claude model bucket name from a claude:model:<Name> key (lowercase), else null.
-const bucketOf = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && key.startsWith('claude:model:') ? key.slice(13).trim().toLowerCase() || null : null;
+function bucketOf(provider: string, key: unknown): string | null {
+  if (provider !== 'claude' || typeof key !== 'string') return null;
+  if (key === 'claude:seven_day_opus') return 'opus';
+  if (key === 'claude:seven_day_sonnet') return 'sonnet';
+  return key.startsWith('claude:model:') ? key.slice(13).trim().toLowerCase() || null : null;
+}
 const inBucket = (model: string, bucket: string) => model.toLowerCase().split(/[^a-z0-9]+/).includes(bucket);
 const object = (s: string | null): any => { try { const o = JSON.parse(s ?? 'null'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
 
