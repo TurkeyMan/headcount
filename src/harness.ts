@@ -162,7 +162,18 @@ export const TICKET_STATUSES = ['backlog', 'open', 'in_progress', 'blocked', 're
 export const PRIORITIES = ['low', 'normal', 'high', 'urgent'] as const;
 export const ITEM_KINDS = ['scope', 'risk', 'consideration', 'check'] as const;
 const ITEM_HEADINGS: Record<string, string> = { scope: 'Scope', risk: 'Risks', consideration: 'Considerations', check: 'Checklist' };
-const LINE = 160, LOG_LINE = 240, KB_MAX = 8000, CTX_MAX = 2000, LABEL_MAX = 24;
+const LINE = 160, LOG_LINE = 240, KB_MAX = 8000, LABEL_MAX = 24;
+/** Side-context memory limits: a body fits a real memory file; the key and summary line make up the index. */
+export const CTX_MAX = 32768, CTX_KEY_MAX = 60;
+export type ContextOwner = 'staff' | 'position' | 'project';
+export type ContextScope = { type: ContextOwner; id: number; scope: string; label: string };
+export type MemoryIndexEntry = { key: string; summary: string; chars: number; more: boolean; updated_at: string; updated_by: string };
+/** The index line for a memory: its summary, else the body's first non-empty line, collapsed and cut to one line. */
+export function memorySummary(summary: string, value: string): string {
+  if (summary.trim()) return summary.trim();
+  const first = value.split('\n').map(l => l.replace(/\s+/g, ' ').trim()).find(Boolean) ?? '';
+  return first.length > LINE ? first.slice(0, LINE - 1) + '…' : first;
+}
 /** A ticket's short label (D-5): 1–2 words shown beside people in the UI. "" clears it. */
 const ticketLabel = (s: string): string | null => {
   const t = s.replace(/\s+/g, ' ').trim();
@@ -1744,35 +1755,92 @@ export class Harness {
 
   // ───────────────────────────── side-context ─────────────────────────────
 
-  /** scope "me" = personal notes (only the owner writes); a position slug = notes shared by that position's occupants. */
-  private ctxOwner(by: Staff, scope: string): [string, number] {
-    if (scope === 'me') return ['staff', by.id];
-    const pos = this.position(scope);
-    if (!this.seatsOf(by.id).some(p => p.id === pos.id) && !this.canManage(by)) fail(`You are not seated in ${pos.slug}, so you cannot edit its context.`);
-    return ['position', pos.id];
+  /**
+   * Resolve a memory scope: "me" (the caller's personal memories), "@handle" (someone's personal memories), "P:<slug>"
+   * (a project's memories) or a position slug (memories shared by that role's occupants). Anyone in the company reads
+   * role and project memories. Personal memories are read by their owner and by humans or the owner's managers.
+   */
+  ctxScope(by: Staff, scope: string, write = false): ContextScope {
+    const raw = scope.trim() || 'me';
+    if (raw === 'me' || raw === '@' + by.handle) return { type: 'staff', id: by.id, scope: 'me', label: 'Personal' };
+    if (raw.startsWith('@')) {
+      const who = this.staff(raw.slice(1));
+      if (by.kind !== 'human' && !this.managersOf(who).some(m => m.id === by.id))
+        fail(`Personal memories of @${who.handle} are private to them and their managers.`);
+      return { type: 'staff', id: who.id, scope: '@' + who.handle, label: `@${who.handle}` };
+    }
+    if (/^(p|project):/i.test(raw)) {
+      const project = this.project(raw);
+      if (write && !this.canManage(by) && project.lead_id !== by.id && !this.inProject(by.id, project.id))
+        fail(`You do not work on P:${project.slug}, so you cannot edit its memories.`);
+      return { type: 'project', id: project.id, scope: 'P:' + project.slug, label: project.name };
+    }
+    const pos = this.position(raw);
+    if (write && !this.seatsOf(by.id).some(p => p.id === pos.id) && !this.canManage(by)) fail(`You are not seated in ${pos.slug}, so you cannot edit its context.`);
+    return { type: 'position', id: pos.id, scope: pos.slug, label: pos.title };
   }
 
-  ctxSet(by: Staff, scope: string, key: string, value: string) {
-    if (value.length > CTX_MAX) fail(`Side-context values are capped at ${CTX_MAX} characters. Put longer work material on the ticket or in the vault (reusable knowledge in the knowledge base) and keep a pointer here.`);
-    const [type, id] = this.ctxOwner(by, scope);
-    const contextKey = terse(key, 60, 'Context key');
+  /** Seated in one of the project's roles, or assigned one of its open tickets. */
+  private inProject(staffId: number, projectId: number): boolean {
+    return this.seatsOf(staffId).some(p => p.project_id === projectId)
+      || !!this.db.get(`SELECT 1 FROM tickets WHERE assignee_id=? AND project_id=? AND status NOT IN ('done','cancelled')`, staffId, projectId);
+  }
+
+  /**
+   * Save a memory. An omitted summary keeps the stored one, so callers that only send key and value keep working;
+   * "" clears it, and the index then shows the body's first line.
+   */
+  ctxSet(by: Staff, scope: string, key: string, value: string, summary?: string) {
+    if (value.length > CTX_MAX) fail(`Memory bodies are capped at ${CTX_MAX} characters. Split the memory, or put long work material on the ticket or in the vault (reusable knowledge in the knowledge base) and keep a pointer here.`);
+    if (!value.trim()) fail('A memory needs a body.');
+    const { type, id } = this.ctxScope(by, scope, true);
+    const contextKey = terse(key, CTX_KEY_MAX, 'Context key');
+    const line = summary === undefined ? undefined : summary.replace(/\s+/g, ' ').trim();
+    if (line && line.length > LINE) fail(`A memory summary is one line for the index (max ${LINE} chars, got ${line.length}).`);
     this.db.tx(() => {
-      const previous = type === 'position'
-        ? this.db.get<{ value: string }>('SELECT value FROM context WHERE owner_type=? AND owner_id=? AND key=?', type, id, contextKey)
-        : undefined;
-      this.db.run(`INSERT INTO context (owner_type,owner_id,key,value,updated_by,updated_at) VALUES (?,?,?,?,?,?)
-                 ON CONFLICT (owner_type,owner_id,key) DO UPDATE SET value=excluded.value, updated_by=excluded.updated_by, updated_at=excluded.updated_at`,
-        type, id, contextKey, value, by.id, now());
-      if (type === 'position' && previous?.value !== value) this.notifyRoleContext(by, id, previous ? 'updated' : 'added');
+      const previous = this.db.get<{ value: string; summary: string }>('SELECT value, summary FROM context WHERE owner_type=? AND owner_id=? AND key=?', type, id, contextKey);
+      const nextSummary = line ?? previous?.summary ?? '';
+      this.db.run(`INSERT INTO context (owner_type,owner_id,key,value,summary,updated_by,updated_at) VALUES (?,?,?,?,?,?,?)
+                 ON CONFLICT (owner_type,owner_id,key) DO UPDATE SET value=excluded.value, summary=excluded.summary, updated_by=excluded.updated_by, updated_at=excluded.updated_at`,
+        type, id, contextKey, value, nextSummary, by.id, now());
+      const changed = previous?.value !== value || previous?.summary !== nextSummary;
+      if (type === 'position' && changed) this.notifyRoleContext(by, id, previous ? 'updated' : 'added');
+      if (type === 'project' && changed) this.noteProjectContext(by, id, contextKey, previous ? 'updated' : 'added');
     });
   }
 
   ctxDelete(by: Staff, scope: string, key: string) {
-    const [type, id] = this.ctxOwner(by, scope);
+    const { type, id } = this.ctxScope(by, scope, true);
     this.db.tx(() => {
       const { changes } = this.db.run('DELETE FROM context WHERE owner_type=? AND owner_id=? AND key=?', type, id, key);
       if (type === 'position' && changes) this.notifyRoleContext(by, id, 'removed');
+      if (type === 'project' && changes) this.noteProjectContext(by, id, key, 'removed');
     });
+  }
+
+  /** One memory in full, for on-demand reads. */
+  ctxGet(by: Staff, scope: string, key: string) {
+    const s = this.ctxScope(by, scope);
+    const row = this.db.get<{ key: string; value: string; summary: string; updated_at: string; updated_by: string }>(
+      `SELECT c.key, c.value, c.summary, c.updated_at, '@'||st.handle AS updated_by FROM context c JOIN staff st ON st.id=c.updated_by
+       WHERE c.owner_type=? AND c.owner_id=? AND c.key=?`, s.type, s.id, key);
+    if (!row) {
+      const keys = this.ctxList(s.type, s.id).map(r => r.key);
+      return fail(`No memory "${key}" in ${s.scope}.${keys.length ? ` Keys: ${keys.slice(0, 20).join(', ')}${keys.length > 20 ? ', …' : ''}` : ' It has none.'}`);
+    }
+    return { scope: s.scope, ...row };
+  }
+
+  /** The full index of one scope, every entry. */
+  ctxScopeIndex(by: Staff, scope: string) {
+    const s = this.ctxScope(by, scope);
+    return { scope: s.scope, label: s.label, entries: this.ctxIndex(s.type, s.id) };
+  }
+
+  private noteProjectContext(by: Staff, projectId: number, key: string, action: 'added' | 'updated' | 'removed') {
+    const { slug } = this.project(projectId);
+    this.emit({ type: 'project.context_changed', entity: ['project', projectId], actor: by.id, project_id: projectId,
+      summary: `@${by.handle} ${action} project memory "${key}" in P:${slug}.`, explicitOnly: true });
   }
 
   private notifyRoleContext(by: Staff, positionId: number, action: 'added' | 'updated' | 'removed') {
@@ -1784,10 +1852,40 @@ export class Harness {
     });
   }
 
-  ctxList(ownerType: 'staff' | 'position', ownerId: number) {
-    return this.db.all<{ key: string; value: string; updated_at: string; updated_by: string }>(
-      `SELECT c.key, c.value, c.updated_at, '@'||s.handle AS updated_by FROM context c JOIN staff s ON s.id=c.updated_by
+  ctxList(ownerType: ContextOwner, ownerId: number) {
+    return this.db.all<{ key: string; value: string; summary: string; updated_at: string; updated_by: string }>(
+      `SELECT c.key, c.value, c.summary, c.updated_at, '@'||s.handle AS updated_by FROM context c JOIN staff s ON s.id=c.updated_by
        WHERE c.owner_type=? AND c.owner_id=? ORDER BY c.key`, ownerType, ownerId);
+  }
+
+  /** Index rows of one scope: key and one-line summary, without bodies. */
+  ctxIndex(ownerType: ContextOwner, ownerId: number): MemoryIndexEntry[] {
+    return this.ctxList(ownerType, ownerId).map(({ key, value, summary, updated_at, updated_by }) => {
+      const line = memorySummary(summary, value);
+      return { key, summary: line, chars: value.length, more: value.trim() !== line, updated_at, updated_by };
+    });
+  }
+
+  /**
+   * The memory scopes a staff member works in: personal, each seated role, and the projects of the session's ticket (while
+   * it is open and assigned to them) and the session's role. Without a known session role, the projects of all seated roles. A company-wide role adds no
+   * project of its own; other projects' memories stay readable on demand. Bodies are left out: this is what sessions and
+   * whoami show up front.
+   */
+  memoryIndex(staffId: number, opts: { ticketId?: number | null; positionId?: number | null } = {}) {
+    const seats = this.seatsOf(staffId);
+    const projectIds: number[] = [];
+    // The ticket's project counts only while the ticket is open and still this person's.
+    const ticket = opts.ticketId ? this.ticket(opts.ticketId) : undefined;
+    const ticketProject = ticket && ticket.assignee_id === staffId && !closed(ticket.status) ? ticket.project_id : null;
+    const sessionRole = opts.positionId ? seats.find(p => p.id === opts.positionId) : undefined;
+    for (const id of [ticketProject, ...(sessionRole ? [sessionRole.project_id] : seats.map(p => p.project_id))])
+      if (id && !projectIds.includes(id)) projectIds.push(id);
+    return {
+      personal: this.ctxIndex('staff', staffId),
+      roles: seats.map(p => ({ slug: p.slug, title: p.title, entries: this.ctxIndex('position', p.id) })),
+      projects: projectIds.map(id => this.project(id)).map(p => ({ slug: p.slug, name: p.name, entries: this.ctxIndex('project', p.id) })),
+    };
   }
 
   // ───────────────────────────── conversations ─────────────────────────────

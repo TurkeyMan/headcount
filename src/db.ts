@@ -85,10 +85,11 @@ CREATE TABLE IF NOT EXISTS sessions (
   end_requested INTEGER NOT NULL DEFAULT 0, keep_home INTEGER NOT NULL DEFAULT 0,
   summary TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ended_at TEXT
 );
--- side-context: small pinned notes beside sessions. Owned by a staff member (personal) or a position (shared by its occupants).
+-- side-context memories: Markdown bodies indexed by key and a one-line summary. Owned by a staff member (personal),
+-- a position (shared by its occupants) or a project. Sessions see the index; bodies are read on demand.
 CREATE TABLE IF NOT EXISTS context (
-  owner_type TEXT NOT NULL,                    -- staff | position
-  owner_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+  owner_type TEXT NOT NULL,                    -- staff | position | project
+  owner_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
   updated_by INTEGER NOT NULL REFERENCES staff(id), updated_at TEXT NOT NULL, PRIMARY KEY (owner_type, owner_id, key)
 );
 -- ── conversations ──
@@ -445,6 +446,7 @@ export class DB {
         this.raw.exec(SCHEMA);
         this.ensureColumn('forge_accounts', 'github_login', 'TEXT');
         this.ensureColumn('forge_accounts', 'label', 'TEXT');
+        this.ensureColumn('context', 'summary', "TEXT NOT NULL DEFAULT ''");
         if (this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='forge_connections'")) {
           // The singleton recorded company approvals, but had no evidence of project ownership.
           this.raw.exec(`INSERT INTO forge_accounts

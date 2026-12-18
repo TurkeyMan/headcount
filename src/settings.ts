@@ -141,7 +141,7 @@ export function settingsView(input: { home: string; host?: HostObservation; port
   for (const [k, v, d] of [
     ['IMAGE_MAX_BYTES', IMAGE_MAX_BYTES, 'Bytes per image'], ['IMAGES_PER_MESSAGE', IMAGES_PER_MESSAGE, 'Images per message'],
     ['LINE', 160, 'Terse line character limit'], ['LOG_LINE', 240, 'Ticket log character limit'], ['KB_MAX', 8000, 'KB body character limit'],
-    ['CTX_MAX', 2000, 'Context note character limit'], ['LABEL_MAX', 24, 'Ticket label character limit'],
+    ['CTX_MAX', 32768, 'Memory body character limit'], ['contextSummaryChars', 160, 'Memory index summary character limit'], ['LABEL_MAX', 24, 'Ticket label character limit'],
     ['slugLength', 60, 'Generated slug character limit'], ['imageNameLength', 80, 'Image marker filename character limit'],
     ['REVIEW_POOL', REVIEW_POOL, 'Default reviewer role'], ['REVIEW_CAPACITY', REVIEW_CAPACITY, 'Open reviews per reviewer before another reviewer is hired'],
     ['MAX_AGENT_CHAT', MAX_AGENT_CHAT, 'Agent-only group membership limit'], ['AGENT_BURST', AGENT_BURST, 'Agent messages before burst limit'],
