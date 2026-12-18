@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS startup_guidance (
   company_name TEXT NOT NULL, company_text TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS positions (
-  id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
+  id INTEGER PRIMARY KEY, slug TEXT NOT NULL, title TEXT NOT NULL,   -- unique among active roles: positions_active_slug
   description TEXT NOT NULL DEFAULT '', role_prompt TEXT NOT NULL DEFAULT '',
   reports_to INTEGER REFERENCES positions(id),
   kind TEXT NOT NULL DEFAULT 'standing',      -- standing: persistent role | worker: pool for spawned temporary staff
@@ -436,6 +436,7 @@ export class DB {
         if (typeof kind !== 'string' || typeof json !== 'string') throw Error('Invalid metadata hash input');
         return validateMetadataHash(kind, json);
       });
+      this.dropPositionSlugConstraint();
       // Take the write lock before any schema inspection: a waiting opener must
       // observe the previous initializer's committed migrations, not stale columns.
       this.tx(() => {
@@ -474,7 +475,7 @@ export class DB {
         this.ensureColumn('positions', 'account_id', 'INTEGER REFERENCES accounts(id)');
         this.ensureColumn('positions', 'worker_models', 'TEXT'); // optional suitable-model list; inside serialized initialization
         this.ensureColumn('positions', 'worker_model_pairs', 'TEXT'); // exact account/model choices for worker pools
-        this.ensureColumn('positions', 'deleted_at', 'TEXT'); // retain historical seat/session foreign keys
+        this.ensureActivePositionSlugs();
         this.ensureColumn('positions', 'network', 'INTEGER'); // T-8: NULL inherits (on), 0 off, 1 on; HARNESS_CODEX_NETWORK=off still wins
         this.ensureColumn('positions', 'project_id', 'INTEGER REFERENCES projects(id)'); // T-2: the role's project; NULL = company-wide
         this.ensureColumn('positions', 'codex_sandbox', 'TEXT'); // NULL inherits the Serve default
@@ -625,6 +626,40 @@ export class DB {
       this.run('INSERT INTO accounts (id,name,provider,kind,value,note,created_at,default_model) VALUES (?,?,?,?,?,?,?,?)', id, name, provider, kind, value, note, createdAt, defaultModel);
       return id;
     });
+  }
+
+  /**
+   * Older databases declared positions.slug UNIQUE, which kept a deleted role's slug forever. SQLite cannot drop a column
+   * constraint, so rebuild the table with the same columns, rows and IDs. Seats, sessions and other rows refer to roles by
+   * ID and stay attached. Foreign keys must be off to drop a referenced table, and that can only change outside a transaction.
+   */
+  private dropPositionSlugConstraint() {
+    const legacy = () => this.all<{ name: string; origin: string }>('PRAGMA index_list(positions)').some(index => index.origin === 'u' &&
+      this.all<{ name: string }>(`PRAGMA index_info("${index.name}")`).map(column => column.name).join() === 'slug');
+    if (!legacy()) return;
+    this.raw.exec('PRAGMA foreign_keys = OFF');
+    try {
+      this.tx(() => {
+        if (!legacy()) return;   // another opener migrated it while this one waited for the lock
+        const original = this.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name='positions'")!.sql;
+        const header = /^CREATE TABLE (?:IF NOT EXISTS )?"?positions"?\s*\(/i, unique = /\bslug\s+TEXT\s+UNIQUE\b/i;
+        if (!header.test(original) || !unique.test(original)) throw new Error('Unrecognised positions table; cannot free the slugs of deleted roles.');
+        this.raw.exec(original.replace(header, 'CREATE TABLE positions_rebuild (').replace(unique, 'slug TEXT'));
+        this.raw.exec(`INSERT INTO positions_rebuild SELECT * FROM positions;
+          DROP TABLE positions;
+          ALTER TABLE positions_rebuild RENAME TO positions;`);
+        this.ensureActivePositionSlugs();
+        const broken = this.all<{ table: string; parent: string }>('PRAGMA foreign_key_check').filter(row => row.parent === 'positions' || row.table === 'positions');
+        if (broken.length) throw new Error(`Rebuilding positions would break ${broken.length} reference(s) from ${[...new Set(broken.map(row => row.table))].join(', ')}.`);
+      });
+    } finally {
+      this.raw.exec('PRAGMA foreign_keys = ON');
+    }
+  }
+
+  private ensureActivePositionSlugs() {
+    this.ensureColumn('positions', 'deleted_at', 'TEXT');
+    this.raw.exec('CREATE UNIQUE INDEX IF NOT EXISTS positions_active_slug ON positions(slug) WHERE deleted_at IS NULL');
   }
 
   private ensureColumn(table: string, column: string, decl: string) {

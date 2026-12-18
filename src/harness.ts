@@ -411,11 +411,14 @@ export class Harness {
   positions(): Position[] { return this.db.all<Position>('SELECT * FROM positions WHERE deleted_at IS NULL ORDER BY id'); }
 
   /** Remove an inactive role and, for a worker pool, retire its confirmed occupants in the same transaction. */
-  deletePosition(by: number, slug: string, expectedOccupants: string[]) {
+  deletePosition(by: number, slug: string, expectedOccupants: string[], expectedPositionId?: number) {
     return this.db.tx(() => {
       if (!this.canManage(this.staff(by))) fail('Your position does not carry management rights for this. Ask your manager.');
-      const position = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', slug);
+      // The active role, else the latest deleted one so a repeated delete reports already_deleted.
+      const position = this.db.get<Position>('SELECT * FROM positions WHERE slug=? ORDER BY deleted_at IS NOT NULL, id DESC LIMIT 1', slug);
       if (!position) return fail(`No such position: ${slug}`);
+      if (expectedPositionId !== undefined && expectedPositionId !== position.id)
+        fail('This role has been replaced. Reload Roles before deleting it.');
       if (position.deleted_at) return { position: slug, already_deleted: true, retired: [], closed_sessions: [] };
 
       const at = now();
@@ -521,8 +524,7 @@ export class Harness {
       if (!/[a-z0-9]/i.test(target.slug)) fail('The new role needs an ID.');
       if (!title) fail('The new role needs a title.');
       const slug = slugify(target.slug);
-      const taken = this.db.get<{ deleted_at: string | null }>('SELECT deleted_at FROM positions WHERE slug=?', slug);
-      if (taken) fail(taken.deleted_at ? `Position ${slug} was removed and its slug is reserved for history.` : `Position ${slug} already exists.`);
+      if (this.db.get('SELECT 1 FROM positions WHERE slug=? AND deleted_at IS NULL', slug)) fail(`Position ${slug} already exists.`);
       const project = from.project_id ? this.project(from.project_id) : null;
       if (project?.status === 'complete') fail(`P:${project.slug} is complete, so a new role cannot join it. Move ${from.slug} to an active project or company-wide first.`);
       const shell = may.shellAccess ? from.codex_sandbox ?? null : null, folders = this.positionWorkdirs(from.id);
@@ -554,9 +556,8 @@ export class Harness {
   }
 
   private savePosition(p: Parameters<Harness['definePosition']>[0]): Position {
-    if (this.db.get('SELECT 1 FROM positions WHERE slug=? AND deleted_at IS NOT NULL', slugify(p.slug)))
-      fail(`Position ${p.slug} was removed and its slug is reserved for history.`);
-    const existing = this.db.get<Position>('SELECT * FROM positions WHERE slug=?', p.slug);
+    // A deleted role with this slug is history: defining the slug again creates a new role with a new ID.
+    const existing = this.db.get<Position>('SELECT * FROM positions WHERE slug=? AND deleted_at IS NULL', p.slug);
     const accountId = p.account === undefined ? existing?.account_id ?? null : p.account ? this.enabledAccount(p.account).id : null;
     const parent = p.reports_to === undefined ? existing?.reports_to ?? null : p.reports_to ? this.position(p.reports_to).id : null;
     const projectId = p.project === undefined ? existing?.project_id ?? null : p.project ? this.roleProjectChoice(p.project, existing?.project_id ?? null) : null;

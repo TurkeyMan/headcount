@@ -514,7 +514,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       h.saveAdditionalWorkdirs(meId, 'session', Number(m[1]), body?.folders, body?.version)],
     ['GET /api/projects', /^\/api\/projects$/, () => projectSummary(h)],
     ['GET /api/positions', /^\/api\/positions$/, () => h.positions().map(p => ({
-      slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage, network: p.network ?? null, network_applies: !hasProviderEntry(h), exhaustion_migration: p.exhaustion_migration ?? 'off',
+      id: p.id, slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage, network: p.network ?? null, network_applies: !hasProviderEntry(h), exhaustion_migration: p.exhaustion_migration ?? 'off',
       worker_model_pairs: h.workerModelPairs(p), role_model_choices: h.roleModelChoices(p),
       codex_sandbox: p.codex_sandbox ?? null, codex_sandbox_editable: canSetCodexSandbox, codex_sandbox_default: codexMode,
       workdirs: workdirs(h.positionWorkdirs(p.id), p.codex_sandbox),

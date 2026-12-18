@@ -135,7 +135,17 @@ try {
     await open(id, 'spare', 'Spare');
     await detail.getByRole('button', { name: 'Delete…' }).click();
     confirm = page.getByRole('dialog', { name: 'Delete Spare?' });
+    await confirm.waitFor();
+    h.deletePosition(h.staff('operator').id, 'spare', []);
+    const replacement = h.definePosition({ slug: 'spare', title: 'Replacement' });
     await confirm.getByRole('button', { name: 'Delete role' }).click();
+    await confirm.getByRole('alert').filter({ hasText: 'role has been replaced' }).waitFor();
+    assert.equal(h.position('spare').id, replacement.id);
+    await confirm.getByRole('button', { name: 'Cancel' }).click();
+    await page.reload();
+    await detail.locator('h1').filter({ hasText: 'Replacement' }).waitFor();
+    await detail.getByRole('button', { name: 'Delete…' }).click();
+    await page.getByRole('dialog', { name: 'Delete Replacement?' }).getByRole('button', { name: 'Delete role' }).click();
     await page.waitForURL(new RegExp(`/c/${id}/#/roles$`));
     await page.waitForFunction(() => !document.querySelector('.list.tree a[href="#/roles/spare"]'));
     assert.throws(() => h.position('spare'), /No such position/);

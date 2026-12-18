@@ -1,5 +1,6 @@
 // Cloning and deleting roles through the MCP tools: a clone copies the whole configuration under a new ID and title, and
-// delete keeps its refusals for occupied roles and roles others report to. Also the secondary-company rules for both tools.
+// delete keeps its refusals for occupied roles and roles others report to. A deleted role's slug can be used again by clone
+// or define for a new role. Also the secondary-company rules for both tools.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +13,7 @@ const { Harness } = await import('../src/harness.ts');
 const { DB } = await import('../src/db.ts');
 const { callTool } = await import('../src/tools.ts');
 const { secondaryAllows } = await import('../src/web-companies.ts');
+const { describeMutation } = await import('../src/management-writes.ts');
 let count = 0;
 const ok = (text: string) => console.log(`ok ${++count} - ${text}`);
 
@@ -99,10 +101,54 @@ try {
   refusesClone({ source: 'web-coder', slug: 'blank', title: '  ' }, /needs a title/);
   refusesClone({ source: 'missing', slug: 'blank', title: 'Blank' }, /No such position/);
   refusesClone({ source: 'closing', slug: 'closing-two', title: 'Closing two' }, /complete/);
-  bossTool('position_delete', { slug: 'pinned-two' });
-  refusesClone({ source: 'web-coder', slug: 'pinned-two', title: 'Reuse' }, /removed and its slug is reserved/);
   assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM positions')!.n, before);
-  ok('clone refuses non-managers, taken or removed IDs, blank input, unknown sources and complete projects, creating nothing');
+  ok('clone refuses non-managers, taken IDs, blank input, unknown sources and complete projects, creating nothing');
+
+  // ── a deleted role's slug is free again; the new role starts clean and the old one keeps its history ──
+  const old = h.position('pinned-two');
+  h.setTags('position', old.id, ['legacy-tag']);
+  h.ctxSet(h.staff(boss), 'pinned-two', 'note', 'about the old role');
+  h.hire({ handle: 'pinned-human', kind: 'human', position: 'pinned-two' });
+  const pastSeat = h.db.get<{ id: number }>('SELECT id FROM seats WHERE position_id=?', old.id)!.id;
+  h.unseat(h.staff('pinned-human').id, 'pinned-two');
+  bossTool('position_delete', { slug: 'pinned-two' });
+  assert.equal(describeMutation(h, { name: 'position_define', args: { slug: 'pinned-two', title: 'X' } }).intent, 'create',
+    'a management write naming a deleted slug creates a role');
+
+  bossTool('position_clone', { source: 'web-coder', slug: 'pinned-two', title: 'Reused by clone' });
+  const cloned = h.position('pinned-two');
+  assert.notEqual(cloned.id, old.id, 'the clone is a new role');
+  assert.deepEqual([cloned.title, cloned.kind, cloned.account_id, cloned.model], ['Reused by clone', 'worker', null, null], 'settings come from the source');
+  assert.deepEqual(h.tagsOf('position', cloned.id), h.tagsOf('position', h.position('web-coder').id));
+  assert.deepEqual(h.ctxList('position', cloned.id), [], 'side-context of the deleted role does not carry over');
+  assert.deepEqual(h.occupants(cloned.id), []);
+  assert.equal(h.position(old.id).deleted_at !== null, true, 'the old role stays deleted under its own ID');
+  assert.equal(h.position(old.id).title, 'Pinned two');
+  assert.deepEqual(h.ctxList('position', old.id).map(note => note.value), ['about the old role']);
+  assert.deepEqual(h.tagsOf('position', old.id), ['legacy-tag']);
+  assert.equal(h.db.get<{ position_id: number }>('SELECT position_id FROM seats WHERE id=?', pastSeat)!.position_id, old.id, 'past seats keep the old ID');
+  assert.equal(h.db.get<{ n: number }>("SELECT COUNT(*) n FROM events WHERE type='position.deleted' AND entity_type='position' AND entity_id=?", old.id)!.n, 1);
+  refusesClone({ source: 'web-coder', slug: 'pinned-two', title: 'Twice' }, /already exists/);
+  assert.throws(() => h.db.run("INSERT INTO positions(slug,title,created_at) VALUES('pinned-two','Raw','now')"), /UNIQUE/, 'the database keeps active slugs unique');
+  ok('clone reuses a deleted role\'s slug as a new role, with no side-context, tags or seats of the old one');
+
+  bossTool('position_delete', { slug: 'pinned-two' });
+  assert.equal(bossTool('position_delete', { slug: 'pinned-two' }).already_deleted, true, 'repeating the delete is a no-op');
+  const define = (args: object) => callTool({ h, staffId: boss }, 'position_define', args);
+  assert.match(define({ slug: 'pinned-two', title: 'Reused by define' }), /pinned-two "Reused by define" saved/);
+  const fresh = h.position('pinned-two');
+  assert.ok(![old.id, cloned.id].includes(fresh.id), 'define creates a third role');
+  assert.deepEqual([fresh.title, fresh.kind, fresh.account_id, fresh.model, fresh.worker_model_pairs], ['Reused by define', 'standing', null, null, null]);
+  assert.deepEqual([h.tagsOf('position', fresh.id), h.ctxList('position', fresh.id)], [[], []]);
+  assert.equal(h.db.get<{ n: number }>("SELECT COUNT(*) n FROM positions WHERE slug='pinned-two' AND deleted_at IS NOT NULL")!.n, 2);
+  define({ slug: 'pinned-two', description: 'Updated in place' });
+  assert.equal(h.position('pinned-two').id, fresh.id, 'defining an active slug still updates that role');
+  assert.equal(h.position(cloned.id).description, h.position('web-coder').description, 'and leaves the deleted ones alone');
+  assert.throws(() => bossTool('position_delete', { slug: 'pinned-two', expected_position_id: cloned.id }), /role has been replaced/);
+  assert.equal(h.position('pinned-two').id, fresh.id);
+  bossTool('position_delete', { slug: 'pinned-two', expected_position_id: fresh.id });
+  assert.ok(h.position(fresh.id).deleted_at, 'delete targets the active role');
+  ok('define reuses a deleted slug as a fresh role, updates only the active role, and delete targets the active role');
 
   // ── delete ──
   const refusesDelete = (slug: string, pattern: RegExp) => assert.throws(() => bossTool('position_delete', { slug }), pattern);

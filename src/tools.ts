@@ -232,8 +232,9 @@ tool('position_clone', 'Create a role as a copy of another: same reporting line,
 });
 tool('position_delete', 'Remove a role while retaining historical records. Requires management rights. Supply the exact current occupants to retire an occupied worker pool. Agents with pending work or sessions that are not quiescent prevent removal.', {
   slug: z.string(),
+  expected_position_id: z.number().int().positive().optional().describe('Reject deletion if the slug now belongs to a different position ID.'),
   expected_occupants: z.array(z.string()).default([]).describe('Exact current occupant handles. Omit for a vacant role.'),
-}, (c, a) => c.h.deletePosition(c.staffId, a.slug, a.expected_occupants));
+}, (c, a) => c.h.deletePosition(c.staffId, a.slug, a.expected_occupants, a.expected_position_id));
 tool('staff_hire', 'Add a standing staff member (agent or human) and seat them in a position. Requires management rights. For temporary task workers use worker_spawn.', {
   handle: z.string(), name: z.string().optional(), kind: z.enum(['agent', 'human']), position: z.string().describe('Position slug'),
   persona: z.string().optional().describe('Individual character/working style, beyond the role prompt'),
