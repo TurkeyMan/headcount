@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 import type { CodexServer } from '../src/accounts.ts';
 
 const root = disposableHome('harness-session-import-');
 process.env.HARNESS_HOME = join(root, 'company');
+process.env.HARNESS_CODEX_BIN = fileURLToPath(new URL('./fixtures/local-codex-fork.cjs', import.meta.url));
 for (const key of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[key];
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
@@ -16,6 +20,7 @@ const { SessionImports, forkClaudeSession } = await import('../src/external-sess
 const { Host } = await import('../src/host.ts');
 const { nativeSessionProfile } = await import('../src/native-session-profile.ts');
 const { recordsFor } = await import('../src/records.ts');
+const { callTool } = await import('../src/tools.ts');
 
 const h = new Harness(new DB(new CompanyContext(process.env.HARNESS_HOME)));
 const other = new Harness(new DB(new CompanyContext(join(root, 'other-company'))));
@@ -48,18 +53,26 @@ try {
     account:'claude', source:'cancelled-import', model:model.claude, effort:null, profile:nativeSessionProfile(other.account('claude')), cwd:null });
   other.closeSession(Number(cancelled.session.slice(2)));
 
-  const source = { codex: randomUUID(), claude: randomUUID() }, fork = { codex:randomUUID(), claude:'' };
-  const projectPath = join(profile, 'projects', recordsFor(h.context).claudeProjectDir(cwd));
+  const source = { codex: randomUUID(), claude: randomUUID() }, switchSource = randomUUID();
+  const forks: Partial<Record<'claude' | 'codex', string>> = {};
+  const records = recordsFor(h.context);
+  const projectPath = join(profile, 'projects', records.claudeProjectDir(cwd));
   mkdirSync(projectPath, { recursive:true });
   const sourceFile = join(projectPath, source.claude + '.jsonl');
   const original = JSON.stringify({type:'user',uuid:randomUUID(),parentUuid:null,isSidechain:false,sessionId:source.claude,cwd,
     timestamp:new Date().toISOString(),message:{role:'user',content:'Preserved native history'}}) + '\n';
   writeFileSync(sourceFile,original);
+  writeFileSync(join(projectPath, switchSource + '.jsonl'), original.replaceAll(source.claude, switchSource));
+  const subdir = join(projectPath, source.claude, 'subagents');
+  mkdirSync(subdir, { recursive:true });
+  writeFileSync(join(subdir, 'agent-fixture.jsonl'), original.replace('Preserved native history', 'Preserved subagent history'));
   let requests = 0;
-  const imports = new SessionImports([other], async (_h, a) => {
+  const imports = new SessionImports([h, other], async (_h, a) => {
     requests++;
     return [
       { id: source[a.provider as 'codex' | 'claude'], title:'Found session', cwd, model:model[a.provider as 'codex' | 'claude'], effort:'high' },
+      ...(a.provider === 'codex' ? ['fork-fails', 'empty-history', 'slow-fork'].map(id => ({ id, cwd })) : [{ id: switchSource, cwd, model: model.claude }]),
+      { id: forks[a.provider as 'codex' | 'claude'], cwd },
       { id: 'service-owned', cwd: join(h.context.homesDir, 'S-9-sample') },
       { id: 'peer-owned', cwd: join(other.context.homesDir, 'S-5-sample') },
       { id: 'owned-elsewhere', cwd },
@@ -71,7 +84,39 @@ try {
   await assert.rejects(imports.import(h, agent.id, {}), /human manager/);
   assert.equal(requests, 0);
   const rows = await imports.list(h, manager.id, 'claude');
-  assert.deepEqual(rows.map(s=>[s.id,s.launch]), [[source.claude,'original'],['protected','unavailable'],['cancelled-import','original']]);
+  assert.deepEqual(rows.map(s=>[s.id,s.launch]), [[source.claude,'original'],[switchSource,'original'],['protected','unavailable'],['cancelled-import','original']]);
+
+  const codexPick = { position:'pool', name:'Failed import', handle:'failed-import', account:'codex', launch:'original', cwd,
+    profile: nativeSessionProfile(h.account('codex')), confirmed:true };
+  const assertNoWorker = () => {
+    assert.throws(() => h.staff('failed-import'), /No such staff member/);
+    assert.deepEqual(h.listSessions(), []);
+    assert.equal(existsSync(records.recordPath(1)), false);
+    assert.equal(existsSync(h.context.homesDir), false);
+  };
+  await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'fork-fails' }), /could not fork/i);
+  assertNoWorker();
+  await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'empty-history' }), /history could not be read/i);
+  assertNoWorker();
+
+  // A pending fork publishes nothing. Another company can't reserve the same source while it is in flight.
+  seedModelCatalog(other, 'codex', model.codex);
+  const inFlight = assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'slow-fork' }), /profile changed.*reimport/i);
+  try {
+    const until = Date.now() + 5_000;
+    while (!existsSync(join(defaultCodexHome, 'fork-started'))) {
+      assert.ok(Date.now() < until, 'fork did not start');
+      await delay(10);
+    }
+    assertNoWorker();
+    await assert.rejects(imports.import(other, peerOwner.id, { ...codexPick, id:'slow-fork',
+      profile: nativeSessionProfile(other.account('codex')) }), /already being imported/i);
+    process.env.CODEX_HOME = join(root, 'replacement-codex-profile');
+  } finally {
+    writeFileSync(join(defaultCodexHome, 'finish-fork'), '');
+    try { await inFlight; } finally { process.env.CODEX_HOME = defaultCodexHome; }
+  }
+  assertNoWorker();
 
   for (const provider of ['codex', 'claude'] as const) {
     const initialAccount = h.account(provider);
@@ -93,27 +138,45 @@ try {
     assert.deepEqual(h.additionalWorkdirs(manager.id,'worker',worker.id).configured,[cwd]);
     assert.equal(h.session(sid).model,model[provider]);
     assert.equal(h.session(sid).effort,'high');
-    assert.equal(h.session(sid).import_pending,1);
-    let prompts = 0, forks = 0, runtimeStarts = 0;
-    const host = new Host(h,{codexSandbox:'confined',log:()=>{},backends:{
-      forkClaude: async (env,id,dir)=>{
-        assert.equal(id,source.claude);assert.equal(dir,cwd);runtimeStarts++;forks++;
-        fork.claude=await forkClaudeSession(env,id,dir);
-        assert.notEqual(fork.claude,id);
-        return fork.claude;
+    const fork = h.session(sid).sdk_session_id!;
+    assert.ok(fork && fork !== source[provider]);
+    forks[provider] = fork;
+    assert.equal(h.session(sid).import_pending,0);
+    assert.equal(h.session(sid).turns,0);
+    assert.equal(h.session(sid).home_dir,null);
+    assert.match(callTool({ h, staffId: manager.id }, 'record_read', { session: result.session }), /Preserved native history/);
+    assert.deepEqual(h.db.all('SELECT id FROM sessions WHERE staff_id=?', worker.id).map(s => s.id), [sid]);
+    assert.ok(!(await imports.list(other, peerOwner.id, provider)).some(row => row.id === fork || row.id === source[provider]));
+    let prompts = 0, runtimeStarts = 0, activeSid = sid, native = fork;
+    let legacySource: string | undefined;
+    const host = new Host(h,{codexSandbox:'confined',debounceMs:0,log:()=>{},backends:{
+      forkClaude: async (env, source, dir) => {
+        assert.ok(legacySource, 'the first turn of an eager import must resume its fork');
+        assert.equal(source, legacySource);
+        assert.equal(dir, cwd);
+        native = await forkClaudeSession(env, source, dir);
+        return native;
       },
       query: (({options,prompt}:any)=>(async function*(){
+        runtimeStarts++;
         prompts++;
         assert.equal(options.cwd,cwd);
-        assert.equal(options.resume,fork.claude);
+        assert.equal(options.resume,native);
         assert.equal(options.effort,'high');
-        assert.ok(options.additionalDirectories.includes(h.session(sid).home_dir));
+        assert.ok(options.additionalDirectories.includes(h.session(activeSid).home_dir));
         assert.ok(options.mcpServers.harness);
         assert.match(options.systemPrompt.append,/Fixture role guidance/);
-        assert.ok((await options.sessionStore.load({sessionId:fork.claude})).length);
+        const entries = await options.sessionStore.load({sessionId:native});
+        assert.match(JSON.stringify(entries), /Preserved native history/);
+        assert.ok(entries.some((entry: { sessionId?: string }) => entry.sessionId === native));
+        if (!legacySource) {
+          const sub = await options.sessionStore.load({ sessionId:native, subpath:'subagents/agent-fixture' });
+          assert.match(JSON.stringify(sub), /Preserved subagent history/);
+          assert.equal(sub[0].sessionId, native);
+        }
         const input=(await prompt[Symbol.asyncIterator]().next()).value;
-        if(prompts===1) assert.match(input.message.content,/imported into Headcount.*rest_note/s);
-        yield {type:'system',subtype:'init',model:model.claude,session_id:fork.claude};
+        if(prompts===1 || legacySource) assert.match(input.message.content,/imported into Headcount.*rest_note/s);
+        yield {type:'system',subtype:'init',model:model.claude,session_id:native};
         yield {...input,isReplay:true};
         yield {type:'result',subtype:'success',is_error:false,result:'',user_message_uuids:[input.uuid]};
       })()) as any,
@@ -126,17 +189,24 @@ try {
             if(method==='thread/fork'||method==='thread/resume'){
               assert.equal(params.cwd,cwd);
               assert.match(params.developerInstructions,/Fixture role guidance/);
-              assert.equal(params.threadId,method==='thread/fork'?source.codex:fork.codex);
-              if(method==='thread/fork') forks++;
-              return {thread:{id:fork.codex},model:model.codex};
+              if (method === 'thread/fork') {
+                assert.ok(legacySource, 'the first turn of an eager import must resume its fork');
+                assert.equal(params.threadId,legacySource);
+                native = randomUUID();
+                const path = join(defaultCodexHome, 'sessions', `rollout-${native}.jsonl`);
+                writeFileSync(path, records.codexItems(sid, fork).map(payload => JSON.stringify({ type:'response_item', payload })).join('\n') + '\n');
+                return {thread:{id:native,path},model:model.codex};
+              }
+              assert.equal(params.threadId,native);
+              return {thread:{id:native},model:model.codex};
             }
             if(method==='turn/start'){
               prompts++;
               assert.equal(params.effort,'high');
-              assert.ok(params.sandboxPolicy.writableRoots.includes(h.session(sid).home_dir));
+              assert.ok(params.sandboxPolicy.writableRoots.includes(h.session(activeSid).home_dir));
               assert.ok(params.sandboxPolicy.writableRoots.includes(cwd));
-              if(prompts===1) assert.match(params.input[0].text,/imported into Headcount.*rest_note/s);
-              setImmediate(()=>srv.onNotify('turn/completed',{threadId:fork.codex,turn:{id:'turn',status:'completed'}}));
+              if(prompts===1 || legacySource) assert.match(params.input[0].text,/imported into Headcount.*rest_note/s);
+              setImmediate(()=>srv.onNotify('turn/completed',{threadId:native,turn:{id:'turn',status:'completed'}}));
               return {turn:{id:'turn'}};
             }
             return {};
@@ -148,30 +218,28 @@ try {
     changeProfile();
     await host.runTurn(sid);
     assert.equal(runtimeStarts, 0, 'an account profile change is refused before opening the replacement runtime');
-    assert.equal(forks, 0);
     assert.equal(h.session(sid).status, 'queued');
-    assert.equal(h.session(sid).sdk_session_id, null);
-    assert.match(h.staff(worker.id).start_error!, /profile changed.*reimport/i);
+    assert.equal(h.session(sid).sdk_session_id, fork);
+    assert.match(h.staff(worker.id).start_error!, /profile changed.*switch/i);
     restoreProfile();
     if (provider === 'codex') {
       process.env.CODEX_HOME = replacement;
       try {
         await host.runTurn(sid);
         assert.equal(runtimeStarts, 0, 'the default account still pins the resolved CODEX_HOME');
-        assert.match(h.staff(worker.id).start_error!, /profile changed.*reimport/i);
+        assert.match(h.staff(worker.id).start_error!, /profile changed.*switch/i);
       } finally {
         process.env.CODEX_HOME = defaultCodexHome;
       }
     }
     await host.runTurn(sid);
     assert.equal(h.session(sid).error,null);
-    assert.equal(h.session(sid).sdk_session_id,fork[provider]);
+    assert.equal(h.session(sid).sdk_session_id,fork);
     assert.equal(h.session(sid).import_pending,0);
     assert.equal(h.queuePrompt(worker.id,'Second turn'),sid);
     await host.runTurn(sid);
     assert.equal(h.session(sid).error,null);
     assert.equal(prompts,2);
-    assert.equal(forks,1);
     assert.ok(h.session(sid).home_dir!.startsWith(h.context.homesDir));
     for(const file of ['AGENTS.md','package.json']) assert.equal(existsSync(join(cwd,file)),false);
     h.saveAdditionalWorkdirs(manager.id,'worker',worker.id,[],1);
@@ -179,10 +247,143 @@ try {
     await host.runTurn(sid);
     assert.equal(prompts,2);
     assert.match(h.staff(worker.id).start_error!,/personal grant was removed/);
+    h.closeSession(sid);
+
+    // A worker imported before eager capture was deployed can still fork when its account is released.
+    host['usageDue'] = Infinity;
+    host['clockDue'] = Infinity;
+    legacySource = randomUUID();
+    if (provider === 'claude')
+      writeFileSync(join(projectPath, legacySource + '.jsonl'), original.replaceAll(source.claude, legacySource));
+    const pending = h.importWorker({ by:manager.id, position:'pool', name:'Pending import', handle:`pending-${provider}`,
+      account:provider, model:model[provider], effort:'high', source:legacySource, profile:originalRow.profile, cwd });
+    activeSid = Number(pending.session.slice(2));
+    try {
+      h.pauseAccount(initialAccount.id, '2099-01-01T00:00:00Z', 'limit');
+      host.tick();
+      assert.equal(h.session(activeSid).status, 'queued');
+      assert.equal(h.session(activeSid).import_pending, 1);
+      assert.equal(h.session(activeSid).sdk_session_id, null);
+      assert.equal(existsSync(records.recordPath(activeSid)), false);
+      h.pauseAccount(initialAccount.id, null);
+      host.tick();
+      const until = Date.now() + 5_000;
+      while (h.session(activeSid).turns === 0) {
+        assert.ok(Date.now() < until, 'the existing queued import did not finish after its hold cleared');
+        await delay(10);
+      }
+      assert.equal(h.session(activeSid).error, null);
+      assert.equal(h.session(activeSid).import_pending, 0);
+      assert.equal(h.session(activeSid).sdk_session_id, native);
+      assert.equal(prompts, 3);
+      assert.match(callTool({ h, staffId:manager.id }, 'record_read', { session:pending.session }), /Preserved native history/);
+    } finally {
+      await host.stop();
+    }
+  }
+  const claude = h.account('claude'), reset = '2099-01-01T00:00:00Z';
+  h.pauseAccount(claude.id, reset, 'limit');
+  const swapped = await imports.import(h, manager.id, { ...codexPick, account:'claude', id:switchSource,
+    name:'Switch before first turn', handle:'switch-first', profile: nativeSessionProfile(claude) });
+  const sid = Number(swapped.session.slice(2));
+  const sourceFork = h.session(sid).sdk_session_id!;
+  const previous = records.history(sid, sourceFork);
+  forks.claude = sourceFork;
+  assert.match(callTool({ h, staffId: manager.id }, 'record_read', { session: swapped.session }), /Preserved native history/);
+  assert.equal(h.session(sid).turns, 0);
+  const injected: unknown[] = [];
+  const host = new Host(h, { debounceMs:0, codexSandbox:'confined', log:()=>{}, backends:{
+    query: (() => { throw new Error('The held Claude account must never start'); }) as any,
+    codex: () => {
+      let exit!: () => void;
+      const srv = { stderr:'', async init(){}, onNotify:(_method:string,_params:object)=>{},
+        exited:new Promise<void>(resolve=>{exit=resolve}), kill(){exit();},
+        async request(method:string, params:any) {
+          if (method === 'thread/start') return { thread:{ id:'switched-thread' }, model:model.codex };
+          if (method === 'thread/inject_items') injected.push(...params.items);
+          if (method === 'turn/start') {
+            assert.match(params.input[0].text, /moved from.*imported into Headcount.*rest_note/s);
+            setImmediate(()=>srv.onNotify('turn/completed',{threadId:'switched-thread',turn:{id:'turn',status:'completed'}}));
+            return {turn:{id:'turn'}};
+          }
+          return {};
+        }};
+      return srv as unknown as CodexServer;
+    },
+  } });
+  host['usageDue'] = Infinity;
+  host['clockDue'] = Infinity;
+  try {
+    host.tick();
+    assert.equal(h.session(sid).status, 'queued', 'the source hold prevents dispatch');
+    h.db.run('UPDATE sessions SET token=? WHERE id=?', 'token-from-interrupted-start', sid);
+    h.defineAccount({ name:'claude', kind:'config_dir', value:join(root, 'changed-claude-profile') });
+    await host.runTurn(sid);
+    assert.equal(h.session(sid).status, 'queued', 'a retry must refuse the changed profile before claiming the turn');
+    assert.equal(h.session(sid).sdk_session_id, sourceFork);
+    assert.match(h.staff('switch-first').start_error!, /profile changed.*switch/i);
+    assert.match(callTool({ h, staffId:manager.id }, 'session_switch',
+      { session:swapped.session, account:'codex', model:model.codex }), /switches to/);
+    host.tick();
+    const until = Date.now() + 5_000;
+    while (h.session(sid).turns === 0) {
+      assert.ok(Date.now() < until, 'the first turn did not finish on the switch target');
+      await delay(10);
+    }
+    assert.equal(h.session(sid).error, null);
+    assert.equal(h.session(sid).runtime, 'codex');
+    assert.equal(h.session(sid).account_id, h.account('codex').id);
+    assert.equal(h.session(sid).sdk_session_id, 'switched-thread');
+    assert.deepEqual(injected, records.toCodexItems(previous));
+    assert.deepEqual(h.db.all('SELECT id FROM sessions WHERE staff_id=?', h.staff('switch-first').id).map(s => s.id), [sid]);
+    assert.ok(!(await imports.list(other, peerOwner.id, 'claude')).some(row => row.id === switchSource || row.id === sourceFork));
+  } finally {
     await host.stop();
   }
   assert.equal(readFileSync(sourceFile,'utf8'),original);
-  console.log('PASS account-scoped listing and filtering, human authorization, native fork and resume, orientation, cwd grant and revocation');
+
+  for (const phase of ['before-commit', 'after-commit'] as const) {
+    const context = new CompanyContext(join(root, phase));
+    const publication = new Harness(new DB(context));
+    const marker = join(context.recordsDir, '.imports', 'S-1');
+    const path = recordsFor(context).recordPath(1);
+    try {
+      const owner = publication.hire({ handle:'owner', kind:'human' });
+      publication.definePosition({ slug:'pool', title:'Pool', kind:'worker' });
+      publication.defineAccount({ name:'codex', provider:'codex' });
+      writeFileSync(join(context.home, 'rollout.jsonl'), JSON.stringify({ type:'response_item',
+        payload:{ type:'message', role:'user', content:[{ type:'input_text', text:'Interrupted import history' }] } }) + '\n');
+      const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning',
+        fileURLToPath(new URL('./fixtures/import-record-crash.ts', import.meta.url)), phase], {
+        env:{ ...process.env, HARNESS_HOME:context.home }, encoding:'utf8', timeout:15_000,
+      });
+      assert.equal(child.status, 61, child.stderr);
+      assert.ok(existsSync(marker));
+      assert.ok(existsSync(path));
+      if (phase === 'before-commit') {
+        assert.throws(() => publication.staff('interrupted'), /No such staff member/);
+        assert.deepEqual(publication.listSessions(), []);
+        // Retry against a connection that was already open when the other process exited.
+        const picker = new SessionImports([], async () => [{ id:'interrupted-source', cwd, model:model.codex }]);
+        const [row] = await picker.list(publication, owner.id, 'codex');
+        const retry = await picker.import(publication, owner.id, { ...row, position:'pool', name:'Retried worker',
+          handle:'retried', account:'codex', confirmed:true });
+        assert.equal(retry.session, 'S-1');
+        const history = callTool({ h:publication, staffId:owner.id }, 'record_read', { session:retry.session });
+        assert.match(history, /Preserved native history/);
+        assert.doesNotMatch(history, /Interrupted import history/);
+      } else {
+        // A restart sees the committed session and clears the marker while preserving its record.
+        const reopened = new Harness(new DB(context));
+        try {
+          assert.equal(reopened.session(1).sdk_session_id, 'interrupted-fork');
+          assert.match(callTool({ h:reopened, staffId:owner.id }, 'record_read', { session:'S-1' }), /Interrupted import history/);
+        } finally { reopened.db.raw.close(); }
+      }
+      assert.equal(existsSync(marker), false);
+    } finally { publication.db.raw.close(); }
+  }
+  console.log('PASS eager native forks, process-exit recovery, profile guards on retry, deferred imports and in-place switching');
 } finally {
   h.db.raw.close();
   other.db.raw.close();

@@ -11,6 +11,7 @@ import { HarnessError, type Account, type Harness } from './harness.ts';
 import { isRunnable, PROVIDER_LABEL } from './providers.ts';
 import { IMPORT_PROFILE_CHANGED, nativeSessionProfile } from './native-session-profile.ts';
 import { agyBucket, agyModelBucket } from './agy-accounts.ts';
+import { workerEnv } from './home-bootstrap.ts';
 import { canonicalIfAvailable, containsPath } from './worker-workdirs.ts';
 
 const profileHelper = fileURLToPath(new URL('./claude-session-profile.ts', import.meta.url));
@@ -88,6 +89,8 @@ export class SessionImports {
   private readonly listNative: NativeSessionList;
   private readonly checkout: string;
 
+  private readonly importing = new Set<string>();
+
   private requireHuman(h: Harness, by: number) {
     if (!h.canManageAdditionalWorkdirs(by)) throw new HarnessError('Only a human manager can import external sessions.');
   }
@@ -115,7 +118,8 @@ export class SessionImports {
     for (const company of companies) {
       const ids = company.db.all<{ id: string }>(`SELECT sdk_session_id AS id FROM sessions WHERE (runtime=? OR runtime IS NULL) AND sdk_session_id IS NOT NULL
         UNION SELECT import_source FROM sessions WHERE import_provider=? AND import_source IS NOT NULL
-          AND (import_pending=0 OR status<>'done')`, account.provider, account.provider);
+          AND (import_pending=0 OR status<>'done')
+        UNION SELECT import_fork FROM sessions WHERE import_provider=? AND import_fork IS NOT NULL`, account.provider, account.provider, account.provider);
       for (const { id } of ids) owned.add(id);
     }
     const rows: ExternalSession[] = [];
@@ -148,11 +152,50 @@ export class SessionImports {
     if (!input.success) throw new HarnessError('Choose a session, confirm its working folder and enter a worker name.');
     const p = input.data;
     if (nativeSessionProfile(h.account(p.account)) !== p.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
-    const { rows } = await this.select(h, by, p.account);
+    const { account, rows } = await this.select(h, by, p.account);
     const row = rows.find(r => r.id === p.id);
     if (!row || row.cwd !== p.cwd || row.launch !== p.launch) throw new HarnessError('The source session or working folder changed. Reload the list before importing.');
     if (row.profile !== p.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
-    return h.importWorker({ by, position: p.position, name: p.name, handle: p.handle, account: p.account,
-      model: row.model, effort: row.effort, source: p.id, profile: row.profile, cwd: row.launch === 'original' ? row.cwd : null });
+    const cwd = row.launch === 'original' ? row.cwd : null;
+    const key = `${account.provider}/${p.id}`;
+    // A Serve schedules all its companies. Reserve the source across them while the local fork is in flight.
+    if (this.importing.has(key)) throw new HarnessError('This session is already being imported.');
+    this.importing.add(key);
+    try {
+      // Gemini replay needs the Host's ACP turn path until the runtime can capture it during a local fork.
+      const fork = account.provider === 'gemini' ? undefined : await this.fork(h, account, row, cwd);
+      return h.importWorker({ by, position: p.position, name: p.name, handle: p.handle, account: p.account,
+        model: row.model, effort: row.effort, source: p.id, profile: row.profile, cwd, fork });
+    } finally {
+      this.importing.delete(key);
+    }
+  }
+
+  private async fork(h: Harness, account: Account, row: ExternalSession, cwd: string | null) {
+    const env = workerEnv(envFor(h, account), h.context.homesDir);
+    try {
+      if (account.provider === 'claude') {
+        const id = await forkClaudeSession(env, row.id, cwd!);
+        return { id, profileDir: env.CLAUDE_CONFIG_DIR };
+      }
+
+      const srv = new CodexServer({ env });
+      try {
+        await srv.init();
+        const result = await srv.request<{ thread: { id: string; path?: string | null }; model?: string;
+          reasoningEffort?: string | null }>('thread/fork', {
+          threadId: row.id, cwd: cwd ?? tmpdir(), model: row.model ?? undefined,
+          approvalPolicy: 'never', sandbox: 'read-only', excludeTurns: true,
+        }, 15_000);
+        const id = nativeId.parse(result.thread.id);
+        if (id === row.id) throw new Error('Codex did not create a distinct fork.');
+        // Also handles clients that omit the path in the fork response. The first turn resumes with the real launch cwd.
+        const path = result.thread.path ?? undefined;
+        const effort = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']).safeParse(result.reasoningEffort).data;
+        return { id, path, profileDir: env.CODEX_HOME, model: boundedString(result.model, 160) || undefined, effort };
+      } finally { srv.kill(); }
+    } catch {
+      throw new HarnessError(`Could not fork the selected ${PROVIDER_LABEL[account.provider]} session locally. Check the runtime installation and source session.`);
+    }
   }
 }

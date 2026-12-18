@@ -363,7 +363,7 @@ export class SecondaryPilot {
         // Pinned here rather than chosen: role selection would refuse or substitute an unprobed account.
         const pos = h.seatsOf(worker.id)[0];
         if (pos && h.positionWorkdirs(pos.id).length) deny(`@${p.worker}'s role grants extra work directories`);
-        id = h.db.insert(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,prompt_wake,ticket_id,role_workdir_ids,account_id,runtime,model,created_at,updated_at)
+        id = h.db.insertSession(`INSERT INTO sessions (staff_id,position_id,status,prompt,prompt_convs,prompt_wake,ticket_id,role_workdir_ids,account_id,runtime,model,created_at,updated_at)
           VALUES (?,?,'queued',?,'[]',?,?,'[]',?,?,?,?,?)`, worker.id, pos?.id ?? null, text, JSON.stringify(['start', 'other']), p.ticket,
           account.id, account.provider, p.model, now(), now());
         h.setSwitchState(id, { explicit: true });

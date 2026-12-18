@@ -762,6 +762,7 @@ export class Host {
     const nid = s.sdk_session_id;
     if (!nid || s.runtime === 'gemini') return;   // Gemini turns are written to the record as they run: there is no native copy to import
     try {
+      this.h.validateImportProfile(s, s.account_id ? this.h.account(s.account_id) : null);
       const { file } = this.records.captureSession(s.launch_cwd ? { ...s, home_dir: s.launch_cwd } : s, this.profileDir(s), this.codexPaths.get(nid));
       if (file) this.codexPaths.set(nid, file);
     } catch (e) { this.opts.log(`[S-${s.id}] could not update its record: ${(e as Error).message}`); }
@@ -1119,7 +1120,8 @@ export class Host {
         }
         try {
           h.importedSessionCwd(s);
-          if (s.import_pending) h.validateImportProfile(s, s.account_id ? h.account(s.account_id) : null);
+          if (s.import_pending) h.validateImportProfile(s, this.accountOf(s));
+          else if (s.import_fork) h.validateImportProfile(s, this.dispatchAccount(s));
         } catch (error) { refusal = (error as Error).message; return; }
         const claimed = this.claimTurn(s, me, tag);
         // A session that starts settles any earlier start failure: this one never passes through queuePrompt again.
