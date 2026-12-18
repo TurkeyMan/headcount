@@ -217,7 +217,7 @@ async function main() {
       // T-219: Headcount (this database) plus any registered company databases, each verified against its own company record.
       const companies = cmd === 'daemon' ? undefined : (await import('./web-companies.ts')).openStartupWebCompanies(
         h, h.staff(me()).handle, companyConfig, startupConfig);
-      const githubForge = cmd === 'serve' ? (await import('./github-forge.ts')).openGithubForge(h, startupConfig!) : undefined;
+      const githubForge = cmd === 'serve' ? (await import('./github-forge.ts')).openGithubForge(h, startupConfig!, process.env, console.error, authDb) : undefined;
       let prStatuses: import('./pr-status.ts').PrStatusCache | undefined;
       let host: import('./host.ts').Host | undefined;
       let companyHosts: import('./serve-companies.ts').ServeCompanies | undefined;

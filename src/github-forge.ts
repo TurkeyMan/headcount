@@ -1,14 +1,16 @@
-import { createHash, createPrivateKey, randomBytes, sign, type KeyObject } from 'node:crypto';
+import { createHash, createPrivateKey, randomBytes, randomUUID, sign, type KeyObject } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import { GITHUB_API, type RepositoryInput } from './forge-config.ts';
+import { clearForgeConnection, GITHUB_API, GITHUB_PAT, setVerifiedGithubToken, type RepositoryInput } from './forge-config.ts';
 import { ForgeTransportError } from './forge-host.ts';
 import type { ForgeBrowser, ForgeConnectStatus, ForgeService } from './forge-service.ts';
 import type { CheckObservation } from './forge-ci.ts';
 import type { PullResponse } from './forge-merge.ts';
-import type { Harness } from './harness.ts';
+import { HarnessError, type Harness } from './harness.ts';
 import type { StartupConfig } from './startup-config.ts';
+import { GITHUB_TOKEN, GithubTokenStore } from './github-token-store.ts';
+import { serveAuthPath } from './serve-auth.ts';
 
 export const GITHUB_CALLBACK = '/api/forge/github/callback';
 const WEB = 'https://github.com';
@@ -37,6 +39,12 @@ type Config = z.infer<typeof configSchema>;
 type Attempt = { state: string; browser: ForgeBrowser; verifier: string; installationId?: string; expires: number;
   result: ForgeConnectStatus; repositories?: RepositoryInput[] };
 type Binding = { installationId: string; repositories: RepositoryInput[] };
+type TokenAccount = { id: number; installation_id: string; credential_ref: string | null; owner_id: string; label: string | null };
+const accountInput = z.strictObject({ account_id: z.number().int().positive(), expected_generation: z.number().int().positive() });
+const tokenInput = accountInput.partial().extend({
+  token: z.string().trim().max(512).regex(GITHUB_TOKEN),
+  label: z.string().trim().max(80).regex(/^[^\x00-\x1f\x7f]*$/).optional(),
+}).refine(input => (input.account_id === undefined) === (input.expected_generation === undefined));
 
 async function responseJson(response: Response): Promise<any> {
   const reader = response.body?.getReader();
@@ -65,32 +73,40 @@ function resultStatus(response: Response, now: number) {
 
 export class GithubForge implements ForgeService {
   private readonly h: Harness;
-  private readonly config: Config;
-  private readonly key: KeyObject;
+  private readonly app?: { config: Config; key: KeyObject };
   private readonly fetch: typeof fetch;
   private readonly clock: () => number;
+  private readonly tokenStore?: GithubTokenStore;
   private readonly attempts = new Map<string, Attempt>();
   private readonly states = new Map<string, Attempt>();
   private readonly tokens = new Map<string, { token: string; expires: number }>();
 
-  constructor(h: Harness, config: Config, request = fetch, clock = Date.now) {
+  constructor(h: Harness, config?: Config, request = fetch, clock = Date.now, tokenStore?: GithubTokenStore) {
     this.h = h;
-    this.config = configSchema.parse(config);
-    this.key = createPrivateKey(this.config.privateKey);
-    if (this.key.asymmetricKeyType !== 'rsa') throw new Error('GitHub App signing requires an RSA key');
+    this.tokenStore = tokenStore;
+    if (config) {
+      const parsed = configSchema.parse(config);
+      const key = createPrivateKey(parsed.privateKey);
+      if (key.asymmetricKeyType !== 'rsa') throw new Error('GitHub App signing requires an RSA key');
+      this.app = { config: parsed, key };
+    }
     this.fetch = request;
     this.clock = clock;
   }
+
+  get oauthAvailable() { return !!this.app; }
+  get tokenAvailable() { return !!this.tokenStore; }
 
   private own(company: string) {
     if (company !== this.h.context.id) throw new Error('GitHub company mismatch');
   }
 
   private appJwt() {
+    if (!this.app) throw new ForgeTransportError(403);
     const iat = Math.floor(this.clock() / 1000) - 30;
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
-    const payload = encode({ alg: 'RS256', typ: 'JWT' }) + '.' + encode({ iat, exp: iat + 540, iss: this.config.appId });
-    return payload + '.' + sign('RSA-SHA256', Buffer.from(payload), this.key).toString('base64url');
+    const payload = encode({ alg: 'RS256', typ: 'JWT' }) + '.' + encode({ iat, exp: iat + 540, iss: this.app.config.appId });
+    return payload + '.' + sign('RSA-SHA256', Buffer.from(payload), this.app.key).toString('base64url');
   }
 
   private api(path: string, token: string, options: RequestInit = {}) {
@@ -109,9 +125,108 @@ export class GithubForge implements ForgeService {
     return responseJson(response);
   }
 
+  private tokenAccount(input: z.infer<typeof accountInput>): TokenAccount {
+    const account = this.h.db.get<TokenAccount>(
+      'SELECT id,installation_id,credential_ref,owner_id,label FROM forge_accounts WHERE provider=? AND id=? AND generation=?',
+      GITHUB_PAT, input.account_id, input.expected_generation);
+    if (!account) throw new HarnessError('The GitHub token account changed. Reload and try again.');
+    return account;
+  }
+
+  private async tokenInventory(token: string) {
+    try {
+      const signal = AbortSignal.timeout(20_000);
+      const user = await this.body('/user', token, { signal });
+      const id = checked(idOf(user.id), ID), login = checked(user.login, /^[A-Za-z0-9-]{1,39}$/);
+      const repositories = new Map<string, RepositoryInput>();
+      for (let page = 1; page <= 100; page++) {
+        const response = await this.api('/user/repos?visibility=all&sort=full_name&per_page=100&page=' + page, token, { signal });
+        if (!response.ok) {
+          await response.body?.cancel();
+          const { status, retryAt } = resultStatus(response, this.clock());
+          throw new ForgeTransportError(status, retryAt);
+        }
+        const data = await responseJson(response);
+        if (!Array.isArray(data) || data.length > 100) throw new Error('Invalid GitHub repository inventory');
+        for (const repo of data) {
+          const repoId = checked(idOf(repo.id), ID), name = checked(repo.full_name, REPO), base = checked(repo.default_branch, REF);
+          if (name.includes(token) || base.includes(token)) throw new Error('Invalid GitHub repository inventory');
+          repositories.set(repoId, { id: repoId, name, base });
+        }
+        if (!/(?:^|,)\s*<[^>]+>;\s*rel="next"/.test(response.headers.get('link') ?? ''))
+          return { id, login, repositories: [...repositories.values()] };
+      }
+      throw new Error('Too many GitHub repository pages');
+    } catch (error) {
+      if (error instanceof ForgeTransportError) {
+        if (error.retryAt !== undefined) throw new HarnessError('GitHub rate limited this request. Try again later.');
+        if (error.status === 401 || error.status === 403 || error.status === 404)
+          throw new HarnessError('GitHub rejected the token or its repository access. Check its expiration and permissions.');
+      }
+      throw new HarnessError('Serve could not verify the GitHub user and repositories. Try again.');
+    }
+  }
+
+  async connectToken(company: string, by: number, body: unknown, authorized: () => boolean) {
+    this.own(company);
+    const store = this.tokenStore;
+    if (!store) throw new HarnessError('GitHub token sign-in is unavailable.');
+    const parsed = tokenInput.safeParse(body);
+    if (!parsed.success) throw new HarnessError('Enter a GitHub personal access token and an optional account label.');
+    const { token, label, account_id, expected_generation } = parsed.data;
+    if (label && (label.includes(token) || /github_pat_|ghp_/i.test(label)))
+      throw new HarnessError('The account label must not contain a token.');
+    const account = account_id === undefined ? undefined : this.tokenAccount({ account_id, expected_generation: expected_generation! });
+    const identity = await this.tokenInventory(token);
+    if (!authorized()) throw new HarnessError('The browser authorization changed. Reload and try again.');
+    const ref = 'github-pat:' + randomUUID();
+    let saved: ReturnType<typeof setVerifiedGithubToken>;
+    try {
+      saved = this.h.db.tx(() => {
+        const connection = setVerifiedGithubToken(this.h, by, {
+          account_id, expected_generation, installation_id: account?.installation_id ?? randomUUID(),
+          credential_ref: ref, repositories: identity.repositories,
+        }, { ...identity, label: label || null });
+        // Publish the new credential before commit, under the lock used by startup reconciliation.
+        store.write(company, ref, token);
+        return connection;
+      });
+    } catch (error) {
+      try { store.remove(company, ref); } catch { /* startup reconciliation retries cleanup */ }
+      throw error;
+    }
+    // A rolled-back replacement must still have its previous credential.
+    if (account?.credential_ref) store.remove(company, account.credential_ref);
+    return saved;
+  }
+
+  async refreshToken(company: string, by: number, body: unknown, authorized: () => boolean) {
+    this.own(company);
+    const parsed = accountInput.safeParse(body);
+    if (!parsed.success) throw new HarnessError('Choose a current GitHub token account.');
+    const account = this.tokenAccount(parsed.data), ref = account.credential_ref;
+    const token = ref && this.tokenStore?.read(company, ref);
+    if (!token) throw new HarnessError('Reconnect this account to refresh its repositories.');
+    const identity = await this.tokenInventory(token);
+    if (!authorized()) throw new HarnessError('The browser authorization changed. Reload and try again.');
+    return setVerifiedGithubToken(this.h, by, {
+      ...parsed.data, installation_id: account.installation_id, credential_ref: ref, repositories: identity.repositories,
+    }, { ...identity, label: account.label });
+  }
+
+  disconnectToken(company: string, by: number, body: unknown) {
+    this.own(company);
+    const parsed = accountInput.safeParse(body), store = this.tokenStore;
+    if (!parsed.success || !store) throw new HarnessError('Choose a current GitHub token account.');
+    const account = this.tokenAccount(parsed.data);
+    const saved = clearForgeConnection(this.h, by, account.id, parsed.data.expected_generation, true);
+    if (account.credential_ref) store.remove(company, account.credential_ref);
+    return saved;
+  }
+
   async beginConnect({ company, installationId, browser }: Parameters<ForgeService['beginConnect']>[0]) {
     this.own(company);
-    if (!browser || (installationId !== undefined && !ID.test(installationId))) throw new Error('Invalid GitHub connection request');
+    if (!this.app || !browser || (installationId !== undefined && !ID.test(installationId))) throw new Error('Invalid GitHub connection request');
     const now = this.clock();
     for (const [id, row] of this.attempts) if (row.expires <= now) {
       this.attempts.delete(id);
@@ -123,12 +238,14 @@ export class GithubForge implements ForgeService {
     this.attempts.set(attempt, row);
     this.states.set(state, row);
     const url = new URL('/login/oauth/authorize', WEB);
-    url.search = new URLSearchParams({ client_id: this.config.clientId, redirect_uri: browser.callback, state,
+    url.search = new URLSearchParams({ client_id: this.app.config.clientId, redirect_uri: browser.callback, state,
       code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256' }).toString();
     return { attempt, url: url.href };
   }
 
   async callback(url: URL, browser: ForgeBrowser, stillAuthorized: () => boolean) {
+    const config = this.app?.config;
+    if (!config) return false;
     const states = url.searchParams.getAll('state');
     const row = states.length === 1 && STATE.test(states[0]) ? this.states.get(states[0]) : undefined;
     if (!row || row.expires <= this.clock() || row.browser.session !== browser.session ||
@@ -140,24 +257,24 @@ export class GithubForge implements ForgeService {
       const signal = AbortSignal.timeout(20_000);
       const response = await this.fetch(WEB + '/login/oauth/access_token', {
         method: 'POST', redirect: 'error', signal, headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ client_id: this.config.clientId, client_secret: this.config.clientSecret,
+        body: new URLSearchParams({ client_id: config.clientId, client_secret: config.clientSecret,
           code: code[0], redirect_uri: browser.callback, code_verifier: row.verifier }),
       });
       if (!response.ok) { await response.body?.cancel(); throw new Error('OAuth authorization refused'); }
       const authorization = checked((await responseJson(response)).access_token, TOKEN);
       const actor = await this.body('/user', authorization, { signal });
-      if (!this.config.githubAdminIds.includes(idOf(actor.id))) throw new Error('GitHub administrator not allowed');
+      if (!config.githubAdminIds.includes(idOf(actor.id))) throw new Error('GitHub administrator not allowed');
       const installations = await this.body('/user/installations?per_page=100', authorization, { signal });
       if (!Array.isArray(installations.installations) || installations.total_count > 100 ||
           installations.installations.length !== installations.total_count) throw new Error('Invalid installation inventory');
-      const choices = installations.installations.filter((item: any) => this.config.githubOwnerIds.includes(idOf(item.account?.id)) &&
-        idOf(item.app_id) === this.config.appId && !item.suspended_at &&
+      const choices = installations.installations.filter((item: any) => config.githubOwnerIds.includes(idOf(item.account?.id)) &&
+        idOf(item.app_id) === config.appId && !item.suspended_at &&
         (row.installationId === undefined || idOf(item.id) === row.installationId));
       if (choices.length !== 1) throw new Error('One allowed GitHub installation is required');
       const installationId = checked(idOf(choices[0].id), ID);
       const installation = await this.body('/app/installations/' + installationId, this.appJwt(), { signal });
       const ownerId = idOf(installation.account?.id);
-      if (idOf(installation.id) !== installationId || idOf(installation.app_id) !== this.config.appId ||
+      if (idOf(installation.id) !== installationId || idOf(installation.app_id) !== config.appId ||
           installation.suspended_at || ownerId !== idOf(choices[0].account?.id) ||
           installation.repository_selection !== 'selected' || !this.readOnly(installation.permissions))
         throw new Error('The GitHub installation is outside the required read-only scope');
@@ -169,7 +286,7 @@ export class GithubForge implements ForgeService {
         id: checked(idOf(repo.id), ID), name: checked(repo.full_name, REPO), base: checked(repo.default_branch, REF),
       }));
       if (row.expires <= this.clock() || !stillAuthorized()) throw new Error('The browser connection expired');
-      const installationRef = `github-app:${this.config.appId}:${random()}`;
+      const installationRef = `github-app:${config.appId}:${random()}`;
       row.repositories = repositories;
       row.result = { state: 'verified', installationId, ownerId, installationRef };
       return true;
@@ -197,13 +314,14 @@ export class GithubForge implements ForgeService {
     return this.binding(installationRef).repositories;
   }
 
-  private binding(installationRef: string, generation?: number): Binding {
-    if (!installationRef.startsWith(`github-app:${this.config.appId}:`)) throw new ForgeTransportError(403);
-    const row = this.h.db.get<{ id: number; owner_id: string; installation_id: string; generation: number }>(
-      "SELECT id,owner_id,installation_id,generation FROM forge_accounts WHERE credential_ref=? AND state<>'disconnected'", installationRef);
-    if (!row || !this.config.githubOwnerIds.includes(row.owner_id) || (generation !== undefined && row.generation !== generation))
+  private binding(installationRef: string, generation?: number): Binding & { provider: string } {
+    const row = this.h.db.get<{ id: number; owner_id: string; installation_id: string; generation: number; provider: string }>(
+      "SELECT id,owner_id,installation_id,generation,provider FROM forge_accounts WHERE credential_ref=? AND state<>'disconnected'", installationRef);
+    if (!row?.owner_id || (generation !== undefined && row.generation !== generation))
       throw new ForgeTransportError(403);
-    return { installationId: row.installation_id, repositories: this.h.db.all(
+    if (row.provider !== GITHUB_PAT && (!this.app || !installationRef.startsWith(`github-app:${this.app.config.appId}:`) ||
+        !this.app.config.githubOwnerIds.includes(row.owner_id))) throw new ForgeTransportError(403);
+    return { installationId: row.installation_id, provider: row.provider, repositories: this.h.db.all(
       'SELECT repo_id AS id,name,base FROM forge_account_repositories WHERE account_id=?', row.id) };
   }
 
@@ -230,7 +348,10 @@ export class GithubForge implements ForgeService {
     const id = checked(p.repositoryId, ID), binding = this.binding(p.installationRef, p.generation);
     if (!binding.repositories.some(repo => repo.id === id)) throw new ForgeTransportError(403);
     const signal = AbortSignal.timeout(7500);
-    const token = await this.installationToken(binding.installationId, id, signal);
+    const token = binding.provider === GITHUB_PAT
+      ? this.tokenStore?.read(p.company, p.installationRef)
+      : await this.installationToken(binding.installationId, id, signal);
+    if (!token) throw new ForgeTransportError(403);
     const repo = await this.body('/repositories/' + id, token, { signal });
     if (idOf(repo.id) !== id || /\/\.{1,2}$/.test(repo.full_name)) throw new ForgeTransportError(403);
     const name = checked(repo.full_name, REPO);
@@ -270,15 +391,28 @@ export class GithubForge implements ForgeService {
   }
 }
 
-export function openGithubForge(h: Harness, startup: StartupConfig, env = process.env, log = console.error): GithubForge | undefined {
+export function openGithubForge(h: Harness, startup: StartupConfig, env = process.env, log = console.error, authDb?: string): GithubForge {
   const path = env.HARNESS_FORGE_CONFIG ?? startup.value.forgeConfigPath;
-  if (path === undefined) return;
+  const tokenPath = env.HARNESS_FORGE_TOKEN_STORE ?? startup.value.forgeTokenStorePath;
+  const store = new GithubTokenStore(tokenPath === undefined
+    ? join(dirname(serveAuthPath(h.context.home, authDb ?? env.HARNESS_AUTH_DB)), 'github-credentials')
+    : typeof tokenPath === 'string' ? tokenPath : '');
   try {
+    h.db.tx(() => {
+      const rows = h.db.all<{ credential_ref: string }>(
+        'SELECT credential_ref FROM forge_accounts WHERE provider=? AND credential_ref IS NOT NULL', GITHUB_PAT);
+      store.reconcile(h.context.id, new Set(rows.map(row => row.credential_ref)));
+    });
+  } catch {
+    log('[forge] Could not reconcile GitHub token files. Check the credential store and its permissions.');
+  }
+  if (path !== undefined) try {
     if (typeof path !== 'string' || !isAbsolute(path)) throw new Error('Expected an absolute path');
     const stat = statSync(path);
     if (!stat.isFile() || stat.size > 32_768 || process.platform !== 'win32' && (stat.mode & 0o077) !== 0) throw new Error('Invalid forge configuration file');
-    return new GithubForge(h, JSON.parse(readFileSync(path, 'utf8')));
+    return new GithubForge(h, JSON.parse(readFileSync(path, 'utf8')), fetch, Date.now, store);
   } catch {
     log('[forge] GitHub App configuration is unavailable. Check the operator configuration file and its permissions.');
   }
+  return new GithubForge(h, undefined, fetch, Date.now, store);
 }

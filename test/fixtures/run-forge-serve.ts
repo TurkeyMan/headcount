@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -20,7 +20,8 @@ async function close(server: Server) {
 }
 
 export async function runForgeServe<T>(fixture: Awaited<ReturnType<typeof inServeForgeFixture>>, configured: boolean,
-  run: (serve: { origin: string; until(label: string, ready: () => boolean | Promise<boolean>): Promise<void>; heartbeat(): string | undefined }) => Promise<T>) {
+  run: (serve: { origin: string; until(label: string, ready: () => boolean | Promise<boolean>): Promise<void>;
+    heartbeat(): string | undefined; interrupt(): Promise<void> }) => Promise<T>, exitOn?: 'publish' | 'retire') {
   let mockError: unknown;
   const mock = createServer(async (req, res) => {
     try {
@@ -41,12 +42,15 @@ export async function runForgeServe<T>(fixture: Awaited<ReturnType<typeof inServ
   const origin = 'http://127.0.0.1:' + port;
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(SystemRoot|WINDIR|ComSpec|PATHEXT|TEMP|TMP|TMPDIR)$/i.test(key)));
   const preload = pathToFileURL(join(import.meta.dirname, 'github-fetch-preload.ts')).href;
+  const marker = join(fixture.root, 'github-token-interruption');
+  if (exitOn) rmSync(marker, { force: true });
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', preload,
     join(import.meta.dirname, '../../src/cli.ts'), 'serve', '--as', 'operator', '--max', '0', '--port', String(port), '--auth-db', fixture.authDb], {
     env: fixture.h.context.childEnv({ ...env, HARNESS_FIXTURE_HOME_ONLY: '1', HARNESS_PR_LIFECYCLE: 'off',
       PATH: dirname(process.execPath), HOME: fixture.root, USERPROFILE: fixture.root, APPDATA: fixture.root, LOCALAPPDATA: fixture.root,
       ProgramW6432: join(fixture.root, 'absent-program-files'),
-      HARNESS_FIXTURE_GITHUB_URL: gateway, ...(configured ? { HARNESS_FORGE_CONFIG: fixture.configPath } : {}) }),
+      HARNESS_FIXTURE_GITHUB_URL: gateway, ...(configured ? { HARNESS_FORGE_CONFIG: fixture.configPath } : {}),
+      ...(exitOn ? { HARNESS_FIXTURE_GITHUB_EXIT: exitOn, HARNESS_FIXTURE_GITHUB_EXIT_MARKER: marker } : {}) }),
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
   const exited = once(child, 'close');
@@ -59,7 +63,7 @@ export async function runForgeServe<T>(fixture: Awaited<ReturnType<typeof inServ
       if (mockError) throw mockError;
       assert.equal(child.exitCode, null, 'Serve exited while waiting for ' + label + '\n' + output);
       if (await ready()) break;
-      assert.ok(Date.now() < deadline, 'Timed out waiting for ' + label + '\n' + output);
+      assert.ok(Date.now() < deadline, 'Timed out waiting for ' + label + '\n' + output + '\n' + JSON.stringify(fixture.calls));
       await delay(50);
     }
   }
@@ -69,9 +73,19 @@ export async function runForgeServe<T>(fixture: Awaited<ReturnType<typeof inServ
       return marker.pid === child.pid ? marker.at as string : undefined;
     } catch { return undefined; }
   }
+  async function interrupt() {
+    assert.ok(exitOn, 'A credential interruption must be configured before Serve starts');
+    await until('the credential interruption point', () => {
+      try { return readFileSync(marker, 'utf8') === exitOn; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+    });
+    assert.ok(child.kill('SIGKILL'), 'The child should still be paused in the credential write');
+    const [, signal] = await exited;
+    assert.equal(signal, 'SIGKILL');
+  }
   try {
     await until('ordinary Serve startup', async () => !!heartbeat() && await fetch(origin).then(response => response.ok, () => false));
-    const result = await run({ origin, until, heartbeat });
+    const result = await run({ origin, until, heartbeat, interrupt });
     if (mockError) throw mockError;
     return result;
   } finally {

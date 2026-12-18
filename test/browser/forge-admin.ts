@@ -29,7 +29,7 @@ try {
       } });
       assert.equal(seed.status(), 200);
       await page.goto(company + '#/company');
-      await panel(page, 'Forge accounts').getByText(/GitHub sign-in is unavailable/).waitFor();
+      await panel(page, 'Forge accounts').getByText('GitHub sign-in is unavailable here.').waitFor();
       assert.equal(await page.getByRole('button', { name: 'Connect GitHub', exact: true }).isDisabled(), true);
       assert.equal(await page.getByLabel('Operator enrollment alias').count(), 0);
       assert.equal(await page.getByLabel('GitHub App installation ID').count(), 0);

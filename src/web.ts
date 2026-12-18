@@ -102,12 +102,13 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const ticketCursorKeys = new WeakMap<Harness, Buffer>();
   const imports = opts.sessionImports ?? (opts.hostSettings && !hasProviderEntry(primaryHarness)
     ? new SessionImports(opts.companies?.list.map(c => c.h) ?? []) : undefined);
-  const forgeService = opts.githubForge ?? opts.forgeService;
+  const forgeService = opts.githubForge?.oauthAvailable ? opts.githubForge : opts.forgeService;
   const forgeConnect = forgeService && new ForgeConnect(forgeService);
   const callbackUrl = () => (browserOrigin?.origin ?? `http://127.0.0.1:${boundPort()}`) + GITHUB_CALLBACK;
   /** T-219: the same routes for every company, bound to that company's Harness and the request's local human.
    *  Only the primary sees host settings and refreshes remote PR status. */
-  const companyApp = (h: Harness, meId: number, primary: boolean, workerControls: boolean, serverAdmin: boolean, trackConversationRead: boolean, forgeBrowser?: ForgeBrowser, stillAuthorized?: () => boolean) => {
+  const companyApp = (h: Harness, meId: number, primary: boolean, workerControls: boolean, serverAdmin: boolean, trackConversationRead: boolean,
+    forgeBrowser: ForgeBrowser | undefined, stillAuthorized: () => boolean, tokenAuthorized: () => boolean) => {
   const { recordView, recordSize } = recordsFor(h.context);
   const prStatuses = primary ? opts.prStatuses : undefined, hostSettings = primary ? opts.hostSettings : undefined;
   const sharedWorkdirs = workerWorkdirsFromEnv();
@@ -393,17 +394,25 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['GET /api/forge/accounts', /^\/api\/forge\/accounts$/, () => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer forge accounts');
       return { accounts: forgeConnectionView(h).accounts, can_connect: primary && !!forgeConnect && serverAdmin && !!forgeBrowser,
-        callback_url: callbackUrl(), setup_required: !forgeConnect };
+        can_use_token: primary && !!opts.githubForge?.tokenAvailable && tokenAuthorized(),
+        callback_url: forgeConnect ? callbackUrl() : null };
     }],
     ['POST /api/forge/connect/begin', /^\/api\/forge\/connect\/begin$/, (_m, body) => {
       if (!primary || !forgeConnect) throw new HarnessError('Configure the GitHub App in Serve before connecting.');
       if (!forgeBrowser) throw new HarnessError('Open Serve at the origin shown in the GitHub callback URL.');
-      return forgeConnect.begin(h, meId, body, opts.githubForge ? forgeBrowser : undefined);
+      return forgeConnect.begin(h, meId, body, opts.githubForge?.oauthAvailable ? forgeBrowser : undefined);
     }],
     ['POST /api/forge/connect/finish', /^\/api\/forge\/connect\/finish$/, (_m, body) => {
       if (!primary || !forgeConnect) throw new HarnessError('Configure the GitHub App in Serve before connecting.');
       if (!forgeBrowser) throw new HarnessError('Open Serve at the origin shown in the GitHub callback URL.');
-      return forgeConnect.finish(h, meId, body, opts.githubForge ? forgeBrowser : undefined, stillAuthorized);
+      return forgeConnect.finish(h, meId, body, opts.githubForge?.oauthAvailable ? forgeBrowser : undefined, stillAuthorized);
+    }],
+    ['POST /api/forge/token/:action', /^\/api\/forge\/token\/(connect|refresh|disconnect)$/, (m, body) => {
+      const forge = opts.githubForge;
+      if (!primary || !forge?.tokenAvailable) throw new HarnessError('GitHub token sign-in is unavailable.');
+      if (m[1] === 'connect') return forge.connectToken(h.context.id, meId, body, tokenAuthorized);
+      if (m[1] === 'refresh') return forge.refreshToken(h.context.id, meId, body, tokenAuthorized);
+      return forge.disconnectToken(h.context.id, meId, body);
     }],
     ['GET /api/project/:slug/forge', /^\/api\/project\/([a-z0-9-]+)\/forge$/, m => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer project forge repositories');
@@ -658,7 +667,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         const staff = auth.staff(actor, primary);
         if (!staff || !primary.h.canManage(staff)) return send(res, 403, { ok: false, error: 'Company manager required' });
         const callback = callbackUrl();
-        if (origin !== new URL(callback).origin || !opts.githubForge)
+        if (origin !== new URL(callback).origin || !opts.githubForge?.oauthAvailable)
           return send(res, 400, { ok: false, error: 'GitHub callback is unavailable at this origin' });
         const session = JSON.stringify([actor.id, actor.session_id, primary.id, staff.id]);
         const authorized = () => {
@@ -758,25 +767,33 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const callback = callbackUrl();
       const forgeBrowser = !pat && 'session_id' in actor && (opts.forgeService || origin === new URL(callback).origin)
         ? { session: JSON.stringify([actor.id, actor.session_id, company.id, staff.id]), callback } : undefined;
-      const stillAuthorized = () => {
+      const tokenAuthorized = () => {
+        if (pat || !('session_id' in actor)) return false;
         const current = auth.principal(req), member = current && auth.staff(current, company);
-        return !!current?.is_server_admin && current.id === actor.id && 'session_id' in actor && current.session_id === actor.session_id &&
+        return current?.id === actor.id && current.session_id === actor.session_id &&
           member?.id === staff.id && company.h.canManage(member);
       };
+      const stillAuthorized = () => !!auth.principal(req)?.is_server_admin && tokenAuthorized();
       const routes = companyApp(scheduled ?? company.h, staff.id, company.primary, company.primary || !!scheduled,
-        !!actor.is_server_admin, pat?.scope !== 'read' && req.method !== 'HEAD', forgeBrowser, stillAuthorized);
+        !!actor.is_server_admin, pat?.scope !== 'read' && req.method !== 'HEAD', forgeBrowser, stillAuthorized, tokenAuthorized);
       for (const [key, pattern, handler] of routes) {
         const method = key.slice(0, key.indexOf(' '));
         const m = requestMethod === method ? pattern.exec(path) : null;
         if (!m) continue;
         // posting with images (T-22): up to 4 × 5 MB as base64, plus the message; every other route keeps the 2 MB cap
-        const raw = method === 'POST' ? await readBody(req, /^\/api\/tool\/conv_(post|open)$/.test(path) ? 30_000_000 : 2_000_000) : '';
+        const tokenMutation = key === 'POST /api/forge/token/:action';
+        if (tokenMutation && !tokenAuthorized())
+          return send(res, 403, { ok: false, error: 'Browser sign-in as a company manager required' });
+        const limit = tokenMutation ? 4096 : /^\/api\/tool\/conv_(post|open)$/.test(path) ? 30_000_000 : 2_000_000;
+        const raw = method === 'POST' ? await readBody(req, limit) : '';
         const body = raw ? JSON.parse(raw) : undefined;
         // A grant or local staff identity may have changed while a client was uploading a request body.
         if (method === 'POST') {
           const current = auth.apiPrincipal(req);
           if (!current) return send(res, 401, { ok: false, error: 'Sign in required' });
           if (auth.staff(current, company)?.id !== staff.id) return send(res, 404, { ok: false, error: 'Unknown company' });
+          if (tokenMutation && !tokenAuthorized())
+            return send(res, 403, { ok: false, error: 'Browser sign-in as a company manager required' });
           if (pat && key === 'POST /api/tool/:name' && /^forge_(?:account_stage|connection_set|connection_clear)$/.test(m[1]))
             return send(res, 403, { ok: false, error: 'Browser sign-in required' });
           if (path.startsWith('/api/forge/connect/') && (!forgeBrowser || !stillAuthorized()))

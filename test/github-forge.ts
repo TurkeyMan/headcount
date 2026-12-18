@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { runForgeServe } from './fixtures/run-forge-serve.ts';
 import { fixtureSession } from './fixtures/auth-client.ts';
-import { AUTH_CODE, HEAD, inServeForgeFixture } from './fixtures/in-serve-forge.ts';
+import { AUTH_CODE, CLASSIC_PAT, GITHUB_PAT, HEAD, INVALID_PAT, REPO, inServeForgeFixture } from './fixtures/in-serve-forge.ts';
+import { ServeAuth } from '../src/serve-auth.ts';
 
 const fixture = await inServeForgeFixture();
 try {
@@ -96,16 +101,155 @@ try {
 
 const unconfigured = await inServeForgeFixture(false);
 try {
-  const cookie = await fixtureSession(unconfigured.web.url, unconfigured.credentials);
-  const response = await fetch(unconfigured.web.url + '/api/forge/accounts', { headers: { cookie } });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { accounts: [], can_connect: false, setup_required: true,
-    callback_url: unconfigured.web.url + '/api/forge/github/callback' });
+  const { h, operator, tokenPath } = unconfigured;
+  const auth = new ServeAuth(unconfigured.authDb);
+  const ungranted = { login: 'ungranted-fixture', password: 'fixture-password-without-company-access' };
+  const bearer = await (async () => {
+    try {
+      await auth.createUser({ username: ungranted.login, display_name: 'Ungranted fixture', password: ungranted.password });
+      return auth.createPat(1, { label: 'Fixture', scope: 'read_write' }).token;
+    }
+    finally { auth.close(); }
+  })();
+  let ticket: number;
+  let target: { account_id: number; expected_generation: number };
+  const tokenRoute = '/forge/token/';
+  const path = '/api/company/' + h.context.id;
+  const post = (origin: string, cookie: string, route: string, body: unknown, headers: Record<string, string> = {}) =>
+    fetch(origin + path + route, { method: 'POST', headers: { cookie, origin, 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body) });
+  const safeJson = async (response: Response, status = 200) => {
+    assert.equal(response.status, status);
+    const text = await response.text();
+    for (const secret of [GITHUB_PAT, CLASSIC_PAT, INVALID_PAT, 'credential_ref']) assert.ok(!text.includes(secret));
+    return JSON.parse(text);
+  };
   await runForgeServe(unconfigured, false, async ({ origin }) => {
     const cookie = await fixtureSession(origin, unconfigured.credentials);
-    const response = await fetch(origin + '/api/forge/accounts', { headers: { cookie } });
-    assert.equal(response.status, 200);
-    assert.equal((await response.json()).callback_url, origin + '/api/forge/github/callback');
+    const ungrantedCookie = await fixtureSession(origin, ungranted);
+    const list = () => fetch(origin + path + '/forge/accounts', { headers: { cookie } });
+    assert.deepEqual(await safeJson(await list()), { accounts: [], can_connect: false, can_use_token: true, callback_url: null });
+    const connect = tokenRoute + 'connect';
+    const input = { token: GITHUB_PAT, label: 'Read-only fixture' };
+    assert.equal((await post(origin, '', connect, input)).status, 401);
+    assert.equal((await post(origin, ungrantedCookie, connect, input)).status, 404);
+    assert.equal((await post(origin, cookie, connect, input, { origin: 'https://other.invalid' })).status, 403);
+    assert.equal((await post(origin, cookie, connect, input, { authorization: 'Bearer ' + bearer })).status, 403);
+    assert.equal(unconfigured.calls.length, 0);
+    const invalid = await safeJson(await post(origin, cookie, connect, { token: INVALID_PAT }), 400);
+    assert.match(invalid.error, /GitHub rejected the token/);
+    assert.equal(existsSync(tokenPath), false);
+    const extraRepo = { ...REPO, id: 43, full_name: 'example/extra' };
+    unconfigured.tokenInventory([REPO, extraRepo]);
+    const connected = (await safeJson(await post(origin, cookie, connect, input))).connection;
+    assert.deepEqual(connected.repositories.map((repo: { id: string }) => repo.id), ['43', '42']);
+    assert.equal(connected.github_login, 'fixture-user');
+    assert.equal(connected.label, 'Read-only fixture');
+    assert.equal(connected.verified, true);
+    assert.equal(readdirSync(tokenPath).length, 1);
+    if (process.platform !== 'win32') assert.equal(statSync(join(tokenPath, readdirSync(tokenPath)[0])).mode & 0o777, 0o600);
+    const second = (await safeJson(await post(origin, cookie, connect, { token: CLASSIC_PAT }))).connection;
+    assert.notEqual(second.id, connected.id);
+    assert.equal(readdirSync(tokenPath).length, 2);
+    unconfigured.tokenInventory([REPO]);
+    const refreshed = (await safeJson(await post(origin, cookie, tokenRoute + 'refresh', {
+      account_id: connected.id, expected_generation: connected.generation,
+    }))).connection;
+    assert.deepEqual(refreshed.repositories.map((repo: { id: string }) => repo.id), ['42']);
+    target = { account_id: refreshed.id, expected_generation: refreshed.generation };
+    await safeJson(await post(origin, cookie, '/tool/forge_project_repository_set', {
+      project: 'repo', account_id: target.account_id, repository_id: '42', base: 'main',
+    }));
+    const previousRef = h.db.get('SELECT credential_ref FROM forge_accounts WHERE id=?', target.account_id).credential_ref;
+    const replaced = (await safeJson(await post(origin, cookie, connect, { ...target, ...input }))).connection;
+    assert.equal(replaced.id, target.account_id);
+    assert.equal(replaced.generation, target.expected_generation + 1);
+    assert.ok(!readdirSync(tokenPath).some(file => file.startsWith(previousRef.slice('github-pat:'.length))));
+    assert.equal(readdirSync(tokenPath).length, 2);
+    target.expected_generation = replaced.generation;
+    ticket = h.createTicket({ by: operator.id, owner: operator.handle, assignee: operator.handle, title: 'Observe the token-backed repository', project: 'repo' });
+    h.updateTicket(ticket, operator.id, { status: 'in_progress' });
+    h.signOffTicket(operator.id, ticket, 'Verified fixture', ['https://github.com/example/repository/pull/7']);
+    const { credential_ref: ref } = h.db.get('SELECT credential_ref FROM forge_accounts WHERE id=?', target.account_id);
+    const check = await unconfigured.forge.readChecks({ company: h.context.id, installationRef: ref,
+      generation: target.expected_generation, repositoryId: '42', head: HEAD, base: 'main' });
+    assert.equal(check.testedSha, HEAD);
+    assert.equal(check.checks[0].state, 'success');
+    await assert.rejects(unconfigured.forge.readChecks({ company: 'someone-else', installationRef: ref,
+      generation: target.expected_generation, repositoryId: '42', head: HEAD, base: 'main' }), /company mismatch/);
+    // A raw open/read/close in this process would release SQLite's POSIX locks on the open company DB.
+    // Run the byte check in a separate process and keep the database contents out of its output.
+    execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { existsSync, readFileSync } from 'node:fs';
+      const secrets = JSON.parse(readFileSync(0, 'utf8'));
+      for (const db of process.argv.slice(1)) {
+        for (const file of [db, db + '-wal']) {
+          if (!existsSync(file)) continue;
+          const bytes = readFileSync(file);
+          assert.ok(secrets.every(secret => !bytes.includes(secret)), 'GitHub token leaked into a SQLite file');
+        }
+      }
+    `, h.context.dbPath, unconfigured.authDb], { input: JSON.stringify([GITHUB_PAT, CLASSIC_PAT, INVALID_PAT]) });
+    await safeJson(await post(origin, cookie, tokenRoute + 'disconnect', {
+      account_id: second.id, expected_generation: second.generation,
+    }));
+    assert.equal(readdirSync(tokenPath).length, 1);
+  });
+  const beforeRestart = unconfigured.calls.length;
+  await runForgeServe(unconfigured, false, async ({ origin, until }) => {
+    const cookie = await fixtureSession(origin, unconfigured.credentials);
+    await until('conditional polling after restart without an App', () => unconfigured.calls.slice(beforeRestart).some(call => call.etag === '"fixture"'));
+    unconfigured.merged();
+    await until('automatic merge completion using the token', () => h.ticket(ticket).status === 'done');
+    const disconnected = await safeJson(await post(origin, cookie, tokenRoute + 'disconnect', target!));
+    assert.equal(disconnected.connection.state, 'disconnected');
+    assert.deepEqual(readdirSync(tokenPath), []);
+  });
+
+  const activeTokens = () => h.db.all<{ id: number; generation: number; credential_ref: string }>(
+    'SELECT id,generation,credential_ref FROM forge_accounts WHERE credential_ref IS NOT NULL');
+  const crashRequest = async (origin: string, action: string, body: unknown, interrupt: () => Promise<void>) => {
+    const cookie = await fixtureSession(origin, unconfigured.credentials);
+    await Promise.all([assert.rejects(post(origin, cookie, tokenRoute + action, body), /fetch failed/), interrupt()]);
+  };
+
+  await runForgeServe(unconfigured, false, ({ origin, interrupt }) =>
+    crashRequest(origin, 'connect', { token: GITHUB_PAT }, interrupt), 'publish');
+  assert.deepEqual(activeTokens(), [], 'an interrupted connect rolls back the company row');
+  assert.equal(readdirSync(tokenPath).length, 1, 'the newly published credential survived the exit');
+
+  await runForgeServe(unconfigured, false, async ({ origin }) => {
+    assert.deepEqual(readdirSync(tokenPath), [], 'restart removes the interrupted connect credential');
+    const cookie = await fixtureSession(origin, unconfigured.credentials);
+    await safeJson(await post(origin, cookie, tokenRoute + 'connect', { token: GITHUB_PAT }));
+  });
+  const [beforeRotation] = activeTokens();
+  await runForgeServe(unconfigured, false, ({ origin, interrupt }) => crashRequest(origin, 'connect', {
+    token: CLASSIC_PAT, account_id: beforeRotation.id, expected_generation: beforeRotation.generation,
+  }, interrupt), 'retire');
+  const [afterRotation] = activeTokens();
+  assert.equal(afterRotation.id, beforeRotation.id);
+  assert.notEqual(afterRotation.credential_ref, beforeRotation.credential_ref, 'rotation committed before retiring the old file');
+  assert.equal(readdirSync(tokenPath).length, 2);
+
+  await runForgeServe(unconfigured, false, async ({ origin, interrupt }) => {
+    assert.deepEqual(readdirSync(tokenPath), [afterRotation.credential_ref.slice('github-pat:'.length) + '.json']);
+    const cookie = await fixtureSession(origin, unconfigured.credentials);
+    const refreshed = (await safeJson(await post(origin, cookie, tokenRoute + 'refresh', {
+      account_id: afterRotation.id, expected_generation: afterRotation.generation,
+    }))).connection;
+    assert.equal(refreshed.state, 'ok', 'the committed replacement credential is usable after restart');
+    await crashRequest(origin, 'disconnect', { account_id: refreshed.id, expected_generation: refreshed.generation }, interrupt);
+  }, 'retire');
+  assert.deepEqual(activeTokens(), [], 'disconnect committed before retiring the token');
+  assert.equal(readdirSync(tokenPath).length, 1);
+  const { GithubTokenStore } = await import('../src/github-token-store.ts');
+  const store = new GithubTokenStore(tokenPath);
+  const otherId = randomUUID();
+  store.write('other-company', 'github-pat:' + otherId, GITHUB_PAT);
+  await runForgeServe(unconfigured, false, async () => {
+    assert.deepEqual(readdirSync(tokenPath), [otherId + '.json'], 'restart removes the disconnected credential and preserves other companies');
   });
 } finally { await unconfigured.close(); }
-console.log('PASS single-listener OAuth, browser binding, durable repository scope, conditional observation and setup state');
+console.log('PASS optional OAuth and zero-config tokens, browser binding, durable repository scope, conditional observation and process-exit recovery');

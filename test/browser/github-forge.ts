@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import { readdirSync } from 'node:fs';
 import { chromium, type BrowserContext, type Page } from 'playwright';
-import { AUTH_CODE, inServeForgeFixture } from '../fixtures/in-serve-forge.ts';
+import { AUTH_CODE, GITHUB_PAT, INVALID_PAT, inServeForgeFixture } from '../fixtures/in-serve-forge.ts';
 
 const browser = await chromium.launch({ executablePath: process.env.WEB_BOOT_CHROMIUM });
 try {
   for (const [index, viewport] of [{ width: 1280, height: 780 }, { width: 390, height: 640 }].entries()) {
     const configured = index === 1;
     const fixture = await inServeForgeFixture(configured);
+    const [{ ForgeScheduler }, { forgeServiceTransport }] = await Promise.all([
+      import('../../src/forge-host.ts'), import('../../src/forge-service.ts'),
+    ]);
     let context: BrowserContext | undefined;
     try {
       const { web, credentials, h } = fixture;
@@ -31,24 +35,59 @@ try {
       await page.goto(company + '#/company');
       const connect = page.getByRole('button', { name: 'Connect GitHub', exact: true });
       await connect.waitFor();
+      assert.equal(await connect.isEnabled(), true);
+      const repositories = () => page.locator('section').filter({ has: page.getByRole('heading', { name: 'Forge repositories', exact: true }) }).last();
+      const linkRepository = async () => {
+        await page.goto(company + '#/projects/repo');
+        const links = repositories();
+        await links.getByLabel('Forge account', { exact: true }).selectOption('1');
+        await links.getByLabel('Repository', { exact: true }).selectOption('42');
+        await links.getByRole('button', { name: 'Save repository link' }).click();
+        await links.getByRole('listitem').filter({ hasText: 'example/repository · main' }).waitFor();
+      };
       if (!configured) {
-        assert.equal(await connect.isDisabled(), true);
-        await page.getByText('GitHub sign-in is unavailable until a GitHub App is configured in Serve.', { exact: true }).waitFor();
-        await page.getByText(origin + '/api/forge/github/callback', { exact: true }).waitFor();
-      } else {
-        assert.equal(await connect.isEnabled(), true);
-        const first = page.waitForEvent('popup');
+        assert.equal(await page.getByText(/callback URL/).count(), 0);
         await connect.click();
+        const secret = page.getByLabel('GitHub personal access token', { exact: true });
+        assert.equal(await secret.getAttribute('type'), 'password');
+        await secret.fill(INVALID_PAT);
+        await page.getByRole('button', { name: 'Connect with token' }).click();
+        await page.getByText(/GitHub rejected the token/).waitFor();
+        assert.equal(await secret.inputValue(), '');
+        await secret.fill(GITHUB_PAT);
+        await page.getByLabel('Account label (optional)', { exact: true }).fill('Fixture reads');
+        await page.getByRole('button', { name: 'Connect with token' }).click();
+        await page.getByRole('option', { name: /Fixture reads · @fixture-user/ }).waitFor({ state: 'attached' });
+        await page.getByRole('listitem').filter({ hasText: 'example/repository' }).waitFor();
+        await page.getByRole('button', { name: 'Refresh repositories' }).click();
+        await page.getByText('Saved.', { exact: true }).waitFor();
+        assert.ok(!(await page.content()).includes(GITHUB_PAT));
+        assert.ok(!(await page.evaluate(() => JSON.stringify({ localStorage, sessionStorage }))).includes(GITHUB_PAT));
+        await linkRepository();
+        const { operator } = fixture;
+        const ticket = h.createTicket({ by: operator.id, owner: operator.handle, assignee: operator.handle,
+          title: 'Observe a token-backed merge', project: 'repo' });
+        h.updateTicket(ticket, operator.id, { status: 'in_progress' });
+        h.signOffTicket(operator.id, ticket, 'Verified test', ['https://github.com/example/repository/pull/7']);
+        fixture.merged();
+        const scheduler = new ForgeScheduler(h, forgeServiceTransport(h, fixture.forge));
+        await scheduler.tick();
+        assert.equal(h.ticket(ticket).status, 'done');
+        await page.goto(company + '#/company');
+        const accounts = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Forge accounts', exact: true }) }).last();
+        await accounts.getByLabel('Forge account', { exact: true }).selectOption('1');
+        page.once('dialog', dialog => dialog.accept());
+        await page.getByRole('button', { name: 'Disconnect account' }).click();
+        await page.getByRole('option', { name: /Fixture reads.*disconnected/ }).waitFor({ state: 'attached' });
+        assert.deepEqual(readdirSync(fixture.tokenPath), []);
+      } else {
+        const first = page.waitForEvent('popup');
+        await page.getByRole('button', { name: 'Connect GitHub App', exact: true }).click();
         const callback: Page = await first;
         await callback.getByText(/GitHub authorization received/).waitFor();
         await page.getByRole('button', { name: 'Check authorization', exact: true }).click();
         await page.getByRole('option', { name: /GitHub installation 40/ }).waitFor({ state: 'attached' });
-        await page.goto(company + '#/projects/repo');
-        const repositories = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Forge repositories', exact: true }) }).last();
-        await repositories.getByLabel('Forge account', { exact: true }).selectOption('1');
-        await repositories.getByLabel('Repository', { exact: true }).selectOption('42');
-        await repositories.getByRole('button', { name: 'Save repository link' }).click();
-        await repositories.getByRole('listitem').filter({ hasText: 'example/repository · main' }).waitFor();
+        await linkRepository();
         assert.equal(fixture.calls.filter(call => call.path === '/login/oauth/access_token').length, 1);
       }
       assert.deepEqual(errors, []);
@@ -56,4 +95,4 @@ try {
     } finally { await context?.close(); await fixture.close(); }
   }
 } finally { await browser.close(); }
-console.log('PASS desktop setup state and compact browser OAuth callback and project repository linking');
+console.log('PASS zero-config token connection, project linking, merge and disconnect, plus optional OAuth in Chromium');
