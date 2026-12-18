@@ -1,0 +1,452 @@
+// Agents' forge writes: the read/write opt-in, worktree_push against a local bare remote with real Git, and pr_create,
+// pr_update, pr_comment, pr_thread_resolve and auto-ready through GithubForge against a simulated GitHub.
+import './fixtures/disposable-home.ts';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { CompanyContext } from '../src/company.ts';
+import { DB } from '../src/db.ts';
+import { forgeConnectionView, setForgeAccountAccess, setForgeCiPolicy, setProjectForgeRepository, setVerifiedGithubToken } from '../src/forge-config.ts';
+import { ForgeScheduler } from '../src/forge-host.ts';
+import { forgeServiceTransport } from '../src/forge-service.ts';
+import { ForgeWriter } from '../src/forge-writes.ts';
+import { Harness } from '../src/harness.ts';
+import { GithubForge } from '../src/github-forge.ts';
+import { GithubTokenStore } from '../src/github-token-store.ts';
+import { ManagedWorktrees, type GitRun } from '../src/managed-worktrees.ts';
+import { callTool } from '../src/tools.ts';
+import { disposableHome } from './fixtures/disposable-home.ts';
+
+const root = realpathSync.native(disposableHome('forge-writes-'));
+const context = new CompanyContext(join(root, 'company'), 'fixture');
+const h = new Harness(new DB(context), true);
+const TOKEN = 'github_pat_' + 'Fixture0Write0Token0Never0Persisted';
+let count = 0;
+const ok = (text: string) => console.log(`ok ${++count} - ${text}`);
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'init.defaultBranch=master', ...args], {
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  }).trim();
+}
+function commit(repo: string, file: string, text: string) {
+  writeFileSync(join(repo, file), text);
+  git(repo, 'add', file);
+  git(repo, 'commit', '-q', '-m', 'Change ' + file);
+  return git(repo, 'rev-parse', 'HEAD');
+}
+function files(dir: string): string[] {
+  return readdirSync(dir).flatMap(name => {
+    const path = join(dir, name), entry = lstatSync(path);
+    return entry.isSymbolicLink() ? [] : entry.isDirectory() ? files(path) : [path];
+  });
+}
+const run: GitRun = (args, options) => new Promise((resolve, reject) => {
+  const child = spawn('git', args, { cwd: options.cwd, env: options.env, windowsHide: true, signal: options.signal, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  child.on('error', reject);
+  child.on('close', status => resolve({ status, stdout, stderr }));
+});
+
+const SHA = (c: string) => c.repeat(40);
+/** Enough of GitHub's REST and GraphQL write APIs for one repository, acme/app (101). */
+class FakeGithub {
+  pulls = new Map<number, any>();
+  comments: { kind: string; pr: number; raw: any }[] = [];
+  checks = new Map<string, any[]>();
+  threads = new Map<string, { pr: number; resolved: boolean }>();
+  writes: { method: string; path: string; body: any }[] = [];
+  nextId = 500;
+  /** Runs after GitHub marks a PR ready: a push racing the flip. */
+  afterReady?: (pr: any) => void;
+  refuse?: { status: number; message: string };
+  pullBody(pr: any) {
+    return { ...pr, html_url: 'https://github.com/acme/app/pull/' + pr.number, base: { ref: pr.base, repo: { id: 101 } },
+      head: { sha: pr.head, ref: pr.ref, repo: { id: 101 } } };
+  }
+  private json(body: unknown, status = 200) { return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }); }
+  fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input)), method = init?.method ?? 'GET';
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer ' + TOKEN);
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (method !== 'GET') this.writes.push({ method, path: url.pathname, body });
+    if (this.refuse && method !== 'GET') return this.json({ message: this.refuse.message }, this.refuse.status);
+    const p = url.pathname;
+    if (p === '/repositories/101') return this.json({ id: 101, full_name: 'acme/app' });
+    let m = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(p);
+    if (m) {
+      const pr = this.pulls.get(Number(m[1]));
+      if (!pr) return this.json({ message: 'Not Found' }, 404);
+      if (method === 'PATCH') Object.assign(pr, body);
+      return this.json(this.pullBody(pr));
+    }
+    if (p === '/repos/acme/app/pulls' && method === 'POST') {
+      if ([...this.pulls.values()].some(pr => pr.ref === body.head)) return this.json({ message: 'Validation Failed', errors: [{ message: 'A pull request already exists for acme:' + body.head + '.' }] }, 422);
+      const number = this.pulls.size + 1;
+      const pr = { number, node_id: 'PR_' + number, state: 'open', merged: false, draft: body.draft, title: body.title, body: body.body,
+        ref: body.head, base: body.base, head: this.heads.get(body.head) };
+      this.pulls.set(number, pr);
+      return this.json(this.pullBody(pr), 201);
+    }
+    m = /^\/repos\/acme\/app\/(issues|pulls)\/(\d+)\/comments(?:\/(\d+)\/replies)?$/.exec(p);
+    if (m && method === 'POST') {
+      const pr = Number(m[2]), id = this.nextId++, kind = m[1] === 'issues' ? 'issue_comment' : 'review_comment';
+      const raw = { id, node_id: 'C_' + id, user: { login: 'octo' }, author_association: 'OWNER', body: body.body,
+        html_url: `https://github.com/acme/app/pull/${pr}#c${id}`, created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+        ...(kind === 'issue_comment' ? { issue_url: 'https://api.github.com/repos/acme/app/issues/' + pr }
+          : { pull_request_url: 'https://api.github.com/repos/acme/app/pulls/' + pr, path: body.path ?? 'src/a.ts', line: body.line ?? 3,
+            commit_id: body.commit_id ?? SHA('a'), in_reply_to_id: m[3] ? Number(m[3]) : undefined, pull_request_review_id: 9000 + id }) };
+      this.comments.push({ kind, pr, raw });
+      return this.json(raw, 201);
+    }
+    m = /^\/repos\/acme\/app\/(issues|pulls)\/(\d+)\/(comments|reviews)$/.exec(p);
+    if (m) {
+      const kind = m[1] === 'issues' ? 'issue_comment' : m[3] === 'reviews' ? 'review' : 'review_comment';
+      return this.json(this.comments.filter(c => c.kind === kind && c.pr === Number(m![2])).map(c => c.raw));
+    }
+    m = /^\/repos\/acme\/app\/commits\/([a-f0-9]{40})\/check-runs$/.exec(p);
+    if (m) {
+      const runs = (this.checks.get(m[1]) ?? []).map(run => ({ ...run, head_sha: m![1], html_url: 'https://github.com/acme/app/runs/' + run.id, app: { slug: 'github-actions' } }));
+      return this.json({ total_count: runs.length, check_runs: runs });
+    }
+    if (p === '/graphql') {
+      const { query, variables } = body;
+      if (/reviewThreads/.test(query)) return this.json({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } } });
+      const pr = [...this.pulls.values()].find(row => row.node_id === variables.id);
+      if (/markPullRequestReadyForReview/.test(query)) {
+        pr.draft = false;
+        this.afterReady?.(pr);
+        return this.json({ data: { markPullRequestReadyForReview: { pullRequest: { id: pr.node_id, isDraft: false } } } });
+      }
+      if (/convertPullRequestToDraft/.test(query)) {
+        pr.draft = true;
+        return this.json({ data: { convertPullRequestToDraft: { pullRequest: { id: pr.node_id, isDraft: true } } } });
+      }
+      const thread = this.threads.get(variables.id);
+      if (/node\(id:/.test(query)) return this.json({ data: { node: thread
+        ? { id: variables.id, pullRequest: { number: thread.pr, repository: { databaseId: 101 } } } : null } });
+      const field = /unresolveReviewThread/.test(query) ? 'unresolveReviewThread' : 'resolveReviewThread';
+      thread!.resolved = field === 'resolveReviewThread';
+      return this.json({ data: { [field]: { thread: { id: variables.id, isResolved: thread!.resolved } } } });
+    }
+    return this.json({ message: 'Not Found' }, 404);
+  };
+  heads = new Map<string, string>();
+}
+
+try {
+  // ── a GitHub stand-in for Git: a bare remote seeded with master ──
+  const remote = join(root, 'remote.git'), seed = join(root, 'seed');
+  git(root, 'init', '-q', '--bare', remote);
+  git(root, 'clone', '-q', remote, seed);
+  commit(seed, 'readme', 'base');
+  git(seed, 'push', '-q', 'origin', 'HEAD:master');
+
+  const owner = h.hire({ handle: 'owner', kind: 'human' }).id;
+  h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
+  const robot = h.hire({ handle: 'robot', kind: 'agent' }).id;
+  h.seat(robot, 'manager');
+  h.defineProject({ by: owner, slug: 'app', name: 'App' });
+  h.defineProject({ by: owner, slug: 'web', name: 'Web' });
+  h.definePosition({ slug: 'app-coder', title: 'App coder', project: 'app' });
+  h.definePosition({ slug: 'web-coder', title: 'Web coder', project: 'web' });
+  h.definePosition({ slug: 'lead', title: 'Lead', project: '' });
+  const coder = h.hire({ handle: 'coder', kind: 'agent' }).id;
+  const peer = h.hire({ handle: 'peer', kind: 'agent' }).id;
+  const webby = h.hire({ handle: 'webby', kind: 'agent' }).id;
+  const lead = h.hire({ handle: 'lead', kind: 'agent' }).id;
+  h.seat(coder, 'app-coder');
+  h.seat(peer, 'app-coder');
+  h.seat(webby, 'web-coder');
+  h.seat(lead, 'lead');
+  const ref = 'github-pat:' + randomUUID();
+  const store = new GithubTokenStore(join(root, 'tokens'));
+  store.write(h.context.id, ref, TOKEN);
+  const account = setVerifiedGithubToken(h, owner, { installation_id: randomUUID(), credential_ref: ref,
+    repositories: [{ name: 'acme/app', id: '101', base: 'master' }] }, { id: '5', login: 'octo', label: null }).accounts[0];
+  setProjectForgeRepository(h, owner, { project: 'app', account_id: account.id, repository_id: '101', base: 'master' });
+  const app = h.db.get<{ id: number }>("SELECT id FROM projects WHERE slug='app'")!.id;
+
+  const session = (staff: number, handle: string) => {
+    const home = join(context.homesDir, `S-${staff}-${handle}`);
+    mkdirSync(home, { recursive: true });
+    const id = h.db.insert("INSERT INTO sessions (staff_id,status,home_dir,created_at,updated_at) VALUES (?,'idle',?,datetime('now'),datetime('now'))", staff, home);
+    return { id, home, staff, call: (name: string, args: unknown) => JSON.parse(callTool({ h, staffId: staff, sessionId: id }, name, args)) };
+  };
+  const me = session(coder, 'coder'), other = session(peer, 'peer'), web = session(webby, 'webby'), boss = session(lead, 'lead');
+
+  // ── the read/write opt-in ──
+  assert.equal(forgeConnectionView(h).accounts[0].access, 'read_only', 'accounts start read-only');
+  const generation = () => forgeConnectionView(h).accounts.find(row => row.id === account.id)!.generation;
+  const access = (value: string) => setForgeAccountAccess(h, owner, { account_id: account.id, expected_generation: generation(), access: value });
+  const target = { account_id: account.id, expected_generation: account.generation };
+  assert.throws(() => setForgeAccountAccess(h, robot, { ...target, access: 'read_write' }), /human company manager/);
+  assert.throws(() => setForgeAccountAccess(h, coder, { ...target, access: 'read_write' }), /human company manager/);
+  assert.throws(() => setForgeAccountAccess(h, owner, { ...target, expected_generation: 99, access: 'read_write' }), /changed/);
+  assert.throws(() => setForgeAccountAccess(h, owner, { ...target, access: 'admin' }), /read_only or read_write/);
+  assert.throws(() => callTool({ h, staffId: owner }, 'forge_account_access', {}), /No such tool/, 'no tool route: Company Settings only');
+  h.db.run("INSERT INTO forge_accounts (provider,authority,installation_id,owner_id,credential_ref,generation,state,updated_at) VALUES ('github','https://api.github.com','77','9','github-app:1:x',1,'ok',datetime('now'))");
+  const appAccount = h.db.get<{ id: number }>("SELECT id FROM forge_accounts WHERE installation_id='77'")!.id;
+  assert.throws(() => setForgeAccountAccess(h, owner, { account_id: appAccount, expected_generation: 1, access: 'read_write' }), /GitHub App accounts are read-only/);
+  ok('a GitHub token account is read-only until an active human manager opts it in; App accounts and agents cannot');
+
+  // ── worktree_push ──
+  const credentials: { write: boolean | undefined }[] = [];
+  const managed = new ManagedWorktrees(h, { mirrorRoot: join(context.home, 'mirrors'), remoteUrl: () => remote, protocols: ['file'], run,
+    credentials: async (_h, _account, _repo, write) => { credentials.push({ write }); return TOKEN; }, log: () => {} });
+  const drain = async () => {
+    for (let i = 0; i < 20 && h.db.get("SELECT 1 FROM managed_worktree_ops WHERE state='pending' UNION ALL SELECT 1 FROM forge_write_ops WHERE state='pending' AND op='push'"); i++)
+      await managed.tick();
+  };
+  const settle = async (s: typeof me, queued: { operation: number; status: string }) => {
+    assert.equal(queued.status, 'pending');
+    await drain();
+    return s.call('forge_op_status', { operation: queued.operation });
+  };
+  const ticket = h.createTicket({ by: owner, owner: 'owner', title: 'Ship it', project: 'app', assignee: 'coder' });
+  h.updateTicket(ticket, coder, { status: 'in_progress' });
+  me.call('worktree_create', { ticket, name: 'app' });
+  me.call('worktree_create', { name: 'spare' });
+  boss.call('worktree_create', { project: 'app', name: 'review' });
+  await drain();
+  const path = join(me.home, 'app'), branch = 'ticket/T-' + ticket;
+  const first = commit(path, 'feature', 'one');
+  assert.throws(() => me.call('worktree_push', { name: 'app' }), /read-only/);
+  access('read_write');
+  assert.equal(forgeConnectionView(h).accounts[0].access, 'read_write');
+  assert.throws(() => callTool({ h, staffId: coder }, 'worktree_push', { name: 'app' }), /active session/);
+  assert.throws(() => web.call('worktree_push', { name: 'app' }), /no managed worktree named app/);
+  assert.throws(() => other.call('worktree_push', { name: 'app' }), /no managed worktree named app/);
+  const pushed = await settle(me, me.call('worktree_push', { name: 'app' }));
+  assert.equal(pushed.status, 'ready', pushed.error);
+  assert.equal(pushed.branch, branch);
+  assert.equal(pushed.head, first);
+  assert.equal(pushed.previous, null);
+  assert.equal(git(remote, 'rev-parse', 'refs/heads/' + branch), first, 'GitHub has the topic branch');
+  assert.equal(git(remote, 'rev-parse', 'refs/heads/master'), git(seed, 'rev-parse', 'HEAD'), 'the base is untouched');
+  const mirror = join(context.home, 'mirrors', '101.git');
+  assert.equal(git(mirror, 'rev-parse', 'refs/remotes/origin/' + branch), first, 'the mirror shows the pushed branch as origin/*');
+  assert.ok(credentials.some(c => c.write === true) && credentials.some(c => !c.write), 'the push alone asks for the write credential');
+  const encoded = Buffer.from('x-access-token:' + TOKEN).toString('base64');
+  for (const file of [...files(mirror), ...files(path), ...files(managed.stagingPath('101'))]) {
+    const text = readFileSync(file).toString('latin1');
+    assert.ok(!text.includes(TOKEN) && !text.includes(encoded), 'token persisted in ' + file);
+  }
+  ok('worktree_push publishes the caller\'s own checked-out topic branch through staging, leaving no token on disk');
+
+  // A plain push must fast-forward; force_with_lease replaces only what Serve just fetched.
+  git(seed, 'fetch', '-q', 'origin');
+  git(seed, 'checkout', '-q', '-b', 'theirs', 'origin/' + branch);
+  commit(seed, 'theirs', 'someone else');
+  git(seed, 'push', '-q', 'origin', 'HEAD:refs/heads/' + branch);
+  git(path, 'commit', '-q', '--amend', '-m', 'Rewritten');
+  const rewritten = git(path, 'rev-parse', 'HEAD');
+  const rejected = await settle(me, me.call('worktree_push', { name: 'app' }));
+  assert.equal(rejected.status, 'failed');
+  assert.match(rejected.error, /worktree_fetch, rebase/);
+  const forced = await settle(me, me.call('worktree_push', { name: 'app', force_with_lease: true }));
+  assert.equal(forced.status, 'ready', forced.error);
+  assert.equal(forced.forced, true);
+  assert.equal(git(remote, 'rev-parse', 'refs/heads/' + branch), rewritten);
+  ok('a plain push never drops GitHub commits; force_with_lease replaces the branch as last fetched');
+
+  // Base branches, detached HEADs and other workers' branches are refused.
+  git(path, 'checkout', '-q', '--detach');
+  assert.match((await settle(me, me.call('worktree_push', { name: 'app' }))).error, /detached HEAD/);
+  for (const base of ['master', 'main']) {
+    git(path, 'checkout', '-q', '-b', base);
+    assert.match((await settle(me, me.call('worktree_push', { name: 'app' }))).error, /never pushes a base branch/);
+    git(path, 'checkout', '-q', branch);
+    git(path, 'branch', '-q', '-D', base);
+  }
+  git(path, 'checkout', '-q', '-b', 'lead/review-copy');
+  h.db.run('UPDATE managed_worktrees SET branch=? WHERE staff_id=?', 'lead/review-copy', lead);
+  assert.match((await settle(me, me.call('worktree_push', { name: 'app' }))).error, /another worker/);
+  git(path, 'checkout', '-q', branch);
+  assert.equal(git(remote, 'rev-parse', 'refs/heads/master'), git(seed, 'rev-parse', 'origin/master'));
+  assert.throws(() => git(remote, 'rev-parse', '--verify', '--quiet', 'refs/heads/main'));
+  ok('worktree_push refuses detached HEADs, master, main and the project base, and branches of another worker\'s worktree');
+
+  // ── PR tools through the forge account ──
+  const github = new FakeGithub();
+  github.heads.set(branch, rewritten);
+  let clock = Date.parse('2026-06-01T00:00:00Z');
+  const forge = new GithubForge(h, undefined, github.fetch as typeof fetch, () => clock, store);
+  const writer = new ForgeWriter(h, forge, () => clock);
+  const scheduler = new ForgeScheduler(h, forgeServiceTransport(h, forge), () => clock);
+  scheduler.writer = writer;
+  const cycle = async () => { await scheduler.tick(); await scheduler.settled(); };
+  const result = async (s: typeof me, queued: { operation: number; status: string }) => {
+    assert.equal(queued.status, 'pending');
+    await cycle();
+    return s.call('forge_op_status', { operation: queued.operation });
+  };
+
+  assert.throws(() => me.call('pr_create', { name: 'spare', title: 'Nothing pushed' }), /Push the worktree first/);
+  assert.throws(() => me.call('pr_create', { name: 'app', title: '  ' }), /title/);
+  const created = await result(me, me.call('pr_create', { name: 'app', title: 'Ship it', body: 'Details.' }));
+  assert.equal(created.status, 'ready', created.error);
+  const pr = 'https://github.com/acme/app/pull/1';
+  assert.equal(created.pr, pr);
+  assert.equal(created.draft, true, 'draft by default');
+  assert.equal(created.base, 'master');
+  assert.equal(created.branch, branch);
+  assert.equal(created.linked_ticket, 'T-' + ticket);
+  assert.ok(h.codeRefs(ticket).some(r => r.pr_url === pr), 'the PR is linked to the worktree\'s ticket');
+  assert.deepEqual(github.writes[0], { method: 'POST', path: '/repos/acme/app/pulls',
+    body: { title: 'Ship it', body: 'Details.', head: branch, base: 'master', draft: true, maintainer_can_modify: false } });
+  const duplicate = await result(me, me.call('pr_create', { name: 'app', title: 'Again' }));
+  assert.match(duplicate.error, /already exists/);
+  ok('pr_create opens a draft PR for the pushed branch against the project base and links it to the ticket');
+
+  // pr_update: author, linked ticket people and managers; others in the project may comment but not edit.
+  assert.throws(() => web.call('pr_update', { pr, title: 'x' }), /do not cover a project/);
+  assert.throws(() => other.call('pr_update', { pr, title: 'x' }), /Only the PR's author/);
+  assert.throws(() => me.call('pr_update', { pr }), /title, body or draft/);
+  assert.throws(() => me.call('pr_update', { pr: 'https://github.com/acme/elsewhere/pull/1', title: 'x' }), /not linked to an active project/);
+  const renamed = await result(me, me.call('pr_update', { pr, title: 'Ship it now', body: 'More.' }));
+  assert.equal(renamed.title, 'Ship it now');
+  const ready = await result(me, me.call('pr_update', { pr, draft: false }));
+  assert.equal(ready.status, 'ready', ready.error);
+  assert.equal(ready.draft, false, 'without a CI gate the author marks it ready directly');
+  assert.throws(() => boss.call('pr_update', { pr, title: 'x' }), /Only the PR's author/, 'a company-wide role may comment but not edit');
+  const managerCall = (name: string, args: unknown) => JSON.parse(callTool({ h, staffId: robot }, name, args));
+  const back = managerCall('pr_update', { pr, draft: true });
+  await cycle();
+  assert.equal(managerCall('forge_op_status', { operation: back.operation }).draft, true, 'a manager may return it to draft');
+  ok('pr_update changes title, body and draft state for the author and refuses other agents and unlinked repositories');
+
+  // Under a CI gate, ready needs every required check passing on the exact current head.
+  setForgeCiPolicy(h, owner, { account_id: account.id, repository: 'acme/app', checks: [{ name: 'test', publisher: 'github-actions' }] });
+  setForgeCiPolicy(h, owner, { project: 'app', gate: true });
+  assert.match((await result(me, me.call('pr_update', { pr, draft: false }))).error, /test \(not run\)/);
+  github.checks.set(rewritten, [{ id: 1, name: 'test', status: 'completed', conclusion: 'failure' }]);
+  assert.match((await result(me, me.call('pr_update', { pr, draft: false }))).error, /test \(failure\)/);
+  github.checks.set(rewritten, [{ id: 1, name: 'test', status: 'completed', conclusion: 'failure' }, { id: 2, name: 'test', status: 'completed', conclusion: 'success' }]);
+  github.afterReady = row => { row.head = SHA('d'); };
+  const raced = await result(me, me.call('pr_update', { pr, draft: false }));
+  assert.match(raced.error, /head moved/);
+  assert.equal(github.pulls.get(1).draft, true, 'a push during the flip returns it to draft');
+  github.afterReady = undefined;
+  github.pulls.get(1).head = rewritten;
+  const gatedReady = await result(me, me.call('pr_update', { pr, draft: false }));
+  assert.equal(gatedReady.draft, false, gatedReady.error);
+  assert.equal(github.pulls.get(1).draft, false);
+  ok('under the CI gate, ready needs green required checks on the current head and is undone if the head moves');
+
+  // Under the gate a PR is never created ready: it starts as a draft and stays one until its checks pass.
+  const spareHead = commit(join(me.home, 'spare'), 'spare', 'two');
+  assert.equal((await settle(me, me.call('worktree_push', { name: 'spare' }))).status, 'ready');
+  github.heads.set('coder/spare', spareHead);
+  const direct = await result(me, me.call('pr_create', { name: 'spare', title: 'Ready at once', draft: false }));
+  assert.equal(direct.status, 'ready', direct.error);
+  assert.equal(direct.draft, true);
+  assert.match(direct.ready_held, /^Created as a draft\. .*test \(not run\)/);
+  assert.equal(github.writes.find(w => w.path === '/repos/acme/app/pulls' && w.body.head === 'coder/spare')!.body.draft, true);
+  assert.equal(github.pulls.get(direct.number).draft, true);
+  ok('under the CI gate, pr_create with draft:false creates a draft and leaves it one while required checks are missing');
+
+  // Comments, inline comments and replies are recorded as Headcount's own, so the observer never notifies about them.
+  h.updateTicket(ticket, coder, { result: 'Draft at ' + pr });
+  await cycle();   // the observer baselines the PR
+  assert.throws(() => me.call('pr_comment', { pr, body: 'x', in_reply_to: 1, path: 'a' }), /reply takes only/);
+  assert.throws(() => me.call('pr_comment', { pr, body: 'x', path: 'src/a.ts' }), /both path and line/);
+  assert.throws(() => me.call('pr_comment', { pr, body: 'x', path: '../etc/passwd', line: 1 }), /relative to the repository root/);
+  const general = await result(other, other.call('pr_comment', { pr, body: 'Looks good.' }));
+  assert.equal(general.kind, 'issue_comment', general.error);
+  const inline = await result(me, me.call('pr_comment', { pr, body: 'Fixed here.', path: 'feature', line: 1 }));
+  assert.equal(inline.kind, 'review_comment');
+  assert.equal(inline.commit_id, rewritten, 'inline comments anchor to the PR head');
+  assert.deepEqual(github.writes.at(-1)!.body, { body: 'Fixed here.', commit_id: rewritten, path: 'feature', line: 1, side: 'RIGHT' });
+  const reply = await result(me, me.call('pr_comment', { pr, body: 'Done.', in_reply_to: inline.comment_id }));
+  assert.equal(github.writes.at(-1)!.path, `/repos/acme/app/pulls/1/comments/${inline.comment_id}/replies`);
+  assert.equal(reply.kind, 'review_comment');
+  const own = h.db.all<{ self_authored: number }>('SELECT self_authored FROM forge_pr_feedback WHERE repo_id=? AND pr_number=1', '101');
+  assert.equal(own.length, 3);
+  assert.ok(own.every(row => row.self_authored === 1));
+  clock += 31_000;
+  github.comments.push({ kind: 'issue_comment', pr: 1, raw: { id: 999, node_id: 'C_999', user: { login: 'reviewer' }, author_association: 'MEMBER',
+    body: 'One question.', html_url: pr + '#c999', issue_url: 'https://api.github.com/repos/acme/app/issues/1', created_at: new Date(clock).toISOString() } });
+  await cycle();
+  const notices = h.db.all<{ body: string }>(`SELECT n.body FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND e.type='ticket.pr_feedback'`, coder);
+  assert.equal(notices.length, 1, 'a reviewer\'s comment notifies');
+  assert.match(notices[0].body, /One question/);
+  assert.doesNotMatch(notices[0].body, /Looks good|Fixed here|Done\./, 'Headcount\'s own posts never notify');
+  ok('pr_comment posts conversation comments, inline comments on the head and replies, and never self-notifies');
+
+  // Review threads resolve and reopen only on their own PR.
+  github.threads.set('PRRT_1', { pr: 1, resolved: false });
+  github.threads.set('PRRT_9', { pr: 2, resolved: false });
+  assert.throws(() => me.call('pr_thread_resolve', { pr, thread: 'bad id!' }), /node_id/);
+  assert.match((await result(me, me.call('pr_thread_resolve', { pr, thread: 'PRRT_9' }))).error, /not on this pull request/);
+  assert.equal((await result(me, me.call('pr_thread_resolve', { pr, thread: 'PRRT_1' }))).resolved, true);
+  assert.equal(github.threads.get('PRRT_1')!.resolved, true);
+  assert.equal((await result(other, other.call('pr_thread_resolve', { pr, thread: 'PRRT_1', resolved: false }))).resolved, false);
+  ok('pr_thread_resolve resolves and reopens threads of the named PR only');
+
+  // Authority is derived again when Serve runs a queued write: a binding or role revoked after queueing refuses it.
+  const writesBefore = github.writes.length, remoteBefore = git(remote, 'rev-parse', 'refs/heads/' + branch);
+  commit(path, 'later', 'three');
+  const staleComment = other.call('pr_comment', { pr, body: 'Queued before the unlink.' });
+  const stalePush = me.call('worktree_push', { name: 'app' });
+  setProjectForgeRepository(h, owner, { project: 'app', account_id: account.id, repository_id: '101', base: null });
+  assert.match((await result(other, staleComment)).error, /not linked to an active project/);
+  await drain();
+  assert.match(me.call('forge_op_status', { operation: stalePush.operation }).error, /no longer links its repository/);
+  setProjectForgeRepository(h, owner, { project: 'app', account_id: account.id, repository_id: '101', base: 'master' });
+  const roleComment = other.call('pr_comment', { pr, body: 'Queued before the role moved.' });
+  const moveRole = (slug: string) => h.db.run("UPDATE positions SET project_id=(SELECT id FROM projects WHERE slug=?) WHERE slug='app-coder'", slug);
+  moveRole('web');
+  assert.match((await result(other, roleComment)).error, /do not cover a project/);
+  moveRole('app');
+  assert.equal(github.writes.length, writesBefore, 'no stale write reached GitHub');
+  assert.equal(git(remote, 'rev-parse', 'refs/heads/' + branch), remoteBefore, 'no stale push reached GitHub');
+  git(path, 'reset', '-q', '--hard', 'HEAD~1');
+  ok('a queued write whose project link or role was revoked before it ran is refused before anything changes');
+
+  // GitHub refusals carry its reason and the permission hint; read-only accounts refuse before anything is queued.
+  github.refuse = { status: 403, message: 'Resource not accessible by personal access token' };
+  const denied = await result(me, me.call('pr_comment', { pr, body: 'Denied.' }));
+  assert.match(denied.error, /403: Resource not accessible.*Pull requests: Read and write/);
+  assert.ok(!denied.error.includes(TOKEN));
+  github.refuse = undefined;
+  assert.throws(() => web.call('forge_op_status', { operation: denied.operation }), /Only the requester/);
+  access('read_only');
+  for (const [name, args] of [['pr_update', { pr, title: 'x' }], ['pr_comment', { pr, body: 'x' }],
+    ['pr_thread_resolve', { pr, thread: 'PRRT_1' }], ['worktree_push', { name: 'app' }], ['pr_create', { name: 'app', title: 'x' }]] as const)
+    assert.throws(() => me.call(name, args), /read-only/, name);
+  const queuedBefore = h.db.get<{ n: number }>("SELECT count(*) n FROM forge_write_ops WHERE state='pending'")!.n;
+  assert.equal(queuedBefore, 0);
+  ok('GitHub refusals report its reason without the token; read-only accounts refuse every write tool');
+
+  // Auto-ready: a signed-off draft becomes ready once, on the signed-off head, through the forge account.
+  access('read_write');
+  setForgeCiPolicy(h, owner, { project: 'app', gate: false });
+  github.pulls.get(1).draft = true;
+  h.prHeadReader = () => ({ head: rewritten, state: 'OPEN' });
+  h.signOffTicket(coder, ticket, 'Verified', [pr]);
+  assert.equal(h.ticket(ticket).status, 'signed_off');
+  await cycle();
+  assert.equal(github.pulls.get(1).draft, false, 'signed-off draft marked ready');
+  assert.ok(h.db.get("SELECT 1 FROM events WHERE type='pr.ready' AND entity_id=?", ticket));
+  const flips = github.writes.filter(w => /markPullRequestReadyForReview/.test(w.body?.query ?? '')).length;
+  await cycle();
+  assert.equal(github.writes.filter(w => /markPullRequestReadyForReview/.test(w.body?.query ?? '')).length, flips, 'once per signed-off head');
+
+  const moved = h.createTicket({ by: owner, owner: 'owner', title: 'Moved', project: 'app', assignee: 'coder' });
+  h.updateTicket(moved, coder, { status: 'in_progress' });
+  github.pulls.set(2, { number: 2, node_id: 'PR_2', state: 'open', merged: false, draft: true, title: 'Moved', ref: 'other', base: 'master', head: SHA('e') });
+  h.signOffTicket(coder, moved, 'Verified', ['https://github.com/acme/app/pull/2']);
+  github.pulls.get(2).head = SHA('f');
+  await cycle();
+  assert.equal(github.pulls.get(2).draft, true, 'a moved head is not marked ready');
+  assert.match(h.db.get<{ summary: string }>("SELECT summary FROM events WHERE type='pr.ready_held' AND entity_id=?", moved)!.summary, /moved since sign-off/);
+  ok('a signed-off draft is marked ready once through the forge account, and held when its head moved');
+  console.log(`forge writes: ${count} checks passed`);
+} finally {
+  h.db.raw.close();
+}

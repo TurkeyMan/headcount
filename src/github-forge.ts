@@ -90,6 +90,10 @@ const configSchema = z.strictObject({
   githubOwnerIds: z.array(z.string().regex(ID)).min(1).max(100),
 });
 type Config = z.infer<typeof configSchema>;
+/** One repository resolved for a write: its current API path and the write-enabled account's token. */
+export type WriteRepo = { path: string; name: string; token: string; signal: AbortSignal; repoId: string };
+export type PullView = { number: number; node_id: string; url: string; state: 'open' | 'closed'; merged: boolean; draft: boolean;
+  head: string; head_ref: string; head_repo: string; base: string; title: string };
 type Attempt = { state: string; browser: ForgeBrowser; verifier: string; installationId?: string; expires: number;
   result: ForgeConnectStatus; repositories?: RepositoryInput[] };
 type Binding = { installationId: string; repositories: RepositoryInput[] };
@@ -417,16 +421,19 @@ export class GithubForge implements ForgeService {
   }
 
   /**
-   * A token for Serve's own Git reads of one linked repository in any company this Serve schedules. Token accounts use their
-   * stored token; App accounts mint a repository-scoped installation token with Contents: Read. Never passed to workers.
+   * A token for Serve's own Git reads of one linked repository in any company this Serve schedules, or for a push when
+   * `write` is set. Token accounts use their stored token; App accounts mint a repository-scoped installation token with
+   * Contents: Read and never write. A write needs an account a human manager opted into read_write. Never passed to workers.
    */
-  async gitToken(h: Harness, accountId: number, repoId: string): Promise<string> {
-    const row = h.db.get<{ provider: string; credential_ref: string | null; owner_id: string | null; state: string; installation_id: string }>(
-      'SELECT provider,credential_ref,owner_id,state,installation_id FROM forge_accounts WHERE id=?', accountId);
+  async gitToken(h: Harness, accountId: number, repoId: string, write = false): Promise<string> {
+    const row = h.db.get<{ provider: string; credential_ref: string | null; owner_id: string | null; state: string; installation_id: string; access: string }>(
+      'SELECT provider,credential_ref,owner_id,state,installation_id,access FROM forge_accounts WHERE id=?', accountId);
     if (!row?.credential_ref || !row.owner_id || row.state === 'disconnected')
       throw new HarnessError('The forge account for this repository is not connected. A manager reconnects it in Company Settings.');
     if (!ID.test(repoId) || !h.db.get('SELECT 1 FROM forge_account_repositories WHERE account_id=? AND repo_id=?', accountId, repoId))
       throw new HarnessError('The forge account no longer lists this repository.');
+    if (write && (row.access !== 'read_write' || row.provider !== GITHUB_PAT))
+      throw new HarnessError('The forge account for this repository is read-only. A human manager allows writes in Company Settings → Forge accounts.');
     if (row.provider === GITHUB_PAT) {
       const token = this.tokenStore?.read(h.context.id, row.credential_ref);
       if (!token) throw new HarnessError('Serve has no stored GitHub token for this account. Reconnect it in Company Settings.');
@@ -436,6 +443,120 @@ export class GithubForge implements ForgeService {
     this.binding(row.credential_ref);
     try { return await this.installationToken(row.installation_id, repoId, AbortSignal.timeout(7500), { contents: 'read', metadata: 'read' }); }
     catch { throw new HarnessError('GitHub did not issue a repository read token. The GitHub App needs Contents: Read on this repository.'); }
+  }
+
+  // ───────────── writes through a read_write token account ─────────────
+
+  /** The repository's current path and the account's token, for one write operation. */
+  async writable(h: Harness, accountId: number, repoId: string): Promise<WriteRepo> {
+    const token = await this.gitToken(h, accountId, repoId, true);
+    const signal = AbortSignal.timeout(30_000);
+    const repo = await this.body('/repositories/' + repoId, token, { signal });
+    if (idOf(repo.id) !== repoId || /\/\.{1,2}$/.test(repo.full_name)) throw new HarnessError('GitHub returned a different repository.');
+    const name = checked(repo.full_name, REPO);
+    return { path: '/repos/' + name, name, token, signal, repoId };
+  }
+
+  /** A refused write, with GitHub's own reason (bounded, control characters removed) and what the token needs. */
+  private async refusal(response: Response) {
+    let reason = '';
+    try {
+      const body = await responseJson(response, 64 * 1024);
+      const details = Array.isArray(body?.errors) ? body.errors.map((e: any) => typeof e === 'string' ? e : e?.message).filter((e: unknown) => typeof e === 'string') : [];
+      reason = [typeof body?.message === 'string' ? body.message : '', ...details].filter(Boolean).join(': ');
+    } catch { /* no readable reason */ }
+    reason = reason.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 300);
+    const status = response.status, { retryAt } = resultStatus(response, this.clock());
+    const hint = retryAt !== undefined ? ' GitHub rate limited the request; try again later.'
+      : status === 401 || status === 403 || status === 404 ? ' The connected token needs Contents and Pull requests: Read and write on this repository.' : '';
+    return new HarnessError(`GitHub refused the change (${status}${reason ? ': ' + reason : ''}).${hint}`);
+  }
+
+  private async send(repo: WriteRepo, method: string, path: string, payload: unknown) {
+    const response = await this.api(path, repo.token, { method, signal: repo.signal,
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+    if (!response.ok) throw await this.refusal(response);
+    return responseJson(response);
+  }
+
+  private async mutate(repo: WriteRepo, query: string, variables: Record<string, unknown>) {
+    const response = await this.api('/graphql', repo.token, { method: 'POST', signal: repo.signal,
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query, variables }) });
+    if (!response.ok) throw await this.refusal(response);
+    const body = await responseJson(response);
+    if (Array.isArray(body?.errors) && body.errors.length) {
+      const reason = String(body.errors[0]?.message ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 300);
+      throw new HarnessError('GitHub refused the change' + (reason ? ': ' + reason : '.') +
+        (/permission|not accessible|forbidden/i.test(reason) ? ' The connected token needs Pull requests: Read and write on this repository.' : ''));
+    }
+    if (!body?.data) throw new HarnessError('GitHub returned an unreadable answer.');
+    return body.data;
+  }
+
+  private pullView(raw: any, repo: WriteRepo, number?: string): PullView {
+    if ((number !== undefined && idOf(raw?.number) !== number) || idOf(raw?.base?.repo?.id) !== repo.repoId)
+      throw new HarnessError('GitHub returned a different pull request.');
+    return { number: Number(checked(idOf(raw.number), ID)), node_id: checked(raw.node_id, NODE), url: githubLink(raw.html_url),
+      state: raw.state === 'open' ? 'open' : 'closed', merged: raw.merged === true, draft: raw.draft === true,
+      head: checked(raw.head?.sha, SHA), head_ref: checked(raw.head?.ref, REF), head_repo: idOf(raw.head?.repo?.id),
+      base: checked(raw.base?.ref, REF), title: typeof raw.title === 'string' ? raw.title : '' };
+  }
+
+  async pull(repo: WriteRepo, number: number): Promise<PullView> {
+    const n = checked(String(number), ID);
+    return this.pullView(await this.body(repo.path + '/pulls/' + n, repo.token, { signal: repo.signal }), repo, n);
+  }
+
+  async createPull(repo: WriteRepo, input: { title: string; body: string; head: string; base: string; draft: boolean }) {
+    return this.pullView(await this.send(repo, 'POST', repo.path + '/pulls', {
+      title: input.title, body: input.body, head: checked(input.head, REF), base: checked(input.base, REF), draft: input.draft,
+      maintainer_can_modify: false }), repo);
+  }
+
+  async editPull(repo: WriteRepo, number: number, input: { title?: string; body?: string }) {
+    const n = checked(String(number), ID);
+    return this.pullView(await this.send(repo, 'PATCH', repo.path + '/pulls/' + n, input), repo, n);
+  }
+
+  /** Draft and ready exist only in GitHub's GraphQL API. Returns the PR's draft state afterwards. */
+  async setDraft(repo: WriteRepo, nodeId: string, draft: boolean): Promise<boolean> {
+    const field = draft ? 'convertPullRequestToDraft' : 'markPullRequestReadyForReview';
+    const data = await this.mutate(repo, `mutation($id:ID!){${field}(input:{pullRequestId:$id}){pullRequest{id isDraft}}}`,
+      { id: checked(nodeId, NODE) });
+    const result = data?.[field]?.pullRequest;
+    if (result?.id !== nodeId || typeof result.isDraft !== 'boolean') throw new HarnessError('GitHub returned an unreadable answer.');
+    return result.isDraft;
+  }
+
+  /** A conversation comment, an inline comment on a file line of the given commit, or a reply to an inline comment. */
+  async comment(repo: WriteRepo, number: number, input: { body: string; path?: string; line?: number; side?: 'LEFT' | 'RIGHT';
+    start_line?: number; commit?: string; in_reply_to?: number }): Promise<FeedbackItem> {
+    const n = checked(String(number), ID);
+    if (input.in_reply_to !== undefined) return feedbackItem('review_comment', await this.send(repo, 'POST',
+      `${repo.path}/pulls/${n}/comments/${checked(String(input.in_reply_to), ID)}/replies`, { body: input.body }), n);
+    if (input.path !== undefined) return feedbackItem('review_comment', await this.send(repo, 'POST', `${repo.path}/pulls/${n}/comments`, {
+      body: input.body, commit_id: checked(input.commit, SHA), path: checked(input.path, PATH), line: input.line, side: input.side ?? 'RIGHT',
+      ...(input.start_line !== undefined ? { start_line: input.start_line, start_side: input.side ?? 'RIGHT' } : {}) }), n);
+    return feedbackItem('issue_comment', await this.send(repo, 'POST', `${repo.path}/issues/${n}/comments`, { body: input.body }), n);
+  }
+
+  /** Resolve or unresolve a review thread, after confirming it belongs to this pull request. */
+  async resolveThread(repo: WriteRepo, number: number, threadId: string, resolved: boolean) {
+    const id = checked(threadId, NODE);
+    const found = await this.mutate(repo, 'query($id:ID!){node(id:$id){... on PullRequestReviewThread{id pullRequest{number repository{databaseId}}}}}', { id });
+    const owner = found?.node?.pullRequest;
+    if (found?.node?.id !== id || owner?.number !== number || idOf(owner?.repository?.databaseId) !== repo.repoId)
+      throw new HarnessError('That review thread is not on this pull request.');
+    const field = resolved ? 'resolveReviewThread' : 'unresolveReviewThread';
+    const data = await this.mutate(repo, `mutation($id:ID!){${field}(input:{threadId:$id}){thread{id isResolved}}}`, { id });
+    const thread = data?.[field]?.thread;
+    if (thread?.id !== id || typeof thread.isResolved !== 'boolean') throw new HarnessError('GitHub returned an unreadable answer.');
+    return thread.isResolved as boolean;
+  }
+
+  /** Check runs on a head, for the CI gate on a ready flip. */
+  async headChecks(repo: WriteRepo, head: string, base: string) {
+    return this.checks(repo, head, base);
   }
 
   async readPull(p: Parameters<ForgeService['readPull']>[0]): Promise<PullResponse> {
@@ -586,7 +707,11 @@ export class GithubForge implements ForgeService {
   }
 
   async readChecks(p: Parameters<ForgeService['readChecks']>[0]): Promise<Omit<CheckObservation, 'key'>> {
-    const head = checked(p.head, SHA), base = checked(p.base, REF), repo = await this.repository(p);
+    return this.checks(await this.repository(p), p.head, p.base);
+  }
+
+  private async checks(repo: { path: string; token: string; signal: AbortSignal }, sha: string, ref: string): Promise<Omit<CheckObservation, 'key'>> {
+    const head = checked(sha, SHA), base = checked(ref, REF);
     const body = await this.body(repo.path + '/commits/' + head + '/check-runs?filter=latest&per_page=100', repo.token, { signal: repo.signal });
     if (!Array.isArray(body.check_runs) || body.total_count > 100 || body.check_runs.length !== body.total_count)
       throw new Error('Invalid GitHub check inventory');

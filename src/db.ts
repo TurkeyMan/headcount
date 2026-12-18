@@ -210,9 +210,27 @@ CREATE TABLE IF NOT EXISTS managed_worktrees (
   id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER NOT NULL,
   project_id INTEGER NOT NULL REFERENCES projects(id), ticket_id INTEGER REFERENCES tickets(id),
   account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, home TEXT NOT NULL, path TEXT NOT NULL, branch TEXT NOT NULL,
-  base_ref TEXT NOT NULL, base TEXT NOT NULL, created_at TEXT NOT NULL, removed_at TEXT
+  base_ref TEXT NOT NULL, base TEXT NOT NULL, created_at TEXT NOT NULL, removed_at TEXT,
+  pushed_branch TEXT, pushed_head TEXT   -- the branch and commit the last worktree_push published
 );
 CREATE UNIQUE INDEX IF NOT EXISTS managed_worktrees_live ON managed_worktrees(path) WHERE removed_at IS NULL;
+-- Agents' writes through a write-enabled forge account: pushes of their managed worktrees and PR changes. Tools queue them;
+-- the Host, which alone holds credentials, runs them. args is the validated request; result is what forge_op_status returns.
+CREATE TABLE IF NOT EXISTS forge_write_ops (
+  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('push','pr_create','pr_update','pr_comment','pr_resolve')),
+  staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER, project_id INTEGER NOT NULL REFERENCES projects(id),
+  ticket_id INTEGER REFERENCES tickets(id), account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, worktree_id INTEGER,
+  pr_number INTEGER, args TEXT NOT NULL DEFAULT '{}',
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','ready','failed')),
+  result TEXT, error TEXT, created_at TEXT NOT NULL, finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS forge_write_ops_pending ON forge_write_ops(op, id) WHERE state='pending';
+-- Signed-off PR heads Serve has made ready (or decided not to) through a write-enabled forge account.
+CREATE TABLE IF NOT EXISTS forge_pr_ready (
+  ticket_id INTEGER NOT NULL REFERENCES tickets(id), pr TEXT NOT NULL, head TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('done','held','skipped','failed')), detail TEXT NOT NULL, at TEXT NOT NULL,
+  PRIMARY KEY (ticket_id, pr, head)
+);
 -- structured state of a ticket or project: what is in scope, the risks and considerations, checklist entries.
 -- open -> done when addressed; struck when the assessment turned out wrong (kept, crossed out, with the reason).
 CREATE TABLE IF NOT EXISTS items (
@@ -578,6 +596,8 @@ export class DB {
         this.ensureColumn('review_rounds', 'criteria_json', 'TEXT');   // T-245: the criteria snapshot this round is judged against
         this.ensureColumn('projects', 'rebase_behind_limit', 'INTEGER');   // T-247: overrides company pr.rebase_behind_limit; NULL inherits, 0 is off
         this.ensureColumn('forge_accounts', 'access', "TEXT NOT NULL DEFAULT 'read_only' CHECK (access IN ('read_only','read_write'))");
+        this.ensureColumn('managed_worktrees', 'pushed_branch', 'TEXT');
+        this.ensureColumn('managed_worktrees', 'pushed_head', 'TEXT');
         this.ensureColumn('notices', 'claimed_session', 'INTEGER');   // delivery ownership, not the addressee (D-1)
         this.ensureColumn('notices', 'broadcast_pending', 'INTEGER NOT NULL DEFAULT 0');
         this.raw.exec('CREATE INDEX IF NOT EXISTS notices_broadcast_pending ON notices(staff_id) WHERE broadcast_pending=1');
