@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,6 +39,11 @@ export async function forkClaudeSession(env: NodeJS.ProcessEnv, source: string, 
 }
 
 type NativeRow = { id: unknown; title?: unknown; cwd?: unknown; model?: unknown; effort?: unknown; updated?: unknown };
+type CodexThreadPage = {
+  data: { id: unknown; cwd?: unknown; name?: unknown; preview?: unknown; model?: unknown;
+    reasoningEffort?: unknown; updatedAt?: number }[];
+  nextCursor?: string | null;
+};
 type ExternalSession = { id: string; profile: string; title: string; cwd: string; model: string | null; effort: string | null;
   updated: number | null; launch: 'original' | 'home' | 'unavailable'; liveCheckout: boolean };
 export type NativeSessionList = (h: Harness, account: Account) => Promise<NativeRow[]>;
@@ -48,13 +54,26 @@ const allNativeSessions: NativeSessionList = async (h, account) => {
     model: z.string().optional(), effort: z.string().optional(), updated: z.number().optional() })).parse(await claudeProfile(env, ['list']));
   if (account.provider === 'codex') {
     const srv = new CodexServer({ env });
+    const timer = setTimeout(() => srv.kill(), 15_000);
     try {
       await srv.init();
-      const { data } = await srv.request<{ data: { id: unknown; cwd?: unknown; name?: unknown; preview?: unknown; model?: unknown;
-        reasoningEffort?: unknown; updatedAt?: number }[] }>('thread/list', { limit: 160, sortKey: 'updated_at', archived: false }, 15_000);
-      return data.map(t => ({ id: t.id, title: t.name || t.preview, cwd: t.cwd, model: t.model, effort: t.reasoningEffort,
-        updated: t.updatedAt && t.updatedAt * 1000 }));
-    } finally { srv.kill(); }
+      const rows = new Map<unknown, NativeRow>();
+      const cursors = new Set<string>();
+      let cursor: string | undefined;
+      // Read a bounded recent window. Eligibility and search apply before the picker limit.
+      for (let page = 0; page < 20; page++) {
+        const { data, nextCursor }: CodexThreadPage = await srv.request('thread/list',
+          { limit: 160, sortKey: 'updated_at', archived: false, ...(cursor ? { cursor } : {}) }, 15_000);
+        for (const t of data.slice(0, 160)) {
+          if (!rows.has(t.id)) rows.set(t.id, { id: t.id, title: t.name || t.preview, cwd: t.cwd, model: t.model,
+            effort: t.reasoningEffort, updated: t.updatedAt && t.updatedAt * 1000 });
+        }
+        if (!nextCursor || cursors.has(nextCursor)) break;
+        cursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+      return [...rows.values()];
+    } finally { clearTimeout(timer); srv.kill(); }
   }
 
   const proc = spawnAgyAcp(env, tmpdir());
@@ -80,14 +99,16 @@ const allNativeSessions: NativeSessionList = async (h, account) => {
 
 export class SessionImports {
   constructor(peers: readonly Harness[], listNative = allNativeSessions,
-    checkout = resolve(import.meta.dirname, '..')) {
+    checkout = resolve(import.meta.dirname, '..'), temp = tmpdir()) {
     this.peers = peers;
     this.listNative = listNative;
     this.checkout = checkout;
+    this.temp = temp;
   }
   private readonly peers: readonly Harness[];
   private readonly listNative: NativeSessionList;
   private readonly checkout: string;
+  private readonly temp: string;
 
   private readonly importing = new Set<string>();
 
@@ -101,7 +122,7 @@ export class SessionImports {
       .map(a => ({ name: a.name, runtime: PROVIDER_LABEL[a.provider] }));
   }
 
-  private async select(h: Harness, by: number, name: string) {
+  private async select(h: Harness, by: number, name: string, source?: string) {
     this.requireHuman(h, by);
     if (!this.accounts(h, by).some(a => a.name === name)) throw new HarnessError('Choose a runnable account with a session profile.');
     const account = h.account(name), companies = new Set([h, ...this.peers]);
@@ -123,17 +144,24 @@ export class SessionImports {
       for (const { id } of ids) owned.add(id);
     }
     const rows: ExternalSession[] = [];
-    for (const row of native.slice(0, 160)) {
+    const checkout = canonicalIfAvailable(this.checkout) ?? this.checkout;
+    const temp = canonicalIfAvailable(this.temp) ?? this.temp;
+    for (const row of native) {
       const id = nativeId.safeParse(row.id);
-      if (!id.success || owned.has(id.data) || typeof row.cwd !== 'string' || !isAbsolute(row.cwd) || row.cwd.length > 1024) continue;
+      if (!id.success || (source && id.data !== source) || owned.has(id.data) ||
+          typeof row.cwd !== 'string' || !isAbsolute(row.cwd) || row.cwd.length > 1024) continue;
       const actual = canonicalIfAvailable(row.cwd);
       if (homes.some(home => containsPath(home, row.cwd as string) || actual && containsPath(home, actual))) continue;
+      if (account.provider === 'claude') {
+        if (!actual || containsPath(this.temp, row.cwd) || containsPath(temp, actual)) continue;
+        try { if (!statSync(actual).isDirectory()) continue; }
+        catch { continue; }
+      }
       const model = boundedString(row.model, 160) || null;
       if (account.provider === 'gemini' && model && agyModelBucket(model) !== agyBucket(account)) continue;
       const effort = boundedString(row.effort, 20) || null;
       let cwd = row.cwd, launch: ExternalSession['launch'] = 'original';
       try { cwd = h.importWorkdir(cwd); } catch { launch = account.provider === 'codex' ? 'home' : 'unavailable'; }
-      const checkout = canonicalIfAvailable(this.checkout) ?? this.checkout;
       rows.push({ id: id.data, profile, title: boundedString(row.title, 180) || basename(cwd), cwd, model, effort,
         updated: typeof row.updated === 'number' && row.updated > 0 && row.updated <= 8.64e15 ? row.updated : null, launch,
         liveCheckout: containsPath(checkout, actual ?? cwd) || containsPath(actual ?? cwd, checkout) });
@@ -141,8 +169,10 @@ export class SessionImports {
     return { account, rows };
   }
 
-  async list(h: Harness, by: number, name: string) {
-    return (await this.select(h, by, name)).rows;
+  async list(h: Harness, by: number, name: string, query = '') {
+    const { rows } = await this.select(h, by, name);
+    const needle = query.trim().slice(0, 256).toLowerCase();
+    return rows.filter(row => [row.title, row.cwd, row.id].some(value => value.toLowerCase().includes(needle))).slice(0, 160);
   }
 
   async import(h: Harness, by: number, raw: unknown) {
@@ -152,7 +182,7 @@ export class SessionImports {
     if (!input.success) throw new HarnessError('Choose a session, confirm its working folder and enter a worker name.');
     const p = input.data;
     if (nativeSessionProfile(h.account(p.account)) !== p.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
-    const { account, rows } = await this.select(h, by, p.account);
+    const { account, rows } = await this.select(h, by, p.account, p.id);
     const row = rows.find(r => r.id === p.id);
     if (!row || row.cwd !== p.cwd || row.launch !== p.launch) throw new HarnessError('The source session or working folder changed. Reload the list before importing.');
     if (row.profile !== p.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);

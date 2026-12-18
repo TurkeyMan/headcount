@@ -414,7 +414,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const routes: [key: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET /api/session-import/accounts', /^\/api\/session-import\/accounts$/, () => sessionImports().accounts(h, meId)],
     ['GET /api/session-import/list', /^\/api\/session-import\/list$/, (_m, _b, url) =>
-      sessionImports().list(h, meId, url.searchParams.get('account') ?? '')],
+      sessionImports().list(h, meId, url.searchParams.get('account') ?? '', url.searchParams.get('q') ?? '')],
     ['POST /api/session-import', /^\/api\/session-import$/, (_m, body) => sessionImports().import(h, meId, body)],
     ['GET /api/forge/accounts', /^\/api\/forge\/accounts$/, () => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer forge accounts');

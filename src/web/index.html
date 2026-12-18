@@ -1598,15 +1598,18 @@ function poolSessionImport(pos, accounts, dialog, current, setBusy, back) {
   const account = el('select', { 'aria-label': 'Import account' }, el('option',{value:''},'Choose an account'),
     accounts.map(a=>el('option',{value:a.name},`${a.name} · ${a.runtime}`)));
   const sessions = el('select', { 'aria-label': 'External session', disabled:true });
+  const search = el('input', { type:'search', 'aria-label':'Search sessions', placeholder:'Title, folder, or session ID',
+    maxlength:256, autocomplete:'off', disabled:true });
   const name = el('input', { id:'import-worker-name', maxlength:80, autocomplete:'off' });
   const details = el('div', { 'aria-live':'polite' });
   const notice = el('p', { role:'status' });
   const confirm = el('input', { type:'checkbox', disabled:true });
   const submit = el('button', { type:'submit', class:'primary', disabled:true }, 'Import worker');
   const cancel = el('button', { type:'button', onclick:back }, 'Back');
-  let candidates = [], generation = 0, saving = false;
+  let initial = [], candidates = [], generation = 0, saving = false, searchTimer;
   const pane = el('form', {},
-    field('Account',account), field('Session',sessions), el('label',{for:name.id},'Worker name'), name, details,
+    field('Account',account), field('Search sessions',search), field('Session',sessions),
+    el('label',{for:name.id},'Worker name'), name, details,
     el('label',{},confirm,' I confirm the working directory shown above.'), notice,
     el('div',{class:'actions'},submit,cancel));
   const active = () => current() && pane.isConnected;
@@ -1616,29 +1619,66 @@ function poolSessionImport(pos, accounts, dialog, current, setBusy, back) {
     confirm.disabled = !row || row.launch === 'unavailable' || saving;
     submit.disabled = confirm.disabled || !confirm.checked || !handleFromName(name.value);
   };
+  function showSessions(rows, preserveSelection = false) {
+    const selected = preserveSelection && selection();
+    candidates = rows;
+    sessions.replaceChildren(el('option',{value:''},'Choose a session'),
+      ...rows.map(row=>el('option',{value:row.id},row.title)));
+    const same = selected && rows.some(row => row.id === selected.id && row.profile === selected.profile &&
+      row.cwd === selected.cwd && row.launch === selected.launch);
+    sessions.value = same ? selected.id : '';
+    sessions.disabled = !rows.length;
+    if (!same) {
+      details.replaceChildren();
+      confirm.checked = false;
+    }
+    update();
+  }
   async function load() {
     const version = ++generation, requested = account.value;
-    candidates = [];
-    sessions.disabled = true;
-    sessions.replaceChildren();
-    details.replaceChildren();
-    confirm.checked = false;
-    update();
+    clearTimeout(searchTimer);
+    search.value = '';
+    search.disabled = true;
+    initial = [];
+    showSessions([]);
     notice.textContent = requested ? 'Loading sessions…' : '';
     if (!requested) return;
     try {
       const rows = await api('session-import/list?account='+encodeURIComponent(requested));
       if (!active() || generation !== version) return;
-      candidates = rows;
-      sessions.replaceChildren(el('option',{value:''},'Choose a session'),
-        ...rows.map(row=>el('option',{value:row.id},row.title)));
-      sessions.disabled = !rows.length;
+      initial = rows;
+      search.disabled = !rows.length;
+      showSessions(rows);
       notice.textContent = rows.length ? '' : 'No external sessions were found for this account.';
     } catch (error) {
       if (active() && generation === version) notice.textContent = error.message;
     }
   }
   account.addEventListener('change',load);
+  search.addEventListener('input',()=>{
+    const version = ++generation, requested = account.value, query = search.value.trim();
+    clearTimeout(searchTimer);
+    const needle = query.toLowerCase();
+    const matches = initial.filter(row => [row.title,row.cwd,row.id].some(value=>value.toLowerCase().includes(needle)));
+    showSessions(matches);
+    const empty = 'No sessions match this search.';
+    notice.textContent = matches.length ? '' : empty;
+    // Search beyond the initial results when the response reached the picker limit.
+    if (!query || initial.length < 160) return;
+    notice.textContent = matches.length ? '' : 'Searching sessions…';
+    searchTimer = setTimeout(async ()=>{
+      if (!active() || saving || generation !== version) return;
+      try {
+        const params = new URLSearchParams({account:requested,q:query});
+        const rows = await api('session-import/list?'+params);
+        if (!active() || saving || generation !== version) return;
+        showSessions(rows,true);
+        notice.textContent = rows.length ? '' : empty;
+      } catch (error) {
+        if (active() && !saving && generation === version) notice.textContent = error.message;
+      }
+    },200);
+  });
   sessions.addEventListener('change',()=>{
     const row = selection();
     confirm.checked = false;
@@ -1659,7 +1699,8 @@ function poolSessionImport(pos, accounts, dialog, current, setBusy, back) {
     event.preventDefault();
     const row=selection(), handle=handleFromName(name.value);
     if (!active() || saving || !row || !handle || !confirm.checked || row.launch==='unavailable') return;
-    saving=true; setBusy(true); account.disabled=sessions.disabled=name.disabled=cancel.disabled=true; update();
+    saving=true; ++generation; clearTimeout(searchTimer); setBusy(true);
+    account.disabled=search.disabled=sessions.disabled=name.disabled=cancel.disabled=true; update();
     notice.textContent='Importing session…';
     let result;
     try { result=await api('session-import',{ position:pos.slug, name:name.value.trim(), handle, account:account.value,
@@ -1668,7 +1709,7 @@ function poolSessionImport(pos, accounts, dialog, current, setBusy, back) {
       if (active()) notice.textContent=error.message;
       return;
     } finally {
-      saving=false; setBusy(false); account.disabled=sessions.disabled=name.disabled=cancel.disabled=false; update();
+      saving=false; setBusy(false); account.disabled=search.disabled=sessions.disabled=name.disabled=cancel.disabled=false; update();
     }
     if (!active()) return;
     dialog.close();
