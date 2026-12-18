@@ -225,7 +225,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   position_clone: 'record',
   position_delete: { class: 'record' as const, allow: a => !a?.expected_occupants?.length, note: 'vacant roles only; retiring occupants can close a session (T-183), so it is refused' },
   staff_hire: { class: 'record' as const, allow: a => a?.kind === 'human', note: 'humans only; agents are runtime staff' },
-  // Not listed, so refused unless this Serve schedules the company (SCHEDULED_TOOLS): staff_pause (writes sessions.pause_now on a live session); staff_retire (closes a session, T-236); staff_delete (removes homes and runtime files, T-237); staff_handover (queues a session, T-238); worker_spawn, session_input/switch/effort/handover/end, handover_give, review_request (queue sessions; reads PR heads through gh);
+  // Not listed, so refused unless this Serve schedules the company (SCHEDULED_TOOLS): staff_pause (writes sessions.pause_now on a live session); staff_retire (closes a session, T-236); staff_delete (removes homes and runtime files, T-237); staff_handover (queues a session, T-238); worker_spawn, session_input/switch/interrupt/effort/handover/end, handover_give, review_request (queue sessions; reads PR heads through gh);
   // review_rebase (reads PR heads through the host gh identity; T-219 secondaries have no runtime for GitHub actions);
   // pr_policy_set (T-247 rebase nudge limit; only a company's own host acts on it, so secondaries have nothing to configure);
   // Forge account and project repository administration is primary-company only; neither its routes nor tools are listed here.
@@ -242,7 +242,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
  */
 export const SCHEDULED_TOOLS: ReadonlySet<string> = new Set([
   'staff_hire', 'worker_spawn', 'staff_pause', 'staff_retire', 'staff_delete', 'staff_handover', 'handover_give',
-  'session_input', 'session_switch', 'session_effort', 'session_handover', 'session_end',
+  'session_input', 'session_switch', 'session_interrupt', 'session_effort', 'session_handover', 'session_end',
   'position_delete', 'broadcast_notice', 'host_pause',
 ]);
 

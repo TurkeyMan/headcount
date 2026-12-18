@@ -254,7 +254,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
           cache: cacheView(h.db.get<LedgerTurn>('SELECT at, runtime, model, tokens_in, tokens_out, cache_read, cache_write FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1', x.id)), resumable: resumability(x),
           warmth: h.cacheWarmth(x.id),   // T-281: an estimate from the ledger; no provider is asked
           ticket: x.ticket_id ? `T-${x.ticket_id}` : null, ticket_label: x.ticket_id ? shortLabel(h.ticket(x.ticket_id)) : null, model: x.model, runtime: x.runtime, account: x.account_id ? h.account(x.account_id).name : null, effort: h.sessionEffort(x),
-          summary: x.summary, error: x.error,
+          summary: x.summary, error: x.error, interrupting: x.status === 'running' && !!x.interrupt_by,
           switching: (st => ({ pending: st.pending ? { model: st.pending.model, account: st.pending.account_id ? h.account(st.pending.account_id).name : null } : null,
             handover: st.handover ? { model: st.handover.model, account: st.handover.account_id ? h.account(st.handover.account_id).name : null } : null,
             from: st.from_session ? `S-${st.from_session}` : null, to: st.to_session ? `S-${st.to_session}` : null }))(h.switchState(x)),

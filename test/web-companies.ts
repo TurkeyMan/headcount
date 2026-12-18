@@ -304,6 +304,15 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   assert.equal(cancelled.status, 200, JSON.stringify(cancelled.json));
   assert.equal(bcRun.switchState(bcRun.session(queued.id)).pending, undefined);
   assert.equal((await call('/api/company/openwatt/tool/session_switch', { session: 'S-1', cancel: true })).status, 403, 'an unscheduled mount cannot cancel');
+  // A running turn is stopped in BeautifulCode: the request waits for its own Host; the session view sees it as stopping.
+  assert.notEqual((await bc('session_interrupt', { session: `S-${queued.id}` })).status, 200, 'only a running turn can be stopped');
+  bcRun.db.run("UPDATE sessions SET status='running' WHERE id=?", queued.id);
+  const interrupted = await bc('session_interrupt', { session: `S-${queued.id}` });
+  assert.equal(interrupted.status, 200, JSON.stringify(interrupted.json));
+  assert.ok(bcRun.session(queued.id).interrupt_by, 'recorded for BeautifulCode\'s Host');
+  assert.equal((await call(`/api/company/beautifulcode/session/S-${queued.id}`)).json.interrupting, true);
+  bcRun.db.run("UPDATE sessions SET status='queued', interrupt_by=NULL WHERE id=?", queued.id);
+  assert.equal((await call('/api/company/openwatt/tool/session_interrupt', { session: 'S-1' })).status, 403, 'an unscheduled mount cannot stop a turn');
   assert.deepEqual(others(), untouched, 'Headcount and OpenWatt are unchanged');
 
   // Process-wide controls stay with the Serve company, even for a scheduled one.

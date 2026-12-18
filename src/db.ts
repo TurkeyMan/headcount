@@ -513,6 +513,7 @@ export class DB {
         this.ensureColumn('sessions', 'usage_mark', 'TEXT');   // T-41: the runtime's last running totals (JSON), to take each turn's rise from
         this.ensureColumn('sessions', 'prompt_convs', "TEXT NOT NULL DEFAULT '[]'");   // T-41: conversations whose notices are in the pending prompt
         this.ensureColumn('sessions', 'pause_now', 'INTEGER NOT NULL DEFAULT 0');   // T-43: a "Pause now" the host has yet to carry out (stop the running turn)
+        this.ensureColumn('sessions', 'interrupt_by', 'INTEGER');   // who asked the host to stop the running turn and leave the session idle; cleared when the turn ends
         this.ensureColumn('sessions', 'active_prompt', 'TEXT');   // T-66: JSON { text, convs } retained until the turn outcome commits
         this.ensureColumn('sessions', 'private_broadcast', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('sessions', 'first_prompt_state', 'INTEGER NOT NULL DEFAULT 0'); // 0 unprepared, 1 prepared in flight/queued, 2 settled

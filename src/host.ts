@@ -124,7 +124,7 @@ type OptionalHostOption = 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQ
   | 'serveHold' | 'othersInFlight' | 'onAccountLimited' | 'refreshUsage' | 'readSlots' | 'slotQueue' | 'serveCompany' | 'syncShared';
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
-type Live = { abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
+type Live = { interruptedBy?: string; abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
 function executionRole(h: Harness, s: Session) {
   return s.position_id ? h.position(s.position_id) : h.seatsOf(s.staff_id)[0];
 }
@@ -132,9 +132,9 @@ function executionRole(h: Harness, s: Session) {
 type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; cwd?: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox; workspace?: ReturnType<Host['workspace']> };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
-export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean;
+export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string }; paused?: boolean; restarting?: boolean; interrupted?: boolean;
   /** The Antigravity quota cluster this turn joined. */
-  quotaCluster?: number };   // paused: the host stopped it for a "Pause now" (T-43)   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
+  quotaCluster?: number };   // paused: the host stopped it for a "Pause now" (T-43)   // interrupted: stopped on request (session_interrupt); lands idle   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
 
 /** A runtime's running totals for a whole session (T-41). Token fields are absent when the runtime gave none. */
 export type Totals = { cost: number; in?: number; out?: number; cache_read?: number; cache_write?: number };
@@ -214,11 +214,11 @@ export const noticeWake = <N extends Pending>(notices: N[], sessionId: number | 
 };
 
 /** What a finished turn does to its session. */
-export type Decision = { kind: 'requeue' | 'limited' | 'hold' | 'retry' | 'fail' | 'finish' | 'idle'; status: 'queued' | 'failed' | 'done' | 'idle'; prompt: string | null; error: string | null };
+export type Decision = { kind: 'requeue' | 'interrupted' | 'limited' | 'hold' | 'retry' | 'fail' | 'finish' | 'idle'; status: 'queued' | 'failed' | 'done' | 'idle'; prompt: string | null; error: string | null };
 
 /**
  * Decide, without side effects, what a finished turn does to its session (`s` as read after the turn: prompt holds what was queued meanwhile).
- * Order: host abort → requeue; limits → account hold; transient outage → bounded backoff; other resumable error → one retry; else fail;
+ * Order: a stop asked for (session_interrupt) → idle, holding anything queued for the next message; host abort → requeue; limits → account hold; transient outage → bounded backoff; other resumable error → one retry; else fail;
  * session_end asked → finish; else idle, or queued if something is waiting. There is no turn cap (C-14, T-54): a session runs
  * as long as its work does, and the runtime compacts its context when it grows.
  * Steered messages the turn never answered go ahead of anything queued since (they arrived earlier), unless already there (T-33).
@@ -228,6 +228,8 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
   // No de-duplication: nothing writes unanswered steers before this decision (one UPDATE applies it), and the catch re-applies
   // the same Decision, so equal text in s.prompt is a distinct input (e.g. a refused steer with the same notices), not this one.
   const prompt = [...(out.unanswered ?? []), ...(s.prompt ? [s.prompt] : [])].join('\n\n') || null;
+  if (out.interrupted)
+    return { kind: 'interrupted', status: 'idle', error: null, prompt: prompt ? [INTERRUPT_RESUME, prompt].join('\n\n') : null };
   if (error === 'aborted by host')
     return { kind: 'requeue', status: 'queued', error: s.error,
       prompt: out.paused || out.restarting ? [out.paused ? PAUSE_RESUME : RESTART_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') : prompt ?? 'Your last turn was interrupted when the host stopped. Check where things stand, then carry on.' };
@@ -253,6 +255,9 @@ export const PAUSE_RESUME = 'You were paused mid-turn and have now been resumed.
 export const REVIVAL_TAIL = 20;
 /** D-4: temporary workers and reviewers idle this long are ended by the host (T-36). */
 export const IDLE_SWEEP_MS = 24 * 3_600_000;
+
+/** Heads what a stopped turn left waiting: it is held, not run, until the next message to the session. */
+export const INTERRUPT_RESUME = 'Your last turn was stopped part-way on request, possibly in the middle of a tool call: check the state of anything you were changing. This was waiting for you meanwhile:';
 
 export const LIMIT_RESUME = 'Your last turn was cut off when the account reached its usage limit, possibly part-way through. The limit has reset. Check where your ticket and conversations stand, then carry on with what you were doing.';
 
@@ -424,12 +429,18 @@ export class Host {
     this.opts.log(`[host] previous exit: ${clean ? 'clean' : 'unclean or first start'}`);
     this.h.db.tx(() => {
       for (const s of this.h.db.all<Session>(`SELECT * FROM sessions WHERE status='running'`)) {
+        if (s.interrupt_by && !s.end_requested) {
+          // A crash between the request and the outcome must not resurrect the stopped turn.
+          this.h.db.run(`UPDATE sessions SET status='idle', active_prompt=NULL, pause_now=0, interrupt_by=NULL,
+            error=NULL, first_prompt_state=2, turns=turns+1, updated_at=? WHERE id=?`, now(), s.id);
+          continue;
+        }
         const active: { text: string; convs: number[]; wake?: string[] } | null = s.active_prompt ? JSON.parse(s.active_prompt) : null;
         const prompt = [s.pause_now ? PAUSE_RESUME : RESTART_RESUME, active?.text, s.prompt].filter(Boolean).join('\n\n');
         const convs = [...new Set([...(active?.convs ?? []), ...JSON.parse(s.prompt_convs || '[]')])];
         // T-281: the interrupted turn's causes stay, plus why it runs again
         const wake = mergeWake([s.pause_now ? 'pause_resume' : 'restart_resume'], active?.wake ?? [], s.prompt ? s.prompt_wake : null);
-        this.h.db.run(`UPDATE sessions SET status='queued', prompt=?, prompt_convs=?, prompt_wake=?, active_prompt=NULL, pause_now=0, updated_at=? WHERE id=?`, prompt, JSON.stringify(convs), wake, now(), s.id);
+        this.h.db.run(`UPDATE sessions SET status='queued', prompt=?, prompt_convs=?, prompt_wake=?, active_prompt=NULL, pause_now=0, interrupt_by=NULL, updated_at=? WHERE id=?`, prompt, JSON.stringify(convs), wake, now(), s.id);
       }
       // All previous runtimes are gone: replay only notices whose outcome was not committed.
       this.h.db.run('UPDATE notices SET claimed_session=NULL WHERE claimed_session IS NOT NULL');
@@ -486,6 +497,14 @@ export class Host {
   /** One scheduling pass: launch queued sessions, turn pending notices into wake-ups or mid-turn messages, keep usage readings fresh. */
   tick() {
     if (this.stopping) return;
+    // Act before delivering notices, even during a global hold. Web and MCP can be separate processes.
+    for (const { id, handle } of this.h.db.all<{ id: number; handle: string }>(
+      `SELECT s.id, a.handle FROM sessions s JOIN staff a ON a.id=s.interrupt_by WHERE s.status='running'`)) {
+      const live = this.running.get(id);
+      if (!live || live.interruptedBy) continue;
+      live.interruptedBy = handle;
+      if (!this.pausing.has(id)) live.abort();
+    }
     let restart: { pid: number } | undefined;
     try { restart = JSON.parse(readFileSync(this.h.context.hostRestartPath, 'utf8')); } catch { /* no request */ }
     if (restart && (restart.pid !== process.pid || this.opts.restartAllowed())) {
@@ -541,6 +560,7 @@ export class Host {
       const live = this.h.activeSession(p.staff_id);
       if (live?.status === 'queued') continue;                   // Batched and FYI notices join the turn at claim.
       if (live?.status === 'running') {
+        if (live.interrupt_by) continue; // Fresh messages should wake the idle session after the stop.
         const steer = this.running.get(live.id)?.steer;
         if (!steer) continue;                                    // still starting up
         // T-266: re-checked in the claiming transaction (BEGIN IMMEDIATE serializes with host_pause): a pause committed since the
@@ -606,6 +626,7 @@ export class Host {
       const live = this.running.get(id);
       if (!live) continue;                                       // not started by this host yet; runTurn clears the flag
       this.h.db.run('UPDATE sessions SET pause_now=0 WHERE id=?', id);
+      if (live.interruptedBy) continue;
       this.pausing.add(id);
       this.transcript(id, 'PAUSED: stopping the turn in progress');
       this.opts.log(`[S-${id}] paused: stopping the turn in progress`);
@@ -1062,7 +1083,7 @@ export class Host {
       notices.length ? noticeWake(notices, s.id, n => this.addressed(s.staff_id, n)) : []));
     if (!startWake.length) startWake.push('other');
     const startedAt = now();
-    h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', prompt_wake='[]', first_prompt_state=?, pause_now=0, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: dispatch, convs: startConvs, wake: startWake }), firstPromptState, home, startedAt, s.id);
+    h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', prompt_wake='[]', first_prompt_state=?, pause_now=0, interrupt_by=NULL, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: dispatch, convs: startConvs, wake: startWake }), firstPromptState, home, startedAt, s.id);
     return { home, prompt, dispatch, firstPromptState, firstRun, startConvs, startWake, startedAt };
   }
 
@@ -1260,16 +1281,23 @@ export class Host {
       return; // Failed claim-to-queue transfer must not become acknowledgement.
     }
     this.deliveries.delete(sessionId);
+    let interruptedBy = this.running.get(sessionId)?.interruptedBy;
     this.running.delete(sessionId);
     this.entryAttempts.delete(sessionId);
     // Detect a raw usage limit before shutdown replaces the runtime error.
     if (out.error && !out.limited && isLimitError(out.error)) out.limited = { reason: out.error.replace(/^.*?(you'?ve hit|usage limit|rate limit)/i, '$1').slice(0, 160) };
+    // Shutdown can start before the scheduler sees a stop. Retain only separate steers if
+    // the outcome transaction finds a request after restart bookkeeping prepared a replay.
+    const steers = { unanswered: out.unanswered, unansweredConvs: out.unansweredConvs };
     const interruptedDuringStop = this.stopping && !!out.error;
     if (this.stopping && !h.session(sessionId).end_requested) out = { ...out, error: 'aborted by host', restarting: true };
     if (this.pausing.delete(sessionId) && out.error === 'aborted by host') out.paused = true;
+    // An explicit stop discards the active input even before SDK initialization or during shutdown.
+    if (interruptedBy && !h.session(sessionId).end_requested)
+      out = { ...out, interrupted: true, error: 'aborted by host', limited: undefined, paused: false };
     // T-43 review: a host abort (Pause now, host stop) before the runtime established a resumable session would lose what the
     // turn was given, since the prompt was cleared when it started: carry it into the requeue, as the limit branch below does.
-    if (!initialCarried && out.error === 'aborted by host' && dispatch && (interruptedDuringStop || !h.session(sessionId).sdk_session_id)) {
+    if (!out.interrupted && !initialCarried && out.error === 'aborted by host' && dispatch && (interruptedDuringStop || !h.session(sessionId).sdk_session_id)) {
       out.unanswered = [dispatch, ...(out.unanswered ?? [])]; out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])];
       initialCarried = true;
     }
@@ -1283,7 +1311,7 @@ export class Host {
         if (!initialCarried && !h.session(sessionId).sdk_session_id) { out.unanswered = [prompt, ...(out.unanswered ?? [])]; out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])]; initialCarried = true; }
       } catch (e) { this.opts.log(`${tag} could not pause the account: ${(e as Error).message}`); }
     }
-    if (firstPromptState === 1 && !initialCarried && out.error && !h.session(sessionId).sdk_session_id) {
+    if (!out.interrupted && firstPromptState === 1 && !initialCarried && out.error && !h.session(sessionId).sdk_session_id) {
       out.unanswered = [prompt, ...(out.unanswered ?? [])];
       out.unansweredConvs = [...startConvs, ...(out.unansweredConvs ?? [])];
       initialCarried = true;
@@ -1323,7 +1351,13 @@ export class Host {
     // What happens to the session is decided once, before anything is written, by afterTurn(). The normal path applies it with
     // its events and logs; if that throws part-way, the catch re-applies the same decision's status/prompt/error (T-33 review).
     let decision: Decision | undefined;
-    const decide = (outcome: Outcome, row: Session) => afterTurn(outcome, row, row.error ? this.outageState(sessionId).attempts : 0);
+    const decide = (outcome: Outcome, row: Session) => {
+      if (outcome.restarting && !outcome.interrupted && row.interrupt_by && !row.end_requested) {
+        interruptedBy = h.staff(row.interrupt_by).handle;
+        return afterTurn({ ...steers, interrupted: true }, row);
+      }
+      return afterTurn(outcome, row, row.error ? this.outageState(sessionId).attempts : 0);
+    };
     // Retry history joins upstream's state/input/claim/successor transaction, including recovery.
     const recordRetry = (d: Decision, row: Session) => {
       if ((d.kind === 'hold' || d.kind === 'retry') && !row.error && this.outageState(sessionId).attempts)
@@ -1334,10 +1368,13 @@ export class Host {
         summary: `S-${sessionId} (@${me.handle}) ${d.kind === 'hold' ? 'held after runtime outage' : d.kind === 'retry' ? 'retrying runtime error' : 'recovered'}${publicError ? `: ${publicError}` : ''}` });
     };
     // T-41: conversations travel with whatever prompt the decision leaves queued: those queued meanwhile plus the unanswered steers'
-    const convsFor = (d: Decision, row: Session) => d.prompt ? [...new Set([...JSON.parse(row.prompt_convs || '[]') as number[], ...carried])] : [];
+    const convsFor = (d: Decision, row: Session) => {
+      const extra = d.kind === 'interrupted' ? steers.unansweredConvs ?? [] : carried;
+      return d.prompt ? [...new Set([...JSON.parse(row.prompt_convs || '[]') as number[], ...extra])] : [];
+    };
     // T-281: causes travel the same way: those of prompts queued meanwhile, plus why the host carried anything of this turn over
     const wakeFor = (d: Decision, row: Session) => !d.prompt ? '[]' : mergeWake(row.prompt ? row.prompt_wake : null,
-      d.prompt !== row.prompt ? [out.paused ? 'pause_resume' : 'requeue', ...(initialCarried ? startWake : [])] : []);
+      d.prompt !== row.prompt ? [out.paused ? 'pause_resume' : 'requeue', ...(initialCarried && d.kind !== 'interrupted' ? startWake : [])] : []);
     const carryToStandingSuccessor = (d: Decision, row: Session, conversations: number[]) => {
       if (d.kind !== 'fail' || !d.prompt || !h.seatsOf(me.id).some(x => x.kind === 'standing')) return;
       try {
@@ -1358,17 +1395,20 @@ export class Host {
         const d = decide(out, s);
         decision = d;
         const nextConvs = convsFor(d, s);
-        h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, prompt_wake=?, first_prompt_state=?, error=?, pause_now=0, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
-          d.kind === 'finish' ? 'running' : d.status, d.prompt, JSON.stringify(nextConvs), wakeFor(d, s), nextFirstPromptState, d.error, now(), d.status, now(), sessionId);   // finish() itself closes the session
+        h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, prompt_wake=?, first_prompt_state=?, error=?, pause_now=0, interrupt_by=NULL, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
+          d.kind === 'finish' ? 'running' : d.status, d.prompt, JSON.stringify(nextConvs), wakeFor(d, s), d.kind === 'interrupted' ? 2 : nextFirstPromptState, d.error, now(), d.status, now(), sessionId);   // finish() itself closes the session
         this.h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
         carryToStandingSuccessor(d, s, nextConvs);
         recordRetry(d, s);
         return d;
       });
       const publicError = error;
-      if (unanswered.length) this.transcript(sessionId, `REQUEUED ${unanswered.length} steered message(s) the turn never answered`);
+      if (kind !== 'interrupted' && unanswered.length) this.transcript(sessionId, `REQUEUED ${unanswered.length} steered message(s) the turn never answered`);
       const managers = h.managersOf(me).map(m => m.id);
-      if (kind === 'requeue' && out.paused) {
+      if (kind === 'interrupted') {
+        this.transcript(sessionId, 'TOOL Turn interrupted by @' + interruptedBy);
+        this.opts.log(`${tag} stopped mid-turn on request; idle`);
+      } else if (kind === 'requeue' && out.paused) {
         this.transcript(sessionId, 'PAUSED mid-turn; requeued to carry on when resumed');
         this.opts.log(`${tag} paused mid-turn; waits for resume`);
       } else if (kind === 'retry') {
@@ -1401,8 +1441,8 @@ export class Host {
           const d = decision ?? decide({ ...out, error: out.error ?? 'bookkeeping after the turn failed', retryable: false }, cur);
           const nextConvs = convsFor(d, cur);
           h.db.tx(() => {
-            h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, prompt_wake=?, first_prompt_state=?, error=?, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
-              d.status, d.prompt, JSON.stringify(nextConvs), wakeFor(d, cur), nextFirstPromptState, d.error, d.status, now(), sessionId);
+            h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, prompt_wake=?, first_prompt_state=?, error=?, interrupt_by=NULL, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
+              d.status, d.prompt, JSON.stringify(nextConvs), wakeFor(d, cur), d.kind === 'interrupted' ? 2 : nextFirstPromptState, d.error, d.status, now(), sessionId);
             h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
             carryToStandingSuccessor(d, cur, nextConvs);
             recordRetry(d, cur);

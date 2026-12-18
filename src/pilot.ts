@@ -351,7 +351,7 @@ export class SecondaryPilot {
         // Only a session the operator released: back in the queue as Host startup would put it, with what it was given.
         if (!this.released(live)) throw new Refused('occupied', `${this.ref('S', live.id)} is mid-turn`);
         const active: { text?: string } | null = live.active_prompt ? JSON.parse(live.active_prompt) : null;
-        h.db.run(`UPDATE sessions SET status='queued', prompt=?, active_prompt=NULL, pause_now=0, updated_at=? WHERE id=?`,
+        h.db.run(`UPDATE sessions SET status='queued', prompt=?, active_prompt=NULL, pause_now=0, interrupt_by=NULL, updated_at=? WHERE id=?`,
           [RESTART_RESUME, active?.text, live.prompt].filter(Boolean).join('\n\n'), now(), live.id);
         h.db.run('UPDATE notices SET claimed_session=NULL WHERE claimed_session=?', live.id);
       }

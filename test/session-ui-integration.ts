@@ -11,7 +11,7 @@ new Script(script[1].replace(/^import .*;\r?$/gm, ''));
 const begin = html.indexOf('    let loads = 0;'), end = html.indexOf('    // T-7: move a live session', begin);
 assert.ok(begin >= 0 && end > begin);
 const source = html.slice(begin, end);
-const factory = new Function('api','d','info','spendChip','cacheLine','ticketRef','linkify','el','body','log','KIND','RKIND','when','mb','isCurrent','progress','syncFolders',
+const factory = new Function('api','d','info','spendChip','cacheLine','ticketRef','linkify','el','body','log','KIND','RKIND','when','mb','isCurrent','progress','syncFolders','syncStop',
   `let current='S-1',view='log',count=-1; ${source}
    return {load, select(id){current=id;count=-1}, show(v){view=v;count=-1}};`);
 const setup = () => {
@@ -23,7 +23,7 @@ const setup = () => {
   const controls = factory((path:string) => new Promise(resolve=>pending.push({path,resolve})),d,{replaceChildren:noop},noop,
     (s:{id:string;cache:string})=>metadata.push(`${s.id}:${s.cache}`),noop,noop,(...args:unknown[])=>args,
     {scrollHeight:20,scrollTop:0,clientHeight:100},{replaceChildren:(...args:unknown[])=>transcripts.push(args),append:noop},{},{text:()=>''},noop,noop,
-    () => currentRoute,{update:(value:unknown)=>updates.push(value)}, (session: {id: string}) => folders.push(session.id));
+    () => currentRoute,{update:(value:unknown)=>updates.push(value)}, (session: {id: string}) => folders.push(session.id), noop);
   const reply = (offset:number,id:string,cache:string,record=false) => {
     assert.equal(pending[offset].path,`session/${id}`);
     pending[offset].resolve({id,cache,switching:{},runtime:'codex',progress:{summary:cache}});
