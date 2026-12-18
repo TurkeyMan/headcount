@@ -3,6 +3,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { HOME_SWEEP_BUDGET_MS, HOME_SWEEP_MS, sweepHomes, tearDownHome, type Teardown, type TeardownOptions } from './home-cleanup.ts';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { ForgeScheduler } from './forge-host.ts';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -428,6 +429,7 @@ export class Host {
       if (added) this.opts.log(`[host] registered this machine's Antigravity CLI sign-in as account ${added}`);
     }
     this.warnHomesInCheckout();
+    this.sweepHomes(true);
     try { this.quota.recover(); } catch (e) { this.opts.log(`[host] quota clusters could not be recovered: ${(e as Error).message}`); }
     let clean = false;
     try { clean = JSON.parse(readFileSync(this.h.context.hostAlivePath, 'utf8')).clean === true; } catch { /* first or unclean start */ }
@@ -669,7 +671,7 @@ export class Host {
       this.opts.slotQueue?.wait(false);   // served: any further turn queues behind the companies already waiting
     }
     this.opts.slotQueue?.wait(waiting);
-    for (const dir of [...this.leftovers.keys()]) this.removeHome(dir);
+    this.sweepHomes();
     if (!globalHold) this.sweep();
     this.compressRecords();
     if (!globalHold) this.nudge();
@@ -726,20 +728,62 @@ export class Host {
 
   /** Ask for a fresh usage reading soon (a session just reported a limit moving), at most once a minute. */
   /**
-   * Delete a finished session's home. On Windows a process that is still exiting can hold the directory for a moment,
-   * so a failure is never fatal: the directory is retried on later ticks.
+   * Erase a finished session's home (see tearDownHome). On Windows a process that is still exiting can hold the directory for a
+   * moment, so a failure is never fatal: the home sweep finds it again on a later tick or after a restart.
    */
-  private leftovers = new Map<string, number>();
   private removeHome(dir: string) {
-    try { this.opts.managedWorktrees?.releaseHome(dir); }
-    catch (e) { this.opts.log(`[host] could not release managed worktrees in ${dir}: ${(e as Error).message}`); }
-    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); this.leftovers.delete(dir); }
-    catch (e) {
-      const tries = (this.leftovers.get(dir) ?? 0) + 1;
-      if (tries > 40) { this.leftovers.delete(dir); this.opts.log(`[host] could not remove ${dir}: ${(e as Error).message}. Left in place.`); }
-      else this.leftovers.set(dir, tries);
-    }
+    try { this.reportTeardown(dir, tearDownHome(this.h, dir, this.teardownOptions())); }
+    catch (e) { this.reportHomeFailure(dir, (e as Error).message); }
   }
+
+  /**
+   * Managed worktrees are released only after their home has been removed: a kept, refused or failed home keeps its records.
+   * The removal itself already unlinks every link without following it. Their mirrors count as approved repositories, so their
+   * registrations are pruned with the rest.
+   */
+  private teardownOptions(): TeardownOptions {
+    const managed = this.opts.managedWorktrees;
+    return managed ? { trustedRepos: [managed.mirrorRoot], afterRemove: dir => {
+      try { managed.releaseHome(dir); }
+      catch (e) { this.opts.log(`[host] could not release managed worktrees in ${dir}: ${(e as Error).message}`); }
+    } } : {};
+  }
+
+  /** Ended homes on disk, found from the homes folders themselves: nothing about them is held only in memory. */
+  private homesDue = 0;
+  private homeNotes = new Map<string, string>();
+  private sweepHomes(force = false) {
+    if (!force && Date.now() < this.homesDue) return;
+    this.homesDue = Date.now() + HOME_SWEEP_MS;
+    let swept;
+    try { swept = sweepHomes(this.h, Date.now(), undefined, HOME_SWEEP_BUDGET_MS, this.teardownOptions()); } catch (e) { this.opts.log(`[host] home sweep failed: ${(e as Error).message}`); return; }
+    if (swept.more) this.homesDue = 0;   // carry on next tick
+    for (const home of swept.removed) this.homeNotes.delete(home);
+    if (swept.removed.length) this.opts.log(`[host] removed ${swept.removed.length} ended session home(s)`);
+    for (const { home, why } of swept.kept) this.noteHome(home, `[host] kept ${home}: ${why}`);
+    for (const { home, error } of swept.failed) this.reportHomeFailure(home, error);
+    this.reportPrunes(swept.pruneFailed);
+  }
+
+  private reportTeardown(home: string, t: Teardown) {
+    if (t.detached.length) this.opts.log(`[host] detached worktree(s) ${t.detached.join(', ')}`);
+    if (t.untrusted?.length) this.opts.log(`[host] left the registration of worktree(s) outside approved repositories: ${t.untrusted.join(', ')}`);
+    this.reportPrunes(t.pruneFailed ?? []);
+    if (t.removed) this.homeNotes.delete(home);
+    else if (t.kept && !t.live) this.noteHome(home, `[host] kept ${home}: ${t.kept}`);
+  }
+
+  /** Each home's state is logged once per change, not on every sweep. */
+  private noteHome(home: string, line: string) {
+    if (this.homeNotes.get(home) === line) return;
+    this.homeNotes.set(home, line);
+    this.opts.log(line);
+  }
+  /** A failed prune stays recorded and is retried by every sweep; each repository's error is logged once per change. */
+  private reportPrunes(failed: readonly string[]) {
+    for (const f of failed) this.noteHome(`prune:${f.split(': ')[0]}`, `[host] git worktree prune failed for ${f}. Retrying on a later sweep.`);
+  }
+  private reportHomeFailure(home: string, error: string) { this.noteHome(home, `[host] could not remove ${home}: ${error}. Retrying on a later sweep.`); }
 
   /** A note of group chats with unread messages the person was not woken for. Rides on a wake-up that is happening anyway. */
   private unreadLine(staffId: number): string {

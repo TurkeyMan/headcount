@@ -2,7 +2,7 @@ import { IMPORT_PROFILE_CHANGED, nativeSessionProfile } from './native-session-p
 import { commandResults } from './command-results.ts';
 // Domain core: org chart and seats, side-context, conversations, knowledge base, tickets/items,
 // projects, events and notices, vault. Plain synchronous DB work; tools and CLI are thin wrappers.
-import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { DB, ftsQuery, now } from './db.ts';
@@ -32,7 +32,8 @@ import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
 import type { CodeRef, CodeRefFields } from './code-refs.ts';
 import { awarenessNoticeSql, batchedNoticeSql, QUIET_TYPES } from './notices.ts';
 import { recordsFor } from './records.ts';
-import { nativeSegments, nativeTranscriptTargets, removeNativeTargets, removeTreeWithin } from './worker-delete.ts';
+import { nativeSegments, nativeTranscriptTargets, removeNativeTargets } from './worker-delete.ts';
+import { removeHomeTree, trustedRepoRoots } from './home-cleanup.ts';
 import type { RecordLine } from './records.ts';
 import type { NativeTarget } from './worker-delete.ts';
 import { mergeWake, idleGapSeconds, estimateWarmth, NO_TURN_CACHE } from './cache-warmth.ts';
@@ -87,7 +88,7 @@ export type Session = {
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   private_broadcast: number;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
-  end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: Runtime | null; updated_at: string;
+  end_requested: number; keep_home: number; home_removed_at?: string | null; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: Runtime | null; updated_at: string;
   usage_mark: string | null; prompt_convs: string; prompt_wake?: string; pause_now: number; interrupt_by?: number | null; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
   effort?: string | null;
   first_prompt_state?: 0 | 1 | 2;
@@ -479,10 +480,7 @@ export class Harness {
       if (roleSessions.some(session => !sessions.some(ending => ending.id === session.id)))
         fail(`End the sessions still using ${slug} before removing it.`);
 
-      for (const session of sessions) {
-        this.db.run('UPDATE sessions SET keep_home=1 WHERE id=?', session.id);
-        this.closeSession(session.id, undefined, by);
-      }
+      for (const session of sessions) this.closeSession(session.id, undefined, by);
       for (const worker of occupants) {
         this.retire(worker.id);
         this.db.run('UPDATE staff SET admin_retired_at=? WHERE id=?', at, worker.id);
@@ -3402,10 +3400,7 @@ export class Harness {
 
     const at = now();
     const withdrawn = this.withdrawRequestsOf(who, by);
-    for (const session of sessions) {
-      this.db.run('UPDATE sessions SET keep_home=1 WHERE id=?', session.id);
-      this.closeSession(session.id, undefined, by);
-    }
+    for (const session of sessions) this.closeSession(session.id, undefined, by);
     this.retire(who.id);
     this.db.run('UPDATE staff SET admin_retired_at=? WHERE id=?', at, who.id);
     // T-221 never silently acknowledges: undelivered awareness notices would otherwise wait forever for someone who cannot return.
@@ -3543,7 +3538,12 @@ export class Harness {
       for (const f of [records.recordPath(s.id), records.compressedPath(s.id), join(this.context.logsDir, `S-${s.id}.log`)])
         if (existsSync(f)) attempt(f, () => rmSync(f, { force: true }));
       const home = s.home_dir;
-      if (home) attempt(home, () => removeTreeWithin(home, this.context.homesDir));
+      if (home) attempt(home, () => {
+        if (!existsSync(home) && !lstatSync(home, { throwIfNoEntry: false })) return false;
+        // A prune that fails stays recorded and the host sweep retries it; it is reported here too.
+        const removal = removeHomeTree(this, home, this.context.homesDir, trustedRepoRoots(this));
+        failed.push(...removal.pruneFailed.map(f => `git worktree prune ${f} (retried by the host)`));
+      });
     }
     for (const t of plan.native) {
       if (t.unresolved) unresolved.push(t.unresolved);
@@ -4036,7 +4036,7 @@ export class Harness {
       // transfer between workers follows its target session's own settings.
       this.db.run(`UPDATE sessions SET additional_workdirs=(SELECT additional_workdirs FROM sessions WHERE id=?) WHERE id=?`, s.id, to);
       if (reselected?.choice) this.emitSelected(to, me.id, reselected);
-      this.db.run(`UPDATE sessions SET end_requested=1, keep_home=1, prompt=NULL, prompt_convs='[]', prompt_wake='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
+      this.db.run(`UPDATE sessions SET end_requested=1, prompt=NULL, prompt_convs='[]', prompt_wake='[]', summary=?, updated_at=? WHERE id=?`, `Handed over to S-${to}.`, now(), s.id);
       // a session that is not mid-turn has no turn end to close it: close it now
       if (s.status !== 'running') this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
       this.setSwitchState(s.id, { ...st, handover: undefined, pending: undefined, to_session: to });
@@ -4232,7 +4232,7 @@ export class Harness {
     }
     this.db.run('UPDATE notices SET delivered_at=?, read_at=COALESCE(read_at,?), broadcast_pending=0 WHERE staff_id=? AND delivered_at IS NULL', at, at, source.id);
 
-    this.db.run(`UPDATE sessions SET keep_home=1, prompt=NULL, prompt_convs='[]', prompt_wake='[]', updated_at=? WHERE id=?`, at, s.id);
+    this.db.run(`UPDATE sessions SET prompt=NULL, prompt_convs='[]', prompt_wake='[]', updated_at=? WHERE id=?`, at, s.id);
     this.setSwitchState(s.id, { ...st, live_handover: { ...lh, completed_at: at } });
     this.closeSession(s.id, `Handed over to @${target.handle} (S-${receiving.id}).`, lh.by);
     this.retire(source.id);
