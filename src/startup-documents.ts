@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { Harness, Position, Session, Staff } from './harness.ts';
+import { boundIndex, MEMORY_FETCH_HINT } from './memory-index.ts';
 
 type Entry = 'assignment' | 'brief' | 'handover' | 'review' | 'review-legacy' | 'revival';
 type Bindings = Record<string, string>;
@@ -133,17 +134,22 @@ export function startupDocuments(h: Harness, session: Session, staff: Staff, rol
     + (provenance ? `\n<!-- Startup KB revisions: ${provenance} -->\n` : '');
   if (Buffer.byteLength(homeText) > MAX_DOCUMENT) throw new StartupGuidanceError('Rendered home instructions exceed the document limit; shorten the company, project or role guidance');
   if (!task) return { homeText, diagnostics };
-  const notes = (entries: { key: string; value: string }[]) =>
-    entries.map(entry => `- ${entry.key}: ${entry.value}`).join('\n');
-  const personal = notes(h.ctxList('staff', staff.id));
-  const shared = h.seatsOf(staff.id).flatMap(position => {
-    const text = notes(h.ctxList('position', position.id));
-    return text ? [`**${position.title}**\n\n${text}`] : [];
-  }).join('\n\n');
-  const continuity = personal || shared ? template('context/SEAT', {}, {
+  // Only the index: key and summary per memory. Bodies are read on demand with context_get.
+  const full = h.memoryIndex(staff.id, { ticketId: session.ticket_id, positionId: role?.id ?? session.position_id });
+  const memory = boundIndex(full);
+  const notes = (lines: string[]) => lines.map(line => `- ${line}`).join('\n');
+  const group = (title: string, scope: string, lines: string[]) => lines.length ? [`**${title}** (\`${scope}\`)\n\n${notes(lines)}`] : [];
+  const personal = notes(memory.personal);
+  const shared = memory.roles.flatMap(r => group(r.title, r.slug, r.lines)).join('\n\n');
+  const projects = memory.projects.flatMap(p => group(p.name, `P:${p.slug}`, p.lines)).join('\n\n');
+  const more = [...full.personal, ...full.roles.flatMap(r => r.entries), ...full.projects.flatMap(p => p.entries)].some(e => e.more);
+  const fetch = [memory.omitted, more ? MEMORY_FETCH_HINT : null].filter(Boolean).join('\n\n');
+  const continuity = personal || shared || projects ? template('context/SEAT', {}, {
     ...(personal ? { 'headcount:personal-side-context': template('context/PERSONAL', { 'context.personal': personal }) } : {}),
     ...(shared ? { 'headcount:role-side-context': template('context/ROLES', { 'context.roles': shared }) } : {}),
-  }).trim() : '';
+    ...(projects ? { 'headcount:project-side-context': template('context/PROJECTS', { 'context.projects': projects }) } : {}),
+    ...(fetch ? { 'headcount:memory-fetch': fetch } : {}),
+  }).replace(/\n{3,}/g, '\n\n').trim() : '';
   const taskPrompt = template('INITIAL-PROMPT', { 'task.discovery': task.startingPoints }, {
     'task:entry': task.message,
     ...(continuity ? { 'headcount:seat-continuity': continuity } : {}),

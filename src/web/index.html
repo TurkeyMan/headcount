@@ -44,6 +44,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
 button:hover { border-color: var(--muted); } button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
 button.link { background: none; border: none; padding: 0; color: var(--accent); }
+.memory-index { width: 100%; border-collapse: collapse; table-layout: fixed; } .memory-index th, .memory-index td { text-align: left; padding: 6px 10px; vertical-align: top; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.memory-index th:first-child { width: 28%; } .memory-index th:last-child { width: 84px; } .memory-detail td { background: var(--soft); }
+.memory-editor label { display: block; margin-top: 8px; } .memory-editor input, .memory-editor textarea { display: block; margin-top: 4px; } .memory-add { padding: 8px 10px; }
 .ticket-editor { width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
 .ticket-editor::backdrop { background: rgba(0,0,0,.4); }
 .ticket-editor label { margin-top: 12px; } .ticket-editor label input, .ticket-editor label select, .ticket-editor label textarea { display: block; margin-top: 4px; }
@@ -580,6 +583,11 @@ const md = (text, compact = false) => {
   const link = run => linkify(run, undefined, companyRefLabels());
   return renderMarkdown(text, { inline: link, codeRef: codeRefFor(link), refHref: hrefFor, compact });
 };
+/** A side-context memory table (src/web/memory-table.js) on this company's API. Writes go through context_set/delete. */
+async function memoryTable(host, options) {
+  const { mountMemoryTable } = await import('/assets/memory-table.js');
+  return mountMemoryTable({ host, md, read: path => api(path), write: (name, args) => tool(name, args), ...options });
+}
 /** A ticket shown beside a person (T-37, D-5): "T-n label", the full title on hover, opens the ticket.
  *  Inside another link (a team-list row) a nested <a> is invalid HTML, so it is a span that navigates itself. */
 function ticketRef(ref, label, title, nested) {
@@ -821,7 +829,10 @@ function mountNormalProjects(company) {
       title:'Project folders',description:'Workers on this project inherit these folders from their role or assigned session ticket. Changes take effect on the next turn.',
       current:isCurrent,
     });
-    settings.replaceChildren(forgeHost,foldersHost,el('section',{},el('h2',{},'Landing requirements'),policyHost,ciHost,criteriaHost));
+    const memoryHost=el('section');
+    settings.replaceChildren(memoryHost,forgeHost,foldersHost,el('section',{},el('h2',{},'Landing requirements'),policyHost,ciHost,criteriaHost));
+    void memoryTable(memoryHost,{title:'Project memories',scope:'P:'+slug,editable:true,isCurrent,
+      intro:'Shared by everyone on this project. Sessions see each key and summary; the body is read on demand.'});
     const ci=mountProjectForgeCi({host:ciHost,slug,read:()=>api(path),write,current:isCurrent});
     mountProjectForge({host:forgeHost,slug,read:()=>api(path),write,current:isCurrent,
       onSave:()=>{void ci.then(view=>view.refresh()).catch(()=>{});}});
@@ -2706,19 +2717,26 @@ async function viewStaff(handle, tab) {
     const contextRoute = routeEpoch;
     const session = sessionId ? await api(`session/${sessionId}`) : null;
     if (!isCurrent() || routeEpoch !== contextRoute) return;
-    const notes = rows => rows.length ? el('dl', {}, rows.map(n => [el('dt', {}, n.key), el('dd', {}, md(n.value, true), el('span', { class: 'muted' }, `  (${n.updated_by}, ${when(n.updated_at)})`))])) : el('div', { class: 'muted' }, 'Nothing pinned.');
+    const personalHost = el('div'), sharedHost = el('div');
     body.append(...[
       el('div', { class: 'card' }, el('dl', {}, el('dt', {}, 'Reports to'), el('dd', {}, linkify(d.reports_to.map(x => '@' + x).join(', ') || 'nobody')),
         el('dt', {}, 'Reports'), el('dd', {}, linkify(d.reports.map(x => '@' + x).join(', ') || 'none')),
         agent ? [el('dt', {}, 'Runs on'), el('dd', {}, `${d.runtime.provider === 'codex' ? 'Codex' : 'Claude Code'}, ${d.runtime.account || 'default'} account, ${d.runtime.model || 'that account\'s default model'}`)] : null,
         session?.id === sessionId && session?.home ? [el('dt', {}, 'Home directory'), el('dd', {}, el('code', {}, session.home))] : null)),
-      el('h2', {}, 'Personal side-context'), el('div', { class: 'card' }, notes(d.context.personal)),
-      d.context.positions.map(p => [el('h2', {}, 'Side-context of ', el('a', { href: '#/roles/' + p.slug }, p.title)), el('div', { class: 'card' }, notes(p.notes))]),
+      personalHost, sharedHost,
       el('h2', {}, 'Open work'), d.tickets.length || d.owned.length ? el('div', { class: 'card flushrows' },
         d.tickets.length ? [el('div', { class: 'cap2' }, 'Assigned'), d.tickets.map(t => ticketRow(t))] : null,
         d.owned.length ? [el('div', { class: 'cap2' }, 'Owns'), d.owned.map(t => ticketRow(t))] : null) : el('div', { class: 'card muted' }, 'Nothing open.'),
       d.persona ? [el('h2', {}, 'Persona'), el('div', { class: 'card' }, el('pre', {}, d.persona))] : null,
       agent ? [el('h2', {}, 'Standing prompt for the next turn'), el('div', { class: 'card' }, el('pre', {}, d.system_prompt))] : null].flat(Infinity).filter(Boolean));
+    // Personal memories are editable here; the role and project memories this person works with are listed read-only.
+    const memoryCurrent = () => isCurrent() && routeEpoch === contextRoute, live = !companyBinding;
+    void memoryTable(personalHost, { title: 'Personal memories', scope: '@' + handle, editable: live, rows: d.context.personal, isCurrent: memoryCurrent,
+      intro: 'Private to this person and their managers. Sessions see each key and summary; the body is read on demand.' });
+    for (const p of d.context.positions) { const host = el('div'); sharedHost.append(host);
+      void memoryTable(host, { title: `Role memories: ${p.title}`, scope: p.slug, rows: p.notes, isCurrent: memoryCurrent, intro: 'Read-only here; edit them on the role page.' }); }
+    for (const p of d.context.projects || []) { const host = el('div'); sharedHost.append(host);
+      void memoryTable(host, { title: `Project memories: ${p.name}`, scope: 'P:' + p.slug, rows: p.notes, isCurrent: memoryCurrent, intro: 'Read-only here; edit them on the project page.' }); }
   } else if (tab === 'settings') {
     if (!calls.origin) {
       const foldersHost = el('div');
@@ -4057,7 +4075,10 @@ async function viewRoles(slug, sub) {
         el('div', { class: 'actions' }, act('Seat', async () => { await tool('seat_assign', { handle: who.value, position: p.slug, until: until.value ? new Date(until.value + 'T23:59:59').toISOString() : undefined }); await refresh(); route(); return 'Seated'; }, ''),
           p.occupants.length ? [leaver, act('Remove from role', async () => { await tool('seat_assign', { handle: leaver.value, position: p.slug, remove: true }); await refresh(); route(); return 'Removed'; }, '')] : null)));
   }
-  detail.append(el('h2', {}, 'Side-context shared by this role'), el('div', { class: 'card' }, p.context.length ? el('dl', {}, p.context.map(n => [el('dt', {}, n.key), el('dd', {}, md(n.value, true))])) : el('span', { class: 'muted' }, 'Nothing pinned. Occupants maintain this themselves.')));
+  if (boundCompany) detail.append(el('h2', {}, 'Side-context shared by this role'), el('div', { class: 'card' }, p.context.length ? el('dl', {}, p.context.map(n => [el('dt', {}, n.key), el('dd', {}, n.value != null ? md(n.value, true) : n.summary)])) : el('span', { class: 'muted' }, 'Nothing pinned. Occupants maintain this themselves.')));
+  else { const memoryHost = el('div'); detail.append(memoryHost);
+    void memoryTable(memoryHost, { title: 'Role memories', scope: p.slug, editable: true, isCurrent, rows: p.context, empty: 'No memories yet. Occupants maintain these themselves.',
+      intro: 'Shared by everyone seated in this role. Sessions see each key and summary; the body is read on demand.' }); }
 }
 
 // ── inbox ──

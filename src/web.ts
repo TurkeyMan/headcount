@@ -478,7 +478,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       stopped: (x => x.blocked.length + x.silent.length)(h.stoppages()),
     })],
     ['GET /api/staff/:handle', /^\/api\/staff\/([\w-]+)$/, m => {
-      const s = h.staff(m[1]), seats = h.seatsOf(s.id);
+      const s = h.staff(m[1]);
       const sessions = h.db.all<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 12', s.id);
       const current = h.activeSession(s.id) ?? sessions[0];
       const dm = dmWith(s.id);
@@ -491,7 +491,9 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         by_account: Object.fromEntries(h.accounts().filter(a => isRunnable(a)).map(a => [a.name, h.explainRuntime({ ...s, account_id: a.id, model: null })])),   // the model default if this account were picked   // what clearing this person's own choices would give
         active: (a => a ? { session: `S-${a.id}`, status: a.status, started: !!a.sdk_session_id, provider: a.runtime ?? 'claude', account: a.account_id ? h.account(a.account_id).name : null, model: a.model, effort: h.sessionEffort(a) } : null)(h.activeSession(s.id)),
         reports_to: h.managersOf(s).map(x => x.handle), reports: h.reportsOf(s).map(x => x.handle),
-        context: { personal: h.ctxList('staff', s.id), positions: seats.map(p => ({ slug: p.slug, title: p.title, notes: h.ctxList('position', p.id) })) },
+        // Index rows only; bodies are fetched on demand from GET /api/memory.
+        context: (m => ({ personal: m.personal, positions: m.roles.map(r => ({ slug: r.slug, title: r.title, notes: r.entries })),
+          projects: m.projects.map(p => ({ slug: p.slug, name: p.name, notes: p.entries })) }))(h.memoryIndex(s.id, (a => a ? { ticketId: a.ticket_id, positionId: a.position_id } : {})(h.activeSession(s.id)))),
         system_prompt: s.kind === 'agent' ? (() => { try { return buildSystemPrompt(h, current ?? ({ staff_id: s.id, position_id: null, ticket_id: null } as Session), sharedWorkdirs,
           roleCodexSandbox((current?.position_id ? h.position(current.position_id) : h.seatsOf(s.id)[0])?.codex_sandbox, codexMode)); } catch (e) { return `(The system prompt cannot be rendered: ${(e as Error).message})`; } })() : null,
         sessions: sessions.map(sessionRow),
@@ -554,6 +556,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['POST /api/session/:id/workdirs', /^\/api\/session\/S?-?(\d+)\/workdirs$/, (m, body) =>
       h.saveAdditionalWorkdirs(meId, 'session', Number(m[1]), body?.folders, body?.version)],
     ['GET /api/projects', /^\/api\/projects$/, () => projectSummary(h)],
+    // Side-context memories: ?scope=me|@handle|P:<slug>|<role-slug> lists the index; &key= reads one body.
+    ['GET /api/memory', /^\/api\/memory$/, (_m, _b, url) => {
+      const me = h.staff(meId), scope = url.searchParams.get('scope') ?? 'me', key = url.searchParams.get('key');
+      return key == null ? h.ctxScopeIndex(me, scope) : h.ctxGet(me, scope, key);
+    }],
     ['GET /api/positions', /^\/api\/positions$/, () => h.positions().map(p => ({
       id: p.id, slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage, network: p.network ?? null, network_applies: !hasProviderEntry(h), exhaustion_migration: p.exhaustion_migration ?? 'off',
       worker_model_pairs: h.workerModelPairs(p), role_model_choices: h.roleModelChoices(p),
@@ -561,7 +568,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       workdirs: workdirs(h.positionWorkdirs(p.id), p.codex_sandbox),
       reports_to: p.reports_to ? h.position(p.reports_to).slug : '', project: h.roleProject(p), account: p.account_id ? h.account(p.account_id).name : '', occupants: h.occupants(p.id).map(s => s.handle),
       past: h.db.get<{ n: number }>(`SELECT COUNT(DISTINCT staff_id) n FROM seats WHERE position_id=?`, p.id)!.n,
-      context: h.ctxList('position', p.id), expertise: h.tagsOf('position', p.id), resolved: h.explainRuntime(undefined, p),
+      context: h.ctxIndex('position', p.id), expertise: h.tagsOf('position', p.id), resolved: h.explainRuntime(undefined, p),
       by_account: Object.fromEntries(h.accounts().filter(a => isRunnable(a)).map(a => [a.name, h.explainRuntime(undefined, { ...p, account_id: a.id, model: null })])),
     }))],
     // The same loopback trust as other Roles writes. Agent MCP tools do not expose this operation.
@@ -732,6 +739,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         '/assets/forge-admin.js': ['forge-admin.js', 'text/javascript; charset=utf-8'],
         '/assets/company-guidance.js': ['company-guidance.js', 'text/javascript; charset=utf-8'],
         '/assets/review-criteria.js': ['review-criteria.js', 'text/javascript; charset=utf-8'],
+        '/assets/memory-table.js': ['memory-table.js', 'text/javascript; charset=utf-8'],
         '/assets/burn.js': ['burn.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.js': ['member-activity.js', 'text/javascript; charset=utf-8'],
         '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],

@@ -4,7 +4,8 @@ import { commandFile, commandLogPath, commandOutput, commandResult, recordComman
 import { cpSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { BROADCAST_DELIVERIES, Harness, HarnessError, MIGRATION_NOT_APPLIED, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId, parseConversationRef, AROUND_DEFAULT, AROUND_MAX } from './harness.ts';
+import { BROADCAST_DELIVERIES, Harness, HarnessError, MIGRATION_NOT_APPLIED, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId, parseConversationRef, AROUND_DEFAULT, AROUND_MAX, CTX_MAX } from './harness.ts';
+import { whoamiMemory } from './memory-index.ts';
 import type { ImageFile } from './harness.ts';
 import { now } from './db.ts';
 import { clearForgeConnection, forgeConnectionView, setForgeCiPolicy, setForgeConnection, setProjectForgeRepository, stageForgeAccount } from './forge-config.ts';
@@ -181,11 +182,10 @@ tool('command_result_view', 'Read retained command output as text with metadata,
 });
 
 tool('whoami', 'Your identity, seats, managers, reports, side-context, assigned tickets and unread notice count. Start here when you wake up unsure of your state.', {}, c => {
-  const me = c.h.staff(c.staffId), seats = c.h.seatsOf(me.id);
+  const me = c.h.staff(c.staffId);
   return {
     ...c.h.describeStaff(me), direct_reports: c.h.reportsOf(me).map(s => '@' + s.handle),
-    my_context: c.h.ctxList('staff', me.id).map(x => `${x.key}: ${x.value}`),
-    position_context: Object.fromEntries(seats.map(p => [p.slug, c.h.ctxList('position', p.id).map(x => `${x.key}: ${x.value}`)])),
+    ...whoamiMemory(c.h, me.id, c.sessionId ? c.h.session(c.sessionId) : undefined),
     assigned_tickets: c.h.listTickets({ assignee: me.handle, open_only: true }),
     owned_tickets: c.h.listTickets({ owner: me.handle, open_only: true }),
     unread_notices: c.h.inbox(me.id).length,
@@ -289,10 +289,18 @@ tool('account_delete', 'Remove an account. Remove the primary Antigravity accoun
   (c, a) => { requireManager(c); c.h.deleteAccount(a.name); return 'Deleted'; });
 
 // ── side-context ──
-tool('context_set', 'Pin a short note in side-context: state that should outlive this session but is not company knowledge (current focus, commitments, pointers to tickets/articles). scope "me" is private to you; a position slug is shared with everyone seated there. It is shown to you at the start of every session, so keep it small and current.', {
-  key: z.string(), value: z.string(), scope: z.string().optional().describe('"me" (default) or one of your position slugs'),
-}, (c, a) => { c.h.ctxSet(c.h.staff(c.staffId), a.scope ?? 'me', a.key, a.value); return `Saved ${a.scope ?? 'me'}/${a.key}`; });
-tool('context_delete', 'Remove a side-context note that is no longer true or needed.', { key: z.string(), scope: z.string().optional() },
+const memoryScope = z.string().optional().describe('"me" (default, private to you), one of your position slugs (shared by its occupants) or "P:<project-slug>" (shared by everyone on the project)');
+tool('context_set', `Save a memory in side-context: state that should outlive this session but is not company-wide knowledge (that belongs in the knowledge base). Sessions see only the index of key and summary at start and in whoami; the Markdown body is read on demand with context_get. Bodies up to ${CTX_MAX} characters. Keep memories current and delete stale ones.`, {
+  key: z.string(), value: z.string().describe('Markdown body'), scope: memoryScope,
+  summary: z.string().optional().describe('One line for the index (max 160 chars). Omit to keep the stored summary; "" uses the body\'s first line.'),
+}, (c, a) => { c.h.ctxSet(c.h.staff(c.staffId), a.scope ?? 'me', a.key, a.value, a.summary); return `Saved ${a.scope ?? 'me'}/${a.key}`; });
+tool('context_get', 'Read side-context memories. With a key, the full Markdown body of that memory. Without one, the whole index of the scope (key, summary, size). Role and project memories are readable by anyone in the company.', {
+  key: z.string().optional(), scope: memoryScope,
+}, (c, a) => {
+  const me = c.h.staff(c.staffId);
+  return a.key == null ? c.h.ctxScopeIndex(me, a.scope ?? 'me') : c.h.ctxGet(me, a.scope ?? 'me', a.key);
+});
+tool('context_delete', 'Remove a side-context memory that is no longer true or needed.', { key: z.string(), scope: memoryScope },
   (c, a) => { c.h.ctxDelete(c.h.staff(c.staffId), a.scope ?? 'me', a.key); return 'Deleted'; });
 
 // ── conversations ──

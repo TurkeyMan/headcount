@@ -196,7 +196,7 @@ export const SECONDARY_ROUTES: Readonly<Record<string, ActionClass>> = Object.fr
   'GET /api/conversations': 'read', 'GET /api/conversation/:id': 'read', 'GET /api/positions': 'read',
   'POST /api/positions/:slug/workdirs': 'record', 'GET /api/graveyard': 'read', 'GET /api/stoppages': 'read',
   'GET /api/ticket/:id': 'read', 'GET /api/tickets/:id/reviews/:round/report': 'read', 'GET /api/tickets': 'read', 'GET /api/ref-labels': 'read',
-  'GET /api/accounts': 'read', 'GET /api/usage-history': 'read', 'GET /api/accounts/:name/history': 'read', 'GET /api/burn': 'read',
+  'GET /api/memory': 'read', 'GET /api/accounts': 'read', 'GET /api/usage-history': 'read', 'GET /api/accounts/:name/history': 'read', 'GET /api/burn': 'read',
   'GET /api/command-result/:id/:file': 'read', 'GET /api/attachment/:id': 'read', 'GET /api/inbox': 'read',
   'POST /api/inbox/read': 'record', 'POST /api/tool/:name': 'record',
   // Not listed, so refused: POST /api/accounts/refresh (provider probe).
@@ -208,7 +208,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   org_chart: 'read', project_list: 'read', project_status: 'read', record_read: 'read', review_get: 'read', search: 'read',
   sessions_list: 'read', sessions_summary: 'read', staff_list: 'read', stoppages: 'read', subscriptions: 'read',
   tags_list: 'read', template_list: 'read', ticket_get: 'read', ticket_list: 'read', vault_search: 'read', who_knows: 'read',
-  whoami: 'read',
+  whoami: 'read', context_get: 'read',
   ask_assistance: 'record', ask_decision: 'record', broadcast_wake: 'record', code_ref_add: 'record', code_ref_remove: 'record',
   code_ref_update: 'record', context_delete: 'record', context_set: 'record', conv_conclude: 'record', conv_edit: 'record',
   conv_invite: 'record', conv_open: 'record', conv_post: 'record', decision_answer: 'record', decision_revise: 'record', decision_withdraw: 'record',

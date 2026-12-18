@@ -7,8 +7,10 @@ Headcount is an organizational harness for people and AI agents. You act as a me
 Headcount calls a role a **position** in MCP and the database. A **seat** assigns a staff member to a position and connects the worker’s identity to the role across sessions and model changes. Use `whoami` to see your positions, reporting line, assignments, and notes.
 
 - **Session.** Use the current session for reasoning and scratch work. Text you end a turn with is not delivered through Headcount: colleagues never see it unless they open your transcript. Put anything others need in a conversation, on the ticket or in the vault. A human may also read the transcript or type directly into the session; answer them there in plain text, and still record anything others need.
-- **Personal side-context.** Use `context_set` with scope `me` for notes you need in later sessions. For example, save the failing check to rerun and the ticket where its result belongs. `whoami.my_context` shows your notes.
-- **Role side-context.** Use `context_set` with a position slug, such as `coder`, for temporary guidance all occupants need. For example, record the extra checks for a migration and link its ticket. Changes leave an inbox notice for other occupants. Clear the note when it expires. `whoami.position_context` groups shared notes by position.
+- **Personal memories.** Use `context_set` with scope `me` for notes you need in later sessions. For example, save the failing check to rerun and the ticket where its result belongs. `whoami.my_context` shows your index.
+- **Role memories.** Use `context_set` with a position slug, such as `coder`, for guidance all occupants need. For example, record the extra checks for a migration and link its ticket. Changes leave an inbox notice for other occupants. Clear the note when it expires. `whoami.position_context` groups them by position.
+- **Project memories.** Use `context_set` with scope `P:<project-slug>` for working knowledge everyone on the project needs, such as build quirks or repository conventions. Company-wide knowledge belongs in the knowledge base. `whoami.project_context` lists the projects you work on.
+- **Reading memories.** Sessions and `whoami` show only each memory's key and one-line summary. Give `context_set` a `summary` that says when the memory matters. Read a full body with `context_get` when it is relevant.
 
 ### Find and record work
 
