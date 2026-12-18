@@ -1,6 +1,6 @@
 import { disposableHome } from './fixtures/disposable-home.ts';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -11,12 +11,13 @@ import type { CodexServer } from '../src/accounts.ts';
 
 const root = disposableHome('harness-session-import-');
 process.env.HARNESS_HOME = join(root, 'company');
+process.env.CLAUDE_CONFIG_DIR = join(root, 'default-claude-profile');
 process.env.HARNESS_CODEX_BIN = fileURLToPath(new URL('./fixtures/local-codex-fork.cjs', import.meta.url));
 for (const key of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[key];
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { CompanyContext } = await import('../src/company.ts');
-const { SessionImports, forkClaudeSession } = await import('../src/external-session-import.ts');
+const { SessionImports, claudeProfile, forkClaudeSession } = await import('../src/external-session-import.ts');
 const { Host } = await import('../src/host.ts');
 const { nativeSessionProfile } = await import('../src/native-session-profile.ts');
 const { recordsFor } = await import('../src/records.ts');
@@ -61,16 +62,45 @@ try {
   const sourceFile = join(projectPath, source.claude + '.jsonl');
   const original = JSON.stringify({type:'user',uuid:randomUUID(),parentUuid:null,isSidechain:false,sessionId:source.claude,cwd,
     timestamp:new Date().toISOString(),message:{role:'user',content:'Preserved native history'}}) + '\n';
-  writeFileSync(sourceFile,original);
+  const header = JSON.stringify({ type:'file-history-snapshot', snapshot:{ padding:'x'.repeat(72 * 1024) } }) + '\n';
+  const title = JSON.stringify({ type:'custom-title', customTitle:'Recovered session', sessionId:source.claude }) + '\n';
+  const assistant = JSON.stringify({ type:'assistant', uuid:randomUUID(), parentUuid:JSON.parse(original).uuid,
+    isSidechain:false, sessionId:source.claude, cwd, timestamp:new Date().toISOString(), effort:'high',
+    message:{ role:'assistant', content:[], model:model.claude } }) + '\n';
+  const sourceTranscript = title + header + original + assistant;
+  writeFileSync(sourceFile, sourceTranscript);
   writeFileSync(join(projectPath, switchSource + '.jsonl'), original.replaceAll(source.claude, switchSource));
   const subdir = join(projectPath, source.claude, 'subagents');
   mkdirSync(subdir, { recursive:true });
   writeFileSync(join(subdir, 'agent-fixture.jsonl'), original.replace('Preserved native history', 'Preserved subagent history'));
+  const escapedDir = join(root, 'outside-profile');
+  mkdirSync(escapedDir);
+  const outsideId = randomUUID();
+  writeFileSync(join(escapedDir, outsideId + '.jsonl'), sourceTranscript.replaceAll(source.claude, outsideId));
+  symlinkSync(escapedDir, join(profile, 'projects', 'aliased-project'), 'junction');
+  const profileEnv = { ...process.env, CLAUDE_CONFIG_DIR:profile };
+  const raw = spawnSync(process.execPath, ['--input-type=module', '-e',
+    'import { listSessions } from "@anthropic-ai/claude-agent-sdk"; console.log(JSON.stringify(await listSessions()));'],
+    { cwd:join(import.meta.dirname, '..'), env:profileEnv, encoding:'utf8' });
+  assert.equal(raw.status, 0, raw.stderr);
+  const sdkRow = JSON.parse(raw.stdout).find((row: { sessionId:string }) => row.sessionId === source.claude);
+  assert.ok(sdkRow);
+  assert.equal(sdkRow.cwd, undefined, 'the long transcript must exercise tail recovery');
+  const listed = await claudeProfile(profileEnv, ['list']) as {
+    id:string; title?:string; cwd?:string; model?:string; effort?:string; updated?:number;
+  }[];
+  const recovered = listed.find(row => row.id === source.claude);
+  assert.deepEqual(recovered && { ...recovered, updated:undefined },
+    { id:source.claude, title:'Recovered session', cwd, model:model.claude, effort:'high', updated:undefined });
+  assert.ok(!listed.some(row => row.id === outsideId));
+  assert.ok(!JSON.stringify(listed).includes('Preserved native history'));
+  const temp = join(root, 'temporary-workspaces');
+  mkdirSync(temp);
   let requests = 0;
   const imports = new SessionImports([h, other], async (_h, a) => {
     requests++;
     return [
-      { id: source[a.provider as 'codex' | 'claude'], title:'Found session', cwd, model:model[a.provider as 'codex' | 'claude'], effort:'high' },
+      a.provider === 'claude' ? recovered! : { id:source.codex, title:'Found session', cwd, model:model.codex, effort:'high' },
       ...(a.provider === 'codex' ? ['fork-fails', 'empty-history', 'slow-fork'].map(id => ({ id, cwd })) : [{ id: switchSource, cwd, model: model.claude }]),
       { id: forks[a.provider as 'codex' | 'claude'], cwd },
       { id: 'service-owned', cwd: join(h.context.homesDir, 'S-9-sample') },
@@ -79,12 +109,37 @@ try {
       { id: 'protected', cwd: h.context.home },
       { id: 'cancelled-import', cwd },
     ];
-  }, join(root, 'unrelated-checkout'));
+  }, join(root, 'unrelated-checkout'), temp);
   await assert.rejects(imports.list(h, agent.id, 'claude'), /human manager/);
   await assert.rejects(imports.import(h, agent.id, {}), /human manager/);
   assert.equal(requests, 0);
   const rows = await imports.list(h, manager.id, 'claude');
   assert.deepEqual(rows.map(s=>[s.id,s.launch]), [[source.claude,'original'],[switchSource,'original'],['protected','unavailable'],['cancelled-import','original']]);
+  const noisy = new SessionImports([h, other], async () => [
+    ...Array.from({length:170}, (_, i) => ({ id:`dead-${i}`, cwd:join(root, 'deleted-workspace') })),
+    { id:'owned-elsewhere', cwd },
+    { id:'temporary', cwd:temp },
+    { id:'worker-home', cwd:join(other.context.homesDir, 'S-12-worker') },
+    ...Array.from({length:160}, (_, i) => ({ id:`repeat-${i}`, title:'Recurring session', cwd })),
+    recovered!,
+  ], join(root, 'unrelated-checkout'), temp);
+  const normal = await noisy.list(h, manager.id, 'claude');
+  assert.equal(normal.length, 160);
+  assert.ok(normal.every(row => row.title === 'Recurring session'));
+  assert.deepEqual((await noisy.list(h, manager.id, 'claude', 'rEcOVERed')).map(row => row.id), [source.claude]);
+  assert.deepEqual((await noisy.list(h, manager.id, 'claude', source.claude)).map(row => row.id), [source.claude]);
+
+  writeFileSync(join(defaultCodexHome, 'thread-list.json'), JSON.stringify([
+    ...Array.from({length:161}, (_, i) => ({ id:`worker-home-${i}`, cwd:join(other.context.homesDir, `S-${i}-worker`) })),
+    ...Array.from({length:160}, (_, i) => ({ id:`external-${i}`, name:'External session', cwd })),
+    { id:'older-codex-thread', name:'Older Codex session', cwd },
+  ]));
+  const nativeImports = new SessionImports([h, other]);
+  const codexRows = await nativeImports.list(h, manager.id, 'codex');
+  assert.deepEqual(codexRows.map(row => row.id), Array.from({length:160}, (_, i) => `external-${i}`));
+  const olderMatch = await nativeImports.list(h, manager.id, 'codex', 'older-codex-thread');
+  assert.deepEqual(olderMatch.map(row => row.id), ['older-codex-thread']);
+  console.log('PASS Codex cursor pagination, eligibility filtering, and search past the picker limit');
 
   const codexPick = { position:'pool', name:'Failed import', handle:'failed-import', account:'codex', launch:'original', cwd,
     profile: nativeSessionProfile(h.account('codex')), confirmed:true };
@@ -340,7 +395,7 @@ try {
   } finally {
     await host.stop();
   }
-  assert.equal(readFileSync(sourceFile,'utf8'),original);
+  assert.equal(readFileSync(sourceFile,'utf8'),sourceTranscript);
 
   for (const phase of ['before-commit', 'after-commit'] as const) {
     const context = new CompanyContext(join(root, phase));

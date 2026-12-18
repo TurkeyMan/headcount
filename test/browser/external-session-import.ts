@@ -51,6 +51,10 @@ try {
       { id:'external-one', title:'Existing external session', cwd, model:'gpt-fixture', updated:Date.now() },
       { id:'internal-one', title:'Headcount session', cwd:join(h.context.homesDir,'S-10-worker') },
       { id:'protected-one', title:'Protected original folder', cwd:h.context.home },
+      ...(selected === h ? [
+        ...Array.from({length:157}, (_, i) => ({ id:`recent-${i}`, title:'Recent session', cwd })),
+        { id:'last-by-date', title:'Older external session', cwd },
+      ] : []),
     ];
   }, cwd);
   const authDb = join(root, 'auth.db');
@@ -74,6 +78,16 @@ try {
     await dialog.getByRole('button',{name:'Import session'}).click();
     await dialog.getByRole('combobox',{name:'Import account'}).selectOption('codex');
     const sessions=dialog.getByRole('combobox',{name:'External session'});
+    const search=dialog.getByRole('searchbox',{name:'Search sessions'});
+    await search.fill('SECOND EXTERNAL');
+    await sessions.getByRole('option',{name:'Second external session'}).waitFor({ state:'attached' });
+    assert.equal(await sessions.getByRole('option',{name:'Existing external session'}).count(),0);
+    await search.fill('checkout');
+    await sessions.getByRole('option',{name:'Existing external session'}).waitFor({ state:'attached' });
+    assert.equal(await sessions.getByRole('option',{name:'Protected original folder'}).count(),0);
+    await search.fill('last-by-date');
+    await sessions.getByRole('option',{name:'Older external session'}).waitFor({ state:'attached' });
+    await search.clear();
     await sessions.selectOption('protected-one');
     await dialog.getByText(/worker will start in its Headcount home/).waitFor();
     assert.equal(await sessions.getByRole('option',{name:'Headcount session'}).count(),0);

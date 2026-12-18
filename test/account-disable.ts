@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 const dir = mkdtempSync(join(tmpdir(), 'harness-account-disable-'));
 process.env.HARNESS_HOME = dir;
+process.env.CLAUDE_CONFIG_DIR = join(dir, 'claude-profile');
 delete process.env.HARNESS_COMPANY; delete process.env.HARNESS_SESSION; delete process.env.HARNESS_TOKEN; delete process.env.HARNESS_ACCOUNT;
 const { Harness, RoleAccountUnavailableError } = await import('../src/harness.ts');
 const { DB } = await import('../src/db.ts');
