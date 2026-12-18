@@ -7,6 +7,7 @@ import { verifiedForgeInstallation, setVerifiedForgeConnection, type RepositoryI
 import type { CheckObservation } from './forge-ci.ts';
 import type { PullKey, PullResponse } from './forge-merge.ts';
 import type { FeedbackCursors, FeedbackRead } from './forge-feedback.ts';
+import type { IssueCursors, IssuesRead } from './forge-issues.ts';
 
 export interface ForgeBrowser { session: string; callback: string }
 interface CompanyRequest { company: string }
@@ -23,6 +24,7 @@ export interface ForgeService {
   readPull(request: ObservationRequest & { pullNumber: string; etag?: string }): Promise<PullResponse>;
   readChecks(request: ObservationRequest & { head: string; base: string }): Promise<Omit<CheckObservation, 'key'> | undefined>;
   readFeedback?(request: ObservationRequest & { pullNumber: string; cursors: FeedbackCursors; threads: boolean }): Promise<FeedbackRead>;
+  readIssues?(request: ObservationRequest & { cursors: IssueCursors }): Promise<IssuesRead>;
 }
 
 const connectInput = z.object({
@@ -164,6 +166,9 @@ export function forgeServiceTransport(h: Harness, service: ForgeService): ForgeT
       feedback: (target, credentialRef, cursors, threads) => service.readFeedback!({
         ...request(target.key, credentialRef), pullNumber: target.key.change, cursors, threads,
       }),
+    } : {}),
+    ...(service.readIssues ? {
+      issues: (target, credentialRef, cursors) => service.readIssues!({ ...request(target.key, credentialRef), cursors }),
     } : {}),
   };
 }

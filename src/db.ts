@@ -11,7 +11,7 @@ export const DATA_DIR = DEFAULT_COMPANY.home;
 
 const SUBSCRIPTIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS subscriptions (
   id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id),
-  target_type TEXT NOT NULL,                   -- ticket | conversation | kb_article | project | tag | event_type | staff
+  target_type TEXT NOT NULL,                   -- ticket | conversation | kb_article | project | tag | event_type | staff | forge_repo
   target TEXT NOT NULL, created_at TEXT NOT NULL,
   project_id INTEGER REFERENCES projects(id) CHECK (project_id IS NULL OR target_type='event_type')
 );`;
@@ -363,6 +363,30 @@ CREATE TABLE IF NOT EXISTS forge_pr_feedback (
   PRIMARY KEY (repo_id, kind, item_id)
 );
 CREATE INDEX IF NOT EXISTS forge_pr_feedback_pr ON forge_pr_feedback (repo_id, pr_number, kind, created_at);
+-- Watched repositories the issue observer reads. Cursors hold update-time watermarks and the validators made for the
+-- account, generation, project and binding revision recorded here; a change of any of those discards the validators.
+-- baselined_at is null while nobody watches, so watching again starts from a silent baseline.
+CREATE TABLE IF NOT EXISTS forge_issue_repos (
+  repo_id TEXT PRIMARY KEY, name TEXT NOT NULL, account_id INTEGER NOT NULL, generation INTEGER NOT NULL,
+  project_id INTEGER NOT NULL, binding_revision INTEGER, cursors TEXT NOT NULL DEFAULT '{}',
+  baselined_at TEXT, observed_at TEXT, due_at INTEGER NOT NULL DEFAULT 0
+);
+-- Every issue and issue comment seen on a watched repository, by number or immutable GitHub ID. Text is external and untrusted.
+CREATE TABLE IF NOT EXISTS forge_issues (
+  repo_id TEXT NOT NULL, number INTEGER NOT NULL, issue_id TEXT NOT NULL, author TEXT NOT NULL, association TEXT NOT NULL,
+  title TEXT NOT NULL, body TEXT NOT NULL, truncated INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL CHECK (state IN ('open','closed')), state_reason TEXT, labels TEXT NOT NULL DEFAULT '[]',
+  comments INTEGER NOT NULL DEFAULT 0, url TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  observed_at TEXT NOT NULL, notified_event INTEGER,
+  PRIMARY KEY (repo_id, number)
+);
+CREATE TABLE IF NOT EXISTS forge_issue_comments (
+  repo_id TEXT NOT NULL, comment_id TEXT NOT NULL, issue_number INTEGER NOT NULL, author TEXT NOT NULL, association TEXT NOT NULL,
+  body TEXT NOT NULL, truncated INTEGER NOT NULL DEFAULT 0, url TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT,
+  observed_at TEXT NOT NULL, notified_event INTEGER,
+  PRIMARY KEY (repo_id, comment_id)
+);
+CREATE INDEX IF NOT EXISTS forge_issue_comments_issue ON forge_issue_comments (repo_id, issue_number, created_at);
 CREATE TABLE IF NOT EXISTS github_deployments (
   id INTEGER PRIMARY KEY,
   base_id TEXT NOT NULL, candidate_id TEXT NOT NULL,

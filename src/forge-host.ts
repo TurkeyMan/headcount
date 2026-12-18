@@ -3,6 +3,7 @@ import { ForgeMergePoller, type ForgeTarget, type PullKey, type PullResponse, ty
 import { pollForgeCi, type CheckObservation, type CiTransport, type PullState } from './forge-ci.ts';
 import { canReadForgeAccount, forgeCiRules, forgeProjectConnections, hasReadyForgeAccount, recordForgeHealth } from './forge-config.ts';
 import { ForgeFeedbackPoller, type ReadFeedback } from './forge-feedback.ts';
+import { ForgeIssuePoller, type ReadIssues } from './forge-issues.ts';
 
 /**
  * The observation interface. The scheduler passes an opaque installation reference and receives normalized GitHub data.
@@ -14,6 +15,8 @@ export interface ForgeTransport {
   checks(target: ForgeTarget, credentialRef: string): Promise<CheckObservation | undefined>;
   /** Conditional reads of a linked PR's comments, reviews and inline review comments. Without it, feedback is not observed. */
   feedback?: ReadFeedback;
+  /** Conditional reads of a watched repository's issues and issue comments. Without it, issues are not observed. */
+  issues?: ReadIssues;
 }
 
 export class ForgeTransportError extends Error {
@@ -39,6 +42,7 @@ export class ForgeScheduler {
   private readonly batch: number;
   private readonly merge: ForgeMergePoller;
   private readonly feedback?: ForgeFeedbackPoller;
+  private readonly issues?: ForgeIssuePoller;
   private inflight?: Promise<void>;
   private stopped = false;
   /** When each CI-pending ticket may next be read. In memory: a restart reads each one again. */
@@ -51,18 +55,25 @@ export class ForgeScheduler {
     this.batch = batch;
     this.merge = new ForgeMergePoller(h, project => this.stopped ? undefined : forgeProjectConnections(h, project),
       request => this.readPull(request), clock, key => this.canRead(key));
-    const feedback = transport.feedback;
-    if (feedback) this.feedback = new ForgeFeedbackPoller(h, async (target, credentialRef, cursors, threads) => {
-      if (!this.canRead(target.key)) throw new Error('Forge account is unavailable');
-      try {
-        const read = await feedback(target, credentialRef, cursors, threads);
-        this.health(target.key, 200);
-        return read;
-      } catch (error) {
-        if (error instanceof ForgeTransportError) this.health(target.key, error.status, error.retryAt);
-        throw error;
-      }
-    }, project => this.stopped ? undefined : forgeProjectConnections(h, project), clock, key => this.canRead(key));
+    const connections = (project: number) => this.stopped ? undefined : forgeProjectConnections(h, project);
+    const { feedback, issues } = transport;
+    if (feedback) this.feedback = new ForgeFeedbackPoller(h, (target, credentialRef, cursors, threads) =>
+      this.observe(target.key, () => feedback(target, credentialRef, cursors, threads)), connections, clock, key => this.canRead(key));
+    if (issues) this.issues = new ForgeIssuePoller(h, (target, credentialRef, cursors) =>
+      this.observe(target.key, () => issues(target, credentialRef, cursors)), connections, clock, key => this.canRead(key));
+  }
+
+  /** One read on an account that is still readable, recording the account's health from its outcome. */
+  private async observe<T>(key: PullKey, read: () => Promise<T>): Promise<T> {
+    if (!this.canRead(key)) throw new Error('Forge account is unavailable');
+    try {
+      const result = await read();
+      this.health(key, 200);
+      return result;
+    } catch (error) {
+      if (error instanceof ForgeTransportError) this.health(key, error.status, error.retryAt);
+      throw error;
+    }
   }
 
   /** Agents' queued PR changes and auto-ready of signed-off drafts, run first in each cycle. Never concurrent with the
@@ -126,6 +137,7 @@ export class ForgeScheduler {
       }, ci);
     }
     if (!this.stopped) await this.feedback?.poll();
+    if (!this.stopped) await this.issues?.poll();
   }
 
   private async readPull(request: Parameters<ReadPull>[0]): Promise<PullResponse> {

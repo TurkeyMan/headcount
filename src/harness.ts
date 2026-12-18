@@ -1703,7 +1703,9 @@ export class Harness {
         ...(s.project_id === null ? {} : { project: this.refString(['project', s.project_id]) }),
         ...(s.unassigned_only ? { unassigned_only: true } : {}),
         target: ['ticket', 'conversation', 'kb_article', 'project'].includes(s.target_type) ? this.refString([s.target_type, Number(s.target)])
-          : s.target_type === 'staff' ? '@' + this.staff(Number(s.target)).handle : s.target }));
+          : s.target_type === 'staff' ? '@' + this.staff(Number(s.target)).handle
+          : s.target_type === 'forge_repo' ? this.db.get<{ name: string }>('SELECT name FROM forge_account_repositories WHERE repo_id=? LIMIT 1', s.target)?.name ?? s.target
+          : s.target }));
   }
 
   inbox(staffId: number, opts: { include_read?: boolean; broadcasts_only?: boolean; collaborations_only?: boolean; limit?: number } = {}) {
