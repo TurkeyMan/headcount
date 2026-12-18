@@ -296,6 +296,7 @@ CREATE TABLE IF NOT EXISTS forge_accounts (
   id INTEGER PRIMARY KEY,
   provider TEXT NOT NULL, authority TEXT NOT NULL, installation_id TEXT NOT NULL, owner_id TEXT, credential_ref TEXT,
   github_login TEXT, label TEXT,
+  access TEXT NOT NULL DEFAULT 'read_only' CHECK (access IN ('read_only','read_write')),   -- read_write: pushes and PR changes
   generation INTEGER NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('staged','ok','denied','rate_limited','disconnected')),
   detail TEXT, paused_until INTEGER,
@@ -576,6 +577,7 @@ export class DB {
         this.ensureColumn('projects', 'review_criteria', "TEXT NOT NULL DEFAULT '[]'");
         this.ensureColumn('review_rounds', 'criteria_json', 'TEXT');   // T-245: the criteria snapshot this round is judged against
         this.ensureColumn('projects', 'rebase_behind_limit', 'INTEGER');   // T-247: overrides company pr.rebase_behind_limit; NULL inherits, 0 is off
+        this.ensureColumn('forge_accounts', 'access', "TEXT NOT NULL DEFAULT 'read_only' CHECK (access IN ('read_only','read_write'))");
         this.ensureColumn('notices', 'claimed_session', 'INTEGER');   // delivery ownership, not the addressee (D-1)
         this.ensureColumn('notices', 'broadcast_pending', 'INTEGER NOT NULL DEFAULT 0');
         this.raw.exec('CREATE INDEX IF NOT EXISTS notices_broadcast_pending ON notices(staff_id) WHERE broadcast_pending=1');

@@ -32,7 +32,7 @@ import { hasProviderEntry } from './provider-entry.ts';
 import { SessionImports } from './external-session-import.ts';
 import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.ts';
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
-import { forgeConnectionView, projectForgeRepositories } from './forge-config.ts';
+import { forgeConnectionView, projectForgeRepositories, setForgeAccountAccess } from './forge-config.ts';
 import { activeWorktrees } from './managed-worktrees.ts';
 import { prRefLabel } from './web/pr-ref.js';
 import { GITHUB_CALLBACK, type GithubForge } from './github-forge.ts';
@@ -433,9 +433,10 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       if (!forgeBrowser) throw new HarnessError('Open Serve at the origin shown in the GitHub callback URL.');
       return forgeConnect.finish(h, meId, body, opts.githubForge?.oauthAvailable ? forgeBrowser : undefined, stillAuthorized);
     }],
-    ['POST /api/forge/token/:action', /^\/api\/forge\/token\/(connect|refresh|disconnect)$/, (m, body) => {
+    ['POST /api/forge/token/:action', /^\/api\/forge\/token\/(connect|refresh|disconnect|access)$/, (m, body) => {
       const forge = opts.githubForge;
       if (!primary || !forge?.tokenAvailable) throw new HarnessError('GitHub token sign-in is unavailable.');
+      if (m[1] === 'access') return setForgeAccountAccess(h, meId, body);
       if (m[1] === 'connect') return forge.connectToken(h.context.id, meId, body, tokenAuthorized);
       if (m[1] === 'refresh') return forge.refreshToken(h.context.id, meId, body, tokenAuthorized);
       return forge.disconnectToken(h.context.id, meId, body);

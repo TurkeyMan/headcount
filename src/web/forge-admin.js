@@ -128,7 +128,8 @@ export function mountForgeAccounts(options) {
       }
       if (!account || account.state === 'disconnected' || tokenAccount && !can_use_token) return;
       const target = {account_id: account.id, expected_generation: account.generation};
-      if (tokenAccount) editor.append(button(host, 'Refresh repositories', () => void save('token/refresh', target)));
+      if (tokenAccount) editor.append(writeAccess(host, account, access => save('token/access', {...target, access})),
+        button(host, 'Refresh repositories', () => void save('token/refresh', target)));
       editor.append(button(host, 'Disconnect account', () => {
         if (host.ownerDocument.defaultView.confirm('Disconnect this forge account?')) {
           void save(tokenAccount ? 'token/disconnect' : 'forge_connection_clear', target);
@@ -138,6 +139,24 @@ export function mountForgeAccounts(options) {
     chooser.addEventListener('change', () => { selected = chooser.value; edit(); });
     edit();
   });
+}
+
+// Agents push branches and change PRs only through an account a human manager opted in here.
+function writeAccess(host, account, save) {
+  const form = el(host, 'form');
+  const access = el(host, 'select');
+  access.append(option(host, 'read_only', 'Read-only: observe PRs, comments and checks'),
+    option(host, 'read_write', 'Read and write: agents push branches and change PRs'));
+  access.value = account.access ?? 'read_only';
+  const submit = el(host, 'button', 'Save write access');
+  submit.type = 'submit';
+  form.append(label(host, 'Write access', access),
+    el(host, 'p', 'Read and write needs a token with Contents and Pull requests: Read and write. Pushes never reach the base branch.'), submit);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (access.value !== account.access) void save(access.value);
+  });
+  return form;
 }
 
 function connectToken(host, options, account, connected) {
@@ -164,7 +183,8 @@ function connectToken(host, options, account, connected) {
   const cancel = button(host, 'Cancel', () => { secret.value = ''; form.hidden = true; open.hidden = false; open.focus(); });
   const status = el(host, 'p');
   status.setAttribute('role', 'status');
-  form.append(guide, el(host, 'p', 'Select the repositories you want to link. Grant read access to Pull requests, Checks, and Metadata.'),
+  form.append(guide, el(host, 'p', 'Select the repositories you want to link. Grant read access to Contents, Pull requests, Checks, and Metadata. ' +
+    'For agent pushes and PR changes, grant Contents and Pull requests: Read and write.'),
     label(host, 'GitHub personal access token', secret), label(host, 'Account label (optional)', name), submit, cancel, status);
   form.addEventListener('submit', async event => {
     event.preventDefault();
