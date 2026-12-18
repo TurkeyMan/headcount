@@ -336,6 +336,9 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
     assert.equal((await call(path, {})).status, 403);
   }
   assert.equal((await call('/api/company/openwatt/state')).json.can_import_session, false);
+  // The page learns which companies run their agents here, so it offers spawning only where it can succeed.
+  assert.deepEqual(await Promise.all(['headcount', 'beautifulcode', 'openwatt'].map(async id => (await call(`/api/company/${id}/state`)).json.worker_controls)),
+    [true, true, false]);
   // An unscheduled mount keeps refusing runtime actions, with its own reason.
   for (const [tool, args] of [['worker_spawn', { position: 'coder' }], ['staff_hire', { handle: 'helper', kind: 'agent', position: 'manager' }], ['host_pause', { paused: true }]] as const) {
     const r = await call(`/api/company/openwatt/tool/${tool}`, args);

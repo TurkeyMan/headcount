@@ -2733,6 +2733,101 @@ async function viewConversations(id, messageParam) {
   } else detail.append(el('div', { class: 'empty' }, 'Pick a conversation, or start a new one.'));
 }
 
+/**
+ * Move a ticket to someone else in one place: pick a current member (or nobody) for ticket_update, or spawn a fresh worker from a
+ * pool straight onto it with worker_spawn. The server re-checks every choice and its refusal is shown beside the form that sent it.
+ */
+async function openReassign(t, trigger) {
+  document.querySelector('dialog.reassign-dialog')?.close();
+  const epochAtOpen = contextEpoch, current = () => epochAtOpen === contextEpoch && dialog.open;
+  const assignee = t.assignee?.slice(1) ?? '';
+  const pools = (S.org || []).filter(p => p.kind === 'worker');
+  // Pool model choices only suggest models while the account is Automatic; a failed read leaves the suggestions empty.
+  const positions = pools.length && S.worker_controls !== false ? await api('positions').catch(() => []) : [];
+  if (epochAtOpen !== contextEpoch) return;
+  document.querySelector('dialog.reassign-dialog')?.close();
+  let busy = false;
+  const roles = s => s.positions.map(p => p.title + (p.kind === 'worker' ? ' pool' : '')).join(', ') || 'no role';
+  const option = s => el('option', { value: s.handle, selected: s.handle === assignee },
+    `${s.display || s.name} (@${s.handle}) · ${roles(s)} · ${STATE_LABEL[s.state] || s.state}${s.handle === assignee ? ' · current' : ''}`);
+  const members = S.staff.filter(s => s.status !== 'retired' && !s.admin_retired)
+    .sort((a, b) => (a.display || a.name).localeCompare(b.display || b.name));
+  const who = el('select', { id: 'reassign-to' }, el('option', { value: '', selected: !assignee }, `Nobody (unassigned)${assignee ? '' : ' · current'}`),
+    ['agent', 'human'].map(kind => (list => list.length ? el('optgroup', { label: kind === 'agent' ? 'Agents' : 'People' }, list.map(option)) : null)(members.filter(s => s.kind === kind))));
+  const pickError = el('div', { class: 'err', role: 'alert' }), spawnError = el('div', { class: 'err', role: 'alert' });
+  const pickButton = el('button', { type: 'submit', class: 'primary' }, 'Reassign');
+  const spawnButton = el('button', { type: 'submit', class: 'primary' }, 'Spawn onto ' + t.ref);
+  const close = el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel');
+  const pool = el('select', { id: 'reassign-pool' }, pools.map(p => el('option', { value: p.slug }, p.title)));
+  const runtimeHost = el('div', {});
+  // rt: the account/model/effort picker for the chosen pool; null while it loads or when accounts could not be read (Automatic).
+  let rt = null, spawnReady = false;
+  const loadRuntime = async () => {
+    const slug = pool.value, choices = positions.find(p => p.slug === slug)?.role_model_choices;
+    const models = [...new Set([...(choices?.models ?? []), ...(choices?.pairs ?? []).map(p => p.model).filter(Boolean)])];
+    rt = null; spawnReady = false; spawnButton.disabled = true;
+    runtimeHost.replaceChildren(el('p', { class: 'muted' }, 'Loading accounts…'));
+    let next = null, failure = null;
+    try { next = await runtimePicker('', '', null, models, api, true); } catch (err) { failure = err; }
+    if (!current() || pool.value !== slug) return;
+    rt = next;
+    runtimeHost.replaceChildren(...(rt ? [el('div', { class: 'grid2' }, field('Account', rt.account), field('Model', rt.model), rt.effortField), rt.says]
+      : [el('p', { class: 'muted' }, `Accounts could not be loaded (${failure.message}). The pool chooses an account and model automatically.`)]));
+    spawnReady = true; spawnButton.disabled = busy;
+  };
+  pool.addEventListener('change', () => { spawnError.textContent = ''; void loadRuntime(); });
+  const run = async (error, send) => {
+    if (busy) return;
+    busy = true; pickError.textContent = spawnError.textContent = '';
+    const inputs = [who, pool, ...[rt?.account, rt?.model.querySelector('input'), rt?.effortField.querySelector('select')].filter(Boolean)];
+    [pickButton, spawnButton, close, ...inputs].forEach(x => { x.disabled = true; });
+    try {
+      await send();
+    } catch (err) {
+      busy = false;
+      if (!current()) return;
+      error.textContent = err.message;
+      [pickButton, close, ...inputs].forEach(x => { x.disabled = false; }); spawnButton.disabled = !spawnReady;
+      return;
+    }
+    // Done: the dialog stays busy until the page has the new assignee, then closes onto the refreshed ticket.
+    if (epochAtOpen === contextEpoch) await refresh().catch(() => {});
+    busy = false;
+    if (current()) { dialog.close(); if (parts()[0] === 'tickets') await route(); }
+  };
+  const pick = el('form', { class: 'reassign-pick', 'aria-labelledby': 'reassign-pick-title', onsubmit: e => {
+    e.preventDefault();
+    if (who.value === assignee) { pickError.textContent = assignee ? `${t.ref} is already assigned to @${assignee}.` : `${t.ref} is already unassigned.`; who.focus(); return; }
+    void run(pickError, () => tool('ticket_update', { ticket: t.ref, assignee: who.value }));
+  } }, el('h3', { id: 'reassign-pick-title' }, 'Assign to a current member'),
+    el('label', { for: 'reassign-to' }, 'Assign to'), who, pickError, el('div', { class: 'actions' }, pickButton));
+  const spawnable = S.worker_controls === false
+    ? el('p', { class: 'muted' }, 'Workers cannot be spawned for this company: this Serve does not run its agents.')
+    : !pools.length ? el('p', { class: 'muted' }, 'This company has no worker pools. Add one in Roles.')
+      : null;
+  const spawn = el('form', { class: 'reassign-spawn', 'aria-labelledby': 'reassign-spawn-title', onsubmit: e => {
+    e.preventDefault();
+    if (!spawnReady) return;
+    void run(spawnError, () => tool('worker_spawn', { position: pool.value, ticket: t.ref,
+      model: rt?.modelValue || undefined, account: rt?.account.value || undefined, effort: rt?.effortValue ?? undefined }));
+  } }, el('h3', { id: 'reassign-spawn-title' }, 'Spawn in pool'),
+    spawnable || [el('p', { class: 'muted' }, `A new worker joins the pool, takes ${t.ref} and starts on it. It reports to you.`),
+      t.label ? null : el('p', { class: 'muted' }, 'This ticket has no short label, so the worker is named from its title. The name is fixed when it is spawned: set a label first to choose it.'),
+      el('label', { for: 'reassign-pool' }, 'Pool'), pool, runtimeHost, spawnError, el('div', { class: 'actions' }, spawnButton)]);
+  const dialog = el('dialog', { class: 'reassign-dialog', 'aria-labelledby': 'reassign-title', oncancel: e => { if (busy) e.preventDefault(); } },
+    el('h2', { id: 'reassign-title' }, 'Reassign ' + t.ref),
+    el('p', { class: 'muted' }, assignee ? `Assigned to @${assignee}.` : 'Nobody is assigned.'),
+    pick, spawn, el('div', { class: 'actions' }, close));
+  const leave = () => dialog.close();
+  addEventListener('hashchange', leave);
+  dialog.addEventListener('close', () => {
+    removeEventListener('hashchange', leave); dialog.remove();
+    if (epochAtOpen === contextEpoch && trigger?.isConnected) trigger.focus();
+  }, { once: true });
+  document.body.append(dialog); dialog.showModal(); who.focus();
+  if (!spawnable) await loadRuntime();
+}
+
 // ── tickets (T-38: drawn from records so the state reads at a glance) ──
 const ITEM_KINDS = [['scope', 'Scope'], ['risk', 'Risks'], ['consideration', 'Considerations'], ['check', 'Checklist']];
 const statusChip = s => el('span', { class: 'st ' + s }, s.replace('_', ' '));
@@ -2918,6 +3013,7 @@ function renderTicket(t) {
     [...t.log.entries].reverse().map(l => el('div', { class: 'logrow' }, el('span', { class: 'when' }, when(l.at)), el('a', { href: hrefFor(l.by) }, l.by), el('span', { class: 'lb' }, linkify(l.body)))));
   const node=el('div', { class: 'tk','data-ticket':t.ref }, head,
     ticketActions(el('button', { onclick: () => editTicket(t) }, 'Edit ticket'), el('button', { onclick: () => editTicketItem(t) }, 'Add item'),
+      !['done', 'cancelled'].includes(t.status) ? el('button', { onclick: e => openReassign(t, e.currentTarget) }, 'Reassign…') : null,
       !['done', 'cancelled'].includes(t.status) ? el('button', { onclick: () => signOffTicket(t) }, 'Mark complete') : null),
     metadata,
     items.map(x => [sections[x.k] = el('h2', {}, x.name, el('span', { class: 'n' }, `${x.done}/${x.total}${x.g.length > x.total ? ` · ${x.g.length - x.total} struck` : ''}`)),

@@ -425,6 +425,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['GET /api/model-options', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET /api/state', /^\/api\/state$/, () => ({
       can_import_session: !!availableImports && h.canManageAdditionalWorkdirs(meId),
+      // Whether this Serve runs the company's agents, so runtime actions such as spawning a worker can succeed here.
+      worker_controls: workerControls,
       host: hostAlive(), can_restart: serverAdmin && h.canManage(h.staff(meId)), host_paused: h.hostHold() ?? null,
       running_turns: h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n, waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, server_admin: serverAdmin, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
