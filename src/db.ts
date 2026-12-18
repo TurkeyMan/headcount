@@ -275,6 +275,7 @@ CREATE TABLE IF NOT EXISTS company_settings (
 CREATE TABLE IF NOT EXISTS forge_accounts (
   id INTEGER PRIMARY KEY,
   provider TEXT NOT NULL, authority TEXT NOT NULL, installation_id TEXT NOT NULL, owner_id TEXT, credential_ref TEXT,
+  github_login TEXT, label TEXT,
   generation INTEGER NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('staged','ok','denied','rate_limited','disconnected')),
   detail TEXT, paused_until INTEGER,
@@ -442,6 +443,8 @@ export class DB {
       // observe the previous initializer's committed migrations, not stale columns.
       this.tx(() => {
         this.raw.exec(SCHEMA);
+        this.ensureColumn('forge_accounts', 'github_login', 'TEXT');
+        this.ensureColumn('forge_accounts', 'label', 'TEXT');
         if (this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='forge_connections'")) {
           // The singleton recorded company approvals, but had no evidence of project ownership.
           this.raw.exec(`INSERT INTO forge_accounts

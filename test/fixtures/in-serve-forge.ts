@@ -8,14 +8,17 @@ import { seedFixtureLogin } from './auth-client.ts';
 export const HEAD = 'a'.repeat(40);
 export const REPO = { id: 42, full_name: 'example/repository', default_branch: 'main' };
 export const AUTH_CODE = 'fixture-oauth-code';
+export const GITHUB_PAT = 'github_pat_fixture_credential';
+export const CLASSIC_PAT = 'ghp_fixtureClassicCredential';
+export const INVALID_PAT = 'ghp_fixtureInvalidCredential';
 
 export async function inServeForgeFixture(configured = true) {
   const root = realpathSync.native(disposableHome('harness-github-app-'));
   process.env.HARNESS_HOME = join(root, 'company');
   const [{ Harness }, { DB }, { CompanyContext }, { registerCompany }, { openWebCompanies }, { GithubForge, openGithubForge },
-    { startWeb }] = await Promise.all([
+    { startWeb }, { GithubTokenStore }] = await Promise.all([
     import('../../src/harness.ts'), import('../../src/db.ts'), import('../../src/company.ts'), import('../../src/company-registration.ts'),
-    import('../../src/web-companies.ts'), import('../../src/github-forge.ts'), import('../../src/web.ts'),
+    import('../../src/web-companies.ts'), import('../../src/github-forge.ts'), import('../../src/web.ts'), import('../../src/github-token-store.ts'),
   ]);
   const h = new Harness(new DB(new CompanyContext(process.env.HARNESS_HOME, 'fixture-forge')));
   const operator = h.hire({ handle: 'operator', kind: 'human' });
@@ -25,26 +28,30 @@ export async function inServeForgeFixture(configured = true) {
   h.prHeadReader = () => ({ head: HEAD, state: 'OPEN' });
   const companies = openWebCompanies(h, 'operator', undefined);
   const authDb = join(root, 'auth.db');
-  const credentials = await seedFixtureLogin(authDb, [{ company_id: h.context.id, staff_id: operator.id }]);
+  const credentials = await seedFixtureLogin(authDb, [{ company_id: h.context.id, staff_id: operator.id }], configured);
   const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
   const config = { appId: '100', clientId: 'fixtureclient', clientSecret: 'fixture-secret', privateKey: key,
     githubAdminIds: ['20'], githubOwnerIds: ['30'] };
   const configPath = join(root, 'github-app.json');
-  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
-  assert.ok(openGithubForge(h, { value: { forgeConfigPath: configPath } }, {}), 'ordinary startup accepts a valid local config on this OS');
-  const messages: string[] = [];
-  const malformed = join(root, 'malformed.json');
-  writeFileSync(malformed, JSON.stringify({ clientSecret: config.clientSecret }), { mode: 0o600 });
-  assert.equal(openGithubForge(h, { value: { forgeConfigPath: configPath } }, { HARNESS_FORGE_CONFIG: malformed }, message => messages.push(String(message))), undefined);
-  assert.equal(messages.length, 1);
-  assert.doesNotMatch(messages[0], /fixture-secret|malformed\.json/);
+  if (configured) {
+    writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+    assert.ok(openGithubForge(h, { value: { forgeConfigPath: configPath } }, {}).oauthAvailable, 'ordinary startup accepts a valid local config on this OS');
+    const messages: string[] = [];
+    const malformed = join(root, 'malformed.json');
+    writeFileSync(malformed, JSON.stringify({ clientSecret: config.clientSecret }), { mode: 0o600 });
+    const fallback = openGithubForge(h, { value: { forgeConfigPath: configPath } }, { HARNESS_FORGE_CONFIG: malformed }, message => messages.push(String(message)));
+    assert.equal(fallback.oauthAvailable, false);
+    assert.equal(fallback.tokenAvailable, true);
+    assert.equal(messages.length, 1);
+    assert.doesNotMatch(messages[0], /fixture-secret|malformed\.json/);
+  }
   const installation = { id: 40, app_id: 100, account: { id: 30 }, repository_selection: 'selected',
     permissions: { checks: 'read', pull_requests: 'read', metadata: 'read' } };
   const calls: { path: string; method: string; etag?: string }[] = [];
   let challenge = '';
-  // GitHub reports one fixed merge time. Restamping it per response would sit in Serve's future whenever the child's clock
-  // reads a few ms behind this process, as Windows runners do, and the merge would never verify.
+  // GitHub reports one fixed merge time with second precision.
   let mergedAt: string | undefined;
+  let tokenRepos = [REPO];
   const mock = async (input: string | URL | Request, options?: RequestInit) => {
     const url = new URL(String(input)), path = url.pathname;
     const method = options?.method ?? 'GET';
@@ -63,7 +70,19 @@ export async function inServeForgeFixture(configured = true) {
       return json({ access_token: 'fixture-user-token' });
     }
     assert.equal(url.origin, 'https://api.github.com');
-    if (path === '/user') return json({ id: 20 });
+    const authorization = headers.get('authorization');
+    if (authorization === 'Bearer ' + INVALID_PAT) return Response.json({ message: INVALID_PAT }, { status: 401 });
+    const pat = authorization === 'Bearer ' + GITHUB_PAT || authorization === 'Bearer ' + CLASSIC_PAT;
+    if (pat) assert.equal(method, 'GET');
+    if (path === '/user') return json({ id: 20, login: 'fixture-user' });
+    if (path === '/user/repos') {
+      assert.ok(pat);
+      if (url.searchParams.get('page') === '1') return Response.json(tokenRepos.slice(0, 1), {
+        headers: { link: '<https://api.github.com/user/repos?page=2>; rel="next"' },
+      });
+      assert.equal(url.searchParams.get('page'), '2');
+      return json(tokenRepos.slice(1));
+    }
     if (path === '/user/installations') return json({ total_count: 1, installations: [installation] });
     if (path === '/user/installations/40/repositories') return json({ total_count: 1, repositories: [REPO] });
     if (path === '/app/installations/40') return json(installation);
@@ -73,13 +92,14 @@ export async function inServeForgeFixture(configured = true) {
       return json({ token: 'fixture-installation-token', expires_at: new Date(Date.now() + 1_800_000).toISOString(),
         repositories: [REPO], permissions: installation.permissions });
     }
-    assert.equal(headers.get('authorization'), 'Bearer fixture-installation-token');
+    if (!pat) assert.equal(authorization, 'Bearer fixture-installation-token');
     if (path === '/repositories/42') return json(REPO);
     if (path === '/repos/example/repository/pulls/7') {
       const merged = mergedAt !== undefined;
-      if (headers.has('if-none-match') && !merged) return new Response(null, { status: 304 });
+      const etag = merged ? '"fixture-merged"' : '"fixture"';
+      if (headers.get('if-none-match') === etag) return new Response(null, { status: 304, headers: { etag } });
       return Response.json({ number: 7, merged, merged_at: mergedAt ?? null, merge_commit_sha: merged ? 'b'.repeat(40) : null,
-        head: { sha: HEAD }, base: { ref: 'main', repo: { id: 42 } } }, { headers: { etag: '"fixture"' } });
+        head: { sha: HEAD }, base: { ref: 'main', repo: { id: 42 } } }, { headers: { etag } });
     }
     if (path === '/repos/example/repository/commits/' + HEAD + '/check-runs') return json({ total_count: 1, check_runs: [{
       id: 50, head_sha: HEAD, name: 'Build', app: { slug: 'github-actions' }, status: 'completed', conclusion: 'success',
@@ -87,13 +107,15 @@ export async function inServeForgeFixture(configured = true) {
     }] });
     throw new Error('Unexpected GitHub fixture call ' + method + ' ' + path);
   };
-  const forge = configured ? new GithubForge(h, config, mock as typeof fetch) : undefined;
+  const tokenPath = join(root, 'github-credentials');
+  const forge = new GithubForge(h, configured ? config : undefined, mock as typeof fetch, Date.now, new GithubTokenStore(tokenPath));
   let web!: ReturnType<typeof startWeb>;
   await new Promise<void>(onListening => { web = startWeb(h, { me: operator.handle, port: 0, companies, authDb,
     publicOrigin: '', githubForge: forge, onListening }); });
-  return { h, web, operator, credentials, authDb, forge, calls, root, config, configPath, mock: mock as typeof fetch,
+  return { h, web, operator, credentials, authDb, forge, calls, root, config, configPath, tokenPath, mock: mock as typeof fetch,
+    tokenInventory(repos: typeof tokenRepos) { tokenRepos = repos; },
     challenge(url: URL) { challenge = url.searchParams.get('code_challenge') ?? ''; },
-    merged() { mergedAt = new Date().toISOString(); },
+    merged() { mergedAt = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString(); },
     async close() { await web.close(); h.db.raw.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); },
   };
 }

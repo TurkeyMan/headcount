@@ -3,10 +3,12 @@ import { now } from './db.ts';
 import type { ForgeConnection, PullKey } from './forge-merge.ts';
 
 export const GITHUB_API = 'https://api.github.com';
+export const GITHUB_PAT = 'github_pat';
 export type ForgeState = 'staged' | 'ok' | 'denied' | 'rate_limited' | 'disconnected';
 interface AccountRow {
   id: number; provider: string; authority: string; installation_id: string; owner_id: string | null;
   credential_ref: string | null; generation: number; state: ForgeState; detail: string | null; paused_until: number | null;
+  github_login: string | null; label: string | null;
 }
 interface RepositoryRow { account_id: number; repo_id: string; name: string; base: string }
 export interface RepositoryInput { name: string; id: string; base: string }
@@ -74,27 +76,37 @@ export function setVerifiedForgeConnection(h: Harness, by: number, input: SetCon
   return writeForgeConnection(h, by, input, ownerId);
 }
 
-function writeForgeConnection(h: Harness, by: number, input: SetConnectionInput, ownerId: string | null) {
+export function setVerifiedGithubToken(h: Harness, by: number, input: SetConnectionInput, identity: {
+  id: string; login: string; label: string | null;
+}) {
+  return writeForgeConnection(h, by, input, identity.id, identity);
+}
+
+function writeForgeConnection(h: Harness, by: number, input: SetConnectionInput, ownerId: string | null,
+  identity?: { login: string; label: string | null }) {
   requireManager(h, by);
   const authority = input.authority ?? GITHUB_API;
+  const provider = identity ? GITHUB_PAT : 'github';
   if (authority !== GITHUB_API) fail('Only GitHub is supported.');
-  if (!ID.test(input.installation_id)) fail('installation_id is the numeric GitHub App installation ID.');
+  if (!identity && !ID.test(input.installation_id)) fail('installation_id is the numeric GitHub App installation ID.');
   if (!CREDENTIAL_REF.test(input.credential_ref) || SECRET.test(input.credential_ref))
     fail('credential_ref names a credential the operator broker holds. Never pass the credential itself.');
   const repos = validRepositories(input.repositories);
-  if (!repos.length) fail('Approve at least one repository.');
+  if (!identity && !repos.length) fail('Approve at least one repository.');
   return h.db.tx(() => {
     const matching = h.db.get<AccountRow>('SELECT * FROM forge_accounts WHERE provider=? AND authority=? AND installation_id=?',
-      'github', authority, input.installation_id);
+      provider, authority, input.installation_id);
     const current = input.account_id === undefined ? matching : account(h, input.account_id) ?? fail('No such forge account.');
+    if (current && current.provider !== provider) fail('Choose an account with the same GitHub connection method.');
+    if (identity && current && current.owner_id !== ownerId) fail('Use a token for the GitHub user who owns this account.');
     if (current?.owner_id && !ownerId) fail('Reconnect a verified account through Connect GitHub.');
     if (matching && matching.id !== current?.id) fail('This installation already has a company forge account.');
     if (input.expected_generation !== undefined && input.expected_generation !== (current?.generation ?? 0))
       fail('The forge account changed. Reload and try again.');
 
     const id = current?.id ?? Number(h.db.run(
-      "INSERT INTO forge_accounts (provider,authority,installation_id,generation,state,updated_at) VALUES ('github',?,?,0,'staged',?)",
-      authority, input.installation_id, now()).lastInsertRowid);
+      "INSERT INTO forge_accounts (provider,authority,installation_id,generation,state,updated_at) VALUES (?,?,?,0,'staged',?)",
+      provider, authority, input.installation_id, now()).lastInsertRowid);
     const sameIdentity = current?.installation_id === input.installation_id && current.owner_id === ownerId;
     const keep = new Set(sameIdentity ? repos.map(repo => repo.id) : []);
     for (const old of repositories(h, id)) {
@@ -109,9 +121,9 @@ function writeForgeConnection(h: Harness, by: number, input: SetConnectionInput,
       h.db.run(`INSERT INTO forge_account_repositories (account_id,repo_id,name,base) VALUES (?,?,?,?)
         ON CONFLICT(account_id,repo_id) DO UPDATE SET name=excluded.name,base=excluded.base`, id, repo.id, repo.name, repo.base);
     }
-    h.db.run(`UPDATE forge_accounts SET installation_id=?, owner_id=?, credential_ref=?, generation=generation+1,
+    h.db.run(`UPDATE forge_accounts SET installation_id=?, owner_id=?, credential_ref=?, github_login=?, label=?, generation=generation+1,
       state=?, detail=?, paused_until=NULL, updated_by=?, updated_at=? WHERE id=?`,
-    input.installation_id, ownerId, input.credential_ref, ownerId ? 'ok' : 'staged',
+    input.installation_id, ownerId, input.credential_ref, identity?.login ?? null, identity?.label ?? null, ownerId ? 'ok' : 'staged',
     ownerId ? null : 'Awaiting broker verification.', by, now(), id);
     return forgeConnectionView(h, id);
   });
@@ -126,7 +138,7 @@ export function stageForgeAccount(h: Harness, by: number, input: {
   return setForgeConnection(h, by, { ...input, credential_ref: 'enrollment:' + input.enrollment_alias });
 }
 
-export function clearForgeConnection(h: Harness, by: number, id = 1, expectedGeneration?: number) {
+export function clearForgeConnection(h: Harness, by: number, id = 1, expectedGeneration?: number, allowGithubToken = false) {
   requireManager(h, by);
   return h.db.tx(() => {
     const current = account(h, id);
@@ -136,6 +148,7 @@ export function clearForgeConnection(h: Harness, by: number, id = 1, expectedGen
     }
     if (expectedGeneration !== undefined && expectedGeneration !== current.generation)
       fail('The forge account changed. Reload and try again.');
+    if (current.provider === GITHUB_PAT && !allowGithubToken) return fail('Disconnect GitHub token accounts in Company Settings.');
     h.db.run(`UPDATE forge_accounts SET credential_ref=NULL, generation=generation+1,
       state='disconnected', detail='Disconnected by a manager.', paused_until=NULL, updated_by=?, updated_at=? WHERE id=?`, by, now(), id);
     return forgeConnectionView(h, id);
@@ -208,6 +221,7 @@ export function projectForgeRepositories(h: Harness, project: number | string) {
 export function forgeConnectionView(h: Harness, id = 1) {
   const accounts = h.db.all<AccountRow>('SELECT * FROM forge_accounts ORDER BY id').map(row => ({
     id: row.id, provider: row.provider, authority: row.authority, installation_id: row.installation_id, verified: row.owner_id !== null,
+    ...(row.provider === GITHUB_PAT ? { github_login: row.github_login, label: row.label } : {}),
     state: row.state, detail: row.detail, paused_until: row.paused_until === null ? null : new Date(row.paused_until).toISOString(),
     generation: row.generation,
     repositories: repositories(h, row.id).map(repo => ({ name: repo.name, id: repo.repo_id, base: repo.base,

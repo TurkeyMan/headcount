@@ -783,7 +783,7 @@ async function viewCompany() {
     read:()=>api('company-guidance'),write:args=>tool('startup_guidance_set',args),isCurrent:current});
   const criteria=mountReviewCriteria({host:criteriaHost,read:()=>api('review-criteria'),write:args=>tool('startup_guidance_set',args),isCurrent:current});
   mountForgeAccounts({host:forgeHost,read:()=>api('forge/accounts'),write:(name,args)=>tool(name,args),
-    connect:(action,args)=>api('forge/connect/'+action,args),current});
+    connect:(action,args)=>api('forge/connect/'+action,args),token:(action,args)=>api('forge/token/'+action,args),current});
   mountPrPolicy({host:policyHost,read:()=>api('pr-policy'),write:(name,args)=>tool(name,args),current});
   companySettingsView={dispose(){guidance.dispose();criteria.dispose();}};
 }

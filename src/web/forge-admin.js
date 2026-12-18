@@ -34,6 +34,7 @@ function option(host, value, text) {
 }
 
 function accountName(account) {
+  if (account.provider === 'github_pat') return account.label ? account.label + ' · @' + account.github_login : 'GitHub @' + account.github_login;
   return 'GitHub installation ' + account.installation_id;
 }
 
@@ -87,48 +88,113 @@ async function mount({host, read, write, current, onSave}, title, render) {
 }
 
 export function mountForgeAccounts(options) {
-  return mount(options, 'Forge accounts', (host, {accounts,can_connect,setup_required,callback_url}, save, refresh) => {
+  let selected = '';
+  const write = (name, args) => name.startsWith('token/')
+    ? options.token(name.slice(6), args) : options.write(name, args);
+  return mount({...options, write}, 'Forge accounts', (host, {accounts,can_connect,can_use_token,callback_url}, save, refresh) => {
     const chooser = el(host, 'select');
     chooser.append(option(host, '', 'Add an account'));
     for (const account of accounts) chooser.append(option(host, String(account.id), accountName(account) + ' · ' + account.state));
+    chooser.value = accounts.some(account => String(account.id) === selected) ? selected : '';
     const editor = el(host, 'div');
     if (accounts.length) host.append(label(host, 'Forge account', chooser));
     host.append(editor);
     function edit() {
       const account = accounts.find(row => String(row.id) === chooser.value);
+      const tokenAccount = account?.provider === 'github_pat';
       editor.replaceChildren();
       if (account) editor.append(el(host, 'p', [account.state, account.detail].filter(Boolean).join(' · ')));
-      if (can_connect) {
+      if (tokenAccount && account.state !== 'disconnected') {
+        const list = el(host, 'ul');
+        for (const repo of account.repositories) list.append(el(host, 'li', repo.name));
+        editor.append(account.repositories.length ? list : el(host, 'p', 'No repositories are available to this token.'));
+      }
+      if (can_use_token && (!account || tokenAccount)) {
+        const token = el(host, 'div');
+        editor.append(token);
+        connectToken(token, options, account, id => { selected = String(id); return refresh(); });
+      }
+      if (can_connect && !tokenAccount) {
         const ceremony = el(host, 'div');
         editor.append(ceremony);
-        connectGitHub(ceremony, options, account, refresh);
-      } else {
+        connectGitHub(ceremony, options, account, refresh, can_use_token && !account);
+      } else if (!can_use_token && !tokenAccount) {
         const unavailable = button(host, account ? 'Reconnect GitHub' : 'Connect GitHub', () => {});
         unavailable.disabled = true;
-        editor.append(unavailable, el(host, 'p', setup_required
-          ? 'GitHub sign-in is unavailable until a GitHub App is configured in Serve.'
-          : 'Open Serve as an administrator on the GitHub callback origin to connect.'));
+        editor.append(unavailable, el(host, 'p', callback_url
+          ? 'Open Serve as an administrator on the GitHub callback origin to connect.'
+          : 'GitHub sign-in is unavailable here.'));
         if (callback_url) editor.append(el(host, 'p', 'GitHub App callback URL'), el(host, 'code', callback_url));
       }
-      if (account && account.state !== 'disconnected') editor.append(button(host, 'Disconnect account', () => {
+      if (!account || account.state === 'disconnected' || tokenAccount && !can_use_token) return;
+      const target = {account_id: account.id, expected_generation: account.generation};
+      if (tokenAccount) editor.append(button(host, 'Refresh repositories', () => void save('token/refresh', target)));
+      editor.append(button(host, 'Disconnect account', () => {
         if (host.ownerDocument.defaultView.confirm('Disconnect this forge account?')) {
-          void save('forge_connection_clear', {account_id: account.id, expected_generation: account.generation});
+          void save(tokenAccount ? 'token/disconnect' : 'forge_connection_clear', target);
         }
       }));
     }
-    chooser.addEventListener('change', edit);
+    chooser.addEventListener('change', () => { selected = chooser.value; edit(); });
     edit();
   });
 }
 
-function connectGitHub(host, options, account, refresh) {
+function connectToken(host, options, account, connected) {
+  const open = button(host, account ? 'Replace GitHub token' : 'Connect GitHub', () => {
+    open.hidden = true;
+    form.hidden = false;
+    secret.focus();
+  });
+  const form = el(host, 'form');
+  form.hidden = true;
+  const secret = input(host);
+  secret.type = 'password';
+  secret.autocomplete = 'off';
+  secret.maxLength = 512;
+  const name = input(host, account?.label ?? '');
+  name.required = false;
+  name.maxLength = 80;
+  const guide = el(host, 'a', 'Create a fine-grained token on GitHub');
+  guide.href = 'https://github.com/settings/personal-access-tokens/new';
+  guide.target = '_blank';
+  guide.rel = 'noopener noreferrer';
+  const submit = el(host, 'button', 'Connect with token');
+  submit.type = 'submit';
+  const cancel = button(host, 'Cancel', () => { secret.value = ''; form.hidden = true; open.hidden = false; open.focus(); });
+  const status = el(host, 'p');
+  status.setAttribute('role', 'status');
+  form.append(guide, el(host, 'p', 'Select the repositories you want to link. Grant read access to Pull requests, Checks, and Metadata.'),
+    label(host, 'GitHub personal access token', secret), label(host, 'Account label (optional)', name), submit, cancel, status);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const args = {token: secret.value.trim(), label: name.value.trim(),
+      ...(account ? {account_id: account.id, expected_generation: account.generation} : {})};
+    secret.value = '';
+    form.inert = true;
+    status.textContent = 'Verifying on GitHub…';
+    try {
+      const {connection} = await options.token('connect', args);
+      if (options.current() && host.isConnected) {
+        try { await connected(connection.id); } catch { status.textContent = 'Connected. Reopen Company Settings to refresh.'; }
+      }
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      form.inert = false;
+    }
+  });
+  host.append(open, form);
+}
+
+function connectGitHub(host, options, account, refresh, alongsideToken) {
   const status = el(host, 'p');
   status.setAttribute('role', 'status');
   const active = () => options.current() && host.isConnected;
   const installation = input(host, account?.installation_id, true);
   installation.required = false;
   installation.pattern = '[1-9][0-9]{0,18}';
-  const begin = button(host, account ? 'Reconnect GitHub' : 'Connect GitHub', async () => {
+  const begin = button(host, account ? 'Reconnect GitHub' : alongsideToken ? 'Connect GitHub App' : 'Connect GitHub', async () => {
     if (!installation.reportValidity()) return;
     const installation_id = installation.value;
     begin.disabled = true;
