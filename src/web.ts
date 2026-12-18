@@ -99,6 +99,9 @@ function ticketLabels(h: Harness, ids: number[]) {
   return Object.fromEntries(rows.map(t => [`T-${t.id}`, { short: shortLabel(t), title: t.title }]));
 }
 
+/** Serve-wide controls: restarting Serve, its hold, and landing into the Serve checkout. Serve administrators only. */
+const SERVE_ADMIN_TOOLS = /^\/api\/tool\/(?:host_restart|host_pause|host_hold_release|land_\w+)$/;
+
 /** Labels for refs a page met in text it was not sent labels for: `T-n` gives a ticket's short label and title, and
  *  `@handle` gives the person's kind and the latest session an agent has had (null when none), so a mention can open
  *  that session. Unknown refs are left out. At most 256 refs are read; the same visibility as the ticket and state routes. */
@@ -123,24 +126,41 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService; githubForge?: GithubForge; sessionImports?: SessionImports;
   authDb?: string; publicOrigin?: string;
   /** The unfenced handle of a registered company this Serve schedules (its Host runs here); undefined for any other. */
-  scheduled?: (companyId: string) => Harness | undefined }) {
+  scheduled?: (companyId: string) => Harness | undefined;
+  /** The GitHub forge of a registered company this Serve schedules, bound to its scheduling handle. */
+  githubForgeOf?: (companyId: string) => GithubForge | undefined }) {
   const port = opts.port ?? 4780;
   const ticketCursorKeys = new WeakMap<Harness, Buffer>();
   const imports = opts.sessionImports ?? (opts.hostSettings && !hasProviderEntry(primaryHarness)
     ? new SessionImports(opts.companies?.list.map(c => c.h) ?? []) : undefined);
-  const forgeService = opts.githubForge?.oauthAvailable ? opts.githubForge : opts.forgeService;
-  const forgeConnect = forgeService && new ForgeConnect(forgeService);
+  /** The handle a company's runtime uses on this Serve (the Serve home's own, or a scheduled company's); none for other mounts. */
+  const runtimeOf = (company: { id: string; primary: boolean; h: Harness }) => company.primary ? company.h : opts.scheduled?.(company.id);
+  /** A company's own GitHub forge: the Serve home's, or a scheduled company's. Mounts with no runtime have none. */
+  const githubForgeOf = (company: { id: string; primary: boolean }) => company.primary ? opts.githubForge
+    : opts.scheduled?.(company.id) ? opts.githubForgeOf?.(company.id) : undefined;
+  // One connection flow per forge service, so attempts survive between the begin and finish requests.
+  const connects = new WeakMap<ForgeService, ForgeConnect>();
+  const forgeConnectOf = (githubForge: GithubForge | undefined) => {
+    // An injected service (tests and the coordinated adapter) stands in for a forge that has no App configuration.
+    const service = githubForge?.oauthAvailable ? githubForge : opts.forgeService;
+    if (!service) return undefined;
+    let connect = connects.get(service);
+    if (!connect) connects.set(service, connect = new ForgeConnect(service));
+    return connect;
+  };
   const callbackUrl = () => (browserOrigin?.origin ?? `http://127.0.0.1:${boundPort()}`) + GITHUB_CALLBACK;
   /** T-219: the same routes for every company, bound to that company's Harness and the request's local human.
-   *  Only the primary sees host settings and refreshes remote PR status. */
-  const companyApp = (h: Harness, meId: number, primary: boolean, workerControls: boolean, serverAdmin: boolean, trackConversationRead: boolean,
-    forgeBrowser: ForgeBrowser | undefined, stillAuthorized: () => boolean, tokenAuthorized: () => boolean) => {
+   *  runtime: this Serve runs the company, so its worker controls, host settings and remote PR status are available. */
+  const companyApp = (h: Harness, meId: number, runtime: boolean, serverAdmin: boolean, trackConversationRead: boolean,
+    forgeBrowser: ForgeBrowser | undefined, stillAuthorized: () => boolean, tokenAuthorized: () => boolean, githubForge: GithubForge | undefined) => {
+  const forgeConnect = runtime ? forgeConnectOf(githubForge) : undefined;
+  const workerControls = runtime;
   const { recordView, recordSize } = recordsFor(h.context);
-  const prStatuses = primary ? opts.prStatuses : undefined, hostSettings = primary ? opts.hostSettings : undefined;
+  const prStatuses = runtime ? opts.prStatuses : undefined, hostSettings = runtime ? opts.hostSettings : undefined;
   const sharedWorkdirs = workerWorkdirsFromEnv();
   const codexMode = codexSandbox(hostSettings?.().sandbox ?? process.env.HARNESS_CODEX_SANDBOX);
   const nativeRuntime = !hasProviderEntry(h);
-  const canSetCodexSandbox = primary && nativeRuntime && h.canManageCodexSandbox(h.staff(meId));
+  const canSetCodexSandbox = runtime && nativeRuntime && h.canManageCodexSandbox(h.staff(meId));
   const workdirs = (grants: ReturnType<Harness['positionWorkdirs']>, roleOverride?: Parameters<typeof roleCodexSandbox>[0]) => {
     const sandbox = roleCodexSandbox(nativeRuntime ? roleOverride : null, codexMode);
     const configured = grants.map(grant => grant.path);
@@ -419,23 +439,23 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['POST /api/session-import', /^\/api\/session-import$/, (_m, body) => sessionImports().import(h, meId, body)],
     ['GET /api/forge/accounts', /^\/api\/forge\/accounts$/, () => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can administer forge accounts');
-      return { accounts: forgeConnectionView(h).accounts, can_connect: primary && !!forgeConnect && serverAdmin && !!forgeBrowser,
-        can_use_token: primary && !!opts.githubForge?.tokenAvailable && tokenAuthorized(),
+      return { accounts: forgeConnectionView(h).accounts, can_connect: !!forgeConnect && serverAdmin && !!forgeBrowser,
+        can_use_token: !!githubForge?.tokenAvailable && tokenAuthorized(),
         callback_url: forgeConnect ? callbackUrl() : null };
     }],
     ['POST /api/forge/connect/begin', /^\/api\/forge\/connect\/begin$/, (_m, body) => {
-      if (!primary || !forgeConnect) throw new HarnessError('Configure the GitHub App in Serve before connecting.');
+      if (!forgeConnect) throw new HarnessError('Configure the GitHub App in Serve before connecting.');
       if (!forgeBrowser) throw new HarnessError('Open Serve at the origin shown in the GitHub callback URL.');
-      return forgeConnect.begin(h, meId, body, opts.githubForge?.oauthAvailable ? forgeBrowser : undefined);
+      return forgeConnect.begin(h, meId, body, githubForge?.oauthAvailable ? forgeBrowser : undefined);
     }],
     ['POST /api/forge/connect/finish', /^\/api\/forge\/connect\/finish$/, (_m, body) => {
-      if (!primary || !forgeConnect) throw new HarnessError('Configure the GitHub App in Serve before connecting.');
+      if (!forgeConnect) throw new HarnessError('Configure the GitHub App in Serve before connecting.');
       if (!forgeBrowser) throw new HarnessError('Open Serve at the origin shown in the GitHub callback URL.');
-      return forgeConnect.finish(h, meId, body, opts.githubForge?.oauthAvailable ? forgeBrowser : undefined, stillAuthorized);
+      return forgeConnect.finish(h, meId, body, githubForge?.oauthAvailable ? forgeBrowser : undefined, stillAuthorized);
     }],
     ['POST /api/forge/token/:action', /^\/api\/forge\/token\/(connect|refresh|disconnect|access)$/, (m, body) => {
-      const forge = opts.githubForge;
-      if (!primary || !forge?.tokenAvailable) throw new HarnessError('GitHub token sign-in is unavailable.');
+      const forge = githubForge;
+      if (!forge?.tokenAvailable) throw new HarnessError('GitHub token sign-in is unavailable.');
       if (m[1] === 'access') return setForgeAccountAccess(h, meId, body);
       if (m[1] === 'connect') return forge.connectToken(h.context.id, meId, body, tokenAuthorized);
       if (m[1] === 'refresh') return forge.refreshToken(h.context.id, meId, body, tokenAuthorized);
@@ -469,6 +489,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       // Whether this Serve runs the company's agents, so runtime actions such as spawning a worker can succeed here.
       worker_controls: workerControls,
       host: hostAlive(), can_restart: serverAdmin && h.canManage(h.staff(meId)), host_paused: h.hostHold() ?? null,
+      // Whether this company's Host can restart Serve; until Serve controls move to Serve level, only the Serve home's can.
+      host_restartable: !!hostState(h.context)?.restartable,
       running_turns: h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n, waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, server_admin: serverAdmin, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, runnable: v.runnable, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], unavailable: v.usage?.unavailable ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
@@ -615,7 +637,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       // A secondary tool runs in one transaction: if any indirect path reaches the runtime fence, nothing of it commits.
       // SQLite rolls back; files are not transactional. runTool removes exactly the attachment files this call placed
       // (the only files a classified tool writes), never another request's.
-      const run = () => callTool({ h, staffId: meId, ...(primary ? {} : { shellAccess: false as const }) }, m[1], body ?? {});
+      const run = () => callTool({ h, staffId: meId, ...(runtime ? {} : { shellAccess: false as const }) }, m[1], body ?? {});
       const text = h instanceof FencedHarness ? h.runTool(run) : run();
       try { return { ok: true, result: JSON.parse(text) }; } catch { return { ok: true, result: text }; }
     }],
@@ -700,18 +722,23 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       if (!actor) return send(res, 401, { ok: false, error: 'Sign in required' });
       if (pathname === GITHUB_CALLBACK && req.method === 'GET') {
         if (pat || !actor.is_server_admin || !('session_id' in actor)) return send(res, 403, { ok: false, error: 'Browser administrator sign-in required' });
-        const staff = auth.staff(actor, primary);
-        if (!staff || !primary.h.canManage(staff)) return send(res, 403, { ok: false, error: 'Company manager required' });
+        // The callback belongs to the company whose forge issued its state; the browser must manage that same company.
+        const candidates = [primary, ...[...registry.values()].filter(c => !c.primary)];
+        const target = candidates.find(c => githubForgeOf(c)?.awaitsCallback(url)) ?? primary;
+        const forge = githubForgeOf(target);
+        const targetHarness = (target.primary ? undefined : opts.scheduled?.(target.id)) ?? target.h;
+        const staff = auth.staff(actor, target);
+        if (!staff || !targetHarness.canManage(staff)) return send(res, 403, { ok: false, error: 'Company manager required' });
         const callback = callbackUrl();
-        if (origin !== new URL(callback).origin || !opts.githubForge?.oauthAvailable)
+        if (origin !== new URL(callback).origin || !forge?.oauthAvailable)
           return send(res, 400, { ok: false, error: 'GitHub callback is unavailable at this origin' });
-        const session = JSON.stringify([actor.id, actor.session_id, primary.id, staff.id]);
+        const session = JSON.stringify([actor.id, actor.session_id, target.id, staff.id]);
         const authorized = () => {
-          const current = auth.principal(req), member = current && auth.staff(current, primary);
+          const current = auth.principal(req), member = current && auth.staff(current, target);
           return !!current?.is_server_admin && current.id === actor.id && current.session_id === actor.session_id &&
-            member?.id === staff.id && primary.h.canManage(member);
+            member?.id === staff.id && targetHarness.canManage(member);
         };
-        const ok = await opts.githubForge.callback(url, { session, callback }, authorized);
+        const ok = await forge.callback(url, { session, callback }, authorized);
         return send(res, ok ? 200 : 400, ok
           ? 'GitHub authorization received. Return to Company Settings to complete the connection.'
           : 'GitHub authorization could not be completed. Return to Company Settings and start again.', 'text/plain');
@@ -799,8 +826,9 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       }
       if (!company || !staff) return send(res, 404, { ok: false, error: 'Unknown company' });
       if (req.method === 'GET' && path === '/api/events') return auth.stream(req, res, actor, company, staff.id);
-      // A secondary this Serve schedules runs on its scheduling handle, so its runtime actions reach its own Host.
-      const scheduled = company.primary ? undefined : opts.scheduled?.(company.id);
+      // A company this Serve runs uses its scheduling handle, so its runtime actions reach its own Host. Every such company
+      // has the same capabilities; only a registry mount with no runtime here keeps the record fence.
+      const runtime = runtimeOf(company);
       const callback = callbackUrl();
       const forgeBrowser = !pat && 'session_id' in actor && (opts.forgeService || origin === new URL(callback).origin)
         ? { session: JSON.stringify([actor.id, actor.session_id, company.id, staff.id]), callback } : undefined;
@@ -811,8 +839,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
           member?.id === staff.id && company.h.canManage(member);
       };
       const stillAuthorized = () => !!auth.principal(req)?.is_server_admin && tokenAuthorized();
-      const routes = companyApp(scheduled ?? company.h, staff.id, company.primary, company.primary || !!scheduled,
-        !!actor.is_server_admin, pat?.scope !== 'read' && req.method !== 'HEAD', forgeBrowser, stillAuthorized, tokenAuthorized);
+      const routes = companyApp(runtime ?? company.h, staff.id, !!runtime, !!actor.is_server_admin,
+        pat?.scope !== 'read' && req.method !== 'HEAD', forgeBrowser, stillAuthorized, tokenAuthorized, githubForgeOf(company));
       for (const [key, pattern, handler] of routes) {
         const method = key.slice(0, key.indexOf(' '));
         const m = requestMethod === method ? pattern.exec(path) : null;
@@ -835,14 +863,13 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
             return send(res, 403, { ok: false, error: 'Browser sign-in required' });
           if (path.startsWith('/api/forge/connect/') && (!forgeBrowser || !stillAuthorized()))
             return send(res, 403, { ok: false, error: 'Browser administrator sign-in on the GitHub callback origin required' });
-          if ((/^\/api\/tool\/(?:host_restart|host_pause|host_hold_release)$/.test(path) || path.startsWith('/api/forge/connect/')) && !current.is_server_admin)
+          // Serve-wide controls (restart, the hold, landing) belong to Serve administrators, whichever company they act from.
+          if ((SERVE_ADMIN_TOOLS.test(path) || path.startsWith('/api/forge/connect/')) && !current.is_server_admin)
             return send(res, 403, { ok: false, error: 'Serve administrator required' });
         }
-        // Secondary companies: only classified operations; everything else stops here, before its handler.
-        if (company && !company.primary && !secondaryAllows(key, key === 'POST /api/tool/:name' ? m[1] : undefined, body ?? {}, !!scheduled))
-          return send(res, 403, { ok: false, error: scheduled
-            ? `Not available for company ${company.id}: this action belongs to the ${primary.id} Serve company`
-            : `Not available for company ${company.id}: it has no runtime here` });
+        // A mount with no runtime here: only classified record operations; everything else stops here, before its handler.
+        if (!runtime && !secondaryAllows(key, key === 'POST /api/tool/:name' ? m[1] : undefined, body ?? {}))
+          return send(res, 403, { ok: false, error: `Not available for company ${company.id}: it has no runtime here` });
         if (pat && method === 'POST') store.auditPat(pat.pat_id, pat.id, 'write', {
           company_id: company.id, route: key,
         });

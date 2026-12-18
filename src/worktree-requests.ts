@@ -86,7 +86,7 @@ export function requestWorktree(h: Harness, ticket: number, by: number, session:
       ?? refuse('The ticket must belong to a project with a configured worktree repository.');
     const projects = hostState(h.context)?.worktreeProjects;
     if (!Array.isArray(projects) || !projects.includes(h.project(projectId).slug))
-      refuse('Primary Serve has no configured worktree repository for this ticket project.');
+      refuse('Serve has no configured worktree repository for this ticket project.');
     const pending = h.db.get<Request>("SELECT * FROM worktree_requests WHERE company_id=? AND ticket_id=? AND project_id=? AND staff_id=? AND session_id IS ? AND requested_path=? AND state='pending'",
       h.context.id, ticket, projectId, by, session ?? null, destination);
     if (pending) return presentation(pending);
@@ -173,7 +173,7 @@ export class WorktreeQueue {
     const ticket = authority(this.h, row.ticket_id, row.staff_id, row.session_id);
     if (ticket.project_id !== row.project_id) refuse('The ticket changed projects. Request its worktree again.');
     const binding = this.bindings.get(projectKey(this.h, ticket.project_id) ?? '')
-      ?? refuse('Primary Serve has no configured worktree repository for this ticket project.');
+      ?? refuse('Serve has no configured worktree repository for this ticket project.');
     const root = directory(binding.repo).path;
     protect(root, this.protectedRoots);
     const grants = rootsFor(row.session_id, row.staff_id).flatMap(liveDirectory);

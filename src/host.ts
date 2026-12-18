@@ -101,7 +101,7 @@ export type HostOptions = {
   worktreeQueue?: WorktreeQueue;
   /** Serve-managed repository mirrors and the worktree operations agents queue against them, for this company. */
   managedWorktrees?: ManagedWorktrees;
-  /** Forge merge and CI observation. Absent unless the operator supplies a broker transport; primary Serve only. */
+  /** Forge merge and CI observation. Present for each company Serve runs; absent elsewhere. */
   forge?: ForgeScheduler;
   /** Turns another host in this process holds against the same maxConcurrent (one Serve-wide cap). */
   otherLoad?: () => number;
@@ -353,8 +353,8 @@ export class Host {
 
   constructor(h: Harness, opts: HostOptions = {}) {
     if (opts.coordinated && opts.landingTick !== undefined) throw new HarnessError('Coordinated landing adapter is not qualified');
-    if (opts.coordinated && opts.worktreeQueue) throw new HarnessError('Worktree requests require primary Serve');
-    if (opts.coordinated && opts.forge) throw new HarnessError('Forge observation requires primary Serve');
+    if (opts.coordinated && opts.worktreeQueue) throw new HarnessError('Worktree requests require Serve');
+    if (opts.coordinated && opts.forge) throw new HarnessError('Forge observation requires Serve');
     if (opts.forge && opts.forge.h !== h) throw new HarnessError('Forge observation must use the host company');
     if (opts.managedWorktrees && opts.managedWorktrees.h !== h) throw new HarnessError('Managed worktrees must use the host company');
     this.h = h;

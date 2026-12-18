@@ -1,6 +1,6 @@
 # Configure worktree requests
 
-Primary Serve enables requests for projects named in the operator's `HARNESS_WORKTREE_REPOS` startup environment. Give each company and project pair a canonical, standalone backing repository, an existing local base ref and the existing directories approved for worktree destinations. These example values use a bare repository kept apart from the live checkout and company data.
+Serve enables requests in every company it runs for projects named in the operator's `HARNESS_WORKTREE_REPOS` startup environment. Give each company and project pair a canonical, standalone backing repository, an existing local base ref and the existing directories approved for worktree destinations. These example values use a bare repository kept apart from the live checkout and company data.
 
 ```json
 [

@@ -1,7 +1,7 @@
 // Clone and Delete in Settings → Roles, in a real browser: the Serve company, a company this Serve schedules, and a mounted
 // company it does not schedule. Each has the same roles so local IDs collide; every write must land in its own company.
-// The source role has Full Shell access and an extra folder: a person copies the folder everywhere, but Shell access only
-// on the Serve company, because the other companies may not set it.
+// The source role has Full Shell access and an extra folder: a person copies the folder everywhere, and Shell access in every
+// company this Serve runs; the unscheduled mount may not set it.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -94,11 +94,11 @@ try {
     assert.deepEqual(h.tagsOf('position', copy.id), ['web-ui']);
     assert.deepEqual(h.positionWorkdirs(copy.id).map(grant => grant.path), h.positionWorkdirs(source.id).map(grant => grant.path), 'a person copies extra folders');
     const notice = await detail.locator('.role-notice').textContent();
-    if (id === 'headcount') {
-      assert.equal(copy.codex_sandbox, 'full', 'the Serve company copies Shell access for a human manager');
+    if (id !== 'openwatt') {
+      assert.equal(copy.codex_sandbox, 'full', 'a company this Serve runs copies Shell access for a human manager');
       assert.doesNotMatch(notice!, /Shell access was not copied/);
     } else {
-      assert.equal(copy.codex_sandbox, null, 'another company may not set Shell access, so the copy inherits it');
+      assert.equal(copy.codex_sandbox, null, 'a mount with no runtime here may not set Shell access, so the copy inherits it');
       assert.match(notice!, /Shell access was not copied/);
     }
     assert.doesNotMatch(notice!, /folder/);

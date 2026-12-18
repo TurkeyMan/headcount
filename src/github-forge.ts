@@ -301,6 +301,13 @@ export class GithubForge implements ForgeService {
     return { attempt, url: url.href };
   }
 
+  /** Whether this company's forge started the connection this callback returns from (one unexpired state it issued). */
+  awaitsCallback(url: URL) {
+    const states = url.searchParams.getAll('state');
+    const row = states.length === 1 && STATE.test(states[0]) ? this.states.get(states[0]) : undefined;
+    return !!row && row.expires > this.clock();
+  }
+
   async callback(url: URL, browser: ForgeBrowser, stillAuthorized: () => boolean) {
     const config = this.app?.config;
     if (!config) return false;
@@ -439,7 +446,7 @@ export class GithubForge implements ForgeService {
       if (!token) throw new HarnessError('Serve has no stored GitHub token for this account. Reconnect it in Company Settings.');
       return token;
     }
-    if (h !== this.h) throw new HarnessError('GitHub App repository reads are available to the Serve company only.');
+    if (h !== this.h) throw new HarnessError("GitHub App repository reads go through each company's own forge.");
     this.binding(row.credential_ref);
     try { return await this.installationToken(row.installation_id, repoId, AbortSignal.timeout(7500), { contents: 'read', metadata: 'read' }); }
     catch { throw new HarnessError('GitHub did not issue a repository read token. The GitHub App needs Contents: Read on this repository.'); }
@@ -728,28 +735,49 @@ export class GithubForge implements ForgeService {
   }
 }
 
-export function openGithubForge(h: Harness, startup: StartupConfig, env = process.env, log = console.error, authDb?: string): GithubForge {
+/**
+ * Serve's GitHub forges: one credential store and App configuration for the process, and one forge per scheduled company.
+ * Opening a company's forge reconciles only that company's token files against its own committed account references, so
+ * no company's start can retire another company's credentials.
+ */
+export function openGithubForges(serveHome: string, startup: StartupConfig, env = process.env, log = console.error, authDb?: string) {
   const path = env.HARNESS_FORGE_CONFIG ?? startup.value.forgeConfigPath;
   const tokenPath = env.HARNESS_FORGE_TOKEN_STORE ?? startup.value.forgeTokenStorePath;
   const store = new GithubTokenStore(tokenPath === undefined
-    ? join(dirname(serveAuthPath(h.context.home, authDb ?? env.HARNESS_AUTH_DB)), 'github-credentials')
+    ? join(dirname(serveAuthPath(serveHome, authDb ?? env.HARNESS_AUTH_DB)), 'github-credentials')
     : typeof tokenPath === 'string' ? tokenPath : '');
-  try {
-    h.db.tx(() => {
-      const rows = h.db.all<{ credential_ref: string }>(
-        'SELECT credential_ref FROM forge_accounts WHERE provider=? AND credential_ref IS NOT NULL', GITHUB_PAT);
-      store.reconcile(h.context.id, new Set(rows.map(row => row.credential_ref)));
-    });
-  } catch {
-    log('[forge] Could not reconcile GitHub token files. Check the credential store and its permissions.');
-  }
+  let config: unknown;
   if (path !== undefined) try {
     if (typeof path !== 'string' || !isAbsolute(path)) throw new Error('Expected an absolute path');
     const stat = statSync(path);
     if (!stat.isFile() || stat.size > 32_768 || process.platform !== 'win32' && (stat.mode & 0o077) !== 0) throw new Error('Invalid forge configuration file');
-    return new GithubForge(h, JSON.parse(readFileSync(path, 'utf8')), fetch, Date.now, store);
+    config = JSON.parse(readFileSync(path, 'utf8'));
+    configSchema.parse(config);
   } catch {
+    config = undefined;
     log('[forge] GitHub App configuration is unavailable. Check the operator configuration file and its permissions.');
   }
-  return new GithubForge(h, undefined, fetch, Date.now, store);
+  return {
+    open(h: Harness): GithubForge {
+      try {
+        h.db.tx(() => {
+          const rows = h.db.all<{ credential_ref: string }>(
+            'SELECT credential_ref FROM forge_accounts WHERE provider=? AND credential_ref IS NOT NULL', GITHUB_PAT);
+          store.reconcile(h.context.id, new Set(rows.map(row => row.credential_ref)));
+        });
+      } catch {
+        log(`[forge] ${h.context.id}: could not reconcile GitHub token files. Check the credential store and its permissions.`);
+      }
+      if (config !== undefined) try {
+        return new GithubForge(h, config as Config, fetch, Date.now, store);
+      } catch {
+        log(`[forge] ${h.context.id}: GitHub App configuration is unavailable. Check the operator configuration file.`);
+      }
+      return new GithubForge(h, undefined, fetch, Date.now, store);
+    },
+  };
+}
+
+export function openGithubForge(h: Harness, startup: StartupConfig, env = process.env, log = console.error, authDb?: string): GithubForge {
+  return openGithubForges(h.context.home, startup, env, log, authDb).open(h);
 }

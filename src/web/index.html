@@ -1306,7 +1306,7 @@ function renderSide() {
       try { await tool('host_pause',{paused:!paused}); await refresh(); } catch(error) {alert(error.message);}
     }}, paused ? 'Resume all agents' : 'Pause all agents'));
   }
-  if (injectedContext===undefined && S.host && S.can_restart) {
+  if (injectedContext===undefined && S.host && S.can_restart && S.host_restartable!==false) {
     const restartEpoch=contextEpoch;
     const currentRestart=()=>injectedContext===undefined && contextEpoch===restartEpoch;
     hoststate.append(el('button', {onclick:async()=>{

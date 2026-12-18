@@ -18,7 +18,7 @@ export function openStartupPrStatuses(h:Harness,config:StartupConfig,expectedCom
     const cache=createPrStatusCache({repositories:[{companyId:expectedCompanyId,owner:'TurkeyMan',repository:'headcount',repositoryId:1494069525,
       workflowId:452088994,workflowPath:'.github/workflows/full-suite.yml',workflowBlob:'8d6d00ba328c5014e7c4ab34951e316b610d7c07',jobName:'Linux landing suite',appId:15368}],
       observe:options.observe??createGithubPrStatusObserver()});
-    log('[web] GitHub PR status enabled for the verified primary company and pinned public repository');
+    log('[web] GitHub PR status enabled for the verified Headcount company and pinned public repository');
     return cache;
   }catch{return off('registration or observer validation failed');}
 }

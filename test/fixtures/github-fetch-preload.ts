@@ -37,3 +37,26 @@ if (exitOn) {
     GithubTokenStore.prototype.remove = pause;
   }
 }
+
+// Managed mirrors fetch from and push to a local remote instead of github.com. Each credential Serve issues for Git or a
+// GitHub write is logged with the forge that issued it, the company it was for, whether it was for a write and a hash of
+// the token, never the token itself.
+const gitRemote = process.env.HARNESS_FIXTURE_GIT_REMOTE;
+if (gitRemote) {
+  const [{ ManagedWorktrees }, { GithubForge }, { createHash }, { appendFileSync }] = await Promise.all([
+    import('../../src/managed-worktrees.ts'), import('../../src/github-forge.ts'), import('node:crypto'), import('node:fs'),
+  ]);
+  const log = process.env.HARNESS_FIXTURE_GIT_LOG!;
+  const tick = ManagedWorktrees.prototype.tick;
+  ManagedWorktrees.prototype.tick = function (this: any) {
+    Object.assign(this.opts, { remoteUrl: () => gitRemote, protocols: ['file'] });
+    return tick.call(this);
+  };
+  const gitToken = GithubForge.prototype.gitToken;
+  GithubForge.prototype.gitToken = async function (this: any, h, account, repo, write = false) {
+    const token = await gitToken.call(this, h, account, repo, write);
+    appendFileSync(log, JSON.stringify({ forge: this.h.context.id, company: h.context.id, account, repo, write,
+      token: createHash('sha256').update(token).digest('hex') }) + '\n');
+    return token;
+  };
+}
