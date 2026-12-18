@@ -2489,15 +2489,18 @@ async function viewStaff(handle, tab) {
     let current = d.sessions[0].id, count = -1;
     const log = el('div', { class: 'log' });
     const progress = workerProgressLine();
+    const sessionLabel = s => `${s.id} · ${s.status} · ${s.turns} turns · ${sessionCostLabel(s)}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`;
     const picker = el('select', { 'aria-label': 'Session', style: 'width:auto;max-width:100%', onchange: () => {
       current = picker.value;
+      stopButton.hidden = true;
+      stopNote.textContent = '';
       folderSelection = undefined;
       foldersHost.replaceChildren();
       count = -1;
       progress.update(null);
       load();
     } },
-      d.sessions.map(s => el('option', { value: s.id }, `${s.id} · ${s.status} · ${s.turns} turns · ${sessionCostLabel(s)}${s.ticket ? ` · ${s.ticket} ${s.ticket_label || ''}` : ''}`)));
+      d.sessions.map(s => el('option', { value: s.id }, sessionLabel(s))));
     const info = el('div', { class: 'muted', style: 'margin-top:8px' });
     // T-304: burn over time for the selected session and the whole worker; the session link follows the picker.
     const sessionBurn = burnLink(current, 'session burn');
@@ -2533,6 +2536,7 @@ async function viewStaff(handle, tab) {
       const s = d.sessions[i] = fresh, sw = s.switching || {};
       progress.update(s.progress);
       syncFolders(s);
+      syncStop(s);
       info.replaceChildren(spendChip(s.spend, 'session'), ' A session is the agent\'s private working context; nobody else reads it. ',
         `Runs in ${({ codex: 'Codex', gemini: 'Gemini' })[s.runtime] || 'Claude Code'}${s.account ? ` on the ${s.account} account` : ''}${s.model ? `, model ${s.model}` : ''}. `, s.selection ? `Selected at creation: ${s.selection.model ?? 'the provider default'} on ${s.selection.account}. ${s.selection.reason}. ` : '', ...(s.ticket ? ['Works ', ticketRef(s.ticket, s.ticket_label), '. '] : []), s.home ? `Home ${s.home}. ` : '',
         s.record_bytes ? `Record ${mb(s.record_bytes)}. ` : '', sw.from ? `Took over from ${sw.from}. ` : '', sw.to ? `Handed over to ${sw.to}. ` : '',
@@ -2580,7 +2584,41 @@ async function viewStaff(handle, tab) {
     const LIVE = ['running', 'idle', 'queued'];
     const box = el('textarea', { placeholder: 'Type into this session: the agent gets it at once, as you speaking (Enter sends, Shift+Enter for a new line)' });
     const note = el('span', { class: 'muted' }, 'Only this agent sees it. Instructions others need belong in chat.');
-    const composer = el('div', { class: 'composer typein' }, box, el('div', { class: 'stack' }, el('button', { class: 'primary', onclick: () => send() }, 'Send'), note));
+    // Stop turn: only while the picked session is running. "Stopping…" holds until the host has stopped it and the session is idle.
+    const stopButton = el('button', { type: 'button', hidden: true, title: 'Stops the turn in progress at once, possibly part-way through a tool call. The session goes idle and carries on with your next message; the agent is not paused.' }, 'Stop turn');
+    const stopNote = el('span', { role: 'status' });
+    let sending, seen;
+    stopButton.onclick = async () => {
+      const s = d.sessions.find(x => x.id === current);
+      sending = s.id;
+      stopNote.textContent = '';
+      syncStop(s);
+      try {
+        const result = await tool('session_interrupt', { session: s.id, expected_turns: s.turns });
+        if (!isCurrent() || current !== s.id) return;
+        seen = s.id;
+        stopNote.className = 'muted';
+        stopNote.textContent = String(result);
+      } catch (e) {
+        if (!isCurrent() || current !== s.id) return;
+        stopNote.className = 'err';
+        stopNote.textContent = e.message;
+      } finally { sending = null; }
+      await load();
+    };
+    function syncStop(s) {
+      picker.options[picker.selectedIndex].textContent = sessionLabel(s);
+      if (s.interrupting) seen = s.id;
+      else if (s.status === 'running' && !seen && !sending && stopNote.className === 'muted') stopNote.textContent = '';
+      else if (seen === s.id && sending !== s.id) {
+        seen = null;
+        stopNote.textContent = 'Turn ended. ' + s.id + ' is ' + s.status + '.';
+      }
+      stopButton.hidden = s.status !== 'running';
+      stopButton.disabled = s.interrupting || sending === s.id;
+      stopButton.textContent = stopButton.disabled ? 'Stopping…' : 'Stop turn';
+    }
+    const composer = el('div', { class: 'composer typein' }, box, el('div', { class: 'stack' }, el('button', { class: 'primary', onclick: () => send() }, 'Send'), stopButton, stopNote, note));
     async function send() {
       const text = box.value.trim(); if (!text) return;
       try { note.className = 'muted'; note.textContent = String(await tool('session_input', { session: current, text })); box.value = ''; count = -1; load(); }

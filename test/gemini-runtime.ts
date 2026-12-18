@@ -184,7 +184,7 @@ try {
   agyQuota: async () => ({ buckets: { 'gemini-weekly': { remaining: quotaLeft, reset: '2026-12-22T05:32:52.000Z' }, '3p-weekly': { remaining: 1, reset: null } } }) };
   let quotaLeft = 0.9;
   // The Codex host default must never grant native approvals to a Gemini role that inherits its access.
-  const host = new Host(h, { backends, codexSandbox: 'full', log: () => {} });
+  const host = new Host(h, { backends, accountProbes: false, codexSandbox: 'full', log: () => {} });
   const turn = async (prompt: string) => {
     const id = h.queuePrompt(h.staff('gw').id, prompt, { position: 'worker' });
     const s = h.session(id);
@@ -343,6 +343,23 @@ try {
   assert.ok(h.db.all('SELECT 1 FROM ledger').length - rowsBefore <= 1, 'never two ledger rows for one turn');
   assert.ok(aborted.id);
   console.log('PASS abort: cancel reaches the agent; one outcome');
+
+  // Stop turn on request: the host cancels the prompt and the session lands idle on the same ACP session, without a retry.
+  seen.length = 0;
+  const stopping = turn('Task to stop');
+  for (let i = 0; i < 50 && !seen.some(x => x.method === 'session/prompt'); i++) await new Promise(r => setTimeout(r, 10));
+  const stoppedId = h.activeSession(h.staff('gw').id)!.id, nativeBefore = h.session(stoppedId).sdk_session_id;
+  assert.equal(h.session(stoppedId).status, 'running');
+  assert.match(h.interruptTurn(boss, `S-${stoppedId}`), /Stopping/);
+  host.tick();
+  const stopped = await stopping;
+  assert.ok(seen.some(x => x.method === 'cancel'), 'session/cancel sent');
+  assert.equal(stopped.status, 'idle');
+  assert.equal(stopped.prompt, null, 'the stopped turn is not requeued');
+  assert.equal(stopped.interrupt_by, null);
+  assert.equal(stopped.sdk_session_id, nativeBefore, 'the ACP session is kept');
+  assert.equal(h.staff('gw').status, 'active');
+  console.log('PASS stop turn: cancel reaches the agent; the session goes idle, not requeued or failed');
 
   // The agent process dies mid-turn.
   script = async () => { exitNow!(); return new Promise(() => {}); };

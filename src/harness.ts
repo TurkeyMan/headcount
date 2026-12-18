@@ -85,7 +85,7 @@ export type Session = {
   private_broadcast: number;
   prompt: string | null; home_dir: string | null; ticket_id: number | null; turns: number; cost_usd: number;
   end_requested: number; keep_home: number; summary: string | null; error: string | null; model: string | null; account_id: number | null; runtime: Runtime | null; updated_at: string;
-  usage_mark: string | null; prompt_convs: string; prompt_wake?: string; pause_now: number; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
+  usage_mark: string | null; prompt_convs: string; prompt_wake?: string; pause_now: number; interrupt_by?: number | null; ended_at: string | null; active_prompt: string | null; switch_json?: string | null;
   effort?: string | null;
   first_prompt_state?: 0 | 1 | 2;
   role_workdir_ids?: string;
@@ -3729,6 +3729,27 @@ export class Harness {
       if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session has a swap to cancel.`);
       if (!this.switchState(s).pending) fail(`S-${s.id} has no pending model swap to cancel.`);
       return this.dropPendingSwitch(by, s);
+    });
+  }
+
+  /**
+   * Stop the turn a session is running now. The host aborts the runtime at its next tick and the session lands idle: the turn
+   * is not retried and the agent is not paused, so its runtime session carries on from there with the next message. Anything
+   * queued for the session meanwhile is kept and waits for that message. The same people who may switch a session may stop it.
+   */
+  interruptTurn(by: number, ref: string | number, expectedTurns?: number): string {
+    return this.db.tx(() => {
+      const s = this.sessionRef(ref);
+      this.mayDirect(by, s);
+      if (s.status !== 'running') fail(`S-${s.id} is ${s.status}; only a running turn can be stopped.`);
+      if (s.end_requested) fail('The session is already ending.');
+      if (expectedTurns !== undefined && expectedTurns !== s.turns) fail('That turn has already ended.');
+      if (s.interrupt_by) return `S-${s.id}'s turn is already being stopped.`;
+      this.db.run('UPDATE sessions SET interrupt_by=? WHERE id=?', by, s.id);
+      const who = this.staff(s.staff_id), me = this.staff(by);
+      this.emit({ type: 'session.interrupt_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
+        summary: `@${me.handle} asked to stop S-${s.id}'s (@${who.handle}) turn in progress` });
+      return `Stopping S-${s.id}'s turn. The session goes idle and carries on from there with the next message.`;
     });
   }
 

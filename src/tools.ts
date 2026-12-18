@@ -689,6 +689,10 @@ tool('session_switch', 'Move a live session to another model and/or account, kee
   if (a.model !== undefined || a.account !== undefined || a.effort !== undefined) throw new HarnessError('Pass cancel alone; it takes no model, account or effort.');
   return c.h.cancelSwitch(c.staffId, a.session);
 });
+tool('session_interrupt', 'Stop the turn a live session is running now, at once: the runtime is aborted, possibly part-way through a tool call, and the session goes idle. The turn is not retried and the agent is not paused; the next message carries on in the same session. Anything queued for it meanwhile waits for that message. For humans, the agent\'s managers, or the agent itself.', {
+  session: id('S-n, or an agent handle for its live session'),
+  expected_turns: z.number().int().nonnegative().optional().describe('Completed turn count when the running turn was observed'),
+}, (c, a) => c.h.interruptTurn(c.staffId, a.session, a.expected_turns));
 tool('session_handover', 'Ask a live session to hand over to a fresh session of the same agent (cheap, lower fidelity): the agent writes a brief, a new session starts from it on the target model/account (default: the same), and the old one closes. The new session can page the old one\'s record with record_read. Use it to change runtime cheaply, or to shed a long context. For humans, the agent\'s managers, or the agent itself.', {
   session: id('S-n, or an agent handle for its live session'), model: z.string().optional().describe('Model for the new session, or "default"'), account: z.string().optional().describe('Account for the new session'),
   effort: modelEffort.optional(),
