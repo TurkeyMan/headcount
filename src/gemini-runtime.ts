@@ -9,6 +9,7 @@ import { Readable, Writable } from 'node:stream';
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import type { Stream } from '@agentclientprotocol/sdk';
 import { agyCommand } from './accounts.ts';
+import type { Turnlet } from './records.ts';
 
 /** A running agy ACP server, or an in-process stand-in (tests): the target the client connects to. */
 export type AcpProcess = { target: Stream | Parameters<ReturnType<typeof client>['connectWith']>[0]; kill(): void; exited: Promise<void>; stderr(): string };
@@ -61,14 +62,69 @@ export type AcpTurnInput = {
   nativeTools: readonly string[];
   /** The session to continue, bound to this account and cwd by the caller; null starts one. */
   resumeId: string | null; importSource?: string | null; model: string | null; effort: string | null;
-  /** Called once the session is known, before the prompt is sent, so a crash cannot lose it. */
   beforeFork?(): void;
   onForkSettings?(model: string | null, effort: string | null): void;
+  /** Called once the session is known. A seeded replacement is published only when ACP accepts its prompt. */
   onSession(id: string, how: 'new' | 'resume' | 'load' | 'replaced' | 'fork'): void;
   onTranscript(line: string): void;
+  /** Visible entries of an ACP session for the session record: this turn's, or the history agy replays into a fork. */
+  record?(sessionId: string, entries: Turnlet[]): void;
+  /** Prepare recorded history for a replacement. Copy it into the new segment after ACP accepts the prompt. */
+  restore?(lostId: string, newId: string): { prefix: string; accepted(): void } | null;
   signal: AbortSignal;
 };
 export type AcpTurnResult = { sessionId: string | null; stopReason?: string; usage?: AcpUsage; error?: string; authRequired?: true; model?: string | null };
+
+const text = (c: any): string => c?.type === 'text' ? String(c.text ?? '') : c?.type === 'image' ? '[image]' : c?.type === 'resource_link' ? `[${String(c.uri ?? 'resource')}]` : '';
+
+/** A tool call's output as text: its content blocks (text, file diffs, terminals), else its raw output. */
+function toolOutput(c: any): string {
+  const parts = (Array.isArray(c.content) ? c.content : []).map((b: any) => b?.type === 'content' ? text(b.content)
+    : b?.type === 'diff' ? `[diff ${String(b.path ?? '')}]\n${String(b.newText ?? '')}` : b?.type === 'terminal' ? `[terminal ${String(b.terminalId ?? '')}]` : '').filter(Boolean);
+  const raw = c.rawOutput;
+  const out = parts.length ? parts.join('\n') : raw == null ? '' : typeof raw === 'string' ? raw : JSON.stringify(raw);
+  return c.status === 'failed' ? `${out}\n[error]` : out;
+}
+
+/**
+ * Turns ACP `session/update` notifications into the session record's visible entries: message chunks are joined into one text
+ * entry per side, and a tool call (merged across its updates) becomes a call and a result once it completes or fails. agy sends
+ * MCP calls as its own `call_mcp_tool` with `{ ServerName, ToolName, Arguments }`; they are named `server.tool` with the
+ * arguments as input, and this session's bridge is named `harness`. Reasoning (`agent_thought_chunk`) is not recorded.
+ */
+export function acpRecorder(bridge: string) {
+  const out: Turnlet[] = [], calls = new Map<string, any>();
+  let said: { role: 'user' | 'assistant'; text: string } | null = null;
+  const flushText = () => { if (said?.text.trim()) out.push({ role: said.role, kind: 'text', text: said.text }); said = null; };
+  const say = (role: 'user' | 'assistant', t: string) => { if (said?.role !== role) flushText(); said ??= { role, text: '' }; said.text += t; };
+  const callOf = (c: any): Turnlet & { kind: 'call' } => {
+    const raw = c.rawInput, mcp = raw && typeof raw === 'object' && typeof raw.ToolName === 'string';
+    const name = mcp ? `${raw.ServerName === bridge ? 'harness' : String(raw.ServerName ?? 'mcp')}.${raw.ToolName}` : String(c.name ?? c.kind ?? c.title ?? 'tool');
+    const input = mcp ? JSON.stringify(raw.Arguments ?? {}) : raw !== undefined ? JSON.stringify(raw) : String(c.title ?? '');
+    return { role: 'assistant', kind: 'call', id: String(c.toolCallId ?? ''), name, input };
+  };
+  const emitCall = (c: any) => { if (!c.emitted) { c.emitted = true; out.push(callOf(c)); } };
+  return {
+    update(u: any) {
+      const kind = u?.sessionUpdate;
+      if (kind === 'agent_message_chunk' || kind === 'user_message_chunk') { const t = text(u.content); if (t) say(kind === 'agent_message_chunk' ? 'assistant' : 'user', t); return; }
+      if (kind !== 'tool_call' && kind !== 'tool_call_update') return;
+      flushText();
+      const id = String(u.toolCallId ?? ''), c = calls.get(id) ?? {};
+      for (const [k, v] of Object.entries(u)) if (v !== undefined && v !== null && k !== 'sessionUpdate') c[k] = v;
+      calls.set(id, c);
+      if (c.status === 'completed' || c.status === 'failed') {
+        emitCall(c);
+        out.push({ role: 'tool', kind: 'result', id, name: callOf(c).name, output: toolOutput(c) });
+        calls.delete(id);
+      }
+    },
+    /** Entries complete so far; text still arriving stays for later. */
+    take(): Turnlet[] { return out.splice(0); },
+    /** Everything, at the end of a turn: the last text, and calls that never finished (with no result). */
+    drain(): Turnlet[] { flushText(); for (const c of calls.values()) emitCall(c); calls.clear(); return out.splice(0); },
+  };
+}
 
 const optionValues = (o: any) => Array.isArray(o?.options) ? o.options.map((x: any) => x?.value).filter((v: unknown): v is string => typeof v === 'string') : [];
 
@@ -100,13 +156,28 @@ export function modelConfig(configOptions: unknown, model: string | null, effort
 /** Run one prompt turn. One pending prompt, one terminal outcome; history replayed by session/load is not this turn's output. */
 export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
   const { proc, cwd, mcp, signal } = input;
-  let sessionId: string | null = null, replaying = false, prompting = false, text = '';
-  const flush = () => { if (text.trim()) input.onTranscript(`THINKS ${text.trim()}`); text = ''; };
+  let sessionId: string | null = null, replaying = false, forking = false, prompting = false, said = '';
+  const flush = () => { if (said.trim()) input.onTranscript(`THINKS ${said.trim()}`); said = ''; };
+  // The record never stops a turn: a failure to write it is the caller's to report.
+  const record = (id: string | null, entries: Turnlet[]) => { if (id && entries.length) try { input.record?.(id, entries); } catch { /* bookkeeping */ } };
+  const live = acpRecorder(mcp.name), replayed = acpRecorder(mcp.name);
+  let confirmRestore: (() => void) | undefined;
+  const acceptRestore = () => {
+    const confirm = confirmRestore;
+    confirmRestore = undefined;
+    confirm?.();
+  };
   const app = client({ name: 'headcount-harness' })
     .onNotification(methods.client.session.update, ({ params }) => {
-      if (replaying || params.sessionId !== sessionId) return;
+      // A fork replays the source's history before its id is known; session/load replays history the record already holds.
+      if (replaying) { if (forking) replayed.update(params.update); return; }
+      if (!prompting || params.sessionId !== sessionId) return;
       const u: any = params.update;
-      if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') text += u.content.text ?? '';
+      if (confirmRestore && ['user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(u?.sessionUpdate))
+        acceptRestore();
+      live.update(u);
+      record(sessionId, live.take());
+      if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') said += u.content.text ?? '';
       else if (u?.sessionUpdate === 'tool_call') {
         flush();
         const raw = u.rawInput ?? {};
@@ -141,19 +212,36 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
         throw new Error('This Antigravity CLI does not accept harness guidance (no system-prompt append capability); update agy');
       const meta = { _meta: { antigravity: { systemPrompt: { append: input.systemPrompt } } } };
       const mcpServers = [{ name: mcp.name, command: mcp.command, args: mcp.args, env: mcp.env }];   // tools stays on this side
-      let opened: any;
-      const fresh = async (how: 'new' | 'replaced') => {
+      let opened: any, earlier = '';
+      const entry: Turnlet = { role: 'user', kind: 'text', text: input.prompt };
+      const fresh = async () => {
         opened = await call(ctx.request(methods.agent.session.new, { cwd, mcpServers, ...meta } as any));
-        sessionId = String(opened.sessionId);
-        input.onSession(sessionId, how);
+        return sessionId = String(opened.sessionId);
+      };
+      const replace = async (why: string) => {
+        const nid = await fresh();
+        const seed = input.restore?.(input.resumeId!, nid);
+        if (!seed) {
+          input.onSession(nid, 'replaced');
+          input.onTranscript(`${why}; starting a new one without recorded history`);
+          return;
+        }
+        // Keep the old native ID as the recovery source until the new session accepts the seeded prompt.
+        earlier = seed.prefix;
+        confirmRestore = () => {
+          input.onSession(nid, 'replaced');
+          seed.accepted();
+          record(nid, [entry]);
+          input.onTranscript(`${why}; started a new one carrying the recorded history`);
+        };
       };
       if (input.importSource && !input.resumeId) {
         if (!sessionCaps.fork) throw new Error('This Antigravity CLI does not support native session forks.');
         input.beforeFork?.();
-        replaying = true;
+        replaying = forking = true;
         try {
           opened = await call(ctx.request('session/fork', { sessionId: input.importSource, cwd, mcpServers, ...meta }));
-        } finally { replaying = false; }
+        } finally { replaying = forking = false; }
         if (typeof opened.sessionId !== 'string' || !opened.sessionId || opened.sessionId === input.importSource)
           throw new Error('Antigravity did not create a distinct fork.');
         const current = (key: string) => {
@@ -164,6 +252,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
         input.onForkSettings?.(input.model ?? current('model'), input.effort ?? current('thought_level'));
         sessionId = opened.sessionId;
         input.onSession(opened.sessionId, 'fork');
+        record(sessionId, replayed.drain());
       } else if (input.resumeId && (sessionCaps.resume || caps.loadSession)) {
         try {
           if (sessionCaps.resume) opened = await call(ctx.request(methods.agent.session.resume, { sessionId: input.resumeId, cwd, mcpServers, ...meta } as any));
@@ -177,25 +266,27 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
           input.onSession(sessionId, sessionCaps.resume ? 'resume' : 'load');
         } catch (e) {
           if (input.importSource || signal.aborted || !/not found|unknown session|no such|does not exist/i.test((e as Error).message)) throw e;
-          input.onTranscript(`Antigravity no longer has session ${input.resumeId}; starting a new one (earlier history is not carried over)`);
-          await fresh('replaced');
+          await replace(`Antigravity no longer has session ${input.resumeId}`);
         }
       } else {
         if (input.resumeId && input.importSource) throw new Error('This Antigravity CLI cannot resume the imported session.');
-        if (input.resumeId) input.onTranscript('Antigravity cannot resume sessions; starting a new one (earlier history is not carried over)');
-        await fresh(input.resumeId ? 'replaced' : 'new');
+        if (input.resumeId) await replace('Antigravity cannot resume sessions');
+        else input.onSession(await fresh(), 'new');
       }
       const config = modelConfig(opened?.configOptions, input.model, input.effort);
       if (config.error) return { sessionId, error: config.error };
       for (const w of config.writes) await call(ctx.request(methods.agent.session.setConfigOption, { sessionId: sessionId!, configId: w.configId, value: w.value } as any));
+      if (signal.aborted) throw new Error('aborted by host');
       const onAbort = () => { if (sessionId) void ctx.notify(methods.agent.session.cancel, { sessionId }).catch(() => {}); };
       signal.addEventListener('abort', onAbort, { once: true });
       prompting = true;
+      if (!confirmRestore) record(sessionId, [entry]);
       try {
-        const r: any = await ctx.request(methods.agent.session.prompt, { sessionId: sessionId!, prompt: [{ type: 'text', text: input.prompt }] });
+        const r: any = await ctx.request(methods.agent.session.prompt, { sessionId: sessionId!, prompt: [{ type: 'text', text: earlier + input.prompt }] });
+        acceptRestore();
         flush();
         return { sessionId, stopReason: String(r?.stopReason ?? 'unknown'), usage: r?.usage ?? undefined };
-      } finally { prompting = false; signal.removeEventListener('abort', onAbort); }
+      } finally { prompting = false; signal.removeEventListener('abort', onAbort); record(sessionId, live.drain()); }
     });
   } catch (e) {
     flush();
