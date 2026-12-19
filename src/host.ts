@@ -1971,7 +1971,7 @@ export class Host {
       const current = this.h.session(s.id);
       if (current.status !== s.status || (s.status === 'idle' && current.updated_at !== s.updated_at)) return;
       this.h.closeSession(current.id, summary);
-      return current.keep_home ? undefined : current.home_dir;
+      return current.home_dir;
     });
     if (home) this.removeHome(home);
   }

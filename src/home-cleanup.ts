@@ -164,8 +164,6 @@ export function homeBlocker(h: Harness, home: string): string | undefined {
   const users = homeUsers(h, home);
   const live = users.find(s => LIVE.has(s.status));
   if (live) return `S-${live.id} is ${live.status}`;
-  const kept = users.find(s => s.keep_home);
-  if (kept) return `S-${kept.id} asked to keep its home`;
   const importing = users.find(s => s.import_pending);
   if (importing) return `S-${importing.id} is being imported`;
   const workdir = h.db.all<{ id: number; workdirs: string }>("SELECT id, workdirs FROM tickets WHERE status NOT IN ('done','cancelled') AND workdirs<>'[]'")

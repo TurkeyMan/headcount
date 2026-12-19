@@ -666,12 +666,9 @@ export class DB {
         this.raw.exec(`DROP INDEX IF EXISTS session_import_source;
           CREATE UNIQUE INDEX IF NOT EXISTS session_import_reservation ON sessions(import_provider,import_source)
           WHERE import_source IS NOT NULL AND (import_pending=0 OR status<>'done');`);
-        if (!this.all<{ name: string }>('PRAGMA table_info(sessions)').some(c => c.name === 'home_removed_at')) {
-          this.raw.exec('ALTER TABLE sessions ADD COLUMN home_removed_at TEXT');
-          // Retirement, pool removal and handovers used to set keep_home themselves, so those homes were never erased. Only a
-          // worker's own session_end can ask to keep a home (it always sets end_requested); a handover set it with its own summary.
-          this.run(`UPDATE sessions SET keep_home=0 WHERE keep_home=1 AND (end_requested=0 OR summary LIKE 'Handed over to S-%')`);
-        }
+        this.ensureColumn('sessions', 'home_removed_at', 'TEXT');
+        // Clear legacy retention even on databases that already track home removal.
+        this.run("UPDATE sessions SET keep_home=0 WHERE keep_home<>0 AND status IN ('done','failed')");
         this.ensureColumn('sessions', 'workdirs_told', 'TEXT');
         this.ensureColumn('sessions', 'network_told', 'TEXT');   // T-8: the network label last announced to the agent; a change is announced in the next turn
         // T-57: a database made by an earlier cut of the usage tables lacks these; the archive indexes need them, so they come after

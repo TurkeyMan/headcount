@@ -3514,7 +3514,7 @@ export class Harness {
         || ids.length && !!this.db.get(`SELECT 1 FROM events WHERE entity_type='session' AND entity_id IN ${list} AND type<>'session.input'`);
       if (linked) {
         const totals = this.db.get<{ turns: number; cost: number; first: string }>(`SELECT COALESCE(SUM(turns),0) turns, COALESCE(SUM(cost_usd),0) cost, MIN(created_at) first FROM sessions WHERE id IN ${list}`)!;
-        stub = this.db.insertSession(`INSERT INTO sessions (staff_id,status,turns,cost_usd,keep_home,summary,created_at,updated_at,ended_at) VALUES (?,?,?,?,1,?,?,?,?)`,
+        stub = this.db.insertSession(`INSERT INTO sessions (staff_id,status,turns,cost_usd,summary,created_at,updated_at,ended_at) VALUES (?,?,?,?,?,?,?,?)`,
           id, 'done', totals.turns, totals.cost, `Sessions of a deleted worker (${ids.length}); their transcripts were deleted.`, totals.first ?? at, at, at);
         for (const t of ['ledger', 'command_results', 'requests', 'vault']) this.db.run(`UPDATE ${t} SET session_id=? WHERE session_id IN ${list}`, stub);
         this.db.run(`UPDATE tickets SET origin_session_id=? WHERE origin_session_id IN ${list}`, stub);
