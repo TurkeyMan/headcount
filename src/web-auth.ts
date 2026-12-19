@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { browserCookie, browserToken, grantInput, loginInput, patInput, ServeAuth, ServeAuthError, userRegistration, type Principal, type ServePrincipal } from './serve-auth.ts';
+import { browserCookie, browserToken, grantInput, loginInput, patInput, refreshInput, ServeAuth, ServeAuthError, userRegistration, type Principal, type ServePrincipal } from './serve-auth.ts';
 import type { WebCompany } from './web-companies.ts';
 
 type Reply = (res: ServerResponse, code: number, body: unknown, type?: string) => void;
@@ -15,13 +15,46 @@ function credentialKey(principal: ServePrincipal) {
   return 'pat_id' in principal ? 'pat:' + principal.pat_id : 'session:' + principal.session_id;
 }
 
-export function publicOrigin(value?: string) {
-  if (!value) return undefined;
-  const url = new URL(value);
-  if (url.origin !== value || !['https:', 'http:'].includes(url.protocol) ||
+function exactOrigin(value: string, setting: string) {
+  const url = URL.parse(value);
+  if (!url || value.includes('*') || url.origin !== value || !['https:', 'http:'].includes(url.protocol) ||
       (url.protocol === 'http:' && !['localhost', '127.0.0.1'].includes(url.hostname)))
-    throw new Error('HARNESS_PUBLIC_ORIGIN must be an exact HTTPS origin or an HTTP loopback origin.');
+    throw new Error(`${setting} requires an exact HTTPS origin or an HTTP loopback origin.`);
   return url;
+}
+
+export function publicOrigin(value?: string) {
+  return value ? exactOrigin(value, 'HARNESS_PUBLIC_ORIGIN') : undefined;
+}
+
+export function allowedOrigins(value = '') {
+  return new Set(value.trim() ? value.split(',').map(entry => exactOrigin(entry.trim(), 'HARNESS_ALLOWED_ORIGINS').origin) : []);
+}
+
+const corsHeaders = ['authorization', 'content-type', 'x-headcount-user'];
+
+export function apiOrigin(req: IncomingMessage, res: ServerResponse, origin: string, allowed: ReadonlySet<string>) {
+  res.setHeader('Vary', 'Origin');
+  const source = req.headers.origin;
+  if (source === undefined) return true;
+  if (req.headersDistinct.origin?.length !== 1 || (source !== origin && !allowed.has(source))) return false;
+  if (allowed.has(source)) {
+    res.setHeader('Access-Control-Allow-Origin', source);
+    res.setHeader('Access-Control-Expose-Headers', 'Retry-After');
+  }
+  return true;
+}
+
+export function apiPreflight(req: IncomingMessage, res: ServerResponse, allowed: ReadonlySet<string>) {
+  res.setHeader('Vary', 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers');
+  const method = req.headers['access-control-request-method'];
+  const headers = req.headers['access-control-request-headers']?.split(',').map(header => header.trim().toLowerCase()) ?? [];
+  if (!req.headers.origin || !allowed.has(req.headers.origin) || typeof method !== 'string' ||
+      !['GET', 'HEAD', 'POST'].includes(method) || headers.some(header => !corsHeaders.includes(header))) return false;
+  res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, HEAD, POST',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Headcount-User', 'Cache-Control': 'no-store' });
+  res.end();
+  return true;
 }
 
 export function activeHuman(company: WebCompany, ref: string | number) {
@@ -36,11 +69,13 @@ export class WebAuth {
   readonly store: ServeAuth;
   private readonly companies: readonly WebCompany[];
   private readonly configuredOrigin?: URL;
+  private readonly rememberMs: number;
 
-  constructor(store: ServeAuth, companies: readonly WebCompany[], configuredOrigin?: URL) {
+  constructor(store: ServeAuth, companies: readonly WebCompany[], configuredOrigin: URL | undefined, rememberMs: number) {
     this.store = store;
     this.companies = companies;
     this.configuredOrigin = configuredOrigin;
+    this.rememberMs = rememberMs;
   }
 
   origin(req: IncomingMessage, port: number) {
@@ -57,9 +92,17 @@ export class WebAuth {
   apiPrincipal(req: IncomingMessage, touch = false): ServePrincipal | null {
     if (req.headers.authorization === undefined) return this.principal(req, touch);
     if (req.headersDistinct.authorization?.length !== 1) return null;
-    const token = /^Bearer (hc_pat_[A-Za-z0-9_-]{43})$/i.exec(req.headers.authorization)?.[1];
+    const token = /^Bearer (\S+)$/i.exec(req.headers.authorization)?.[1];
+    if (token?.startsWith('hc_sess_')) return this.store.clientPrincipal(token, touch);
     return this.store.patPrincipal(token, touch);
   }
+
+  interactivePrincipal(req: IncomingMessage) {
+    const principal = this.apiPrincipal(req);
+    return principal && !('pat_id' in principal) ? principal : null;
+  }
+
+  status() { return { bootstrapped: this.store.hasUsers(), remember_allowed: this.rememberMs > 0 }; }
 
   staff(principal: ServePrincipal, company: WebCompany) {
     if ('pat_id' in principal && principal.company_ids && !principal.company_ids.includes(company.id)) return null;
@@ -74,14 +117,32 @@ export class WebAuth {
   async accountRoute(req: IncomingMessage, res: ServerResponse, path: string, origin: string, actor: Principal | null,
     send: Reply, body: () => Promise<unknown>) {
     const method = req.method;
+    const hasAuthorization = req.headers.authorization !== undefined;
     if (path === '/api/auth/login' && method === 'POST') {
       const input = loginInput.parse(await body());
-      const token = await this.store.signIn(input, req.headers['user-agent'] ?? '');
-      if (!token) throw new ServeAuthError('Invalid sign-in', 401);
-      if (actor) this.store.revoke(actor.id, actor.session_id);
-      this.sweepStreams();
-      res.setHeader('Set-Cookie', browserCookie(token, origin.startsWith('https:')));
+      if (hasAuthorization || (input.mode === 'token' && req.headers.cookie !== undefined))
+        throw new ServeAuthError('Sign-in modes must be used separately', 403);
+      if (input.mode === 'cookie' && req.headers.origin !== origin)
+        throw new ServeAuthError('Cross-origin request refused', 403);
+      const issued = await this.store.signIn(input, req.headers['user-agent'] ?? '', req.socket.remoteAddress ?? '', this.rememberMs);
+      if (!issued) throw new ServeAuthError('Invalid sign-in', 401);
+      if (input.mode === 'token') return send(res, 200, issued);
+      if (actor) {
+        this.store.revoke(actor.id, actor.session_id);
+        this.sweepStreams();
+      }
+      res.setHeader('Set-Cookie', browserCookie(issued.token, origin.startsWith('https:'), input.remember ? this.rememberMs : 0));
       return send(res, 200, { ok: true });
+    }
+    if (path === '/api/auth/refresh' && method === 'POST') {
+      if (!this.rememberMs) throw new ServeAuthError('Remember me is disabled', 403);
+      if (hasAuthorization || req.headers.cookie !== undefined)
+        throw new ServeAuthError('Refresh requires only a refresh credential', 403);
+      const { refresh_token } = refreshInput.parse(await body());
+      const issued = this.store.refresh(refresh_token);
+      this.sweepStreams();
+      if (!issued) throw new ServeAuthError('Invalid refresh credential', 401);
+      return send(res, 200, issued);
     }
     if (!actor) throw new ServeAuthError('Sign in required', 401);
     if (path === '/api/auth/me' && method === 'GET') return send(res, 200, actor);
@@ -89,16 +150,16 @@ export class WebAuth {
     if (path === '/api/auth/logout' && method === 'POST') {
       this.store.revoke(actor.id, actor.session_id);
       this.sweepStreams();
-      res.setHeader('Set-Cookie', browserCookie('', origin.startsWith('https:')));
+      if (!hasAuthorization) res.setHeader('Set-Cookie', browserCookie('', origin.startsWith('https:')));
       return send(res, 200, { ok: true });
     }
     if (path === '/api/auth/sessions/revoke' && method === 'POST') {
       const { session_id } = revokeInput.parse(await body());
-      const current = this.principal(req);
+      const current = this.interactivePrincipal(req);
       if (!current) throw new ServeAuthError('Sign in required', 401);
       this.store.revoke(current.id, session_id);
       this.sweepStreams();
-      if (session_id === current.session_id) res.setHeader('Set-Cookie', browserCookie('', origin.startsWith('https:')));
+      if (!hasAuthorization && session_id === current.session_id) res.setHeader('Set-Cookie', browserCookie('', origin.startsWith('https:')));
       return send(res, 200, { ok: true });
     }
     if (path === '/api/auth/tokens' && method === 'GET') return send(res, 200, {
@@ -106,7 +167,7 @@ export class WebAuth {
     });
     if (path === '/api/auth/tokens' && method === 'POST') {
       const input = patInput.parse(await body());
-      const current = this.principal(req);
+      const current = this.interactivePrincipal(req);
       if (!current) throw new ServeAuthError('Sign in required', 401);
       const active = new Set(this.visible(current).map(company => company.id));
       if (input.company_ids?.some(company => !active.has(company)))
@@ -115,7 +176,7 @@ export class WebAuth {
     }
     if (path === '/api/auth/tokens/revoke' && method === 'POST') {
       const { token_id } = patRevocation.parse(await body());
-      const current = this.principal(req);
+      const current = this.interactivePrincipal(req);
       if (!current) throw new ServeAuthError('Sign in required', 401);
       const revoked = this.store.revokePats(current.id, current.id, token_id);
       this.sweepStreams();
@@ -125,7 +186,7 @@ export class WebAuth {
   }
 
   requireAdmin(req: IncomingMessage) {
-    const current = this.principal(req);
+    const current = this.interactivePrincipal(req);
     if (!current) throw new ServeAuthError('Sign in required', 401);
     if (!current.is_server_admin) throw new ServeAuthError('Serve administrator required', 403);
     return current;

@@ -5,6 +5,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { runForgeServe } from './fixtures/run-forge-serve.ts';
 import { fixtureSession } from './fixtures/auth-client.ts';
+import { postWhileUploading } from './fixtures/paused-json-request.ts';
 import { AUTH_CODE, CLASSIC_PAT, GITHUB_PAT, HEAD, INVALID_PAT, REPO, inServeForgeFixture } from './fixtures/in-serve-forge.ts';
 import { ServeAuth } from '../src/serve-auth.ts';
 
@@ -104,9 +105,11 @@ try {
   const { h, operator, tokenPath } = unconfigured;
   const auth = new ServeAuth(unconfigured.authDb);
   const ungranted = { login: 'ungranted-fixture', password: 'fixture-password-without-company-access' };
+  const admin = { login: 'fixture-admin', password: 'fixture-password-for-serve-administration' };
   const bearer = await (async () => {
     try {
       await auth.createUser({ username: ungranted.login, display_name: 'Ungranted fixture', password: ungranted.password });
+      await auth.createUser({ username: admin.login, display_name: 'Serve administrator', password: admin.password, is_server_admin: true });
       return auth.createPat(1, { label: 'Fixture', scope: 'read_write' }).token;
     }
     finally { auth.close(); }
@@ -114,6 +117,7 @@ try {
   let ticket: number;
   let target: { account_id: number; expected_generation: number };
   const tokenRoute = '/forge/token/';
+  const clientOrigin = 'https://forge-client.example.test';
   const path = '/api/company/' + h.context.id;
   const post = (origin: string, cookie: string, route: string, body: unknown, headers: Record<string, string> = {}) =>
     fetch(origin + path + route, { method: 'POST', headers: { cookie, origin, 'content-type': 'application/json', ...headers },
@@ -127,6 +131,16 @@ try {
   await runForgeServe(unconfigured, false, async ({ origin }) => {
     const cookie = await fixtureSession(origin, unconfigured.credentials);
     const ungrantedCookie = await fixtureSession(origin, ungranted);
+    const login = await fetch(origin + '/api/auth/login', { method: 'POST',
+      headers: { origin: clientOrigin, 'content-type': 'application/json' },
+      body: JSON.stringify({ ...unconfigured.credentials, mode: 'token' }) });
+    assert.equal(login.status, 200);
+    assert.equal(login.headers.get('access-control-allow-origin'), clientOrigin);
+    const { token: client } = await login.json();
+    const clientHeaders = { origin: clientOrigin, authorization: 'Bearer ' + client };
+    const clientPost = (route: string, body: unknown) => fetch(origin + path + route, { method: 'POST',
+      headers: { ...clientHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify(body) });
     const list = () => fetch(origin + path + '/forge/accounts', { headers: { cookie } });
     assert.deepEqual(await safeJson(await list()), { accounts: [], can_connect: false, can_use_token: true, callback_url: null });
     const connect = tokenRoute + 'connect';
@@ -135,13 +149,26 @@ try {
     assert.equal((await post(origin, ungrantedCookie, connect, input)).status, 404);
     assert.equal((await post(origin, cookie, connect, input, { origin: 'https://other.invalid' })).status, 403);
     assert.equal((await post(origin, cookie, connect, input, { authorization: 'Bearer ' + bearer })).status, 403);
+    const { id: user_id } = await safeJson(await fetch(origin + '/api/auth/me', { headers: clientHeaders }));
+    assert.equal((await safeJson(await fetch(origin + path + '/forge/accounts', { headers: clientHeaders }))).can_use_token, true);
+    const adminCookie = await fixtureSession(origin, admin);
+    const setGrant = (route: string, grant: object) => fetch(origin + '/api/serve/admin/grants' + route, { method: 'POST',
+      headers: { cookie: adminCookie, origin, 'content-type': 'application/json' }, body: JSON.stringify(grant) });
+    const grant = { user_id, company_id: h.context.id };
+    const blockedConnect = await postWhileUploading(origin + path + connect, clientHeaders, input, async () => {
+      await safeJson(await setGrant('/revoke', grant));
+    });
+    assert.deepEqual(blockedConnect, { status: 404, body: { ok: false, error: 'Unknown company' } });
+    assert.equal(existsSync(tokenPath), false, 'a stale grant cannot store a GitHub credential');
     assert.equal(unconfigured.calls.length, 0);
+    await safeJson(await setGrant('', { ...grant, staff_handle: operator.handle }));
+    assert.deepEqual((await safeJson(await list())).accounts, [], 'a stale grant cannot create a forge account');
     const invalid = await safeJson(await post(origin, cookie, connect, { token: INVALID_PAT }), 400);
     assert.match(invalid.error, /GitHub rejected the token/);
     assert.equal(existsSync(tokenPath), false);
     const extraRepo = { ...REPO, id: 43, full_name: 'example/extra' };
     unconfigured.tokenInventory([REPO, extraRepo]);
-    const connected = (await safeJson(await post(origin, cookie, connect, input))).connection;
+    const connected = (await safeJson(await clientPost(connect, input))).connection;
     assert.deepEqual(connected.repositories.map((repo: { id: string }) => repo.id), ['43', '42']);
     assert.equal(connected.github_login, 'fixture-user');
     assert.equal(connected.label, 'Read-only fixture');
@@ -152,7 +179,7 @@ try {
     assert.notEqual(second.id, connected.id);
     assert.equal(readdirSync(tokenPath).length, 2);
     unconfigured.tokenInventory([REPO]);
-    const refreshed = (await safeJson(await post(origin, cookie, tokenRoute + 'refresh', {
+    const refreshed = (await safeJson(await clientPost(tokenRoute + 'refresh', {
       account_id: connected.id, expected_generation: connected.generation,
     }))).connection;
     assert.deepEqual(refreshed.repositories.map((repo: { id: string }) => repo.id), ['42']);
@@ -191,11 +218,11 @@ try {
         }
       }
     `, h.context.dbPath, unconfigured.authDb], { input: JSON.stringify([GITHUB_PAT, CLASSIC_PAT, INVALID_PAT]) });
-    await safeJson(await post(origin, cookie, tokenRoute + 'disconnect', {
+    await safeJson(await clientPost(tokenRoute + 'disconnect', {
       account_id: second.id, expected_generation: second.generation,
     }));
     assert.equal(readdirSync(tokenPath).length, 1);
-  });
+  }, undefined, { allowedOrigin: clientOrigin });
   const beforeRestart = unconfigured.calls.length;
   await runForgeServe(unconfigured, false, async ({ origin, until }) => {
     const cookie = await fixtureSession(origin, unconfigured.credentials);

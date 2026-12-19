@@ -200,7 +200,7 @@ try {
       assert.equal(secondaryAllows(key, undefined, {}), false);
   });
 
-  await check('HTTP: browser cookie with exact Origin only; tokens, GET and cross-origin are refused', async () => {
+  await check('HTTP: interactive sessions can read memories; automation tokens, GET and untrusted origins are refused', async () => {
     const authDb = join(root, 'auth.db');
     const credentials = await seedFixtureLogin(authDb, [{ company_id: h.context.id, staff_id: owner.id }]);
     let web!: ReturnType<typeof startWeb>;
@@ -216,13 +216,20 @@ try {
       const ok = await fetch(path, { method: 'POST', headers: { ...json, cookie, origin: web.url }, body });
       assert.equal(ok.status, 200, await ok.clone().text());
       assert.ok((await ok.json()).rows.some((r: { key: string }) => r.key === 'deploy-steps'));
+      const login = await fetch(web.url + '/api/auth/login', { method: 'POST', headers: json,
+        body: JSON.stringify({ ...credentials, mode: 'token' }) });
+      assert.equal(login.status, 200);
+      const client = await login.json();
+      const preview = await fetch(path, { method: 'POST', headers: { ...json, authorization: 'Bearer ' + client.token }, body });
+      assert.equal(preview.status, 200);
+      assert.ok((await preview.json()).rows.some((r: { key: string }) => r.key === 'deploy-steps'));
       assert.equal((await fetch(path, { method: 'POST', headers: { ...json, cookie }, body })).status, 403);
       assert.equal((await fetch(path, { method: 'POST', headers: { ...json, cookie, origin: 'http://evil.example' }, body })).status, 403);
       assert.equal((await fetch(path, { headers: { cookie } })).status, 404);
       for (const route of ['claude-memories/preview', 'claude-memories/folders', 'claude-memories/import', 'session-import/memories']) {
         const r = await fetch(web.url + '/api/' + route, { method: 'POST', headers: { ...json, authorization: 'Bearer ' + token }, body });
         assert.equal(r.status, 403, route);
-        assert.match((await r.json()).error, /Browser sign-in/);
+        assert.match((await r.json()).error, /Interactive sign-in/);
       }
       const imported = await fetch(web.url + '/api/session-import', { method: 'POST', headers: { ...json, authorization: 'Bearer ' + token },
         body: JSON.stringify({ memories: { scope: 'P:bc', keys: [] } }) });
