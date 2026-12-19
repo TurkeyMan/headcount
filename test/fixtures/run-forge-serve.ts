@@ -27,7 +27,7 @@ async function close(server: Server) {
 
 export async function runForgeServe<T>(fixture: Awaited<ReturnType<typeof inServeForgeFixture>>, configured: boolean,
   run: (serve: { origin: string; until(label: string, ready: () => boolean | Promise<boolean>): Promise<void>;
-    heartbeat(): string | undefined; interrupt(): Promise<void> }) => Promise<T>, exitOn?: 'publish' | 'retire') {
+    heartbeat(): string | undefined; interrupt(): Promise<void> }) => Promise<T>, exitOn?: 'publish' | 'retire', options: { lifecycle?: boolean } = {}) {
   let mockError: unknown;
   const mock = createServer(async (req, res) => {
     try {
@@ -53,7 +53,7 @@ export async function runForgeServe<T>(fixture: Awaited<ReturnType<typeof inServ
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', preload,
     join(import.meta.dirname, '../../src/cli.ts'), 'serve', '--as', 'operator', '--max', '0', '--port', String(port), '--auth-db', fixture.authDb,
     ...(fixture.registryPath ? ['--companies', fixture.registryPath] : [])], {
-    env: fixture.h.context.childEnv({ ...env, HARNESS_FIXTURE_HOME_ONLY: '1', HARNESS_PR_LIFECYCLE: 'off',
+    env: fixture.h.context.childEnv({ ...env, HARNESS_FIXTURE_HOME_ONLY: '1', HARNESS_PR_LIFECYCLE: options.lifecycle ? 'on' : 'off',
       PATH: [dirname(process.execPath), ...(fixture.git.remote ? [gitDir()] : [])].join(delimiter), HOME: fixture.root, USERPROFILE: fixture.root, APPDATA: fixture.root, LOCALAPPDATA: fixture.root,
       ProgramW6432: join(fixture.root, 'absent-program-files'),
       HARNESS_FIXTURE_GITHUB_URL: gateway, ...(configured ? { HARNESS_FORGE_CONFIG: fixture.configPath } : {}),

@@ -250,7 +250,7 @@ async function main() {
           const closed = web?.close().finally(() => prStatuses?.dispose());
           // T-307: a shutdown that won the race against Serve startup still owns what startup opened before the web took it.
           if (!closed) { prStatuses?.dispose(); companies?.close(); }
-          // T-247: no GitHub action starts after this; the pass in flight is drained (its gh killed) before the DB closes.
+          // T-247: no GitHub action starts after this; the pass in flight is drained (its request aborted) before the DB closes.
           const lifecycle = Promise.all([prLifecycle, ...companyLifecycles].map(l => l?.stop()));
           // Every company drains together; the Serve company's clean marker waits for all of them.
           const companiesStopped = companyHosts?.stop(500, 20_000);
@@ -342,8 +342,8 @@ async function main() {
       }
       if (cmd !== 'web') {
         const { Host } = await import('./host.ts');
-        // T-247: PR ready/draft transitions and the behind-master nudge, through this host's own gh identity, on the host tick.
-        const { PrLifecycle } = await import('./pr-lifecycle.ts');
+        // T-247: PR ready/draft transitions and the behind-master nudge, through each company's forge accounts, on the host tick.
+        const { PrLifecycle, forgePrApi } = await import('./pr-lifecycle.ts');
         const { WorktreeQueue } = await import('./worktree-requests.ts');
         const { ForgeScheduler } = await import('./forge-host.ts');
         const { forgeServiceTransport } = await import('./forge-service.ts');
@@ -356,7 +356,9 @@ async function main() {
         // Serve-managed mirrors and worktrees that read through that same forge and advance on its verified merges.
         const { ForgeWriter } = await import('./forge-writes.ts');
         const companyDuties = (ch: import("./harness.ts").Harness, githubForge?: import('./github-forge.ts').GithubForge) => {
-          const lifecycle = process.env.HARNESS_PR_LIFECYCLE === 'off' ? undefined : new PrLifecycle(ch, { log: console.error });
+          // The lifecycle reads and writes GitHub through this company's own forge accounts; without a forge it does not run.
+          const lifecycle = !githubForge || process.env.HARNESS_PR_LIFECYCLE === 'off' ? undefined
+            : new PrLifecycle(ch, forgePrApi(ch, githubForge), { log: console.error });
           let worktreeQueue: import('./worktree-requests.ts').WorktreeQueue | undefined;
           if (protectedRoots.length) {
             try { worktreeQueue = new WorktreeQueue(ch, protectedRoots, worktreeRepos!); }

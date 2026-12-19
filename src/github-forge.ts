@@ -470,7 +470,11 @@ export class GithubForge implements ForgeService {
    * `write` is set. Token accounts use their stored token; App accounts mint a repository-scoped installation token with
    * Contents: Read and never write. A write needs an account a human manager opted into read_write. Never passed to workers.
    */
-  async gitToken(h: Harness, accountId: number, repoId: string, write = false): Promise<string> {
+  gitToken(h: Harness, accountId: number, repoId: string, write = false): Promise<string> {
+    return this.accountToken(h, accountId, repoId, write, { contents: 'read', metadata: 'read' });
+  }
+
+  private async accountToken(h: Harness, accountId: number, repoId: string, write: boolean, appPermissions: Record<string, 'read'>): Promise<string> {
     const row = h.db.get<{ provider: string; credential_ref: string | null; owner_id: string | null; state: string; installation_id: string; access: string }>(
       'SELECT provider,credential_ref,owner_id,state,installation_id,access FROM forge_accounts WHERE id=?', accountId);
     if (!row?.credential_ref || !row.owner_id || row.state === 'disconnected')
@@ -486,16 +490,31 @@ export class GithubForge implements ForgeService {
     }
     if (h !== this.h) throw new HarnessError("GitHub App repository reads go through each company's own forge.");
     this.binding(row.credential_ref);
-    try { return await this.installationToken(row.installation_id, repoId, AbortSignal.timeout(7500), { contents: 'read', metadata: 'read' }); }
-    catch { throw new HarnessError('GitHub did not issue a repository read token. The GitHub App needs Contents: Read on this repository.'); }
+    try { return await this.installationToken(row.installation_id, repoId, AbortSignal.timeout(7500), appPermissions); }
+    catch {
+      throw new HarnessError('GitHub did not issue a repository read token. The GitHub App needs ' +
+        (appPermissions.pull_requests ? 'Contents and Pull requests: Read' : 'Contents: Read') + ' on this repository.');
+    }
   }
 
   // ───────────── writes through a read_write token account ─────────────
 
   /** The repository's current path and the account's token, for one write operation. */
-  async writable(h: Harness, accountId: number, repoId: string): Promise<WriteRepo> {
-    const token = await this.gitToken(h, accountId, repoId, true);
-    const signal = AbortSignal.timeout(30_000);
+  async writable(h: Harness, accountId: number, repoId: string, stop?: AbortSignal): Promise<WriteRepo> {
+    return this.resolved(await this.gitToken(h, accountId, repoId, true), repoId, stop);
+  }
+
+  /**
+   * The repository's current path and a token for REST reads of its pull requests and commits, through any connected
+   * account: a token account's stored token, or an App installation token scoped to this repository with read access only.
+   */
+  async readable(h: Harness, accountId: number, repoId: string, stop?: AbortSignal): Promise<WriteRepo> {
+    const token = await this.accountToken(h, accountId, repoId, false, { contents: 'read', metadata: 'read', pull_requests: 'read' });
+    return this.resolved(token, repoId, stop);
+  }
+
+  private async resolved(token: string, repoId: string, stop?: AbortSignal): Promise<WriteRepo> {
+    const signal = stop ? AbortSignal.any([stop, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000);
     const repo = await this.body('/repositories/' + repoId, token, { signal });
     if (idOf(repo.id) !== repoId || /\/\.{1,2}$/.test(repo.full_name)) throw new HarnessError('GitHub returned a different repository.');
     const name = checked(repo.full_name, REPO);
@@ -600,6 +619,14 @@ export class GithubForge implements ForgeService {
     const refusal = await this.refusal(response);
     if (response.status === 422 && /Reference does not exist/i.test(refusal.message)) return;
     throw refusal;
+  }
+
+  /** How many commits `head` lacks from `base`, by GitHub's comparison. */
+  async behindBy(repo: WriteRepo, base: string, head: string): Promise<number> {
+    const body = await this.body(`${repo.path}/compare/${encodeURIComponent(checked(base, REF))}...${checked(head, SHA)}?per_page=1`, repo.token,
+      { signal: repo.signal });
+    if (!Number.isSafeInteger(body?.behind_by) || body.behind_by < 0) throw new Error('GitHub returned no behind_by count');
+    return body.behind_by as number;
   }
 
   /** A conversation comment, an inline comment on a file line of the given commit, or a reply to an inline comment. */

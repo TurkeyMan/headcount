@@ -67,6 +67,7 @@ class FakeGithub {
   beforeMerge?: (pr: any) => void;
   /** Makes the merge on the Git remote and returns the commit the base branch now points at. */
   mergeCommit = (_pr: any, _method: string) => SHA('0');
+  behind = 0;
   refuse?: { status: number; message: string };
   pullBody(pr: any) {
     return { ...pr, html_url: 'https://github.com/acme/app/pull/' + pr.number, base: { ref: pr.base, repo: { id: 101, default_branch: 'master' } },
@@ -99,6 +100,8 @@ class FakeGithub {
     }
     m = /^\/repos\/acme\/app\/git\/refs\/heads\/(.+)$/.exec(p);
     if (m && method === 'DELETE') return new Response(null, { status: 204 });
+    m = /^\/repos\/acme\/app\/compare\/master\.\.\.([a-f0-9]{40})$/.exec(p);
+    if (m) return this.json({ behind_by: this.behind, ahead_by: 1, files: [] });
     if (p === '/repos/acme/app/pulls' && method === 'POST') {
       if ([...this.pulls.values()].some(pr => pr.ref === body.head)) return this.json({ message: 'Validation Failed', errors: [{ message: 'A pull request already exists for acme:' + body.head + '.' }] }, 422);
       const number = this.pulls.size + 1;
@@ -551,6 +554,44 @@ try {
   assert.ok(!github.writes.some(w => w.method === 'DELETE' && w.path.endsWith('/heads/master')));
   ok('pr_merge never deletes a base branch');
 
+  // ── PR lifecycle reads and draft changes through the account the ticket's project links ──
+  const { forgePrApi, ForgeUnavailable, PrLifecycle } = await import('../src/pr-lifecycle.ts');
+  const prApi = forgePrApi(h, forge), signal = new AbortController().signal, second = 'https://github.com/acme/app/pull/2';
+  access('read_only');
+  assert.deepEqual(await prApi.view(second, moved, signal), { state: 'OPEN', isDraft: true, head: SHA('f') });
+  github.behind = 7;
+  assert.deepEqual(await prApi.behind(second, moved, signal), { open: true, head: SHA('f'), branch: 'master', behind: 7 });
+  const flipsBefore = github.writes.length;
+  await assert.rejects(prApi.setDraft(second, moved, false, signal), (error: Error) => error instanceof ForgeUnavailable && /links acme\/app through a read-only forge account/.test(error.message));
+  assert.equal(github.writes.length, flipsBefore, 'a read-only account never changes the PR');
+  await assert.rejects(prApi.view('https://github.com/acme/elsewhere/pull/1', moved, signal), /does not link acme\/elsewhere/);
+  access('read_write');
+  await prApi.setDraft(second, moved, false, signal);
+  assert.equal(github.pulls.get(2).draft, false);
+  await prApi.setDraft(second, moved, true, signal);
+  assert.equal(github.pulls.get(2).draft, true);
+
+  // Another project links the same repository through its own read-only account: its tickets never borrow the writer.
+  const otherRef = 'github-pat:' + randomUUID();
+  store.write(h.context.id, otherRef, TOKEN);
+  const readOnly = setVerifiedGithubToken(h, owner, { installation_id: randomUUID(), credential_ref: otherRef,
+    repositories: [{ name: 'acme/app', id: '101', base: 'master' }] }, { id: '6', login: 'reader', label: null }).accounts
+    .find(row => row.id !== account.id && row.id !== appAccount)!;
+  assert.equal(readOnly.access, 'read_only');
+  setProjectForgeRepository(h, owner, { project: 'web', account_id: readOnly.id, repository_id: '101', base: 'master' });
+  const webTicket = h.createTicket({ by: owner, owner: 'owner', title: 'Web side', project: 'web', assignee: 'webby' });
+  assert.equal((await prApi.view(second, webTicket, signal)).head, SHA('f'), 'reads go through the web project\'s own account');
+  const beforeWeb = github.writes.length;
+  await assert.rejects(prApi.setDraft(second, webTicket, false, signal), /read-only forge account/);
+  assert.equal(github.writes.length, beforeWeb, 'the app project\'s write-enabled account is never used for a web ticket');
+  const unlinked = h.createTicket({ by: owner, owner: 'owner', title: 'No project' });
+  await assert.rejects(prApi.view(second, unlinked, signal), ForgeUnavailable);
+
+  h.db.run("UPDATE tickets SET status='in_progress', result=? WHERE id=?", 'PR ' + second, moved);
+  await new PrLifecycle(h, prApi, { log: () => {}, behindEveryMs: 0 }).tick();
+  const nudge = h.db.get<{ summary: string }>("SELECT summary FROM events WHERE type='pr.behind' AND entity_id=?", moved);
+  assert.match(nudge!.summary, /pull\/2 is 7 commits behind master \(limit 5\)/);
+  ok('the PR lifecycle uses only the account the ticket\'s project links, and changes draft state only if that account may write');
   console.log(`forge writes: ${count} checks passed`);
 } finally {
   h.db.raw.close();

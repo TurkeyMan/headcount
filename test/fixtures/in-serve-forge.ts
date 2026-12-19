@@ -70,6 +70,8 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
   const pull = (number: number, pr: { draft: boolean; state: string; merged: boolean; ref: string; title: string }) => ({
     number, node_id: 'PR_' + number, html_url: 'https://github.com/example/repository/pull/' + number, state: pr.state, merged: pr.merged,
     draft: pr.draft, title: pr.title, head: { sha: HEAD, ref: pr.ref, repo: { id: 42 } }, base: { ref: 'main', repo: { id: 42, default_branch: 'main' } } });
+  /** Pull request 9 stays open, nine commits behind main. */
+  const behindPull = { draft: false, state: 'open', merged: false, ref: 'coder/behind', title: 'Behind' };
   const mock = async (input: string | URL | Request, options?: RequestInit) => {
     const url = new URL(String(input)), path = url.pathname;
     const method = options?.method ?? 'GET';
@@ -145,6 +147,9 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
         head: { sha: HEAD }, base: { ref: 'main', repo: { id: 42 } } }, { headers: { etag } });
     }
     if (path === '/repos/example/repository/pulls/8' && created) return json(pull(8, created));
+    if (path === '/repos/example/repository/pulls/9') return json(pull(9, behindPull));
+    if (/^\/repos\/example\/repository\/(issues|pulls)\/9\/(comments|reviews)$/.test(path)) return json([]);
+    if (path === '/repos/example/repository/compare/main...' + HEAD) return json({ behind_by: 9, ahead_by: 1, files: [] });
     if (path === '/repos/example/repository/commits/' + HEAD + '/check-runs') return json({ total_count: 1, check_runs: [{
       id: 50, head_sha: HEAD, name: 'Build', app: { slug: 'github-actions' }, status: 'completed', conclusion: 'success',
       html_url: 'https://github.com/example/repository/actions/runs/50',

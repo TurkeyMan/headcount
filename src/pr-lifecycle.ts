@@ -1,31 +1,72 @@
 // T-247: the host's side of the draft PR lifecycle.
 // - A PASS on a round pinned to PR heads marks the PR ready; a new round on a PR link puts it back to draft. The review tools
-//   only queue these (pr_actions); this runs them in the host process with the operator's gh identity, never a worker's.
+//   only queue these (pr_actions); this runs them in the host process through the company's connected forge accounts, never
+//   with a worker's credentials or the host's own gh sign-in. Ready and draft need a read-and-write account; reads take any.
 //   A failure shows on the ticket and never touches the verdict. GitHub cannot make "ready" conditional on a head, so ready is a
 //   best-effort signal (D-155): checked before, re-checked after and reverted on a race. Merge authority stays a PASS covering
 //   the current head plus green CI. A ready that may have reached GitHub is persisted (mutating_at) and reconciled, never dropped.
 // - An open ticket PR more than N commits behind its default branch earns the ticket's assignee one loud rebase notice per
 //   threshold crossing. It runs on the host's existing scheduler tick beside the GitHub follower, not on a poller of its own.
-import { execFile } from 'node:child_process';
 import type { Harness } from './harness.ts';
 import type { ReviewRound } from './reviews.ts';
 import { githubPrUrl } from './pr-heads.ts';
+import type { GithubForge } from './github-forge.ts';
 
-/** Runs gh with the given arguments and resolves its stdout; rejects with a short reason. The signal kills it. */
-export type Gh = (args: string[], signal?: AbortSignal) => Promise<string>;
+/**
+ * The GitHub reads and draft changes the lifecycle makes on one ticket's PR. Each rejects with a short reason; the signal
+ * aborts it.
+ */
+export type PrApi = {
+  view(pr: string, ticket: number, signal: AbortSignal): Promise<{ state: 'OPEN' | 'CLOSED' | 'MERGED'; isDraft: boolean; head: string }>;
+  setDraft(pr: string, ticket: number, draft: boolean, signal: AbortSignal): Promise<void>;
+  /** The PR's head and how far it is behind its repository's default branch, or that it is no longer open. */
+  behind(pr: string, ticket: number, signal: AbortSignal): Promise<{ open: false } | { open: true; head: string; branch: string; behind: number }>;
+};
 
-export const hostGh: Gh = (args, signal) => new Promise((resolve, reject) => {
-  execFile('gh', args, { encoding: 'utf8', timeout: 30_000, windowsHide: true, maxBuffer: 1 << 20, signal,
-    env: { ...process.env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' } }, (error, stdout, stderr) => {
-    if (!error) return resolve(stdout);
-    const code = (error as NodeJS.ErrnoException).code;
-    const line = String(stderr ?? '').trim().split(/\r?\n/).filter(Boolean).pop();
-    reject(new Error(line || (typeof code === 'string' ? `gh could not run (${code})` : error.message)));
-  });
-});
+/** No connected forge account can make this change, found before any request: nothing reached GitHub, and retrying cannot help. */
+export class ForgeUnavailable extends Error {}
+
+/**
+ * PrApi through the company's forge accounts. The ticket's project chooses the account: the one through which that project
+ * links the PR's repository, never another project's. Reads take it as it is; ready and draft need it opted into writes.
+ */
+export function forgePrApi(h: Harness, forge: Pick<GithubForge, 'readable' | 'writable' | 'pull' | 'setDraft' | 'behindBy'>): PrApi {
+  const open = async (pr: string, ticket: number, write: boolean, signal: AbortSignal) => {
+    const { owner, repo, n } = parts(pr), name = `${owner}/${repo}`.toLowerCase();
+    const row = h.db.get<{ account_id: number; repo_id: string; access: string }>(`SELECT p.account_id, p.repo_id, a.access
+      FROM tickets t JOIN projects j ON j.id=t.project_id JOIN forge_project_repositories p ON p.project_id=j.id
+      JOIN forge_account_repositories r ON r.account_id=p.account_id AND r.repo_id=p.repo_id JOIN forge_accounts a ON a.id=p.account_id
+      WHERE t.id=? AND r.name=? AND j.status='active' AND a.state<>'disconnected' AND a.credential_ref IS NOT NULL`, ticket, name);
+    if (!row) throw new ForgeUnavailable(`the ticket's project does not link ${name} through a connected forge account. ` +
+      'A manager links it under Projects → Forge repositories');
+    if (write && row.access !== 'read_write') throw new ForgeUnavailable(`the ticket's project links ${name} through a read-only forge account. ` +
+      'A human manager allows writes for it in Company Settings → Forge accounts');
+    const target = await (write ? forge.writable(h, row.account_id, row.repo_id, signal) : forge.readable(h, row.account_id, row.repo_id, signal));
+    return { target, number: Number(n) };
+  };
+  return {
+    async view(pr, ticket, signal) {
+      const { target, number } = await open(pr, ticket, false, signal);
+      const pull = await forge.pull(target, number);
+      return { state: pull.merged ? 'MERGED' : pull.state === 'open' ? 'OPEN' : 'CLOSED', isDraft: pull.draft, head: pull.head };
+    },
+    async setDraft(pr, ticket, draft, signal) {
+      const { target, number } = await open(pr, ticket, true, signal);
+      const pull = await forge.pull(target, number);
+      if (pull.draft !== draft) await forge.setDraft(target, pull.node_id, draft);
+    },
+    async behind(pr, ticket, signal) {
+      const { target, number } = await open(pr, ticket, false, signal);
+      const pull = await forge.pull(target, number);
+      if (pull.state !== 'open') return { open: false };
+      if (!pull.default_branch) throw new Error('GitHub did not report the default branch');
+      return { open: true, head: pull.head, branch: pull.default_branch, behind: await forge.behindBy(target, pull.default_branch, pull.head) };
+    },
+  };
+}
 
 type Action = { id: number; ticket_id: number; pr: string; action: 'ready' | 'draft'; request_event_id: number; actor_id: number; attempts: number; mutating_at: string | null };
-type Options = { gh?: Gh; log?: (line: string) => void; now?: () => number; behindEveryMs?: number; retryMs?: number };
+type Options = { log?: (line: string) => void; now?: () => number; behindEveryMs?: number; retryMs?: number };
 
 export const PR_ACTION_ATTEMPTS = 3;
 export const PR_BEHIND_EVERY_MS = 10 * 60_000;
@@ -41,17 +82,17 @@ export class PrLifecycle {
   private nextBehind = 0;
   private stopped = false;
   private readonly abort = new AbortController();
-  private readonly gh: Gh;
+  private readonly api: PrApi;
   private readonly log: (line: string) => void;
   private readonly now: () => number;
 
   private readonly h: Harness;
   private readonly options: Options;
 
-  constructor(h: Harness, options: Options = {}) {
+  constructor(h: Harness, api: PrApi, options: Options = {}) {
     this.h = h;
     this.options = options;
-    this.gh = options.gh ?? hostGh;
+    this.api = api;
     this.log = options.log ?? (line => console.error(line));
     this.now = options.now ?? Date.now;
   }
@@ -64,7 +105,7 @@ export class PrLifecycle {
   }
 
   /**
-   * Shutdown/restart: no gh call starts after this, the one in flight is killed, and the returned promise settles once the
+   * Shutdown/restart: no GitHub call starts after this, the one in flight is aborted, and the returned promise settles once the
    * pass has left the database. An interrupted action stays pending, so the next host re-reads GitHub and finishes it.
    */
   stop(): Promise<void> {
@@ -73,10 +114,10 @@ export class PrLifecycle {
     return this.pending ?? Promise.resolve();
   }
 
-  /** Every gh call goes through here: refused once stopped, killed by stop(). */
-  private async call(args: string[]): Promise<string> {
+  /** Every GitHub call goes through here: refused once stopped, aborted by stop(). */
+  private async call<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (this.stopped) throw new Stopped();
-    try { return await this.gh(args, this.abort.signal); }
+    try { return await request(this.abort.signal); }
     catch (e) { if (this.stopped) throw new Stopped(); throw e; }
   }
 
@@ -116,10 +157,12 @@ export class PrLifecycle {
     return head ? { round: r.round, head } : `Round ${r.round} does not cover ${row.pr}.`;
   }
 
-  private async view(pr: string) {
-    const v = JSON.parse(await this.call(['pr', 'view', pr, '--json', 'state,isDraft,headRefOid'])) as { state?: string; isDraft?: boolean; headRefOid?: string };
-    if (typeof v.isDraft !== 'boolean' || typeof v.headRefOid !== 'string') throw new Error('gh returned incomplete PR data');
-    return v as { state?: string; isDraft: boolean; headRefOid: string };
+  private view(row: Action) {
+    return this.call(signal => this.api.view(row.pr, row.ticket_id, signal));
+  }
+
+  private setDraft(row: Action, draft: boolean) {
+    return this.call(signal => this.api.setDraft(row.pr, row.ticket_id, draft, signal));
   }
 
   /** Re-checked after every await: the row must still be pending (a newer review action skips it) and the review still allow it. */
@@ -128,69 +171,70 @@ export class PrLifecycle {
     return this.allowed(row);
   }
 
-  /** Mark (or clear) that a gh pr ready may have reached GitHub. Persisted first, so an interruption is reconciled, not dropped. */
+  /** Mark (or clear) that a ready change may have reached GitHub. Persisted first, so an interruption is reconciled, not dropped. */
   private uncertain(row: Action, on: boolean) {
     row.mutating_at = on ? new Date(this.now()).toISOString() : null;
     this.h.db.run('UPDATE pr_actions SET mutating_at=? WHERE id=?', row.mutating_at, row.id);
   }
 
   /** Return a PR the host may have made ready to draft. A failure throws to apply's retry, with the row still uncertain. */
-  private async revert(row: Action, view: { isDraft: boolean; headRefOid: string }, why: string, round?: number, reviewed?: string) {
-    if (!view.isDraft) await this.call(['pr', 'ready', row.pr, '--undo']);
+  private async revert(row: Action, view: { isDraft: boolean; head: string }, why: string, round?: number, reviewed?: string) {
+    if (!view.isDraft) await this.setDraft(row, true);
     this.finish(row, 'skipped', `${view.isDraft ? 'Not ready' : 'Reverted'}: ${why}`);
     if (!view.isDraft) this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.ready_reverted',
-      `Host returned ${row.pr} to draft ${why}.`, { pr: row.pr, round, reviewed, head: view.headRefOid });
+      `Host returned ${row.pr} to draft ${why}.`, { pr: row.pr, round, reviewed, head: view.head });
   }
 
   private async apply(row: Action) {
     const ready = row.action === 'ready', t = `T-${row.ticket_id}`;
-    // A ready whose gh call may have reached GitHub (interrupted, or its check failed) is reconciled against GitHub, never dropped.
+    // A ready whose change may have reached GitHub (interrupted, or its check failed) is reconciled against GitHub, never dropped.
     const wasUncertain = ready && !!row.mutating_at;
     const ok = this.allowed(row);
     if (typeof ok === 'string' && !wasUncertain) return this.finish(row, 'skipped', ok);
     try {
-      const view = await this.view(row.pr);
+      const view = await this.view(row);
       const again = this.still(row);   // the review may have moved on while GitHub was read
       if (view.state !== 'OPEN') return this.finish(row, 'skipped', `PR is ${String(view.state).toLowerCase()}.`);
       if (wasUncertain) {
-        const why = typeof again === 'string' ? again.replace(/\.$/, '') : view.headRefOid !== again.head ? `its head ${short(view.headRefOid)} is not the reviewed ${short(again.head!)}` : '';
+        const why = typeof again === 'string' ? again.replace(/\.$/, '') : view.head !== again.head ? `its head ${short(view.head)} is not the reviewed ${short(again.head!)}` : '';
         if (why) return await this.revert(row, view, `after an interrupted ready: ${lower(why)}`, typeof again === 'string' ? undefined : again.round, typeof again === 'string' ? undefined : again.head);
         if (!view.isDraft && typeof again !== 'string') {
           this.finish(row, 'done', 'Ready, confirmed after an interrupted check.');
           this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.ready',
-            `Host confirmed ${row.pr} ready for merge after an interrupted check: round ${again.round} PASS covers head ${short(view.headRefOid)}.`,
-            { pr: row.pr, round: again.round, head: view.headRefOid });
+            `Host confirmed ${row.pr} ready for merge after an interrupted check: round ${again.round} PASS covers head ${short(view.head)}.`,
+            { pr: row.pr, round: again.round, head: view.head });
           return;
         }
       }
       if (typeof again === 'string') return this.finish(row, 'skipped', again);
-      if (ready && view.headRefOid !== again.head) {
-        this.finish(row, 'skipped', `Head ${short(view.headRefOid)} is not the reviewed ${short(again.head!)}.`);
+      if (ready && view.head !== again.head) {
+        this.finish(row, 'skipped', `Head ${short(view.head)} is not the reviewed ${short(again.head!)}.`);
         this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.ready_held',
-          `${row.pr} not marked ready: its head ${short(view.headRefOid)} moved since the round ${again.round} PASS (${short(again.head!)}). ` +
+          `${row.pr} not marked ready: its head ${short(view.head)} moved since the round ${again.round} PASS (${short(again.head!)}). ` +
           'After a trivial rebase, review_rebase marks it ready; otherwise request a review round.',
-          { pr: row.pr, round: again.round, reviewed: again.head, head: view.headRefOid });
+          { pr: row.pr, round: again.round, reviewed: again.head, head: view.head });
         return;
       }
       if (view.isDraft !== ready) return this.finish(row, 'done', `Already ${ready ? 'ready' : 'a draft'}.`);
       if (ready) this.uncertain(row, true);
-      await this.call(ready ? ['pr', 'ready', row.pr] : ['pr', 'ready', row.pr, '--undo']);
+      try { await this.setDraft(row, !ready); }
+      catch (e) { if (ready && !wasUncertain && e instanceof ForgeUnavailable) this.uncertain(row, false); throw e; }
       if (ready) {
-        // gh pr ready cannot be conditioned on a head or on our review state (D-155: ready is a best-effort signal), so check
+        // GitHub's ready cannot be conditioned on a head or on our review state (D-155: ready is a best-effort signal), so check
         // both after the fact. If a new round arrived or a push landed while it ran, undo at once.
-        const after = await this.view(row.pr), still = this.still(row);
-        const why = typeof still === 'string' ? still.replace(/\.$/, '') : after.headRefOid !== again.head ? `its head moved to ${short(after.headRefOid)} while it was being marked` : '';
+        const after = await this.view(row), still = this.still(row);
+        const why = typeof still === 'string' ? still.replace(/\.$/, '') : after.head !== again.head ? `its head moved to ${short(after.head)} while it was being marked` : '';
         if (why) return await this.revert(row, after, `right after marking it ready: ${lower(why)}`, again.round, again.head);
       }
       this.finish(row, 'done', ready ? 'Marked ready.' : 'Returned to draft.');
       this.h.recordPrTransition(row.ticket_id, row.actor_id, ready ? 'pr.ready' : 'pr.draft', ready
-        ? `Host marked ${row.pr} ready for merge: round ${again.round} PASS covers head ${short(view.headRefOid)}.`
+        ? `Host marked ${row.pr} ready for merge: round ${again.round} PASS covers head ${short(view.head)}.`
         : `Host returned ${row.pr} to draft for review round ${again.round}.`,
-        { pr: row.pr, round: again.round, head: view.headRefOid });
+        { pr: row.pr, round: again.round, head: view.head });
     } catch (e) {
-      if (e instanceof Stopped) return;   // left pending (and uncertain, if gh pr ready had started) for the next host
+      if (e instanceof Stopped) return;   // left pending (and uncertain, if the ready change had started) for the next host
       row.attempts++;
-      if (row.attempts < PR_ACTION_ATTEMPTS) {
+      if (row.attempts < PR_ACTION_ATTEMPTS && !(e instanceof ForgeUnavailable)) {
         this.h.db.run(`UPDATE pr_actions SET attempts=?, detail=?, next_at=? WHERE id=? AND state='pending'`, row.attempts, reason(e),
           new Date(this.now() + (this.options.retryMs ?? 60_000) * row.attempts).toISOString(), row.id);
         return;
@@ -198,9 +242,9 @@ export class PrLifecycle {
       this.finish(row, 'failed', reason(e));
       this.h.recordPrTransition(row.ticket_id, row.actor_id, 'pr.action_failed', row.mutating_at
         ? `Host may have marked ${row.pr} ready (${t}) but could not confirm or undo it: ${reason(e)}. ` +
-          `Unless its head is the reviewed one it is NOT approved as it stands; check it and run gh pr ready --undo ${row.pr} by hand.`
+          `Unless its head is the reviewed one it is NOT approved as it stands; check it and return it to draft with pr_update(draft=true).`
         : `Host could not ${ready ? 'mark' : 'return'} ${row.pr} ${ready ? 'ready' : 'to draft'} (${t}): ${reason(e)}. ` +
-          `The review verdict stands; run gh pr ready ${ready ? '' : '--undo '}${row.pr} by hand.`,
+          `The review verdict stands; change it with pr_update(draft=${ready ? 'false' : 'true'}) or on GitHub.`,
         { pr: row.pr, action: row.action, uncertain: !!row.mutating_at, error: reason(e) });
     }
   }
@@ -228,7 +272,12 @@ export class PrLifecycle {
         seen.add(pr);
         if (limit <= 0) { this.h.db.run('DELETE FROM pr_behind WHERE pr=?', pr); continue; }
         try { await this.checkOne(ticket, assignee, pr, limit); }
-        catch (e) { if (e instanceof Stopped) return; this.log(`[pr lifecycle] behind check of ${pr} failed: ${reason(e)}`); }
+        catch (e) {
+          if (e instanceof Stopped) return;
+          // A PR in a repository the ticket's project does not link is not this company's to watch.
+          if (e instanceof ForgeUnavailable) this.h.db.run('DELETE FROM pr_behind WHERE pr=?', pr);
+          else this.log(`[pr lifecycle] behind check of ${pr} failed: ${reason(e)}`);
+        }
       }
     }
     // Forget PRs no open ticket names any more, so a reopened ticket starts afresh.
@@ -237,14 +286,9 @@ export class PrLifecycle {
   }
 
   private async checkOne(ticket: number, assignee: number | null, pr: string, limit: number) {
-    const { owner, repo, n } = parts(pr);
-    const pull = JSON.parse(await this.call(['api', `repos/${owner}/${repo}/pulls/${n}`,
-      '--jq', '{state: .state, sha: .head.sha, branch: .base.repo.default_branch}'])) as { state?: string; sha?: string; branch?: string };
-    if (pull.state !== 'open') { this.h.db.run('DELETE FROM pr_behind WHERE pr=?', pr); return; }
-    if (typeof pull.sha !== 'string' || !/^[0-9a-f]{40,64}$/.test(pull.sha) || typeof pull.branch !== 'string' || !pull.branch)
-      throw new Error('gh returned incomplete PR data');
-    const behind = Number((await this.call(['api', `repos/${owner}/${repo}/compare/${encodeURIComponent(pull.branch)}...${pull.sha}`, '--jq', '.behind_by'])).trim());
-    if (!Number.isSafeInteger(behind) || behind < 0) throw new Error('gh returned no behind_by count');
+    const pull = await this.call(signal => this.api.behind(pr, ticket, signal));
+    if (!pull.open) { this.h.db.run('DELETE FROM pr_behind WHERE pr=?', pr); return; }
+    const behind = pull.behind;
     const prev = this.h.db.get<{ nudged: number }>('SELECT nudged FROM pr_behind WHERE pr=?', pr);
     let nudged = behind > limit ? prev?.nudged ?? 0 : 0;
     if (behind > limit && !nudged && assignee) {
