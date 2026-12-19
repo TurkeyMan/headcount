@@ -74,7 +74,9 @@ const legacyPath = join(dir, 'legacy.db'), legacy = new DB(legacyPath);
 legacy.raw.exec('DROP TABLE command_results'); legacy.raw.close();
 const upgraded = new DB(legacyPath);
 assert.ok(upgraded.get("SELECT name FROM sqlite_master WHERE name='command_results'")); upgraded.raw.close();
-const web = startWeb(h, { me: 'manu', port: Number(process.env.HARNESS_COMMAND_TEST_PORT ?? 18662) });
+const web = await new Promise<ReturnType<typeof startWeb>>(ready => {
+  const app = startWeb(h, { me: 'manu', port: Number(process.env.HARNESS_COMMAND_TEST_PORT ?? (process.argv.includes('--serve') ? 18662 : 0)), onListening: () => ready(app) });
+});
 const detail = await (await fetch(web.url + `/api/ticket/${ticket}`)).json() as any;
 assert.equal(detail.command_results.length, 3); assert.equal(detail.command_results[2].item_id, item);
 assert.match(detail.command_results[2].tail, /TAIL build failed/);

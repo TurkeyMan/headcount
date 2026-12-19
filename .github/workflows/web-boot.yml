@@ -23,53 +23,13 @@ jobs:
           node-version: '24.11.0'
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm exec -- playwright install --with-deps chromium
-      - run: node --disable-warning=ExperimentalWarning test/browser/web-boot.ts
-      - name: Test Serve sign-in and company grants in Chromium
-        run: node --disable-warning=ExperimentalWarning test/browser/serve-auth.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/forge-admin.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/github-forge.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/multi-company-forge.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/company-settings-scroll.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/effort.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/cancel-swap.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/stop-turn.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/web-companies.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/worker-delete.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/start-failure.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/gemini-accounts.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/agy-picker.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/gemini-icons.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/pool-add.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/external-session-import.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/claude-memory-import.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/host-pause.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/markdown.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/chat-markdown.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/notes-markdown.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/memory-tables.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/context-worktrees.ts
-      - run: node --disable-warning=ExperimentalWarning test/burn.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/burn.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/collaboration.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/decision-revise.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/person-details-route-focus.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/roles-grouping.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/roles-project-scoped.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/additional-workdirs.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/roles-exhaustion.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/roles-clone-delete.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/ticket-reassign.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/people-escape-layers.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/people-touch-layers.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/sidebar-warmth.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/message-panes-ordinary.ts
-      - run: node --disable-warning=ExperimentalWarning test/pr-ref.ts
-      - run: node --disable-warning=ExperimentalWarning test/markup-links.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/pr-ref.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/markup-links.ts
-      - run: node --disable-warning=ExperimentalWarning test/browser/message-links.ts
+      - run: npm exec -- playwright install --with-deps --only-shell chromium
         env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/chromium
+      - name: Run the Chromium tests
+        run: node --disable-warning=ExperimentalWarning tools/run-tests.ts browser
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/chromium
           FAILURE_DIR: ${{ runner.temp }}
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -91,18 +51,8 @@ jobs:
           node-version: '24.11.0'
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: node --disable-warning=ExperimentalWarning test/github-forge.ts
-      - name: Test Serve home and restart on native Windows
-        run: node --disable-warning=ExperimentalWarning test/serve-home.ts
-      - name: Test managed worktrees on native Windows (junctions, credential isolation)
-        shell: pwsh
-        run: |
-          $env:HARNESS_HOME = Join-Path ([IO.Path]::GetTempPath()) ('managed-worktrees-home-' + [guid]::NewGuid())
-          node --disable-warning=ExperimentalWarning test/managed-worktrees.ts
-      - name: Session home cleanup on Windows (junctions, linked homes, worktrees)
-        run: node --disable-warning=ExperimentalWarning test/home-cleanup.ts
-      - name: Test forge pushes and PR writes on native Windows
-        shell: pwsh
-        run: |
-          $env:HARNESS_HOME = Join-Path ([IO.Path]::GetTempPath()) ('forge-writes-home-' + [guid]::NewGuid())
-          node --disable-warning=ExperimentalWarning test/forge-writes.ts
+      - name: Run the Windows Serve tests
+        run: >-
+          node --disable-warning=ExperimentalWarning tools/run-tests.ts
+          test/github-forge.ts test/managed-worktrees.ts test/forge-writes.ts
+          test/serve-home.ts test/home-cleanup.ts

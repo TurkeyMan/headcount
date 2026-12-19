@@ -95,7 +95,9 @@ try {
   h.db.raw.exec('DROP TRIGGER fail_review');
   submit(reviewer);
   ok('failure rolls back verdict, check, events and notice in one transaction');
-  web = startWeb(h, { me: 'boss', port: 20000 + process.pid % 20000 });
+  web = await new Promise<ReturnType<typeof startWeb>>(ready => {
+    const app = startWeb(h, { me: 'boss', port: 0, onListening: () => ready(app) });
+  });
   const response = await fetch(`${web.url}${get().report_link}`);
   assert.match(response.headers.get('content-type')!, /text\/plain/);
   assert.match(await response.text(), /Full evidence retained <script>safe text<\/script>/);

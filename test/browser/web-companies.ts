@@ -231,7 +231,8 @@ try {
   assert.equal(headcount.h.db.raw.isOpen, true);
   pass('no page errors; owned secondaries closed with the web, Headcount handle left to its owner');
 } catch (error) {
-  try { await page?.screenshot({ path: join(root, 'failure.png'), fullPage: true }); console.error(`screenshot: ${join(root, 'failure.png')}`); } catch {}
+  const screenshot = join(process.env.FAILURE_DIR || root, 'web-companies-failure.png');
+  try { await page?.screenshot({ path: screenshot, fullPage: true }); console.error(`screenshot: ${screenshot}`); } catch {}
   throw error;
 } finally {
   await browser.close();

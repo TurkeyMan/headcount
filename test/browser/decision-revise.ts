@@ -82,8 +82,14 @@ try {
         assert.equal(await card(d1).locator(':scope > input').inputValue(), 'my own words', 'typed answer survives the refusal');
         await page.unrouteAll({ behavior: 'wait' });
         await page.route('**/*', route => new URL(route.request().url()).origin === web.url ? route.continue() : route.abort());
+        const beforeAnswer = await card(d2).elementHandle();
         await card(d1).locator('.opts button').nth(1).click();
         await page.waitForFunction(id => !document.querySelector(`[data-request="D-${id}"]`), d1, { timeout: 6_000 });
+        // A successful answer reloads Decisions. Wait for the new view to see d2 open
+        // before withdrawing it, since the withdrawal notice depends on that snapshot.
+        await page.waitForFunction(node => !node.isConnected, beforeAnswer, { timeout: 6_000 });
+        await beforeAnswer.dispose();
+        await card(d2).waitFor({ timeout: 6_000 });
         assert.deepEqual([h.request(d1).status, h.request(d1).answer], ['answered', 'b) Port 5 (slow). my own words'], 'the current version is answered');
 
         // 3. Withdrawal from another session: the card is replaced by a note; nothing can be answered.

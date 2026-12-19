@@ -208,7 +208,9 @@ try {
   const handover = h.handOver(authorSession, `Continue the same work after reading the earlier notes from the agent. ${privateMessage}.`);
   assert.doesNotThrow(() => record(human.id, handover.to));
 
-  const app = startWeb(h, { me: human.handle, port: 18958 });
+  const app = await new Promise<ReturnType<typeof startWeb>>(ready => {
+    const app = startWeb(h, { me: human.handle, port: 0, onListening: () => ready(app) });
+  });
   try {
     const html = await fetch(app.url).then(r => r.text());
     const script = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/)?.[1];

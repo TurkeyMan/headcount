@@ -87,7 +87,8 @@ try {
           await panel.getByRole('button', { name: 'All time' }).click();
           await panel.locator('details table a[href="#/burn/P%3Aalpha"]').click();
           await page.waitForFunction(() => location.hash === '#/burn/P%3Aalpha');
-          await page.locator('main section.burn .chart svg').waitFor({ timeout: 10_000 });
+          await panel.getByRole('heading', { name: 'Burn · Alpha', exact: true }).waitFor({ timeout: 10_000 });
+          await panel.locator('.chart svg').waitFor({ timeout: 10_000 });
           assert.match(await page.locator('main section.burn').textContent() ?? '', /current project/);
 
           // ticket entry point
@@ -95,7 +96,8 @@ try {
           const tlink = page.locator(`a.chip[href="#/burn/T-${ticket}"]`);
           await tlink.waitFor({ state: 'attached', timeout: 10_000 });
           await page.goto(web.url + `/#/burn/T-${ticket}`);
-          await page.locator('main section.burn .chart svg').waitFor({ timeout: 10_000 });
+          await panel.getByRole('heading', { name: `Burn · T-${ticket} Burn ticket`, exact: true }).waitFor({ timeout: 10_000 });
+          await panel.locator('.chart svg').waitFor({ timeout: 10_000 });
           assert.match(await page.locator('main section.burn h3').textContent() ?? '', new RegExp(`T-${ticket}`));
 
           // worker and session entry points (Session tab)
@@ -103,10 +105,12 @@ try {
           await page.locator(`a.chip[href="#/burn/S-${sid}"]`).waitFor({ state: 'attached', timeout: 10_000 });
           assert.equal(await page.locator('a.chip[href="#/burn/%40ada"]').count(), 1);
           await page.goto(web.url + '/#/burn/%40ada');
-          await page.locator('main section.burn .chart svg').waitFor({ timeout: 10_000 });
+          await panel.getByRole('heading', { name: 'Burn · @ada', exact: true }).waitFor({ timeout: 10_000 });
+          await panel.locator('.chart svg').waitFor({ timeout: 10_000 });
           if (shots) await page.screenshot({ path: join(shots, `burn-worker-${width}.png`), fullPage: true });
           await page.goto(web.url + `/#/burn/S-${sid}`);
-          await page.locator('main section.burn .chart svg').waitFor({ timeout: 10_000 });
+          await panel.getByRole('heading', { name: `Burn · S-${sid}`, exact: true }).waitFor({ timeout: 10_000 });
+          await panel.locator('.chart svg').waitFor({ timeout: 10_000 });
           assert.deepEqual(issues, []);
           await page.close();
         }

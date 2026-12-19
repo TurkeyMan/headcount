@@ -1,7 +1,6 @@
 import {mkdtempSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {createServer} from 'node:net';
 import {pathToFileURL} from 'node:url';
 import type { ForgeService } from '../../src/forge-service.ts';
 import {isOwnedFixtureHome} from './owned-temp.ts';
@@ -19,13 +18,7 @@ export async function createProjectsNormalFixture(forgeService?: ForgeService){
  alpha.defineProject({slug:'new',name:'Actual new slug',by:alpha.staff('operator').id});beta.db.raw.close();
  const companies=openWebCompanies(alpha,'operator',{version:2,revision:'synthetic-t252',companies:[
   {id:'t252-alpha',home:alpha.context.home,operator:'operator'},{id:'t252-beta',home:join(home,'t252-beta'),operator:'operator'}]});
- const reserve=createServer();let port=0;
- for(let attempt=0;attempt<20;attempt++){
-  const candidate=30000+Math.floor(Math.random()*20000);
-  try{await new Promise<void>((done,bad)=>{reserve.once('error',bad);reserve.listen(candidate,'127.0.0.1',()=>{reserve.removeListener('error',bad);done();});});port=candidate;break;}catch(error:any){if(error.code!=='EADDRINUSE')throw error;}
- }
- if(!port)throw Error('No owned loopback fixture port available');await new Promise<void>(done=>reserve.close(()=>done()));
- let web!:ReturnType<typeof startWeb>;await new Promise<void>(onListening=>{web=startWeb(alpha,{me:'operator',port,companies,forgeService,onListening});});
+ let web!:ReturnType<typeof startWeb>;await new Promise<void>(onListening=>{web=startWeb(alpha,{me:'operator',port:0,companies,forgeService,onListening});});
  return {home,alpha,companies,web,url:web.url,urls:{alpha:web.url+'/c/t252-alpha/#/projects',beta:web.url+'/c/t252-beta/#/projects'},
   async dispose(){await web.close();alpha.db.raw.close();if(!isOwnedFixtureHome(home,tmpdir(),'t252-'))throw Error('Owned fixture cleanup guard');rmSync(home,{recursive:true,force:true});if(existsSync(home))throw Error('Fixture home remains');}};
 }

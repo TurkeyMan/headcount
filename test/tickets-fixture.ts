@@ -23,9 +23,11 @@ const server = createServer((req,res) => {
   const file = files[pathname];if(!file){res.statusCode=404;return res.end('Not found');}
   res.setHeader('Content-Type',file[1]+'; charset=utf-8');res.end(readFileSync(new URL(file[0], root)));
 });
-const port=Number(process.env.HARNESS_TICKETS_TEST_PORT || 19703);
-await new Promise<void>(resolve=>server.listen(port,'127.0.0.1',resolve));
-const url=`http://127.0.0.1:${port}`;
+const port = Number(process.env.HARNESS_TICKETS_TEST_PORT || (process.argv.includes('--serve') ? 19703 : 0));
+await new Promise<void>((resolve, reject) => server.once('error', reject).listen(port, '127.0.0.1', resolve));
+const address = server.address();
+assert.ok(address && typeof address !== 'string');
+const url = `http://127.0.0.1:${address.port}`;
 for(const path of ['/',...Object.keys(files)]) assert.equal((await fetch(url+path)).status,200);
 console.log('Ticket standalone fixture asset checks PASS. Browser assertions required: '+url);
 if(!process.argv.includes('--serve'))server.close();
