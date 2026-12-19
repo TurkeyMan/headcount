@@ -97,3 +97,8 @@ jobs:
           node --disable-warning=ExperimentalWarning test/managed-worktrees.ts
       - name: Session home cleanup on Windows (junctions, linked homes, worktrees)
         run: node --disable-warning=ExperimentalWarning test/home-cleanup.ts
+      - name: Test forge pushes and PR writes on native Windows
+        shell: pwsh
+        run: |
+          $env:HARNESS_HOME = Join-Path ([IO.Path]::GetTempPath()) ('forge-writes-home-' + [guid]::NewGuid())
+          node --disable-warning=ExperimentalWarning test/forge-writes.ts

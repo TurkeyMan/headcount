@@ -5,10 +5,11 @@ import type { ForgeConnection, PullKey } from './forge-merge.ts';
 export const GITHUB_API = 'https://api.github.com';
 export const GITHUB_PAT = 'github_pat';
 export type ForgeState = 'staged' | 'ok' | 'denied' | 'rate_limited' | 'disconnected';
+export type ForgeAccess = 'read_only' | 'read_write';
 interface AccountRow {
   id: number; provider: string; authority: string; installation_id: string; owner_id: string | null;
   credential_ref: string | null; generation: number; state: ForgeState; detail: string | null; paused_until: number | null;
-  github_login: string | null; label: string | null;
+  github_login: string | null; label: string | null; access: ForgeAccess;
 }
 interface RepositoryRow { account_id: number; repo_id: string; name: string; base: string }
 export interface RepositoryInput { name: string; id: string; base: string }
@@ -155,6 +156,37 @@ export function clearForgeConnection(h: Harness, by: number, id = 1, expectedGen
   });
 }
 
+/**
+ * Opt a GitHub token account into pushes and PR changes, or back to read-only. Only an active human manager decides this,
+ * through Company Settings. GitHub App installations stay read-only: their connection requires read-only permissions.
+ */
+export function setForgeAccountAccess(h: Harness, by: number, body: unknown) {
+  const actor = h.staff(by);
+  if (actor.kind !== 'human' || actor.status !== 'active' || !h.canManage(actor)) fail('Only a human company manager can change forge write access.');
+  const input = body as { account_id?: unknown; expected_generation?: unknown; access?: unknown } | null;
+  const id = input?.account_id, generation = input?.expected_generation, access = input?.access;
+  if (!Number.isSafeInteger(id) || !Number.isSafeInteger(generation) || (access !== 'read_only' && access !== 'read_write'))
+    fail('Choose a current forge account and read_only or read_write access.');
+  return h.db.tx(() => {
+    const row = account(h, id as number);
+    if (!row || row.generation !== generation) return fail('The forge account changed. Reload and try again.');
+    if (row.provider !== GITHUB_PAT && access === 'read_write')
+      fail('GitHub App accounts are read-only. Connect a GitHub token to allow pushes and PR changes.');
+    if (row.access !== access) h.db.run('UPDATE forge_accounts SET access=?, updated_by=?, updated_at=? WHERE id=?', access as ForgeAccess, by, now(), row.id);
+    return forgeConnectionView(h, row.id);
+  });
+}
+
+/** A write-enabled, connected account, or a refusal that says what a manager must change. */
+export function requireWritableForgeAccount(h: Harness, accountId: number) {
+  const row = account(h, accountId);
+  if (!row?.credential_ref || !row.owner_id || row.state === 'disconnected')
+    return fail('The forge account for this repository is not connected. A manager reconnects it in Company Settings.');
+  if (row.access !== 'read_write')
+    fail('The forge account for this repository is read-only. A human manager allows writes in Company Settings → Forge accounts.');
+  return row;
+}
+
 /** A project may opt in regardless of account or repository connectivity. */
 export function setForgeCiPolicy(h: Harness, by: number, input: {
   account_id?: number; repository?: string; checks?: RequiredCheck[]; project?: string; gate?: boolean;
@@ -222,7 +254,7 @@ export function forgeConnectionView(h: Harness, id = 1) {
   const accounts = h.db.all<AccountRow>('SELECT * FROM forge_accounts ORDER BY id').map(row => ({
     id: row.id, provider: row.provider, authority: row.authority, installation_id: row.installation_id, verified: row.owner_id !== null,
     ...(row.provider === GITHUB_PAT ? { github_login: row.github_login, label: row.label } : {}),
-    state: row.state, detail: row.detail, paused_until: row.paused_until === null ? null : new Date(row.paused_until).toISOString(),
+    access: row.access, state: row.state, detail: row.detail, paused_until: row.paused_until === null ? null : new Date(row.paused_until).toISOString(),
     generation: row.generation,
     repositories: repositories(h, row.id).map(repo => ({ name: repo.name, id: repo.repo_id, base: repo.base,
       required_checks: requirements(h, row.id, repo.repo_id) })),

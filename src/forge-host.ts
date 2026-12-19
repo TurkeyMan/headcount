@@ -65,6 +65,10 @@ export class ForgeScheduler {
     }, project => this.stopped ? undefined : forgeProjectConnections(h, project), clock, key => this.canRead(key));
   }
 
+  /** Agents' queued PR changes and auto-ready of signed-off drafts, run first in each cycle. Never concurrent with the
+   *  feedback poll, so a post is recorded as Headcount's own before the poll can see it. */
+  writer?: { drain(stopped: () => boolean): Promise<void> };
+
   /** Observe each newly verified merge, for example to advance the merged repository's mirror. */
   set onMerge(observer: ((merge: VerifiedMerge) => void) | undefined) { this.merge.onMerge = observer; }
 
@@ -94,6 +98,8 @@ export class ForgeScheduler {
   }
 
   private async cycle() {
+    if (this.writer) await this.writer.drain(() => this.stopped).catch(() => {});
+    if (this.stopped) return;
     // Every eligible ticket goes to the merge poller, which keeps each PR's observation, reads at most one bounded batch of
     // due PRs per cycle and spaces each PR's reads by the poll interval, so a multi-PR ticket completes across cycles.
     await this.merge.poll(this.h.forgeLandingTickets());

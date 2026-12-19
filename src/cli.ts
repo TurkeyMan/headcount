@@ -349,10 +349,14 @@ async function main() {
         const { ManagedWorktrees } = await import('./managed-worktrees.ts');
         const managedWorktrees = (company: typeof h) => {
           if (cmd !== 'serve' || !githubForge) return undefined;
-          try { return new ManagedWorktrees(company, { credentials: (ch, account, repo) => githubForge.gitToken(ch, account, repo) }); }
+          try { return new ManagedWorktrees(company, { credentials: (ch, account, repo, write) => githubForge.gitToken(ch, account, repo, write) }); }
           catch (error) { console.error(`[host] managed worktrees disabled for ${company.context.id}: ${(error as Error).message}`); }
         };
         const primaryWorktrees = managedWorktrees(h);
+        if (forge && githubForge) {
+          const { ForgeWriter } = await import('./forge-writes.ts');
+          forge.writer = new ForgeWriter(h, githubForge);
+        }
         if (forge && primaryWorktrees) forge.onMerge = merge => primaryWorktrees.advance(merge.key.connection, merge.key.repository);
         const maxFlag = flag('max');
         // Serve schedules every registered company on one cap. An enabled one-turn pilot, or one still in custody, keeps its company off it.

@@ -9,6 +9,7 @@ import { projectForgeRepositories } from './forge-config.ts';
 import { removeTreeWithin } from './worker-delete.ts';
 import { checkGitLink, directory } from './worktree-requests.ts';
 import { containsPath } from './worker-workdirs.ts';
+import { authorizeQueuedWrite } from './forge-writes.ts';
 
 /**
  * Serve-managed repository mirrors and the worktrees agents make from them in their own session homes.
@@ -34,9 +35,10 @@ export type ManagedWorktree = {
   home: string; path: string; branch: string; base_ref: string; base: string; created_at: string; removed_at: string | null;
 };
 type Repo = { account_id: number; repo_id: string; name: string; base: string };
+type PushOp = { id: number; staff_id: number; session_id: number; worktree_id: number; args: string };
 
-/** A token for Git reads of one linked repository, from Serve's own credential store. Throws when there is none. */
-export type GitCredentials = (h: Harness, accountId: number, repoId: string) => Promise<string>;
+/** A token for Git reads of one linked repository (or a push, with write), from Serve's own credential store. Throws when there is none. */
+export type GitCredentials = (h: Harness, accountId: number, repoId: string, write?: boolean) => Promise<string>;
 export type GitRun = (args: readonly string[], options: { cwd?: string; env: NodeJS.ProcessEnv; timeout: number; signal: AbortSignal })
   => Promise<{ status: number | null; stdout: string; stderr: string }>;
 
@@ -62,7 +64,7 @@ function inside(root: string, path: string) {
 
 // ───────────────────────────── tool side: validate and queue ─────────────────────────────
 
-function callerSession(h: Harness, by: number, sessionId: number | undefined) {
+export function callerSession(h: Harness, by: number, sessionId: number | undefined) {
   if (sessionId === undefined) return refuse('Managed worktrees live in a session home. Call this from your active session.');
   const staff = h.staff(by), s = h.session(sessionId);
   if (staff.status !== 'active' || s.staff_id !== by || !['queued', 'running', 'idle'].includes(s.status) || !s.home_dir)
@@ -153,7 +155,7 @@ function liveIn(h: Harness, home: string) {
   return h.db.all<ManagedWorktree>('SELECT * FROM managed_worktrees WHERE removed_at IS NULL').filter(row => samePath(row.home, home));
 }
 
-function ownWorktree(h: Harness, by: number, s: Session & { home_dir: string }, name: string) {
+export function ownWorktree(h: Harness, by: number, s: Session & { home_dir: string }, name: string) {
   checkWorktreeName(name);
   return liveIn(h, s.home_dir).find(row => row.staff_id === by && samePath(row.path, join(row.home, name)))
     ?? refuse('You have no managed worktree named ' + name + ' in this session home.');
@@ -316,6 +318,19 @@ export class ManagedWorktrees {
       }
       return;
     }
+    const push = this.h.db.get<PushOp>("SELECT * FROM forge_write_ops WHERE state='pending' AND op='push' ORDER BY id LIMIT 1");
+    if (push) {
+      try {
+        const result = await this.push(push);
+        this.h.db.run("UPDATE forge_write_ops SET state='ready', result=?, finished_at=? WHERE id=? AND state='pending'",
+          JSON.stringify(result), now(), push.id);
+      } catch (error) {
+        if (this.stopped) return;   // interrupted by shutdown: retried after restart
+        this.h.db.run("UPDATE forge_write_ops SET state='failed', error=?, finished_at=? WHERE id=? AND state='pending'",
+          (error as Error).message.slice(0, 2000), now(), push.id);
+      }
+      return;
+    }
     const next = [...this.stale][0];
     if (next) {
       this.stale.delete(next);
@@ -349,7 +364,7 @@ export class ManagedWorktrees {
       GIT_ALLOW_PROTOCOL: protocols.join(':') || 'none', GIT_ASKPASS: '', ...extra };
   }
 
-  private async git(args: readonly string[], timeout: number, options: { cwd?: string; token?: string; protocols?: readonly string[] } = {}) {
+  private async git(args: readonly string[], timeout: number, options: { cwd?: string; token?: string; protocols?: readonly string[]; push?: boolean } = {}) {
     const header: Record<string, string> = options.token === undefined ? {} : { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader',
       GIT_CONFIG_VALUE_0: 'Authorization: Basic ' + Buffer.from('x-access-token:' + options.token).toString('base64') };
     const out = await this.opts.run(['-c', 'core.hooksPath=' + nullDevice, '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false',
@@ -359,8 +374,11 @@ export class ManagedWorktrees {
     if (out.status !== 0) {
       let detail = out.stderr.trim().slice(0, 600);
       if (options.token) detail = detail.split(options.token).join('[token]');
-      if (/\b(?:403|404|401)\b|Authentication failed|not found|could not read Username/i.test(detail) && options.token !== undefined)
-        detail += ' GitHub refused the read. The connected account needs Contents: Read on this repository.';
+      if (options.push && /non-fast-forward|fetch first|stale info/i.test(detail))
+        detail += ' GitHub has commits this push would drop. Run worktree_fetch, rebase onto origin/<branch>, and push again; use force_with_lease only to replace your own earlier push.';
+      else if (/\b(?:403|404|401)\b|Authentication failed|not found|could not read Username|denied/i.test(detail) && options.token !== undefined)
+        detail += options.push ? ' GitHub refused the push. The connected token needs Contents: Read and write on this repository.'
+          : ' GitHub refused the read. The connected account needs Contents: Read on this repository.';
       refuse('Git ' + args.filter(arg => !arg.startsWith('-')).slice(0, 2).join(' ') + ' failed: ' + (detail || 'exit ' + out.status));
     }
     return out.stdout;
@@ -490,7 +508,7 @@ export class ManagedWorktrees {
   private async sync(accountId: number, repoId: string) {
     const repo = this.repo(accountId, repoId);
     if (!REPO.test(repo.name) || !REF.test(repo.base)) refuse('The linked repository has an invalid name or base.');
-    const serve = join(this.opts.mirrorRoot, '.serve'), staging = this.stagingPath(repoId), mirror = this.mirrorPath(repoId);
+    const serve = join(this.opts.mirrorRoot, '.serve'), staging = this.stagingPath(repoId);
     mkdirSync(serve, { recursive: true, mode: 0o700 });
     await this.isolate(serve);
     if (!existsSync(staging)) await this.initBare(staging, serve, () => {});
@@ -505,7 +523,12 @@ export class ManagedWorktrees {
       'refs/remotes/origin/' + repo.base + '^{commit}'], LOCAL_TIMEOUT)).trim();
     if (!OID.test(base)) refuse('The base branch ' + repo.base + ' is missing from the repository.');
 
-    // The worker-facing mirror: no credential from here on.
+    return this.updateMirror(trusted, repo, base);
+  }
+
+  /** The worker-facing mirror takes origin/* from staging, with no credential. Its base must then equal staging's. */
+  private async updateMirror(trusted: string, repo: Repo, base: string) {
+    const mirror = this.mirrorPath(repo.repo_id);
     if (!existsSync(mirror)) await this.initBare(mirror, this.opts.mirrorRoot, partial =>
       writeFileSync(join(partial, 'objects', 'info', 'alternates'), join(trusted, 'objects') + '\n'));
     const real = await this.checkMirror(mirror);
@@ -514,7 +537,7 @@ export class ManagedWorktrees {
     const mirrored = (await this.git(['--git-dir=' + real, 'rev-parse', '--verify', '--end-of-options',
       'refs/remotes/origin/' + repo.base + '^{commit}'], LOCAL_TIMEOUT)).trim();
     if (mirrored !== base) refuse('The repository mirror did not take the fetched base. A manager checks ' + real + '.');
-    return { mirror: real, repo, base };
+    return { mirror: real, repo, base, staging: trusted };
   }
 
   /** The op's session must still be active with the same home, which must be a canonical directory directly in the homes folder. */
@@ -588,6 +611,59 @@ export class ManagedWorktrees {
     this.h.db.run('UPDATE managed_worktree_ops SET worktree_id=? WHERE id=?', id, op.id);
     return { name, path, repo: repo.name, branch, existing_branch: reused, base_ref: 'origin/' + repo.base, base, head,
       next: 'Work in ' + path + '. Use worktree_fetch to refresh origin/*, and worktree_remove(name="' + name + '") when done.' };
+  }
+
+  /**
+   * worktree_push: publish the branch checked out in the caller's own worktree to GitHub under the same name. The commits go
+   * from the mirror into staging with no credential; only staging, with its config rewritten, pushes with the token. Base
+   * branches, detached HEADs and branches of other workers' worktrees are refused. A plain push must fast-forward GitHub's
+   * branch; force_with_lease replaces it only if it still matches what Serve fetched just before.
+   */
+  private async push(op: PushOp) {
+    const row = this.h.db.get<ManagedWorktree>('SELECT * FROM managed_worktrees WHERE id=?', op.worktree_id) ?? refuse('No such managed worktree.');
+    if (row.removed_at !== null || row.staff_id !== op.staff_id) refuse('Only the owner of a live managed worktree can push it.');
+    authorizeQueuedWrite(this.h, { ...op, op: 'push', account_id: row.account_id, repo_id: row.repo_id, pr_number: null });
+    const home = this.home({ session_id: op.session_id, staff_id: op.staff_id } as Op);
+    if (!samePath(home, row.home) || !inside(home, row.path) || !existsSync(row.path))
+      refuse('Push from the session home that holds the worktree.');
+    const force = !!JSON.parse(op.args || '{}').force_with_lease;
+    // A credentialed fetch first, so the fast-forward rule and the lease compare against GitHub as it is now.
+    const { mirror, repo, base, staging } = await this.sync(row.account_id, row.repo_id);
+    checkGitLink(mirror, directory(row.path).path);
+    const listed = (await this.worktreeList(mirror)).find(fields => fields[0]?.startsWith('worktree ') && samePath(fields[0].slice(9), row.path));
+    if (!listed) refuse('The worktree is not registered with the repository mirror.');
+    const ref = listed!.find(field => field.startsWith('branch '))?.slice(7);
+    if (!ref?.startsWith('refs/heads/')) refuse('The worktree has a detached HEAD. Check out a topic branch, commit, and push again.');
+    const branch = checkBranch(ref!.slice('refs/heads/'.length));
+    const protectedNames = new Set(['master', 'main', repo.base, ...this.h.db.all<{ base: string }>(
+      'SELECT base FROM forge_project_repositories WHERE repo_id=?', row.repo_id).map(binding => binding.base)].map(name => name.toLowerCase()));
+    if (protectedNames.has(branch.toLowerCase())) refuse('worktree_push never pushes a base branch (' + branch + '). Check out a topic branch.');
+    if (this.h.db.get('SELECT 1 FROM managed_worktrees WHERE removed_at IS NULL AND repo_id=? AND branch=? AND staff_id<>?', row.repo_id, branch, op.staff_id))
+      refuse('The branch ' + branch + ' belongs to another worker\'s worktree. Push your own topic branch.');
+    const head = (await this.git(['--git-dir=' + mirror, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}'], LOCAL_TIMEOUT)).trim();
+    if (!OID.test(head)) refuse('The branch ' + branch + ' has no commit.');
+    // The commits into staging, from the mirror, with no credential.
+    await this.git(['--git-dir=' + staging, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
+      '--end-of-options', mirror, '+' + ref + ':refs/serve/push'], LOCAL_TIMEOUT, { protocols: ['file'] });
+    const staged = (await this.git(['--git-dir=' + staging, 'rev-parse', '--verify', '--end-of-options', 'refs/serve/push^{commit}'], LOCAL_TIMEOUT)).trim();
+    if (staged !== head) refuse('The branch moved while it was being pushed. Push again.');
+    const remote = await this.opts.run(['--git-dir=' + staging, 'rev-parse', '--verify', '--quiet', 'refs/remotes/origin/' + branch],
+      { env: this.env([]), timeout: LOCAL_TIMEOUT, signal: this.abort.signal });
+    const previous = remote.status === 0 ? remote.stdout.trim() : '';
+    // Again after the fetch: a binding or role revoked meanwhile stops the push before the write credential is used.
+    authorizeQueuedWrite(this.h, { ...op, op: 'push', account_id: row.account_id, repo_id: row.repo_id, pr_number: null });
+    const token = await this.opts.credentials(this.h, row.account_id, row.repo_id, true);
+    if (!token) refuse('Serve has no write credential for this repository.');
+    await this.isolate(join(this.opts.mirrorRoot, '.serve'));
+    const trusted = this.trustStaging(staging);
+    await this.git(['--git-dir=' + trusted, 'push', '--quiet', '--no-verify', ...(force ? ['--force-with-lease=refs/heads/' + branch + ':' + previous] : []),
+      '--end-of-options', this.opts.remoteUrl(repo.name), head + ':refs/heads/' + branch], FETCH_TIMEOUT, { token, push: true });
+    await this.git(['--git-dir=' + trusted, 'update-ref', 'refs/remotes/origin/' + branch, head], LOCAL_TIMEOUT);
+    await this.git(['--git-dir=' + trusted, 'update-ref', '-d', 'refs/serve/push'], LOCAL_TIMEOUT);
+    await this.updateMirror(trusted, repo, base);
+    this.h.db.run('UPDATE managed_worktrees SET pushed_branch=?, pushed_head=? WHERE id=?', branch, head, row.id);
+    return { name: row.path.split(/[\\/]/).pop(), repo: repo.name, branch, head, previous: previous || null, forced: force && !!previous,
+      next: 'origin/' + branch + ' now matches GitHub. Create a pull request with pr_create(name="' + row.path.split(/[\\/]/).pop() + '").' };
   }
 
   private async remove(op: Op) {

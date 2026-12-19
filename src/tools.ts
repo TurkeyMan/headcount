@@ -11,6 +11,7 @@ import { now } from './db.ts';
 import { clearForgeConnection, forgeConnectionView, setForgeCiPolicy, setForgeConnection, setProjectForgeRepository, stageForgeAccount } from './forge-config.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { FEEDBACK_KINDS, prComments } from './forge-feedback.ts';
+import { forgeOpStatus, queuePrComment, queuePrCreate, queuePrUpdate, queueThreadResolve, queueWorktreePush } from './forge-writes.ts';
 import { requestRestart } from './host-control.ts';
 import { requestWorktree, worktreeStatus } from './worktree-requests.ts';
 import { activeWorktrees, createManagedWorktree, fetchManagedWorktree, managedWorktreeStatus, removeManagedWorktree } from './managed-worktrees.ts';
@@ -518,6 +519,36 @@ tool('pr_comments', 'Read the conversation comments, review submissions and inli
   limit: z.number().int().min(1).max(500).optional().describe('Latest items per kind (default 100)'),
   max_body: z.number().int().min(100).max(16000).optional().describe('Characters of each body (default 4000)'),
 }, (c, a) => prComments(c.h, c.staffId, c.sessionId, a));
+const prUrl = z.string().max(300).describe('GitHub PR URL in a repository linked to a project you work on');
+tool('worktree_push', 'Push the topic branch checked out in one of your managed worktrees to GitHub, under the same name, through the company forge account; you need no GitHub credentials. Needs a forge account a human manager opted into read and write. Never pushes a base branch, a detached HEAD or another worker\'s branch. A plain push must fast-forward the branch on GitHub. Returns an operation number for forge_op_status.', {
+  name: z.string().max(64).describe('Your managed worktree folder name'),
+  force_with_lease: z.boolean().optional().describe('Replace the GitHub branch (e.g. after a rebase), only if it still matches what Serve last fetched'),
+}, (c, a) => queueWorktreePush(c.h, c.staffId, c.sessionId, a), true);
+tool('pr_create', 'Open a GitHub pull request for the branch you last pushed from a managed worktree, against the project\'s base branch. A draft by default. Linked to the worktree\'s ticket, or to the ticket you name. Returns an operation number for forge_op_status, which then gives the PR URL.', {
+  name: z.string().max(64).describe('The managed worktree you pushed with worktree_push'),
+  title: z.string().max(256), body: z.string().max(60000).optional(),
+  draft: z.boolean().optional().describe('Default true'),
+  ticket: id('An open ticket assigned to you to link the PR to. Default: the worktree\'s ticket').optional(),
+}, (c, a) => queuePrCreate(c.h, c.staffId, c.sessionId, { ...a, ticket: a.ticket === undefined ? undefined : parseId(a.ticket) }), true);
+tool('pr_update', 'Change a GitHub pull request\'s title, body or draft state through the company forge account. You may return a PR to draft at any time to amend it, and mark it ready yourself (for example a trivial text change); when the project\'s CI gate is on, ready needs every required check passing on the exact current head. Signed-off PRs are marked ready automatically. Author, linked ticket assignee or owner, or a manager. Returns an operation number for forge_op_status.', {
+  pr: prUrl, title: z.string().max(256).optional(), body: z.string().max(60000).optional(),
+  draft: z.boolean().optional().describe('true: return to draft; false: mark ready for review'),
+}, (c, a) => queuePrUpdate(c.h, c.staffId, c.sessionId, a), true);
+tool('pr_comment', 'Post on a GitHub pull request through the company forge account: a conversation comment (body only), an inline comment on a file line of the PR\'s current head (path and line; start_line for a range), or a reply to an inline comment (in_reply_to, a comment_id from pr_comments). Your own posts never notify you. Returns an operation number for forge_op_status.', {
+  pr: prUrl, body: z.string().max(60000),
+  path: z.string().max(1024).optional().describe('File path relative to the repository root, for an inline comment'),
+  line: z.number().int().positive().optional().describe('Line in the file on the PR head (side RIGHT) or base (side LEFT)'),
+  start_line: z.number().int().positive().optional().describe('First line of a multi-line inline comment'),
+  side: z.enum(['LEFT', 'RIGHT']).optional().describe('RIGHT (default): the new version; LEFT: the old one'),
+  in_reply_to: z.number().int().positive().optional().describe('Inline comment_id to reply to'),
+}, (c, a) => queuePrComment(c.h, c.staffId, c.sessionId, a), true);
+tool('pr_thread_resolve', 'Resolve, or with resolved=false reopen, a review thread on a GitHub pull request through the company forge account. Use the thread node_id that pr_comments lists. Returns an operation number for forge_op_status.', {
+  pr: prUrl, thread: z.string().max(200).describe('Review thread node_id from pr_comments'),
+  resolved: z.boolean().optional().describe('Default true; false reopens the thread'),
+}, (c, a) => queueThreadResolve(c.h, c.staffId, c.sessionId, a), true);
+tool('forge_op_status', 'Read the result of worktree_push, pr_create, pr_update, pr_comment or pr_thread_resolve. Pending operations usually finish within seconds.', {
+  operation: z.number().int().positive(),
+}, (c, a) => forgeOpStatus(c.h, a.operation, c.staffId), true);
 const forgeRepositoryList = z.array(z.object({
   name: z.string().describe('owner/repo'), id: z.string().describe("GitHub's numeric repository ID"), base: z.string().describe('Default base branch'),
 })).min(1).max(100);
