@@ -80,7 +80,7 @@ class FakeGithub {
 }
 
 const github = new FakeGithub();
-const h = new Harness(undefined, true);
+const h = new Harness();
 try {
   seedModelCatalog(h, 'claude', 'claude-opus-5-5');
   h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });

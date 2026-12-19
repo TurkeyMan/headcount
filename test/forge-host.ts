@@ -59,9 +59,9 @@ const pullBody = (n: number, merged = false): PullReply => ({ status: 200, etag:
 } });
 
 const staged = new Harness();
-const active = new Harness(new DB(new CompanyContext(otherHome)), true);
+const active = new Harness(new DB(new CompanyContext(otherHome)));
 try {
-  // Staged rows on a normal (unactivated) instance change nothing about sign-off.
+  // A previously saved project setting and staged connection leave sign-off ungated.
   const s = seed(staged);
   assert.throws(() => s.call(s.author, 'forge_connection_set', connectionArgs), /Only a manager/);
   assert.throws(() => s.call(s.author, 'forge_ci_policy_set', { project: 'gated', gate: true }), /Only a manager/);
@@ -70,11 +70,12 @@ try {
   assert.throws(() => s.call(s.owner, 'forge_connection_set', { ...connectionArgs, repositories: [{ name: 'a/b', id: 'x', base: 'main' }] }), /numeric/);
   s.call(s.owner, 'forge_connection_set', connectionArgs);
   s.call(s.owner, 'forge_ci_policy_set', { repository: 'example/project', checks: [{ name: 'Tests', publisher: 'actions' }] });
-  s.call(s.owner, 'forge_ci_policy_set', { project: 'gated', gate: true });
+  staged.db.run("INSERT INTO forge_ci_projects (project_id) SELECT id FROM projects WHERE slug='gated'");
   const view = JSON.parse(s.call(s.author, 'forge_connection_get'));
   assert.equal(JSON.stringify(view).includes('broker:example'), false, 'reads never show the credential reference');
   assert.equal(view.connection.state, 'staged');
-  assert.equal(view.ci_gate.active, false);
+  assert.deepEqual(view.ci_gate.projects, []);
+  assert.deepEqual(view.ci_gate.awaiting_confirmation, ['P:gated']);
   assert.deepEqual(view.repositories[0].required_checks, [{ name: 'Tests', publisher: 'actions' }]);
   const inert = s.ticket(1);
   assert.equal(staged.ticket(inert).status, 'signed_off', 'staged policy does not gate normal sign-off');
@@ -275,7 +276,8 @@ try {
   const legacyContext = new CompanyContext(legacyHome);
   const legacy = new Harness(new DB(legacyContext));
   const l = seed(legacy);
-  legacy.db.raw.exec(`CREATE TABLE forge_connections (id,provider,authority,installation_id,credential_ref,generation,state,detail,paused_until,updated_by,updated_at);
+  legacy.db.raw.exec(`ALTER TABLE forge_ci_projects DROP COLUMN enforced;
+    CREATE TABLE forge_connections (id,provider,authority,installation_id,credential_ref,generation,state,detail,paused_until,updated_by,updated_at);
     CREATE TABLE forge_repositories (repo_id,name,base);
     CREATE TABLE forge_ci_requirements (repo_id,name,publisher);
     INSERT INTO forge_connections VALUES (1,'github','https://api.github.com','77','broker:legacy',9,'ok',NULL,NULL,NULL,'2026-01-01');
@@ -284,13 +286,14 @@ try {
     INSERT INTO forge_ci_projects SELECT id FROM projects WHERE slug='gated';`);
   legacy.db.raw.close();
   for (let restart = 0; restart < 2; restart++) {
-    const migrated = new Harness(new DB(legacyContext), true);
+    const migrated = new Harness(new DB(legacyContext));
     try {
       const result = JSON.parse(callTool({ h: migrated, staffId: l.owner }, 'forge_connection_get', {}));
       assert.equal(result.accounts[0].generation, 10, 'migration runs once across restart');
       assert.equal(result.accounts[0].state, 'staged');
       assert.deepEqual(result.accounts[0].repositories[0].required_checks, [{ name: 'Legacy CI', publisher: 'actions' }]);
-      assert.deepEqual(result.ci_gate.projects, ['P:gated']);
+      assert.deepEqual(result.ci_gate.projects, []);
+      assert.deepEqual(result.ci_gate.awaiting_confirmation, ['P:gated']);
       assert.equal(migrated.db.get('SELECT 1 FROM forge_project_repositories'), undefined, 'migration never guesses project ownership');
     } finally { migrated.db.raw.close(); }
   }

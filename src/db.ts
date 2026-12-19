@@ -354,7 +354,8 @@ CREATE TABLE IF NOT EXISTS forge_repository_clones (
   error TEXT, updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS forge_ci_projects (
-  project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+  project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  enforced INTEGER NOT NULL DEFAULT 0 CHECK (enforced IN (0,1))
 );
 -- Linked PRs the feedback observer reads. Cursors hold conditional-read validators for the account, generation and
 -- binding revision that made them; a change of any of those discards them. baselined_at: existing items recorded silently.
@@ -561,6 +562,8 @@ export class DB {
         this.ensureColumn('forge_accounts', 'github_login', 'TEXT');
         this.ensureColumn('forge_accounts', 'label', 'TEXT');
         this.ensureColumn('forge_project_repositories', 'access', "TEXT NOT NULL DEFAULT 'read_write' CHECK (access IN ('read_write','read_only'))");
+        // Saved opt-ins made before Serve enforced the gate need fresh manager confirmation.
+        this.ensureColumn('forge_ci_projects', 'enforced', 'INTEGER NOT NULL DEFAULT 0 CHECK (enforced IN (0,1))');
         this.ensureColumn('context', 'summary', "TEXT NOT NULL DEFAULT ''");
         if (this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='forge_connections'")) {
           // The singleton recorded company approvals, but had no evidence of project ownership.

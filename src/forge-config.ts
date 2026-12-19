@@ -227,7 +227,8 @@ export function setForgeCiPolicy(h: Harness, by: number, input: {
     }
     if (input.project !== undefined) {
       const project = projectId(h, input.project);
-      if (input.gate) h.db.run('INSERT OR IGNORE INTO forge_ci_projects VALUES (?)', project);
+      if (input.gate) h.db.run(`INSERT INTO forge_ci_projects (project_id,enforced) VALUES (?,1)
+        ON CONFLICT(project_id) DO UPDATE SET enforced=1`, project);
       else if (h.db.run('DELETE FROM forge_ci_projects WHERE project_id=?', project).changes) released = h.releaseCiCandidates(project);
     }
     return { ...forgeConnectionView(h, id), ...(released.length ? { released: released.map(ticket => 'T-' + ticket) } : {}) };
@@ -288,10 +289,11 @@ export function forgeConnectionView(h: Harness, id = 1) {
       required_checks: requirements(h, row.id, repo.repo_id), projects: projectLinks(h, row.id, repo.repo_id) })),
   }));
   const selected = accounts.find(row => row.id === id);
-  const gated = h.db.all<{ slug: string }>('SELECT p.slug FROM forge_ci_projects g JOIN projects p ON p.id=g.project_id ORDER BY p.slug')
-    .map(project => 'P:' + project.slug);
+  const gated = h.db.all<{ slug: string; enforced: number }>(
+    'SELECT p.slug,g.enforced FROM forge_ci_projects g JOIN projects p ON p.id=g.project_id ORDER BY p.slug');
   return { accounts, connection: selected ?? { state: 'disconnected' as const }, repositories: selected?.repositories ?? [],
-    ci_gate: { projects: gated, active: h.ciActivated } };
+    ci_gate: { active: true, projects: gated.filter(project => project.enforced).map(project => 'P:' + project.slug),
+      awaiting_confirmation: gated.filter(project => !project.enforced).map(project => 'P:' + project.slug) } };
 }
 
 export function forgeProjectConnections(h: Harness, project: number | null): ForgeConnection[] {
