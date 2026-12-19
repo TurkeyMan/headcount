@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CompanyContext } from '../src/company.ts';
 import { DB } from '../src/db.ts';
@@ -14,10 +14,7 @@ import { fixtureSession, seedFixtureLogin } from './fixtures/auth-client.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'headcount-web-static-'));
 const repo = join(import.meta.dirname, '..');
-const src = join(repo, 'src');
-const cli = join(src, 'cli.ts');
-// Keep backend-only source beneath the checkout so Node can find its installed dependencies.
-const apiOnly = mkdtempSync(join(repo, '.web-static-'));
+const cli = join(repo, 'src', 'cli.ts');
 const home = join(root, 'company');
 const id = 'static-fixture';
 const env = {
@@ -131,8 +128,7 @@ try {
   assert.equal(invalid.status, 1, invalid.stderr);
   assert.match(invalid.stderr, /Web directory must contain a readable index\.html/);
 
-  cpSync(src, apiOnly, { recursive: true, filter: path => basename(path) !== 'web' });
-  await withServe(join(apiOnly, 'cli.ts'), undefined, [], async url => {
+  await withServe(cli, undefined, [], async url => {
     const ready = await fetch(url);
     assert.equal(ready.status, 200);
     assert.equal((await ready.json()).web_ui, false);
@@ -146,6 +142,5 @@ try {
   });
   console.log('PASS Serve web directory flag, environment, file containment, and API-only startup');
 } finally {
-  rmSync(apiOnly, { recursive: true, force: true, maxRetries: 3 });
   rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 }

@@ -39,7 +39,7 @@ node --disable-warning=ExperimentalWarning tools/migrate-serve-home.ts @move
 ```
 
 Omit `--preflight` for a Serve without configured landings. `--web-dir` is optional and overrides
-`HARNESS_WEB_DIR`. Omit both to use the checkout's default web configuration. Use `--no-launch`
+`HARNESS_WEB_DIR`. Omit both to run Serve without a web client (API only). Use `--no-launch`
 to publish the layout for inspection without starting Serve. Dry run checks paths, collisions,
 PID markers, the listener port, registry shape, file types, links and the supplied preload.
 SQLite locks, journals, registration and integrity are checked on apply because opening a WAL
@@ -70,7 +70,7 @@ record separately, run `src/cli.ts company-check` with `HARNESS_HOME` set to the
 directory and `HARNESS_COMPANY` set to its unchanged ID.
 
 Update the persistent launcher with the printed `--import` and hash pair, `HARNESS_SERVE_HOME`,
-optional `HARNESS_WEB_DIR`, and new log paths. Remove the legacy `HARNESS_HOME` and
+`HARNESS_WEB_DIR` (needed for the browser UI), and new log paths. Remove the legacy `HARNESS_HOME` and
 `HARNESS_COMPANY` selections and point any `--companies` override at the updated registry.
 The migration does not edit the operator's launcher or install the dependency runner.
 
