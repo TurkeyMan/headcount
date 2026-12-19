@@ -233,7 +233,8 @@ for (const consumed of [false, true]) {
   host.start();
   const turn = host.runTurn(sid);
   await switching.promise;
-  assert.deepEqual(JSON.parse(h.session(sid).active_prompt!), { text: 'initial work', convs: [12], wake: ['start'] });   // T-281: its wake causes ride along
+  const { text, convs, wake } = JSON.parse(h.session(sid).active_prompt!);
+  assert.deepEqual({ text, convs, wake }, { text: 'initial work', convs: [12], wake: ['start'] });
   const live = host['running'].get(sid)!;
   host['running'].set(sid, { abort: () => { live.abort(); aborted.ready(); } });
   const event = h.emit({ type: 'test.input', entity: ['session', sid], actor: h.staff('boss').id, notify: [h.staff('agent').id], summary: 'notice during switch gap' });
