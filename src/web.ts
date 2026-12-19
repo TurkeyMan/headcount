@@ -506,7 +506,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['GET /api/company-guidance', /^\/api\/company-guidance$/, () => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can read company startup guidance');
       const guidance = h.startupGuidance();
-      return { exists: !!guidance, company: guidance ? { name: guidance.company_name, text: guidance.company_text } : null, can_edit: true };
+      const projects = h.db.all<{ slug: string; text: string }>('SELECT slug,startup_guidance AS text FROM projects ORDER BY slug');
+      return { exists: !!guidance, company: guidance ? { name: guidance.company_name, text: guidance.company_text } : null, can_edit: true, projects };
     }],
     ['GET /api/review-criteria', /^\/api\/review-criteria$/, () => {
       if (!h.canManage(h.staff(meId))) throw new HarnessError('Only a manager can read review criteria settings');
