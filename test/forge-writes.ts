@@ -63,9 +63,14 @@ class FakeGithub {
   nextId = 500;
   /** Runs after GitHub marks a PR ready: a push racing the flip. */
   afterReady?: (pr: any) => void;
+  /** Runs as GitHub receives a merge, before it checks the pinned head: a push racing the merge. */
+  beforeMerge?: (pr: any) => void;
+  /** Makes the merge on the Git remote and returns the commit the base branch now points at. */
+  mergeCommit = (_pr: any, _method: string) => SHA('0');
+  behind = 0;
   refuse?: { status: number; message: string };
   pullBody(pr: any) {
-    return { ...pr, html_url: 'https://github.com/acme/app/pull/' + pr.number, base: { ref: pr.base, repo: { id: 101 } },
+    return { ...pr, html_url: 'https://github.com/acme/app/pull/' + pr.number, base: { ref: pr.base, repo: { id: 101, default_branch: 'master' } },
       head: { sha: pr.head, ref: pr.ref, repo: { id: 101 } } };
   }
   private json(body: unknown, status = 200) { return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }); }
@@ -84,6 +89,19 @@ class FakeGithub {
       if (method === 'PATCH') Object.assign(pr, body);
       return this.json(this.pullBody(pr));
     }
+    m = /^\/repos\/acme\/app\/pulls\/(\d+)\/merge$/.exec(p);
+    if (m && method === 'PUT') {
+      const pr = this.pulls.get(Number(m[1]));
+      this.beforeMerge?.(pr);
+      if (pr.state !== 'open' || pr.draft) return this.json({ message: 'Pull Request is not mergeable' }, 405);
+      if (body.sha !== pr.head) return this.json({ message: 'Head branch was modified. Review and try the merge again.' }, 409);
+      Object.assign(pr, { state: 'closed', merged: true });
+      return this.json({ sha: this.mergeCommit(pr, body.merge_method), merged: true, message: 'Pull Request successfully merged' });
+    }
+    m = /^\/repos\/acme\/app\/git\/refs\/heads\/(.+)$/.exec(p);
+    if (m && method === 'DELETE') return new Response(null, { status: 204 });
+    m = /^\/repos\/acme\/app\/compare\/master\.\.\.([a-f0-9]{40})$/.exec(p);
+    if (m) return this.json({ behind_by: this.behind, ahead_by: 1, files: [] });
     if (p === '/repos/acme/app/pulls' && method === 'POST') {
       if ([...this.pulls.values()].some(pr => pr.ref === body.head)) return this.json({ message: 'Validation Failed', errors: [{ message: 'A pull request already exists for acme:' + body.head + '.' }] }, 422);
       const number = this.pulls.size + 1;
@@ -139,6 +157,25 @@ class FakeGithub {
 }
 
 try {
+  // ── an existing database whose forge_write_ops predates pr_merge keeps its rows and accepts merges once reopened ──
+  {
+    const legacy = new CompanyContext(join(root, 'legacy'), 'legacy');
+    const old = new Harness(new DB(legacy), true);
+    const by = old.hire({ handle: 'owner', kind: 'human' }).id;
+    const project = old.defineProject({ by, slug: 'app', name: 'App' }).id;
+    const sql = old.db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name='forge_write_ops'")!.sql;
+    old.db.raw.exec("DROP TABLE forge_write_ops; " + sql.replace("'pr_resolve','pr_merge')", "'pr_resolve')"));
+    old.db.run("INSERT INTO forge_write_ops (op,staff_id,project_id,account_id,repo_id,created_at) VALUES ('pr_comment',?,?,1,'101',datetime('now'))", by, project);
+    assert.throws(() => old.db.run("INSERT INTO forge_write_ops (op,staff_id,project_id,account_id,repo_id,created_at) VALUES ('pr_merge',?,?,1,'101',datetime('now'))", by, project), /CHECK/);
+    old.db.raw.close();
+    const reopened = new DB(legacy);
+    assert.deepEqual(reopened.all<{ op: string }>('SELECT op FROM forge_write_ops').map(row => row.op), ['pr_comment']);
+    reopened.run("INSERT INTO forge_write_ops (op,staff_id,project_id,account_id,repo_id,created_at) VALUES ('pr_merge',?,?,1,'101',datetime('now'))", by, project);
+    assert.ok(reopened.get("SELECT 1 FROM sqlite_master WHERE type='index' AND name='forge_write_ops_pending'"));
+    reopened.raw.close();
+    ok('a database from before pr_merge keeps its forge operations and accepts merges after it reopens');
+  }
+
   // ── a GitHub stand-in for Git: a bare remote seeded with master ──
   const remote = join(root, 'remote.git'), seed = join(root, 'seed');
   git(root, 'init', '-q', '--bare', remote);
@@ -446,6 +483,115 @@ try {
   assert.equal(github.pulls.get(2).draft, true, 'a moved head is not marked ready');
   assert.match(h.db.get<{ summary: string }>("SELECT summary FROM events WHERE type='pr.ready_held' AND entity_id=?", moved)!.summary, /moved since sign-off/);
   ok('a signed-off draft is marked ready once through the forge account, and held when its head moved');
+
+  // ── pr_merge: managers only, ready PRs only, the CI gate on the exact head, and that head pinned on GitHub's merge ──
+  writer.onMerged = (accountId, repoId) => managed.advance(accountId, repoId);
+  const merged = async (queued: { operation: number; status: string }) => {
+    assert.equal(queued.status, 'pending');
+    await cycle();
+    return managerCall('forge_op_status', { operation: queued.operation });
+  };
+  assert.throws(() => me.call('pr_merge', { pr }), /Only a manager/);
+  assert.throws(() => boss.call('pr_merge', { pr }), /Only a manager/, 'a company-wide role is not a manager');
+  assert.throws(() => managerCall('pr_merge', {}), /Name the pull request/);
+  assert.throws(() => managerCall('pr_merge', { pr, head: 'abc' }), /40-character/);
+  assert.match((await merged(managerCall('pr_merge', { pr: 'https://github.com/acme/app/pull/2' }))).error, /is a draft/);
+  assert.match((await merged(managerCall('pr_merge', { pr, head: SHA('9') }))).error, /not the expected 999999999999/);
+  setForgeCiPolicy(h, owner, { project: 'app', gate: true });
+  github.checks.set(rewritten, [{ id: 3, name: 'test', status: 'completed', conclusion: 'failure' }]);
+  assert.match((await merged(managerCall('pr_merge', { pr }))).error, /every required check to pass on head \w{12} before the PR is merged: test \(failure\)/);
+  github.checks.set(rewritten, [{ id: 4, name: 'test', status: 'completed', conclusion: 'success' }]);
+  github.beforeMerge = row => { row.head = SHA('d'); };
+  assert.match((await merged(managerCall('pr_merge', { pr }))).error, /head is no longer/);
+  assert.equal(github.writes.at(-1)!.body.sha, rewritten, 'the merge names the head whose checks passed');
+  assert.equal(github.pulls.get(1).state, 'open', 'a push racing the merge is never merged');
+  github.beforeMerge = undefined;
+  github.pulls.get(1).head = rewritten;
+  access('read_only');
+  assert.throws(() => managerCall('pr_merge', { pr }), /read-only/);
+  access('read_write');
+  const demoted = managerCall('pr_merge', { pr });
+  h.db.run("UPDATE positions SET can_manage=0 WHERE slug='manager'");
+  assert.match((await merged(demoted)).error, /Only a manager/, 'authority is checked again when Serve runs the merge');
+  h.db.run("UPDATE positions SET can_manage=1 WHERE slug='manager'");
+  assert.equal(github.pulls.get(1).state, 'open');
+  ok('pr_merge refuses non-managers, drafts, red or missing CI on the head, a moved head, read-only accounts and revoked authority');
+
+  // A green, ready PR merges at exactly its head; the mirror advances at once and the ticket records who merged what.
+  github.mergeCommit = (row, method) => {
+    assert.equal(method, 'squash');
+    git(seed, 'fetch', '-q', 'origin');
+    git(seed, 'checkout', '-q', '-B', 'master', 'origin/master');
+    git(seed, 'merge', '-q', '--squash', 'origin/' + row.ref);
+    git(seed, 'commit', '-q', '-m', 'Squash ' + row.ref);
+    git(seed, 'push', '-q', 'origin', 'HEAD:master');
+    return git(seed, 'rev-parse', 'HEAD');
+  };
+  const done = await merged(managerCall('pr_merge', { ticket: 'T-' + ticket, method: 'squash', delete_branch: true }));
+  assert.equal(done.status, 'ready', done.error);
+  const tip = git(remote, 'rev-parse', 'refs/heads/master');
+  assert.equal(done.commit, tip);
+  assert.equal(done.head, rewritten);
+  assert.equal(done.branch_deleted, true);
+  assert.ok(github.writes.some(w => w.method === 'DELETE' && w.path === '/repos/acme/app/git/refs/heads/' + branch));
+  assert.notEqual(git(mirror, 'rev-parse', 'refs/remotes/origin/master'), tip);
+  await managed.tick();
+  assert.equal(git(mirror, 'rev-parse', 'refs/remotes/origin/master'), tip, 'the next worktree tick advances the mirror first');
+  const event = h.db.get<{ actor_id: number; summary: string; payload: string }>("SELECT actor_id, summary, payload FROM events WHERE type='pr.merged' AND entity_id=?", ticket)!;
+  assert.equal(event.actor_id, robot);
+  assert.match(event.summary, /@robot merged .*pull\/1 at head \w{12} \(squash\).*every required check green/);
+  assert.equal(JSON.parse(event.payload).commit, tip);
+  assert.match((await merged(managerCall('pr_merge', { pr }))).error, /already merged/);
+  ok('a manager merges a green ready PR at its pinned head, deletes its branch, advances the mirror and records the merge');
+
+  // The branch of a PR from a base branch is never deleted.
+  setForgeCiPolicy(h, owner, { project: 'app', gate: false });
+  github.mergeCommit = () => SHA('8');
+  github.pulls.set(3, { number: 3, node_id: 'PR_3', state: 'open', merged: false, draft: false, title: 'From master', ref: 'master', base: 'release', head: SHA('7') });
+  const kept = await merged(managerCall('pr_merge', { pr: 'https://github.com/acme/app/pull/3', delete_branch: true }));
+  assert.equal(kept.branch_deleted, false, kept.error);
+  assert.match(kept.branch_note, /never deletes a base branch/);
+  assert.ok(!github.writes.some(w => w.method === 'DELETE' && w.path.endsWith('/heads/master')));
+  ok('pr_merge never deletes a base branch');
+
+  // ── PR lifecycle reads and draft changes through the account the ticket's project links ──
+  const { forgePrApi, ForgeUnavailable, PrLifecycle } = await import('../src/pr-lifecycle.ts');
+  const prApi = forgePrApi(h, forge), signal = new AbortController().signal, second = 'https://github.com/acme/app/pull/2';
+  access('read_only');
+  assert.deepEqual(await prApi.view(second, moved, signal), { state: 'OPEN', isDraft: true, head: SHA('f') });
+  github.behind = 7;
+  assert.deepEqual(await prApi.behind(second, moved, signal), { open: true, head: SHA('f'), branch: 'master', behind: 7 });
+  const flipsBefore = github.writes.length;
+  await assert.rejects(prApi.setDraft(second, moved, false, signal), (error: Error) => error instanceof ForgeUnavailable && /links acme\/app through a read-only forge account/.test(error.message));
+  assert.equal(github.writes.length, flipsBefore, 'a read-only account never changes the PR');
+  await assert.rejects(prApi.view('https://github.com/acme/elsewhere/pull/1', moved, signal), /does not link acme\/elsewhere/);
+  access('read_write');
+  await prApi.setDraft(second, moved, false, signal);
+  assert.equal(github.pulls.get(2).draft, false);
+  await prApi.setDraft(second, moved, true, signal);
+  assert.equal(github.pulls.get(2).draft, true);
+
+  // Another project links the same repository through its own read-only account: its tickets never borrow the writer.
+  const otherRef = 'github-pat:' + randomUUID();
+  store.write(h.context.id, otherRef, TOKEN);
+  const readOnly = setVerifiedGithubToken(h, owner, { installation_id: randomUUID(), credential_ref: otherRef,
+    repositories: [{ name: 'acme/app', id: '101', base: 'master' }] }, { id: '6', login: 'reader', label: null }).accounts
+    .find(row => row.id !== account.id && row.id !== appAccount)!;
+  assert.equal(readOnly.access, 'read_only');
+  setProjectForgeRepository(h, owner, { project: 'web', account_id: readOnly.id, repository_id: '101', base: 'master' });
+  const webTicket = h.createTicket({ by: owner, owner: 'owner', title: 'Web side', project: 'web', assignee: 'webby' });
+  assert.equal((await prApi.view(second, webTicket, signal)).head, SHA('f'), 'reads go through the web project\'s own account');
+  const beforeWeb = github.writes.length;
+  await assert.rejects(prApi.setDraft(second, webTicket, false, signal), /read-only forge account/);
+  assert.equal(github.writes.length, beforeWeb, 'the app project\'s write-enabled account is never used for a web ticket');
+  const unlinked = h.createTicket({ by: owner, owner: 'owner', title: 'No project' });
+  await assert.rejects(prApi.view(second, unlinked, signal), ForgeUnavailable);
+
+  h.db.run("UPDATE tickets SET status='in_progress', result=? WHERE id=?", 'PR ' + second, moved);
+  await new PrLifecycle(h, prApi, { log: () => {}, behindEveryMs: 0 }).tick();
+  const nudge = h.db.get<{ summary: string }>("SELECT summary FROM events WHERE type='pr.behind' AND entity_id=?", moved);
+  assert.match(nudge!.summary, /pull\/2 is 7 commits behind master \(limit 5\)/);
+  ok('the PR lifecycle uses only the account the ticket\'s project links, and changes draft state only if that account may write');
   console.log(`forge writes: ${count} checks passed`);
 } finally {
   h.db.raw.close();

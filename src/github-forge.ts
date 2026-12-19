@@ -131,7 +131,7 @@ type Config = z.infer<typeof configSchema>;
 /** One repository resolved for a write: its current API path and the write-enabled account's token. */
 export type WriteRepo = { path: string; name: string; token: string; signal: AbortSignal; repoId: string };
 export type PullView = { number: number; node_id: string; url: string; state: 'open' | 'closed'; merged: boolean; draft: boolean;
-  head: string; head_ref: string; head_repo: string; base: string; title: string };
+  head: string; head_ref: string; head_repo: string; base: string; title: string; default_branch?: string };
 type Attempt = { state: string; browser: ForgeBrowser; verifier: string; installationId?: string; expires: number;
   result: ForgeConnectStatus; repositories?: RepositoryInput[] };
 type Binding = { installationId: string; repositories: RepositoryInput[] };
@@ -470,7 +470,11 @@ export class GithubForge implements ForgeService {
    * `write` is set. Token accounts use their stored token; App accounts mint a repository-scoped installation token with
    * Contents: Read and never write. A write needs an account a human manager opted into read_write. Never passed to workers.
    */
-  async gitToken(h: Harness, accountId: number, repoId: string, write = false): Promise<string> {
+  gitToken(h: Harness, accountId: number, repoId: string, write = false): Promise<string> {
+    return this.accountToken(h, accountId, repoId, write, { contents: 'read', metadata: 'read' });
+  }
+
+  private async accountToken(h: Harness, accountId: number, repoId: string, write: boolean, appPermissions: Record<string, 'read'>): Promise<string> {
     const row = h.db.get<{ provider: string; credential_ref: string | null; owner_id: string | null; state: string; installation_id: string; access: string }>(
       'SELECT provider,credential_ref,owner_id,state,installation_id,access FROM forge_accounts WHERE id=?', accountId);
     if (!row?.credential_ref || !row.owner_id || row.state === 'disconnected')
@@ -486,16 +490,31 @@ export class GithubForge implements ForgeService {
     }
     if (h !== this.h) throw new HarnessError("GitHub App repository reads go through each company's own forge.");
     this.binding(row.credential_ref);
-    try { return await this.installationToken(row.installation_id, repoId, AbortSignal.timeout(7500), { contents: 'read', metadata: 'read' }); }
-    catch { throw new HarnessError('GitHub did not issue a repository read token. The GitHub App needs Contents: Read on this repository.'); }
+    try { return await this.installationToken(row.installation_id, repoId, AbortSignal.timeout(7500), appPermissions); }
+    catch {
+      throw new HarnessError('GitHub did not issue a repository read token. The GitHub App needs ' +
+        (appPermissions.pull_requests ? 'Contents and Pull requests: Read' : 'Contents: Read') + ' on this repository.');
+    }
   }
 
   // ───────────── writes through a read_write token account ─────────────
 
   /** The repository's current path and the account's token, for one write operation. */
-  async writable(h: Harness, accountId: number, repoId: string): Promise<WriteRepo> {
-    const token = await this.gitToken(h, accountId, repoId, true);
-    const signal = AbortSignal.timeout(30_000);
+  async writable(h: Harness, accountId: number, repoId: string, stop?: AbortSignal): Promise<WriteRepo> {
+    return this.resolved(await this.gitToken(h, accountId, repoId, true), repoId, stop);
+  }
+
+  /**
+   * The repository's current path and a token for REST reads of its pull requests and commits, through any connected
+   * account: a token account's stored token, or an App installation token scoped to this repository with read access only.
+   */
+  async readable(h: Harness, accountId: number, repoId: string, stop?: AbortSignal): Promise<WriteRepo> {
+    const token = await this.accountToken(h, accountId, repoId, false, { contents: 'read', metadata: 'read', pull_requests: 'read' });
+    return this.resolved(token, repoId, stop);
+  }
+
+  private async resolved(token: string, repoId: string, stop?: AbortSignal): Promise<WriteRepo> {
+    const signal = stop ? AbortSignal.any([stop, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000);
     const repo = await this.body('/repositories/' + repoId, token, { signal });
     if (idOf(repo.id) !== repoId || /\/\.{1,2}$/.test(repo.full_name)) throw new HarnessError('GitHub returned a different repository.');
     const name = checked(repo.full_name, REPO);
@@ -544,7 +563,8 @@ export class GithubForge implements ForgeService {
     return { number: Number(checked(idOf(raw.number), ID)), node_id: checked(raw.node_id, NODE), url: githubLink(raw.html_url),
       state: raw.state === 'open' ? 'open' : 'closed', merged: raw.merged === true, draft: raw.draft === true,
       head: checked(raw.head?.sha, SHA), head_ref: checked(raw.head?.ref, REF), head_repo: idOf(raw.head?.repo?.id),
-      base: checked(raw.base?.ref, REF), title: typeof raw.title === 'string' ? raw.title : '' };
+      base: checked(raw.base?.ref, REF), title: typeof raw.title === 'string' ? raw.title : '',
+      ...(typeof raw.base?.repo?.default_branch === 'string' ? { default_branch: checked(raw.base.repo.default_branch, REF) } : {}) };
   }
 
   async pull(repo: WriteRepo, number: number): Promise<PullView> {
@@ -571,6 +591,42 @@ export class GithubForge implements ForgeService {
     const result = data?.[field]?.pullRequest;
     if (result?.id !== nodeId || typeof result.isDraft !== 'boolean') throw new HarnessError('GitHub returned an unreadable answer.');
     return result.isDraft;
+  }
+
+  /**
+   * Merge a pull request only if its head is still exactly `sha`: GitHub refuses with 409 when the head moved, so a push
+   * racing the merge can never land unchecked. Returns the commit the base branch now points at.
+   */
+  async merge(repo: WriteRepo, number: number, input: { sha: string; method: 'merge' | 'squash' | 'rebase' }): Promise<string> {
+    const n = checked(String(number), ID);
+    const response = await this.api(`${repo.path}/pulls/${n}/merge`, repo.token, { method: 'PUT', signal: repo.signal,
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sha: checked(input.sha, SHA), merge_method: input.method }) });
+    if (response.status === 409) {
+      await response.body?.cancel();
+      throw new HarnessError(`GitHub did not merge: the head is no longer ${input.sha.slice(0, 12)}. Check the new head and merge again.`);
+    }
+    if (!response.ok) throw await this.refusal(response);
+    const body = await responseJson(response, 64 * 1024);
+    if (body?.merged !== true) throw new HarnessError('GitHub did not report the pull request as merged.');
+    return checked(body.sha, SHA);
+  }
+
+  /** Delete a branch of this repository. A branch that is already gone counts as deleted. */
+  async deleteBranch(repo: WriteRepo, branch: string) {
+    const ref = checked(branch, REF).split('/').map(encodeURIComponent).join('/');
+    const response = await this.api(`${repo.path}/git/refs/heads/${ref}`, repo.token, { method: 'DELETE', signal: repo.signal });
+    if (response.ok) { await response.body?.cancel(); return; }
+    const refusal = await this.refusal(response);
+    if (response.status === 422 && /Reference does not exist/i.test(refusal.message)) return;
+    throw refusal;
+  }
+
+  /** How many commits `head` lacks from `base`, by GitHub's comparison. */
+  async behindBy(repo: WriteRepo, base: string, head: string): Promise<number> {
+    const body = await this.body(`${repo.path}/compare/${encodeURIComponent(checked(base, REF))}...${checked(head, SHA)}?per_page=1`, repo.token,
+      { signal: repo.signal });
+    if (!Number.isSafeInteger(body?.behind_by) || body.behind_by < 0) throw new Error('GitHub returned no behind_by count');
+    return body.behind_by as number;
   }
 
   /** A conversation comment, an inline comment on a file line of the given commit, or a reply to an inline comment. */

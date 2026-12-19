@@ -1,6 +1,6 @@
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 // T-247: PASS marks the reviewed PR ready, a new round returns it to draft, and an open PR too far behind master nudges its
-// author once per crossing. The host's gh is faked: no network, no model calls.
+// author once per crossing. The forge account's GitHub calls are faked: no network, no model calls.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,8 @@ const dir = mkdtempSync(join(tmpdir(), 'harness-pr-lifecycle-'));
 process.env.HARNESS_HOME = dir;
 const { Harness } = await import('../src/harness.ts');
 const { callTool } = await import('../src/tools.ts');
-const { PrLifecycle, PR_ACTION_ATTEMPTS } = await import('../src/pr-lifecycle.ts');
+const { ForgeUnavailable, PrLifecycle, PR_ACTION_ATTEMPTS } = await import('../src/pr-lifecycle.ts');
+type PrApi = import('../src/pr-lifecycle.ts').PrApi;
 const h = new Harness();
 seedModelCatalog(h, 'claude', 'claude-opus-5-5');
 h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
@@ -24,10 +25,11 @@ const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40);
 
 // The fake GitHub: one PR's state, and the behind_by count the compare API reports.
 const pr = { state: 'OPEN', isDraft: true, head: A, behind: 0 };
-const ghCalls: string[][] = [];
-let ghFails = 0, failUndo = false;
+const githubCalls: string[][] = [];
+let githubFails = 0, failUndo = false, noWriter = false;
+type Call = (args: string[], signal?: AbortSignal) => Promise<unknown>;
 h.prHeadReader = () => ({ head: pr.head, state: pr.state as 'OPEN' });
-// hold(): the next matching gh call waits (as a slow network call would) until released or aborted, so races are deterministic.
+// hold(): the next matching GitHub call waits (as a slow network call would) until released or aborted, so races are deterministic.
 let gate: { when: (a: string[]) => boolean; reached: () => void; release: Promise<void> } | undefined;
 const hold = (when: (a: string[]) => boolean) => {
   let reached!: () => void, release!: () => void;
@@ -35,25 +37,32 @@ const hold = (when: (a: string[]) => boolean) => {
   gate = { when, reached, release: new Promise<void>(r => { release = r; }) };
   return { atGate, release };
 };
-const gh = async (args: string[], signal?: AbortSignal) => {
-  ghCalls.push(args);
+const github: Call = async (args, signal) => {
+  githubCalls.push(args);
   if (gate?.when(args)) {
     const g = gate; gate = undefined; g.reached();
     await Promise.race([g.release, new Promise<void>((_, reject) => signal?.addEventListener('abort', () => reject(new Error('aborted'))))]);
   }
   if (signal?.aborted) throw new Error('aborted');
-  if (ghFails > 0) { ghFails--; throw new Error('HTTP 401: Bad credentials'); }
-  if (failUndo && args.includes('--undo')) throw new Error('HTTP 502');
-  if (args[0] === 'pr' && args[1] === 'view') return JSON.stringify({ state: pr.state, isDraft: pr.isDraft, headRefOid: pr.head });
-  if (args[0] === 'pr' && args[1] === 'ready') { pr.isDraft = args.includes('--undo'); return ''; }
-  if (args[0] === 'api' && args[1] === 'repos/acme/widgets/pulls/7') return JSON.stringify({ state: pr.state.toLowerCase(), sha: pr.head, branch: 'master' });
-  if (args[0] === 'api' && args[1] === `repos/acme/widgets/compare/master...${pr.head}`) return `${pr.behind}\n`;
-  throw new Error(`unexpected gh ${args.join(' ')}`);
+  if (githubFails > 0) { githubFails--; throw new Error('HTTP 401: Bad credentials'); }
+  if (failUndo && args[0] === 'draft') throw new Error('HTTP 502');
+  if (noWriter && args[0] === 'ready') throw new ForgeUnavailable('no read-and-write forge account links acme/widgets');
+  assert.equal(args[1], PR);
+  if (args[0] === 'view') return { state: pr.state, isDraft: pr.isDraft, head: pr.head };
+  if (args[0] === 'ready' || args[0] === 'draft') { pr.isDraft = args[0] === 'draft'; return; }
+  if (args[0] === 'behind') return pr.state === 'OPEN' ? { open: true, head: pr.head, branch: 'master', behind: pr.behind } : { open: false };
+  throw new Error(`unexpected call ${args.join(' ')}`);
 };
+/** The lifecycle's PrApi over a call recorder: view, ready, draft and behind, each with the PR URL. */
+const api = (call: Call): PrApi => ({
+  view: (url, _ticket, signal) => call(['view', url], signal) as ReturnType<PrApi['view']>,
+  setDraft: async (url, _ticket, draft, signal) => { await call([draft ? 'draft' : 'ready', url], signal); },
+  behind: (url, _ticket, signal) => call(['behind', url], signal) as ReturnType<PrApi['behind']>,
+});
 // Ahead of real time: actions are queued with the real clock and must be due.
 let clock = Date.now() + 3_600_000;
-const lifecycle = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1000 });
-const mutations = () => ghCalls.filter(a => a[1] === 'ready').map(a => a.join(' '));
+const lifecycle = new PrLifecycle(h, api(github), { now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1000 });
+const mutations = () => githubCalls.filter(a => a[0] === 'ready' || a[0] === 'draft').map(a => a.join(' '));
 const log = (t: number) => call(boss, 'ticket_get', { ticket: `T-${t}`, log: 30 });
 const noticesOf = (type: string) => h.db.all<{ staff_id: number; urgent: number }>(
   `SELECT n.staff_id, n.urgent FROM notices n JOIN events e ON e.id=n.event_id WHERE e.type=?`, type);
@@ -75,7 +84,7 @@ try {
   call(reviewer, 'review_submit', { ticket: ref, round: 1, source_id: r1.source_id, verdict: 'pass', summary: 'fine', findings: [], report: 'ok' });
   assert.equal(h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM pr_actions WHERE action='ready' AND state='pending'`)!.n, 1);
   await lifecycle.tick();
-  assert.deepEqual(mutations(), [`pr ready ${PR}`]); assert.equal(pr.isDraft, false);
+  assert.deepEqual(mutations(), [`ready ${PR}`]); assert.equal(pr.isDraft, false);
   assert.match(log(t), /Host marked .*pull\/7 ready for merge: round 1 PASS covers head aaaaaaaaaaaa/);
   assert.deepEqual(noticesOf('pr.ready'), []);
   ok('PASS on a pinned round: the host marks the PR ready, as a quiet ticket event');
@@ -84,7 +93,7 @@ try {
   pr.head = B;
   call(coder, 'review_request', { ticket: ref, packet: { prs: [PR] }, note: 'resolved a conflict' });
   await lifecycle.tick();
-  assert.deepEqual(mutations().slice(-1), [`pr ready ${PR} --undo`]); assert.equal(pr.isDraft, true);
+  assert.deepEqual(mutations().slice(-1), [`draft ${PR}`]); assert.equal(pr.isDraft, true);
   assert.match(log(t), /Host returned .*pull\/7 to draft for review round 2/);
   ok('a new non-trivial round returns a ready PR to draft');
 
@@ -102,23 +111,23 @@ try {
   // The author records the trivial rebase: the PASS covers the new head, and the host marks it ready.
   call(coder, 'review_rebase', { ticket: ref, note: 'clean rebase' });
   await lifecycle.tick();
-  assert.deepEqual(mutations().slice(-1), [`pr ready ${PR}`]); assert.equal(pr.isDraft, false);
+  assert.deepEqual(mutations().slice(-1), [`ready ${PR}`]); assert.equal(pr.isDraft, false);
   assert.match(log(t), /round 2 PASS covers head cccccccccccc/);
   ok('review_rebase after a trivial rebase lets the host mark the new head ready');
 
-  // gh failures: retried, then shown on the ticket; the verdict is never blocked or changed.
+  // GitHub failures: retried, then shown on the ticket; the verdict is never blocked or changed.
   call(coder, 'review_request', { ticket: ref, packet: { prs: [PR] }, note: 'one more change' });
   await lifecycle.tick();   // back to draft
   const r3 = h.getReview(t);
   call(reviewer, 'review_submit', { ticket: ref, round: 3, source_id: r3.source_id, verdict: 'pass', summary: 'fine', findings: [], report: 'ok' });
-  ghFails = 99;
+  githubFails = 99;
   for (let i = 0; i < PR_ACTION_ATTEMPTS; i++) { await lifecycle.tick(); clock += 60_000; }
-  ghFails = 0;
+  githubFails = 0;
   const failed = h.db.get<{ state: string; attempts: number }>(`SELECT state,attempts FROM pr_actions ORDER BY id DESC LIMIT 1`)!;
   assert.deepEqual({ ...failed }, { state: 'failed', attempts: PR_ACTION_ATTEMPTS });
   assert.match(log(t), /Host could not mark .*pull\/7 ready .*Bad credentials\. The review verdict stands/);
   assert.equal(h.getReview(t).result!.verdict, 'pass'); assert.equal(pr.isDraft, true);
-  ok('gh failure is retried, then shown on the ticket; the verdict stands');
+  ok('a GitHub failure is retried, then shown on the ticket; the verdict stands');
 
   // A newer action replaces a pending one on the same PR.
   pr.isDraft = false;
@@ -142,7 +151,7 @@ try {
   ok('a merged or closed PR is skipped');
 
   // ── Races (review round 1, P1): the review moves on, or the head moves, while GitHub is being read or changed. ──
-  const race = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1000 });
+  const race = new PrLifecycle(h, api(github), { now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1000 });
   const passRound = (t: number) => {
     const r = h.getReview(t);
     call(h.staff(r.reviewer.slice(1)).id, 'review_submit', { ticket: `T-${t}`, round: r.round, source_id: r.source_id, verdict: 'pass', summary: 'fine', findings: [], report: 'ok' });
@@ -156,7 +165,7 @@ try {
   passRound(rt);
 
   // (a) A new round arrives while the ready action is reading the PR: it must not mark ready.
-  let held = hold(a => a[1] === 'view');
+  let held = hold(a => a[0] === 'view');
   let pass = race.tick();
   await held.atGate;
   call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'more work' });
@@ -166,22 +175,22 @@ try {
   assert.deepEqual({ ...lastRow() }, { action: 'ready', state: 'skipped', detail: 'Replaced by a later review action.', attempts: 0 });
   ok('a new round during the ready read: the PR is never marked ready');
 
-  // (b) A new round arrives while gh pr ready runs: the host reverts at once and records why.
+  // (b) A new round arrives while the ready change runs: the host reverts at once and records why.
   passRound(rt);
-  held = hold(a => a[1] === 'ready' && !a.includes('--undo'));
+  held = hold(a => a[0] === 'ready');
   pass = race.tick();
   await held.atGate;
   call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'even more work' });
   held.release(); await pass;
   assert.equal(pr.isDraft, true);
-  assert.deepEqual(mutations().slice(-2), [`pr ready ${PR}`, `pr ready ${PR} --undo`]);
+  assert.deepEqual(mutations().slice(-2), [`ready ${PR}`, `draft ${PR}`]);
   assert.match(log(rt), /Host returned .*pull\/7 to draft right after marking it ready: a later review round replaced this one/);
   assert.equal(h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM pr_actions WHERE state='pending'`)!.n, 0);
-  ok('a new round during gh pr ready: reverted to draft, recorded on the ticket');
+  ok('a new round during the ready change: reverted to draft, recorded on the ticket');
 
-  // (c) A push lands while gh pr ready runs: an unreviewed head is not left looking approved.
+  // (c) A push lands while the ready change runs: an unreviewed head is not left looking approved.
   passRound(rt);
-  held = hold(a => a[1] === 'ready' && !a.includes('--undo'));
+  held = hold(a => a[0] === 'ready');
   pass = race.tick();
   await held.atGate;
   pr.head = B;
@@ -189,12 +198,12 @@ try {
   assert.equal(pr.isDraft, true);
   assert.match(log(rt), /Host returned .*pull\/7 to draft right after marking it ready: its head moved to bbbbbbbbbbbb/);
   assert.equal(h.getReview(rt).result!.verdict, 'pass');
-  ok('the head moves during gh pr ready: reverted to draft; the PASS itself stands');
+  ok('the head moves during the ready change: reverted to draft; the PASS itself stands');
 
   // (d) If that revert fails, the ticket says loudly that the PR is not approved as it stands.
   pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'again' });
   await race.tick(); passRound(rt);
-  held = hold(a => a[1] === 'ready' && !a.includes('--undo'));
+  held = hold(a => a[0] === 'ready');
   pass = race.tick();
   await held.atGate;
   pr.head = C; failUndo = true;
@@ -203,27 +212,27 @@ try {
   for (let i = 1; i < PR_ACTION_ATTEMPTS; i++) { clock += 60_000; await race.tick(); }
   failUndo = false;
   assert.equal(pr.isDraft, false);
-  assert.match(log(rt), /Host may have marked .*pull\/7 ready .* but could not confirm or undo it: HTTP 502\. Unless its head is the reviewed one it is NOT approved as it stands; check it and run gh pr ready --undo/);
+  assert.match(log(rt), /Host may have marked .*pull\/7 ready .* but could not confirm or undo it: HTTP 502\. Unless its head is the reviewed one it is NOT approved as it stands; check it and return it to draft/);
   assert.equal(lastRow().state, 'failed');
   pr.isDraft = true;
-  ok('a revert that keeps failing is retried, then reported on the ticket with the manual command');
+  ok('a revert that keeps failing is retried, then reported on the ticket with what to do');
 
   // ── Interrupted ready (review round 2, P2): the mutation reached GitHub but what followed did not complete. ──
   let failViewOnce = false;
-  const viewFails = (a: string[]) => a[1] === 'view' && failViewOnce && (failViewOnce = false, true);
-  const flaky = new PrLifecycle(h, { gh: async (a, signal) => { if (viewFails(a)) throw new Error('HTTP 503'); return gh(a, signal); },
+  const viewFails = (a: string[]) => a[0] === 'view' && failViewOnce && (failViewOnce = false, true);
+  const flaky = new PrLifecycle(h, api(async (a, signal) => { if (viewFails(a)) throw new Error('HTTP 503'); return github(a, signal); }), {
     now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1000 });
   const ready = () => h.db.get<{ id: number; state: string; mutating_at: string | null; detail: string }>(`SELECT id,state,mutating_at,detail FROM pr_actions WHERE action='ready' ORDER BY id DESC LIMIT 1`)!;
   const armReadThenFailView = async (request = true) => {
     pr.head = A;
     if (request) call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'p2' });
     await flaky.tick(); passRound(rt);
-    held = hold(a => a[1] === 'ready' && !a.includes('--undo'));
+    held = hold(a => a[0] === 'ready');
     const p = flaky.tick();
     await held.atGate; failViewOnce = true; held.release(); await p;
     assert.equal(pr.isDraft, false); assert.equal(ready().state, 'pending'); assert.ok(ready().mutating_at);
   };
-  // (e) the check after gh pr ready fails, then the head moves: the retry reconciles and returns the PR to draft.
+  // (e) the check after the ready change fails, then the head moves: the retry reconciles and returns the PR to draft.
   await armReadThenFailView();
   pr.head = B; clock += 60_000; await flaky.tick();
   assert.equal(pr.isDraft, true); assert.match(ready().detail, /^Reverted: after an interrupted ready: its head bbbbbbbbbbbb is not the reviewed aaaaaaaaaaaa/);
@@ -243,26 +252,26 @@ try {
   assert.match(log(rt), /Host confirmed .*pull\/7 ready for merge after an interrupted check: round \d+ PASS covers head aaaaaaaaaaaa/);
   pr.isDraft = true;
   ok('ready applied, its check failed, nothing changed: the retry confirms it ready');
-  // (h) stop() lands during the check after gh pr ready, then a push and a restart: the successor returns it to draft.
+  // (h) stop() lands during the check after the ready change, then a push and a restart: the successor returns it to draft.
   pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'p2 stop' });
   await flaky.tick(); passRound(rt);
-  const stopping = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12 });
-  held = hold(a => a[1] === 'view' && !pr.isDraft);
+  const stopping = new PrLifecycle(h, api(github), { now: () => clock, log: () => {}, behindEveryMs: 1e12 });
+  held = hold(a => a[0] === 'view' && !pr.isDraft);
   const sp = stopping.tick();
   await held.atGate;
   await stopping.stop(); await sp;
   assert.equal(pr.isDraft, false); assert.equal(ready().state, 'pending'); assert.ok(ready().mutating_at);
   pr.head = C;
-  await new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12 }).tick();
+  await new PrLifecycle(h, api(github), { now: () => clock, log: () => {}, behindEveryMs: 1e12 }).tick();
   assert.equal(pr.isDraft, true); assert.match(ready().detail, /^Reverted: after an interrupted ready: its head cccccccccccc/);
-  ok('stop() during the check after gh pr ready: the next host reconciles and returns a moved head to draft');
+  ok('stop() during the check after the ready change: the next host reconciles and returns a moved head to draft');
   // (i) Review round 3: ready applied, its check failed (long backoff), then a new round is requested and PASSes before that
   // retry is due. The old uncertain ready must not act after the new one: actions on a PR run strictly in order.
-  const slowRetry = new PrLifecycle(h, { gh: async (a, signal) => { if (viewFails(a)) throw new Error('HTTP 503'); return gh(a, signal); },
+  const slowRetry = new PrLifecycle(h, api(async (a, signal) => { if (viewFails(a)) throw new Error('HTTP 503'); return github(a, signal); }), {
     now: () => clock, log: () => {}, behindEveryMs: 1e12, retryMs: 1e9 });
   pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'r3' });
   await slowRetry.tick(); passRound(rt);
-  held = hold(a => a[1] === 'ready' && !a.includes('--undo'));
+  held = hold(a => a[0] === 'ready');
   const sp2 = slowRetry.tick();
   await held.atGate; failViewOnce = true; held.release(); await sp2;
   const stale = ready();
@@ -281,7 +290,7 @@ try {
   assert.deepEqual(h.db.all<{ action: string }>(`SELECT action FROM pr_actions WHERE state='pending' AND id>?`, stale.id).map(r => r.action), ['ready']);
   clock += 2e9;
   await slowRetry.tick();
-  assert.deepEqual(mutations().slice(m3), [`pr ready ${PR} --undo`, `pr ready ${PR}`]);
+  assert.deepEqual(mutations().slice(m3), [`draft ${PR}`, `ready ${PR}`]);
   assert.equal(pr.isDraft, false);
   assert.match(h.db.get<{ detail: string }>('SELECT detail FROM pr_actions WHERE id=?', stale.id)!.detail, /^Reverted: after an interrupted ready: a later review round replaced this one/);
   assert.equal(ready().state, 'done'); assert.ok(ready().id > stale.id);
@@ -292,28 +301,37 @@ try {
   pr.isDraft = true;
   ok('an older uncertain ready runs before, never after, a newer ready on the same PR; the final state reflects the latest PASS');
 
-  // ── Shutdown (review round 1, P2): stop() kills the call in flight, starts nothing new, and loses no action. ──
+  // No read-and-write forge account links the repository: shown on the ticket at once, since a retry cannot help.
+  pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'no writer' });
+  await race.tick(); passRound(rt);
+  noWriter = true; await race.tick(); noWriter = false;
+  assert.deepEqual({ ...lastRow() }, { action: 'ready', state: 'failed', detail: 'no read-and-write forge account links acme/widgets', attempts: 1 });
+  assert.match(log(rt), /Host could not mark .*pull\/7 ready .*no read-and-write forge account links acme\/widgets\. The review verdict stands/);
+  assert.equal(pr.isDraft, true);
+  ok('without a read-and-write forge account the ready fails at once with the reason on the ticket');
+
+  // ── Shutdown (review round 1, P2): stop() aborts the call in flight, starts nothing new, and loses no action. ──
   pr.head = A; call(coder, 'review_request', { ticket: rref, packet: { prs: [PR] }, note: 'last' });
   await race.tick(); passRound(rt);
-  held = hold(a => a[1] === 'view');
+  held = hold(a => a[0] === 'view');
   pass = race.tick();
   await held.atGate;
-  const calls0 = ghCalls.length;
+  const calls0 = githubCalls.length;
   const stopped = race.stop();
   await Promise.race([stopped, new Promise((_, reject) => setTimeout(() => reject(new Error('stop did not settle')), 2000))]);
   await pass;
   await race.tick();
-  assert.equal(ghCalls.length, calls0); assert.equal(pr.isDraft, true);
+  assert.equal(githubCalls.length, calls0); assert.equal(pr.isDraft, true);
   assert.deepEqual({ ...lastRow() }, { action: 'ready', state: 'pending', detail: null, attempts: 0 });
-  const successor = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 1e12 });
+  const successor = new PrLifecycle(h, api(github), { now: () => clock, log: () => {}, behindEveryMs: 1e12 });
   await successor.tick();
   assert.equal(pr.isDraft, false); assert.equal(lastRow().state, 'done');
   pr.isDraft = true;
-  ok('stop() kills the gh call in flight, starts no more, and leaves the action pending for the next host');
+  ok('stop() aborts the GitHub call in flight, starts no more, and leaves the action pending for the next host');
   call(boss, 'ticket_update', { ticket: rref, status: 'cancelled' });
 
   // Behind-master nudge: default 5; one loud notice per crossing to the assignee.
-  const behind = new PrLifecycle(h, { gh, now: () => clock, log: () => {}, behindEveryMs: 0 });
+  const behind = new PrLifecycle(h, api(github), { now: () => clock, log: () => {}, behindEveryMs: 0 });
   assert.equal(h.rebaseBehindLimit(t), 5);
   pr.behind = 5; await behind.tick();
   assert.deepEqual(noticesOf('pr.behind'), []);
@@ -336,9 +354,9 @@ try {
   call(boss, 'pr_policy_set', { behind_limit: null, project: 'w' });
   assert.equal(h.rebaseBehindLimit(t), 20);
   call(boss, 'pr_policy_set', { behind_limit: 0, project: 'w' });
-  const calls = ghCalls.length;
+  const calls = githubCalls.length;
   pr.behind = 50; await behind.tick();
-  assert.equal(ghCalls.length, calls); assert.equal(noticesOf('pr.behind').length, 2);
+  assert.equal(githubCalls.length, calls); assert.equal(noticesOf('pr.behind').length, 2);
   call(boss, 'pr_policy_set', { behind_limit: null });
   call(boss, 'pr_policy_set', { behind_limit: null, project: 'w' });
   assert.equal(h.rebaseBehindLimit(t), 5);
@@ -346,9 +364,9 @@ try {
 
   // Done tickets are not polled.
   call(boss, 'ticket_update', { ticket: ref, status: 'cancelled' });
-  const quiet = ghCalls.length;
+  const quiet = githubCalls.length;
   await behind.tick();
-  assert.equal(ghCalls.length, quiet);
+  assert.equal(githubCalls.length, quiet);
   assert.equal(h.db.get<{ n: number }>('SELECT COUNT(*) n FROM pr_behind')!.n, 0);
   ok('closed tickets are not polled and their behind state is forgotten');
 } finally {
