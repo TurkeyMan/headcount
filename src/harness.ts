@@ -1129,15 +1129,26 @@ export class Harness {
     const execution = this.sourceExecution(s);
     const account = execution.account_id ? this.account(execution.account_id) : null;
     const position = s.position_id ? this.position(s.position_id) : this.seatsOf(s.staff_id)[0];
-    const { id, entry } = this.effortModel(account, execution.model, execution.runtime, this.switchState(s).backend_default);
+    return this.runtimeEffort(person, position, account, execution, s.effort, this.switchState(s).backend_default);
+  }
+
+  /** Effort for the displayed configured model before a session pins its execution settings. */
+  previewEffort(person: Staff, preview: ReturnType<Harness['explainRuntime']>) {
+    const account = preview.account ? this.account(preview.account) : null;
+    return this.runtimeEffort(person, this.seatsOf(person.id)[0], account, { model: preview.model, runtime: preview.provider });
+  }
+
+  private runtimeEffort(person: Staff, position: Position | undefined, account: Account | null,
+    execution: { model: string | null; runtime: Runtime }, override: string | null = null, backendDefault = false) {
+    const { id, entry } = this.effortModel(account, execution.model, execution.runtime, backendDefault);
     const role = this.workerModelPairs(position).find(pair => pair.account_id === account?.id
       && (pair.model || (account && this.roleAccountDefault(account))) === id);
-    const requested = s.effort ?? person.effort ?? role?.effort ?? null;
+    const requested = override ?? person.effort ?? role?.effort ?? null;
     const levels = entry?.effort_levels ?? [];
     const value = requested && levels.includes(requested) ? requested : null;
     return {
-      value, levels, default_effort: entry?.default_effort ?? null, override: s.effort ?? null,
-      source: value === null ? 'runtime' : s.effort != null ? 'session' : person.effort != null ? 'person' : 'role',
+      value, levels, default_effort: entry?.default_effort ?? null, override,
+      source: value === null ? 'runtime' : override !== null ? 'session' : person.effort != null ? 'person' : 'role',
       unsupported: value === null ? requested : null,
     };
   }
