@@ -30,7 +30,7 @@ class FakeGithub {
   issues: any[] = [];
   comments: any[] = [];
   calls: { path: string; etag: string | null; status: number }[] = [];
-  hook?: (path: string) => Response | undefined | void;
+  hook?: (path: string, authorization: string | null) => Response | undefined | void;
   private nextId = 1000;
   issue(number: number, login: string, title: string, body: string, extra: Record<string, unknown> = {}) {
     const at = stamp();
@@ -58,9 +58,9 @@ class FakeGithub {
   }
   fetch = async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
-    const etag = new Headers(init?.headers).get('if-none-match');
+    const headers = new Headers(init?.headers), etag = headers.get('if-none-match');
     const path = url.pathname + url.search;
-    const response = this.hook?.(path) ?? this.route(url, etag);
+    const response = this.hook?.(path, headers.get('authorization')) ?? this.route(url, etag);
     this.calls.push({ path, etag, status: response.status });
     return response;
   };
@@ -355,6 +355,127 @@ try {
   advance();
   await run();
   assert.equal(h.db.get('SELECT 1 FROM forge_issues WHERE number=9'), undefined);
+  // A ticket alone keeps the observer active. Start from a fresh baseline with a comment already pending.
+  github.issues = github.issues.filter(issue => issue.number !== 9);
+  for (const who of [insider, triager, owner]) for (const watch of json(who, 'subscriptions', {})) tool(who, 'unsubscribe', { id: watch.id });
+  advance();
+  await run();
+  assert.equal(h.db.get<{ baselined_at: string }>('SELECT baselined_at FROM forge_issue_repos')?.baselined_at, null);
+  h.db.run("UPDATE positions SET project_id=(SELECT id FROM projects WHERE slug='gated') WHERE slug='gated-coder'");
+  clock = Date.now() + 10_000;
+  github.issue(10, 'alice', 'Linked issue', 'Question');
+  github.issue(11, 'alice', 'Unrelated issue', '');
+  const ticketText = tool(owner, 'ticket_create', { title: 'Linked work', project: 'gated', assignee: 'insider', issue_url: WEB + '/issues/10' });
+  const ticket = /^T-\d+/.exec(ticketText)![0];
+  const ticketId = Number(ticket.slice(2)), ticketNotices = (who: number) => notices(who).filter(n => n.entity_type === 'ticket' && n.entity_id === ticketId);
+  github.comment(10, 'alice', 'Please confirm this detail.', 'MEMBER');
+  github.comment(11, 'alice', 'No ticket link here.');
+  await run();
+  await run();
+  assert.equal(ticketNotices(insider).length, 1);
+  assert.match(ticketNotices(insider)[0].body, /untrusted external input.*\n[^]*Please confirm this detail/);
+  assert.doesNotMatch(ticketNotices(insider)[0].body, /No ticket link/);
+  assert.equal(ticketNotices(owner).length, 0);
+  assert.equal(ticketNotices(outsider).length, 0);
+
+  tool(owner, 'ticket_update', { ticket, assignee: '' });
+  advance();
+  const ownId = github.comment(10, 'octo', 'This comment came from Serve.');
+  const recorded = github.comments.find(comment => comment.id === ownId)!;
+  const { recordOwnIssueComment } = await import('../src/forge-issues.ts');
+  recordOwnIssueComment(h, '42', { id: String(ownId), issue_number: 10, author: 'octo', association: 'NONE',
+    body: recorded.body, created_at: recorded.created_at, updated_at: recorded.updated_at, url: recorded.html_url, truncated: false });
+  github.comment(10, 'alice', 'An external reply for the owner.');
+  scheduler = new ForgeScheduler(h, transport, () => clock);
+  await run();
+  assert.equal(ticketNotices(owner).length, 1);
+  assert.match(ticketNotices(owner)[0].body, /external reply for the owner/);
+  assert.doesNotMatch(ticketNotices(owner)[0].body, /This comment came from Serve/);
+  assert.equal(ticketNotices(insider).length, 1, 'the previous assignee is no longer notified');
+
+  tool(owner, 'ticket_update', { ticket, status: 'cancelled' });
+  advance();
+  github.comment(10, 'alice', 'After cancellation.');
+  await run();
+  assert.equal(ticketNotices(owner).length, 1);
+  assert.equal(h.db.get<{ baselined_at: string }>('SELECT baselined_at FROM forge_issue_repos')?.baselined_at, null);
+  // One repository can use different accounts in different projects. A read via the first account must not
+  // notify the second ticket, even if that read included its issue and the second account is temporarily denied.
+  const otherRef = 'github-pat:' + randomUUID(), otherToken = 'github_pat_second_fixture';
+  store.write(h.context.id, otherRef, otherToken);
+  const otherAccount = setVerifiedGithubToken(h, owner, { installation_id: 'other-install', credential_ref: otherRef,
+    repositories: [{ name: REPO, id: '42', base: 'main' }] }, { id: '8', login: 'other-helper', label: null })
+    .accounts.find(account => account.id !== 1)!;
+  setProjectForgeRepository(h, owner, { project: 'other', account_id: otherAccount.id, repository_id: '42', base: 'main' });
+  const projects = ['gated', 'other'].map(slug => h.project(slug).id);
+  const scopeRows = () => h.db.all<{ account_id: number; project_id: number; cursors: string; observed_at: string | null }>(
+    'SELECT account_id,project_id,cursors,observed_at FROM forge_ticket_issue_repos WHERE repo_id=? ORDER BY project_id', '42');
+  github.issue(12, 'alice', 'First project', '');
+  github.issue(13, 'alice', 'Second project', '');
+  const links = [
+    h.createTicket({ by: owner, title: 'First linked ticket', project: 'gated', assignee: 'insider', issue_url: WEB + '/issues/12' }),
+    h.createTicket({ by: owner, title: 'Second linked ticket', project: 'other', assignee: 'outsider', issue_url: WEB + '/issues/13' }),
+  ];
+  const forLink = (index: number) => notices(index ? outsider : insider).filter(n => n.entity_type === 'ticket' && n.entity_id === links[index]);
+  tool(insider, 'subscribe', { target_type: 'forge_repo', target: REPO });
+  let denied = true, race = false, replaced = false;
+  const commentReads = new Set<string | null>();
+  github.hook = (path, authorization) => {
+    if (path.startsWith('/repos/') && authorization === 'Bearer ' + otherToken && denied)
+      return new Response(null, { status: 403 });
+    if (!path.includes('/issues/comments?')) return;
+    commentReads.add(authorization);
+    if (race && authorization === 'Bearer ' + otherToken) {
+      race = false;
+      replaced = true;
+      setProjectForgeRepository(h, owner, { project: 'other', account_id: 1, repository_id: '42', base: 'main' });
+    }
+  };
+  advance();
+  await run();
+  await run();
+  github.comment(12, 'alice', 'First-project reply');
+  github.comment(13, 'alice', 'Second-project reply');
+  advance();
+  await run();
+  assert.deepEqual(scopeRows().map(row => [row.project_id, row.account_id]), [[projects[0], 1]]);
+  assert.equal(forLink(0).length, 1);
+  assert.equal(forLink(1).length, 0, 'first-account polling cannot notify the ticket whose account was denied');
+  assert.equal(notices(insider).filter(n => n.entity_type === 'forge_repo' && n.body.includes('First-project reply')).length, 0,
+    'a repository watcher in the same project receives the linked ticket comment once');
+  const sharedComment = github.comments.find(comment => comment.body === 'Second-project reply');
+  assert.equal(h.db.get<{ repo_seen: number }>('SELECT repo_seen FROM forge_issue_comments WHERE repo_id=? AND comment_id=?',
+    '42', String(sharedComment.id))?.repo_seen, 1, 'the repository watcher already saw the second issue comment');
+
+  denied = false;
+  advance();
+  await run();
+  await run();
+  assert.ok(commentReads.has('Bearer ' + otherToken));
+  assert.equal(forLink(1).length, 1, 'the second credential delivers its own read even when the repository watch saw it first');
+  assert.match(forLink(1)[0].body, /Second-project reply/);
+  assert.deepEqual(scopeRows().map(row => [row.project_id, row.account_id]), [[projects[0], 1], [projects[1], otherAccount.id]]);
+
+  const oldCursor = scopeRows()[1].cursors;
+  github.comment(13, 'alice', 'Reply during rebinding');
+  advance();
+  race = true;
+  await run();
+  assert.ok(replaced, 'the project was rebound during a comment read using its previous account');
+  assert.equal(forLink(1).length, 1, 'an in-flight read through the previous account cannot notify the ticket');
+  assert.equal(scopeRows()[1].cursors, oldCursor, 'a rejected response does not advance the second project cursor');
+
+  advance(6_000);
+  await run();
+  assert.equal(forLink(0).length, 1);
+  assert.equal(forLink(1).length, 2, 'the rebound project delivers its own authorized read');
+  assert.match(forLink(1)[1].body, /Reply during rebinding/);
+  assert.deepEqual(scopeRows().map(row => [row.project_id, row.account_id]), [[projects[0], 1], [projects[1], 1]]);
+  scheduler = new ForgeScheduler(h, transport, () => clock);
+  advance();
+  await run();
+  assert.equal(forLink(1).length, 2, 'restart does not replay the delivered ticket comment');
+  github.hook = undefined;
   console.log('forge-issues: ok');
 } finally {
   h.db.raw.close();

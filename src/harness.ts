@@ -30,6 +30,7 @@ import type { CodexSandbox } from './codex-sandbox.ts';
 import { availableRoleWorkdirs, canonicalIfAvailable, containsPath, isProtectedWorkdir, sharedWorkerWorkdirs } from './worker-workdirs.ts';
 import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
 import type { CodeRef, CodeRefFields } from './code-refs.ts';
+import { checkTicketIssueProject, setTicketIssue, ticketIssue } from './ticket-forge-issues.ts';
 import { awarenessNoticeSql, batchedNoticeSql, QUIET_TYPES } from './notices.ts';
 import { recordsFor } from './records.ts';
 import { nativeSegments, nativeTranscriptTargets, removeNativeTargets } from './worker-delete.ts';
@@ -122,7 +123,7 @@ export type Ticket = {
 export type TicketQuery = { status?: string; kind?: string; assignee?: string; owner?: string; project?: string; tags?: string[]; open_only?: boolean; unassigned?: boolean; query?: string; limit?: number };
 type TicketPatch = Partial<{
   status: string; title: string; label: string; brief: string; kind: string; priority: string; due_at: string; owner: string; assignee: string;
-  now: string; result: string; workdirs: string[]; tags: string[]; add_depends_on: number[]; project: string; milestone: number;
+  now: string; result: string; workdirs: string[]; tags: string[]; add_depends_on: number[]; project: string; milestone: number; issue_url: string;
 }>;
 type TicketSignoff = { mode: 'author' | 'review' | 'legacy'; reason?: string; heads?: PinnedHead[]; review_event_id?: number };
 type PendingForgeSignoff = { id: number; candidate: SignoffCandidate };
@@ -2573,7 +2574,7 @@ export class Harness {
   createTicket(p: {
     by: number; title: string; label?: string; kind?: string; brief?: string; template?: string; owner?: string; assignee?: string; project?: string;
     milestone?: number; parent?: number; priority?: string; due_at?: string; tags?: string[]; workdirs?: string[]; depends_on?: number[];
-    items?: { kind: string; text: string }[]; origin_ticket?: number; origin_session?: number; session?: number;
+    items?: { kind: string; text: string }[]; origin_ticket?: number; origin_session?: number; session?: number; issue_url?: string;
   }): number {
     return this.db.tx(() => {
       const tpl = p.template ? this.db.get<any>('SELECT * FROM ticket_templates WHERE slug=?', p.template) ?? fail(`No such ticket template: ${p.template}. See template_list.`) : undefined;
@@ -2593,6 +2594,7 @@ export class Harness {
         kind, projectId, p.milestone ?? parent?.milestone_id ?? null, p.parent ?? null, tpl?.id ?? null, terse(p.title, LINE, 'Ticket title'), ticketLabel(p.label ?? ''), p.brief ?? tpl?.brief ?? '',
         kind === 'issue' && !assignee ? 'backlog' : 'open', p.priority ?? 'normal', p.by, owner?.id ?? null, assignee?.id ?? null,
         p.origin_ticket ?? null, p.origin_session ?? null, p.due_at ?? null, JSON.stringify(p.workdirs ?? (parent ? JSON.parse(parent.workdirs) : [])), now(), now());
+      if (p.issue_url) setTicketIssue(this, id, p.by, p.session ?? p.origin_session, p.issue_url);
       for (const d of p.depends_on ?? []) this.db.run('INSERT OR IGNORE INTO ticket_deps VALUES (?,?)', id, this.ticket(d).id);
       const tags = [...(tpl ? JSON.parse(tpl.tags) as string[] : []), ...(p.tags ?? [])];
       if (tags.length) this.setTags('ticket', id, tags);
@@ -2671,12 +2673,12 @@ export class Harness {
     return rows.length ? 'Code references (declared pointers; not merge evidence):\n' + rows.map(r => '  ' + codeRefText(r)).join('\n') : '';
   }
 
-  updateTicket(id: number, by: number, patch: TicketPatch, signoff?: TicketSignoff): string {
-    return this.applyTicketUpdate(id, by, patch, signoff);
+  updateTicket(id: number, by: number, patch: TicketPatch, signoff?: TicketSignoff, session?: number): string {
+    return this.applyTicketUpdate(id, by, patch, signoff, undefined, undefined, session);
   }
 
   private applyTicketUpdate(id: number, by: number | null, patch: TicketPatch, signoff?: TicketSignoff,
-    forge?: { signoffEventId: number; merges: VerifiedMerge[] }, ci?: CiTransition): string {
+    forge?: { signoffEventId: number; merges: VerifiedMerge[] }, ci?: CiTransition, session?: number): string {
     return this.db.tx(() => {
       const before = this.ticket(id), changes: string[] = [];
       // Who leads an epic carries the right to spawn workers for its sub-tickets (T-47), so only a manager may change it.
@@ -2693,7 +2695,19 @@ export class Harness {
       if (patch.kind && patch.kind !== before.kind) { set('kind', patch.kind); changes.push(`${before.kind} → ${patch.kind}`); loud = true; type = 'ticket.updated'; }
       if (patch.priority && patch.priority !== before.priority) { set('priority', patch.priority); changes.push(`priority → ${patch.priority}`); loud = true; type = 'ticket.updated'; }
       if (patch.due_at !== undefined && patch.due_at !== before.due_at) { set('due_at', patch.due_at || null); changes.push(`due ${patch.due_at || 'cleared'}`); loud = true; type = 'ticket.updated'; }
-      if (patch.project) { const pr = this.project(patch.project); if (pr.id !== before.project_id) { set('project_id', pr.id); changes.push(`project → P:${pr.slug}`); } }
+      if (patch.project) {
+        const pr = this.project(patch.project);
+        if (pr.id !== before.project_id) {
+          if (patch.issue_url === undefined) checkTicketIssueProject(this, id, pr.id);
+          set('project_id', pr.id);
+          changes.push(`project → P:${pr.slug}`);
+        }
+      }
+      if (patch.issue_url !== undefined) {
+        if (by === null || !this.canEditCodeRefs(id, by)) return fail('Only the ticket assignee, owner or a manager may edit its GitHub issue link.');
+        const linkChange = setTicketIssue(this, id, by, session, patch.issue_url);
+        if (linkChange) { changes.push(linkChange); loud = true; type = 'ticket.updated'; }
+      }
       if (patch.milestone !== undefined) { set('milestone_id', patch.milestone || null); changes.push(patch.milestone ? `milestone → M-${patch.milestone}` : 'milestone cleared'); }
       if (patch.workdirs) { set('workdirs', JSON.stringify(patch.workdirs)); changes.push('workdirs updated'); }
       if (patch.tags) { this.setTags('ticket', id, patch.tags); changes.push(`tags: ${patch.tags.join(', ')}`); }
@@ -2741,6 +2755,7 @@ export class Harness {
             fail('Only the owner or a manager records completion. Use review_request or ticket_sign_off to hand off your work.');
         }
         set('status', patch.status);
+        this.db.run('UPDATE ticket_forge_issues SET synced_status=NULL, due_at=0 WHERE ticket_id=?', id);
         if (patch.status !== 'review' && patch.status !== 'signed_off' && !closed(patch.status) && ci?.state !== 'fail') {
           this.db.run('UPDATE review_rounds SET superseded_at=? WHERE ticket_id=? AND superseded_at IS NULL', now(), id);
           for (const r of this.db.all<{ item_id: number }>('SELECT DISTINCT item_id FROM review_rounds WHERE ticket_id=?', id)) {
@@ -3210,6 +3225,8 @@ export class Harness {
     const evidence = commandResults(this, id);
     if (evidence.length) out.push('Command results (read with command_result_view):', ...evidence.map(r =>
       `  R-${r.id}: ${r.command} · exit ${r.exit_code} · ${this.handleOf(r.staff_id)}${r.session_id ? ` S-${r.session_id}` : ''}${r.item_id ? ` · proves #${r.item_id}` : ''} · V-${r.vault_id}${r.original_bytes > r.retained_bytes ? ' (head/tail retained)' : ''}`));
+    const issue = ticketIssue(this, id);
+    if (issue) out.push('GitHub issue: ' + issue.issue_url);
     const codeRefs = this.renderCodeRefs(id);
     if (codeRefs) out.push(codeRefs);
     const n = opts.log ?? 8, total = this.db.get<{ n: number }>('SELECT COUNT(*) n FROM ticket_log WHERE ticket_id=?', id)!.n;

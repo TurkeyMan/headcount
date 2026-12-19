@@ -64,6 +64,7 @@ try {
         const access = () => h.db.get<{ access: string }>('SELECT access FROM forge_accounts WHERE id=1')!.access;
         assert.equal(access(), 'read_only');
         assert.equal(await page.getByLabel('Write access', { exact: true }).inputValue(), 'read_only');
+        await page.getByText(/issue writes also need Issues: Read and write/).waitFor();
         await page.getByLabel('Write access', { exact: true }).selectOption('read_write');
         await page.getByRole('button', { name: 'Save write access' }).click();
         for (let i = 0; i < 100 && access() !== 'read_write'; i++) await page.waitForTimeout(50);
@@ -83,6 +84,27 @@ try {
         const { operator } = fixture;
         const ticket = h.createTicket({ by: operator.id, owner: operator.handle, assignee: operator.handle,
           title: 'Observe a token-backed merge', project: 'repo' });
+        const linkedIssue = 'https://github.com/example/repository/issues/12';
+        await page.goto(company + '#/tickets/T-' + ticket);
+        await page.getByRole('button', { name: 'Edit ticket', exact: true }).click();
+        let editor = page.getByRole('dialog');
+        const issueInput = () => editor.getByLabel('GitHub issue URL');
+        await issueInput().fill('https://github.com/other/repository/issues/12');
+        await editor.getByRole('button', { name: 'Save changes' }).click();
+        await editor.getByRole('alert').filter({ hasText: 'linked to this active ticket project' }).waitFor();
+        await issueInput().fill(linkedIssue + '/');
+        await editor.getByRole('button', { name: 'Save changes' }).click();
+        const issueLink = page.getByRole('link', { name: 'example/repository#12', exact: true });
+        await issueLink.waitFor();
+        assert.equal(await issueLink.getAttribute('href'), linkedIssue);
+        const info = await page.request.get(origin + '/api/company/' + h.context.id + '/ticket/' + ticket);
+        assert.deepEqual((await info.json()).forge_issue, { repo_id: '42', issue_number: 12, issue_url: linkedIssue });
+        await page.getByRole('button', { name: 'Edit ticket', exact: true }).click();
+        editor = page.getByRole('dialog');
+        assert.equal(await issueInput().inputValue(), linkedIssue);
+        await issueInput().fill('');
+        await editor.getByRole('button', { name: 'Save changes' }).click();
+        await issueLink.waitFor({ state: 'detached' });
         h.updateTicket(ticket, operator.id, { status: 'in_progress' });
         h.signOffTicket(operator.id, ticket, 'Verified test', ['https://github.com/example/repository/pull/7']);
         fixture.merged();
