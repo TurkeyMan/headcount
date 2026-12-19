@@ -16,6 +16,7 @@ const { callTool } = await import('../src/tools.ts');
 const { parseManagedCommand } = await import('../src/management-writes.ts');
 import type { WorkerBackends } from '../src/host.ts';
 import type { CodexServer } from '../src/accounts.ts';
+import type { Options } from '@anthropic-ai/claude-agent-sdk';
 let count = 0;
 async function test(name: string, fn: () => void | Promise<void>) { await fn(); console.log(`PASS ${++count} ${name}`); }
 
@@ -179,16 +180,48 @@ async function test(name: string, fn: () => void | Promise<void>) { await fn(); 
     assert.equal(ceiling.network(h.session(id)).label, 'Network off (operator setting)');
   });
 
-  await test('Claude: network off removes WebFetch/WebSearch; on leaves the tool list alone', async () => {
+  const backgroundTools = ['Monitor', 'ScheduleWakeup', 'CronCreate', 'CronDelete', 'CronList', 'RemoteTrigger'];
+  const claudeOptions = (): Options => calls.findLast(c => c.method === 'query')!.params;
+
+  await test('Claude always disallows background tools and disallows web tools when network is off', async () => {
     h.definePosition({ slug: 'coder', network: false });
     const id = session('claude');
     await turn(id);
-    assert.deepEqual(calls.findLast(c => c.method === 'query')!.params.disallowedTools, ['WebFetch', 'WebSearch']);
+    assert.deepEqual(claudeOptions().disallowedTools, [...backgroundTools, 'WebFetch', 'WebSearch']);
     assert.match(prompts.at(-1)!, /Web tools off \(role\); shell network not enforced/);
     h.definePosition({ slug: 'coder', network: null });
     await turn(id);
-    assert.equal(calls.findLast(c => c.method === 'query')!.params.disallowedTools, undefined);
+    assert.deepEqual(claudeOptions().disallowedTools, backgroundTools);
     assert.match(prompts.at(-1)!, /Network on\./);
+  });
+
+  await test('Claude PreToolUse denies background work and permits foreground Bash and Agent', async () => {
+    await turn(session('claude'));
+    const hook = claudeOptions().hooks!.PreToolUse![0].hooks[0];
+    const useTool = (tool_name: string, tool_input: unknown) => hook({
+      hook_event_name: 'PreToolUse', session_id: 'fixture-session', transcript_path: '', cwd: fixture,
+      tool_name, tool_input, tool_use_id: 'fixture-tool',
+    }, 'fixture-tool', { signal: new AbortController().signal });
+
+    const denied: [string, object][] = [
+      ...backgroundTools.map((name): [string, object] => [name, {}]),
+      ['Bash', { run_in_background: true }],
+      ['Agent', {}],
+      ['Agent', { run_in_background: true }],
+      ['Agent', { run_in_background: 'false' }],
+      ['Agent', { run_in_background: false, isolation: 'remote' }],
+    ];
+    for (const [name, input] of denied) {
+      const result = await useTool(name, input);
+      const output = 'hookSpecificOutput' in result ? result.hookSpecificOutput : undefined;
+      assert.equal(output?.hookEventName, 'PreToolUse');
+      assert.equal(output.permissionDecision, 'deny', `${name} ${JSON.stringify(input)}`);
+      assert.match(output.permissionDecisionReason!, /foreground Bash.*timeout.*Agent.*run_in_background: false/);
+    }
+    assert.deepEqual(await useTool('Bash', { command: 'pwd' }), {});
+    assert.deepEqual(await useTool('Bash', { run_in_background: false }), {});
+    assert.deepEqual(await useTool('Agent', { run_in_background: false }), {});
+    assert.deepEqual(await useTool('Agent', { run_in_background: false, isolation: 'worktree' }), {});
   });
 
   await test('account usage windows carry the Codex API-equivalent estimate beside reported spend', () => {

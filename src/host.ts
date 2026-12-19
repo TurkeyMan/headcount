@@ -44,16 +44,21 @@ import type { TurnCache, WakeCause } from './cache-warmth.ts';
 
 const inside = containsPath;
 const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const CLAUDE_BACKGROUND_TOOLS = new Set(['Monitor', 'ScheduleWakeup', 'CronCreate', 'CronDelete', 'CronList', 'RemoteTrigger']);
 /** Codex workers' shell commands may use the network unless HARNESS_CODEX_NETWORK=off. */
 const CODEX_NETWORK = process.env.HARNESS_CODEX_NETWORK !== 'off';
 
-/** PreToolUse: refuse run_in_background (Bash, Agent, ...). A background task can outlive the turn; the host then closes
- *  the input stream and every later tool call fails "Stream closed" (T-23). */
-const noBackground = (i: HookInput): HookJSONOutput =>
-  i.hook_event_name === 'PreToolUse' && (i.tool_input as { run_in_background?: unknown } | null)?.run_in_background === true
-    ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
-        permissionDecisionReason: 'run_in_background is not available in this harness: a background task can outlive your turn, after which your harness tools stop working. Run it in the foreground instead, with a timeout long enough for it to finish.' } }
-    : {};
+/** A background task can outlive the turn and trigger tool calls after the host closes the input stream. */
+const noBackground = (i: HookInput): HookJSONOutput => {
+  if (i.hook_event_name !== 'PreToolUse') return {};
+  const input = i.tool_input as { run_in_background?: unknown; isolation?: unknown } | null;
+  if (CLAUDE_BACKGROUND_TOOLS.has(i.tool_name) || input?.run_in_background === true
+    || (i.tool_name === 'Agent' && (input?.run_in_background !== false || input?.isolation === 'remote'))) {
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+      permissionDecisionReason: 'Background and scheduled tools can outlive your turn and lose access to harness tools. Use foreground Bash with a long enough timeout, or use Agent with run_in_background: false and without remote isolation.' } };
+  }
+  return {};
+};
 
 /**
  * A session's system prompt (Claude's append, Codex's developerInstructions): the standing guidance rendered from the startup
@@ -1607,8 +1612,8 @@ export class Host {
           // A hook, not canUseTool: Claude Code auto-allows read-only commands (e.g. `sleep`) without asking canUseTool.
           hooks: { PreToolUse: [{ hooks: [async (i) => noBackground(i)] }] },
           permissionMode: 'default',
-          // T-8: native Windows has no Bash sandbox, so a role with network off loses only Claude's own web tools
-          ...(network.on ? {} : { disallowedTools: [...CLAUDE_WEB_TOOLS] }),
+          // Network off removes Claude's web tools. It does not restrict Bash networking on native Windows.
+          disallowedTools: [...CLAUDE_BACKGROUND_TOOLS, ...(network.on ? [] : CLAUDE_WEB_TOOLS)],
           settingSources: [],                   // isolated: no user/project settings, memory files or extra MCP servers leak in
           model: s.model ?? (h.switchState(s).backend_default ? undefined : process.env.HARNESS_MODEL),
           effort: effort as import('@anthropic-ai/claude-agent-sdk').Options['effort'],
