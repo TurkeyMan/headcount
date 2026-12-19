@@ -11,6 +11,10 @@ const flag = (name: string): string | undefined => {
   return i < 0 ? undefined : argv.splice(i, 2)[1];
 };
 const asFlag = flag('as');
+const hasWebDirFlag = argv.includes('--web-dir');
+const webDirFlag = flag('web-dir');
+if (hasWebDirFlag && (!webDirFlag || webDirFlag.startsWith('--')))
+  throw new Error('Use --web-dir <directory>.');
 const hasServeHomeFlag = argv.includes('--serve-home');
 const serveHomeFlag = flag('serve-home');
 if (hasServeHomeFlag && (!serveHomeFlag || serveHomeFlag.startsWith('--')))
@@ -62,6 +66,8 @@ const { recordsFor } = await import('./records.ts');
 const { companyName, registerCompany } = await import('./company-registration.ts');
 const { DEFAULT_COMPANY } = await import('./company.ts');
 const webCommand = cmd === 'serve' || cmd === 'web' || cmd === 'auth-bootstrap';
+const webFiles = cmd === 'serve' || cmd === 'web'
+  ? new (await import('./web-files.ts')).WebFiles(webDirFlag ?? process.env.HARNESS_WEB_DIR) : undefined;
 const layout = webCommand || cmd === 'restart' ? (await import('./serve-home.ts')).resolveServeHome(serveHomeFlag) : undefined;
 if (landingSource && layout?.explicit && (landingBoot?.serveHome !== layout.home || !landingBoot.serveDbRecovered))
   throw new Error('An explicit Serve home requires the updated operator-pinned landing preflight.');
@@ -168,11 +174,11 @@ const HELP = `harness — agent cooperation harness
   auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]... [--grant-all <handle>]
                                              create the first Serve admin (password from standard input); with several
                                              registered companies, name each grant or grant one handle everywhere
-  serve [--port 4780] [--max N] [--serve-home directory] [--companies file.json]  host agents and web; optional extra company databases in the selector
+  serve [--port 4780] [--max N] [--serve-home directory] [--companies file.json] [--web-dir directory]  host agents and web
   restart [--dry-run]                       gracefully restart the running host (manager only)
   pilot-request <pilot-directory>            submit the enrolled request to an enabled Serve
   daemon [--max N]                          host agent sessions only
-  web [--port 4780]                         web UI only (when a daemon is already running elsewhere)
+  web [--port 4780] [--web-dir directory]   web UI only (when a daemon is already running elsewhere)
 
   say <@handle|C-5> <message>               message a person, or post to a conversation
   read <C-5>                                read a conversation
@@ -540,7 +546,7 @@ async function main() {
           try { cycle(); } catch (error) { console.error('[serve] state update failed:', error); }
         };
         const portSource = portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default';
-        try { web = startWeb(h, { me: who, port, companies, prStatuses, githubForge, authDb, serveHome,
+        try { web = startWeb(h, { me: who, port, companies, prStatuses, githubForge, authDb, serveHome, webFiles,
           serveControls: serveState && {
             status: () => ({ running: hosts().reduce((count, member) => count + member.busy, 0),
               paused: serveState.hold(),

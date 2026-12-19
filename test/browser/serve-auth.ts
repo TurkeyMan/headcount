@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,7 @@ import { registerCompany } from '../../src/company-registration.ts';
 import { DB } from '../../src/db.ts';
 import { Harness } from '../../src/harness.ts';
 import { startWeb } from '../../src/web.ts';
+import { WebFiles } from '../../src/web-files.ts';
 import { openWebCompanies } from '../../src/web-companies.ts';
 import { seedFixtureLogin } from '../fixtures/auth-client.ts';
 
@@ -25,6 +26,9 @@ const primary = company('primary'), secondary = company('secondary');
 const serveHome = join(root, 'server');
 mkdirSync(serveHome);
 const authDb = join(serveHome, 'auth.db');
+const webDir = join(root, 'external web');
+cpSync(join(import.meta.dirname, '../../src/web'), webDir, { recursive: true });
+writeFileSync(join(webDir, 'external.css'), 'body {}');
 const credentials = await seedFixtureLogin(authDb, [{ company_id: primary.context.id, staff_id: primary.staff('operator').id }]);
 const companies = openWebCompanies(primary, 'operator', { version: 2, revision: 'browser-auth', companies: [primary, secondary]
   .map(h => ({ home: h.context.home, id: h.context.id, operator: 'operator' })) });
@@ -38,7 +42,8 @@ try {
     restart: (dry_run: boolean) => ({ dry_run, interrupted: [], queued: [] }),
   };
   await new Promise<void>(onListening => {
-    web = startWeb(primary, { me: 'operator', companies, port: 0, serveHome, serveControls, publicOrigin: '', onListening });
+    web = startWeb(primary, { me: 'operator', companies, port: 0, serveHome, serveControls,
+      webFiles: new WebFiles(webDir), publicOrigin: '', onListening });
   });
   const browser = await chromium.launch({ executablePath: process.env.WEB_BOOT_CHROMIUM });
   try {
@@ -56,13 +61,23 @@ try {
     assert.equal(await page.getByLabel('Password', { exact: true }).getAttribute('autocomplete'), 'current-password');
     await signIn(credentials.login, 'wrong password');
     await page.getByRole('alert').getByText(/Sign-in failed/).waitFor();
+    let allowIdentity!: () => void;
+    const heldIdentity = new Promise<void>(resolve => { allowIdentity = resolve; });
+    await page.route('**/api/auth/me', async route => { await heldIdentity; await route.continue(); }, { times: 1 });
+    const identity = page.waitForRequest('**/api/auth/me');
     await signIn(credentials.login, credentials.password);
+    await identity;
+    try {
+      assert.equal(await page.getByRole('combobox', { name: 'Company', exact: true }).count(), 0);
+      assert.equal(await page.getByRole('link', { name: '@operator' }).count(), 0);
+    } finally { allowIdentity(); }
     await page.waitForURL('**/c/primary/#/accounts');
     const cookie = (await context.cookies()).find(c => c.name === 'headcount_session');
     assert.ok(cookie?.httpOnly);
     assert.equal(cookie.sameSite, 'Lax');
     assert.equal(cookie.path, '/');
     assert.doesNotMatch(await page.evaluate(() => document.cookie), /headcount_session/);
+    assert.equal(await (await context.request.get(web.url + '/assets/external.css')).text(), 'body {}');
     assert.deepEqual(await page.getByRole('combobox', { name: 'Company', exact: true }).locator('option').allInnerTexts(), ['Primary fixture']);
     assert.equal((await context.request.get(web.url + '/c/secondary/')).status(), 404);
     await page.getByRole('link', { name: '@operator' }).click();

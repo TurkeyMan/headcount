@@ -1,6 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { z } from 'zod';
 import { browserCookie, browserToken, grantInput, loginInput, patInput, ServeAuth, ServeAuthError, userRegistration, type Principal, type ServePrincipal } from './serve-auth.ts';
 import type { WebCompany } from './web-companies.ts';
@@ -71,12 +69,6 @@ export class WebAuth {
 
   visible(principal: ServePrincipal) {
     return this.companies.filter(company => this.staff(principal, company));
-  }
-
-  loginPage() {
-    // The only substitution is a server-authored setup notice. Login credentials never appear in HTML or URLs.
-    return readFileSync(join(import.meta.dirname, 'web', 'login.html'), 'utf8').replace('<!--bootstrap-->', this.store.hasUsers() ? ''
-      : '<p>Set up the first administrator from the Serve host with <code>harness auth-bootstrap</code>.</p>');
   }
 
   async accountRoute(req: IncomingMessage, res: ServerResponse, path: string, origin: string, actor: Principal | null,

@@ -8,6 +8,7 @@ export async function startT142Fixture(options){
  fixture.setFallback(async(req,res)=>{
   const url=new URL(req.url,fixture.url),json=(value,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));};
   try{
+   if(url.pathname==='/api/auth/me'&&req.method==='GET')return json({id:1}),true;
    if(url.pathname==='/fixture/control'&&req.method==='POST'){
     let raw='';for await(const part of req){raw+=part;if(raw.length>2000)throw Error('Oversized fixture control');}const value=JSON.parse(raw||'{}');
     if(value.company){if(!fixture.companies.some(c=>c.id===value.company))return json({error:'Unknown fixture company'},400),true;fixture.grant(value.company,value.resource,value.target||'*',Boolean(value.enabled));}

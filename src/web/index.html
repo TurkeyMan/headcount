@@ -2,7 +2,6 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<!--serve-user-->
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Harness</title>
 <style>
@@ -323,6 +322,7 @@ dialog.image-viewer[open] { display: flex; flex-direction: column; gap: 10px; }
 <main id="main"></main>
 <link rel="stylesheet" href="/assets/projects.css">
 <script type="module">
+import { serveUser as SERVE_USER, signInAgain } from "/assets/serve-user.js";
 import { installAutofillSuppression } from "/assets/autofill.js";
 import { octicon } from "/assets/octicons.js";
 installAutofillSuppression();
@@ -343,6 +343,8 @@ import { installMessageWorkspace, createHomeMessageTransport } from "/assets/mes
 import { createDestinationStore, draftIdentity } from "/assets/message-state.js";
 import { mountMemberActivity } from "/assets/member-activity.js";
 'use strict';
+const userStorage = key => SERVE_USER ? `serve-user:${SERVE_USER}:${key}` : key;
+const userHeaders = { 'X-Headcount-User': SERVE_USER };
 // ── helpers ──
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -357,10 +359,6 @@ function el(tag, attrs, ...kids) {
 // switching company loads the other company's page. The plain / page (no registered company record) is the legacy app.
 const COMPANY = (m => m ? decodeURIComponent(m[1]) : null)(/^\/c\/([^/]+)\//.exec(globalThis.location?.pathname ?? ''));
 const API = COMPANY ? `/api/company/${encodeURIComponent(COMPANY)}/` : '/api/';
-const SERVE_USER = document.querySelector('meta[name="serve-user"]')?.content;
-const userStorage = key => SERVE_USER ? `serve-user:${SERVE_USER}:${key}` : key;
-const userHeaders = SERVE_USER ? { 'X-Headcount-User': SERVE_USER } : {};
-const signInAgain = () => location.replace('/login?next=' + encodeURIComponent(location.pathname) + location.hash);
 async function api(path, body, signal) {
   if(companyBinding){if(body)throw Error('Scoped projections are read-only');return companyBinding.scope({kind:'management',id:parts()[0]||'team'}).read(path,signal ? AbortSignal.any([contextReadAbort.signal,signal]) : contextReadAbort.signal);}
   const epoch=contextEpoch;
