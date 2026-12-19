@@ -75,7 +75,8 @@ try {
   console.log('PASS registration: api_key_env NAME only, no seed, no default model, no provider crossing');
 
   // ── model discovery: two accounts, paginated, generateContent only, models/ prefix normalized ──
-  await refreshAccounts(h);
+  // Probe only the accounts served by this test's Gemini fetch stub.
+  await Promise.all(['gemini-a', 'gemini-b', 'gemini-missing'].map(name => refreshAccounts(h, name)));
   const view = (name: string) => h.accountView(h.account(name)).usage!;
   assert.equal(view('gemini-a').ok, true);
   assert.deepEqual(view('gemini-a').models.map(m => m.id), ['gemini-3-pro', 'gemini-3-flash'], 'paged, filtered, deduplicated');

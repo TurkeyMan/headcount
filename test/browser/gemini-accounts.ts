@@ -80,6 +80,7 @@ try {
     // ── an Antigravity sign-in: no credit balance (not applicable), a plan picker, the estimated plan use ──
     await page.goto(web.url + '/#/accounts/gem-agy');
     await page.getByRole('heading', { name: 'gem-agy', exact: true }).waitFor({ timeout: 10_000 });
+    await detail.getByRole('heading', { name: 'Estimated plan use', exact: true }).waitFor();
     let agyText = await detail.innerText();
     assert.match(agyText, /Credit balance\s*Not applicable · subscription quota/);
     assert.doesNotMatch(agyText, /Credit balance\s*Unavailable/);
@@ -111,6 +112,7 @@ try {
     // Partial turns only: the headline is unavailable; the detail names what was measured and what was withheld.
     await page.goto(web.url + '/#/accounts/gem-profile');
     await page.getByRole('heading', { name: 'gem-profile', exact: true }).waitFor({ timeout: 10_000 });
+    await detail.getByRole('heading', { name: 'Estimated plan use', exact: true }).waitFor();
     const profileText = await detail.innerText();
     assert.match(profileText, /Last week\s*Estimate unavailable\s*4 partial estimates: measured Claude\/GPT; withheld Gemini \(conflict\); \$0(\.0+)? measured/i);
     assert.match(profileText, /4 with conflicting quota readings/);

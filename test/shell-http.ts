@@ -10,8 +10,10 @@ const { startWeb } = await import('./fixtures/web-authenticated.ts');
 const h = new Harness();
 h.definePosition({ slug:'principal',title:'Principal',can_manage:true });
 h.hire({ handle:'fixture-human',kind:'human',position:'principal' });
-const port = Number(process.env.HARNESS_SHELL_TEST_PORT || 18700);
-const web = startWeb(h,{me:'fixture-human',port});
+const port = Number(process.env.HARNESS_SHELL_TEST_PORT ?? 0);
+const web = await new Promise<ReturnType<typeof startWeb>>(ready => {
+  const app = startWeb(h, { me: 'fixture-human', port, onListening: () => ready(app) });
+});
 try {
   const page = await fetch(web.url);
   const source = await page.text();

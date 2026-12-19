@@ -58,6 +58,8 @@ try {
 
       await page.goto(base + '#/team/bo/context');
       await page.locator('h2:visible', { hasText: 'Open work' }).waitFor();
+      // Ada also has an Open work heading. Wait for Bo's rendered contents.
+      await page.getByText('Nothing open.', { exact: true }).waitFor();
       assert.equal(await page.locator('.card.worktrees:visible, h2:visible:text-is("Worktrees")').count(), 0, `${id}: no section without worktrees`);
     }
     assert.deepEqual(errors, []);

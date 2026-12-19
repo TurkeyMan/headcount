@@ -247,9 +247,10 @@ verify.defineAccount({ name: 'disposable', provider: 'claude' });
 assert.equal(selectWorker([model], [verify.account('disposable')], new Map()).choice, undefined, 'replacement provider is evaluated afresh');
 console.log('PASS idempotent copied-schema migration, four concurrent allocations and account deletion/recreation');
 
-const port = 20000 + Math.floor(Math.random() * 20000);
-const server = startWeb(verify, { me: 'boss', port });
-const base = `http://localhost:${port}/api`;
+const server = await new Promise<ReturnType<typeof startWeb>>(ready => {
+  const web = startWeb(verify, { me: 'boss', port: 0, onListening: () => ready(web) });
+});
+const base = server.url + '/api';
 const callTool = async (name: string, args: object) => (await fetch(base + '/tool/' + name, {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(args),
 })).json();

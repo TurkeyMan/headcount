@@ -1,15 +1,16 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Landing, LandingTuple } from './landing-queue.ts';
-import { directNpmTests } from './landing-test-plan.ts';
+import { backendNpmScript, directNpmTests, discoverBackendTests } from './landing-test-plan.ts';
 import { MASTER, TAIL, cleanTarget, gitArgs, gitEnv, localGit,
   matchesCheckedOutTree, protectUntracked, requireFullCheckout, tail, targetHead } from './landing-worktree.ts';
 
 const GIT_TIMEOUT = 120_000;
 const CHECK_TIMEOUT = 180_000;
+const BACKEND_SUITE_TIMEOUT = 600_000;
 
 class CommandExit extends Error {
   readonly code: number | null;
@@ -21,7 +22,7 @@ class CommandExit extends Error {
 
 export class LandingConflict extends Error {}
 
-function command(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeout: number, label: string, stdin: number | 'ignore' = 'ignore'): Promise<string> {
+function command(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeout: number, label: string, stdin: number | 'ignore' = 'ignore', log?: (line: string) => void): Promise<string> {
   return new Promise((done, fail) => {
     const child = spawn(file, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: [stdin, 'pipe', 'pipe'] });
     let stdout = '', output = '', expired = false;
@@ -30,6 +31,11 @@ function command(file: string, args: string[], cwd: string, env: NodeJS.ProcessE
       output = (output + data.toString()).slice(-TAIL);
       if (stream === stdoutPipe) stdout = (stdout + data.toString()).slice(-TAIL);
     });
+    if (log) {
+      for (const input of [stdoutPipe, stderrPipe]) {
+        createInterface({ input }).on('line', line => log(tail(line)));
+      }
+    }
     const timer = setTimeout(() => {
       expired = true;
       if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
@@ -200,15 +206,6 @@ export async function prepareCandidate(source: string, target: string, scratch: 
   return { candidate, candidateDir, rebaseMethod, merge };
 }
 
-const manualFixtures = new Set([
-  'browser-restart.ts', 'codex-cost-browser.ts', 'draft-fixture.ts',
-  'gemini-switch-live.ts', 'live-shutdown.ts', 'migrate-live-copy.ts', 'shutdown-child.ts',
-]);
-// These fixtures choose loopback ports outside the runner, some from overlapping ranges.
-const listenerSuites = new Set([
-  'broadcast.ts', 'knowledge-fixture-lifecycle.ts', 'knowledge-http.ts', 'landing-startup.ts',
-  'model-picker.ts', 'session-api-integration.ts', 'smoke.ts', 'structured-review.ts', 'usage.ts', 'worker-selection.ts',
-]);
 function checkEnv(home: string): NodeJS.ProcessEnv {
   mkdirSync(home);
   // Start checks with ambient process essentials only, plus disposable harness/provider paths.
@@ -219,69 +216,109 @@ function checkEnv(home: string): NodeJS.ProcessEnv {
     npm_config_cache: join(home, 'npm-cache'), npm_config_userconfig: join(home, 'npmrc'), npm_config_globalconfig: join(home, 'global-npmrc') });
 }
 
-export async function checkCandidate(cwd: string, scratch: string, log: (line: string) => void) {
-  const env = checkEnv(join(scratch, 'test-home'));
-  const run = async (file: string, args: string[], label: string, checkEnvironment = env) => {
-    const start = performance.now();
-    log(`Running ${label}`);
-    try {
-      await command(file, args, cwd, checkEnvironment, CHECK_TIMEOUT, label);
-      log(`Passed ${label} in ${Math.round(performance.now() - start)}ms`);
-    } catch (error) {
-      log(`Failed ${label} after ${Math.round(performance.now() - start)}ms`);
-      throw error;
+type CheckLog = (line: string) => void;
+
+async function runCheck(cwd: string, env: NodeJS.ProcessEnv, log: CheckLog, file: string, args: string[], label: string, timeout = CHECK_TIMEOUT, stream?: CheckLog) {
+  const start = performance.now();
+  log(`Running ${label}`);
+  try {
+    await command(file, args, cwd, env, timeout, label, 'ignore', stream);
+    log(`Passed ${label} in ${Math.round(performance.now() - start)}ms`);
+  } catch (error) {
+    log(`Failed ${label} after ${Math.round(performance.now() - start)}ms`);
+    throw error;
+  }
+}
+
+function testConcurrency() {
+  const configured = process.env.HARNESS_TEST_JOBS;
+  if (configured === undefined) return availableParallelism();
+  const jobs = Number(configured);
+  if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error('HARNESS_TEST_JOBS must be a positive integer');
+  return jobs;
+}
+
+function runTestFile(cwd: string, home: string, file: string, log: CheckLog) {
+  const env = checkEnv(home);
+  // Pass browser install and artifact locations through the disposable environment.
+  for (const key of ['PLAYWRIGHT_BROWSERS_PATH', 'WEB_BOOT_CHROMIUM', 'FAILURE_DIR']) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return runCheck(cwd, env, log, process.execPath, ['--disable-warning=ExperimentalWarning', file], file);
+}
+
+export async function runTestFiles(cwd: string, scratch: string, files: string[], log: CheckLog) {
+  const workers = Math.min(testConcurrency(), files.length);
+  log(`Running ${files.length} test files with ${workers} workers`);
+  let next = 0;
+  const failures: string[] = [];
+  async function work() {
+    while (next < files.length) {
+      const index = next++;
+      const file = files[index];
+      try {
+        await runTestFile(cwd, join(scratch, `t${index}`), file, log);
+      } catch (error) {
+        failures.push(file);
+        log(error instanceof Error ? error.message : String(error));
+      }
     }
-  };
-  const npm = (args: string[], label: string) => process.platform === 'win32'
-    ? run(env.ComSpec ?? process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', 'npm.cmd', ...args], label)
-    : run('npm', args, label);
+  }
+  await Promise.all(Array.from({ length: workers }, work));
+  if (failures.length) throw new Error(`${failures.length} test files failed: ${failures.join(', ')}`);
+}
+
+export async function runBackendTests(cwd: string, scratch: string, log: CheckLog, discovered = discoverBackendTests(cwd)) {
+  // Exercise the intentional SQLite contention without unrelated suite load.
+  const files = new Set(discovered);
+  if (files.delete('db-startup.ts')) await runTestFile(cwd, join(scratch, 'db-test'), 'test/db-startup.ts', log);
+  // Start lengthy Git, Serve and runtime fixtures early to overlap their waits.
+  const priority = ['landing-startup.ts', 'github-forge.ts', 'pilot.ts', 'multi-company-forge.ts',
+    'finalisation-metadata.ts', 'serve-companies.ts', 'landings.ts', 'company-open.ts', 'host-process.ts']
+    .filter(file => files.delete(file));
+  await runTestFiles(cwd, scratch, [...priority, ...files].map(file => 'test/' + file), log);
+}
+
+// The canonical entry point and its local runtime imports. If the candidate
+// changes any of these, its npm command still runs, followed by independent discovery.
+const backendRunnerFiles = ['tools/run-tests.ts', 'src/landing-git.ts', 'src/landing-test-plan.ts', 'src/landing-worktree.ts'];
+
+function sameBackendRunner(cwd: string) {
+  const current = resolve(import.meta.dirname, '..');
+  return backendRunnerFiles.every(file => {
+    const candidate = join(cwd, file), reference = join(current, file);
+    return existsSync(candidate) && existsSync(reference) && readFileSync(candidate).equals(readFileSync(reference));
+  });
+}
+
+export async function checkCandidate(cwd: string, scratch: string, log: CheckLog) {
+  const env = checkEnv(join(scratch, 'test-home'));
+  const run = (file: string, args: string[], label: string, timeout?: number, stream?: CheckLog) =>
+    runCheck(cwd, env, log, file, args, label, timeout, stream);
+  const npm = (args: string[], label: string, timeout?: number, stream?: CheckLog) => process.platform === 'win32'
+    ? run(env.ComSpec ?? process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', 'npm.cmd', ...args], label, timeout, stream)
+    : run('npm', args, label, timeout, stream);
   await npm(['ci', '--ignore-scripts', '--no-audit', '--no-fund'], 'npm ci');
   await run(process.execPath, [join('node_modules', 'typescript', 'bin', 'tsc'), '--noEmit'], 'tsc --noEmit');
-  const discovered = () => readdirSync(join(cwd, 'test')).sort().filter(file =>
-    file.endsWith('.ts') && file !== 'smoke.ts' && !manualFixtures.has(file));
-  const runTest = (file: string, checkEnvironment = env) =>
-    run(process.execPath, ['--disable-warning=ExperimentalWarning', join('test', file)], `test/${file}`, checkEnvironment);
+
   const manifest = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8').replace(/^\uFEFF/, ''));
-  const npmFiles = manifest.config || existsSync(join(cwd, '.npmrc')) ? undefined : directNpmTests(manifest.scripts);
-  if (!npmFiles) {
-    // Candidate-defined hooks and custom commands retain their original behavior.
-    await npm(['test'], 'npm test');
-    for (const file of discovered()) await runTest(file);
+  const discovered = discoverBackendTests(cwd);
+  const scripts = manifest.scripts;
+  const ordinaryNpm = !manifest.config && !existsSync(join(cwd, '.npmrc'));
+  const npmFiles = ordinaryNpm ? directNpmTests(scripts) : undefined;
+  if (npmFiles) {
+    await runBackendTests(cwd, scratch, log, [...npmFiles, ...discovered]);
     return;
   }
 
-  const pending = new Set([...npmFiles, ...discovered()]);
-  const isolatedTest = (file: string, slot: string) => runTest(file, checkEnv(join(scratch, slot)));
-  // Exercise the intentional SQLite contention without unrelated suite load.
-  if (pending.delete('db-startup.ts')) await isolatedTest('db-startup.ts', 'db-test');
-  // Start the lengthy Git/Serve fixtures early so shorter suites can overlap them.
-  const priority = ['landings.ts', 'landing-startup.ts'].filter(file => pending.delete(file));
-  const files = [...priority, ...pending];
-  const concurrency = Math.min(4, availableParallelism());
-  let failed = false;
-  let slot = 0;
-  const runQueue = async (queue: Iterable<string>) => {
-    for (const file of queue) {
-      if (failed) return;
-      try {
-        await isolatedTest(file, `suite-${slot++}`);
-      } catch (error) {
-        failed = true;
-        throw error;
-      }
-    }
-  };
-  const workers = [];
-  if (concurrency === 1) workers.push(runQueue(files));
-  else {
-    workers.push(runQueue(files.filter(file => listenerSuites.has(file))));
-    const queue = files.filter(file => !listenerSuites.has(file)).values();
-    for (let i = 1; i < concurrency; i++) workers.push(runQueue(queue));
-  }
-  // Wait for every in-flight child before the landing removes the checkout.
-  const results = await Promise.allSettled(workers);
-  const failure = results.find(result => result.status === 'rejected');
-  if (failure) throw failure.reason;
+  const backendRunner = scripts?.test === backendNpmScript;
+  const coversDiscovery = backendRunner && ordinaryNpm
+    && !Object.hasOwn(scripts, 'pretest') && !Object.hasOwn(scripts, 'posttest') && sameBackendRunner(cwd);
+  if (process.env.HARNESS_TEST_JOBS !== undefined) env.HARNESS_TEST_JOBS = process.env.HARNESS_TEST_JOBS;
+  await npm(['test'], 'npm test', backendRunner ? BACKEND_SUITE_TIMEOUT : CHECK_TIMEOUT, log);
+  // The legacy custom-script path already assumes npm ran smoke. A changed
+  // canonical runner must prove coverage through the entire discovered suite.
+  if (!coversDiscovery) await runBackendTests(cwd, scratch, log, backendRunner ? discovered : discovered.filter(file => file !== 'smoke.ts'));
 }
 
 export async function importCandidate(target: string, candidateDir: string, candidate: string) {

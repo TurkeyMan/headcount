@@ -78,7 +78,7 @@ try {
   assert.deepEqual(view.repositories[0].required_checks, [{ name: 'Tests', publisher: 'actions' }]);
   const inert = s.ticket(1);
   assert.equal(staged.ticket(inert).status, 'signed_off', 'staged policy does not gate normal sign-off');
-  const quiet = new Host(staged, { maxConcurrent: 0, log: () => {} });
+  const quiet = new Host(staged, { maxConcurrent: 0, accountProbes: false, log: () => {} });
   quiet.tick();
   await quiet.stop();
 
@@ -103,9 +103,9 @@ try {
     pull: request => { reads.push(`pull:${request.key.company}`); assert.equal(request.credentialRef, 'broker:example'); return pull(request); },
     checks: (target, ref) => { reads.push(`checks:${target.key.company}`); return checks(target, ref); },
   };
-  assert.throws(() => new Host(active, { maxConcurrent: 0, log: () => {}, forge: new ForgeScheduler(staged, transport) }), /host company/);
+  assert.throws(() => new Host(active, { maxConcurrent: 0, accountProbes: false, log: () => {}, forge: new ForgeScheduler(staged, transport) }), /host company/);
   const scheduler = new ForgeScheduler(active, transport, () => clock);
-  const host = new Host(active, { maxConcurrent: 0, log: () => {}, forge: scheduler });
+  const host = new Host(active, { maxConcurrent: 0, accountProbes: false, log: () => {}, forge: scheduler });
   host.tick();
   host.tick();
   await scheduler.settled();

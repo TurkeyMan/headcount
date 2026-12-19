@@ -13,7 +13,7 @@ const h = new Harness();
 const NOW = new Date(Date.UTC(2026, 11, 15, 12, 0, 0));
 const ago = (s: number) => new Date(NOW.getTime() - s * 1000).toISOString();
 const close = (a: number | null, b: number, msg?: string) => assert.ok(a != null && Math.abs(a - b) < 1e-9, `${msg ?? ''} ${a} ≠ ${b}`);
-let web: { close(): Promise<void> } | undefined;
+let web: ReturnType<typeof startWeb> | undefined;
 try {
   h.definePosition({ slug: 'coder', title: 'Coder' });
   h.hire({ handle: 'manu', kind: 'human', position: 'coder' });
@@ -141,15 +141,15 @@ try {
   assert.deepEqual(burnOf(h, 'staff', 'bob', '1h', NOW).totals.cache_write_split, { turns: 0, of_turns: 1, w5m: null, w1h: null, unsplit: null });
 
   // ── HTTP route, and the company route table knows it ──
-  const port = 19000 + Math.floor(Math.random() * 10000);
-  web = startWeb(h, { me: 'manu', port });
-  await new Promise(ok => setTimeout(ok, 200));
-  const res = await fetch(`http://127.0.0.1:${port}/api/burn?scope=staff&id=ada&window=all`);
+  web = await new Promise<ReturnType<typeof startWeb>>(ready => {
+    const app = startWeb(h, { me: 'manu', port: 0, onListening: () => ready(app) });
+  });
+  const res = await fetch(`${web.url}/api/burn?scope=staff&id=ada&window=all`);
   assert.equal(res.status, 200);
   const body = await res.json() as any;
   assert.equal(body.scope.ref, '@ada');
   assert.equal(body.totals.turns, 5);
-  const bad = await fetch(`http://127.0.0.1:${port}/api/burn?scope=company&window=forever`);
+  const bad = await fetch(`${web.url}/api/burn?scope=company&window=forever`);
   assert.ok(bad.status >= 400);
   console.log('burn: ok');
 } finally {

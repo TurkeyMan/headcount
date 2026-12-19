@@ -97,10 +97,12 @@ payload.ticket_refs= {[`T-${id}`]:{short:'side update',title:'updated'}};
 await pending[0](); await new Promise(r=>setImmediate(r)); assert.match(side.textContent,/side update/);
 console.log('PASS actual renderer/panes: native anchors, literal text, original href, missing metadata, chat-only enrichment, title-only and new-message refresh');
 
-const port=Number(process.env.HARNESS_T108_PORT || 18708);
-const server=startWeb(h,{me:'manu',port});
+const port = Number(process.env.HARNESS_T108_PORT || (process.argv.includes('--serve') ? 18708 : 0));
+const server = await new Promise<ReturnType<typeof startWeb>>(ready => {
+  const app = startWeb(h, { me: 'manu', port, onListening: () => ready(app) });
+});
 try {
- const url=`http://127.0.0.1:${port}/api/conversation/C-${conv}`;
+ const url=`${server.url}/api/conversation/C-${conv}`;
  const response=await fetch(url).then(r=>r.json()) as any;
  assert.equal(response.messages[0].body,body); assert.deepEqual(response.ticket_refs,refs);
  h.db.run('UPDATE tickets SET label=? WHERE id=?','changed',id);
@@ -112,7 +114,7 @@ try {
  assert.equal(fresh.ticket_refs[`T-${id}`].short,'changed');
  console.log('PASS real HTTP response: unchanged stored bodies, title updates and new posts');
  if(process.argv.includes('--serve')) {
-   console.log(`FIXTURE http://127.0.0.1:${port}/#/conversations/C-${conv} (throwaway ${home})`);
+   console.log(`FIXTURE ${server.url}/#/conversations/C-${conv} (throwaway ${home})`);
    await new Promise(()=>{});
  }
 } finally {server.close();h.db.raw.close();rmSync(home,{recursive:true,force:true});}

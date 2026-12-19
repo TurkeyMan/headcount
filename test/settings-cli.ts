@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { get } from 'node:http';
+import { get, Server } from 'node:http';
 import { fixtureSession, seedFixtureLogin } from './fixtures/auth-client.ts';
 const scenario = process.argv[2] ?? 'override';
 assert.ok(['override', 'default', 'web'].includes(scenario));
@@ -24,12 +24,25 @@ const credentials = await seedFixtureLogin(path, [{ company_id: h.context.id, st
 process.env.HARNESS_AUTH_DB = path;
 h.db.raw.close();
 Host.prototype.start = function () {};
-const port = scenario === 'override' ? 48172 : scenario === 'default' ? 48173 : 48174;
-process.env.PORT = String(port);
+// Capture the owned CLI listener's assigned address after it binds. The invalid
+// environment port makes the override scenario prove --port takes precedence.
+process.env.PORT = scenario === 'override' ? '-1' : '0';
 process.argv = [process.execPath, 'cli.ts', scenario === 'web' ? 'web' : 'serve', '--as', 'tester',
-  ...(scenario === 'override' ? ['--max', '9', '--port', String(port)] : [])];
-await import('../src/cli.ts');
+  ...(scenario === 'override' ? ['--max', '9', '--port', '0'] : [])];
+const listen = Server.prototype.listen;
+const bound = new Promise<Server>((resolve, reject) => {
+  Server.prototype.listen = function (this: Server, ...args: unknown[]) {
+    Server.prototype.listen = listen;
+    this.once('listening', () => resolve(this));
+    this.once('error', reject);
+    return Reflect.apply(listen, this, args);
+  } as typeof listen;
+});
 try {
+  await import('../src/cli.ts');
+  const address = (await bound).address();
+  assert.ok(address && typeof address !== 'string' && address.port > 0);
+  const { port } = address;
   const url = `http://127.0.0.1:${port}`;
   const read = (cookie?: string) => new Promise<{ status: number; body: string }>((ok, bad) => {
     const req = get(url + '/api/settings', { agent: false, headers: cookie ? { cookie } : {} }, res => {
@@ -39,12 +52,7 @@ try {
     });
     req.on('error', bad);
   });
-  let response: Awaited<ReturnType<typeof read>> | undefined;
-  for (let attempt = 0; attempt < 50; attempt++) {
-    try { response = await read(); break; }
-    catch { await new Promise(r => setTimeout(r, 20)); }
-  }
-  assert.ok(response, 'fixture web listener did not start');
+  const response = await read();
   assert.equal(response.status, 401);
   const r = await read(await fixtureSession(url, credentials));
   assert.equal(r.status, 200);

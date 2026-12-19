@@ -37,10 +37,13 @@ const inline = readFileSync(process.argv.find(arg => arg.startsWith('--html='))?
 assert.ok(inline, 'Expected inline classic or module application script');
 new Function(inline[1].replace(/^import .*;\r?$/gm, '')); // Full module syntax checked separately.
 if (process.argv.includes('--empty')) h.db.run('UPDATE accounts SET usage_json=NULL');
-const port = Number(process.argv.find(a => a.startsWith('--port='))?.split('=')[1] || (process.argv.includes('--serve') ? 18094 : 18095));
-const server = process.argv.includes('--serve') && process.argv.includes('--observer')
-  ? startSignedOutWeb(h, { me: 'human', port, authDb: join(home, 'signed-out.db'), publicOrigin: '' })
-  : startWeb(h, { me: 'human', port });
+const port = Number(process.argv.find(a => a.startsWith('--port='))?.split('=')[1] || (process.argv.includes('--serve') ? 18094 : 0));
+const server = await new Promise<ReturnType<typeof startWeb>>(ready => {
+  const onListening = () => ready(app);
+  const app = process.argv.includes('--serve') && process.argv.includes('--observer')
+    ? startSignedOutWeb(h, { me: 'human', port, authDb: join(home, 'signed-out.db'), publicOrigin: '', onListening })
+    : startWeb(h, { me: 'human', port, onListening });
+});
 if (process.argv.includes('--serve')) {
   console.log(`Fixture only, no host/provider calls: ${server.url}/#/team/swap/chat; HARNESS_HOME=${home}`);
   const close = () => { server.close(); h.db.raw.close(); rmSync(home, { recursive: true, force: true }); process.exit(); };

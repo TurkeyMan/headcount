@@ -1,3 +1,23 @@
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+export const backendNpmScript = 'node --disable-warning=ExperimentalWarning tools/run-tests.ts backend';
+
+const manualFixtures = new Set([
+  'browser-restart.ts', 'codex-cost-browser.ts', 'draft-fixture.ts',
+  'gemini-switch-live.ts', 'live-shutdown.ts', 'migrate-live-copy.ts', 'shutdown-child.ts',
+]);
+
+export function discoverTests(cwd: string, directory: string): string[] {
+  return readdirSync(join(cwd, directory), { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith('.ts'))
+    .map(entry => entry.name)
+    .sort();
+}
+
+export function discoverBackendTests(cwd: string): string[] {
+  return discoverTests(cwd, 'test').filter(file => !manualFixtures.has(file));
+}
 // Only fold npm commands whose entire script is an ordinary, argument-free
 // suite invocation. Hooks and other commands keep the npm lifecycle.
 export function directNpmTests(scripts: Record<string, unknown> | undefined): string[] | undefined {

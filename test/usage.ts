@@ -97,10 +97,11 @@ try {
   assert.ok(inline, 'Expected inline classic or module application script');
   new Script(inline[1].replace(/^import .*;\r?$/gm, '')); // Full module syntax checked separately.
   const live = new Harness();
-  const port = 19000 + Math.floor(Math.random() * 10000);
-  const web = startWeb(live, { me: 'manu', port });
+  const web = await new Promise<ReturnType<typeof startWeb>>(ready => {
+    const app = startWeb(live, { me: 'manu', port: 0, onListening: () => ready(app) });
+  });
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/accounts/history/history`);
+    const res = await fetch(`${web.url}/api/accounts/history/history`);
     assert.equal(res.status, 200);
     const body = await res.json() as any;
     assert.equal(body.account, 'history');
@@ -116,7 +117,7 @@ try {
     assert.match(panel, /early/);
     assert.match(panel, /overflow-x:auto/);
     assert.match(panel, /chip err/);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/api/accounts/missing/history`)).status, 400);
+    assert.equal((await fetch(`${web.url}/api/accounts/missing/history`)).status, 400);
     live.setAccountUsage(b.id, { ok: true, checked_at: iso(56), windows: [{ key: 'weekly', label: 'weekly', used_pct: 1, resets_at: iso(60) }] });
     live.deleteAccount('other');
     const replacement = live.defineAccount({ name: 'replacement', provider: 'codex' });
@@ -138,7 +139,7 @@ try {
     assert.equal(archived.provider, 'codex');
     assert.equal(archived.windows[0].periods, 1, 'deleted account retains snapshot history');
     assert.equal(archived.windows[0].resets[0].unused_pct, 1);
-    const archives = await (await fetch(`http://127.0.0.1:${port}/api/usage-history`)).json() as any[];
+    const archives = await (await fetch(`${web.url}/api/usage-history`)).json() as any[];
     assert.equal(archives[0].account, 'other');
     const archivedPanel = JSON.stringify(await draw(archives[0], true));
     assert.match(archivedPanel, /other \(codex, deleted\)/);

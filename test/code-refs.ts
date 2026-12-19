@@ -94,9 +94,14 @@ assert.match(structuredEvent.summary, /Code references.*declared pointers/);
 assert.match(structuredEvent.summary, /refs\/heads\/updated/);
 assert.match(structuredEvent.summary, /\/pull\/43/);
 assert.equal(JSON.parse(h.db.get<any>('SELECT packet_json FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', tid)!.packet_json).brief, 'Exact source fixture');
-const port = Number(process.env.HARNESS_CODE_REF_TEST_PORT || 18684);
-const web = startWeb(h, { me: 'human', port });
-const deniedWeb = startSignedOutWeb(h, { me: 'human', port: port + 1, authDb: join(home, 'signed-out.db'), publicOrigin: '' });
+const port = Number(process.env.HARNESS_CODE_REF_TEST_PORT || (process.argv.includes('--serve') ? 18684 : 0));
+const web = await new Promise<ReturnType<typeof startWeb>>(ready => {
+  const app = startWeb(h, { me: 'human', port, onListening: () => ready(app) });
+});
+const deniedWeb = await new Promise<ReturnType<typeof startSignedOutWeb>>(ready => {
+  const app = startSignedOutWeb(h, { me: 'human', port: port === 0 ? 0 : port + 1,
+    authDb: join(home, 'signed-out.db'), publicOrigin: '', onListening: () => ready(app) });
+});
 const get = async (path: string) => (await fetch(web.url + path)).json();
 const post = async (name: string, body: object) => {
   const response = await fetch(web.url + '/api/tool/' + name, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: tid, ...body }) });

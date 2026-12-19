@@ -178,10 +178,10 @@ try {
   assert.equal(logs.filter(line => /cannot start @cid/.test(line)).length, loggedOnce, 'the same reason is logged once');
 
   // The web API behind the agent page and the sidebar shows it.
-  await new Promise<void>(resolve => { app = startWeb(h, { me: 'human', port: 18941, onListening: resolve }); });
-  const page = await fetch('http://127.0.0.1:18941/api/staff/cid').then(r => r.json());
+  await new Promise<void>(resolve => { app = startWeb(h, { me: 'human', port: 0, onListening: resolve }); });
+  const page = await fetch(app!.url + '/api/staff/cid').then(r => r.json());
   assert.equal(page.start_error?.reason, recorded.start_error, 'the agent page payload carries the start failure');
-  const state = await fetch('http://127.0.0.1:18941/api/state').then(r => r.json());
+  const state = await fetch(app!.url + '/api/state').then(r => r.json());
   assert.equal(state.staff.find((x: { handle: string }) => x.handle === 'cid')?.start_error?.reason, recorded.start_error, 'the sidebar row carries it too');
   assert.equal(state.staff.find((x: { handle: string }) => x.handle === 'ada')?.start_error, null, 'a startable agent shows none');
 
@@ -190,7 +190,7 @@ try {
   host.tick();
   assert.ok(h.activeSession(cid.id), 'the kept message starts the agent once its setting is usable');
   assert.equal(h.staff('cid').start_error, null, 'a successful start clears the recorded failure');
-  const cleared = await fetch('http://127.0.0.1:18941/api/staff/cid').then(r => r.json());
+  const cleared = await fetch(app!.url + '/api/staff/cid').then(r => r.json());
   assert.equal(cleared.start_error, null, 'and the agent page no longer shows it');
   console.log('PASS direct messages and mentions start any agent; failed agents revive; start failures are logged, recorded once, shown to the agent page, kept and cleared on the next start');
 } finally {

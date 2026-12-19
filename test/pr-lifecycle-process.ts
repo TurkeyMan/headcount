@@ -139,7 +139,7 @@ try {
       writeFileSync(codexRelease, '');
     }
     const t0 = Date.now();
-    const [code, signal] = await Promise.race([exited, delay(15_000).then(() => { throw new Error(`${mode}: shutdown did not finish with the read held:\n${output}`); })]) as [number | null, string | null];
+    const [code, signal] = await Promise.race([exited, delay(15_000, undefined, { ref: false }).then(() => { throw new Error(`${mode}: shutdown did not finish with the read held:\n${output}`); })]) as [number | null, string | null];
     assert.equal(signal, null, `${mode} was killed by ${signal}, not shut down by its handler:\n${output}`);
     assert.equal(code, 0, output);
     assert.ok(Date.now() - t0 < 15_000);

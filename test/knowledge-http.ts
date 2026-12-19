@@ -5,7 +5,9 @@ import { startWeb } from './fixtures/web-authenticated.ts';
 import { seedKnowledgeFixture } from './knowledge-fixture-data.ts';
 const h = new Harness(new DB(':memory:'));
 const { ticket } = seedKnowledgeFixture(h);
-const app = startWeb(h, { me: 'tester', port: 18932 });
+const app = await new Promise<ReturnType<typeof startWeb>>(ready => {
+  const app = startWeb(h, { me: 'tester', port: 0, onListening: () => ready(app) });
+});
 try {
   const base = app.url;
   const html = await fetch(base).then(r => r.text());
