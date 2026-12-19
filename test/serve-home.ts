@@ -155,7 +155,11 @@ try {
   });
   const getCompany = (name: string) => fetch(url + '/api/company/' + name + '/state', { headers: { cookie } });
   assert.equal((await getCompany('peer')).status, 404, 'the admin has no grant to the first registry entry');
-  assert.equal((await getCompany('legacy')).status, 200);
+  const legacyState = await getCompany('legacy');
+  assert.equal(legacyState.status, 200);
+  assert.equal((await legacyState.json()).can_import_session, true, 'a Serve with no company of its own still imports sessions');
+  const importAccounts = await fetch(url + '/api/company/legacy/session-import/accounts', { headers: { cookie } });
+  assert.equal(importAccounts.status, 200, await importAccounts.text());
   const admin = { login: 'standalone-admin', password: 'Another fixture password!' };
   assert.equal((await call('admin/users', { username: admin.login, display_name: 'Standalone', password: admin.password,
     is_server_admin: true })).status, 201);
