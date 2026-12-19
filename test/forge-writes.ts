@@ -313,7 +313,7 @@ try {
   assert.equal(pushed.previous, null);
   assert.equal(git(remote, 'rev-parse', 'refs/heads/' + branch), first, 'GitHub has the topic branch');
   assert.equal(git(remote, 'rev-parse', 'refs/heads/master'), git(seed, 'rev-parse', 'HEAD'), 'the base is untouched');
-  const mirror = join(context.home, 'mirrors', '101.git');
+  const mirror = join(context.home, 'mirrors', 'acme', 'app.git');
   assert.equal(git(mirror, 'rev-parse', 'refs/remotes/origin/' + branch), first, 'the mirror shows the pushed branch as origin/*');
   assert.ok(credentials.some(c => c.write === true) && credentials.some(c => !c.write), 'the push alone asks for the write credential');
   const encoded = Buffer.from('x-access-token:' + TOKEN).toString('base64');

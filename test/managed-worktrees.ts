@@ -146,7 +146,7 @@ try {
   assert.equal(git(path, 'branch', '--show-current'), 'coder/app');
   assert.equal(readFileSync(join(path, 'readme'), 'utf8'), 'base');
   assert.equal(readFileSync(join(me.home, 'AGENTS.md'), 'utf8'), 'instructions', 'the home root is untouched');
-  const mirror = join(context.home, 'mirrors', '101.git');
+  const mirror = join(context.home, 'mirrors', 'acme', 'app.git');
   assert.equal(git(mirror, 'config', '--get', 'core.bare'), 'true');
   assert.equal(git(mirror, 'rev-parse', 'refs/remotes/origin/master'), base);
   assert.throws(() => git(mirror, 'rev-parse', '--verify', '--quiet', 'refs/heads/master'), 'remote branches stay under origin/*');
@@ -471,6 +471,32 @@ try {
       rmSync(cloner.mirrorPath('101'), { recursive: true, force: true });
       await cloner.tick();
       assert.equal(existsSync(cloner.mirrorPath('101')), true, 'a deleted clone is made again');
+
+      // The folder is named after the repository and then stays put, because worktrees point into it.
+      const mirrors = join(root, 'linked-mirrors'), named = join(mirrors, 'acme', 'app.git');
+      const rename = (id: string, name: string) => ch.db.run('UPDATE forge_account_repositories SET name=? WHERE repo_id=?', name, id);
+      const add = (id: string, name: string) => {
+        ch.db.run("INSERT INTO forge_account_repositories (account_id,repo_id,name,base) VALUES (?,?,?,'master')", linkedAccount, id, name);
+        setProjectForgeRepository(ch, boss2, { project: 'app', account_id: linkedAccount, repository_id: id, base: 'master' });
+      };
+      assert.equal(cloner.mirrorPath('101'), named);
+      assert.equal(cloner.stagingPath('101'), join(mirrors, '.serve', 'acme', 'app.git'));
+      rename('101', 'acme/renamed');
+      assert.equal(cloner.mirrorPath('101'), named, 'a renamed repository keeps its folder');
+      add('102', 'acme/app');
+      await cloner.tick();
+      assert.equal(cloner.mirrorPath('102'), join(mirrors, '102.git'), 'a name already taken falls back to the id');
+      assert.equal(existsSync(cloner.mirrorPath('102')), true);
+      add('103', 'acme/con');
+      await cloner.tick();
+      assert.equal(cloner.mirrorPath('103'), join(mirrors, '103.git'), 'so does a name Windows reserves');
+      // A mirror made before folders had names keeps working where it is.
+      rename('102', 'acme/older');
+      ch.db.run("UPDATE forge_repository_clones SET state='cloning' WHERE repo_id='102'");
+      await cloner.tick();
+      assert.equal(cloner.mirrorPath('102'), join(mirrors, '102.git'));
+      assert.equal(existsSync(join(mirrors, 'acme', 'older.git')), false);
+      assert.ok(projectForgeRepositories(ch, 'app').every(row => row.clone_state === 'ready'));
     } finally { await cloner.stop(); ch.db.raw.close(); }
     ok('linking a repository clones it without a worktree request; failures show on the link, alert managers once, retry and report recovery');
   }

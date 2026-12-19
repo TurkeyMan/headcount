@@ -15,11 +15,11 @@ import { authorizeQueuedWrite } from './forge-writes.ts';
  *
  * Agents queue operations through the worktree tools; the company's Host runs them, because only Serve holds forge
  * credentials and a tool call cannot wait for Git. Each company keeps one bare mirror per linked repository under
- * `<company home>/mirrors/<repository id>.git` (or `$HARNESS_MIRROR_ROOT/<company key>/`), holding every remote branch under
+ * `<company home>/mirrors/<owner>/<name>.git` (or `$HARNESS_MIRROR_ROOT/<company key>/`), holding every remote branch under
  * `refs/remotes/origin/*` so agents' local topic branches never collide with remote names.
  *
  * Worktrees share the mirror's metadata, so workers can write its config. Credentials therefore never touch it: Serve fetches
- * from GitHub into a private staging repository (`<root>/.serve/<id>.git`) that no worktree links to, rewriting its config to a
+ * from GitHub into a private staging repository (`<root>/.serve/<owner>/<name>.git`) that no worktree links to, rewriting its config to a
  * fixed text after the credential arrives and right before the fetch. The mirror then fetches from staging with no credential,
  * borrowing its objects through alternates, and its base must match staging's.
  */
@@ -262,14 +262,22 @@ export class ManagedWorktrees {
   }
 
   get mirrorRoot() { return this.opts.mirrorRoot; }
-  mirrorPath(repoId: string) {
-    if (!/^[1-9]\d{0,18}$/.test(repoId)) refuse('Invalid repository ID.');
-    return join(this.opts.mirrorRoot, repoId + '.git');
-  }
+  mirrorPath(repoId: string) { return join(this.opts.mirrorRoot, this.folder(repoId) + '.git'); }
   /** Serve's private fetch repository for a mirror. No worktree links to it, so no worker Git command writes it. */
-  stagingPath(repoId: string) {
+  stagingPath(repoId: string) { return join(this.opts.mirrorRoot, '.serve', this.folder(repoId) + '.git'); }
+  private folder(repoId: string) {
     if (!/^[1-9]\d{0,18}$/.test(repoId)) refuse('Invalid repository ID.');
-    return join(this.opts.mirrorRoot, '.serve', repoId + '.git');
+    return this.h.db.get<{ folder: string }>('SELECT folder FROM forge_repository_folders WHERE repo_id=?', repoId)?.folder ?? repoId;
+  }
+  /**
+   * Name a new mirror's folder after its repository. It keeps that folder if the repository is renamed, since worktrees point
+   * into it. The id stays the name of a mirror made before this, and of one whose name is taken or reserved by Windows.
+   */
+  private nameFolder(repo: Repo) {
+    if (existsSync(this.mirrorPath(repo.repo_id)) || existsSync(this.stagingPath(repo.repo_id))) return;
+    const folder = repo.name.toLowerCase();
+    if (!folder.split('/').some(part => WINDOWS_ALIAS.test(part)))
+      this.h.db.run('INSERT OR IGNORE INTO forge_repository_folders (repo_id,folder) VALUES (?,?)', repo.repo_id, folder);
   }
 
   /** A forge merge was made or observed: fetch this repository's mirror on the next tick, before other queued work, if Serve has one. */
@@ -523,9 +531,11 @@ export class ManagedWorktrees {
   private async sync(accountId: number, repoId: string, projectId: number | null = null) {
     const repo = this.repo(accountId, repoId, projectId);
     if (!REPO.test(repo.name) || !REF.test(repo.base)) refuse('The linked repository has an invalid name or base.');
+    this.nameFolder(repo);
     const serve = join(this.opts.mirrorRoot, '.serve'), staging = this.stagingPath(repoId);
     mkdirSync(serve, { recursive: true, mode: 0o700 });
     await this.isolate(serve);
+    mkdirSync(dirname(staging), { recursive: true, mode: 0o700 });
     if (!existsSync(staging)) await this.initBare(staging, serve, () => {});
     const token = await this.opts.credentials(this.h, accountId, repoId);
     if (!token) refuse('Serve has no credential for this repository. Reconnect the forge account.');
@@ -546,6 +556,7 @@ export class ManagedWorktrees {
   /** The worker-facing mirror takes origin/* from staging, with no credential. Its base must then equal staging's. */
   private async updateMirror(trusted: string, repo: Repo, base: string) {
     const mirror = this.mirrorPath(repo.repo_id);
+    mkdirSync(dirname(mirror), { recursive: true });
     if (!existsSync(mirror)) await this.initBare(mirror, this.opts.mirrorRoot, partial =>
       writeFileSync(join(partial, 'objects', 'info', 'alternates'), join(trusted, 'objects') + '\n'));
     const real = await this.checkMirror(mirror);
