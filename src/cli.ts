@@ -363,13 +363,18 @@ async function main() {
             catch (error) { console.error(`[host] ${ch.context.id}: worktree requests disabled: ` + (error as Error).message); }
           }
           const forge = githubForge && new ForgeScheduler(ch, forgeServiceTransport(ch, githubForge));
-          if (forge) forge.writer = new ForgeWriter(ch, githubForge);
+          const writer = forge ? forge.writer = new ForgeWriter(ch, githubForge!) : undefined;
           let managedWorktrees: import('./managed-worktrees.ts').ManagedWorktrees | undefined;
           if (cmd === 'serve' && githubForge) {
             try { managedWorktrees = new ManagedWorktrees(ch, { credentials: (company, account, repo, write) => githubForge.gitToken(company, account, repo, write) }); }
             catch (error) { console.error(`[host] managed worktrees disabled for ${ch.context.id}: ${(error as Error).message}`); }
           }
-          if (forge && managedWorktrees) { const mirrors = managedWorktrees; forge.onMerge = merge => mirrors.advance(merge.key.connection, merge.key.repository); }
+          if (forge && managedWorktrees) {
+            const mirrors = managedWorktrees;
+            forge.onMerge = merge => mirrors.advance(merge.key.connection, merge.key.repository);
+            // A merge Serve makes advances this company's mirror at once, before the merge poller observes it.
+            writer!.onMerged = (account, repo) => mirrors.advance(account, repo);
+          }
           return { lifecycle, worktreeQueue, forge, managedWorktrees };
         };
         const duties = companyDuties(h, githubForge);

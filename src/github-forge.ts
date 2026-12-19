@@ -131,7 +131,7 @@ type Config = z.infer<typeof configSchema>;
 /** One repository resolved for a write: its current API path and the write-enabled account's token. */
 export type WriteRepo = { path: string; name: string; token: string; signal: AbortSignal; repoId: string };
 export type PullView = { number: number; node_id: string; url: string; state: 'open' | 'closed'; merged: boolean; draft: boolean;
-  head: string; head_ref: string; head_repo: string; base: string; title: string };
+  head: string; head_ref: string; head_repo: string; base: string; title: string; default_branch?: string };
 type Attempt = { state: string; browser: ForgeBrowser; verifier: string; installationId?: string; expires: number;
   result: ForgeConnectStatus; repositories?: RepositoryInput[] };
 type Binding = { installationId: string; repositories: RepositoryInput[] };
@@ -544,7 +544,8 @@ export class GithubForge implements ForgeService {
     return { number: Number(checked(idOf(raw.number), ID)), node_id: checked(raw.node_id, NODE), url: githubLink(raw.html_url),
       state: raw.state === 'open' ? 'open' : 'closed', merged: raw.merged === true, draft: raw.draft === true,
       head: checked(raw.head?.sha, SHA), head_ref: checked(raw.head?.ref, REF), head_repo: idOf(raw.head?.repo?.id),
-      base: checked(raw.base?.ref, REF), title: typeof raw.title === 'string' ? raw.title : '' };
+      base: checked(raw.base?.ref, REF), title: typeof raw.title === 'string' ? raw.title : '',
+      ...(typeof raw.base?.repo?.default_branch === 'string' ? { default_branch: checked(raw.base.repo.default_branch, REF) } : {}) };
   }
 
   async pull(repo: WriteRepo, number: number): Promise<PullView> {
@@ -571,6 +572,34 @@ export class GithubForge implements ForgeService {
     const result = data?.[field]?.pullRequest;
     if (result?.id !== nodeId || typeof result.isDraft !== 'boolean') throw new HarnessError('GitHub returned an unreadable answer.');
     return result.isDraft;
+  }
+
+  /**
+   * Merge a pull request only if its head is still exactly `sha`: GitHub refuses with 409 when the head moved, so a push
+   * racing the merge can never land unchecked. Returns the commit the base branch now points at.
+   */
+  async merge(repo: WriteRepo, number: number, input: { sha: string; method: 'merge' | 'squash' | 'rebase' }): Promise<string> {
+    const n = checked(String(number), ID);
+    const response = await this.api(`${repo.path}/pulls/${n}/merge`, repo.token, { method: 'PUT', signal: repo.signal,
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sha: checked(input.sha, SHA), merge_method: input.method }) });
+    if (response.status === 409) {
+      await response.body?.cancel();
+      throw new HarnessError(`GitHub did not merge: the head is no longer ${input.sha.slice(0, 12)}. Check the new head and merge again.`);
+    }
+    if (!response.ok) throw await this.refusal(response);
+    const body = await responseJson(response, 64 * 1024);
+    if (body?.merged !== true) throw new HarnessError('GitHub did not report the pull request as merged.');
+    return checked(body.sha, SHA);
+  }
+
+  /** Delete a branch of this repository. A branch that is already gone counts as deleted. */
+  async deleteBranch(repo: WriteRepo, branch: string) {
+    const ref = checked(branch, REF).split('/').map(encodeURIComponent).join('/');
+    const response = await this.api(`${repo.path}/git/refs/heads/${ref}`, repo.token, { method: 'DELETE', signal: repo.signal });
+    if (response.ok) { await response.body?.cancel(); return; }
+    const refusal = await this.refusal(response);
+    if (response.status === 422 && /Reference does not exist/i.test(refusal.message)) return;
+    throw refusal;
   }
 
   /** A conversation comment, an inline comment on a file line of the given commit, or a reply to an inline comment. */

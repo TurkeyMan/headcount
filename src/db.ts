@@ -217,7 +217,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS managed_worktrees_live ON managed_worktrees(pa
 -- Agents' writes through a write-enabled forge account: pushes of their managed worktrees and PR changes. Tools queue them;
 -- the Host, which alone holds credentials, runs them. args is the validated request; result is what forge_op_status returns.
 CREATE TABLE IF NOT EXISTS forge_write_ops (
-  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('push','pr_create','pr_update','pr_comment','pr_resolve')),
+  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('push','pr_create','pr_update','pr_comment','pr_resolve','pr_merge')),
   staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER, project_id INTEGER NOT NULL REFERENCES projects(id),
   ticket_id INTEGER REFERENCES tickets(id), account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, worktree_id INTEGER,
   pr_number INTEGER, args TEXT NOT NULL DEFAULT '{}',
@@ -684,6 +684,16 @@ export class DB {
             this.raw.exec(replacement);
             this.raw.exec(`INSERT INTO ${table}_nullable SELECT * FROM ${table}; DROP TABLE ${table}; ALTER TABLE ${table}_nullable RENAME TO ${table};`);
           }
+        });
+        // Forge write operations gained pr_merge; SQLite cannot widen a CHECK in place, so copy the rows to the current shape.
+        this.tx(() => {
+          const original = this.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name='forge_write_ops'")?.sql;
+          if (!original || original.includes("'pr_merge'")) return;
+          this.raw.exec(original.replace(/CREATE TABLE (?:IF NOT EXISTS )?forge_write_ops/i, 'CREATE TABLE forge_write_ops_rebuild')
+            .replace("'pr_resolve')", "'pr_resolve','pr_merge')"));
+          this.raw.exec(`INSERT INTO forge_write_ops_rebuild SELECT * FROM forge_write_ops; DROP TABLE forge_write_ops;
+            ALTER TABLE forge_write_ops_rebuild RENAME TO forge_write_ops;
+            CREATE INDEX IF NOT EXISTS forge_write_ops_pending ON forge_write_ops(op, id) WHERE state='pending';`);
         });
         // A legacy-table rebuild drops its indexes. Create these only after columns and constraints have migrated.
         this.raw.exec(`CREATE INDEX IF NOT EXISTS usage_samples_window ON usage_samples(account_id,window_key,id);

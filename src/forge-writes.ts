@@ -1,7 +1,8 @@
 // Agents' writes to GitHub through the company's write-enabled forge account: pushing a managed worktree's topic branch,
 // creating and updating pull requests, commenting, and resolving review threads. Tools validate and queue; the Host, which
 // alone holds credentials, runs them (pushes in the managed worktree queue, PR changes in the forge cycle). The forge cycle
-// also marks signed-off draft PRs ready once any CI gate is green on their signed-off head.
+// also marks signed-off draft PRs ready once any CI gate is green on their signed-off head. Managers merge PRs through it,
+// pinned to the head the CI gate was checked on, and the merged repository's mirror advances at once.
 import { now } from './db.ts';
 import { HarnessError, type Harness } from './harness.ts';
 import { forgeCiRules, requireWritableForgeAccount } from './forge-config.ts';
@@ -11,7 +12,7 @@ import type { PullKey } from './forge-merge.ts';
 import type { GithubForge, PullView, WriteRepo } from './github-forge.ts';
 
 type Op = {
-  id: number; op: 'push' | 'pr_create' | 'pr_update' | 'pr_comment' | 'pr_resolve'; staff_id: number; session_id: number | null;
+  id: number; op: 'push' | 'pr_create' | 'pr_update' | 'pr_comment' | 'pr_resolve' | 'pr_merge'; staff_id: number; session_id: number | null;
   project_id: number; ticket_id: number | null; account_id: number; repo_id: string; worktree_id: number | null; pr_number: number | null;
   args: string; state: 'pending' | 'ready' | 'failed'; result: string | null; error: string | null;
 };
@@ -177,6 +178,35 @@ export function queueThreadResolve(h: Harness, by: number, sessionId: number | u
   });
 }
 
+const MERGE_METHODS = ['merge', 'squash', 'rebase'] as const;
+const requireManager = (h: Harness, by: number) => {
+  if (!h.canManage(activeCaller(h, by))) refuse('Only a manager can merge pull requests.');
+};
+
+/** A manager's merge of one PR: named by URL, or the only PR linked to a ticket. Serve checks and pins its head when it runs. */
+export function queuePrMerge(h: Harness, by: number, sessionId: number | undefined,
+  args: { pr?: string; ticket?: number; method?: (typeof MERGE_METHODS)[number]; delete_branch?: boolean; head?: string }) {
+  return h.db.tx(() => {
+    requireManager(h, by);
+    if (args.head !== undefined && !/^[0-9a-f]{40}$/.test(args.head)) refuse('Give head as a full 40-character commit SHA.');
+    if (args.method !== undefined && !MERGE_METHODS.includes(args.method)) refuse('method is merge, squash or rebase.');
+    let pr = args.pr;
+    if (args.ticket !== undefined) {
+      const linked = linkedPullRequests(h, h.ticket(args.ticket).id);
+      if (pr === undefined) {
+        if (linked.length !== 1) refuse(linked.length ? `T-${args.ticket} links ${linked.length} pull requests (${linked.join(', ')}). Name one with pr.`
+          : `T-${args.ticket} links no pull request. Name one with pr.`);
+        pr = linked[0];
+      } else if (!linked.some(url => url.toLowerCase() === pr!.trim().toLowerCase().replace(/\/$/, ''))) refuse(`T-${args.ticket} does not link ${pr}.`);
+    }
+    if (pr === undefined) refuse('Name the pull request with pr, or a ticket that links exactly one.');
+    const { binding, number, url } = pullFor(h, by, sessionId, pr!);
+    return queue(h, { op: 'pr_merge', staff_id: by, session_id: sessionId ?? null, project_id: binding.project_id, ticket_id: args.ticket ?? null,
+      account_id: binding.account_id, repo_id: binding.repo_id, worktree_id: null, pr_number: number,
+      args: JSON.stringify({ url, method: args.method ?? 'merge', delete_branch: !!args.delete_branch, head: args.head }) });
+  });
+}
+
 /**
  * A queued write's authority, derived again as things are now: the requester is active, the account still allows writes,
  * the project still links the repository through it, and the requester still covers that project (and, for pr_update,
@@ -203,6 +233,7 @@ export function authorizeQueuedWrite(h: Harness, op: Pick<Op, 'op' | 'staff_id' 
     refuse('The repository is now linked through a different forge account. Make the request again.');
   if (op.op === 'pr_update' && !mayEdit(h, op.staff_id, op.repo_id, op.pr_number!, url))
     refuse('Only the PR\'s author, the assignee or owner of a live ticket that links it, or a manager can change it.');
+  if (op.op === 'pr_merge') requireManager(h, op.staff_id);
 }
 
 export function forgeOpStatus(h: Harness, id: number, by: number) {
@@ -214,7 +245,8 @@ export function forgeOpStatus(h: Harness, id: number, by: number) {
 
 // ───────────────────────────── Host side: GitHub API ─────────────────────────────
 
-export type ForgeWriteApi = Pick<GithubForge, 'writable' | 'pull' | 'createPull' | 'editPull' | 'setDraft' | 'comment' | 'resolveThread' | 'headChecks'>;
+export type ForgeWriteApi = Pick<GithubForge, 'writable' | 'pull' | 'createPull' | 'editPull' | 'setDraft' | 'comment' | 'resolveThread' | 'headChecks'
+  | 'merge' | 'deleteBranch'>;
 
 /** A project gate on this repository applies: the instance enforces CI and a project linking the repository opted in. */
 function gated(h: Harness, repoId: string) {
@@ -228,6 +260,8 @@ export class ForgeWriter {
   private readonly clock: () => number;
   /** Signed-off heads whose ready flip failed, by "ticket pr head": attempts so far and when to try again. */
   private readonly retries = new Map<string, { attempts: number; at: number }>();
+  /** Called once a merge succeeds, to advance that repository's mirror at once. */
+  onMerged?: (accountId: number, repoId: string) => void;
 
   constructor(h: Harness, api: ForgeWriteApi, clock: () => number = Date.now) {
     this.h = h;
@@ -270,6 +304,7 @@ export class ForgeWriter {
       this.rememberThread(op.repo_id, number, args.thread, resolved);
       return { pr: args.url, thread: args.thread, resolved };
     }
+    if (op.op === 'pr_merge') return this.merge(op, repo, number, args);
     return refuse('Unknown forge operation.');
   }
 
@@ -312,7 +347,7 @@ export class ForgeWriter {
   /** Mark a draft ready; under a CI gate only with green required checks on its head, and back to draft if the head moves. */
   private async markReady(op: Pick<Op, 'account_id' | 'repo_id'>, repo: WriteRepo, pull: PullView): Promise<PullView> {
     const gate = gated(this.h, op.repo_id);
-    if (gate) await this.requireGreen(op, repo, pull);
+    if (gate) await this.requireGreen(op, repo, pull, 'is ready');
     const ready = { ...pull, draft: await this.api.setDraft(repo, pull.node_id, false) };
     if (gate) {
       // GitHub cannot make ready conditional on a head: a push while it was marked returns it to draft.
@@ -326,7 +361,7 @@ export class ForgeWriter {
   }
 
   /** Every required check, by its latest attempt on exactly this head, passed. */
-  private async requireGreen(op: Pick<Op, 'account_id' | 'repo_id'>, repo: WriteRepo, pull: PullView) {
+  private async requireGreen(op: Pick<Op, 'account_id' | 'repo_id'>, repo: WriteRepo, pull: PullView, purpose: string) {
     const required = forgeCiRules(this.h, { connection: String(op.account_id), repository: op.repo_id } as PullKey);
     if (!required.length) refuse('The CI gate is on, but this repository has no required checks. A manager sets them under Projects → Required CI.');
     const observed = await this.api.headChecks(repo, pull.head, pull.base);
@@ -336,7 +371,42 @@ export class ForgeWriter {
         .sort((a, b) => b.attempt - a.attempt)[0];
       if (latest?.state !== 'success') missing.push(`${rule.name} (${latest?.state ?? 'not run'})`);
     }
-    if (missing.length) refuse(`The CI gate needs every required check to pass on head ${short(pull.head)} before the PR is ready: ${missing.join(', ')}.`);
+    if (missing.length) refuse(`The CI gate needs every required check to pass on head ${short(pull.head)} before the PR ${purpose}: ${missing.join(', ')}.`);
+  }
+
+  /**
+   * Merge an open, non-draft PR at the head Serve just read and, under a CI gate, found green: GitHub merges only that
+   * exact head. Then delete its branch if asked, advance the mirror and record who merged what.
+   */
+  private async merge(op: Op, repo: WriteRepo, number: number,
+    args: { url: string; method: 'merge' | 'squash' | 'rebase'; delete_branch: boolean; head?: string }) {
+    const pull = await this.api.pull(repo, number);
+    if (pull.state !== 'open') refuse('The pull request is ' + (pull.merged ? 'already merged' : 'closed') + '.');
+    if (pull.draft) refuse('The pull request is a draft. Only a PR marked ready for review can be merged.');
+    if (args.head && pull.head !== args.head) refuse(`The head is ${short(pull.head)}, not the expected ${short(args.head)}. Check the new head and merge again.`);
+    const gate = gated(this.h, op.repo_id);
+    if (gate) await this.requireGreen(op, repo, pull, 'is merged');
+    const commit = await this.api.merge(repo, number, { sha: pull.head, method: args.method });
+    let branch: 'deleted' | 'kept' | undefined, branchNote: string | undefined;
+    if (args.delete_branch) {
+      const bases = new Set([pull.base, pull.default_branch, ...this.h.db.all<{ base: string }>(
+        'SELECT base FROM forge_project_repositories WHERE repo_id=?', op.repo_id).map(row => row.base)]);
+      if (pull.head_repo !== op.repo_id) [branch, branchNote] = ['kept', 'The head branch is in another repository.'];
+      else if (bases.has(pull.head_ref)) [branch, branchNote] = ['kept', 'Serve never deletes a base branch.'];
+      else {
+        try { await this.api.deleteBranch(repo, pull.head_ref); branch = 'deleted'; }
+        catch (error) { [branch, branchNote] = ['kept', (error as Error).message]; }
+      }
+    }
+    try { this.onMerged?.(op.account_id, op.repo_id); } catch { /* the next fetch advances the mirror anyway */ }
+    const summary = `@${this.h.staff(op.staff_id).handle} merged ${args.url} at head ${short(pull.head)} (${args.method}) through the company forge account` +
+      `${gate ? ', with every required check green on that head' : ''}. The base branch ${pull.base} is now ${short(commit)}.`;
+    const payload = { pr: args.url, head: pull.head, commit, method: args.method, base: pull.base, ci_gate: gate, ...(branch ? { branch } : {}) };
+    if (op.ticket_id !== null) this.h.recordPrTransition(op.ticket_id, op.staff_id, 'pr.merged', summary, payload);
+    else this.h.emit({ type: 'pr.merged', entity: ['project', op.project_id], actor: op.staff_id, project_id: op.project_id, summary, payload });
+    return { pr: args.url, merged: true, head: pull.head, commit, method: args.method, base: pull.base,
+      ...(branch ? { branch: pull.head_ref, branch_deleted: branch === 'deleted', ...(branchNote ? { branch_note: branchNote } : {}) } : {}),
+      next: 'Serve advances its mirror now; worktree_fetch shows origin/' + pull.base + ' at the merge.' };
   }
 
   private async comment(repo: WriteRepo, number: number, args: { url: string; body: string; path?: string; line?: number; start_line?: number;
@@ -403,7 +473,7 @@ export class ForgeWriter {
             continue;
           }
           if (!pull.draft) { record('done', 'Already ready.'); continue; }
-          if (gated(this.h, binding.repo_id)) await this.requireGreen(binding, repo, pull);
+          if (gated(this.h, binding.repo_id)) await this.requireGreen(binding, repo, pull, 'is ready');
           await this.api.setDraft(repo, pull.node_id, false);
           const after = await this.api.pull(repo, pull.number);
           if (after.head !== signed.head) {

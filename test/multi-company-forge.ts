@@ -1,8 +1,8 @@
 // Two registered companies in one real Serve: each connects its own GitHub token, links its own repository, fetches its own
 // managed mirror with that token and has its merges observed by its own Host, which advances only its own mirror. Write
 // access is set per company, and a peer's pushes and pull requests go through its own Host and writer. Both
-// keep the same browser sign-in, Origin, grant and manager checks. Restarts keep every company's credentials and retire
-// only each company's own orphans.
+// keep the same browser sign-in, Origin, grant and manager checks. A peer's manager merges through the peer's account and
+// advances only the peer's mirror. Restarts keep every company's credentials and retire only each company's own orphans.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join } from 'node:path';
 import { runForgeServe } from './fixtures/run-forge-serve.ts';
 import { fixtureSession } from './fixtures/auth-client.ts';
-import { CLASSIC_PAT, GITHUB_PAT, inServeForgeFixture } from './fixtures/in-serve-forge.ts';
+import { CLASSIC_PAT, GITHUB_PAT, HEAD, inServeForgeFixture } from './fixtures/in-serve-forge.ts';
 import { ServeAuth } from '../src/serve-auth.ts';
 import { GithubTokenStore } from '../src/github-token-store.ts';
 import { openGithubForges } from '../src/github-forge.ts';
@@ -194,7 +194,32 @@ try {
     assert.equal(since.filter(use => use.write).length, 2, 'one write credential for the push and one for the pull request');
     assert.equal(mirrorHead(h), base, 'the other company\'s mirror is untouched');
     pass('write access is set per company, and a peer\'s push and pull request use its own Host, writer and write-enabled token');
+
+    // The peer's manager merges that pull request through the peer's account, and only the peer's mirror advances.
+    const pr8 = 'https://github.com/example/repository/pull/8';
+    await done(peerWorker, peerWorker('pr_update', { pr: pr8, draft: false }).operation, 'the peer author marks its pull request ready');
+    fixture.onPullMerge(branch => {
+      git(seed, 'fetch', '-q', 'origin');
+      git(seed, 'merge', '-q', '--no-ff', '-m', 'Merge ' + branch, 'origin/' + branch);
+      git(seed, 'push', '-q', 'origin', 'HEAD:main');
+      return git(seed, 'rev-parse', 'HEAD');
+    });
+    const manager = (name: string, args: unknown) => JSON.parse(callTool({ h: peer.h, staffId: peer.operator.id }, name, args));
+    assert.throws(() => peerWorker('pr_merge', { pr: pr8 }), /Only a manager/);
+    const before = mirrorHead(peer.h);
+    const merge = await done(manager, manager('pr_merge', { pr: pr8 }).operation, 'the peer writer merges the pull request');
+    assert.equal(merge.commit, git(fixture.root, '--git-dir=' + remote, 'rev-parse', 'refs/heads/main'));
+    assert.deepEqual(fixture.writes.slice(-2).map(w => [w.path, w.token]), [['/graphql', 'GITHUB_PAT'],
+      ['/repos/example/repository/pulls/8/merge', 'GITHUB_PAT']]);
+    assert.deepEqual(fixture.writes.at(-1)!.body, { sha: HEAD, merge_method: 'merge' }, 'the merge is pinned to the head Serve read');
+    await until('the merge advances the peer mirror', () => mirrorHead(peer.h) === merge.commit);
+    assert.notEqual(before, merge.commit);
+    assert.equal(mirrorHead(h), base, 'the other company\'s mirror does not advance');
+    assert.ok(peer.h.db.get("SELECT 1 FROM events WHERE type='pr.merged' AND actor_id=?", peer.operator.id));
+    assert.ok(!h.db.get("SELECT 1 FROM events WHERE type='pr.merged'"), 'the merge is recorded in the peer company only');
+    pass('a peer manager merges through the peer\'s own writer and account, and only the peer\'s mirror advances');
   });
+
 
   // Restart: every live credential survives. Orphans are retired by their own company only; a company Serve does not run
   // keeps its files.

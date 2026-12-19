@@ -57,18 +57,26 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
   }
   const installation = { id: 40, app_id: 100, account: { id: 30 }, repository_selection: 'selected',
     permissions: { checks: 'read', pull_requests: 'read', metadata: 'read' } };
-  const calls: { path: string; method: string; etag?: string }[] = [];
+  const calls: { path: string; method: string; etag?: string; token?: 'GITHUB_PAT' | 'CLASSIC_PAT' }[] = [];
   /** GitHub writes, with which fixture token made each. */
   const writes: { path: string; token: 'GITHUB_PAT' | 'CLASSIC_PAT'; body: Record<string, unknown> }[] = [];
   let challenge = '';
   // GitHub reports one fixed merge time with second precision.
   let mergedAt: string | undefined;
   let tokenRepos = [REPO];
+  // Pull request 8, once a peer creates it; mergeInto makes its merge on the Git remote and returns the new base commit.
+  let created: { draft: boolean; state: 'open' | 'closed'; merged: boolean; ref: string; title: string } | undefined;
+  let mergeInto: ((branch: string) => string) | undefined;
+  const pull = (number: number, pr: { draft: boolean; state: string; merged: boolean; ref: string; title: string }) => ({
+    number, node_id: 'PR_' + number, html_url: 'https://github.com/example/repository/pull/' + number, state: pr.state, merged: pr.merged,
+    draft: pr.draft, title: pr.title, head: { sha: HEAD, ref: pr.ref, repo: { id: 42 } }, base: { ref: 'main', repo: { id: 42, default_branch: 'main' } } });
   const mock = async (input: string | URL | Request, options?: RequestInit) => {
     const url = new URL(String(input)), path = url.pathname;
     const method = options?.method ?? 'GET';
     const headers = new Headers(options?.headers);
-    calls.push({ path, method, etag: headers.get('if-none-match') ?? undefined });
+    const bearer = headers.get('authorization');
+    calls.push({ path, method, etag: headers.get('if-none-match') ?? undefined,
+      ...(bearer === 'Bearer ' + GITHUB_PAT ? { token: 'GITHUB_PAT' as const } : bearer === 'Bearer ' + CLASSIC_PAT ? { token: 'CLASSIC_PAT' as const } : {}) });
     assert.equal(options?.redirect, 'error');
     assert.ok(options?.signal);
     const json = (data: unknown) => Response.json(data);
@@ -89,9 +97,24 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
       assert.ok(pat, 'pull requests are created with a token account');
       const body = JSON.parse(String(options!.body));
       writes.push({ path, token: authorization === 'Bearer ' + GITHUB_PAT ? 'GITHUB_PAT' : 'CLASSIC_PAT', body });
-      return Response.json({ number: 8, node_id: 'PR_8', html_url: 'https://github.com/example/repository/pull/8', state: 'open',
-        merged: false, draft: body.draft, title: body.title, head: { sha: HEAD, ref: body.head, repo: { id: 42 } },
-        base: { ref: body.base, repo: { id: 42 } } }, { status: 201 });
+      created = { draft: body.draft, state: 'open', merged: false, ref: body.head, title: body.title };
+      return Response.json(pull(8, created), { status: 201 });
+    }
+    if (path === '/graphql' && method === 'POST' && created) {
+      const body = JSON.parse(String(options!.body));
+      if (/markPullRequestReadyForReview/.test(body.query)) {
+        assert.equal(body.variables.id, 'PR_8');
+        writes.push({ path, token: authorization === 'Bearer ' + GITHUB_PAT ? 'GITHUB_PAT' : 'CLASSIC_PAT', body: { ready: 'PR_8' } });
+        created.draft = false;
+        return json({ data: { markPullRequestReadyForReview: { pullRequest: { id: 'PR_8', isDraft: false } } } });
+      }
+    }
+    if (path === '/repos/example/repository/pulls/8/merge' && method === 'PUT' && created) {
+      const body = JSON.parse(String(options!.body));
+      writes.push({ path, token: authorization === 'Bearer ' + GITHUB_PAT ? 'GITHUB_PAT' : 'CLASSIC_PAT', body });
+      if (body.sha !== HEAD) return Response.json({ message: 'Head branch was modified.' }, { status: 409 });
+      Object.assign(created, { state: 'closed', merged: true });
+      return json({ sha: mergeInto!(created.ref), merged: true, message: 'Pull Request successfully merged' });
     }
     if (pat) assert.equal(method, 'GET');
     if (path === '/user') return json({ id: 20, login: 'fixture-user' });
@@ -121,6 +144,7 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
       return Response.json({ number: 7, merged, merged_at: mergedAt ?? null, merge_commit_sha: merged ? 'b'.repeat(40) : null,
         head: { sha: HEAD }, base: { ref: 'main', repo: { id: 42 } } }, { headers: { etag } });
     }
+    if (path === '/repos/example/repository/pulls/8' && created) return json(pull(8, created));
     if (path === '/repos/example/repository/commits/' + HEAD + '/check-runs') return json({ total_count: 1, check_runs: [{
       id: 50, head_sha: HEAD, name: 'Build', app: { slug: 'github-actions' }, status: 'completed', conclusion: 'success',
       html_url: 'https://github.com/example/repository/actions/runs/50',
@@ -144,6 +168,8 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
     tokenInventory(repos: typeof tokenRepos) { tokenRepos = repos; },
     challenge(url: URL) { challenge = url.searchParams.get('code_challenge') ?? ''; },
     merged() { mergedAt = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString(); },
+    /** How a pr_merge of pull request 8 is made on the Git remote; returns the commit the base branch then points at. */
+    onPullMerge(merge: (branch: string) => string) { mergeInto = merge; },
     async close() {
       await web.close(); h.db.raw.close(); peer?.ch.db.raw.close();
       rmSync(root, { recursive: true, force: true, maxRetries: 3 });

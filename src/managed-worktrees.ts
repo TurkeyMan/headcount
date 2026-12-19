@@ -245,7 +245,7 @@ export class ManagedWorktrees {
   private inflight?: Promise<void>;
   private abort = new AbortController();
   private stopped = false;
-  /** Mirrors to advance after an observed merge, by "account:repository". Startup and every fetch refresh them anyway. */
+  /** Mirrors to advance after a merge, by "account:repository". Startup and every fetch refresh them anyway. */
   private readonly stale = new Set<string>();
   private readonly pruneDue = new Set<string>();
   private pruneAt = 0;
@@ -272,7 +272,7 @@ export class ManagedWorktrees {
     return join(this.opts.mirrorRoot, '.serve', repoId + '.git');
   }
 
-  /** A forge merge was observed: fetch this repository's mirror on the next tick, if Serve has one. */
+  /** A forge merge was made or observed: fetch this repository's mirror on the next tick, before other queued work, if Serve has one. */
   advance(accountId: number | string, repoId: string) {
     if (/^[1-9]\d{0,18}$/.test(repoId) && existsSync(this.mirrorPath(repoId))) this.stale.add(accountId + ':' + repoId);
   }
@@ -305,6 +305,14 @@ export class ManagedWorktrees {
   }
 
   private async cycle() {
+    const next = [...this.stale][0];
+    if (next) {
+      this.stale.delete(next);
+      const [account, repo] = next.split(':');
+      try { await this.sync(Number(account), repo); }
+      catch (error) { this.opts.log('[worktrees] mirror ' + repo + ' did not advance: ' + (error as Error).message); }
+      return;
+    }
     const op = this.h.db.get<Op>("SELECT * FROM managed_worktree_ops WHERE state='pending' ORDER BY id LIMIT 1");
     if (op) {
       try {
@@ -329,14 +337,6 @@ export class ManagedWorktrees {
         this.h.db.run("UPDATE forge_write_ops SET state='failed', error=?, finished_at=? WHERE id=? AND state='pending'",
           (error as Error).message.slice(0, 2000), now(), push.id);
       }
-      return;
-    }
-    const next = [...this.stale][0];
-    if (next) {
-      this.stale.delete(next);
-      const [account, repo] = next.split(':');
-      try { await this.sync(Number(account), repo); }
-      catch (error) { this.opts.log('[worktrees] mirror ' + repo + ' did not advance: ' + (error as Error).message); }
       return;
     }
     if (Date.now() >= this.pruneAt || this.pruneDue.size) await this.prune();
