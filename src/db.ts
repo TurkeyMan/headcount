@@ -343,6 +343,12 @@ CREATE TABLE IF NOT EXISTS forge_project_repositories (
   PRIMARY KEY (project_id, repo_id),
   FOREIGN KEY (account_id, repo_id) REFERENCES forge_account_repositories(account_id, repo_id) ON DELETE CASCADE
 );
+-- Serve's clone of each linked repository. No row: not started. error holds the last failure until a clone succeeds.
+CREATE TABLE IF NOT EXISTS forge_repository_clones (
+  repo_id TEXT PRIMARY KEY,
+  state TEXT NOT NULL CHECK (state IN ('cloning','ready','failed')),
+  error TEXT, updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS forge_ci_projects (
   project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
 );

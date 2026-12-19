@@ -7,7 +7,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { join } from 'node:path';
 import { CompanyContext } from '../src/company.ts';
 import { DB } from '../src/db.ts';
-import { setProjectForgeRepository, setVerifiedGithubToken } from '../src/forge-config.ts';
+import { projectForgeRepositories, setProjectForgeRepository, setVerifiedGithubToken } from '../src/forge-config.ts';
 import { Harness } from '../src/harness.ts';
 import { GithubForge } from '../src/github-forge.ts';
 import { GithubTokenStore } from '../src/github-token-store.ts';
@@ -412,6 +412,59 @@ try {
   try { assert.throws(() => new Host(otherCompany, { managedWorktrees: managed }), /host company/); }
   finally { otherCompany.db.raw.close(); }
   ok('the Host runs queued worktree operations for its own company only');
+
+  // ── linking a repository clones it at once; a failure is recorded, reported once, retried, and its recovery reported ──
+  {
+    const ch = new Harness(new DB(new CompanyContext(join(root, 'linked'), 'linked')));
+    const boss2 = ch.hire({ handle: 'owner', kind: 'human' }).id;
+    ch.definePosition({ slug: 'principal', title: 'Principal', can_manage: true });
+    ch.seat(boss2, 'principal');
+    ch.defineProject({ by: boss2, slug: 'app', name: 'App' });
+    const linkedAccount = setVerifiedGithubToken(ch, boss2, { installation_id: randomUUID(), credential_ref: 'github-pat:' + randomUUID(),
+      repositories: [{ name: 'acme/app', id: '101', base: 'master' }] }, { id: '5', login: 'acme', label: null }).accounts[0].id;
+    let broken: string | undefined = 'Serve has no stored GitHub token for this account.', attempts = 0;
+    const cloner = new ManagedWorktrees(ch, { mirrorRoot: join(root, 'linked-mirrors'), remoteUrl: () => remote, protocols: ['file'], run: real,
+      credentials: async () => { attempts++; if (broken) throw new Error(broken); return TOKEN; }, log: () => {} });
+    const link = () => setProjectForgeRepository(ch, boss2, { project: 'app', account_id: linkedAccount, repository_id: '101', base: 'master' })[0];
+    const shown = () => { const row = projectForgeRepositories(ch, 'app')[0]; return [row.clone_state, row.clone_error]; };
+    const alerts = () => ch.db.all<{ type: string; summary: string; staff_id: number; urgent: number }>(`SELECT e.type,e.summary,n.staff_id,n.urgent
+      FROM events e JOIN notices n ON n.event_id=e.id WHERE e.type LIKE 'forge.clone_%' ORDER BY e.id`);
+    const retryDue = () => ch.db.run("UPDATE forge_repository_clones SET updated_at='2020-01-01T00:00:00.000Z'");
+    try {
+      await cloner.tick();
+      assert.equal(attempts, 0, 'nothing is cloned before a repository is linked');
+      assert.equal(link().clone_state, 'pending');
+      await cloner.tick();
+      assert.deepEqual(shown(), ['failed', broken]);
+      assert.equal(alerts().length, 1);
+      assert.deepEqual([alerts()[0].type, alerts()[0].staff_id, alerts()[0].urgent], ['forge.clone_failed', boss2, 1]);
+      assert.match(alerts()[0].summary, /acme\/app: Serve has no stored GitHub token/);
+      await cloner.tick();
+      assert.equal(attempts, 1, 'a failed clone waits before retrying');
+      retryDue();
+      await cloner.tick();
+      assert.equal(attempts, 2);
+      assert.equal(alerts().length, 1, 'the same failure is reported once');
+      broken = 'GitHub refused the read.';
+      assert.equal(link().clone_state, 'pending', 'saving the link again retries now');
+      await cloner.tick();
+      assert.deepEqual(shown(), ['failed', broken]);
+      assert.equal(alerts().length, 2, 'a different failure is reported');
+      broken = undefined;
+      retryDue();
+      await cloner.tick();
+      assert.deepEqual(shown(), ['ready', null]);
+      assert.equal(alerts().at(-1)!.type, 'forge.clone_recovered');
+      assert.equal(git(cloner.mirrorPath('101'), 'rev-parse', 'refs/remotes/origin/master'), git(seed, 'rev-parse', 'HEAD'));
+      const settled = attempts;
+      await cloner.tick();
+      assert.equal(attempts, settled, 'a finished clone is left alone');
+      rmSync(cloner.mirrorPath('101'), { recursive: true, force: true });
+      await cloner.tick();
+      assert.equal(existsSync(cloner.mirrorPath('101')), true, 'a deleted clone is made again');
+    } finally { await cloner.stop(); ch.db.raw.close(); }
+    ok('linking a repository clones it without a worktree request; failures show on the link, alert managers once, retry and report recovery');
+  }
 
   // ── mirrors stay outside worker homes ──
   assert.throws(() => new ManagedWorktrees(h, { mirrorRoot: join(context.homesDir, 'mirrors'), credentials: async () => TOKEN }), /outside worker homes/);
