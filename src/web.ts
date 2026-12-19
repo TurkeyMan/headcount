@@ -143,7 +143,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const webFiles = opts.webFiles ?? new WebFiles();
   const port = opts.port ?? 4780;
   const ticketCursorKeys = new WeakMap<Harness, Buffer>();
-  const imports = opts.sessionImports ?? (opts.hostSettings && !hasProviderEntry(primaryHarness)
+  // Import needs a company this Serve runs: its own, or any registered one. Each company's own runtime is checked per request.
+  const imports = opts.sessionImports ?? ((opts.hostSettings && !hasProviderEntry(primaryHarness)) || opts.scheduled
     ? new SessionImports(opts.companies?.list.map(c => c.h) ?? []) : undefined);
   /** The handle a company's runtime uses on this Serve (the Serve home's own, or a scheduled company's); none for other mounts. */
   const runtimeOf = (company: { id: string; primary: boolean; h: Harness }) => company.primary ? company.h : opts.scheduled?.(company.id);
