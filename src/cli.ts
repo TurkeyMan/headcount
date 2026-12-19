@@ -174,11 +174,11 @@ const HELP = `harness — agent cooperation harness
   auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]... [--grant-all <handle>]
                                              create the first Serve admin (password from standard input); with several
                                              registered companies, name each grant or grant one handle everywhere
-  serve [--port 4780] [--max N] [--serve-home directory] [--companies file.json] [--web-dir directory]  host agents and web
+  serve [--port 4780] [--max N] [--serve-home directory] [--companies file.json] [--web-dir directory]  host agents, the API and any --web-dir client
   restart [--dry-run]                       gracefully restart the running host (manager only)
   pilot-request <pilot-directory>            submit the enrolled request to an enabled Serve
   daemon [--max N]                          host agent sessions only
-  web [--port 4780] [--web-dir directory]   web UI only (when a daemon is already running elsewhere)
+  web [--port 4780] [--web-dir directory]   API and any --web-dir client only (when a daemon runs elsewhere)
 
   say <@handle|C-5> <message>               message a person, or post to a conversation
   read <C-5>                                read a conversation
@@ -586,6 +586,8 @@ async function main() {
         catch (error) { prStatuses?.dispose(); companies?.close(); throw error; }
         const operator = registryCompanies ? '' : `, configured operator @${who}`;
         console.log(`[web] ${web.url} (login required, loopback only${operator})`);
+        console.log(webFiles?.directory ? `[web] client from ${webFiles.directory}`
+          : '[web] no web client; serving the API only (set --web-dir or HARNESS_WEB_DIR to serve one)');
       }
       await new Promise(() => {});
       break;

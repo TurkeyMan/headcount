@@ -9,7 +9,6 @@ import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
 import { callTool } from '../src/tools.ts';
 import { startWeb } from './fixtures/web-authenticated.ts';
-const { createSingleHomeAttentionAdapter } = await import(new URL('../src/web/attention.js', import.meta.url).href);
 import { LAZY_TYPES, QUIET_TYPES } from '../src/notices.ts';
 
 const home = mkdtempSync(join(tmpdir(), 'collaboration-'));
@@ -93,12 +92,9 @@ try {
   await new Promise<void>(onListening => { web = startWeb(h, { me: 'human', port: 0, onListening }); });
   try {
     const read = async (path: string) => (await fetch(web.url + '/api/' + path)).json();
-    const adapter = createSingleHomeAttentionAdapter({ context: { id: 'test', name: 'Test' },
-      readState: () => read('state'), readInbox: () => read('inbox'), markAllRead: async () => {} });
-    const data = await adapter.read({ id: 'test' });
-    const alert = data.alerts!.find((n: any) => n.type === 'collaboration.requested')!;
-    assert.deepEqual(alert.origins, [`C-${alert.origin.id}`]);
-    assert.ok(!alert.origins.includes('C-999'));
+    const alert = (await read('inbox')).find((n: any) => n.type === 'collaboration.requested')!;
+    assert.equal(alert.origin.type, 'conversation');
+    assert.ok(Number.isSafeInteger(alert.origin.id) && alert.origin.id !== 999, 'origin comes from the event, not opener text');
     assert.equal(db.get<any>('SELECT read_at FROM notices WHERE id=?', alert.id)!.read_at, null, 'read/open do not acknowledge');
     assert.equal((await read('state')).decisions.length, 0);
     for (let i = 0; i < 65; i++) open({ ...args, collaboration_id: `overflow-${i}` });

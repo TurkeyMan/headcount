@@ -11,6 +11,7 @@ import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
 import { browserCookie, ServeAuth } from '../src/serve-auth.ts';
 import { startWeb } from '../src/web.ts';
+import { fixtureWebFiles } from './fixtures/web-authenticated.ts';
 import { openWebCompanies } from '../src/web-companies.ts';
 import { publicOrigin } from '../src/web-auth.ts';
 import { fixtureSession } from './fixtures/auth-client.ts';
@@ -35,7 +36,7 @@ let web!: ReturnType<typeof startWeb>;
 const streams: AbortController[] = [];
 try {
   const companies = openWebCompanies(primary, 'operator', registry);
-  await new Promise<void>(onListening => { web = startWeb(primary, { me: 'operator', companies, port: 0, authDb, publicOrigin: '', onListening }); });
+  await new Promise<void>(onListening => { web = startWeb(primary, { me: 'operator', companies, port: 0, authDb, publicOrigin: '', webFiles: fixtureWebFiles(), onListening }); });
   const call = (path: string, { cookie, body, origin, method }: { cookie?: string; body?: unknown; origin?: string; method?: string } = {}) =>
     fetch(web.url + path, { redirect: 'manual', method: method ?? (body === undefined ? 'GET' : 'POST'),
       headers: { ...(cookie ? { cookie } : {}), ...(origin ? { origin } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },

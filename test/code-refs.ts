@@ -121,10 +121,7 @@ try {
   assert.equal((await post('code_ref_add', { repo_url: 'https://a:b@example.org', branch: 'x' })).status, 400);
   call('owner', 'code_ref_remove', { reference: pr.id, version: 1 });
   assert.equal(h.codeRefs(tid).some(r => r.id === pr.id), false);
-  const html = await (await fetch(web.url)).text();
-  const js = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/)![1];
-  new Function(js.replace(/^import .*;\r?$/gm, '')); // body syntax; full ES module is separately checked by node --check
-  console.log('PASS: add/update/remove, versions, permissions, URL validation, events, idempotent migration, handoff, HTTP and browser script syntax');
+  console.log('PASS: add/update/remove, versions, permissions, URL validation, events, idempotent migration, handoff and HTTP');
   if (process.argv.includes('--serve')) {
     console.log(`BROWSER_FIXTURE=${web.url}/#/tickets/T-${tid} HOME=${home}`);
     await new Promise(() => {});

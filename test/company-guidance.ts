@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {execFileSync} from 'node:child_process';
 import {CompanyContext} from '../src/company.ts';
 import {DB} from '../src/db.ts';
 import {Harness} from '../src/harness.ts';
@@ -62,5 +61,3 @@ try {
 } finally {
   await denied?.close();await web?.close();for(const h of fixtures)if(h.db.raw.isOpen)h.db.raw.close();rmSync(root,{recursive:true,force:true});
 }
-// The landing suite discovers .ts entries; include the pure DOM-model lifetime checks.
-process.stdout.write(execFileSync(process.execPath,[join(import.meta.dirname,'company-guidance-view.mjs')],{encoding:'utf8'}));

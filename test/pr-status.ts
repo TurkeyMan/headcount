@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPrStatusCache, githubPrLink, ticketPrLinks, type PrObservation, type PrRepository } from '../src/pr-status.ts';
 import { createGithubPrStatusObserver } from '../src/github-pr-status.ts';
-import './pr-status-ui.mjs';
 const sha=(n: number)=>String(n).repeat(40);
 const policy: PrRepository={companyId:'fixture-alpha',owner:'Example',repository:'repo',repositoryId:1,
   workflowId:2,workflowPath:'.github/workflows/full-suite.yml',workflowBlob:sha(7),jobName:'Linux landing suite',appId:15368};

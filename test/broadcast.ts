@@ -3,7 +3,6 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Script } from 'node:vm';
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'harness-broadcast-'));
@@ -212,14 +211,6 @@ try {
     const app = startWeb(h, { me: human.handle, port: 0, onListening: () => ready(app) });
   });
   try {
-    const html = await fetch(app.url).then(r => r.text());
-    const script = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/)?.[1];
-    assert.ok(script);
-    new Script(script.replace(/^import .*;\r?$/gm, ''));
-    assert.match(script, /Send an announcement/);
-    assert.match(script, /Announcement · no reply needed/);
-    assert.match(script, /Wake all idle recipients/);
-    assert.match(script, /@riley, #T-158, @\[coder\]/);
     const response = await fetch(app.url + '/api/inbox').then(r => r.json());
     assert.ok(response.some((n: { type: string; body: string }) =>
       n.type === BROADCAST_TYPE && n.body.endsWith('Private audience text')));

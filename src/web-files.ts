@@ -1,7 +1,6 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-const bundledWebDir = join(import.meta.dirname, 'web');
 const mime = new Map([
   ['.html', 'text/html; charset=utf-8'],
   ['.js', 'text/javascript; charset=utf-8'],
@@ -40,14 +39,15 @@ export function staticPath(target: string) {
 
 type WebFile = { name: string; type: string };
 
+// Serve carries no web client of its own; without a directory every page and asset is absent.
 export class WebFiles {
-  private readonly directory: string;
+  readonly directory?: string;
 
   constructor(configured?: string) {
-    const path = configured ?? bundledWebDir;
-    if (!path.trim()) throw new Error('Use a nonempty directory for --web-dir or HARNESS_WEB_DIR.');
-    this.directory = resolve(path);
-    if (configured !== undefined && !this.file('index.html'))
+    if (configured === undefined) return;
+    if (!configured.trim()) throw new Error('Use a nonempty directory for --web-dir or HARNESS_WEB_DIR.');
+    this.directory = resolve(configured);
+    if (!this.file('index.html'))
       throw new Error(`Web directory must contain a readable index.html: ${this.directory}`);
   }
 
@@ -66,7 +66,7 @@ export class WebFiles {
 
   file(name: string) {
     const type = mime.get(extname(name).toLowerCase());
-    if (!type || !name.split('/').every(safeSegment)) return null;
+    if (!this.directory || !type || !name.split('/').every(safeSegment)) return null;
     try {
       const root = realpathSync(this.directory);
       let file = this.find(root, name, type);

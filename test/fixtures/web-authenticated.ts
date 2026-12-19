@@ -5,9 +5,13 @@ import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startWeb } from '../../src/web.ts';
+import { WebFiles } from '../../src/web-files.ts';
 import { fixtureSession, seedFixtureLogin } from './auth-client.ts';
 
 export * from '../../src/web.ts';
+
+// Serve has no web client of its own; page routes answer with this placeholder unless a fixture supplies another.
+export const fixtureWebFiles = () => new WebFiles(join(import.meta.dirname, 'web-client'));
 
 function authenticatedWeb(h: Parameters<typeof startWeb>[0], opts: Parameters<typeof startWeb>[1] & { fixtureServerAdmin?: boolean }) {
   const root = mkdtempSync(join(tmpdir(), 'headcount-web-fixture-'));
@@ -16,7 +20,7 @@ function authenticatedWeb(h: Parameters<typeof startWeb>[0], opts: Parameters<ty
   let begin!: () => void;
   const listening = new Promise<void>(resolve => { begin = resolve; });
   let web: ReturnType<typeof startWeb>;
-  try { web = startWeb(h, { ...opts, port: 0, authDb: path, publicOrigin: '', onListening: begin }); }
+  try { web = startWeb(h, { webFiles: fixtureWebFiles(), ...opts, port: 0, authDb: path, publicOrigin: '', onListening: begin }); }
   catch (error) { rmSync(root, { recursive: true, force: true }); throw error; }
   const session = listening.then(async () => {
     const grants = (opts.companies?.list ?? []).map(c => ({ company_id: c.id, staff_id: c.h.staff(c.operator).id }));

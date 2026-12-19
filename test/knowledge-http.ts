@@ -10,12 +10,6 @@ const app = await new Promise<ReturnType<typeof startWeb>>(ready => {
 });
 try {
   const base = app.url;
-  const html = await fetch(base).then(r => r.text());
-  assert.ok(html.includes("import('/knowledge-base.mjs')"));
-  assert.ok(html.includes('kbActive?.dispose()'));
-  const asset = await fetch(base + '/knowledge-base.mjs');
-  assert.match(asset.headers.get('content-type')!, /javascript/);
-  assert.match(await asset.text(), /createKnowledgeList/);
   const res = await fetch(base + '/api/tool/knowledge_query', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ types: ['tickets'], tags: ['shared'], query: 'Retry' }) });
   const result = await res.json();
   assert.equal(result.ok, true);
@@ -28,5 +22,5 @@ try {
   assert.equal(denied.status, 403, 'existing same-origin mutation/tool boundary retained');
   const invalid = await fetch(base + '/api/tool/knowledge_query', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ types: ['secrets'] }) });
   assert.equal(invalid.status, 400);
-  console.log('PASS: actual ordinary HTML/asset route, HTTP query, actual ticket detail target, origin boundary, invalid type validation.');
+  console.log('PASS: HTTP query, actual ticket detail target, origin boundary, invalid type validation.');
 } finally { app.close(); h.db.raw.close(); }

@@ -239,12 +239,7 @@ function testConcurrency() {
 }
 
 function runTestFile(cwd: string, home: string, file: string, log: CheckLog) {
-  const env = checkEnv(home);
-  // Pass browser install and artifact locations through the disposable environment.
-  for (const key of ['PLAYWRIGHT_BROWSERS_PATH', 'WEB_BOOT_CHROMIUM', 'FAILURE_DIR']) {
-    if (process.env[key] !== undefined) env[key] = process.env[key];
-  }
-  return runCheck(cwd, env, log, process.execPath, ['--disable-warning=ExperimentalWarning', file], file);
+  return runCheck(cwd, checkEnv(home), log, process.execPath, ['--disable-warning=ExperimentalWarning', file], file);
 }
 
 export async function runTestFiles(cwd: string, scratch: string, files: string[], log: CheckLog) {
