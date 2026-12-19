@@ -1,6 +1,6 @@
 // Exercise the normal HTTP entry points and the first-admin CLI with two disposable company databases.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -51,7 +51,6 @@ try {
   assert.equal((await call('/api/tool/host_restart', { body: { dry_run: true } })).status, 401);
 
   // A separate non-browser process using normal HTTP gets the same denial as any unsigned caller.
-  const { execFile } = await import('node:child_process');
   const unauthenticated = await new Promise<string>((ok, fail) => execFile(process.execPath,
     ['-e', `fetch(${JSON.stringify(web.url)}+'/api/state').then(r=>console.log(r.status))`],
     { timeout: 5_000 }, (error, stdout) => error ? fail(error) : ok(stdout.trim())));
@@ -59,36 +58,51 @@ try {
 
   const cli = join(import.meta.dirname, '..', 'src', 'cli.ts');
   const password = 'Disposable Serve fixture admin password!';
-  const bootInto = (db: string, ...grants: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'auth-bootstrap', '--as', 'operator',
-    '--username', 'admin', '--email', 'admin@example.test', '--name', 'Fixture administrator', '--auth-db', db,
-    '--companies', registryPath, ...grants], {
-    env: { ...process.env, HARNESS_HOME: primary.context.home, HARNESS_COMPANY: primary.context.id },
-    input: password + '\n', encoding: 'utf8', timeout: 10_000,
+  // Keep the loopback server and fetch pool running while the bootstrap process works.
+  const bootInto = (db: string, ...grants: string[]) => new Promise<{ status: number; stdout: string; stderr: string }>((resolve, reject) => {
+    let inputError: Error | undefined;
+    const child = execFile(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'auth-bootstrap', '--as', 'operator',
+      '--username', 'admin', '--email', 'admin@example.test', '--name', 'Fixture administrator', '--auth-db', db,
+      '--companies', registryPath, ...grants], {
+      env: { ...process.env, HARNESS_HOME: primary.context.home, HARNESS_COMPANY: primary.context.id },
+      encoding: 'utf8', timeout: 10_000,
+    }, (error, stdout, stderr) => {
+      const status = error ? error.code : 0;
+      if (typeof status !== 'number') return reject(error);
+      if (!error && inputError) return reject(inputError);
+      resolve({ status, stdout, stderr });
+    });
+    child.stdin!.on('error', error => { inputError = error; });
+    child.stdin!.end(password + '\n');
   });
   // Every registered company is granted explicitly and the same way, the Serve's own database included.
-  const none = bootInto(authDb);
+  const none = await bootInto(authDb);
   assert.notEqual(none.status, 0, 'several companies need named grants');
   assert.match(none.stderr, /--grant <company>:<handle> or --grant-all <handle>/);
-  assert.notEqual(bootInto(authDb, '--grant-all', 'worker').status, 0, 'grants name active local humans in every company');
+  assert.notEqual((await bootInto(authDb, '--grant-all', 'worker')).status, 0, 'grants name active local humans in every company');
   const everywhere = join(authDb, '..', 'grant-all.db');
-  assert.equal(bootInto(everywhere, '--grant-all', 'reader').status, 0);
+  assert.equal((await bootInto(everywhere, '--grant-all', 'reader')).status, 0);
   const allGrants = new ServeAuth(everywhere);
   try {
     assert.deepEqual(allGrants.grants().map(g => g.company_id).sort(), ['primary', 'secondary']);
   } finally { allGrants.close(); }
   const onlySecondary = join(authDb, '..', 'secondary-only.db');
-  assert.equal(bootInto(onlySecondary, '--grant', 'secondary:reader').status, 0, 'no company is granted implicitly');
+  assert.equal((await bootInto(onlySecondary, '--grant', 'secondary:reader')).status, 0, 'no company is granted implicitly');
   const secondaryGrants = new ServeAuth(onlySecondary);
   try {
     assert.deepEqual(secondaryGrants.grants().map(g => g.company_id), ['secondary']);
   } finally { secondaryGrants.close(); }
   const boot = () => bootInto(authDb, '--grant', 'primary:operator', '--grant', 'secondary:reader');
-  const first = boot();
+  const first = await boot();
   assert.equal(first.status, 0, first.stderr);
   assert.doesNotMatch(first.stdout + first.stderr, /Disposable Serve fixture admin password/);
-  assert.notEqual(boot().status, 0, 'bootstrap is first-user only');
+  assert.notEqual((await boot()).status, 0, 'bootstrap is first-user only');
   const login = { login: 'admin@example.test', password };
-  assert.equal((await call('/api/auth/login', { body: login })).status, 403, 'login requires the trusted Origin');
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const denied = await call('/api/auth/login', { body: login });
+    assert.equal(denied.status, 403, 'login requires the trusted Origin');
+    assert.deepEqual(await denied.json(), { ok: false, error: 'Cross-origin request refused' });
+  }
   assert.equal((await call('/api/auth/login', { body: { ...login, password: 'incorrect' }, origin: web.url })).status, 401);
   const signedIn = await call('/api/auth/login', { body: login, origin: web.url });
   assert.equal(signedIn.status, 200);
