@@ -64,6 +64,7 @@ try {
   // the order a fast hash navigation after load can produce. Its "Open beside" must still appear once state arrives.
   let releaseState!: () => void;
   const stateHeld = new Promise<void>(ok => { releaseState = ok; });
+  const firstState = page.waitForRequest('**/api/company/*/state');
   await page.route('**/api/company/*/state', async (route: Route) => { await stateHeld; await route.continue(); }, { times: 1 });
   await page.goto(web.url + '/');
   await page.waitForURL(/\/c\/[^/]+\//);
@@ -75,6 +76,7 @@ try {
 
   {
     // Canonical routes keep their single views; "Open beside" is an explicit, separate gesture.
+    await firstState;
     await page.goto(base + '#/team/alex/activity');
     const beside = page.locator('.tabs .open-beside');
     await page.locator('.tabs').getByText('Activity').waitFor();   // member page shown while state is still held
@@ -142,7 +144,8 @@ try {
   {
     // Sends go to each pane's own destination; drafts share the existing composers' company keys.
     await pane('Alex Peer').locator('textarea').fill('to alex from pane');
-    const key = `serve-user:${await page.locator('meta[name="serve-user"]').getAttribute('content')}:harness:company:${company}:draft:dm:alex`;
+    const { id } = await (await page.request.get(web.url + '/api/auth/me')).json();
+    const key = `serve-user:${id}:harness:company:${company}:draft:dm:alex`;
     assert.equal(await page.evaluate(k => localStorage.getItem(k), key), 'to alex from pane');
     await pane('C-3').locator('textarea').fill('to group from pane');
     await pane('Alex Peer').locator('textarea').press('Enter');
@@ -172,7 +175,8 @@ try {
     await detailBox.waitFor();
     await detailBox.fill('newer text from detail');
     release();
-    const key = `serve-user:${await page.locator('meta[name="serve-user"]').getAttribute('content')}:harness:company:${company}:draft:conv:C-3`;
+    const { id } = await (await page.request.get(web.url + '/api/auth/me')).json();
+    const key = `serve-user:${id}:harness:company:${company}:draft:conv:C-3`;
     await page.waitForFunction(k => localStorage.getItem(k) === 'newer text from detail' && !document.querySelector('.write-unknowns .card'), key);
     await page.waitForTimeout(300);
     assert.equal(await page.evaluate(k => localStorage.getItem(k), key), 'newer text from detail');
@@ -284,6 +288,7 @@ try {
     await page.reload();
     await page.unroute(`**${api}tool/conv_post`);
     await page.locator('.write-unknowns .card').filter({ hasText: 'conv_post C-3' }).waitFor();
+    await page.getByRole('link', { name: '@operator', exact: true }).waitFor();
     await page.goto(base + '#/conversations/C-3/pane');
     await pane('C-3').locator('.message-journal').waitFor();
     assert.equal(await pane('C-3').getByRole('button', { name: 'Send' }).isDisabled(), true, 'lost acknowledgement stays locked after unload');

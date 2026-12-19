@@ -56,7 +56,7 @@ try{
     assert.equal(fixture.ordinary.position('coder').network??null,stored);
     await page.waitForFunction(v=>document.querySelector('#main select[aria-label="Network access"]')?.value===v,value);
    }
-   await page.goto(fixture.url+'/#/roles/new');await ordinaryTitle().waitFor();assert.equal(await page.getByRole('button',{name:'Create role',exact:true}).count(),1);
+   await page.goto(fixture.url+'/#/roles/new');const create=page.getByRole('button',{name:'Create role',exact:true});await create.waitFor();assert.equal(await create.count(),1);
    assert.equal(await page.locator('#main .split').count(),0);
   });
   await step('late ordinary Roles read cannot overwrite another configuration category',async()=>{

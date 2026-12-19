@@ -92,7 +92,7 @@ try {
   const emptyName = createAttention({ context: { id: alpha.id }, adapter: adapter(baseA, { id: alpha.id }) }); controllers.push(emptyName); await emptyName.refresh(); await emptyName.markAllRead();
   check('unknown bound company display cannot issue HTTP write', () => { assert.equal(emptyName.snapshot().scope, null); assert.equal(postCount, 1); });
   const entry = await (await fetch(baseA, { headers: { connection: 'close' } })).text();
-  check('owned HTTP serves exact combined entry with uncalled optional Attention hook', () => { assert.match(entry, /<meta name="serve-user" content="\d+">/); assert.equal(entry.replace(/<meta name="serve-user" content="\d+">/, '<!--serve-user-->'), readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8')); assert.equal((entry.match(/configureAttentionIndex\(/g)||[]).length,1,'only hook declaration, no automatic binding');assert.ok(!entry.includes('fixture-alpha')); });
+  check('owned HTTP serves exact combined entry with uncalled optional Attention hook', () => { assert.equal(entry, readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8')); assert.equal((entry.match(/configureAttentionIndex\(/g)||[]).length,1,'only hook declaration, no automatic binding');assert.ok(!entry.includes('fixture-alpha')); });
 } catch (error) { report.error = error.stack; process.exitCode = 1; console.error(error.stack); }
 finally {
   controllers.forEach(c => c.dispose());

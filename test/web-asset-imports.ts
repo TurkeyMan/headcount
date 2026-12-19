@@ -1,25 +1,26 @@
-// Every script the web page imports must be on the server's asset allowlist in src/web.ts.
-// A missing entry 404s, the browser drops the whole module graph, and the page renders blank.
+// Check that the bundled module imports resolve through the same file lookup Serve uses.
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { WebFiles } from '../src/web-files.ts';
 
 const root = join(import.meta.dirname, '..');
 const webDir = join(root, 'src', 'web');
-const served = new Set([...readFileSync(join(root, 'src', 'web.ts'), 'utf8')
-  .matchAll(/'\/assets\/([\w.-]+)'\s*:/g)].map(m => m[1]));
+const files = new WebFiles();
 
 const missing: string[] = [];
 const seen = new Set<string>();
 const visit = (file: string, from: string) => {
   if (seen.has(file)) return;
   seen.add(file);
-  if (file !== 'index.html' && !served.has(file)) { missing.push(`${file} (imported by ${from})`); return; }
-  const text = readFileSync(join(webDir, file), 'utf8');
-  for (const m of text.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"](?:\.\/|\/assets\/)([\w.-]+\.js)['"]/g)) visit(m[1], file);
+  const asset = files.file(file);
+  if (!asset) { missing.push(`${file} (imported by ${from})`); return; }
+  for (const m of asset.body.toString('utf8').matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"]((?:\.\/|\/)[\w./-]+\.m?js)['"]/g)) {
+    visit(m[1].startsWith('./') ? file.replace(/[^/]+$/, m[1].slice(2)) : m[1].slice(1), file);
+  }
 };
 visit('index.html', 'the page');
-for (const file of readdirSync(webDir).filter(f => f.endsWith('.js') && served.has(f))) visit(file, 'the allowlist');
+for (const file of readdirSync(webDir).filter(f => /\.m?js$/.test(f))) visit('assets/' + file, 'the bundled directory');
 
 assert.deepEqual(missing, [], `web scripts imported but not served by src/web.ts:\n${missing.join('\n')}`);
 console.log(`web asset imports: ${seen.size} files checked, all served`);

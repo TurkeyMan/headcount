@@ -19,6 +19,9 @@ export async function createRolesConfigurationFixture(){
  const assets=join(source,'src/web'),allowed=new Set(readdirSync(assets).filter(f=>/^[\w.-]+\.(js|css)$/.test(f)));
  scoped.setFallback(async(req:IncomingMessage,res:ServerResponse)=>{
   const url=new URL(req.url||'/',scoped.url);
+  if(url.pathname==='/api/auth/me'&&req.method==='GET'){
+   res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({id:1}));return true;
+  }
   if(url.pathname==='/'){
    const html=readFileSync(join(assets,'index.html'),'utf8'),at=html.lastIndexOf('void startCompanies().then('),end=html.indexOf('</script>',at);
    if(at<0||end<0)throw Error('Current ordinary startup boundary missing');

@@ -11,6 +11,13 @@ Set `HARNESS_SERVE_HOME` or pass `harness serve --serve-home <directory>`. The f
 `auth-bootstrap`. With the setting unset, Serve uses `HARNESS_HOME` or the default data directory. Existing
 `--companies` and `config.json` registry path settings still work.
 
+Use `--web-dir <directory>` or `HARNESS_WEB_DIR` to serve a standalone web app. The flag takes precedence.
+The directory must contain `index.html`. Serve uses `login.html` for sign-in and `serve-users.html` for
+account settings. Requests under `/assets/` look in the directory's `assets/` folder first and then in
+the directory itself. Serve reads the files on each request, so replacing assets needs no restart.
+With neither setting, Serve uses the bundled web directory when installed. If it is absent, the API
+and signed-out root readiness response remain available, and missing UI pages return HTTP 404.
+
 A Serve home can start with only a registry. Each entry names its company ID, absolute data directory and active
 local human operator. The order is used for navigation. The companies have equal scheduling and permissions.
 

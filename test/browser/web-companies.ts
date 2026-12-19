@@ -207,7 +207,8 @@ try {
     await page.goto(`${web.url}/c/openwatt/#/tickets/T-1`);
     await page.reload();   // real setItem again, without reading the inbox
     await page.getByText('OpenWatt ticket').first().waitFor();
-    const journalKey = await page.locator('meta[name="serve-user"]').getAttribute('content').then(id => `serve-user:${id}:headcount.writes`);
+    const { id } = await (await page.request.get(web.url + '/api/auth/me')).json();
+    const journalKey = `serve-user:${id}:headcount.writes`;
     await page.evaluate(key => localStorage.setItem(key, '{damaged'), journalKey);
     before = posts.length;
     await page.goto(`${web.url}/c/openwatt/#/inbox`);

@@ -3,8 +3,10 @@ import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { WebFiles } from '../src/web-files.ts';
 const here=path.dirname(fileURLToPath(import.meta.url));
 export function startFixture(frontend=path.resolve(here,'../src/web'),{composition=false}={}) {
+  const webFiles=new WebFiles(frontend);
   let legacyConversationReads=0,modelActionWrites=0;
   const person=(handle,name,state,extra={})=>({handle,name,display:name,kind:'agent',status:'active',state,
     positions:[{slug:'engineer',title:'Engineering',kind:'standing'}],model:{name:'gpt-6.1-terra',runtime:'codex',source:'session'},
@@ -28,6 +30,7 @@ export function startFixture(frontend=path.resolve(here,'../src/web'),{compositi
         if(url.pathname==='/api/tool/decision_list')return json({ok:true,result:{asked_of_you:[],asked_by_you:[]}});
         return json({ok:false,error:'Fixture is read-only; no live writes'},403);
       }
+      if(url.pathname==='/api/auth/me')return json({id:1});
       if(url.pathname==='/api/state')return json(state);
       if(url.pathname.startsWith('/api/staff/')) {
         const p=staff.find(p=>p.handle===decodeURIComponent(url.pathname.split('/').at(-1)));
@@ -42,16 +45,14 @@ export function startFixture(frontend=path.resolve(here,'../src/web'),{compositi
       if(url.pathname==='/api/conversations'){legacyConversationReads++;return json([{id:'C-1',title:'Fixture conversation',kind:'chat',status:'open',messages:0,members:['@manu','@morgan'],tags:[]}]);}
       return json({error:'Unknown fixture route '+url.pathname},404);
     }
-    const files={'/':'index.html','/assets/shell.js':'shell.js','/assets/shell.css':'shell.css'};
-    if(composition)for(const name of ['personal-conversations.js','personal-conversations.css','message-state.js','message-panes.js','message-panes.css','message-renderer.js','message-workspace.js','company-context.js','company-selector.js','attention.js','attention.css','attention-binding.js','management-application.js','management-recovery.js','role-access.js','tickets.js','markdown.js','tickets.css'])files['/assets/'+name]=name;
     if(composition && url.pathname==='/fixture/bootstrap.js'){
       res.writeHead(200,{'content-type':'text/javascript'});return res.end(readFileSync(path.join(here,'shell-composition-bootstrap.js')));
     }
-    if(!files[url.pathname])return json({error:'Unknown fixture file'},404);
-    const file=files[url.pathname];
-    res.writeHead(200,{'content-type':file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html'});
-    let content=readFileSync(path.join(frontend,file),'utf8');
-    if(composition && file==='index.html' && url.searchParams.get('composed')==='1'){
+    const file=webFiles.file(url.pathname==='/'?'index.html':url.pathname.slice(1));
+    if(!file)return json({error:'Unknown fixture file'},404);
+    res.writeHead(200,{'content-type':file.type});
+    let content=file.body.toString('utf8');
+    if(composition && url.pathname==='/' && url.searchParams.get('composed')==='1'){
       content=content.replace('<script type="module">','<script type="module">\nimport {bootstrapShellFixture} from "/fixture/bootstrap.js";');
       const marker='refresh().then(route);';
       if(!content.includes(marker))throw Error('Exact fixture bootstrap marker absent');

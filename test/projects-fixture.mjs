@@ -2,6 +2,7 @@
 import {createServer} from 'node:http';
 import {mkdtempSync,mkdirSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';import {join,resolve,dirname} from 'node:path';import {fileURLToPath} from 'node:url';
+import {WebFiles} from '../src/web-files.ts';
 const here=dirname(fileURLToPath(import.meta.url));
 export async function startProjectsFixture(){
  const home=mkdtempSync(join(tmpdir(),'projects-browser-'));process.env.HARNESS_HOME=home;
@@ -9,11 +10,12 @@ export async function startProjectsFixture(){
  const companies=[{id:'openwatt',name:'OpenWatt'},{id:'beautifulcode',name:'BeautifulCode'}],homes=new Map(),grants=new Map(companies.map(c=>[c.id,true]));
  const outcomes=[],commands=[],held=[];let delay=false,next=0;
  for(const company of companies){const path=join(home,company.id);mkdirSync(path);const h=new Harness(new DB(join(path,'harness.db')));h.hire({handle:'actor',kind:'human',name:'Synthetic actor'});h.defineProject({by:h.staff('actor').id,slug:'same',name:company.name+' project',description:'PRIVATE_DESCRIPTION_MARKER PRIVATE_TICKET_MARKER'});homes.set(company.id,h);}
- const assets=new Set(['shell.js','shell.css','company-binding.js','company-message-transport.js','company-context.js','company-selector.js','management-application.js','management-recovery.js','role-access.js','projects.js','projects.css','tickets.js','markdown.js','tickets.css','attention.js','attention.css','attention-binding.js','personal-conversations.js','personal-conversations.css','message-panes.js','message-panes.css','message-state.js','message-renderer.js','message-workspace.js']);
+ const assets=new WebFiles();
  const server=createServer(async(req,res)=>{
   const url=new URL(req.url,'http://127.0.0.1'),json=(value,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));};
   const body=async()=>{let text='';for await(const part of req){text+=part;if(text.length>10000)throw Error('Fixture payload too large');}return JSON.parse(text||'{}');};
   try{
+   if(url.pathname==='/api/auth/me'&&req.method==='GET')return json({id:1});
    if(url.pathname==='/fixture/metrics')return json({commands,outcomes});
    if(url.pathname==='/fixture/control'&&req.method==='POST'){
     const control=await body();if(control.company){if(!homes.has(control.company))return json({error:'Unknown fixture company'},400);grants.set(control.company,Boolean(control.grant));}
@@ -49,8 +51,8 @@ onOutcome:outcome=>projectLog.append(el('p',{},outcome.message)),onError:error=>
     if(!html.includes('refresh().then(route);'))throw Error('Exact entry bootstrap marker missing');
     html=html.replace('refresh().then(route);',bootstrap);res.writeHead(200,{'content-type':'text/html'});return res.end(html);
    }
-   const file=url.pathname.startsWith('/assets/')?url.pathname.slice(8):null;
-   if(file&&assets.has(file)){res.writeHead(200,{'content-type':file.endsWith('.css')?'text/css':'text/javascript'});return res.end(readFileSync(resolve(here,'../src/web',file)));}
+   const file=url.pathname.startsWith('/assets/')?assets.file(url.pathname.slice(1)):null;
+   if(file){res.writeHead(200,{'content-type':file.type});return res.end(file.body);}
    return json({error:'Unknown fixture route'},404);
   }catch(error){if(!res.headersSent)json({error:error.message},400);else res.end();}
  });

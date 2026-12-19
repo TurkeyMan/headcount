@@ -35,7 +35,8 @@ import { availableRoleWorkdirs, workerWorkdirsFromEnv } from './worker-workdirs.
 import { codeRefLabel, codeRefBranchUrl } from './code-refs.ts';
 import { forgeConnectionView, projectForgeRepositories, setForgeAccountAccess } from './forge-config.ts';
 import { activeWorktrees } from './managed-worktrees.ts';
-import { prRefLabel } from './web/pr-ref.js';
+import { prRefLabel } from './pr-ref.ts';
+import { staticPath, WebFiles } from './web-files.ts';
 import { GITHUB_CALLBACK, type GithubForge } from './github-forge.ts';
 import { ForgeConnect, type ForgeBrowser, type ForgeService } from './forge-service.ts';
 import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
@@ -134,11 +135,12 @@ const MEMORY_IMPORT_ROUTES = new Set(['POST /api/session-import/memories', 'POST
 
 export function startWeb(primaryHarness: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
   companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService; githubForge?: GithubForge; sessionImports?: SessionImports;
-  authDb?: string; serveHome?: string; serveControls?: ServeControls; publicOrigin?: string;
+  authDb?: string; serveHome?: string; webFiles?: WebFiles; serveControls?: ServeControls; publicOrigin?: string;
   /** The unfenced handle of a registered company this Serve schedules (its Host runs here); undefined for any other. */
   scheduled?: (companyId: string) => Harness | undefined;
   /** The GitHub forge of a registered company this Serve schedules, bound to its scheduling handle. */
   githubForgeOf?: (companyId: string) => GithubForge | undefined }) {
+  const webFiles = opts.webFiles ?? new WebFiles();
   const port = opts.port ?? 4780;
   const ticketCursorKeys = new WeakMap<Harness, Buffer>();
   const imports = opts.sessionImports ?? (opts.hostSettings && !hasProviderEntry(primaryHarness)
@@ -672,6 +674,12 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     res.writeHead(code, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-store' });
     res.end(typeof body === 'string' ? body : JSON.stringify(body));
   };
+  const authPagePolicy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+  const missingWebFile = (res: ServerResponse) => send(res, 404, { ok: false, error: 'Web page or asset unavailable. Check the Serve web directory.' });
+  const sendWebFile = (res: ServerResponse, file: NonNullable<ReturnType<WebFiles['file']>>) => {
+    res.writeHead(200, { 'content-type': file.type, 'cache-control': 'no-store' });
+    res.end(file.body);
+  };
   const readBody = (req: IncomingMessage, limit = 2_000_000) => new Promise<string>((ok, bad) => {
     let data = '';
     req.on('data', c => { data += c; if (data.length > limit) { bad(new HarnessError('Request too large')); req.destroy(); } });
@@ -697,6 +705,9 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       if (url.origin !== origin) return send(res, 400, { ok: false, error: 'Invalid request origin' });
       const pathname = url.pathname;
       const isApi = pathname === '/api' || pathname.startsWith('/api/');
+      const rawApi = /^\/api(?:[/?]|$)/.test(req.url);
+      const webPath = isApi && rawApi ? null : staticPath(req.url);
+      if (webPath === null && !(isApi && rawApi)) return missingWebFile(res);
       const serveApi = pathname === '/api/serve' || pathname.startsWith('/api/serve/');
       const login = pathname === '/api/auth/login' && req.method === 'POST';
       const hasAuthorization = req.headers.authorization !== undefined;
@@ -711,8 +722,13 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         return send(res, 403, { ok: false, error: 'Read-only access token' });
       // The deployed successor probe requires a non-redirecting response from the root.
       if (req.method === 'GET' && (pathname === '/login' || (pathname === '/' && !actor))) {
-        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'");
-        return send(res, 200, auth.loginPage(), 'text/html');
+        const file = webFiles.file('login.html');
+        if (!file) return pathname === '/'
+          ? send(res, 200, { ok: true, web_ui: false, message: 'Web sign-in page unavailable. Check the Serve web directory.' })
+          : missingWebFile(res);
+        res.setHeader('Content-Security-Policy', authPagePolicy);
+        const bootstrap = store.hasUsers() ? '' : '<p>Set up the first administrator from the Serve host with <code>harness auth-bootstrap</code>.</p>';
+        return send(res, 200, file.body.toString('utf8').replace('<!--bootstrap-->', bootstrap), 'text/html');
       }
       if (!actor && !login) {
         if (isApi || req.method !== 'GET') return send(res, 401, { ok: false, error: 'Sign in required' });
@@ -797,72 +813,33 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const path = scoped ? '/api' + (scoped[2] ?? '') : pathname;
       if (scoped && (path === '/api' || /^\/api\/(?:companies|company-registry|auth|serve)(?:\/|$)/.test(path)))
         return send(res, 404, { ok: false, error: 'Not found' });
-      if (req.method === 'GET' && pathname === '/account') {
-        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'");
-        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'serve-users.html'), 'utf8'), 'text/html');
-      }
-      if (req.method === 'GET' && url.pathname === '/knowledge-base.mjs')
-        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', 'knowledge-base.mjs'), 'utf8'), 'text/javascript');
-      // Explicit no-build asset allowlist; never use a request path as a filesystem path.
-      const assets: Record<string, [string, string]> = {
-        '/assets/forge-admin.js': ['forge-admin.js', 'text/javascript; charset=utf-8'],
-        '/assets/company-guidance.js': ['company-guidance.js', 'text/javascript; charset=utf-8'],
-        '/assets/review-criteria.js': ['review-criteria.js', 'text/javascript; charset=utf-8'],
-        '/assets/memory-table.js': ['memory-table.js', 'text/javascript; charset=utf-8'],
-        '/assets/claude-memory-import.js': ['claude-memory-import.js', 'text/javascript; charset=utf-8'],
-        '/assets/burn.js': ['burn.js', 'text/javascript; charset=utf-8'],
-        '/assets/member-activity.js': ['member-activity.js', 'text/javascript; charset=utf-8'],
-        '/assets/member-activity.css': ['member-activity.css', 'text/css; charset=utf-8'],
-        '/assets/autofill.js': ['autofill.js', 'text/javascript; charset=utf-8'],
-        '/assets/octicons.js': ['octicons.js', 'text/javascript; charset=utf-8'],
-        '/assets/pr-status.js': ['pr-status.js', 'text/javascript; charset=utf-8'],
-        '/assets/pr-ref.js': ['pr-ref.js', 'text/javascript; charset=utf-8'],
-        '/assets/management-application.js': ['management-application.js', 'text/javascript; charset=utf-8'],
-        '/assets/management-recovery.js': ['management-recovery.js', 'text/javascript; charset=utf-8'],
-        '/assets/role-access.js': ['role-access.js', 'text/javascript; charset=utf-8'],
-        '/assets/role-create.js': ['role-create.js', 'text/javascript; charset=utf-8'],
-        '/assets/projects.js': ['projects.js', 'text/javascript; charset=utf-8'],
-        '/assets/projects.css': ['projects.css', 'text/css; charset=utf-8'],
-        '/assets/company-binding.js': ['company-binding.js', 'text/javascript; charset=utf-8'],
-        '/assets/company-context.js': ['company-context.js', 'text/javascript; charset=utf-8'],
-        '/assets/company-selector.js': ['company-selector.js', 'text/javascript; charset=utf-8'],
-        '/assets/company-message-transport.js': ['company-message-transport.js', 'text/javascript; charset=utf-8'],
-        '/assets/tickets.js': ['tickets.js', 'text/javascript; charset=utf-8'],
-        '/assets/markdown.js': ['markdown.js', 'text/javascript; charset=utf-8'],
-        '/assets/ticket-filters.js': ['ticket-filters.js','text/javascript; charset=utf-8'],
-        '/assets/ticket-filters.css': ['ticket-filters.css','text/css; charset=utf-8'],
-        '/assets/tickets.css': ['tickets.css', 'text/css; charset=utf-8'],
-        '/assets/shell.js': ['shell.js', 'text/javascript'],
-        '/assets/panel-resizer.js': ['panel-resizer.js', 'text/javascript'],
-        '/assets/attention-binding.js': ['attention-binding.js', 'text/javascript; charset=utf-8'],
-        '/assets/attention.js': ['attention.js', 'text/javascript; charset=utf-8'],
-        '/assets/attention.css': ['attention.css', 'text/css; charset=utf-8'],
-        '/assets/shell.css': ['shell.css', 'text/css'],
-        '/assets/personal-conversations.js': ['personal-conversations.js', 'text/javascript; charset=utf-8'],
-        '/assets/personal-conversations.css': ['personal-conversations.css', 'text/css; charset=utf-8'],
-        '/assets/message-state.js': ['message-state.js', 'text/javascript'],
-        '/assets/message-renderer.js': ['message-renderer.js', 'text/javascript'],
-        '/assets/message-panes.js': ['message-panes.js', 'text/javascript'],
-        '/assets/message-workspace.js': ['message-workspace.js', 'text/javascript'],
-        '/assets/message-panes.css': ['message-panes.css', 'text/css'],
-      };
-      if (req.method === 'GET' && !scoped && path.startsWith('/assets/')) {
-        const asset = assets[path];
-        if (!asset) return send(res, 404, { error: 'Unknown asset' });
-        return send(res, 200, readFileSync(join(import.meta.dirname, 'web', asset[0]), 'utf8'), asset[1]);
-      }
-      // The retired T203 dedicated company page stays absent.
+      // The retired dedicated company page stays absent.
       if (path === '/companies' || path.startsWith('/companies/')) return send(res, 404, { ok: false, error: 'Not found' });
-      if (req.method === 'GET' && !isApi) {
-        // T-219: /c/<id>/ is the same app bound to one registered company; the page derives its API base from this path.
+      if ((req.method === 'GET' || req.method === 'HEAD') && webPath !== null) {
+        if (pathname === '/account') {
+          const file = webFiles.file('serve-users.html');
+          if (!file) return missingWebFile(res);
+          res.setHeader('Content-Security-Policy', authPagePolicy);
+          return sendWebFile(res, file);
+        }
+        const name = page ? webPath.split('/').slice(2).join('/') : webPath;
+        if (name === 'assets' || name.startsWith('assets/') || /\.[^/]+$/.test(name)) {
+          // The standalone sign-in and account pages are only served through their routes above.
+          if (/(?:^|\/)(?:login|serve-users)\.html$/i.test(name) || (!staff && /\.html$/i.test(name)))
+            return missingWebFile(res);
+          const file = webFiles.file(name);
+          return file ? sendWebFile(res, file) : missingWebFile(res);
+        }
+
+        // Company URLs use the same app with a company-scoped API base.
         if (page && !page[2]) { res.writeHead(308, { location: `/c/${page[1]}/`, 'cache-control': 'no-store' }); return res.end(); }
         if (!staff) {
           const first = visible()[0];
           if (first) { res.writeHead(303, { location: `/c/${first.id}/`, 'cache-control': 'no-store' }); return res.end(); }
           return send(res, 403, '<!doctype html><meta charset="utf-8"><title>Company access</title><p>No company access. Ask a Serve administrator for a grant.</p><p><a href="/account">Account settings</a></p>', 'text/html');
         }
-        const html = readFileSync(join(import.meta.dirname, 'web', 'index.html'), 'utf8').replace('<!--serve-user-->', `<meta name="serve-user" content="${actor.id}">`);
-        return send(res, 200, html, 'text/html');
+        const file = webFiles.file('index.html');
+        return file ? sendWebFile(res, file) : missingWebFile(res);
       }
       if (!company || !staff) return send(res, 404, { ok: false, error: 'Unknown company' });
       if (path === '/api/tool/host_restart' || path === '/api/tool/host_hold_release')

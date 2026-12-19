@@ -1,9 +1,9 @@
 // Opt-in Tickets query. Uses only the already-bound single-home Harness/DB;
 // this does not establish a future company/principal authorization boundary.
 import {createHmac,randomBytes,timingSafeEqual,createHash} from 'node:crypto';
-import {Harness,HarnessError} from './harness.ts';
+import {Harness,HarnessError,TICKET_STATUSES} from './harness.ts';
 import type {Ticket} from './harness.ts';
-import {TICKET_STATES} from './web/ticket-filters.js';
+const ticketStates: readonly string[] = TICKET_STATUSES;
 const rank="CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END";
 type Key=[number,string,number,number];
 const keyOf=(t:Ticket):Key=>[t.due_at==null?1:0,t.due_at||'',({urgent:0,high:1,normal:2} as Record<string,number>)[t.priority]??3,t.id];
@@ -13,7 +13,7 @@ export function createTicketPageQuery<T=Ticket>(h:Harness,principalId:number,sum
   const sign=(body:string)=>createHmac('sha256',secret).update(body).digest();
   return (params:URLSearchParams)=>{
     const states=[...new Set(params.getAll('state'))].sort(),tags=[...new Set(params.getAll('tag'))].sort();
-    if(states.some(s=>!TICKET_STATES.includes(s)))throw new HarnessError('Unsupported ticket state.');
+    if(states.some(s=>!ticketStates.includes(s)))throw new HarnessError('Unsupported ticket state.');
     if(tags.length>50||tags.some(t=>!t||t.length>128||/[\x00-\x1f]/.test(t)))throw new HarnessError('Invalid ticket tags.');
     const rawLimit=params.get('limit');const limit=rawLimit==null?200:Number(rawLimit);
     if(!Number.isInteger(limit)||limit<1||limit>200)throw new HarnessError('Ticket page limit must be an integer from 1 to 200.');
