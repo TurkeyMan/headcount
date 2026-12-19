@@ -97,8 +97,10 @@ if (!isMainThread) {
       if (kind !== 'fresh') {
         db = new DB(path);
         db.run("INSERT INTO staff(id,handle,name,kind,created_at) VALUES(1,'sentinel','Preserved','human','fixture')");
+        db.run("INSERT INTO positions(slug,title,created_at) VALUES('sentinel','Preserved role','fixture')");
         if (kind === 'legacy') db.raw.exec(`ALTER TABLE staff DROP COLUMN model;
           ALTER TABLE positions DROP COLUMN worker_models; ALTER TABLE sessions DROP COLUMN active_prompt;
+          ALTER TABLE positions DROP COLUMN review_criteria;
           ALTER TABLE sessions DROP COLUMN switch_json; ALTER TABLE notices DROP COLUMN claimed_session;`);
         db.raw.close();
       }
@@ -107,6 +109,8 @@ if (!isMainThread) {
       const migrated = new DB(path);
       for (const [table, column] of [['positions', 'worker_models'], ['sessions', 'active_prompt'], ['sessions', 'switch_json'], ['notices', 'claimed_session']])
         assert.ok(migrated.all<{ name: string }>(`PRAGMA table_info(${table})`).some(c => c.name === column));
+      if (kind !== 'fresh')
+        assert.equal(migrated.get<{ review_criteria: string }>("SELECT review_criteria FROM positions WHERE slug='sentinel'")?.review_criteria, '[]');
       migrated.raw.close();
       console.log(`ok - four concurrent ${kind} constructors and repeated reopen`);
     }

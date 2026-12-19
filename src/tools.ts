@@ -54,13 +54,15 @@ tool('finalisation_metadata_get', 'Read metadata-only finalisation history and d
 }, (c, a) => readFinalisationMetadata(c.h, parseId(a.ticket), a.kind, a.record), true);
 const startupText = z.string().max(8000);
 const startupRecord = z.object({ slug: z.string(), text: startupText }).strict();
-tool('startup_guidance_set', 'Configure company, project and role startup guidance in this company, and the company and project review criteria. Saving the company record enables repository templates for new sessions. Omitted fields stay as they are. A criteria list replaces the stored list in full; every new review round must answer each criterion by id.', {
+const scopedReviewCriteria = z.array(z.object({ slug: z.string(), criteria: reviewCriteriaSchema }).strict()).max(100);
+tool('startup_guidance_set', 'Configure startup guidance and review criteria for the company, projects and roles. Saving the company record enables repository templates for new sessions. Omitted fields stay as they are. A criteria list replaces the stored list in full; every new review round must answer each applicable criterion by id.', {
   company: z.object({ name: z.string().trim().min(1).max(160), text: startupText }).strict().optional(),
   projects: z.array(startupRecord).max(100).optional(), roles: z.array(startupRecord).max(100).optional(),
   review_criteria: z.object({
     company: reviewCriteriaSchema.optional().describe('Ordered company criteria [{id, text}]; [] clears them'),
-    projects: z.array(z.object({ slug: z.string(), criteria: reviewCriteriaSchema }).strict()).max(100).optional(),
-  }).strict().optional().describe('T-245: ordered {id, text} criteria each review must check off (company first, then the ticket\'s project)'),
+    projects: scopedReviewCriteria.optional(),
+    roles: scopedReviewCriteria.optional(),
+  }).strict().optional().describe('Ordered {id, text} criteria each review must check off (company, ticket project, assignee role)'),
 },(c, a) => { requireManager(c); c.h.setStartupGuidance(c.staffId, a); return { saved: true }; });
 tool('startup_homes_backfill', 'Inventory existing company session homes and optionally create their missing instruction pair. Defaults to preview. Preserves existing instruction files, skips running and missing homes, and never starts or restarts sessions.', {
   apply: z.boolean().default(false),
@@ -222,7 +224,7 @@ tool('position_define', 'Create or update a position (role). Requires management
     a.exhaustion_migration && a.exhaustion_migration !== 'off' && hasProviderEntry(c.h) ? `Exhaustion migration: ${MIGRATION_NOT_APPLIED}` : ''].filter(Boolean);
   return `Position ${p.slug} "${p.title}" saved${notes.map(n => `. ${n}`).join('')}`;
 });
-tool('position_clone', 'Create a role as a copy of another: same reporting line, kind, project, prompt, responsibilities, management rights, account/model choices with effort, network, quota handling and expertise. Occupants and side-context are not copied. Shell access is copied only when you may set it, and extra folders only when a human clones. Requires management rights.', {
+tool('position_clone', 'Create a role as a copy of another: same reporting line, kind, project, prompt, responsibilities, review criteria, management rights, account/model choices with effort, network, quota handling and expertise. Occupants and side-context are not copied. Shell access is copied only when you may set it, and extra folders only when a human clones. Requires management rights.', {
   source: z.string().describe('Slug of the role to copy'),
   slug: z.string().max(60).describe('Slug for the new role'),
   title: z.string().max(200).describe('Title for the new role'),

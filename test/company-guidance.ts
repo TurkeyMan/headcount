@@ -55,8 +55,24 @@ try {
   const criteria=[{id:'minimal-patch',text:'Minimal patch'}];
   assert.equal((await call('/api/company/alpha/tool/startup_guidance_set',{review_criteria:{company:criteria}})).status,200);
   const projectCriteria=[{slug:'empty',name:'Empty project',criteria:[]},{slug:'shared',name:'Shared project',criteria:[]}];
-  assert.deepEqual((await call('/api/company/alpha/review-criteria')).value,{company:criteria,projects:projectCriteria});
-  assert.deepEqual((await call('/api/company/beta/review-criteria')).value,{company:[],projects:projectCriteria});
+  const worker={slug:'worker',title:'Worker',criteria:[]};
+  const roleCriteria=[...criteria,{id:'entry-points',text:'Exercise normal entry points'}];
+  const roleWrite={review_criteria:{roles:[{slug:'worker',criteria:roleCriteria}]}};
+  assert.equal((await call('/api/company/alpha/tool/startup_guidance_set',roleWrite)).status,200);
+  assert.deepEqual((await call('/api/company/alpha/review-criteria')).value,{
+    company:criteria,projects:projectCriteria,roles:[{...worker,criteria:roleCriteria}],
+  });
+  assert.deepEqual((await call('/api/company/beta/review-criteria')).value,{company:[],projects:projectCriteria,roles:[worker]});
+  assert.equal((await call('/api/company/alpha/tool/startup_guidance_set',{
+    review_criteria:{roles:[{slug:'worker',criteria:[...criteria,...criteria]}]},
+  })).status,400);
+  const clearRole={slug:'worker',criteria:[]};
+  assert.equal((await call('/api/company/alpha/tool/startup_guidance_set',{
+    review_criteria:{roles:[clearRole,{slug:'unknown',criteria}]},
+  })).status,400);
+  assert.deepEqual((await call('/api/company/alpha/review-criteria')).value.roles,[{...worker,criteria:roleCriteria}]);
+  assert.equal((await call('/api/company/alpha/tool/startup_guidance_set',{review_criteria:{roles:[clearRole]}})).status,200);
+  assert.deepEqual((await call('/api/company/alpha/review-criteria')).value,{company:criteria,projects:projectCriteria,roles:[worker]});
   assert.equal((await call('/api/company/alpha/tool/startup_guidance_set',{review_criteria:{company:[...criteria,...criteria]}})).status,400);
   for(const company of [{name:' ',text:''},{name:'x'.repeat(161),text:''},{name:'valid',text:'x'.repeat(8001)}])
     assert.equal((await call('/api/company/beta/tool/startup_guidance_set',{company})).status,400);
@@ -76,6 +92,13 @@ try {
   const refused=await fetch(denied!.url+'/api/company-guidance',{headers:{cookie}});
   assert.equal(refused.status,404);
   assert.equal(Object.hasOwn(await refused.json(),'projects'),false);
+  const roleRead=await fetch(denied!.url+'/api/review-criteria',{headers:{cookie}});
+  assert.equal(roleRead.status,404);
+  assert.equal(Object.hasOwn(await roleRead.json(),'roles'),false);
+  assert.equal((await fetch(denied!.url+'/api/tool/startup_guidance_set',{
+    method:'POST',headers:{cookie,origin:denied!.url,'content-type':'application/json'},body:JSON.stringify(roleWrite),
+  })).status,404);
+  assert.deepEqual(a.reviewCriteria().roles,[worker]);
   assert.equal(a.startupGuidance()!.company_text,'Alpha only');
   for(const h of fixtures)assert.equal(h.db.get<{n:number}>('SELECT COUNT(*) n FROM sessions')!.n,0);
   console.log('PASS guidance HTTP: two-home isolation, authenticated reads and writes, no GET writes, existing validation and origin/JSON gates; no sessions');
