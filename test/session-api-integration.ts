@@ -46,9 +46,7 @@ try {
     ...staff.sessions[0],home:recordedHome,progress:{summary:'Checking the session API',at,refs:[]},
   });
   assert.deepEqual((await get('staff/agent')).sessions,staff.sessions);
-  h.db.run("UPDATE sessions SET status='done',keep_home=0 WHERE id=?",sid);
+  h.db.run("UPDATE sessions SET status='done',keep_home=1 WHERE id=?",sid);
   assert.equal((await get(`session/S-${sid}`)).home,null);
-  h.db.run('UPDATE sessions SET keep_home=1 WHERE id=?',sid);
-  assert.equal((await get(`session/S-${sid}`)).home,recordedHome);
   console.log('PASS combined real HTTP: shared session fields, detail-only authorized progress and home, switching, records, cache, resumability and cost');
 } finally {web.close();await new Promise(resolve=>setTimeout(resolve,100));h.db.raw.close();rmSync(home,{recursive:true,force:true});}

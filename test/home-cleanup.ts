@@ -206,7 +206,7 @@ function started(h: InstanceType<typeof Harness>, homes: string, handle = 'worke
 }
 
 {
-  // Retirement, pool removal and handovers no longer keep homes; an explicit keep_home does; shared homes wait for their last user.
+  // Retirement, pool removal and handovers end sessions. Shared homes wait for their last user.
   const { h, homes, call } = fixture();
   const retiree = started(h, homes);
   h.takeNotices(h.staff('worker').id);
@@ -241,15 +241,7 @@ function started(h: InstanceType<typeof Harness>, homes: string, handle = 'worke
   h.db.run("UPDATE sessions SET status='done', ended_at=? WHERE id=?", new Date().toISOString(), successor.id);
   assert.deepEqual(sweepHomes(h, later()).removed, [pooled.home]);
 
-  // An explicit keep is honoured indefinitely.
-  h.hire({ handle: 'keeper', kind: 'agent', position: 'coder', manager: 'owner' });
-  const kept = started(h, homes, 'keeper', 'running');
-  call('keeper', 'session_end', { summary: 'Done; home kept for inspection.', keep_home: true }, kept.sid);
-  h.db.run("UPDATE sessions SET status='done', ended_at=? WHERE id=?", new Date().toISOString(), kept.sid);
-  const sweep = sweepHomes(h, later());
-  assert.deepEqual(sweep.removed, []);
-  assert.deepEqual(sweep.kept, [{ home: kept.home, why: `S-${kept.sid} asked to keep its home` }]);
-  ok('retire, pool removal and handover leave homes to be erased; explicit keep_home and live successors keep them');
+  ok('retire, pool removal and handover leave homes to be erased after the last session ends');
 }
 
 {
@@ -283,7 +275,7 @@ function started(h: InstanceType<typeof Harness>, homes: string, handle = 'worke
 
 {
   // Durable across restarts: a new host finds ended homes on disk at start and on its periodic tick, with no memory of earlier attempts.
-  const { h, homes } = fixture();
+  const { h, homes, call } = fixture();
   const ended = started(h, homes, 'worker', 'done');
   h.db.run('UPDATE sessions SET ended_at=? WHERE id=?', new Date(Date.now() - 2 * HOME_GRACE_MS).toISOString(), ended.sid);
   const logs: string[] = [];
@@ -300,9 +292,15 @@ function started(h: InstanceType<typeof Harness>, homes: string, handle = 'worke
   host.tick();
   assert.ok(!fs.existsSync(later2.home), 'removed by the periodic sweep');
 
-  // finish() erases at once.
-  const finishing = started(h, homes, 'worker', 'idle');
-  host['finish'](h.session(finishing.sid), 'done');
+  // Old callers can still end their session, and an old flag cannot skip immediate cleanup.
+  const finishing = started(h, homes, 'worker', 'running');
+  call('worker', 'session_end', { summary: 'Work delivered.', keep_home: true }, finishing.sid);
+  const requested = h.session(finishing.sid);
+  assert.equal(requested.end_requested, 1);
+  assert.equal(requested.summary, 'Work delivered.');
+  assert.equal(requested.keep_home, 0);
+  h.db.run('UPDATE sessions SET keep_home=1 WHERE id=?', finishing.sid);
+  host['finish'](h.session(finishing.sid));
   assert.ok(!fs.existsSync(finishing.home));
   assert.ok(h.session(finishing.sid).home_removed_at, 'the removal is recorded on the session');
   await host.stop(0);
@@ -367,27 +365,42 @@ function started(h: InstanceType<typeof Harness>, homes: string, handle = 'worke
 }
 
 {
-  // Migration: homes kept implicitly by older retire/handover code become erasable; an explicit session_end keep stays.
-  const base = fs.mkdtempSync(join(root, 'migrate-')), file = join(base, 'harness.db');
-  let h = new Harness(new DB(file));
-  h.definePosition({ slug: 'manager', title: 'Manager', can_manage: true });
-  h.hire({ handle: 'owner', kind: 'human', position: 'manager' });
-  const me = h.staff('owner').id, at = new Date().toISOString();
-  const add = (end_requested: number, summary: string | null) => h.db.insert(`INSERT INTO sessions (staff_id,status,keep_home,end_requested,summary,home_dir,created_at,updated_at,ended_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-    me, 'done', 1, end_requested, summary, join(base, 'homes', 'x'), at, at, at);
-  const retired = add(0, null), handed = add(1, 'Handed over to S-12.'), explicit = add(1, 'Done; home retained for inspection.');
-  h.db.raw.exec('ALTER TABLE sessions DROP COLUMN home_removed_at');
+  // Upgrade a database that already supports durable cleanup and still has explicit legacy retention.
+  const { h, base, homes } = fixture();
+  const ended = ['done', 'failed'].map(status => started(h, homes, 'worker', status));
+  const live = ['queued', 'running', 'idle'].map(status => {
+    h.hire({ handle: status, kind: 'agent', position: 'coder', manager: 'owner' });
+    return started(h, homes, status, status);
+  });
+  const external = join(homes, 'external-claude');
+  fs.mkdirSync(external);
+  fs.symlinkSync(outside, join(ended[0].home, 'node_modules'), 'junction');
+  const past = new Date(Date.now() - 2 * HOME_GRACE_MS).toISOString();
+  for (const { sid } of [...ended, ...live]) {
+    h.db.run('UPDATE sessions SET keep_home=1, end_requested=1, summary=? WHERE id=?', 'Kept for inspection.', sid);
+  }
+  for (const { sid } of ended) h.db.run('UPDATE sessions SET ended_at=? WHERE id=?', past, sid);
   h.db.raw.close();
-  h = new Harness(new DB(file));
-  assert.equal(h.session(retired).keep_home, 0);
-  assert.equal(h.session(handed).keep_home, 0);
-  assert.equal(h.session(explicit).keep_home, 1);
-  h.db.run('UPDATE sessions SET keep_home=1 WHERE id=?', retired);
-  h.db.raw.close();
-  h = new Harness(new DB(file));
-  assert.equal(h.session(retired).keep_home, 1, 'the reset runs once');
-  h.db.raw.close();
-  ok('one-time migration clears implicit keep_home flags and keeps explicit ones');
+
+  const upgraded = new Harness(new DB(join(base, 'harness.db')));
+  for (const { sid } of ended) assert.equal(upgraded.session(sid).keep_home, 0);
+  for (const { sid } of live) assert.equal(upgraded.session(sid).keep_home, 1);
+
+  const host = new Host(upgraded, { maxConcurrent: 0, debounceMs: 0, log: () => {}, sharedWorkdirs: [] });
+  host['usageDue'] = Infinity;
+  host.start();
+  try {
+    for (const { home, sid } of ended) {
+      assert.ok(!fs.existsSync(home), `${home} was swept at startup`);
+      assert.ok(upgraded.session(sid).home_removed_at);
+    }
+    for (const dir of [...live.map(s => s.home), external]) assert.ok(fs.existsSync(dir), `${dir} is kept`);
+    assert.deepEqual(fs.readdirSync(outside), ['live-package.js'], 'the junction target survives');
+  } finally {
+    await host.stop(0);
+    upgraded.db.raw.close();
+  }
+  ok('opening an old database clears ended retention and startup sweeps those homes safely');
 }
 
 for (const h of opened) { try { h.db.raw.close(); } catch { /* already closed */ } }

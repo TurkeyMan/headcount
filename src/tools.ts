@@ -771,10 +771,10 @@ tool('sessions_list', 'Agent sessions and their state (queued, running, idle, do
 }, (c, a) => c.h.listSessions({ ...a, before_id: a.before_id === undefined ? undefined : parseId(a.before_id) }));
 tool('sessions_summary', 'Full-population durable database session counts, independent of the sessions_list page limit. Does not observe host capacity, runnable queues, account holds, process liveness or why work is idle. Same organisation-wide visibility as sessions_list; no prompts, tokens or credentials.', {}, c => c.h.sessionsSummary());
 tool('session_end', 'End your session for good: you have finished (or been told to stop) and have nothing to wait for. Before calling it: any ticket you work is done or cancelled (not merely in "review": a worker in review stays idle to answer the reviewer; with no ticket, or when told to stop, end once the work is delivered), anything worth keeping is in the vault or a granted workdir, and lasting knowledge is in the KB. If you are only waiting on someone, do not call this; just finish your turn and you will be woken when a notice arrives.', {
-  summary: z.string().describe('What you did and where the outcome is, for your manager'), keep_home: z.boolean().optional().describe('Leave the home directory on disk for inspection'),
+  summary: z.string().describe('What you did and where the outcome is, for your manager'),
 }, (c, a) => {
   if (!c.sessionId) throw new HarnessError('Not in an agent session.');
-  c.h.db.run('UPDATE sessions SET end_requested=1, summary=?, keep_home=?, updated_at=? WHERE id=?', a.summary, a.keep_home ? 1 : 0, now(), c.sessionId);
+  c.h.db.run('UPDATE sessions SET end_requested=1, summary=?, updated_at=? WHERE id=?', a.summary, now(), c.sessionId);
   return 'Session will close when this turn ends. Stop here.';
 });
 tool('session_input', 'Humans only: type text straight into an agent\'s live session, as if at its terminal. It arrives at once as you speaking (mid-turn if the agent is working, else as its next turn). Only a running or idle session accepts it; it never starts one. Anything others need to see belongs in a conversation.', {

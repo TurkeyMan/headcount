@@ -547,7 +547,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     }],
     ['GET /api/session/:id', /^\/api\/session\/S?-?(\d+)$/, m => {
       const session = h.session(Number(m[1])), row = sessionRow(session);
-      const home = h.mayReadRecord(meId, session) && (session.status !== 'done' || session.keep_home) ? session.home_dir : null;
+      const home = h.mayReadRecord(meId, session) && session.status !== 'done' ? session.home_dir : null;
       return { ...row, home, progress: sessionProgress(session) };
     }],
     ['GET /api/session/:id/log', /^\/api\/session\/S?-?(\d+)\/log$/, (m, _b, url) => sessionLog(Number(m[1]), Number(url.searchParams.get('tail') ?? 300))],
