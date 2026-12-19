@@ -11,10 +11,10 @@ import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
 import { checkPlan, resolvePlan } from './agy-quota.ts';
 import type { AccountUsage } from './accounts.ts';
-import { longestQuotaHold, quotaHoldFields, reconcileQuotaHold, type QuotaHold, type StoredQuotaHolds } from './quota-hold.ts';
+import { longestQuotaHold, quotaHoldFields, quotaReply, reconcileQuotaHold, type QuotaHold, type StoredQuotaHolds } from './quota-hold.ts';
 import { isAgySignIn, markAgyAliases } from './model-options.ts';
 import { addAgyCompanion, agyBucket, agyModelBucket, signInKey, validateAgyUsage } from './agy-accounts.ts';
-import { freshReading, selectWorker } from './worker-selection.ts';
+import { freshReading, knownExhaustion, selectWorker } from './worker-selection.ts';
 type Selection = ReturnType<typeof selectWorker> & { explicit?: true };
 import { isRunnable, isRuntime, modelFits, noRuntimeReason, PROVIDERS, PROVIDER_LABEL, providerByName } from './providers.ts';
 import type { Provider, Runtime } from './providers.ts';
@@ -103,7 +103,7 @@ export type SwitchState = {
   // applied by the host at the start of the next turn; by is null when the host itself moved the session (auto says why)
   pending?: { model?: string | null; account_id?: number; effort?: string | null; by: number | null; at: string; auto?: { reason: string; from: string } };
   seed?: { from_nid: string; mode: 'raw' | 'translated' };                           // Seed a fresh Codex or Gemini session from this segment
-  handover?: { model?: string | null; account_id?: number; effort?: string | null; by: number | null; note?: string; failure?: string }; // a rejected target needs a fresh request
+  handover?: { model?: string | null; account_id?: number; effort?: string | null; by: number | null; note?: string; failure?: string; ask?: string }; // a rejected target needs a fresh request; ask is the prompt that requested the brief
   live_handover?: LiveHandover;                                                       // T-238: handing work over to another, live agent
   from_session?: number;                                                              // this session took over from that one
   to_session?: number;                                                                // this session handed over to that one
@@ -217,6 +217,7 @@ export type RestNote = { id: number; staff_id: number; session_id: number | null
 export const NUDGE_IDLE_MS = 5 * 60_000;
 /** Hard limits on agent chatter (C-8 burned most of a 5-hour window in under an hour). Humans are not bound by them. */
 export const MAX_AGENT_CHAT = 5, AGENT_BURST = 12, AGENT_BURST_MINUTES = 10;
+export const LIMIT_RESUME = 'Your last turn was cut off when the account reached its usage limit, possibly part-way through. The limit has reset. Check where your ticket and conversations stand, then carry on with what you were doing.';
 /** T-7: what an agent is asked for when handing over, and how its successor's first prompt opens. */
 export const HANDOVER_ASK = 'Write a brief for your successor and give it with handover_give, then stop. Your successor is you, starting fresh: it knows the harness, the org and your role, but nothing of this session. Cover: where the work stands; decisions made and why; what you tried that failed; the next steps, in order; the files, tickets, chats and articles involved; promises you made to people and anything you are waiting on. Be specific (paths, ids, names); leave out what the ticket and its chats already say plainly. Do not end your session yourself: handover_give does that.';
 export const HANDOVER_INTRO = '[Handover] You are taking over from your own previous session (S-0), which handed over to you with the brief below. Its full record can be read with record_read (session S-0) when you need detail the brief leaves out; page it rather than reading it all. Carry on from where it stands.';
@@ -3860,9 +3861,10 @@ export class Harness {
     // Asking for exactly what the session runs now, while a swap waits, means "stay as you are": drop the swap instead of
     // queuing a second one that changes nothing.
     const source = this.sourceExecution(s);
+    this.dropHandover(s, st, by);   // the newer request replaces a handover still waiting for its brief
     if (st.pending && target.runtime === source.runtime && (target.account?.id ?? null) === (source.account_id ?? null)
       && target.model === source.model && (opts.effort ?? null) === (s.effort ?? null))
-      return `S-${s.id} already runs on ${t.described}. ${this.dropPendingSwitch(by, s)}`;
+      return `S-${s.id} already runs on ${t.described}. ${this.dropPendingSwitch(by, this.session(s.id))}`;
     st.pending = { model: t.model, account_id: t.account_id, effort: opts.effort ?? null, by, at: now() };
     this.setSwitchState(s.id, st);
     const who = this.staff(s.staff_id), me = this.staff(by);
@@ -3875,16 +3877,18 @@ export class Harness {
   }
 
   /**
-   * Withdraw a model/account swap that is queued but not yet applied, so the session's next turn runs as it does now. The same
-   * people who may ask for a swap may cancel one. A swap the host has already applied is past cancelling.
+   * Withdraw a model/account swap that is queued but not yet applied, or a handover still waiting for its brief, so the session's
+   * next turn runs as it does now. The same people who may ask for one may cancel it. One already applied is past cancelling.
    */
   cancelSwitch(by: number, ref: string | number): string {
     return this.db.tx(() => {
       const s = this.sessionRef(ref);
       this.mayDirect(by, s);
       if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session has a swap to cancel.`);
-      if (!this.switchState(s).pending) fail(`S-${s.id} has no pending model swap to cancel.`);
-      return this.dropPendingSwitch(by, s);
+      const st = this.switchState(s);
+      if (!st.pending && !st.handover) fail(`S-${s.id} has no pending model swap or handover to cancel.`);
+      const handover = this.dropHandover(s, st, by);
+      return [handover, st.pending ? this.dropPendingSwitch(by, this.session(s.id)) : ''].filter(Boolean).join(' ');
     });
   }
 
@@ -3909,6 +3913,32 @@ export class Harness {
     });
   }
 
+  /** Withdraw a handover still waiting for its brief, with the prompt that asked for it. Updates st in place and in the database. */
+  private dropHandover(s: Session, st: SwitchState, by: number): string {
+    const ho = st.handover;
+    if (!ho) return '';
+    delete st.handover;
+    this.setSwitchState(s.id, st);
+    const who = this.staff(s.staff_id), me = this.staff(by);
+    const asked = this.withdrawAsk(s.id, ho.ask);
+    // The agent may be writing the brief now.
+    if (!asked && s.status === 'running' && who.id !== by)
+      this.queuePrompt(who.id, `[Handover cancelled by @${me.handle}] Do not call handover_give. Carry on with your work in this session.`, { wake: ['handover'] });
+    this.emit({ type: 'session.handover_cancelled', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
+      summary: `@${me.handle} cancelled S-${s.id}'s (@${who.handle}) handover` });
+    return `Cancelled S-${s.id}'s handover; it carries on in this session.`;
+  }
+
+  /** Take a brief request back out of a session's waiting input. True if it was still there. */
+  private withdrawAsk(sessionId: number, ask?: string): boolean {
+    const s = this.session(sessionId);
+    if (!ask || !s.prompt?.includes(ask)) return false;
+    const rest = s.prompt.replace(ask, '').replace(/\n{3,}/g, '\n\n').trim() || null;
+    // Queued for nothing but the request, it goes back to idle.
+    this.db.run('UPDATE sessions SET prompt=?, status=? WHERE id=?', rest, !rest && s.status === 'queued' && s.sdk_session_id ? 'idle' : s.status, sessionId);
+    return true;
+  }
+
   private dropPendingSwitch(by: number, s: Session): string {
     const st = this.switchState(s), p = st.pending!;
     this.setSwitchState(s.id, { ...st, pending: undefined });
@@ -3924,22 +3954,33 @@ export class Harness {
   /**
    * Ask a session to hand over to a fresh one (cheap: the new session starts from a brief, not the whole history). The agent is
    * asked to write the brief and give it with handover_give; the new session starts on the target model with that brief and can
-   * read the old session's record for detail.
+   * read the old session's record for detail. An agent whose account has no quota left cannot write one, so the host does: at
+   * once here, or in migrateExhausted if the account runs out before the brief is given.
    */
   requestHandover(by: number, ref: string | number, opts: { model?: string; account?: string; effort?: string | null; note?: string }): string {
-    const s = this.sessionRef(ref);
-    this.mayDirect(by, s);
-    if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can hand over.`);
-    const t = this.target(opts.model, opts.account), me = this.staff(by), who = this.staff(s.staff_id);
-    const target = this.resolveSessionTarget(s, t);
-    this.checkEffort(target.account, target.model, opts.effort, target.runtime, t.model === null);
-    const st = this.switchState(s);
-    st.handover = { model: t.model, account_id: t.account_id, effort: opts.effort ?? null, by, note: opts.note };
-    this.setSwitchState(s.id, st);
-    if (who.id !== by) this.queuePrompt(who.id, `[Handover requested by @${me.handle}] Hand your work over to a fresh session of yourself on ${t.described}. ${opts.note ? `Note: ${opts.note}\n` : ''}${HANDOVER_ASK}`, { wake: ['handover'] });
-    this.emit({ type: 'session.handover_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
-      summary: `@${me.handle} asked @${who.handle} (S-${s.id}) to hand over to ${t.described}` });
-    return who.id === by ? `Write your brief and call handover_give. ${HANDOVER_ASK}` : `Asked @${who.handle} to hand over S-${s.id} to ${t.described}. A new session starts when they give their brief.`;
+    return this.db.tx(() => {
+      const s = this.sessionRef(ref);
+      this.mayDirect(by, s);
+      if (!['queued', 'running', 'idle'].includes(s.status)) fail(`S-${s.id} is ${s.status}; only a live session can hand over.`);
+      const t = this.target(opts.model, opts.account), me = this.staff(by), who = this.staff(s.staff_id);
+      const target = this.resolveSessionTarget(s, t);
+      this.checkEffort(target.account, target.model, opts.effort, target.runtime, t.model === null);
+      const st = this.switchState(s);
+      this.withdrawAsk(s.id, st.handover?.ask);
+      const ask = `[Handover requested by @${me.handle}] Hand your work over to a fresh session of yourself on ${t.described}. ${opts.note ? `Note: ${opts.note}\n` : ''}${HANDOVER_ASK}`;
+      st.handover = { model: t.model, account_id: t.account_id, effort: opts.effort ?? null, by, note: opts.note, ...(who.id !== by ? { ask } : {}) };
+      this.setSwitchState(s.id, st);
+      const source = this.sourceExecution(s), from = source.account_id ? this.account(source.account_id) : null;
+      const hold = this.accountPause(from), known = from && !hold ? knownExhaustion(from, source.model) : null;
+      if (from && (hold || known) && s.status !== 'running' && target.account?.id !== from.id) {
+        const to = this.exhaustedHandover(this.session(s.id), from, hold ?? { reason: `${known!.key} used up`, until: known!.resets_at ?? undefined });
+        return `S-${s.id}'s account ${from.name} is out of quota, so @${who.handle} cannot write a brief. Handed over to S-${to.session} on ${to.to} with a host-written one.`;
+      }
+      if (who.id !== by) this.queuePrompt(who.id, ask, { wake: ['handover'] });
+      this.emit({ type: 'session.handover_requested', entity: ['session', s.id], actor: by, notify: this.managersOf(who).map(m => m.id).filter(id => id !== by),
+        summary: `@${me.handle} asked @${who.handle} (S-${s.id}) to hand over to ${t.described}` });
+      return who.id === by ? `Write your brief and call handover_give. ${HANDOVER_ASK}` : `Asked @${who.handle} to hand over S-${s.id} to ${t.described}. A new session starts when they give their brief.`;
+    });
   }
 
   /**
@@ -3948,12 +3989,18 @@ export class Harness {
    * their own account, when the account and model are pinned, or when someone already asked for a switch or handover. Otherwise
    * the role's normal selection runs without the exhausted account, and with nothing eligible the work waits. swap queues a
    * switch that applySwitch makes at the next turn start. handover starts a fresh session of the same agent from a host-written
-   * brief and closes this one in the same transaction, so the two can never both run.
+   * brief and closes this one in the same transaction, so the two can never both run. A handover someone asked for goes ahead
+   * the same way, whatever the role's setting.
    */
   migrateExhausted(sessionId: number, exhausted: { account_id: number; reason: string; until?: string }): MigrationOutcome {
     return this.db.tx((): MigrationOutcome => {
       const s = this.session(sessionId);
       if (s.status !== 'queued' || s.end_requested || s.account_id !== exhausted.account_id) return { outcome: 'skip' };
+      const asked = this.switchState(s).handover;
+      if (asked && !asked.failure && asked.account_id && asked.account_id !== exhausted.account_id) {
+        const { to, session } = this.exhaustedHandover(s, this.account(exhausted.account_id), exhausted);
+        return { outcome: 'handover', to, session };
+      }
       const pos = s.position_id ? this.position(s.position_id) : this.seatsOf(s.staff_id)[0];
       const mode = pos?.exhaustion_migration;
       if (!pos || (mode !== 'swap' && mode !== 'handover')) return { outcome: 'skip' };
@@ -3977,7 +4024,7 @@ export class Harness {
         this.setSwitchState(s.id, { ...st, pending: { ...target, effort: null, by: null, at: now(), auto: { reason: exhausted.reason, from: from.name } } });
       } else {
         this.setSwitchState(s.id, { ...st, handover: { ...target, effort: null, by: null } });
-        next = this.handOver(s.id, this.exhaustionBrief(s, from, exhausted, to)).to;
+        next = this.handOver(s.id, this.exhaustionBrief(s, from, exhausted, to), true).to;
       }
       this.emitSelected(next, me.id, selection);
       this.emit({ type: 'session.migrated', entity: ['session', s.id], notify: this.managersOf(me).map(m => m.id),
@@ -3987,14 +4034,37 @@ export class Harness {
     });
   }
 
-  /** The brief for an automatic handover: the old session cannot write one, since its account has no quota left. Facts only. */
-  private exhaustionBrief(s: Session, from: Account, exhausted: { reason: string; until?: string }, to: string): string {
+  /** Carry out a requested handover whose session cannot write its brief, because its account has no quota left. */
+  private exhaustedHandover(s: Session, from: Account, exhausted: { reason: string; until?: string }): { to: string; session: number } {
+    return this.db.tx(() => {
+      const ho = this.switchState(s).handover!;
+      this.withdrawAsk(s.id, ho.ask);
+      const { described } = this.target(ho.model === null ? 'default' : ho.model, ho.account_id ? this.account(ho.account_id).name : undefined);
+      const brief = this.exhaustionBrief(s, from, exhausted, described, ho.by);
+      return { to: described, session: this.handOver(s.id, brief, true).to };
+    });
+  }
+
+  /** The last things said in a session, oldest first, for a successor whose brief the host writes. */
+  private lastMessages(s: Session, count = 10, length = 1500): string {
+    if (!s.sdk_session_id) return '';
+    const said = recordsFor(this.context).history(s.id, s.sdk_session_id).flatMap(t => t.kind === 'text' && t.text.trim()
+      && !(t.role === 'assistant' && quotaReply(t.text)) && !t.text.includes(HANDOVER_ASK) ? [t] : []).slice(-count);
+    if (!said.length) return '';
+    return `The last ${said.length} messages of that session, oldest first (tool calls left out). Input at the end with no reply after it was probably never acted on.\n\n`
+      + said.map(t => `${t.role === 'user' ? '[to you]' : '[you]'} ${t.text.trim().length > length ? `${t.text.trim().slice(0, length)} [… cut]` : t.text.trim()}`).join('\n\n');
+  }
+
+  /** The brief for a handover the old session cannot write itself, since its account has no quota left. Facts only. */
+  private exhaustionBrief(s: Session, from: Account, exhausted: { reason: string; until?: string }, to: string, by?: number | null): string {
     const t = s.ticket_id ? this.ticket(s.ticket_id) : null;
     return [
-      `[Host-written brief. Your previous session S-${s.id} could not write its own: its account ${from.name} ran out of quota (${exhausted.reason})${exhausted.until ? `, until ${exhausted.until}` : ''}. Your role moves waiting work to another account when that happens, so you continue on ${to}.]`,
+      `[Host-written brief. Your previous session S-${s.id} could not write its own: its account ${from.name} ran out of quota (${exhausted.reason})${exhausted.until ? `, until ${exhausted.until}` : ''}. ${by ? `@${this.staff(by).handle} asked for this handover` : 'Your role moves waiting work to another account when that happens'}, so you continue on ${to}.]`,
       t ? `Ticket: T-${t.id} "${t.title}" (${t.status})${t.now ? `. Now: ${t.now}` : ''}` : 'No ticket was attached to that session.',
       s.summary ? `Its last summary: ${s.summary}` : '',
-      `Before acting, read the end of S-${s.id}'s record with record_read to see where it stopped, and check the state of anything it was in the middle of. Anything that was waiting for it follows.`,
+      by && this.switchState(s).handover?.note ? `Their note: ${this.switchState(s).handover!.note}` : '',
+      this.lastMessages(s),
+      `Before acting, check the state of anything that session was in the middle of. Its full transcript is in S-${s.id}'s record: read the end of it with record_read if the above is not enough. Anything that was waiting for it follows.`,
     ].filter(Boolean).join('\n\n');
   }
 
@@ -4003,11 +4073,13 @@ export class Harness {
    * still waiting for the old one); the old session closes when its turn ends. The home directory carries over. Without a
    * requested handover this is a fresh start on the same model: a way to shed a long context.
    */
-  handOver(sessionId: number, brief: string): { from: number; to: number; target?: string } {
+  handOver(sessionId: number, brief: string, hostWritten = false): { from: number; to: number; target?: string } {
     const result = this.db.tx((): { from: number; to: number; target?: string } | { error: string } => {
       const s = this.session(sessionId), me = this.staff(s.staff_id), st = this.switchState(s);
       if (st.to_session) fail(`S-${s.id} already handed over to S-${st.to_session}.`);
       if (st.live_handover) return this.giveLiveHandover(s, st, brief);
+      // The successor runs elsewhere: the account's limit is not its concern.
+      if (hostWritten && s.prompt) s.prompt = s.prompt.replace(LIMIT_RESUME, '').trim() || null;
       if (brief.trim().length < 80) fail('The brief is too short to work from. Cover where things stand, decisions and why, next steps, and the files and chats involved.');
       const ho = st.handover;
       let execution = this.sourceExecution(s), reselected: Selection | undefined;
@@ -4060,7 +4132,7 @@ export class Harness {
       if (s.status !== 'running') this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
       this.setSwitchState(s.id, { ...st, handover: undefined, pending: undefined, to_session: to });
       // A handover the host made (by null: the account ran out) is the host's in the audit, not the agent's.
-      const byHost = ho?.by === null;
+      const byHost = hostWritten || ho?.by === null;
       this.emit({ type: 'session.handover', entity: ['session', s.id], actor: byHost ? undefined : me.id, notify: this.managersOf(me).map(m => m.id),
         summary: `${byHost ? `The host handed @${me.handle}'s` : `@${me.handle} handed`} S-${s.id} over to S-${to}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}`,
         payload: { by: byHost ? 'host' : 'agent', from_session: s.id, to_session: to } });

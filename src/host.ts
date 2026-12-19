@@ -8,11 +8,11 @@ import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude
 import type { ForgeScheduler } from './forge-host.ts';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { now } from './db.ts';
-import { BROADCAST_TYPE, Harness, HarnessError, RoleAccountUnavailableError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
+import { BROADCAST_TYPE, Harness, HarnessError, LIMIT_RESUME, RoleAccountUnavailableError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
 import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import { freshReading, knownExhaustion } from './worker-selection.ts';
-import { exhaustedQuotaKeys } from './quota-hold.ts';
+import { exhaustedQuotaKeys, quotaReply } from './quota-hold.ts';
 import type { Account, MigrationOutcome, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
 import { awarenessNoticeSql, batchedNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
@@ -269,10 +269,10 @@ export const IDLE_SWEEP_MS = 24 * 3_600_000;
 /** Heads what a stopped turn left waiting: it is held, not run, until the next message to the session. */
 export const INTERRUPT_RESUME = 'Your last turn was stopped part-way on request, possibly in the middle of a tool call: check the state of anything you were changing. This was waiting for you meanwhile:';
 
-export const LIMIT_RESUME = 'Your last turn was cut off when the account reached its usage limit, possibly part-way through. The limit has reset. Check where your ticket and conversations stand, then carry on with what you were doing.';
+export { LIMIT_RESUME };
 
 /** Does this runtime error mean the account is out of usage, rather than something wrong with the session? */
-export const isLimitError = (error: string | undefined) => !!error && /hit your .{0,40}limit|usage limit|rate[ _-]?limit|limit reached|out of (extra )?usage|usageLimitExceeded|too many requests|\b429\b/i.test(error);
+export const isLimitError = (error: string | undefined) => !!error && /hit your .{0,40}limit|usage limit|rate[ _-]?limit|limit reached|quota reached|out of (extra )?usage|usageLimitExceeded|too many requests|\b429\b/i.test(error);
 
 export const RESTART_RESUME = 'The host restarted while you were mid-turn. Check where your ticket and conversations stand, then carry on.';
 
@@ -1959,7 +1959,10 @@ export class Host {
     let error = result.error;
     if (!error && result.stopReason !== 'end_turn') error = result.stopReason === 'cancelled' ? 'turn interrupted' : `Antigravity stopped the turn: ${result.stopReason}`;
     if (result.authRequired) return { error: `Account ${account?.name ?? 'default'} is not signed in to Antigravity (run agy in its profile to sign in)`, retryable: false, spend, ...joined };
-    const limited = error && isLimitError(error) ? { reason: error.slice(0, 160) } : undefined;
+    const spent = error ? null : quotaReply(result.reply ?? '');
+    if (spent) error = spent.reason;
+    // A turn that only got the quota message never took its input in, so the input waits for the next turn.
+    const limited = spent ? { ...spent, initialUnanswered: !result.usedTools } : error && isLimitError(error) ? { reason: error.slice(0, 160) } : undefined;
     if (!error) this.usageSoon();
     return { error, ...(!error ? { completedNormally: true as const } : {}), ...(isTransientError(error) ? { transient: true as const } : {}), spend, ...(limited ? { limited } : {}), ...joined };
   }
