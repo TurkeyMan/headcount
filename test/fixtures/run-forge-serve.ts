@@ -28,7 +28,7 @@ async function close(server: Server) {
 export async function runForgeServe<T>(fixture: Awaited<ReturnType<typeof inServeForgeFixture>>, configured: boolean,
   run: (serve: { origin: string; until(label: string, ready: () => boolean | Promise<boolean>): Promise<void>;
     heartbeat(): string | undefined; interrupt(): Promise<void> }) => Promise<T>, exitOn?: 'publish' | 'retire',
-  options: { lifecycle?: boolean; allowedOrigin?: string } = {}) {
+  options: { lifecycle?: boolean; allowedOrigin?: string; /** Start from the fixture root as a dedicated Serve home. */ dedicated?: boolean } = {}) {
   let mockError: unknown;
   const mock = createServer(async (req, res) => {
     try {
@@ -52,15 +52,16 @@ export async function runForgeServe<T>(fixture: Awaited<ReturnType<typeof inServ
   const marker = join(fixture.root, 'github-token-interruption');
   if (exitOn) rmSync(marker, { force: true });
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', preload,
-    join(import.meta.dirname, '../../src/cli.ts'), 'serve', '--as', 'operator', '--max', '0', '--port', String(port), '--auth-db', fixture.authDb,
-    ...(fixture.registryPath ? ['--companies', fixture.registryPath] : [])], {
+    join(import.meta.dirname, '../../src/cli.ts'), 'serve', ...(options.dedicated ? [] : ['--as', 'operator']), '--max', '0', '--port', String(port), '--auth-db', fixture.authDb,
+    ...(fixture.registryPath && !options.dedicated ? ['--companies', fixture.registryPath] : [])], {
     env: fixture.h.context.childEnv({ ...env, HARNESS_FIXTURE_HOME_ONLY: '1', HARNESS_PR_LIFECYCLE: options.lifecycle ? 'on' : 'off',
       PATH: [dirname(process.execPath), ...(fixture.git.remote ? [gitDir()] : [])].join(delimiter), HOME: fixture.root, USERPROFILE: fixture.root, APPDATA: fixture.root, LOCALAPPDATA: fixture.root,
       ProgramW6432: join(fixture.root, 'absent-program-files'),
       ...(options.allowedOrigin ? { HARNESS_ALLOWED_ORIGINS: options.allowedOrigin } : {}),
       HARNESS_FIXTURE_GITHUB_URL: gateway, ...(configured ? { HARNESS_FORGE_CONFIG: fixture.configPath } : {}),
       ...(fixture.git.remote ? { HARNESS_FIXTURE_GIT_REMOTE: fixture.git.remote, HARNESS_FIXTURE_GIT_LOG: fixture.git.log } : {}),
-      ...(exitOn ? { HARNESS_FIXTURE_GITHUB_EXIT: exitOn, HARNESS_FIXTURE_GITHUB_EXIT_MARKER: marker } : {}) }),
+      ...(exitOn ? { HARNESS_FIXTURE_GITHUB_EXIT: exitOn, HARNESS_FIXTURE_GITHUB_EXIT_MARKER: marker } : {}),
+      ...(options.dedicated ? { HARNESS_SERVE_HOME: fixture.root, HARNESS_HOME: undefined, HARNESS_COMPANY: undefined } : {}) }),
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
   const exited = once(child, 'close');

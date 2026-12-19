@@ -60,7 +60,7 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
   const calls: { path: string; method: string; etag?: string; token?: 'GITHUB_PAT' | 'CLASSIC_PAT' }[] = [];
   /** GitHub writes, with which fixture token made each. */
   const writes: { path: string; token: 'GITHUB_PAT' | 'CLASSIC_PAT'; body: Record<string, unknown> }[] = [];
-  let challenge = '';
+  let challenge = '', conclusion = 'success';
   // GitHub reports one fixed merge time with second precision.
   let mergedAt: string | undefined;
   let tokenRepos = [REPO];
@@ -151,7 +151,7 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
     if (/^\/repos\/example\/repository\/(issues|pulls)\/9\/(comments|reviews)$/.test(path)) return json([]);
     if (path === '/repos/example/repository/compare/main...' + HEAD) return json({ behind_by: 9, ahead_by: 1, files: [] });
     if (path === '/repos/example/repository/commits/' + HEAD + '/check-runs') return json({ total_count: 1, check_runs: [{
-      id: 50, head_sha: HEAD, name: 'Build', app: { slug: 'github-actions' }, status: 'completed', conclusion: 'success',
+      id: 50, head_sha: HEAD, name: 'Build', app: { slug: 'github-actions' }, status: 'completed', conclusion,
       html_url: 'https://github.com/example/repository/actions/runs/50',
     }] });
     throw new Error('Unexpected GitHub fixture call ' + method + ' ' + path);
@@ -172,6 +172,7 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
     git: { remote: undefined as string | undefined, log: join(root, 'git-credentials.log') },
     tokenInventory(repos: typeof tokenRepos) { tokenRepos = repos; },
     challenge(url: URL) { challenge = url.searchParams.get('code_challenge') ?? ''; },
+    checksEnd(as: 'success' | 'failure') { conclusion = as; },
     merged() { mergedAt = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString(); },
     /** How a pr_merge of pull request 8 is made on the Git remote; returns the commit the base branch then points at. */
     onPullMerge(merge: (branch: string) => string) { mergeInto = merge; },

@@ -529,6 +529,12 @@ async function main() {
         const port = Number(portFlag ?? process.env.PORT ?? 4780);
         if (!registryCompanies) prStatuses = openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
         const scheduledCompanies = companyHosts;
+        // Every company this Serve runs reads its linked repositories' pull requests through its own forge account.
+        if (cmd === 'serve' && !prStatuses) prStatuses = (await import('./forge-pr-status.ts')).createForgePrStatuses(id => {
+          const own = !registryCompanies && id === h.context.id;
+          const company = own ? h : scheduledCompanies?.harnessOf(id), forge = own ? githubForge : companyForges.get(id);
+          return company && forge && { h: company, forge };
+        });
         const { restartPlan } = await import('./host-control.ts');
         const hosts = () => companyHosts?.hosts ?? (host ? [host] : []);
         const cycle = () => {
