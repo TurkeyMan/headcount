@@ -7,13 +7,18 @@ import { canonicalIfAvailable } from './worker-workdirs.ts';
 
 export const IMPORT_PROFILE_CHANGED = 'The native account profile changed. Reload the external session list and reimport the session.';
 
-/** Bind the account and effective on-disk store without retaining login material. */
-export function nativeSessionProfile(account: Account): string {
+/** The on-disk store an account's native client reads: its config directory or the client's default. */
+export function nativeProfileDir(account: Account): string {
   const userHome = homedir();
-  const profile = account.kind === 'config_dir' ? account.value
+  return account.kind === 'config_dir' ? account.value
     : account.provider === 'claude' ? process.env.CLAUDE_CONFIG_DIR || join(userHome, '.claude')
     : account.provider === 'codex' ? process.env.CODEX_HOME || join(userHome, '.codex')
     : join(userHome, '.gemini');
+}
+
+/** Bind the account and effective on-disk store without retaining login material. */
+export function nativeSessionProfile(account: Account): string {
+  const profile = nativeProfileDir(account);
   const canonical = canonicalIfAvailable(profile) ?? resolve(profile);
   let directory: string | null = null;
   try {

@@ -10,7 +10,8 @@ import { accountProcessEnv, CodexServer } from './accounts.ts';
 import { spawnAgyAcp } from './gemini-runtime.ts';
 import { HarnessError, type Account, type Harness } from './harness.ts';
 import { isRunnable, PROVIDER_LABEL } from './providers.ts';
-import { IMPORT_PROFILE_CHANGED, nativeSessionProfile } from './native-session-profile.ts';
+import { IMPORT_PROFILE_CHANGED, nativeProfileDir, nativeSessionProfile } from './native-session-profile.ts';
+import { applyMemories, claudeFolderFor, previewRows, readClaudeMemories, suggestedFolders } from './claude-memories.ts';
 import { agyBucket, agyModelBucket } from './agy-accounts.ts';
 import { workerEnv } from './home-bootstrap.ts';
 import { canonicalIfAvailable, containsPath } from './worker-workdirs.ts';
@@ -119,7 +120,85 @@ export class SessionImports {
   accounts(h: Harness, by: number) {
     this.requireHuman(h, by);
     return h.accounts().filter(a => !a.disabled_at && a.kind !== 'api_key_env' && isRunnable(a))
-      .map(a => ({ name: a.name, runtime: PROVIDER_LABEL[a.provider] }));
+      .map(a => ({ name: a.name, provider: a.provider, runtime: PROVIDER_LABEL[a.provider] }));
+  }
+
+  /** A Claude account this human manager may read memories from. */
+  private claudeAccount(h: Harness, by: number, name: unknown): Account {
+    if (typeof name !== 'string' || !this.accounts(h, by).some(a => a.name === name && a.provider === 'claude'))
+      throw new HarnessError('Choose a runnable Claude account.');
+    return h.account(name);
+  }
+
+  /**
+   * Where a session's memories can go: the role's project first, otherwise the role, then the new worker's personal
+   * memories. A company-wide role also offers every project.
+   */
+  private memoryScopes(h: Harness, position: string) {
+    const pos = h.position(position), project = h.roleProject(pos);
+    const projects = project ? [project]
+      : h.db.all<{ slug: string; name: string }>(`SELECT slug,name FROM projects WHERE status<>'complete' ORDER BY slug`);
+    const role = { scope: pos.slug, label: `Role: ${pos.title}` };
+    const scopes = projects.map(p => ({ scope: 'P:' + p.slug, label: `Project: ${p.name}` }));
+    return [...(project ? scopes : [role, ...scopes]), ...(project ? [role] : []), { scope: 'worker', label: 'The imported worker (personal)' }];
+  }
+
+  /** Resolve a write scope, or null for the worker an import is about to create. */
+  private memoryTarget(h: Harness, by: number, scope: unknown) {
+    if (scope === 'worker') return null;
+    if (typeof scope !== 'string' || !scope.trim() || scope.length > 120) throw new HarnessError('Choose where to put the memories.');
+    return h.ctxScope(h.staff(by), scope, true);
+  }
+
+  /** Session import: the memories Claude Code keeps for a session's working folder, compared with the chosen scope. */
+  memoryPreview(h: Harness, by: number, raw: unknown) {
+    this.requireHuman(h, by);
+    const input = z.object({ account: identifier, cwd: z.string().min(1).max(1024), position: identifier,
+      scope: z.string().max(120).optional() }).safeParse(raw);
+    if (!input.success) throw new HarnessError('Choose a Claude session first.');
+    const p = input.data, account = this.claudeAccount(h, by, p.account);
+    if (!isAbsolute(p.cwd)) throw new HarnessError('Choose a Claude session first.');
+    const scopes = this.memoryScopes(h, p.position);
+    const scope = p.scope ?? scopes[0].scope;
+    if (!scopes.some(s => s.scope === scope)) throw new HarnessError('Choose where to put the memories.');
+    const target = this.memoryTarget(h, by, scope);
+    const folder = claudeFolderFor(nativeProfileDir(account), p.cwd);
+    if (!folder) return { folder: null, scope, scopes, rows: [] };
+    return { folder, scope, scopes, rows: previewRows(h, target, readClaudeMemories(nativeProfileDir(account), folder)) };
+  }
+
+  /** Project Settings: Claude project folders with memories, those matching the project's paths first. */
+  memoryFolders(h: Harness, by: number, raw: unknown) {
+    this.requireHuman(h, by);
+    const input = z.object({ account: identifier, project: identifier }).safeParse(raw);
+    if (!input.success) throw new HarnessError('Choose a Claude account.');
+    const account = this.claudeAccount(h, by, input.data.account);
+    const project = h.project(input.data.project);
+    h.ctxScope(h.staff(by), 'P:' + project.slug, true);
+    return { folders: suggestedFolders(h, account, project.slug) };
+  }
+
+  private memoryInput(h: Harness, by: number, raw: unknown) {
+    this.requireHuman(h, by);
+    const input = z.object({ account: identifier, folder: z.string().min(1).max(255), scope: z.string().min(1).max(120),
+      keys: z.array(z.string().max(80)).max(500).optional() }).safeParse(raw);
+    if (!input.success) throw new HarnessError('Choose a Claude account and project folder.');
+    const p = input.data, account = this.claudeAccount(h, by, p.account);
+    return { ...p, target: this.memoryTarget(h, by, p.scope)!, read: readClaudeMemories(nativeProfileDir(account), p.folder) };
+  }
+
+  /** Project Settings: what importing a folder into a scope would add, update or leave unchanged. */
+  memoryFolderPreview(h: Harness, by: number, raw: unknown) {
+    const { folder, target, read } = this.memoryInput(h, by, raw);
+    if (!target) throw new HarnessError('Choose where to put the memories.');
+    return { folder, scope: target.scope, rows: previewRows(h, target, read) };
+  }
+
+  /** Project Settings: import the chosen memories of a folder, without importing any session. */
+  memoryFolderImport(h: Harness, by: number, raw: unknown) {
+    const { folder, target, read, keys, scope } = this.memoryInput(h, by, raw);
+    if (!target || !keys) throw new HarnessError('Preview the memories before importing them.');
+    return { folder, ...applyMemories(h, h.staff(by), scope, read, keys) };
   }
 
   private async select(h: Harness, by: number, name: string, source?: string) {
@@ -178,7 +257,8 @@ export class SessionImports {
   async import(h: Harness, by: number, raw: unknown) {
     this.requireHuman(h, by);
     const input = z.object({ position: identifier, name: identifier, handle: identifier, account: identifier,
-      id: nativeId, profile: z.string().regex(/^[a-f0-9]{64}$/), cwd: z.string().min(1).max(1024), launch: z.enum(['original', 'home']), confirmed: z.literal(true) }).safeParse(raw);
+      id: nativeId, profile: z.string().regex(/^[a-f0-9]{64}$/), cwd: z.string().min(1).max(1024), launch: z.enum(['original', 'home']), confirmed: z.literal(true),
+      memories: z.object({ scope: z.string().min(1).max(120), keys: z.array(z.string().max(80)).max(500) }).optional() }).safeParse(raw);
     if (!input.success) throw new HarnessError('Choose a session, confirm its working folder and enter a worker name.');
     const p = input.data;
     if (nativeSessionProfile(h.account(p.account)) !== p.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
@@ -186,6 +266,16 @@ export class SessionImports {
     const row = rows.find(r => r.id === p.id);
     if (!row || row.cwd !== p.cwd || row.launch !== p.launch) throw new HarnessError('The source session or working folder changed. Reload the list before importing.');
     if (row.profile !== p.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
+    // Memories come from the verified listed folder. Check the scope and read them before forking, so a refusal stops the import.
+    let memories: { scope: string; keys: string[]; read: ReturnType<typeof readClaudeMemories> } | undefined;
+    if (p.memories) {
+      if (account.provider !== 'claude') throw new HarnessError('Only Claude sessions have project memories to import.');
+      if (!this.memoryScopes(h, p.position).some(s => s.scope === p.memories!.scope)) throw new HarnessError('Choose where to put the memories.');
+      this.memoryTarget(h, by, p.memories.scope);
+      const folder = claudeFolderFor(nativeProfileDir(account), row.cwd);
+      if (!folder) throw new HarnessError('The session folder has no Claude memories any more. Reload the list before importing.');
+      memories = { ...p.memories, read: readClaudeMemories(nativeProfileDir(account), folder) };
+    }
     const cwd = row.launch === 'original' ? row.cwd : null;
     const key = `${account.provider}/${p.id}`;
     // A Serve schedules all its companies. Reserve the source across them while the local fork is in flight.
@@ -194,8 +284,15 @@ export class SessionImports {
     try {
       // Gemini replay needs the Host's ACP turn path until the runtime can capture it during a local fork.
       const fork = account.provider === 'gemini' ? undefined : await this.fork(h, account, row, cwd);
-      return h.importWorker({ by, position: p.position, name: p.name, handle: p.handle, account: p.account,
+      const imported = h.importWorker({ by, position: p.position, name: p.name, handle: p.handle, account: p.account,
         model: row.model, effort: row.effort, source: p.id, profile: row.profile, cwd, fork });
+      if (!memories) return imported;
+      const scope = memories.scope === 'worker' ? imported.worker : memories.scope;
+      try { return { ...imported, memories: applyMemories(h, h.staff(by), scope, memories.read, memories.keys) }; }
+      catch (error) {
+        // The worker exists now. Report the memory failure so the manager can retry from Project Settings.
+        return { ...imported, memories: { scope, error: error instanceof Error ? error.message : 'Memory import failed.' } };
+      }
     } finally {
       this.importing.delete(key);
     }

@@ -42,6 +42,7 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/gemini-icons.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/pool-add.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/external-session-import.ts
+      - run: node --disable-warning=ExperimentalWarning test/browser/claude-memory-import.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/host-pause.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/markdown.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/chat-markdown.ts
