@@ -1,0 +1,78 @@
+name: D backend
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux unit tests
+            os: ubuntu-24.04
+            dub-home: ~/.dub
+          - name: Windows unit tests
+            os: windows-2025
+            dub-home: ~\AppData\Local\dub
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@0a7469b93f791d83f30932c6fd105796c6966e20 # v2.0.0
+        with:
+          compiler: dmd-2.113.0
+      # The action selects the 32-bit compiler on Windows, and that one runs out of address space building the tests.
+      - name: Use the 64-bit compiler
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          bin64="$(cygpath -w "$(dirname "$DC")64")"
+          test -x "$bin64/dmd.exe"
+          echo "$bin64" >> "$GITHUB_PATH"
+          echo "DC=$bin64\\dmd" >> "$GITHUB_ENV"
+      - name: Restore dub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.dub-home }}
+          key: dub-${{ runner.os }}-dmd-2.113.0-${{ hashFiles('dub.selections.json') }}
+      - name: Restore SQLite
+        id: sqlite
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/sqlite/build
+          key: sqlite-${{ runner.os }}-${{ hashFiles('third_party/sqlite/build.cmd', 'third_party/sqlite/flags.rsp') }}
+      - name: Download and build SQLite
+        if: runner.os == 'Windows' && steps.sqlite.outputs.cache-hit != 'true'
+        shell: cmd
+        run: third_party\sqlite\build.cmd
+      - name: Restore Zstandard
+        id: zstd
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/zstd/build
+          key: zstd-${{ runner.os }}-${{ hashFiles('third_party/zstd/build.cmd') }}
+      - name: Download and build Zstandard
+        if: runner.os == 'Windows' && steps.zstd.outputs.cache-hit != 'true'
+        shell: cmd
+        run: third_party\zstd\build.cmd
+      - name: Install SQLite and Zstandard
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends libsqlite3-dev libzstd-dev
+      - name: Check the SQL schema matches the Node store
+        run: node --disable-warning=ExperimentalWarning tools/extract-schema.mjs --check
+      - name: Run the tests
+        run: dub test
+      - name: Build the server
+        run: dub build
