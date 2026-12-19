@@ -6,7 +6,8 @@ import { join, resolve } from 'node:path';
 import { createGithubPrObserver, observeRequiredPrUnits, reviewedUnitBinding, type GithubPrPolicy, type ReviewedPrUnit } from '../src/github-pr-observation.ts';
 
 const root = mkdtempSync(resolve('..', 'test-github-observation-')), repo = join(root, 'repo'); mkdirSync(repo);
-const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+// Automatic maintenance runs in the background and would write its lock file between two byte-for-byte snapshots.
+const git = (...args: string[]) => execFileSync('git', ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-C', repo, ...args], { encoding: 'utf8' }).trim();
 git('init', '-b', 'master'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid');
 writeFileSync(join(repo, 'base'), 'base'); git('add', '.'); git('commit', '-m', 'base');
 const base = git('rev-parse', 'HEAD');

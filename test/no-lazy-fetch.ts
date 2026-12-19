@@ -8,7 +8,8 @@ import { auditFinalisation } from '../src/finalisation.ts';
 import { readGit } from '../src/git-inspection.ts';
 
 const root = mkdtempSync(resolve('..', 'test-no-fetch-'));
-const git = (repo: string, ...args: string[]) => execFileSync('git', ['-C', repo, ...args], {
+// Automatic maintenance runs in the background and would write its lock file between two byte-for-byte snapshots.
+const git = (repo: string, ...args: string[]) => execFileSync('git', ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-C', repo, ...args], {
   encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
 }).trim();
 function identity(repo: string): RepositoryIdentity {
