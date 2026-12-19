@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Harness } from './harness.ts';
+import type { DeploymentJournal } from './serve-state.ts';
 import type { GithubMasterCiResult } from './github-master-ci.ts';
 import { githubMasterTip, importGithubMaster, publishMaster } from './landing-git.ts';
 import { cleanTarget, publicationLocked, recoverPublication } from './landing-worktree.ts';
@@ -24,11 +24,11 @@ const describe = (error: unknown) => error instanceof Error ? error.message : St
 export class GithubDeployment {
   private nextPoll = 0;
   private lastMessage?: string;
-  private readonly h: Harness;
+  private readonly journal: DeploymentJournal;
   private readonly options: GithubDeploymentOptions;
 
-  constructor(h: Harness, options: GithubDeploymentOptions) {
-    this.h = h;
+  constructor(journal: DeploymentJournal, options: GithubDeploymentOptions) {
+    this.journal = journal;
     this.options = options;
   }
 
@@ -37,7 +37,7 @@ export class GithubDeployment {
   async tick() {
     if (this.options.stopping()) return;
     try {
-      const row = this.h.db.get<Deployment>(`SELECT * FROM github_deployments
+      const row = this.journal.get<Deployment>(`SELECT * FROM github_deployments
         WHERE state IN ('publishing','restart_pending','blocked')`);
       if (row) await this.finish(row);
       else await this.poll();
@@ -52,7 +52,7 @@ export class GithubDeployment {
   }
 
   private transition(row: Deployment, state: 'restart_pending' | 'succeeded' | 'rolled_back' | 'blocked', detail: string) {
-    if (this.h.db.run('UPDATE github_deployments SET state=?,detail=? WHERE id=? AND state=?',
+    if (this.journal.run('UPDATE github_deployments SET state=?,detail=? WHERE id=? AND state=?',
       state, detail, row.id, row.state).changes !== 1) throw new Error('Deployment journal changed unexpectedly.');
     this.report(detail);
   }
@@ -104,7 +104,7 @@ export class GithubDeployment {
         !Number.isSafeInteger(ci.attempt) || ci.attempt < 1) throw new Error('CI evidence does not match the deployment.');
       if (await githubMasterTip(scratch, source) !== candidate || stopping()) return;
       cleanTarget(target, base);
-      const id = this.h.db.insert(`INSERT INTO github_deployments (base_id,candidate_id,run_id,run_attempt,state,detail)
+      const id = this.journal.insert(`INSERT INTO github_deployments (base_id,candidate_id,run_id,run_attempt,state,detail)
         VALUES (?,?,?,?,'publishing','Exact GitHub CI passed. Applying fast-forward.')`, base, candidate, ci.runId, ci.attempt);
       const row = { id, base_id: base, candidate_id: candidate, state: 'publishing' } as const;
       try { publishMaster(target, `Harness GitHub deployment ${id}`, base, candidate); }

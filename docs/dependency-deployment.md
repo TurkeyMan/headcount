@@ -6,7 +6,7 @@ The standalone bootstrap deploys an exact, verified GitHub master commit with a 
 
 1. Copy the reviewed `src/dependency-deploy.ts`, `src/landing-worktree.ts`, `src/serve-dependencies.ts` and `src/github-master-ci.ts` from the approved source into a single operator-owned directory outside the checkout and company home. Record their SHA-256 hashes with the reviewed release. Use the existing launcher’s Node and npm and its pinned follower environment. Keep the installed landing preload pair unchanged.
 2. Create an ordinary staging directory on the checkout volume, outside the checkout and company home. Keep the bootstrap, config and stage writable only by the operator identity. If Full workers share that identity, the bootstrap provides a fixed operational interface under shared trust. An installation that needs an OS privilege boundary requires a separate identity and qualified paths.
-3. Save a JSON config beside the bootstrap. Copy the actual effective port, maximum and optional registry flag from the current launcher. Omit `companies` when the registry is selected by the existing company config. Set `manager` to the identity authorized to call `host_restart` and `operator` to the active local human used by normal Serve. Set `operatorLauncher` to the existing operator-owned PowerShell launcher, outside the checkout, home and stage. It must start the same Serve with the same settings and run without prompts under the operator's PowerShell policy.
+3. Save a JSON config beside the bootstrap. Copy the actual effective port, maximum and optional registry flag from the current launcher. Omit `companies` when the registry is selected by the existing company config. Set `manager` to the local identity authorized to run the restart command and `operator` to the active local human used by normal Serve. Set `operatorLauncher` to the existing operator-owned PowerShell launcher, outside the checkout, home and stage. It must start the same Serve with the same settings and run without prompts under the operator's PowerShell policy.
 
 ```json
 {
@@ -23,6 +23,30 @@ The standalone bootstrap deploys an exact, verified GitHub master commit with a 
 ```
 
 Adjust these example paths and settings to the real launcher. A nonstandard Serve invocation needs operator qualification. The runner accepts only the canonical follower source, the trusted pinned workflow and a strict fast-forward from the deployed master. This first path supports integrity-pinned npm registry packages without install scripts or project npm configuration. Changes to the installed preflight inputs or the pinned CI workflow use the manual operator path.
+
+## Move the follower into the Serve home
+
+The existing pinned preload can keep deploying with the current launcher and `HARNESS_SERVE_HOME` unset.
+Serve uses its own database for process controls and leaves the active follower journal where the old preload
+can recover it. Finish any in-flight deployment before switching the journal.
+
+1. Install the reviewed `landing-preflight.ts` and `landing-worktree.ts` together in a new operator-owned
+   directory outside the checkout and Git directory. Point the launcher at that copy and set
+   `HARNESS_LAND_PREFLIGHT_SHA256` to the reviewed pair. Keep the existing pinned GitHub workflow.
+2. For a separate Serve home, stage the registry, auth database, forge configuration, credential directory
+   and any Serve-owned pilot custody in the new directory. Use a SQLite backup or a stopped service when
+   moving database files. Point the launcher at the new directory with `HARNESS_SERVE_HOME` or
+   `--serve-home`. Leave `HARNESS_HOME` pointing to the former home for the first import if needed.
+3. On restart, the updated preload guards the new journal. The first boot imports completed deployment
+   history and follower state from legacy `harness.db` without changing it. Keep that database with its
+   company. A legacy process hold is copied once. The original company pause stays in its company DB and
+   can be released there. Verify Serve starts and follow the next deployment in `serve.db`. Once imported, a subsequent
+   restart can omit the legacy override. For another home move, carry the authoritative `serve.db` with
+   the other Serve files.
+
+An explicit Serve home in follower mode requires the updated preload. Reinstall the standalone dependency
+runner from reviewed source before using it with the migrated journal. Supply the selected Serve home
+through `HARNESS_SERVE_HOME` when invoking that runner.
 
 ## Preview and run
 

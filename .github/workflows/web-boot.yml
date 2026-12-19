@@ -92,6 +92,8 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --disable-warning=ExperimentalWarning test/github-forge.ts
+      - name: Test Serve home and restart on native Windows
+        run: node --disable-warning=ExperimentalWarning test/serve-home.ts
       - name: Test managed worktrees on native Windows (junctions, credential isolation)
         shell: pwsh
         run: |

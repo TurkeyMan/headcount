@@ -1322,28 +1322,13 @@ function renderSide() {
   if (injectedContext===undefined && S.host_paused) hoststate.append(el('div', {class:'offline host-paused', 'data-confirmed': S.host_paused.confirmed_at ? '1' : '0'},
     el('strong',{},S.host_paused.confirmed_at ? 'All agents paused. ' : S.host ? 'Pausing all agents… ' : 'Pausing all agents (confirmed when the host runs). '),
     (S.running_turns ? S.running_turns+' turn'+(S.running_turns===1?'':'s')+' finishing; ' : '')+'nothing new is delivered until resumed (by @'+S.host_paused.paused_by+').'));
-  if (injectedContext===undefined && S.can_restart) {
+  if (injectedContext===undefined && S.can_pause) {
     const pauseEpoch=contextEpoch, paused=!!S.host_paused;
     hoststate.append(el('button', {class:'host-pause', title: paused ? 'Deliver waiting messages and start queued work again' : 'Let turns in progress finish, then deliver and start nothing new', onclick:async()=>{
       if(injectedContext!==undefined || contextEpoch!==pauseEpoch)return;
       if(!paused && !confirm('Pause all agents? Turns in progress finish; messages and queued work wait until you resume.'))return;
       try { await tool('host_pause',{paused:!paused}); await refresh(); } catch(error) {alert(error.message);}
     }}, paused ? 'Resume all agents' : 'Pause all agents'));
-  }
-  if (injectedContext===undefined && S.host && S.can_restart && S.host_restartable!==false) {
-    const restartEpoch=contextEpoch;
-    const currentRestart=()=>injectedContext===undefined && contextEpoch===restartEpoch;
-    hoststate.append(el('button', {onclick:async()=>{
-      if(!currentRestart())return;
-      try {
-        const plan=await tool('host_restart',{dry_run:true});
-        if(!currentRestart())return;
-        const list=plan.interrupted.map(s=>'S-'+s.id+' @'+s.handle).join(', ')||'none';
-        if(!confirm('Restart the host? Active turns: '+list+'. Queued sessions: '+plan.queued.length+'. Active work will resume.'))return;
-        if(!currentRestart())return;
-        await tool('host_restart',{dry_run:false});
-      } catch(error) {if(currentRestart())alert(error.message);}
-    }},'Restart host'));
   }
   document.getElementById('limits').replaceChildren(el('a', { href: '#/accounts' }, el('h2', { style: 'margin:4px 0 0' }, 'Usage limits'),
     Array.isArray(S.accounts)?S.accounts.map(a => [el('div', { class: 'acct' }, el('span', {}, a.name), el('span', { class: 'muted', style: 'font-weight:400' }, a.provider)),

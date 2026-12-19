@@ -48,6 +48,7 @@ export type ServeCompaniesOptions = {
   extraLoad?: () => number;
   /** The Serve is stopping or restarting. Every company stops taking new work at once. */
   stopping: () => boolean;
+  serveHold?: () => boolean;
   log?: (line: string) => void;
   /** Store local readings and return the full sign-in result (default: refreshSignIn). */
   probe?: (h: Harness, a: Account) => Promise<AccountUsage>;
@@ -93,10 +94,10 @@ export class ServeCompanies {
    * it. Workers get only the directories their own company grants; nothing of the Serve's environment is shared.
    */
   company(entry: WebCompany, build: (h: Harness, shared: HostOptions) => Host): Host {
-    const primary = this.members[0];
-    if (!primary) throw new Error('The Serve company is added first');
-    if (entry.primary || entry.id === primary.id || companyRootKey(entry.h.context.home) === companyRootKey(primary.h.context.home))
-      throw new Error(`${entry.id} is the Serve company`);
+    const primary = this.members.find(m => !m.owned);
+    if (entry.primary || this.members.some(m => entry.id === m.id ||
+        companyRootKey(entry.h.context.home) === companyRootKey(m.h.context.home)))
+      throw new Error(`${entry.id} is already scheduled`);
     const db = new DB(entry.h.context);
     let h: Harness;
     try { h = new Harness(db); } catch (error) { db.raw.close(); throw error; }
@@ -106,8 +107,8 @@ export class ServeCompanies {
     this.members.push(m);
     h.keepSuccessfulUsage = true;
     try {
-      m.host = build(h, { ...this.shared(m), maxConcurrent: this.opts.maxConcurrent, sharedWorkdirs: [], serveCompany: primary.id,
-        serveHold: () => this.opts.stopping() || !!primary.h.hostHold() });
+      m.host = build(h, { ...this.shared(m), maxConcurrent: this.opts.maxConcurrent, sharedWorkdirs: [], serveCompany: primary?.id ?? 'Serve',
+        serveHold: () => this.opts.stopping() || (this.opts.serveHold?.() ?? !!primary?.h.hostHold()) });
     } catch (error) { this.members.pop(); db.raw.close(); throw error; }
     return m.host;
   }
@@ -130,8 +131,15 @@ export class ServeCompanies {
 
   /** Drain every registered company's Host together. Each writes its own marker; unfinished work is recovered at its next start. */
   async stop(graceMs: number, timeoutMs: number): Promise<void> {
-    const results = await Promise.allSettled(this.members.filter(m => m.owned).map(m => m.host!.stop(graceMs, timeoutMs)));
-    results.forEach((r, i) => { if (r.status === 'rejected') this.log(`[host] ${this.members.filter(m => m.owned)[i].id}: ${(r.reason as Error).message}`); });
+    const members = this.members.filter(m => m.owned);
+    const results = await Promise.allSettled(members.map(m => m.host!.stop(graceMs, timeoutMs)));
+    const errors = results.flatMap((result, i) => {
+      if (result.status === 'fulfilled') return [];
+      const message = `${members[i].id}: ${(result.reason as Error).message}`;
+      this.log('[host] ' + message);
+      return [new Error(message, { cause: result.reason })];
+    });
+    if (errors.length) throw new AggregateError(errors, 'Company drain failed');
   }
 
   close() {
@@ -142,6 +150,7 @@ export class ServeCompanies {
 
   private shared(m: Member): HostOptions {
     return {
+      serveHold: this.opts.serveHold,
       otherLoad: () => this.load() - (m.host?.busy ?? 0),
       othersInFlight: () => this.members.some(o => o !== m && o.host?.inFlight),
       slotQueue: {

@@ -40,9 +40,9 @@ try {
       headers: { ...headers, ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
   const browser = (cookie: string, path: string, body?: object) => call(path, { cookie, origin: web.url }, body);
   const bearer = (token: string) => ({ authorization: 'Bearer ' + token });
-  const grant = (user_id: number, id: string) => browser(admin, 'auth/admin/grants', { user_id, company_id: id, staff_handle: 'reader' });
+  const grant = (user_id: number, id: string) => browser(admin, 'serve/admin/grants', { user_id, company_id: id, staff_handle: 'reader' });
   const user = { username: 'limited', display_name: 'Limited', password: 'Synthetic example password!' };
-  const result = await browser(admin, 'auth/admin/users', user);
+  const result = await browser(admin, 'serve/admin/users', user);
   assert.equal(result.status, 201);
   const { id: userId } = await result.json();
   assert.equal((await grant(userId, 'primary')).status, 200);
@@ -64,7 +64,10 @@ try {
   assert.equal((await call('state', { cookie: admin, authorization: 'Bearer invalid' })).status, 401);
   assert.equal((await call('auth/tokens', { cookie: session, ...bearer(writer.token) }, input)).status, 403);
   assert.equal((await call('tool/host_restart', bearer(elevated.token), { dry_run: true })).status, 403);
-  assert.equal((await call('auth/admin', bearer(elevated.token))).status, 403);
+  for (const path of ['serve/admin', 'serve/status', 'serve/settings', 'serve/pause', 'serve/restart']) {
+    assert.equal((await call(path, { ...bearer(elevated.token), origin: web.url }, {})).status, 403);
+    assert.equal((await call(path, { ...bearer(elevated.token), cookie: admin, origin: web.url }, {})).status, 403);
+  }
   assert.equal((await call('inbox/read', bearer(limited.token), {})).status, 403);
   assert.equal((await call('inbox/read', bearer(writer.token), {})).status, 200);
   const state = await (await call('state', bearer(limited.token))).json();
@@ -83,10 +86,10 @@ try {
   assert.equal(stream.status, 200);
   const readerStream = stream.body!.getReader();
   assert.match(Buffer.from((await readerStream.read()).value!).toString(), /event: ready/);
-  assert.equal((await browser(admin, 'auth/admin/grants/revoke', { user_id: userId, company_id: 'primary' })).status, 200);
+  assert.equal((await browser(admin, 'serve/admin/grants/revoke', { user_id: userId, company_id: 'primary' })).status, 200);
   assert.equal((await readerStream.read()).done, true);
   assert.equal((await call('state', bearer(limited.token))).status, 404);
-  assert.equal((await browser(admin, 'auth/admin/tokens/revoke', { user_id: userId, token_id: writer.id })).status, 200);
+  assert.equal((await browser(admin, 'serve/admin/tokens/revoke', { user_id: userId, token_id: writer.id })).status, 200);
   assert.equal((await call('company/secondary/state', bearer(writer.token))).status, 401);
   const expired = await create(session, { ...input, expires_at: '2099-01-01T00:00:00Z' });
   const auth = new DatabaseSync(authDb);
@@ -100,14 +103,14 @@ try {
     assert.ok(auth.prepare("SELECT 1 FROM pat_audit WHERE pat_id=? AND action='revoked' AND actor_user_id<>?").get(writer.id, userId));
   } finally { auth.close(); }
   for (const token of [limited, writer, elevated, expired]) assert.ok(!readFileSync(authDb).includes(token.token));
-  const metadata = await (await browser(admin, `auth/admin/users/${userId}/tokens`)).text();
+  const metadata = await (await browser(admin, `serve/admin/users/${userId}/tokens`)).text();
   assert.ok(metadata.includes('Automation') && !metadata.includes(limited.token) && !metadata.includes(writer.token));
   assert.equal((await browser(session, 'auth/tokens/revoke', {})).status, 200);
   assert.equal((await call('companies', bearer(limited.token))).status, 401);
   const finalToken = await create(session, input);
-  assert.equal((await browser(admin, 'auth/admin/users/disabled', { user_id: userId, disabled: true })).status, 200);
+  assert.equal((await browser(admin, 'serve/admin/users/disabled', { user_id: userId, disabled: true })).status, 200);
   assert.equal((await call('companies', bearer(finalToken.token))).status, 401);
-  assert.equal((await browser(admin, 'auth/admin/users/disabled', { user_id: userId, disabled: false })).status, 200);
+  assert.equal((await browser(admin, 'serve/admin/users/disabled', { user_id: userId, disabled: false })).status, 200);
   assert.equal((await call('companies', bearer(finalToken.token))).status, 401);
   console.log('PASS Bearer API scope and precedence, additive storage, hash-only secrets, current grants, expiry, audit, and immediate revocation');
 } finally {

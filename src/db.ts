@@ -284,9 +284,6 @@ CREATE TABLE IF NOT EXISTS landings (
 );
 CREATE INDEX IF NOT EXISTS landings_state ON landings(state, id);
 -- a decision someone needs from someone else before they can go on: situation, one question, a few options
-CREATE TABLE IF NOT EXISTS github_follower (
-  singleton INTEGER PRIMARY KEY CHECK (singleton=1)
-);
 -- T-266 global pause: a row means the host is held. Running turns finish; nothing new is delivered, started or routed until it is deleted.
 -- confirmed_at: set by the host once no message is mid-handoff to a runtime; until then the pause is shown as "pausing", not in effect.
 CREATE TABLE IF NOT EXISTS host_hold (
@@ -405,15 +402,6 @@ CREATE TABLE IF NOT EXISTS ticket_forge_issues (
   synced_status TEXT, due_at INTEGER NOT NULL DEFAULT 0, failure_key TEXT,
   UNIQUE (repo_id, issue_number)
 );
-CREATE TABLE IF NOT EXISTS github_deployments (
-  id INTEGER PRIMARY KEY,
-  base_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
-  run_id INTEGER NOT NULL, run_attempt INTEGER NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('publishing','restart_pending','succeeded','rolled_back','blocked')),
-  detail TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS github_deployment_inflight ON github_deployments ((1))
-  WHERE state IN ('publishing','restart_pending','blocked');
 CREATE TABLE IF NOT EXISTS requests (
   id INTEGER PRIMARY KEY, asker_id INTEGER NOT NULL REFERENCES staff(id), to_id INTEGER NOT NULL REFERENCES staff(id),
   session_id INTEGER REFERENCES sessions(id), ticket_id INTEGER REFERENCES tickets(id),

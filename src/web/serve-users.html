@@ -41,6 +41,13 @@
     <button type="button" id="revoke-all-tokens">Revoke all access tokens</button>
   </section>
   <section id="administration" hidden>
+    <div id="serve-controls" hidden>
+      <h2>Serve controls</h2>
+      <p id="serve-status"></p>
+      <button type="button" id="serve-pause">Pause Serve</button>
+      <button type="button" id="serve-restart">Restart Serve</button>
+      <details><summary>Server settings</summary><ul id="serve-settings"></ul></details>
+    </div>
     <h2>Serve users</h2>
     <ul id="users"></ul>
     <div id="managed-tokens" hidden>
@@ -72,7 +79,7 @@ let identity;
 async function api(path, body) {
   const headers = new Headers(identity ? { 'X-Headcount-User': String(identity.id) } : {});
   if (body) headers.set('Content-Type', 'application/json');
-  const response = await fetch('/api/auth/' + path, { headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
+  const response = await fetch('/api/' + path, { headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
   if (response.status === 401) location.replace('/login');
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || 'Request failed');
@@ -115,7 +122,7 @@ function renderTokens(list, tokens, revoke, revokeButton) {
   revokeButton.disabled = !tokens.some(token => !token.revoked_at);
 }
 async function refreshTokens() {
-  const { tokens, companies } = await api('tokens');
+  const { tokens, companies } = await api('auth/tokens');
   const selected = new Set(new FormData(tokenForm).getAll('companies'));
   for (const existing of companyChoices.querySelectorAll('label')) existing.remove();
   for (const company of companies) {
@@ -124,35 +131,35 @@ async function refreshTokens() {
     label.append(input, ' ', company.name); companyChoices.append(label);
   }
   companyChoices.hidden = !tokenForm.elements.restrict.checked;
-  renderTokens(document.getElementById('tokens'), tokens, token_id => api('tokens/revoke', { token_id }), revokeAll);
+  renderTokens(document.getElementById('tokens'), tokens, token_id => api('auth/tokens/revoke', { token_id }), revokeAll);
 }
 async function refreshManagedTokens() {
   if (!managedUser) return;
   const { id, username } = managedUser;
-  const { tokens } = await api(`admin/users/${id}/tokens`);
+  const { tokens } = await api(`serve/admin/users/${id}/tokens`, {});
   document.getElementById('managed-tokens').hidden = false;
   document.getElementById('managed-token-label').textContent = 'Access tokens for ' + username;
   renderTokens(document.getElementById('managed-token-list'), tokens,
-    token_id => api('admin/tokens/revoke', { user_id: id, token_id }), revokeManaged);
+    token_id => api('serve/admin/tokens/revoke', { user_id: id, token_id }), revokeManaged);
 }
 async function refresh() {
-  const { sessions, current } = await api('sessions');
+  const { sessions, current } = await api('auth/sessions');
   document.getElementById('sessions').replaceChildren(...sessions.map(session => row(
     (session.id === current ? 'This browser · ' : '') + (session.device || 'Browser') + ' · ' + new Date(session.last_seen_at).toLocaleString(),
     action('Revoke session', async () => {
-      await api('sessions/revoke', { session_id: session.id });
+      await api('auth/sessions/revoke', { session_id: session.id });
       if (session.id === current) location.replace('/login'); else await refresh();
     }),
   )));
   await refreshTokens();
   if (!identity.is_server_admin) return;
-  const { users, companies, grants } = await api('admin');
+  const { users, companies, grants } = await api('serve/admin', {});
   document.getElementById('administration').hidden = false;
   document.getElementById('users').replaceChildren(...users.map(user => {
     const entry = row(
     `${user.display_name} (${user.username})${user.is_server_admin ? ' · administrator' : ''}${user.disabled_at ? ' · disabled' : ''}`,
     action(user.disabled_at ? 'Enable user' : 'Disable user', async () => {
-      await api('admin/users/disabled', { user_id: user.id, disabled: !user.disabled_at });
+      await api('serve/admin/users/disabled', { user_id: user.id, disabled: !user.disabled_at });
       await refresh();
     }),
     );
@@ -165,7 +172,7 @@ async function refresh() {
   document.getElementById('grants').replaceChildren(...grants.map(entry => row(
     `${users.find(user => user.id === entry.user_id)?.username || entry.user_id} · ${companies.find(company => company.id === entry.company_id)?.name || entry.company_id} · staff #${entry.staff_id}`,
     action('Revoke grant', async () => {
-      await api('admin/grants/revoke', { user_id: entry.user_id, company_id: entry.company_id });
+      await api('serve/admin/grants/revoke', { user_id: entry.user_id, company_id: entry.company_id });
       await refresh();
     }),
   )));
@@ -183,16 +190,16 @@ function submit(form, fn) {
 }
 submit(create, async data => {
   if (!data.email.trim()) delete data.email;
-  try { await api('admin/users', { ...data, is_server_admin: data.is_server_admin === 'on' }); }
+  try { await api('serve/admin/users', { ...data, is_server_admin: data.is_server_admin === 'on' }); }
   finally { create.elements.password.value = ''; }
 });
-submit(grant, data => api('admin/grants', { ...data, user_id: Number(data.user_id) }));
+submit(grant, data => api('serve/admin/grants', { ...data, user_id: Number(data.user_id) }));
 tokenForm.elements.restrict.addEventListener('change', () => { companyChoices.hidden = !tokenForm.elements.restrict.checked; });
 submit(tokenForm, async data => {
   hideToken();
   const companyIds = new FormData(tokenForm).getAll('companies');
   if (data.restrict && !companyIds.length) throw new Error('Select at least one company.');
-  const created = await api('tokens', { label: data.label, scope: data.scope,
+  const created = await api('auth/tokens', { label: data.label, scope: data.scope,
     ...(data.expiry ? { expires_at: new Date(data.expiry).toISOString() } : {}),
     ...(data.restrict ? { company_ids: companyIds } : {}),
   });
@@ -206,23 +213,56 @@ window.addEventListener('pagehide', hideToken);
 revokeAll.addEventListener('click', () => run(async () => {
   if (!confirm('Revoke all your access tokens?')) return;
   hideToken();
-  await api('tokens/revoke', {});
+  await api('auth/tokens/revoke', {});
   await refresh();
 }));
 revokeManaged.addEventListener('click', () => run(async () => {
   if (!managedUser || !confirm('Revoke all access tokens for this user?')) return;
-  await api('admin/tokens/revoke', { user_id: managedUser.id });
+  await api('serve/admin/tokens/revoke', { user_id: managedUser.id });
   await refresh();
 }));
+const serveControls = document.getElementById('serve-controls');
+const servePause = document.getElementById('serve-pause');
+let serveStatus;
+async function refreshServe() {
+  serveStatus = await api('serve/status', {});
+  serveControls.hidden = false;
+  document.getElementById('serve-status').textContent = serveStatus.restart_requested
+    ? 'Restart requested.' : serveStatus.paused ? 'Serve is paused. Active turns: ' + serveStatus.running : 'Active turns: ' + serveStatus.running;
+  servePause.textContent = serveStatus.paused ? 'Resume Serve' : 'Pause Serve';
+  document.getElementById('serve-restart').disabled = serveStatus.restart_requested;
+}
+servePause.onclick = () => run(async () => {
+  await api('serve/pause', { paused: !serveStatus.paused });
+  await refreshServe();
+});
+document.getElementById('serve-restart').onclick = () => run(async () => {
+  const plan = await api('serve/restart', { dry_run: true });
+  if (!confirm('Restart Serve? Active turns: ' + plan.interrupted.length + '. Queued sessions: ' + plan.queued.length + '. Active work will resume.')) return;
+  await api('serve/restart', { dry_run: false });
+  document.getElementById('serve-status').textContent = 'Restart requested.';
+  document.getElementById('serve-restart').disabled = true;
+});
 document.getElementById('logout').addEventListener('click', () => run(async () => {
   hideToken();
-  await api('logout', {});
+  await api('auth/logout', {});
   location.replace('/login');
 }));
 void run(async () => {
-  identity = await api('me');
+  identity = await api('auth/me');
   document.getElementById('identity').textContent = identity.display_name + ' (' + identity.username + ')';
   await refresh();
+  if (identity.is_server_admin) {
+    try { await refreshServe(); } catch (error) { if (error.message !== 'Not found') throw error; }
+    if (!serveControls.hidden) {
+      const settings = await api('serve/settings', {});
+      document.getElementById('serve-settings').replaceChildren(...settings.rows.map(row => {
+        const item = document.createElement('li');
+        item.textContent = row.key + ': ' + (row.observed ?? row.default);
+        return item;
+      }));
+    }
+  }
 });
 </script>
 </html>

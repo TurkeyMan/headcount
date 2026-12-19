@@ -410,7 +410,7 @@ try {
     }
   };
   const serveOnce = async (max: number,
-    exercise: (output: () => string, url: string, stop: () => Promise<void>, read: (path: string) => Promise<Response>) => Promise<void>, serveEnv = env) => {
+    exercise: (output: () => string, url: string, stop: () => Promise<void>, read: (path: string, body?: object) => Promise<Response>) => Promise<void>, serveEnv = env) => {
     const reserve = createServer();
     await new Promise<void>((ready, fail) => reserve.once('error', fail).listen(0, '127.0.0.1', ready));
     const { port } = reserve.address() as AddressInfo;
@@ -445,9 +445,11 @@ try {
       }
       // The shutdown fixture only uses the process controls and has its own unbootstrapped store.
       let cookie: string | undefined;
-      await exercise(() => output, url, stop, async path => {
+      await exercise(() => output, url, stop, async (path, body) => {
         cookie ??= await fixtureSession(url, credentials);
-        return fetch(url + path, { headers: { cookie } });
+        return fetch(url + path, body === undefined ? { headers: { cookie } } : {
+          method: 'POST', headers: { cookie, origin: url, 'content-type': 'application/json' }, body: JSON.stringify(body),
+        });
       });
     } finally { if (!exit) serve.kill(); await exited; }
   };
@@ -477,9 +479,9 @@ try {
   await serveOnce(1, async (_output, _url, _stop, read) => {
     assert.equal(turnEvents(stale.request, 'stale').company, 'beautifulcode');
     assert.equal(children().length, before, 'enable and stale consumption do not start a turn or probe');
-    hc2h.setHostPaused(hc2by, true);
+    assert.equal((await read('/api/serve/pause', { paused: true })).status, 200);
     await awaitEvent(writePilotRequest(runtimeDir).request, 'held');
-    hc2h.setHostPaused(hc2by, false);
+    assert.equal((await read('/api/serve/pause', { paused: false })).status, 200);
     const primaryCodex = hc2h.accounts().find(a => a.name === 'codex')!;
     hc2h.pauseAccount(primaryCodex.id, resets, 'shared fixture limit');
     assert.match((await awaitEvent(writePilotRequest(runtimeDir).request, 'denied')).reason, /headcount2\/codex is held/);
@@ -548,7 +550,7 @@ try {
   const primary = hc2h.db.insert(`INSERT INTO sessions (staff_id,status,prompt,prompt_convs,account_id,runtime,model,created_at,updated_at)
     VALUES (?,'queued','Primary continuity','[]',?,'codex','gpt-fixture',datetime(),datetime())`,
     hc2h.staff('primary').id, hc2h.accounts().find(a => a.name === 'codex')!.id);
-  const heldOnStartup = async (output: () => string, _url: string, _stop: () => Promise<void>, read: (path: string) => Promise<Response>) => {
+  const heldOnStartup = async (output: () => string, _url: string, _stop: () => Promise<void>, read: (path: string, body?: object) => Promise<Response>) => {
     assert.match(output(), /\[pilot\].*reserved slots: 1/);
     assert.equal((await read('/api/state')).status, 200);
     assert.equal(hc2h.session(primary).status, 'queued', 'the first primary tick honored the retained slot');

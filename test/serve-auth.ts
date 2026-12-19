@@ -102,25 +102,31 @@ try {
 
   const selected = await (await call('/api/company/secondary/state', { cookie: adminCookie })).json();
   assert.equal(selected.me, 'reader', 'use the granted local human rather than the registry operator');
-  assert.equal((await post(adminCookie, '/api/tool/host_restart', { dry_run: true })).status, 200);
+  assert.equal((await post(adminCookie, '/api/tool/host_restart', { dry_run: true })).status, 403);
+  assert.equal((await call('/api/serve/admin', { cookie: adminCookie, origin: web.url })).status, 200);
+  assert.equal((await call('/api/serve/admin', { cookie: adminCookie })).status, 403);
+  assert.equal((await call('/api/serve/admin', { cookie: adminCookie, origin: web.url + '/' })).status, 403);
+  assert.equal((await call('/api/serve/admin', { origin: web.url })).status, 401);
+  assert.equal((await post(adminCookie, '/api/auth/admin/users', {})).status, 404);
+  assert.equal((await post(adminCookie, '/api/company/primary/serve/admin', {})).status, 404);
   for (const origin of [undefined, 'http://foreign.invalid'])
     assert.equal((await call('/api/inbox/read', { cookie: adminCookie, body: {}, origin })).status, 403);
 
   const memberLogin = { login: 'member', password: 'Disposable Serve fixture member password!' };
-  const created = await post(adminCookie, '/api/auth/admin/users', { username: memberLogin.login, password: memberLogin.password, display_name: 'Member' });
+  const created = await post(adminCookie, '/api/serve/admin/users', { username: memberLogin.login, password: memberLogin.password, display_name: 'Member' });
   assert.equal(created.status, 201);
   const { id: member } = await created.json();
   const grant = { user_id: member, company_id: 'primary', staff_handle: 'reader' };
-  assert.equal((await post(adminCookie, '/api/auth/admin/grants', { ...grant, staff_handle: 'worker' })).status, 400);
-  assert.equal((await post(adminCookie, '/api/auth/admin/grants', grant)).status, 200);
+  assert.equal((await post(adminCookie, '/api/serve/admin/grants', { ...grant, staff_handle: 'worker' })).status, 400);
+  assert.equal((await post(adminCookie, '/api/serve/admin/grants', grant)).status, 200);
   const memberCookie = await fixtureSession(web.url, memberLogin);
   const memberCompanies = (await (await call('/api/companies', { cookie: memberCookie })).json()).companies;
   assert.deepEqual(memberCompanies.map((c: { id: string }) => c.id), ['primary']);
   for (const path of ['/api/company/missing/state', '/api/company/secondary/state', '/api/company/secondary/events', '/c/secondary/'])
     assert.equal((await call(path, { cookie: memberCookie })).status, 404);
   assert.equal((await post(memberCookie, '/api/tool/host_restart', { dry_run: true })).status, 403, 'a company manager is not a Serve admin');
-  assert.equal((await post(memberCookie, '/api/auth/admin/grants', grant)).status, 403);
-  assert.equal((await call('/api/auth/admin', { cookie: memberCookie })).status, 403);
+  assert.equal((await post(memberCookie, '/api/serve/admin/grants', grant)).status, 403);
+  assert.equal((await call('/api/serve/admin', { cookie: memberCookie, origin: web.url })).status, 403);
   const stale = await fetch(web.url + '/api/state', { headers: { cookie: adminCookie, 'X-Headcount-User': String(member) } });
   assert.equal(stale.status, 401, 'a page from another login does not silently adopt the replacement cookie');
 
@@ -134,7 +140,7 @@ try {
   }
   const memberStream = await subscribe(memberCookie, 'primary');
   const { staff_handle: _staff, ...revokeGrant } = grant;
-  assert.equal((await post(adminCookie, '/api/auth/admin/grants/revoke', revokeGrant)).status, 200);
+  assert.equal((await post(adminCookie, '/api/serve/admin/grants/revoke', revokeGrant)).status, 200);
   assert.equal((await memberStream.read()).done, true, 'grant revocation closes active SSE');
   assert.equal((await call('/api/state', { cookie: memberCookie })).status, 404);
 

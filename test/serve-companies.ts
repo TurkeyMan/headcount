@@ -85,39 +85,39 @@ try {
   // The one-turn pilot hands BeautifulCode over only when it is disabled and holds no turn in custody.
   const { pilotCustodyClear } = await import('../src/serve-pilot.ts');
   const startup = (companyPilotPath?: string) => ({ value: companyPilotPath === undefined ? {} : { companyPilotPath } }) as any;
-  assert.deepEqual(pilotCustodyClear(hc.h, web, startup()), { clear: true }, 'no pilot was ever enabled');
+  assert.deepEqual(pilotCustodyClear(hc.h.context.home, web, startup()), { clear: true }, 'no pilot was ever enabled');
   const custody = work('pilot-custody'), locator = join(hc.context.home, 'company-pilot-state');
-  assert.match(pilotCustodyClear(hc.h, web, startup(custody)).reason!, /pilot is enabled/);
+  assert.match(pilotCustodyClear(hc.h.context.home, web, startup(custody)).reason!, /pilot is enabled/);
   writeFileSync(join(custody, 'disabled'), '');
-  assert.deepEqual(pilotCustodyClear(hc.h, web, startup(custody)), { clear: true }, 'configured but disabled');
+  assert.deepEqual(pilotCustodyClear(hc.h.context.home, web, startup(custody)), { clear: true }, 'configured but disabled');
   mkdirSync(join(custody, 'occupied'));
   mkdirSync(join(custody, 'enrollments'));
   writeFileSync(locator, JSON.stringify({ dir: custody, home: bc.context.home }));
-  assert.deepEqual(pilotCustodyClear(hc.h, web, startup()), { clear: true }, 'spent and released custody');
+  assert.deepEqual(pilotCustodyClear(hc.h.context.home, web, startup()), { clear: true }, 'spent and released custody');
   writeFileSync(join(custody, 'occupied', 'beautifulcode-S-1.json'), '{}');
-  assert.match(pilotCustodyClear(hc.h, web, startup()).reason!, /holds beautifulcode-S-1\.json/);
+  assert.match(pilotCustodyClear(hc.h.context.home, web, startup()).reason!, /holds beautifulcode-S-1\.json/);
   rmSync(join(custody, 'occupied', 'beautifulcode-S-1.json'));
   // Disabled pilot, empty occupancy, but BeautifulCode still has a claimed turn in its database: still the pilot's.
   const claimed = queue(bc.h, 'worker', 'claude', 'retained pilot claim');
   bc.h.db.run(`UPDATE sessions SET active_prompt='retained pilot claim' WHERE id=?`, claimed);
-  assert.match(pilotCustodyClear(hc.h, web, startup(custody)).reason!, /running or claimed session/);
+  assert.match(pilotCustodyClear(hc.h.context.home, web, startup(custody)).reason!, /running or claimed session/);
   bc.h.db.run(`UPDATE sessions SET status='running', active_prompt=NULL WHERE id=?`, claimed);
-  assert.match(pilotCustodyClear(hc.h, web, startup(custody)).reason!, /running or claimed session/);
+  assert.match(pilotCustodyClear(hc.h.context.home, web, startup(custody)).reason!, /running or claimed session/);
   bc.h.db.run(`UPDATE sessions SET status='idle' WHERE id=?`, claimed);   // the operator's verified release
-  assert.deepEqual(pilotCustodyClear(hc.h, web, startup(custody)), { clear: true });
+  assert.deepEqual(pilotCustodyClear(hc.h.context.home, web, startup(custody)), { clear: true });
   writeFileSync(locator, JSON.stringify({ dir: 'relative', home: bc.context.home }));
-  assert.match(pilotCustodyClear(hc.h, web, startup()).reason!, /not absolute/);
+  assert.match(pilotCustodyClear(hc.h.context.home, web, startup()).reason!, /not absolute/);
   writeFileSync(locator, JSON.stringify({ dir: custody, home: bc.context.home }));
   rmSync(join(custody, 'enrollments'), { recursive: true });
-  assert.match(pilotCustodyClear(hc.h, web, startup()).reason!, /unreadable/);
+  assert.match(pilotCustodyClear(hc.h.context.home, web, startup()).reason!, /unreadable/);
   rmSync(join(custody, 'occupied'), { recursive: true });
-  assert.match(pilotCustodyClear(hc.h, web, startup()).reason!, /unreadable/);
+  assert.match(pilotCustodyClear(hc.h.context.home, web, startup()).reason!, /unreadable/);
   // Once released and handed over, the locator is retired: a later claim belongs to ordinary recovery, not the pilot.
   const { retirePilotCustody } = await import('../src/serve-pilot.ts');
-  retirePilotCustody(hc.h);
+  retirePilotCustody(hc.h.context.home);
   assert.ok(existsSync(`${locator}.released`) && !existsSync(locator));
   bc.h.db.run(`UPDATE sessions SET status='running' WHERE id=?`, claimed);
-  assert.deepEqual(pilotCustodyClear(hc.h, web, startup()), { clear: true });
+  assert.deepEqual(pilotCustodyClear(hc.h.context.home, web, startup()), { clear: true });
   bc.h.db.run(`DELETE FROM sessions WHERE id=?`, claimed);
   rmSync(`${locator}.released`);
   pass('the pilot hands its company to ordinary scheduling only once it is disabled, its custody checks pass and no turn is held');
@@ -135,9 +135,12 @@ try {
     for (const c of web.list.filter(c => !c.primary)) hosts[c.id] = group.company(c, (h, s) => { shared.set(c.id, s); return new Host(h, { ...base(c.id), ...s }); });
     return { group, hosts };
   };
-  assert.throws(() => new ServeCompanies({ maxConcurrent: 1, stopping: () => false }).company(web.list[1], () => { throw Error('unreached'); }), /Serve company is added first/);
+  const peers = new ServeCompanies({ maxConcurrent: 1, stopping: () => false });
+  const firstPeer = peers.company(web.list[1], () => ({ busy: 0 }) as unknown as Host);
+  assert.deepEqual(peers.hosts, [firstPeer]);
+  peers.close();
   let { group, hosts } = build(2);
-  assert.throws(() => group.company(web.list[0], () => { throw Error('unreached'); }), /is the Serve company/);
+  assert.throws(() => group.company(web.list[0], () => { throw Error('unreached'); }), /is already scheduled/);
   const companyH = (id: Id) => (hosts[id] as any).h as Harness;
   assert.notEqual(companyH('beautifulcode'), web.get('beautifulcode')!.h, 'scheduling uses its own unfenced handle');
   const failing = new ServeCompanies({ maxConcurrent: 1, stopping: () => false, log: line => failures.push(line) }), failures: string[] = [];
@@ -545,10 +548,10 @@ const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: work('codex-profile
   STUB_CODEX_EVIDENCE: evidence, HARNESS_AUTH_DB: authDb };
 const children = () => readFileSync(evidence, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
 const childStarts = (id: string) => children().filter(e => e.event === 'spawned' && e.env.HARNESS_COMPANY === id && e.env.HARNESS_SESSION);
-const waitFor = async <T>(read: () => T, failure: () => string): Promise<NonNullable<T>> => {
+const waitFor = async <T>(read: () => T | Promise<T>, failure: () => string): Promise<NonNullable<T>> => {
   const deadline = Date.now() + 25_000;
   for (;;) {
-    const value = read();
+    const value = await read();
     if (value) return value;
     if (Date.now() > deadline) throw new Error(failure());
     await new Promise(r => setTimeout(r, 100));
@@ -580,9 +583,17 @@ const serveOnce = async (exercise: (output: () => string, url: string, stop: () 
   } finally { if (!exit) serve.kill(); await exited; }
 };
 
+const serveAdmin = async (url: string, cookie: string, name: string, input: object = {}) => {
+  const response = await fetch(url + '/api/serve/' + name, { method: 'POST',
+    headers: { cookie, origin: url, 'content-type': 'application/json' }, body: JSON.stringify(input) });
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  return body;
+};
+
 try {
   const work1 = Object.fromEntries(IDS.map(id => [id, queue(real[id].h, 'worker', 'codex', `${id} real work`, 'gpt-fixture')])) as Record<Id, number>;
-  await serveOnce(async output => {
+  await serveOnce(async (output, url) => {
     await waitFor(() => IDS.every(id => session(real[id].h, work1[id]).turns === 1), output);
     for (const id of IDS) {
       const [start, ...more] = childStarts(id);
@@ -593,9 +604,9 @@ try {
       assert.ok(turn.sandboxPolicy.writableRoots.includes(real[id].repo));
       for (const other of IDS) if (other !== id) assert.ok(!turn.sandboxPolicy.writableRoots.includes(real[other].repo));
     }
-    // Serve-wide pause through the Serve company's own control: nothing new starts in any company.
-    real.headcount.h.setHostPaused(real.headcount.by, true);
-    await waitFor(() => real.headcount.h.hostHold()?.confirmed_at, output);
+    const cookie = await fixtureSession(url, credentials);
+    await serveAdmin(url, cookie, 'pause', { paused: true });
+    await waitFor(async () => (await serveAdmin(url, cookie, 'status')).paused?.confirmed_at, output);
     for (const id of IDS) queue(real[id].h, 'worker', 'codex', `${id} held work`, 'gpt-fixture');
     await new Promise(r => setTimeout(r, 2_500));
     for (const id of IDS) assert.equal(session(real[id].h, 2).turns, 0, `${id} held by the Serve-wide pause`);
@@ -613,14 +624,14 @@ try {
     for (const id of IDS) assert.equal(real[id].h.staff('worker').handle, 'worker');
     await new Promise(r => setTimeout(r, 1_500));
     for (const id of IDS) assert.equal(session(real[id].h, 2).turns, 0, `${id} still paused after restart`);
-    real.headcount.h.setHostPaused(real.headcount.by, false);
+    const cookie = await fixtureSession(url, credentials);
+    await serveAdmin(url, cookie, 'pause', { paused: false });
     await waitFor(() => IDS.every(id => session(real[id].h, 2).turns === 1), output);
     for (const id of IDS) assert.equal(childStarts(id).length, 2, `${id}: one child per turn, none duplicated`);
     pass('the restarted Serve keeps company data and the pause, and resumes retained work once per company');
 
     // The web selector drives runtime actions in the selected scheduled company only: hire and pause in OpenWatt, a worker
     // spawned in BeautifulCode and started by BeautifulCode's own Host.
-    const cookie = await fixtureSession(url, credentials);
     const tool = async (company: Id, name: string, args: unknown) => {
       const r = await fetch(`${url}/api/company/${company}/tool/${name}`, { method: 'POST',
         headers: { cookie, origin: url, 'content-type': 'application/json' }, body: JSON.stringify(args) });

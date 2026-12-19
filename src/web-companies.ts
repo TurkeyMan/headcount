@@ -20,7 +20,6 @@ const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
 const handle = z.string().regex(/^[a-z0-9][a-z0-9_-]*$/);
 const configSchema = z.strictObject({
   version: z.literal(2), revision: id,
-  // Headcount first; its entry names the Serve home and operator so every company passes the same checks.
   companies: z.array(z.strictObject({ id, home: z.string().min(1), operator: handle })).min(1),
 });
 export type WebCompanyConfig = z.infer<typeof configSchema>;
@@ -84,9 +83,9 @@ export class FencedHarness extends Harness {
 /**
  * Open the companies the web app serves.
  * - No config: Headcount alone when its database has a record; otherwise none (legacy app, no selector).
- * - Config: every entry, Headcount first, must have a matching record and active local operator before any secondary opens.
+ * - Config: each entry needs a matching record and an active local operator. The legacy borrowed handle, if supplied, is first.
  */
-export function openWebCompanies(primary: Harness, operator: string, config: unknown): WebCompanies {
+export function openWebCompanies(primary: Harness | undefined, operator: string, config: unknown): WebCompanies {
   const owned: Harness[] = [];
   const close = () => {
     const errors: unknown[] = [];
@@ -99,8 +98,8 @@ export function openWebCompanies(primary: Harness, operator: string, config: unk
     return Object.freeze({ list: Object.freeze(list), get: (key: string) => byId.get(key), close });
   };
   // Headcount's handle is already open and borrowed: read its record through that handle.
-  const primaryRecord = () => readCompany(primary.db);
-  if (config === undefined) {
+  const primaryRecord = () => readCompany(primary!.db);
+  if (config === undefined && primary) {
     // Before registration Serve keeps its legacy single-database app (no selector, no company routes).
     // An inconsistent record (e.g. a relocated home) also keeps Headcount on the legacy app, loudly, rather than stopping Serve;
     // with an explicit registry it refuses startup instead.
@@ -115,33 +114,34 @@ export function openWebCompanies(primary: Harness, operator: string, config: unk
     return done([Object.freeze({ id: verified.id, name: verified.name, primary: true, h: primary, operator: activeHuman(primary, operator, verified.id) })]);
   }
   const parsed = configSchema.parse(config);
-  const [first, ...rest] = parsed.companies;
-  if (first.id !== primary.context.id || companyRootKey(first.home) !== companyRootKey(primary.context.home))
+  const [first] = parsed.companies;
+  if (primary && (first.id !== primary.context.id || companyRootKey(first.home) !== companyRootKey(primary.context.home)))
     throw new HarnessError('The first company must be the Serve database (its runtime company ID and home)');
-  if (first.operator !== operator) throw new HarnessError('The Serve company operator must be the Serve operator');
+  if (primary && first.operator !== operator) throw new HarnessError('The Serve company operator must be the Serve operator');
   // Root overlap, alias, duplicate-ID and canonical-path checks for the whole set before any open.
   const registry = new CompanyRegistry(parsed.revision, parsed.companies.map(c => ({ id: c.id, label: c.id, home: c.home, enabled: true, principals: [c.operator] })));
-  const contexts = [primary.context, ...rest.map(c => registry.authorize(c.id, c.operator).context)];
+  const contexts = parsed.companies.map((c, i) => i === 0 && primary ? primary.context : registry.authorize(c.id, c.operator).context);
   const files = contexts.map(c => fileIdentity(c.dbPath));
   if (new Set(files.map(f => f.path)).size !== files.length || new Set(files.map(f => f.identity)).size !== files.length)
     throw new HarnessError('Company databases must be distinct');
   // Same record contract for every company, read-only, still before any secondary handle exists.
-  const records = contexts.map((context, i) => verifiedRecord(i === 0 ? primaryRecord : () => checkCompany(context), context, parsed.companies[i].id));
-  const list: WebCompany[] = [Object.freeze({ id: first.id, name: records[0].name, primary: true, h: primary, operator: activeHuman(primary, first.operator, first.id) })];
+  const records = contexts.map((context, i) => verifiedRecord(i === 0 && primary ? primaryRecord : () => checkCompany(context), context, parsed.companies[i].id));
+  const list: WebCompany[] = primary ? [Object.freeze({ id: first.id, name: records[0].name, primary: true, h: primary, operator: activeHuman(primary, first.operator, first.id) })] : [];
   try {
-    for (const [i, entry] of rest.entries()) {
-      const context = contexts[i + 1];
+    for (const [i, entry] of parsed.companies.entries()) {
+      if (i === 0 && primary) continue;
+      const context = contexts[i];
       const db = new DB(context);
       let h: Harness;
       try { h = new FencedHarness(db); } catch (error) { db.raw.close(); throw error; }
       owned.push(h);
       const opened = db.get<{ file: string }>("SELECT file FROM pragma_database_list WHERE name='main'")!;
-      if (companyRootKey(realpathSync.native(opened.file)) !== files[i + 1].path || JSON.stringify(fileIdentity(context.dbPath)) !== JSON.stringify(files[i + 1]))
+      if (companyRootKey(realpathSync.native(opened.file)) !== files[i].path || JSON.stringify(fileIdentity(context.dbPath)) !== JSON.stringify(files[i]))
         throw new HarnessError(`Company ${entry.id} database identity changed during startup`);
       // The same record must still be there through the owned handle.
       const reread = verifiedRecord(() => readCompany(db), context, entry.id);
-      if (JSON.stringify(reread) !== JSON.stringify(records[i + 1])) throw new HarnessError(`Company ${entry.id} record changed during startup`);
-      list.push(Object.freeze({ id: entry.id, name: records[i + 1].name, primary: false, h, operator: activeHuman(h, entry.operator, entry.id) }));
+      if (JSON.stringify(reread) !== JSON.stringify(records[i])) throw new HarnessError(`Company ${entry.id} record changed during startup`);
+      list.push(Object.freeze({ id: entry.id, name: records[i].name, primary: false, h, operator: activeHuman(h, entry.operator, entry.id) }));
     }
   } catch (error) { close(); throw error; }
   return done(list);

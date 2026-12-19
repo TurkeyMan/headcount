@@ -25,7 +25,7 @@ export type Bootstrap = {
 };
 type CiPassed = Extract<GithubMasterCiResult, { status: 'passed' }>;
 type Plan = { base: string; candidate: string; lock: string; ci: CiPassed; stage: string };
-type Heartbeat = { pid: number; at: string; clean: boolean; running: number; restartable?: boolean };
+type Heartbeat = { pid: number; at: string; clean: boolean; running: number; restartable?: boolean; requested?: boolean };
 type Runtime = {
   source: string;
   verify: (candidate: string) => Promise<GithubMasterCiResult>;
@@ -42,6 +42,37 @@ function tree(path: string) {
   if (!lstatSync(path).isDirectory() || realpathSync(path) !== resolve(path))
     throw new Error(`Expected an ordinary directory: ${path}`);
   return path;
+}
+
+function serveHome(cfg: Bootstrap) {
+  return resolve(process.env.HARNESS_SERVE_HOME ?? cfg.home);
+}
+
+function deploymentJournal(cfg: Bootstrap) {
+  const path = join(serveHome(cfg), 'serve.db');
+  if (existsSync(path)) {
+    const db = openDb(path, true);
+    try {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deployment_import'").get() &&
+          db.prepare('SELECT 1 FROM deployment_import WHERE singleton=1').get()) return path;
+    } finally { db.close(); }
+  }
+  return join(cfg.home, 'harness.db');
+}
+
+function readServeHeartbeat(cfg: Bootstrap): Heartbeat | undefined {
+  const file = join(serveHome(cfg), 'serve.db');
+  if (existsSync(file)) {
+    const db = openDb(file, true);
+    try {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='serve_runtime'").get()) {
+        const row = db.prepare('SELECT pid, heartbeat AS at, clean, restart_by FROM serve_runtime WHERE singleton=1').get();
+        if (row) return { pid: Number(row.pid), at: String(row.at), clean: !!row.clean, running: row.clean ? 0 : -1,
+          restartable: true, requested: row.restart_by !== null };
+      }
+    } finally { db.close(); }
+  }
+  return readHeartbeat(cfg.home);
 }
 
 function readHeartbeat(home: string): Heartbeat | undefined {
@@ -183,13 +214,13 @@ function recheckStage(cfg: Bootstrap, plan: Plan, runtime: Runtime) {
 }
 
 function journal(cfg: Bootstrap, plan: Plan, old: Heartbeat) {
-  const db = openDb(join(cfg.home, 'harness.db'));
+  const db = openDb(deploymentJournal(cfg));
   try {
     db.exec('BEGIN IMMEDIATE');
     if (!db.prepare('SELECT 1 FROM github_follower WHERE singleton=1').get())
       throw new Error('The configured home is not running the GitHub follower.');
-    const current = readHeartbeat(cfg.home);
-    if (!restartable(current) || current.pid !== old.pid || existsSync(join(cfg.home, 'host.restart')))
+    const current = readServeHeartbeat(cfg);
+    if (!restartable(current) || current.pid !== old.pid || current.requested || existsSync(join(cfg.home, 'host.restart')))
       throw new Error('The original Serve changed while staging.');
     const { lastInsertRowid } = db.prepare(`INSERT INTO github_deployments (base_id,candidate_id,run_id,run_attempt,state,detail)
       VALUES (?,?,?,?,'blocked',?)`).run(plan.base, plan.candidate, plan.ci.runId, plan.ci.attempt,
@@ -200,7 +231,7 @@ function journal(cfg: Bootstrap, plan: Plan, old: Heartbeat) {
 }
 
 function transition(cfg: Bootstrap, id: number, state: 'blocked' | 'restart_pending', detail: string) {
-  const db = openDb(join(cfg.home, 'harness.db'));
+  const db = openDb(deploymentJournal(cfg));
   try {
     if (db.prepare("UPDATE github_deployments SET state=?,detail=? WHERE id=? AND state='blocked'").run(state, detail, id).changes !== 1)
       throw new Error('The dependency deployment journal changed.');
@@ -209,7 +240,7 @@ function transition(cfg: Bootstrap, id: number, state: 'blocked' | 'restart_pend
 
 async function waitForDrain(cfg: Bootstrap, old: Heartbeat, log: string, offset: number, runtime: Runtime) {
   for (let until = Date.now() + 120_000; Date.now() < until; await delay(250)) {
-    const marker = readHeartbeat(cfg.home);
+    const marker = readServeHeartbeat(cfg);
     if (marker && marker.pid !== old.pid) throw new Error('A different Serve wrote the heartbeat during drain.');
     let lines = '';
     if (existsSync(log)) {
@@ -239,8 +270,8 @@ async function promote(cfg: Bootstrap, plan: Plan, id: number, runtime: Runtime)
   const held: DatabaseSync[] = [];
   const backup = join(plan.stage, 'previous-node_modules');
   try {
-    for (const lock of [join(gitDir, 'harness-serve-v1.sqlite'), join(cfg.home, 'harness-serve-v1.sqlite'),
-      join(gitDir, 'harness-landing.sqlite')]) held.push(lease(lock));
+    for (const lock of new Set([join(gitDir, 'harness-serve-v1.sqlite'), join(serveHome(cfg), 'harness-serve-v1.sqlite'),
+      join(cfg.home, 'harness-serve-v1.sqlite'), join(gitDir, 'harness-landing.sqlite')])) held.push(lease(lock));
     recheckStage(cfg, plan, runtime);
     const staged = tree(join(plan.stage, 'node_modules'));
     const installed = tree(join(cfg.checkout, 'node_modules'));
@@ -261,13 +292,13 @@ async function promote(cfg: Bootstrap, plan: Plan, id: number, runtime: Runtime)
 
 async function waitForSuccessor(cfg: Bootstrap, id: number, expectedPid: (pid: number) => boolean, exited: () => boolean) {
   for (let deadline = Date.now() + 60_000; Date.now() < deadline && !exited(); await delay(250)) {
-    const marker = readHeartbeat(cfg.home);
+    const marker = readServeHeartbeat(cfg);
     if (!restartable(marker) || !expectedPid(marker.pid)) continue;
-    const db = openDb(join(cfg.home, 'harness.db'), true);
+    const db = openDb(deploymentJournal(cfg), true);
     let state;
     try { state = db.prepare('SELECT state FROM github_deployments WHERE id=?').get(id)?.state; }
     finally { db.close(); }
-    if (state === 'succeeded' && await listenerReady(cfg.port) && readHeartbeat(cfg.home)?.pid === marker.pid)
+    if (state === 'succeeded' && await listenerReady(cfg.port) && readServeHeartbeat(cfg)?.pid === marker.pid)
       return true;
   }
   return false;
@@ -307,7 +338,7 @@ async function startSuccessor(cfg: Bootstrap, id: number, oldPid: number, log: s
 
 /** The runner's caller owns the Windows session and the installed bootstrap. */
 export async function deployDependencies(cfg: Bootstrap, candidate: string, runtime: Runtime, apply: boolean) {
-  const old = readHeartbeat(cfg.home);
+  const old = readServeHeartbeat(cfg);
   if (!restartable(old))
     throw new Error('A current restart-capable Serve heartbeat is required.');
   const entry = join(cfg.checkout, 'src', 'cli.ts').toLowerCase().replaceAll('\\', '/');
@@ -328,7 +359,7 @@ export async function deployDependencies(cfg: Bootstrap, candidate: string, runt
   requireOperator(cfg);
   recheckStage(cfg, plan, runtime);
   protectUntracked(cfg.checkout, plan.base, plan.candidate);
-  const log = join(cfg.home, 'logs', 'host-serve.out.log');
+  const log = join(serveHome(cfg), 'logs', 'host-serve.out.log');
   const offset = existsSync(log) ? statSync(log).size : 0;
   const id = journal(cfg, plan, old);
   try {

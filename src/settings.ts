@@ -32,6 +32,7 @@ const environmentDefaults: Record<string, string> = {
   HARNESS_CODEX_NETWORK: 'Enabled unless exact value off (read once at host module load); the ceiling: a role can turn network off, never on past this',
   HARNESS_CODEX_SANDBOX: 'confined (workspace-write); full is explicit operator opt-in',
   HARNESS_WORKER_WORKDIRS: '[] (operator shared write roots; values withheld)',
+  HARNESS_SERVE_HOME: 'Falls back to HARNESS_HOME (or the default data directory)',
   HARNESS_FOLLOW_GITHUB: 'Disabled unless 1; serve preflight required',
   HARNESS_LAND_SOURCE: 'Unset (no landing source)',
   HARNESS_LAND_SYNC_GITHUB: 'Disabled unless 1; incompatible with follower mode',
@@ -43,7 +44,7 @@ export function observeHostEnvironment(): Record<string, string> {
   return Object.fromEntries(Object.keys(environmentDefaults).map(k => [k, process.env[k] === undefined ? 'Unset' : 'Set (value withheld)']));
 }
 
-export function settingsView(input: { home: string; host?: HostObservation; port: number; portSource: string; me: string }) {
+export function settingsView(input: { home: string; host?: HostObservation; port: number; portSource: string; me: string; companyOnly?: boolean }) {
   // A callback for another home's Host is not evidence for this web server's company.
   input = { ...input, host: input.host?.home === input.home ? input.host : undefined };
   const rows: SettingRow[] = [];
@@ -51,18 +52,19 @@ export function settingsView(input: { home: string; host?: HostObservation; port
     description: hostDescriptions[key], default: HOST_DEFAULTS[key], observed: input.host?.values[key] ?? null,
     source: input.host?.sources[key] ?? 'Unknown: this web server has no in-process host observation',
     scope: 'Host process / current home', applies: 'Constructor option; recreate host to change', reference: 'src/host.ts: Host constructor; src/settings.ts: HOST_DEFAULTS' });
-  for (const [key, fallback] of Object.entries(environmentDefaults)) rows.push({ key, group: 'Host environment',
+  for (const [key, fallback] of Object.entries(environmentDefaults).filter(([key]) => !input.companyOnly ||
+    !/^HARNESS_(SERVE_HOME|LAND_|FOLLOW_|GITHUB_|PR_LIFECYCLE)/.test(key))) rows.push({ key, group: 'Host environment',
     description: key.includes('MODEL') ? 'Model fallback after session/person/role choices; see each member for resolved model' : 'Host runtime input',
     default: fallback, observed: input.host?.environment[key] ?? null,
     source: input.host ? 'Observed presence in host process environment; value withheld' : 'Unknown: web environment does not establish daemon environment',
     scope: 'Host process', applies: key === 'HARNESS_CODEX_NETWORK' ? 'Module-load environment; restart process to change; no UI edits'
       : ['HARNESS_CODEX_SANDBOX', 'HARNESS_WORKER_WORKDIRS'].includes(key) ? 'Host constructor environment; recreate Host to change; no UI edits'
-      : /^HARNESS_(LAND_|FOLLOW_|GITHUB_|PR_LIFECYCLE)/.test(key) ? 'CLI startup/preflight environment; restart serve to change; no UI edits'
+      : /^HARNESS_(SERVE_HOME|LAND_|FOLLOW_|GITHUB_|PR_LIFECYCLE)/.test(key) ? 'CLI startup/preflight environment; restart serve to change; no UI edits'
       : key === 'HARNESS_CODEX_BIN' ? 'Discovery cached after first resolution; restart process to change'
       : 'Fallback read when runtime/account is resolved; assigned session choices take precedence',
     reference: key === 'HARNESS_ACCOUNT' ? 'src/harness.ts: defaultAccount'
       : key === 'HARNESS_CODEX_BIN' ? 'src/accounts.ts: codexCommand'
-      : /^HARNESS_(LAND_|FOLLOW_|GITHUB_|PR_LIFECYCLE)/.test(key) ? 'src/cli.ts: serve preflight'
+      : /^HARNESS_(SERVE_HOME|LAND_|FOLLOW_|GITHUB_|PR_LIFECYCLE)/.test(key) ? 'src/cli.ts: serve preflight'
       : key === 'HARNESS_WORKER_WORKDIRS' ? 'src/worker-workdirs.ts; src/host.ts: constructor'
       : key === 'HARNESS_CODEX_SANDBOX' ? 'src/codex-sandbox.ts; src/host.ts: constructor'
       : 'src/host.ts: runClaude / runCodex; src/harness.ts: explainRuntime' });
