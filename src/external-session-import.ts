@@ -248,9 +248,18 @@ export class SessionImports {
     return { account, rows };
   }
 
-  async list(h: Harness, by: number, name: string, query = '') {
+  async list(h: Harness, by: number, name: string, query = '', groupTitles = false) {
     const { rows } = await this.select(h, by, name);
     const needle = query.trim().slice(0, 256).toLowerCase();
+    if (groupTitles && !needle) {
+      const titles = new Set<string>();
+      return rows.filter(({ title }) => {
+        const key = title.trim().replace(/\s+/g, ' ').toLowerCase();
+        if (titles.has(key)) return false;
+        titles.add(key);
+        return true;
+      }).slice(0, 160);
+    }
     return rows.filter(row => [row.title, row.cwd, row.id].some(value => value.toLowerCase().includes(needle))).slice(0, 160);
   }
 

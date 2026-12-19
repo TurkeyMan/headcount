@@ -152,6 +152,10 @@ try {
   const nativeImports = new SessionImports([h, other]);
   const codexRows = await nativeImports.list(h, manager.id, 'codex');
   assert.deepEqual(codexRows.map(row => row.id), Array.from({length:160}, (_, i) => `external-${i}`));
+  const grouped = await nativeImports.list(h, manager.id, 'codex', '', true);
+  assert.deepEqual(grouped.map(row => row.id), ['external-0', 'older-codex-thread']);
+  const matches = await nativeImports.list(h, manager.id, 'codex', 'External session', true);
+  assert.deepEqual(matches.map(row => row.id), codexRows.map(row => row.id));
   const olderMatch = await nativeImports.list(h, manager.id, 'codex', 'older-codex-thread');
   assert.deepEqual(olderMatch.map(row => row.id), ['older-codex-thread']);
   console.log('PASS Codex cursor pagination, eligibility filtering, and search past the picker limit');

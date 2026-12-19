@@ -449,7 +449,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const routes: [key: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET /api/session-import/accounts', /^\/api\/session-import\/accounts$/, () => sessionImports().accounts(h, meId)],
     ['GET /api/session-import/list', /^\/api\/session-import\/list$/, (_m, _b, url) =>
-      sessionImports().list(h, meId, url.searchParams.get('account') ?? '', url.searchParams.get('q') ?? '')],
+      sessionImports().list(h, meId, url.searchParams.get('account') ?? '', url.searchParams.get('q') ?? '',
+        url.searchParams.get('group_titles') === '1')],
     ['POST /api/session-import', /^\/api\/session-import$/, (_m, body) => sessionImports().import(h, meId, body)],
     // Claude project memories read host files, so they are POST-only interactive actions (see MEMORY_IMPORT_ROUTES).
     ['POST /api/session-import/memories', /^\/api\/session-import\/memories$/, (_m, body) => sessionImports().memoryPreview(h, meId, body)],
