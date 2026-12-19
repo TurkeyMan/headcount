@@ -284,6 +284,12 @@ export function mountProjectForge({slug, ...options}) {
       for (const repo of repositories) {
         const account = accounts.find(row => row.id === repo.account_id);
         const item = el(host, 'li', repo.name + ' · ' + repo.base + ' · ' + accountName(account) + ' ');
+        if (repo.access === 'read_only') {
+          const badge = el(host, 'span', 'read-only');
+          badge.className = 'forge-access';
+          badge.title = 'Workers can check out, fetch and read this repository, but never push or change its PRs and issues.';
+          item.append(badge, ' ');
+        }
         item.append(button(host, 'Unlink', () => {
           void save('forge_project_repository_set', {project: slug, account_id: repo.account_id, repository_id: repo.repo_id, base: null});
         }));
@@ -300,6 +306,8 @@ export function mountProjectForge({slug, ...options}) {
     for (const account of accounts) chooser.append(option(host, String(account.id), accountName(account) + ' · ' + account.state));
     const repo = el(host, 'select');
     const base = input(host);
+    const access = el(host, 'select');
+    access.append(option(host, 'read_write', 'Read and write'), option(host, 'read_only', 'Read-only'));
     const submit = el(host, 'button', 'Save repository link');
     submit.type = 'submit';
     function chooseRepository() {
@@ -307,6 +315,7 @@ export function mountProjectForge({slug, ...options}) {
       const choice = account.repositories.find(row => row.id === repo.value);
       const linked = repositories.find(row => row.account_id === account.id && row.repo_id === repo.value);
       base.value = linked?.base ?? choice?.base ?? '';
+      access.value = linked?.access ?? 'read_write';
       submit.disabled = !choice;
     }
     function chooseAccount() {
@@ -317,11 +326,11 @@ export function mountProjectForge({slug, ...options}) {
     chooser.addEventListener('change', chooseAccount);
     repo.addEventListener('change', chooseRepository);
     chooseAccount();
-    form.append(label(host, 'Forge account', chooser), label(host, 'Repository', repo), label(host, 'Base branch', base), submit);
+    form.append(label(host, 'Forge account', chooser), label(host, 'Repository', repo), label(host, 'Base branch', base), label(host, 'Access', access), submit);
     form.addEventListener('submit', event => {
       event.preventDefault();
       if (repo.value) void save('forge_project_repository_set', {
-        project: slug, account_id: Number(chooser.value), repository_id: repo.value, base: base.value.trim(),
+        project: slug, account_id: Number(chooser.value), repository_id: repo.value, base: base.value.trim(), access: access.value,
       });
     });
     host.append(form);
