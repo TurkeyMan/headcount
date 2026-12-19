@@ -4440,7 +4440,8 @@ export class Harness {
     try {
       const result = this.db.tx(() => {
         const manager = this.staff(p.by), pos = this.position(p.position), account = this.enabledAccount(p.account);
-        if (pos.kind !== 'worker') fail('Select a worker pool.');
+        // Pool workers report to whoever brought them in; someone in a standing role reports to the roles above it.
+        const pool = pos.kind === 'worker';
         if (nativeSessionProfile(account) !== p.profile) fail(IMPORT_PROFILE_CHANGED);
         if (!isRunnable(account) || account.kind === 'api_key_env') fail('Choose a runnable account with a session profile.');
         if (p.cwd && this.importWorkdir(p.cwd) !== p.cwd)
@@ -4449,7 +4450,8 @@ export class Harness {
             (import_source=? AND (import_pending=0 OR status<>'done')))) OR (runtime=? AND sdk_session_id=?)`,
           account.provider, p.source, p.source, account.provider, p.source))
           fail('This session is already owned by Headcount.');
-        const worker = this.hire({ handle: p.handle, name: p.name, kind: 'agent', position: pos.slug, manager: manager.handle, by: p.by });
+        const worker = this.hire({ handle: p.handle, name: p.name, kind: 'agent', position: pos.slug, manager: pool ? manager.handle : undefined, by: p.by });
+        const reportsTo = this.managersOf(worker).map(m => '@' + m.handle).join(' and ');
         this.setStaff(worker.handle, { account: account.name, model: p.model ?? '' });
         if (p.cwd) this.saveAdditionalWorkdirs(p.by, 'worker', worker.id, [p.cwd], 0);
         // The imported profile is already chosen. Its quota affects dispatch, even if the native model is unknown.
@@ -4459,7 +4461,7 @@ export class Harness {
         if (p.effort && p.model) this.checkEffort(account, p.model, p.effort, runtime, false);
         const home = join(this.context.homesDir, `S-${sid}-${worker.handle}`);
         const prompt = [
-          `You were imported into Headcount as @${worker.handle}, in the ${pos.title} pool, reporting to @${manager.handle}.`,
+          `You were imported into Headcount as @${worker.handle}, ${pool ? `in the ${pos.title} pool` : `as ${pos.title}`}${reportsTo ? `, reporting to ${reportsTo}` : ''}.`,
           'Headcount MCP tools are active. Your plain-text replies do not go directly to the user. Use Headcount conversations for messages.',
           `Your Headcount home is ${home}.`,
           p.cwd ? `Your original working directory is ${p.cwd}. You can stay there if your state needs it. If a move would help, discuss moving the working set into your Headcount home or a worktree first.`

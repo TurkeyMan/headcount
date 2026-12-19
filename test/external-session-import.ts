@@ -53,6 +53,21 @@ try {
   const cancelled = other.importWorker({ by:peerOwner.id, position:'pool', handle:'cancelled', name:'Cancelled import',
     account:'claude', source:'cancelled-import', model:model.claude, effort:null, profile:nativeSessionProfile(other.account('claude')), cwd:null });
   other.closeSession(Number(cancelled.session.slice(2)));
+  // A standing role takes an import too. The agent keeps that role and reports through it, not to whoever imported it.
+  other.definePosition({ slug:'chief', title:'Chief', can_manage:true });
+  other.definePosition({ slug:'lead', title:'Lead', reports_to:'chief', role_prompt:'Fixture lead guidance' });
+  const chief = other.hire({ handle:'chief', kind:'agent', position:'chief' });
+  for (const [handle, position, reports] of [['lead-one', 'lead', [chief.id]], ['lead-two', 'lead', [chief.id]], ['chief-two', 'chief', []]] as const) {
+    const standing = other.importWorker({ by:peerOwner.id, position, handle, name:handle, account:'claude', source:'standing-' + handle,
+      model:model.claude, effort:null, profile:nativeSessionProfile(other.account('claude')), cwd:null });
+    const who = other.staff(handle), session = other.session(Number(standing.session.slice(2)));
+    assert.equal(session.position_id, other.position(position).id);
+    assert.equal(who.manager_id, null);
+    assert.deepEqual(other.managersOf(who).map(m => m.id), reports);
+    if (position === 'lead') assert.match(session.prompt!, new RegExp(`imported into Headcount as @${handle}, as Lead, reporting to @chief\\.`));
+    else assert.match(session.prompt!, /as @chief-two, as Chief\. /);
+  }
+  assert.deepEqual(other.occupants(other.position('lead').id).map(s => s.handle), ['lead-one', 'lead-two'], 'importing adds to a role that is already held');
 
   const source = { codex: randomUUID(), claude: randomUUID() }, switchSource = randomUUID();
   const forks: Partial<Record<'claude' | 'codex', string>> = {};
