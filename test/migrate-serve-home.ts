@@ -136,9 +136,9 @@ try {
   localGit(checkout, 'clone', '--bare', checkout, remote);
   const base = localGit(remote, 'rev-parse', 'master');
   mkdirSync(sessionHome, { recursive: true });
-  const mirror = join(source, 'mirrors', repoId + '.git');
+  const mirror = join(source, 'mirrors', 'fixture', 'example.git');
   const alternate = join(mirror, 'objects', 'info', 'alternates');
-  const oldStagingObjects = join(source, 'mirrors', '.serve', repoId + '.git', 'objects');
+  const oldStagingObjects = join(source, 'mirrors', '.serve', 'fixture', 'example.git', 'objects');
   const peerEntry = { id: 'peer', home: peer, operator: 'peer-owner' };
   const sourceEntry = { id, home: source, operator: 'owner' };
   for (const entry of [sourceEntry, peerEntry]) {
@@ -294,8 +294,8 @@ try {
     assert.equal(readFileSync(join(dest, folder, 'fixture.txt'), 'utf8'), folder);
   assert.equal(readFileSync(join(serve, 'github-credentials', 'fixture.txt'), 'utf8'), 'github-credentials');
   assert.equal(readFileSync(join(serve, 'forge.json'), 'utf8'), '{}');
-  const movedMirror = join(dest, 'mirrors', repoId + '.git');
-  const movedStagingObjects = join(dest, 'mirrors', '.serve', repoId + '.git', 'objects');
+  const movedMirror = join(dest, 'mirrors', 'fixture', 'example.git');
+  const movedStagingObjects = join(dest, 'mirrors', '.serve', 'fixture', 'example.git', 'objects');
   assert.equal(readFileSync(join(movedMirror, 'objects', 'info', 'alternates'), 'utf8'), movedStagingObjects + '\n');
   assert.equal(readFileSync(alternate, 'utf8'), oldStagingObjects + '\n');
   // Remove the original staging path from Git's view before exercising the moved object store.

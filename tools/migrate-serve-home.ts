@@ -223,8 +223,8 @@ function planFiles(source: string, name: string, opts: Options, files: File[]) {
       rewritten = (forward ? 'gitdir: ' : '') + target + '\n';
     }
     if (/(?:^|[\\/])objects[\\/]info[\\/](?:http-)?alternates$/.test(name)) {
-      // Serve writes one absolute alternate from mirrors/<id>.git to its own staging object store.
-      const managed = /^mirrors[\\/]([1-9]\d{0,18}\.git)[\\/]objects[\\/]info[\\/]alternates$/.exec(name);
+      // Serve writes one absolute alternate from mirrors/<owner>/<name>.git (older: <id>.git) to its own staging object store.
+      const managed = /^mirrors[\\/]((?:[a-z0-9-]+[\\/])?[\w.-]+\.git)[\\/]objects[\\/]info[\\/]alternates$/.exec(name);
       if (!managed) throw Error('Git alternates require operator reconciliation before migration: ' + source);
       const staging = join('mirrors', '.serve', managed[1], 'objects');
       const expected = join(opts.from, staging);

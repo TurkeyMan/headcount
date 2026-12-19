@@ -343,6 +343,10 @@ CREATE TABLE IF NOT EXISTS forge_project_repositories (
   PRIMARY KEY (project_id, repo_id),
   FOREIGN KEY (account_id, repo_id) REFERENCES forge_account_repositories(account_id, repo_id) ON DELETE CASCADE
 );
+-- The folder of each repository's mirror, fixed when it is made because worktrees point into it. No row: named by repository id.
+CREATE TABLE IF NOT EXISTS forge_repository_folders (
+  repo_id TEXT PRIMARY KEY, folder TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
 -- Serve's clone of each linked repository. No row: not started. error holds the last failure until a clone succeeds.
 CREATE TABLE IF NOT EXISTS forge_repository_clones (
   repo_id TEXT PRIMARY KEY,

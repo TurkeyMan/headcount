@@ -64,7 +64,7 @@ try {
   const credentialUses = () => existsSync(fixture.git.log)
     ? readFileSync(fixture.git.log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   const mirrorHead = (company: typeof h) =>
-    git(fixture.root, '--git-dir=' + join(company.context.home, 'mirrors', '42.git'), 'rev-parse', 'refs/remotes/origin/main');
+    git(fixture.root, '--git-dir=' + join(company.context.home, 'mirrors', 'example', 'repository.git'), 'rev-parse', 'refs/remotes/origin/main');
   /** An agent with an idle session home in the company's repository project, calling tools as its session would. */
   const worker = (company: typeof h) => {
     company.definePosition({ slug: 'coder', title: 'Coder', project: 'repo' });
