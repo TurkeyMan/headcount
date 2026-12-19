@@ -6,9 +6,14 @@ import { z } from 'zod';
 
 export const SESSION_COOKIE = 'headcount_session';
 export const SESSION_TTL_MS = 12 * 60 * 60_000;
+const REMEMBERED_SESSION_TTL_MS = 60 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+const LOGIN_WINDOW_MS = 60_000;
 const AUTH_DB_ID = 0x48434155;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const PAT = /^hc_pat_[A-Za-z0-9_-]{43}$/;
+const CLIENT_SESSION = /^hc_sess_[A-Za-z0-9_-]{43}$/;
+const REFRESH = /^hc_ref_[A-Za-z0-9_-]{43}$/;
 const SCRYPT = { N: 32768, r: 8, p: 3, maxmem: 48 * 1024 * 1024 };
 const now = () => new Date().toISOString();
 const digest = (token: string) => createHash('sha256').update(token).digest('hex');
@@ -22,7 +27,11 @@ export const userRegistration = z.strictObject({
   password: z.string().min(12).max(256),
   is_server_admin: z.boolean().optional(),
 });
-export const loginInput = z.strictObject({ login: z.string().trim().toLowerCase().min(1).max(254), password: z.string().min(1).max(256) });
+export const loginInput = z.strictObject({
+  login: z.string().trim().toLowerCase().min(1).max(254), password: z.string().min(1).max(256),
+  mode: z.enum(['cookie', 'token']).default('cookie'), remember: z.boolean().default(false),
+});
+export const refreshInput = z.strictObject({ refresh_token: z.string().regex(REFRESH) });
 export const grantInput = z.strictObject({ user_id: z.number().int().positive(), company_id: z.string().min(1).max(128),
   staff_handle: z.string().min(1).max(100) });
 export const patInput = z.strictObject({
@@ -51,7 +60,21 @@ export function serveAuthPath(home: string, explicit?: string) {
 
 export class ServeAuthError extends Error {
   readonly status: number;
-  constructor(message: string, status = 400) { super(message); this.status = status; }
+  readonly retryAfter?: number;
+  constructor(message: string, status = 400, retryAfter?: number) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+export function rememberLifetime(value = '30') {
+  const lifetime = Number(value) * DAY_MS;
+  // Expiries are compared as ISO strings, which need a four-digit year to sort chronologically.
+  const expiry = new Date(Date.now() + lifetime).getUTCFullYear();
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(lifetime) || !(expiry <= 9999))
+    throw new Error('HARNESS_REMEMBER_DAYS must be a nonnegative whole number of days.');
+  return lifetime;
 }
 
 /** Serve owns this credential store. Company database copies cannot create a login or a grant. */
@@ -59,6 +82,7 @@ export class ServeAuth {
   private db: DatabaseSync;
   private checking = 0;
   private attempts: number[] = [];
+  private readonly loginFailures = new Map<string, number[]>();
 
   constructor(path: string) {
     try { closeSync(openSync(path, 'wx', 0o600)); }
@@ -102,6 +126,17 @@ export class ServeAuth {
             id INTEGER PRIMARY KEY AUTOINCREMENT, pat_id INTEGER NOT NULL REFERENCES personal_access_tokens(id),
             actor_user_id INTEGER NOT NULL REFERENCES users(id), action TEXT NOT NULL, at TEXT NOT NULL, detail TEXT NOT NULL
           );
+        `);
+        // Existing cookie rows have no separate device expiry.
+        if (!this.db.prepare("SELECT 1 FROM pragma_table_info('browser_sessions') WHERE name='remembered_until'").get())
+          this.db.exec('ALTER TABLE browser_sessions ADD COLUMN remembered_until TEXT');
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS session_refresh_credentials (
+            token_hash TEXT PRIMARY KEY,
+            session_id INTEGER NOT NULL REFERENCES browser_sessions(id) ON DELETE CASCADE,
+            used_at TEXT
+          );
+          CREATE INDEX IF NOT EXISTS session_refresh_credentials_device ON session_refresh_credentials(session_id);
         `);
       });
     } catch (error) { this.db.close(); throw error; }
@@ -168,30 +203,65 @@ export class ServeAuth {
     return this.db.prepare('SELECT staff_id FROM user_company_grants WHERE user_id=? AND company_id=?').get(user, company)?.staff_id as number | undefined;
   }
 
-  async signIn(input: z.infer<typeof loginInput>, device: string) {
+  async signIn(input: z.infer<typeof loginInput>, device: string, remoteAddress: string, rememberMs: number) {
+    if (input.remember && !rememberMs) throw new ServeAuthError('Remember me is disabled', 403);
     const at = Date.now();
-    this.attempts = this.attempts.filter(t => at - t < 60_000);
-    if (this.checking >= 2 || this.attempts.length >= 12) throw new ServeAuthError('Too many sign-in attempts. Try again shortly.', 429);
+    const recent = (time: number) => at - time < LOGIN_WINDOW_MS;
+    this.attempts = this.attempts.filter(recent);
+    for (const [key, times] of this.loginFailures) {
+      const remaining = times.filter(recent);
+      if (remaining.length) this.loginFailures.set(key, remaining);
+      else this.loginFailures.delete(key);
+    }
+    const loginKey = 'login:' + input.login, addressKey = 'address:' + remoteAddress;
+    const blockedUntil = Math.max(
+      this.checking >= 2 ? at + 1000 : 0,
+      this.attempts.length >= 12 ? this.attempts[0] + LOGIN_WINDOW_MS : 0,
+      (this.loginFailures.get(loginKey)?.length ?? 0) >= 5 ? this.loginFailures.get(loginKey)![0] + LOGIN_WINDOW_MS : 0,
+      (this.loginFailures.get(addressKey)?.length ?? 0) >= 10 ? this.loginFailures.get(addressKey)![0] + LOGIN_WINDOW_MS : 0,
+    );
+    if (blockedUntil > at)
+      throw new ServeAuthError('Too many sign-in attempts. Try again shortly.', 429, Math.ceil((blockedUntil - at) / 1000));
     this.attempts.push(at);
     this.checking++;
     try {
       const user = this.db.prepare('SELECT id,salt,password_hash FROM users WHERE (username=? OR email=?) AND disabled_at IS NULL')
         .get(input.login, input.login) as { id: number; salt: Uint8Array; password_hash: Uint8Array } | undefined;
       const hash = await passwordHash(input.password, user ? Buffer.from(user.salt) : Buffer.alloc(16));
-      if (!timingSafeEqual(hash, user?.password_hash ?? Buffer.alloc(32)) || !user) return null;
-      const token = randomBytes(32).toString('base64url'), created = now();
+      if (!timingSafeEqual(hash, user?.password_hash ?? Buffer.alloc(32)) || !user) {
+        for (const key of [loginKey, addressKey])
+          this.loginFailures.set(key, [...(this.loginFailures.get(key) ?? []), Date.now()]);
+        return null;
+      }
+      const client = input.mode === 'token';
+      const token = (client ? 'hc_sess_' : '') + randomBytes(32).toString('base64url');
+      const signedInAt = Date.now(), created = new Date(signedInAt).toISOString();
+      const hardExpiry = input.remember ? signedInAt + rememberMs : null;
+      const expires_at = new Date(hardExpiry === null ? signedInAt + SESSION_TTL_MS : client
+        ? Math.min(hardExpiry, signedInAt + REMEMBERED_SESSION_TTL_MS) : hardExpiry).toISOString();
+      const rememberedUntil = hardExpiry === null ? null : new Date(hardExpiry).toISOString();
       return this.transaction(() => {
         if (!this.db.prepare('SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL AND password_hash=?').get(user.id, user.password_hash)) return null;
-        this.db.prepare('DELETE FROM browser_sessions WHERE expires_at<=?').run(created);
-        this.db.prepare(`INSERT INTO browser_sessions (token_hash,user_id,created_at,last_seen_at,expires_at,device) VALUES (?,?,?,?,?,?)`)
-          .run(digest(token), user.id, created, created, new Date(Date.now() + SESSION_TTL_MS).toISOString(), device.slice(0, 200));
-        return token;
+        this.db.prepare('DELETE FROM browser_sessions WHERE COALESCE(remembered_until, expires_at)<=?').run(created);
+        const session = this.db.prepare(`INSERT INTO browser_sessions
+          (token_hash,user_id,created_at,last_seen_at,expires_at,device,remembered_until) VALUES (?,?,?,?,?,?,?)`)
+          .run(digest(token), user.id, created, created, expires_at, device.slice(0, 200), rememberedUntil);
+        return client && rememberedUntil
+          ? { token, expires_at, refresh_token: this.issueRefresh(Number(session.lastInsertRowid)), refresh_expires_at: rememberedUntil }
+          : { token, expires_at };
       });
     } finally { this.checking--; }
   }
 
   principal(token: string | undefined, touch = false): Principal | null {
-    if (!token || !TOKEN.test(token)) return null;
+    return token && TOKEN.test(token) ? this.sessionPrincipal(token, touch) : null;
+  }
+
+  clientPrincipal(token: string, touch = false): Principal | null {
+    return CLIENT_SESSION.test(token) ? this.sessionPrincipal(token, touch) : null;
+  }
+
+  private sessionPrincipal(token: string, touch: boolean): Principal | null {
     const at = now();
     const row = this.db.prepare(`SELECT u.id,u.username,u.display_name,u.is_server_admin,s.id session_id,s.last_seen_at
       FROM browser_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.disabled_at IS NULL`)
@@ -201,6 +271,35 @@ export class ServeAuth {
     if (touch && Date.now() - Date.parse(last_seen_at) >= 60_000)
       this.db.prepare('UPDATE browser_sessions SET last_seen_at=? WHERE id=?').run(at, row.session_id);
     return principal;
+  }
+
+  private issueRefresh(sessionId: number) {
+    const token = 'hc_ref_' + randomBytes(32).toString('base64url');
+    this.db.prepare('INSERT INTO session_refresh_credentials (token_hash,session_id) VALUES (?,?)').run(digest(token), sessionId);
+    return token;
+  }
+
+  refresh(token: string) {
+    if (!REFRESH.test(token)) return null;
+    return this.transaction(() => {
+      const at = now(), hash = digest(token);
+      const row = this.db.prepare(`SELECT s.id,s.user_id,s.remembered_until,r.used_at
+        FROM session_refresh_credentials r JOIN browser_sessions s ON s.id=r.session_id JOIN users u ON u.id=s.user_id
+        WHERE r.token_hash=? AND s.revoked_at IS NULL AND s.remembered_until>? AND u.disabled_at IS NULL`)
+        .get(hash, at) as { id: number; user_id: number; remembered_until: string; used_at: string | null } | undefined;
+      if (!row) return null;
+      if (row.used_at) {
+        // Keep spent hashes through the hard expiry so reuse of any prior generation revokes the device.
+        this.revoke(row.user_id, row.id);
+        return null;
+      }
+      const replacement = 'hc_sess_' + randomBytes(32).toString('base64url');
+      const expires_at = new Date(Math.min(Date.parse(row.remembered_until), Date.parse(at) + REMEMBERED_SESSION_TTL_MS)).toISOString();
+      this.db.prepare('UPDATE session_refresh_credentials SET used_at=? WHERE token_hash=?').run(at, hash);
+      this.db.prepare('UPDATE browser_sessions SET token_hash=?,last_seen_at=?,expires_at=? WHERE id=?')
+        .run(digest(replacement), at, expires_at, row.id);
+      return { token: replacement, expires_at, refresh_token: this.issueRefresh(row.id), refresh_expires_at: row.remembered_until };
+    });
   }
 
   createPat(user: number, input: PatInput) {
@@ -261,8 +360,9 @@ export class ServeAuth {
   }
 
   sessions(user: number) {
-    return this.db.prepare(`SELECT id,created_at,last_seen_at,expires_at,device FROM browser_sessions
-      WHERE user_id=? AND revoked_at IS NULL AND expires_at>? ORDER BY last_seen_at DESC`).all(user, now());
+    return this.db.prepare(`SELECT id,created_at,last_seen_at,COALESCE(remembered_until,expires_at) expires_at,device,remembered_until
+      FROM browser_sessions WHERE user_id=? AND revoked_at IS NULL AND COALESCE(remembered_until,expires_at)>? ORDER BY last_seen_at DESC`)
+      .all(user, now()).map(({ remembered_until, ...row }) => ({ ...row, remembered: remembered_until !== null }));
   }
 
   revoke(user: number, session: number) {
@@ -275,6 +375,7 @@ export function browserToken(cookie: string | undefined) {
   return tokens.length === 1 ? tokens[0].slice(SESSION_COOKIE.length + 1) : undefined;
 }
 
-export function browserCookie(token: string, secure: boolean) {
-  return `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${token ? SESSION_TTL_MS / 1000 : 0}${secure ? '; Secure' : ''}`;
+export function browserCookie(token: string, secure: boolean, rememberMs = 0) {
+  const maxAge = !token ? '; Max-Age=0' : rememberMs ? `; Max-Age=${rememberMs / 1000}` : '';
+  return `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/${maxAge}${secure ? '; Secure' : ''}`;
 }

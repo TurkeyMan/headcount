@@ -42,8 +42,8 @@ import { ForgeConnect, type ForgeBrowser, type ForgeService } from './forge-serv
 import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
 import { isRunnable } from './providers.ts';
 import { z, ZodError } from 'zod';
-import { ServeAuth, ServeAuthError, serveAuthPath } from './serve-auth.ts';
-import { publicOrigin, WebAuth } from './web-auth.ts';
+import { rememberLifetime, ServeAuth, ServeAuthError, serveAuthPath } from './serve-auth.ts';
+import { allowedOrigins, apiOrigin, apiPreflight, publicOrigin, WebAuth } from './web-auth.ts';
 
 const DEEP_SLEEP_MS = 30 * 60_000;
 
@@ -450,7 +450,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     ['GET /api/session-import/list', /^\/api\/session-import\/list$/, (_m, _b, url) =>
       sessionImports().list(h, meId, url.searchParams.get('account') ?? '', url.searchParams.get('q') ?? '')],
     ['POST /api/session-import', /^\/api\/session-import$/, (_m, body) => sessionImports().import(h, meId, body)],
-    // Claude project memories read host files, so they are POST-only browser actions (see MEMORY_IMPORT_ROUTES).
+    // Claude project memories read host files, so they are POST-only interactive actions (see MEMORY_IMPORT_ROUTES).
     ['POST /api/session-import/memories', /^\/api\/session-import\/memories$/, (_m, body) => sessionImports().memoryPreview(h, meId, body)],
     ['POST /api/claude-memories/folders', /^\/api\/claude-memories\/folders$/, (_m, body) => sessionImports().memoryFolders(h, meId, body)],
     ['POST /api/claude-memories/preview', /^\/api\/claude-memories\/preview$/, (_m, body) => sessionImports().memoryFolderPreview(h, meId, body)],
@@ -667,8 +667,10 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     primary: true, h: primaryHarness, operator: opts.me };
   const registry = new Map(mounted.map(c => [c.id, c]));
   const browserOrigin = publicOrigin(opts.publicOrigin ?? process.env.HARNESS_PUBLIC_ORIGIN);
+  const origins = allowedOrigins(process.env.HARNESS_ALLOWED_ORIGINS);
+  const rememberMs = rememberLifetime(process.env.HARNESS_REMEMBER_DAYS);
   const store = new ServeAuth(serveAuthPath(opts.serveHome ?? primaryHarness.context.home, opts.authDb));
-  const auth = new WebAuth(store, mounted.length ? mounted : [primary], browserOrigin);
+  const auth = new WebAuth(store, mounted.length ? mounted : [primary], browserOrigin, rememberMs);
 
   const send = (res: ServerResponse, code: number, body: unknown, type = 'application/json') => {
     res.writeHead(code, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-store' });
@@ -695,6 +697,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     try { await work; } finally { companyWork.delete(work); }
   });
   async function serve(req: IncomingMessage, res: ServerResponse) {
+    let credentialExchange = false;
     try {
       res.setHeader('X-Frame-Options', 'DENY');
       res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -708,15 +711,22 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       const rawApi = /^\/api(?:[/?]|$)/.test(req.url);
       const webPath = isApi && rawApi ? null : staticPath(req.url);
       if (webPath === null && !(isApi && rawApi)) return missingWebFile(res);
+      if (isApi && !apiOrigin(req, res, origin, origins))
+        return send(res, 403, { ok: false, error: 'Cross-origin request refused' });
+      if (isApi && req.method === 'OPTIONS') {
+        if (apiPreflight(req, res, origins)) return;
+        return send(res, 403, { ok: false, error: 'Preflight refused' });
+      }
       const serveApi = pathname === '/api/serve' || pathname.startsWith('/api/serve/');
-      const login = pathname === '/api/auth/login' && req.method === 'POST';
+      credentialExchange = req.method === 'POST' && (pathname === '/api/auth/login' || pathname === '/api/auth/refresh');
       const hasAuthorization = req.headers.authorization !== undefined;
       const actor = isApi ? auth.apiPrincipal(req, true) : auth.principal(req, true);
       const pat = actor && 'pat_id' in actor ? actor : null;
-      if (isApi && hasAuthorization && !pat) {
+      if (isApi && hasAuthorization && !actor) {
         res.setHeader('WWW-Authenticate', 'Bearer realm="Headcount", error="invalid_token"');
         return send(res, 401, { ok: false, error: 'Invalid access token' });
       }
+      if (pathname === '/api/auth/status' && req.method === 'GET') return send(res, 200, auth.status());
       const requestMethod = pat && req.method === 'HEAD' ? 'GET' : req.method;
       if (pat && pat.scope === 'read' && requestMethod !== 'GET')
         return send(res, 403, { ok: false, error: 'Read-only access token' });
@@ -730,21 +740,21 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         const bootstrap = store.hasUsers() ? '' : '<p>Set up the first administrator from the Serve host with <code>harness auth-bootstrap</code>.</p>';
         return send(res, 200, file.body.toString('utf8').replace('<!--bootstrap-->', bootstrap), 'text/html');
       }
-      if (!actor && !login) {
+      if (!actor && !credentialExchange) {
         if (isApi || req.method !== 'GET') return send(res, 401, { ok: false, error: 'Sign in required' });
         const next = /^\/c\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\/?$/.test(pathname) ? '?next=' + encodeURIComponent(pathname.replace(/\/?$/, '/')) : '';
         res.writeHead(303, { location: '/login' + next, 'cache-control': 'no-store' });
         return res.end();
       }
-      if (!pat && (serveApi || req.headers.origin !== undefined || req.method === 'POST') &&
+      if ((!isApi || !hasAuthorization) && !credentialExchange && (serveApi || req.headers.origin !== undefined || req.method === 'POST') &&
           (req.headers.origin !== origin || req.headersDistinct.origin?.length !== 1))
         return send(res, 403, { ok: false, error: 'Cross-origin request refused' });
       if (req.method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? ''))
         return send(res, 415, { ok: false, error: 'JSON only' });
-      if (!pat && !login && req.headers['x-headcount-user'] !== undefined && req.headers['x-headcount-user'] !== String(actor?.id))
+      if (!hasAuthorization && !credentialExchange && req.headers['x-headcount-user'] !== undefined && req.headers['x-headcount-user'] !== String(actor?.id))
         return send(res, 401, { ok: false, error: 'Browser account changed. Sign in again.' });
       if (serveApi) {
-        if (hasAuthorization) return send(res, 403, { ok: false, error: 'Browser sign-in required' });
+        if (pat) return send(res, 403, { ok: false, error: 'Interactive sign-in required' });
         const admin = auth.requireAdmin(req);
         const body = async () => JSON.parse(await readBody(req, 16_384)) as unknown;
         if (pathname === '/api/serve/admin' || pathname.startsWith('/api/serve/admin/'))
@@ -770,13 +780,14 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         if (pat) {
           if (pathname === '/api/auth/me' && requestMethod === 'GET')
             return send(res, 200, { id: pat.id, username: pat.username, display_name: pat.display_name, pat_id: pat.pat_id, scope: pat.scope });
-          return send(res, 403, { ok: false, error: 'Browser sign-in required' });
+          return send(res, 403, { ok: false, error: 'Interactive sign-in required' });
         }
-        return await auth.accountRoute(req, res, pathname, origin, auth.principal(req), send, async () => JSON.parse(await readBody(req, 16_384)));
+        const interactive = actor && 'session_id' in actor ? actor : null;
+        return await auth.accountRoute(req, res, pathname, origin, interactive, send, async () => JSON.parse(await readBody(req, 16_384)));
       }
       if (!actor) return send(res, 401, { ok: false, error: 'Sign in required' });
       if (pathname === GITHUB_CALLBACK && req.method === 'GET') {
-        if (pat || !actor.is_server_admin || !('session_id' in actor)) return send(res, 403, { ok: false, error: 'Browser administrator sign-in required' });
+        if (hasAuthorization || !actor.is_server_admin || !('session_id' in actor)) return send(res, 403, { ok: false, error: 'Browser administrator sign-in required' });
         // The callback belongs to the company whose forge issued its state; the browser must manage that same company.
         const candidates = [primary, ...[...registry.values()].filter(c => !c.primary)];
         const target = candidates.find(c => githubForgeOf(c)?.awaitsCallback(url)) ?? primary;
@@ -849,11 +860,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       // has the same capabilities; only a registry mount with no runtime here keeps the record fence.
       const runtime = runtimeOf(company);
       const callback = callbackUrl();
-      const forgeBrowser = !pat && 'session_id' in actor && (opts.forgeService || origin === new URL(callback).origin)
+      const forgeBrowser = !hasAuthorization && 'session_id' in actor && (opts.forgeService || origin === new URL(callback).origin)
         ? { session: JSON.stringify([actor.id, actor.session_id, company.id, staff.id]), callback } : undefined;
       const tokenAuthorized = () => {
         if (pat || !('session_id' in actor)) return false;
-        const current = auth.principal(req), member = current && auth.staff(current, company);
+        const current = auth.interactivePrincipal(req), member = current && auth.staff(current, company);
         return current?.id === actor.id && current.session_id === actor.session_id &&
           member?.id === staff.id && company.h.canManage(member);
       };
@@ -867,7 +878,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         // posting with images (T-22): up to 4 × 5 MB as base64, plus the message; every other route keeps the 2 MB cap
         const tokenMutation = key === 'POST /api/forge/token/:action';
         if (tokenMutation && !tokenAuthorized())
-          return send(res, 403, { ok: false, error: 'Browser sign-in as a company manager required' });
+          return send(res, 403, { ok: false, error: 'Interactive sign-in as a company manager required' });
         const limit = tokenMutation ? 4096 : /^\/api\/tool\/conv_(post|open)$/.test(path) ? 30_000_000 : 2_000_000;
         const raw = method === 'POST' ? await readBody(req, limit) : '';
         const body = raw ? JSON.parse(raw) : undefined;
@@ -877,13 +888,13 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
           if (!current) return send(res, 401, { ok: false, error: 'Sign in required' });
           if (auth.staff(current, company)?.id !== staff.id) return send(res, 404, { ok: false, error: 'Unknown company' });
           if (tokenMutation && !tokenAuthorized())
-            return send(res, 403, { ok: false, error: 'Browser sign-in as a company manager required' });
+            return send(res, 403, { ok: false, error: 'Interactive sign-in as a company manager required' });
           if (pat && key === 'POST /api/tool/:name' && /^forge_(?:account_stage|connection_set|connection_clear)$/.test(m[1]))
-            return send(res, 403, { ok: false, error: 'Browser sign-in required' });
-          // Memory imports read host files: only a signed-in browser (whose Origin was checked above) may ask.
+            return send(res, 403, { ok: false, error: 'Interactive sign-in required' });
+          // Memory imports read host files and require an interactive session.
           if ((MEMORY_IMPORT_ROUTES.has(key) || (key === 'POST /api/session-import' && body?.memories !== undefined))
               && (pat || !('session_id' in current)))
-            return send(res, 403, { ok: false, error: 'Browser sign-in required' });
+            return send(res, 403, { ok: false, error: 'Interactive sign-in required' });
           if (path.startsWith('/api/forge/connect/') && (!forgeBrowser || !stillAuthorized()))
             return send(res, 403, { ok: false, error: 'Browser administrator sign-in on the GitHub callback origin required' });
           if ((LOCAL_LANDING_TOOLS.test(path) || path === '/api/tool/host_pause' || path.startsWith('/api/forge/connect/')) &&
@@ -907,10 +918,14 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     } catch (e) {
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) { res.end(); return; }
-      if (e instanceof ServeAuthError) return send(res, e.status, { ok: false, error: e.message });
+      if (e instanceof ServeAuthError) {
+        if (e.retryAfter !== undefined) res.setHeader('Retry-After', e.retryAfter);
+        return send(res, e.status, { ok: false, error: e.message });
+      }
       if (e instanceof SyntaxError || e instanceof ZodError) return send(res, 400, { ok: false, error: 'Invalid request' });
       if (e instanceof HarnessError) return send(res, 400, { ok: false, error: e.message });
-      console.error(e);
+      if (credentialExchange) console.error('Serve credential exchange failed');
+      else console.error(e);
       send(res, 500, { ok: false, error: 'Request failed' });
     }
   }
