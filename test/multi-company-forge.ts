@@ -254,6 +254,34 @@ try {
   }, undefined, { lifecycle: true });
   pass('restart keeps every company\'s live credentials and retires each company\'s own orphans only');
 
+  // The same companies from a dedicated Serve home, where no company is Serve's own. Pull request links show their state.
+  const pr = (number: number, repository = 'example/repository') => `https://github.com/${repository}/pull/${number}`;
+  const linking = (company: typeof h, by: typeof operator, urls: string[]) => {
+    const ticket = company.createTicket({ by: by.id, owner: by.handle, assignee: 'coder', title: 'Linked pull requests', project: 'repo' });
+    for (const url of urls) company.saveCodeRef(ticket, by.id, { repo_url: url.replace(/\/pull\/.*/, ''), pr_url: url });
+    company.db.run('UPDATE sessions SET ticket_id=? WHERE staff_id=?', ticket, company.staff('coder').id);
+  };
+  linking(peer.h, peer.operator, [pr(8), pr(9), pr(5, 'example/not-linked')]);
+  linking(h, operator, [pr(9)]);
+  fixture.checksEnd('failure');
+  const beforeStatuses = fixture.calls.length;
+  await runForgeServe(fixture, false, async ({ origin, until }) => {
+    const cookie = await fixtureSession(origin, credentials);
+    const states = async (company: string) => {
+      const response = await fetch(origin + '/api/company/' + company + '/state', { headers: { cookie } });
+      const { staff } = await response.json() as { staff: { handle: string; pr_links: { url: string; state: string; stale: boolean }[] }[] };
+      return Object.fromEntries(staff.find(s => s.handle === 'coder')!.pr_links.map(link => [link.url, link.state]));
+    };
+    await until('both companies read their pull requests', async () =>
+      ![...Object.entries(await states(home)), ...Object.entries(await states(other))].some(([url, state]) => state === 'unknown' && url !== pr(5, 'example/not-linked')));
+    assert.deepEqual(await states(other), { [pr(8)]: 'merged', [pr(9)]: 'failed', [pr(5, 'example/not-linked')]: 'unknown' });
+    assert.deepEqual(await states(home), { [pr(9)]: 'failed' });
+    const tokens = fixture.calls.slice(beforeStatuses).filter(call => call.path.endsWith('/check-runs')).map(call => call.token).sort();
+    assert.deepEqual([...new Set(tokens)], ['CLASSIC_PAT', 'GITHUB_PAT'], 'each company reads with its own token');
+    assert.ok(!fixture.calls.some(call => call.path.includes('not-linked')), 'an unlinked repository is never read');
+  }, undefined, { dedicated: true });
+  pass('from a dedicated Serve home, each company\'s pull request links show their state through its own account');
+
   // One company's startup reconciliation cannot touch another company's files, even with no account rows of its own.
   const forges = openGithubForges(h.context.home, { value: { forgeTokenStorePath: tokenPath } }, {}, () => {});
   forges.open(h);
