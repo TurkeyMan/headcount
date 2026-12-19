@@ -130,11 +130,14 @@ try {
     const peerTree = await created(peerWorker, 'the peer Host creates its managed worktree');
     assert.equal(peerTree.base, base);
     assert.equal((await created(homeWorker, 'the Serve company creates its managed worktree')).base, base);
+    for (const company of [h, peer.h]) await until('each company clones its linked repository', () =>
+      !!company.db.get("SELECT 1 FROM forge_repository_clones WHERE repo_id='42' AND state='ready'"));
     const peerRead = { forge: other, company: other, account: connected.id, repo: '42', write: false, token: sha256(GITHUB_PAT) };
-    assert.deepEqual(credentialUses(), [
-      peerRead,
-      { forge: home, company: home, account: homeConnected.id, repo: '42', write: false, token: sha256(CLASSIC_PAT) },
-    ]);
+    const homeRead = { forge: home, company: home, account: homeConnected.id, repo: '42', write: false, token: sha256(CLASSIC_PAT) };
+    // Each company reads twice, for the clone on link and for the worktree. The two Hosts run in no fixed order.
+    const reads = credentialUses();
+    assert.deepEqual(reads.filter(use => use.company === other), [peerRead, peerRead]);
+    assert.deepEqual(reads.filter(use => use.company !== other), [homeRead, homeRead]);
     assert.equal(mirrorHead(peer.h), base);
     assert.equal(mirrorHead(h), base);
     pass('a peer company\'s managed worktree is fetched through its own forge account and token');
@@ -146,7 +149,7 @@ try {
     fixture.merged();
     await until('the peer merge completes its ticket', () => peer.h.ticket(peerTicket).status === 'done');
     await until('the peer merge advances the peer mirror', () => mirrorHead(peer.h) === next);
-    assert.deepEqual(credentialUses().slice(2), [peerRead]);
+    assert.deepEqual(credentialUses().slice(reads.length), [peerRead]);
     assert.equal(mirrorHead(h), base, 'the other company\'s mirror does not advance');
     pass('a peer company has its own ForgeScheduler on its own Host, and its merges advance only its own mirror');
 
