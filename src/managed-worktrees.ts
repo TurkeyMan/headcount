@@ -8,7 +8,6 @@ import { HarnessError, type Harness, type Session } from './harness.ts';
 import { projectForgeRepositories } from './forge-config.ts';
 import { removeTreeWithin } from './worker-delete.ts';
 import { checkGitLink, directory } from './worktree-requests.ts';
-import { containsPath } from './worker-workdirs.ts';
 import { authorizeQueuedWrite } from './forge-writes.ts';
 
 /**
@@ -428,35 +427,14 @@ export class ManagedWorktrees {
     return real;
   }
 
-  /** Every directory this company lets a worker write: homes, ticket, role, project, worker, session and host-wide folders. */
-  writeGrants(): string[] {
-    const db = this.h.db, list = (text: string | null | undefined) => {
-      try { const value = JSON.parse(text ?? '[]'); return Array.isArray(value) ? value.filter(v => typeof v === 'string') as string[] : []; }
-      catch { return []; }
-    };
-    const live = "status IN ('queued','running','idle')";
-    return [
-      ...list(process.env.HARNESS_WORKER_WORKDIRS),
-      ...db.all<{ path: string }>('SELECT path FROM position_workdirs').map(row => row.path),
-      ...db.all<{ w: string }>("SELECT workdirs AS w FROM tickets WHERE status NOT IN ('done','cancelled')").flatMap(row => list(row.w)),
-      ...db.all<{ w: string }>(`SELECT additional_workdirs AS w FROM projects UNION ALL SELECT additional_workdirs FROM staff
-        UNION ALL SELECT additional_workdirs FROM sessions WHERE ${live}`).flatMap(row => list(row.w)),
-      ...db.all<{ w: string }>(`SELECT home_dir AS w FROM sessions WHERE home_dir IS NOT NULL AND ${live}`).map(row => row.w),
-      this.h.context.homesDir,
-    ].filter(path => isAbsolute(path));
-  }
-
   /**
-   * Serve's staging folder must be Serve's alone, or no credential is used: it may not overlap any worker write grant; on POSIX
-   * it must be owned by Serve's user with mode 0700; on Windows it carries an explicit ACL for Serve's account only, with
-   * inheritance removed, which also denies restricted-token (Confined) workers. Processes running unconfined as Serve's own
-   * OS account are outside what a file permission can separate.
+   * Keep file access to Serve's staging folder to Serve's own account: on POSIX it must be owned by Serve's user with mode
+   * 0700; on Windows it carries an explicit ACL for Serve's account only, with inheritance removed, which also denies
+   * restricted-token (Confined) workers. Processes running unconfined as Serve's own OS account can still write there, and a
+   * worker folder grant that covers it is allowed.
    */
   private async isolate(serve: string) {
     const real = directory(serve).path;
-    const overlap = this.writeGrants().find(grant => containsPath(grant, real) || containsPath(real, grant));
-    if (overlap) refuse('Serve will not fetch with credentials: its staging folder ' + real + ' overlaps the worker write grant '
-      + overlap + '. Move the mirror root or remove the grant.');
     if (process.platform === 'win32') return this.windowsAcl(real);
     const own = () => { const entry = lstatSync(real); return entry.uid === process.getuid!() && (entry.mode & 0o077) === 0; };
     if (!own()) { try { chmodSync(real, 0o700); } catch { /* checked below */ } }
