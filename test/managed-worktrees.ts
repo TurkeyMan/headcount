@@ -421,11 +421,11 @@ try {
     ch.seat(boss2, 'principal');
     ch.defineProject({ by: boss2, slug: 'app', name: 'App' });
     const linkedAccount = setVerifiedGithubToken(ch, boss2, { installation_id: randomUUID(), credential_ref: 'github-pat:' + randomUUID(),
-      repositories: [{ name: 'acme/app', id: '101', base: 'master' }] }, { id: '5', login: 'acme', label: null }).accounts[0].id;
-    let broken: string | undefined = 'Serve has no stored GitHub token for this account.', attempts = 0;
-    const cloner = new ManagedWorktrees(ch, { mirrorRoot: join(root, 'linked-mirrors'), remoteUrl: () => remote, protocols: ['file'], run: real,
+      repositories: [{ name: 'acme/app', id: '101', base: 'renamed-since' }] }, { id: '5', login: 'acme', label: null }).accounts[0].id;
+    let broken: string | undefined = 'Serve has no stored GitHub token for this account.', attempts = 0, source = remote;
+    const cloner = new ManagedWorktrees(ch, { mirrorRoot: join(root, 'linked-mirrors'), remoteUrl: () => source, protocols: ['file'], run: real,
       credentials: async () => { attempts++; if (broken) throw new Error(broken); return TOKEN; }, log: () => {} });
-    const link = () => setProjectForgeRepository(ch, boss2, { project: 'app', account_id: linkedAccount, repository_id: '101', base: 'master' })[0];
+    const link = (base = 'master') => setProjectForgeRepository(ch, boss2, { project: 'app', account_id: linkedAccount, repository_id: '101', base })[0];
     const shown = () => { const row = projectForgeRepositories(ch, 'app')[0]; return [row.clone_state, row.clone_error]; };
     const alerts = () => ch.db.all<{ type: string; summary: string; staff_id: number; urgent: number }>(`SELECT e.type,e.summary,n.staff_id,n.urgent
       FROM events e JOIN notices n ON n.event_id=e.id WHERE e.type LIKE 'forge.clone_%' ORDER BY e.id`);
@@ -446,12 +446,21 @@ try {
       assert.equal(attempts, 2);
       assert.equal(alerts().length, 1, 'the same failure is reported once');
       broken = 'GitHub refused the read.';
-      assert.equal(link().clone_state, 'pending', 'saving the link again retries now');
+      assert.equal(link().clone_state, 'cloning', 'saving the link again retries now');
       await cloner.tick();
       assert.deepEqual(shown(), ['failed', broken]);
       assert.equal(alerts().length, 2, 'a different failure is reported');
       broken = undefined;
-      retryDue();
+      source = join(root, 'empty.git');
+      git(root, 'init', '-q', '--bare', source);
+      link();
+      await cloner.tick();
+      assert.deepEqual(shown(), ['failed', 'acme/app has no branches on GitHub yet. Push a first commit to master.']);
+      source = remote;
+      link('absent');
+      await cloner.tick();
+      assert.deepEqual(shown(), ['failed', "acme/app has no branch named absent on GitHub. Correct the base branch on the project's repository link."]);
+      link();   // the link's base counts, not the default branch the account recorded when it was connected
       await cloner.tick();
       assert.deepEqual(shown(), ['ready', null]);
       assert.equal(alerts().at(-1)!.type, 'forge.clone_recovered');

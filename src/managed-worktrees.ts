@@ -361,7 +361,7 @@ export class ManagedWorktrees {
     const tell = (type: string, summary: string, urgent: boolean) => this.h.emit({ type, entity: ['project', repo.project_id], project_id: repo.project_id,
       summary, urgent, notify: this.h.staffList().filter(s => s.status !== 'retired' && this.h.canManage(s)).map(s => s.id) });
     record('cloning', repo.error);
-    try { await this.sync(repo.account_id, repo.repo_id); }
+    try { await this.sync(repo.account_id, repo.repo_id, repo.project_id); }
     catch (error) {
       if (this.stopped) return;   // interrupted by shutdown: cloned after restart
       const reason = (error as Error).message.slice(0, 2000);
@@ -417,9 +417,12 @@ export class ManagedWorktrees {
     return out.stdout;
   }
 
-  private repo(accountId: number, repoId: string): Repo {
-    return this.h.db.get<Repo>(`SELECT r.account_id, r.repo_id, r.name, r.base FROM forge_account_repositories r
-      JOIN forge_accounts a ON a.id=r.account_id WHERE r.account_id=? AND r.repo_id=? AND a.state<>'disconnected'`, accountId, repoId)
+  /** The base is the project link's. The account's copy of GitHub's default branch can be stale, so it serves only an unlinked repository. */
+  private repo(accountId: number, repoId: string, projectId: number | null): Repo {
+    return this.h.db.get<Repo>(`SELECT r.account_id, r.repo_id, r.name, COALESCE((SELECT p.base FROM forge_project_repositories p
+        WHERE p.account_id=r.account_id AND p.repo_id=r.repo_id ORDER BY p.project_id IS ? DESC, p.project_id LIMIT 1), r.base) base
+      FROM forge_account_repositories r
+      JOIN forge_accounts a ON a.id=r.account_id WHERE r.account_id=? AND r.repo_id=? AND a.state<>'disconnected'`, projectId, accountId, repoId)
       ?? refuse('The repository is no longer available through a connected forge account.');
   }
 
@@ -517,8 +520,8 @@ export class ManagedWorktrees {
   }
 
   /** Fetch every remote branch into staging with the forge credential, then into the mirror from staging. One operation at a time. */
-  private async sync(accountId: number, repoId: string) {
-    const repo = this.repo(accountId, repoId);
+  private async sync(accountId: number, repoId: string, projectId: number | null = null) {
+    const repo = this.repo(accountId, repoId, projectId);
     if (!REPO.test(repo.name) || !REF.test(repo.base)) refuse('The linked repository has an invalid name or base.');
     const serve = join(this.opts.mirrorRoot, '.serve'), staging = this.stagingPath(repoId);
     mkdirSync(serve, { recursive: true, mode: 0o700 });
@@ -531,9 +534,11 @@ export class ManagedWorktrees {
     const trusted = this.trustStaging(staging);
     await this.git(['--git-dir=' + trusted, 'fetch', '--quiet', '--prune', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
       '--end-of-options', this.opts.remoteUrl(repo.name), '+refs/heads/*:refs/remotes/origin/*'], FETCH_TIMEOUT, { token });
-    const base = (await this.git(['--git-dir=' + trusted, 'rev-parse', '--verify', '--end-of-options',
-      'refs/remotes/origin/' + repo.base + '^{commit}'], LOCAL_TIMEOUT)).trim();
-    if (!OID.test(base)) refuse('The base branch ' + repo.base + ' is missing from the repository.');
+    const branches = (await this.git(['--git-dir=' + trusted, 'for-each-ref', '--format=%(objectname) %(refname)',
+      'refs/remotes/origin/'], LOCAL_TIMEOUT)).split('\n').filter(Boolean);
+    if (!branches.length) refuse(repo.name + ' has no branches on GitHub yet. Push a first commit to ' + repo.base + '.');
+    const base = branches.find(line => line.endsWith(' refs/remotes/origin/' + repo.base))?.split(' ')[0] ?? '';
+    if (!OID.test(base)) refuse(repo.name + ' has no branch named ' + repo.base + ' on GitHub. Correct the base branch on the project\'s repository link.');
 
     return this.updateMirror(trusted, repo, base);
   }
@@ -578,7 +583,7 @@ export class ManagedWorktrees {
 
   private async run(op: Op): Promise<Record<string, unknown>> {
     if (op.op === 'fetch') {
-      const { repo, base } = await this.sync(op.account_id, op.repo_id);
+      const { repo, base } = await this.sync(op.account_id, op.repo_id, op.project_id);
       return { repo: repo.name, base_ref: 'origin/' + repo.base, base, fetched_at: now(),
         next: 'In your worktree, origin/* now matches GitHub. Rebase or diff against origin/' + repo.base + '.' };
     }
@@ -588,7 +593,7 @@ export class ManagedWorktrees {
 
   private async create(op: Op) {
     const home = this.home(op);
-    const { mirror, repo, base } = await this.sync(op.account_id, op.repo_id);
+    const { mirror, repo, base } = await this.sync(op.account_id, op.repo_id, op.project_id);
     const name = checkWorktreeName(op.name!), branch = checkBranch(op.branch!);
     await this.git(['check-ref-format', '--branch', branch], LOCAL_TIMEOUT);
     const path = join(home, name);
@@ -640,7 +645,7 @@ export class ManagedWorktrees {
       refuse('Push from the session home that holds the worktree.');
     const force = !!JSON.parse(op.args || '{}').force_with_lease;
     // A credentialed fetch first, so the fast-forward rule and the lease compare against GitHub as it is now.
-    const { mirror, repo, base, staging } = await this.sync(row.account_id, row.repo_id);
+    const { mirror, repo, base, staging } = await this.sync(row.account_id, row.repo_id, row.project_id);
     checkGitLink(mirror, directory(row.path).path);
     const listed = (await this.worktreeList(mirror)).find(fields => fields[0]?.startsWith('worktree ') && samePath(fields[0].slice(9), row.path));
     if (!listed) refuse('The worktree is not registered with the repository mirror.');

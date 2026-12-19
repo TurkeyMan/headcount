@@ -251,8 +251,8 @@ export function setProjectForgeRepository(h: Harness, by: number, input: {
     } else {
       if (!h.db.get('SELECT 1 FROM forge_account_repositories WHERE account_id=? AND repo_id=?', input.account_id, input.repository_id))
         fail('Select an approved repository on this account.');
-      // Linking starts the clone, and saving the link again retries a failed one now.
-      h.db.run("DELETE FROM forge_repository_clones WHERE repo_id=? AND state='failed'", input.repository_id);
+      // Linking starts the clone, and saving the link again retries a failed one now. Its error stays, so its recovery is reported.
+      h.db.run("UPDATE forge_repository_clones SET state='cloning' WHERE repo_id=? AND state='failed'", input.repository_id);
       const access = input.access ?? current?.access ?? 'read_write';
       if (current?.account_id === input.account_id && current.base === input.base && current.access === access)
         return projectForgeRepositories(h, project);
