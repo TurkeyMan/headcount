@@ -4,7 +4,6 @@ import { join } from 'node:path';
 export const backendNpmScript = 'node --disable-warning=ExperimentalWarning tools/run-tests.ts backend';
 
 const manualFixtures = new Set([
-  'browser-restart.ts', 'codex-cost-browser.ts', 'draft-fixture.ts',
   'gemini-switch-live.ts', 'live-shutdown.ts', 'migrate-live-copy.ts', 'shutdown-child.ts',
 ]);
 

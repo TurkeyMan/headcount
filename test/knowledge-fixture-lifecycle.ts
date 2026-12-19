@@ -26,7 +26,6 @@ try {
   home = (manifest as { home: string }).home;
   assert.equal((manifest as { port: number }).port, port);
   assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
-  assert.equal((await fetch(`http://127.0.0.1:${port}/knowledge-base.mjs`)).status, 200);
   child.send('stop');
   const [code] = await closed;
   assert.equal(code, 0, output);

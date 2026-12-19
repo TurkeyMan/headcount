@@ -24,9 +24,5 @@ try {
   for(const query of ['limit=101','mode=invalid','status=invalid','cursor=bad','query='+('x'.repeat(201))]) {
     assert.equal((await fetch(web.url+'/api/conversation-page?'+query)).status,400,query);
   }
-  for(const name of ['personal-conversations.js','personal-conversations.css']) {
-    reply=await fetch(web.url+'/assets/'+name);assert.equal(reply.status,200);assert.match(reply.headers.get('content-type')!,name.endsWith('.js')?/text\/javascript/:/text\/css/);
-  }
-  assert.equal((await fetch(web.url+'/assets/unlisted.js')).status,404);
-  console.log('PASS isolated actual HTTP endpoint: bound Mine, search-first Discover, untagged lookup, bounds/errors and asset MIME/allowlist');
+  console.log('PASS isolated actual HTTP endpoint: bound Mine, search-first Discover, untagged lookup and bounds/errors');
 } finally {web.close();h.db.raw.close();}

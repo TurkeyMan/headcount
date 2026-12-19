@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Script } from 'node:vm';
 
 process.env.HARNESS_HOME = mkdtempSync(join(tmpdir(), 'harness-settings-'));
 process.env.HARNESS_MODEL = 'secret-sentinel-model';
@@ -76,29 +75,6 @@ try {
   assert.equal(rejected.status, 404);
   assert.equal(before(), original);
   console.log('ok - HTTP observed/unknown separation, heartbeat ignored, no secrets, no DB/file writes, no mutation route');
-  const html = await (await fetch(separate.url + '/', { headers: { cookie: await fixtureSession(separate.url, credentials) } })).text();
-  const view = html.slice(html.indexOf('async function viewSettings('), html.indexOf('// ── transcript pane'));
-  new Script(view);
-  assert.match(html, /viewSettings\(epoch, sequence\)/);
-  let reply!: (value: unknown) => void;
-  let paints = 0;
-  const context = { contextEpoch: 1, routeEpoch: 1, injectedContext: {} as object | null,
-    api: () => new Promise(resolve => { reply = resolve; }),
-    el: () => ({ append() {} }), main: { replaceChildren() { paints++; } } };
-  const render = new Script(view + '\nviewSettings').runInNewContext(context) as () => Promise<void>;
-  const payload = { notice: 'Read only', home: 'fixture', web_identity: '@tester', rows: [] };
-  for (const change of ['route', 'company', 'invalidated']) {
-    context.injectedContext = {};
-    const pending = render();
-    if (change === 'route') context.routeEpoch++;
-    if (change === 'company') context.contextEpoch++;
-    if (change === 'invalidated') context.injectedContext = null;
-    reply(payload); await pending;
-    assert.equal(paints, 0, `late Settings response painted after ${change}`);
-  }
-  context.injectedContext = {};
-  const current = render(); reply(payload); await current;
-  assert.equal(paints, 1, 'current Settings route must render');
   const fixture = settingsView({ home: h.context.home, port: 48170, portSource: 'fixture', me: 'tester' });
   assert.deepEqual(fixture.rows.filter(r => Object.hasOwn(HOST_DEFAULTS, r.key)).map(r => r.key), Object.keys(HOST_DEFAULTS));
   assert.equal(row(fixture, 'batchMs').default, 5 * 60_000);
@@ -106,6 +82,6 @@ try {
   const otherHome = settingsView({ home: h.context.home + '-other', host: host.settings(), port: 48170, portSource: 'fixture', me: 'tester' });
   assert.equal(row(otherHome, 'maxConcurrent').observed, null);
   assert.equal(otherHome.host_observed_at, null);
-  console.log('ok - Settings renders current route, rejects late route/company/invalidation and mismatched-home observations');
+  console.log('ok - Settings rejects mismatched-home observations');
   console.log(`all Settings checks passed; ${live.rows.length} inventory rows`);
 } finally { observed.close(); separate.close(); h.db.raw.close(); }

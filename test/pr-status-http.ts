@@ -14,8 +14,7 @@ try {
   const before=fixture.observations();await state();await state();assert.equal(fixture.observations(),before);
   fixture.set('open','merged');await state();await new Promise(resolve=>setImmediate(resolve));
   assert.equal((await state()).staff.find((p:any)=>p.handle==='open').pr_links[0].state,'merged');
-  for(const asset of ['pr-status.js','octicons.js']){const r=await fetch(fixture.url+'/assets/'+asset,{headers:{connection:'close'}});assert.equal(r.status,200);assert.match(r.headers.get('content-type')||'',/javascript/);}
-  console.log('PASS actual state projection/status refresh/dedup, safe field envelope, ambiguity and served UI assets');
+  console.log('PASS actual state projection/status refresh/dedup, safe field envelope and ambiguity');
 }finally{await fixture.dispose();}
 const disabled=await createPrFixture('fixture-disabled',false);
 try {

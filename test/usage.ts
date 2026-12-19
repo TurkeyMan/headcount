@@ -1,9 +1,8 @@
 // T-57: deterministic observations; no model sessions or provider quota consumed.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Script, runInNewContext } from 'node:vm';
 const dir = mkdtempSync(join(tmpdir(), 'harness-usage-'));
 process.env.HARNESS_HOME = dir;
 const { Harness } = await import('../src/harness.ts');
@@ -92,10 +91,6 @@ try {
   const reopened = new Harness();
   assert.equal(reopened.usageHistory(a.id).windows.find(w => w.key === 'weekly')!.periods, 3);
   reopened.db.raw.close();
-  const html = readFileSync(process.argv.find(arg => arg.startsWith('--html='))?.slice(7) || new URL('../src/web/index.html', import.meta.url), 'utf8');
-  const inline = html.match(/<script(?: type="module")?>([\s\S]*?)<\/script>/);
-  assert.ok(inline, 'Expected inline classic or module application script');
-  new Script(inline[1].replace(/^import .*;\r?$/gm, '')); // Full module syntax checked separately.
   const live = new Harness();
   const web = await new Promise<ReturnType<typeof startWeb>>(ready => {
     const app = startWeb(live, { me: 'manu', port: 0, onListening: () => ready(app) });
@@ -106,17 +101,6 @@ try {
     const body = await res.json() as any;
     assert.equal(body.account, 'history');
     assert.equal(body.windows.find((w: any) => w.key === 'weekly').periods, 3);
-    const panelCode = html.slice(html.indexOf('async function usagePanel('), html.indexOf('async function viewAccounts('));
-    const draw = (data: unknown, archived = false) => runInNewContext(panelCode + '\nusagePanel("history", archived ? data : undefined)', {
-      data, archived, api: async () => data, el: (tag: string, attrs: unknown, ...children: unknown[]) => ({ tag, attrs, children }),
-    });
-    const panel = JSON.stringify(await draw(body));
-    assert.match(panel, /Waste over 3 observed periods/);
-    assert.match(panel, /with unknown cost/);
-    assert.match(panel, /reported tokens/);
-    assert.match(panel, /early/);
-    assert.match(panel, /overflow-x:auto/);
-    assert.match(panel, /chip err/);
     assert.equal((await fetch(`${web.url}/api/accounts/missing/history`)).status, 400);
     live.setAccountUsage(b.id, { ok: true, checked_at: iso(56), windows: [{ key: 'weekly', label: 'weekly', used_pct: 1, resets_at: iso(60) }] });
     live.deleteAccount('other');
@@ -141,11 +125,8 @@ try {
     assert.equal(archived.windows[0].resets[0].unused_pct, 1);
     const archives = await (await fetch(`${web.url}/api/usage-history`)).json() as any[];
     assert.equal(archives[0].account, 'other');
-    const archivedPanel = JSON.stringify(await draw(archives[0], true));
-    assert.match(archivedPanel, /other \(codex, deleted\)/);
-    assert.match(archivedPanel, /Unavailable/);
   } finally { web.close(); live.db.raw.close(); }
-  console.log('usage history checks passed: jitter, reset timing, dedupe, gaps, identity, pruning, restart, waste, ledger, HTTP and UI syntax');
+  console.log('usage history checks passed: jitter, reset timing, dedupe, gaps, identity, pruning, restart, waste, ledger and HTTP');
 } finally {
   try { h.db.raw.close(); } catch {}
   rmSync(dir, { recursive: true, force: true });

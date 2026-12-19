@@ -1,0 +1,30 @@
+name: Windows Serve
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-forge-serve:
+    name: Windows forge Serve integration
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.11.0'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run the Windows Serve tests
+        run: >-
+          node --disable-warning=ExperimentalWarning tools/run-tests.ts
+          test/github-forge.ts test/managed-worktrees.ts test/forge-writes.ts
+          test/serve-home.ts test/home-cleanup.ts

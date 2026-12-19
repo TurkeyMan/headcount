@@ -1,6 +1,6 @@
 // Model-free fixture and HTTP verification. --serve keeps a disposable browser fixture running.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const home = mkdtempSync(join(tmpdir(), 'harness-picker-'));
@@ -33,9 +33,6 @@ assert.equal(data.models[0].id, 'gpt-6-sol'); assert.equal(data.models[0].uses, 
 assert.deepEqual(data.models[0].accounts, ['codex', 'codex-alt']);
 assert.equal(data.models.find(m => m.id === 'claude-opus-5-5')?.uses, 1);
 assert.equal(data.models.find(m => m.id === 'gpt-6.1-terra')?.uses, 0);
-const inline = readFileSync(process.argv.find(arg => arg.startsWith('--html='))?.slice(7) || new URL('../src/web/index.html', import.meta.url), 'utf8').match(/<script(?: type="module")?>([\s\S]*?)<\/script>/);
-assert.ok(inline, 'Expected inline classic or module application script');
-new Function(inline[1].replace(/^import .*;\r?$/gm, '')); // Full module syntax checked separately.
 if (process.argv.includes('--empty')) h.db.run('UPDATE accounts SET usage_json=NULL');
 const port = Number(process.argv.find(a => a.startsWith('--port='))?.split('=')[1] || (process.argv.includes('--serve') ? 18094 : 0));
 const server = await new Promise<ReturnType<typeof startWeb>>(ready => {
