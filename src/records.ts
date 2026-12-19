@@ -24,15 +24,16 @@
  * - Across runtimes nothing native carries over: the visible history (text, tool calls and results) is translated, and reasoning
  *   is left behind, because each provider's is readable only by itself.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants as zlib, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { CompanyContext, DEFAULT_COMPANY } from './company.ts';
 
 
-export type RecordLine = { seq: number; at: string; src: 'claude' | 'codex' | 'gemini' | 'harness'; nid?: string; sub?: string; e: any };
+export type RecordLine = { seq: number; at: string; src: 'claude' | 'codex' | 'gemini' | 'harness'; nid?: string; sub?: string; inherited?: true; e: any };
+export class CodexForkHistoryError extends Error {}
 type Entry = { type: string; uuid?: string; timestamp?: string; [k: string]: unknown };
 export type Turnlet =
   | { role: 'user' | 'assistant'; kind: 'text'; text: string }
@@ -65,7 +66,7 @@ function state(sessionId: number) {
     for (const l of readRecord(sessionId)) {
       st.seq = Math.max(st.seq, l.seq);
       if (l.src === 'claude' && l.nid) st.uuids.add(entryKey(l.nid, l.sub, l.e));
-      if (l.src === 'codex' && l.nid) st.codex.set(l.nid, (st.codex.get(l.nid) ?? 0) + 1);
+      if (l.src === 'codex' && l.nid && !l.inherited) st.codex.set(l.nid, (st.codex.get(l.nid) ?? 0) + 1);
       if (l.src === 'gemini' && l.nid) st.gemini.set(l.nid, (st.gemini.get(l.nid) ?? 0) + 1);
     }
     cache.set(sessionId, st);
@@ -263,14 +264,64 @@ function codexRolloutFile(codexHome: string | undefined, nid: string): string | 
   }
 }
 
+type RolloutEntry = { type: string; ordinal?: number; payload?: any };
+const MAX_INHERITED_CODEX_BYTES = 64 * 1024 * 1024;
+const MAX_CODEX_FORK_ANCESTORS = 64;
+
+/** A paginated fork stores its starting history as references to fixed prefixes of other rollouts. */
+function inheritedCodexEntries(home: string | undefined, nid: string, first: RolloutEntry | undefined): RolloutEntry[] {
+  const prefixes: RolloutEntry[][] = [];
+  const seen = new Set([nid]);
+  const profile = home || join(homedir(), '.codex');
+  let metadata = first;
+  let remaining = MAX_INHERITED_CODEX_BYTES;
+  while (metadata?.type === 'session_meta' && metadata.payload?.history_base != null) {
+    const { thread_id: parent, end_ordinal_exclusive: ordinal, end_byte_offset: end } = metadata.payload.history_base;
+    if (metadata.payload.history_mode !== 'paginated' || typeof parent !== 'string' || !/^[A-Za-z0-9_-]{1,180}$/.test(parent) ||
+        seen.has(parent) || !Number.isSafeInteger(ordinal) || ordinal <= 0 || !Number.isSafeInteger(end) || end <= 0)
+      throw new CodexForkHistoryError('Invalid Codex fork history boundary.');
+    if (end > remaining || prefixes.length >= MAX_CODEX_FORK_ANCESTORS)
+      throw new CodexForkHistoryError('The inherited Codex history exceeds the import limit.');
+    remaining -= end;
+    seen.add(parent);
+    const file = codexRolloutFile(profile, parent);
+    if (!file) throw new CodexForkHistoryError('Codex fork source rollout is unavailable.');
+    const path = realpathSync(file);
+    const rel = relative(realpathSync(profile), path);
+    const withinRollouts = !isAbsolute(rel) && ['sessions', 'archived_sessions'].some(dir => rel.startsWith(dir + sep));
+    if (!withinRollouts) throw new CodexForkHistoryError('Codex fork source is outside the account rollouts.');
+    const fd = openSync(path, 'r');
+    let prefix: Buffer;
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || end > info.size) throw new CodexForkHistoryError('Codex fork history is truncated.');
+      prefix = Buffer.alloc(end);
+      let offset = 0;
+      while (offset < end) {
+        const count = readSync(fd, prefix, offset, end - offset, offset);
+        if (!count) throw new CodexForkHistoryError('Codex fork history is truncated.');
+        offset += count;
+      }
+    } finally { closeSync(fd); }
+    if (prefix.at(-1) !== 10) throw new CodexForkHistoryError('Codex fork history ends inside a rollout entry.');
+    const entries: RolloutEntry[] = prefix.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+    metadata = entries[0];
+    if (metadata?.type !== 'session_meta' || metadata.payload?.id !== parent || entries.at(-1)?.ordinal !== ordinal - 1)
+      throw new CodexForkHistoryError('Codex fork source does not match its history boundary.');
+    prefixes.push(entries);
+  }
+  return prefixes.reverse().flat();
+}
+
 /** Copy the rollout lines the record does not have yet (rollouts are append-only). Returns the number added. */
-function captureCodex(sessionId: number, nid: string, file: string | undefined): number {
+function captureCodex(sessionId: number, nid: string, file: string | undefined, profileDir?: string): number {
   if (!file || !existsSync(file)) return 0;
   const st = state(sessionId), have = st.codex.get(nid) ?? 0;
   const lines = readFileSync(file, 'utf8').split('\n').filter(l => l.trim());
   const fresh: Omit<RecordLine, 'seq' | 'at'>[] = [];
   for (const line of lines.slice(have)) { try { fresh.push({ src: 'codex', nid, e: JSON.parse(line) }); } catch { break; } }   // a line still being written: next time
-  append(sessionId, fresh);
+  const inherited = have ? [] : inheritedCodexEntries(profileDir, nid, fresh[0]?.e);
+  append(sessionId, [...inherited.map(e => ({ src: 'codex' as const, nid, inherited: true as const, e })), ...fresh]);
   st.codex.set(nid, have + fresh.length);
   return fresh.length;
 }
@@ -320,7 +371,7 @@ function captureSession(s: { id: number; runtime: string | null; sdk_session_id:
   if (!nid) return { added: 0 };
   if ((s.runtime ?? 'claude') === 'claude') return { added: importClaude(s.id, nid, profileDir, s.home_dir) };   // idempotent: only what the record lacks
   const file = codexFile ?? codexRolloutFile(profileDir, nid);
-  return { added: captureCodex(s.id, nid, file), file };
+  return { added: captureCodex(s.id, nid, file, profileDir), file };
 }
 
 // ─────────────────────────── one history, either runtime ───────────────────────────
