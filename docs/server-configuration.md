@@ -29,3 +29,10 @@ Deferred Save regressions cover both create/edit successor repaint and departure
 company, null and ABA invalidation. The served browser check holds status refresh
 until the immediate post-Save read paints old data, then verifies fresh identity
 arrives without manual navigation, using intercepted transport only.
+
+
+## Local connector approval qualification
+
+The local connector workflow is available to disposable hosts that explicitly inject a separate operator capability verifier and grant store. Ordinary Serve startup does not activate it. The local page and API require a signed-in Serve administrator with primary company access. The API also requires the injected capability in its dedicated request header and revalidates access before making a change. Personal access tokens cannot authorize this workflow.
+
+Serve sign-in identifies the caller. The loopback check restricts where requests originate, and the capability proves possession. A live local pilot requires separate approval and demonstrated OS isolation of the operator capability, approving browser and grant store from workers.

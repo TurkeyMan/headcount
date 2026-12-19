@@ -206,12 +206,17 @@ export async function probeAgy(h: Harness, a: Account): Promise<AccountUsage> {
     note: 'Quota from agy usage; per-turn tokens are recorded with each session.' } as AccountUsage;
 }
 
+type ConnectorApprovalReply = { answers: Record<string, { answers: string[] }> };
+
 /** A Codex app-server process spoken to over JSON-RPC on stdio. */
 export class CodexServer {
   private proc: ChildProcessWithoutNullStreams;
   private nextId = 0;
   private waiting = new Map<number, { ok: (v: any) => void; bad: (e: Error) => void; method: string }>();
+  private disconnected = false;
+  private approvals = new Map<string | number, AbortController>();
   stderr = '';
+  onConnectorApproval?: (id: string | number, params: unknown, signal: AbortSignal) => Promise<ConnectorApprovalReply | undefined>;
   onNotify: (method: string, params: any) => void = () => {};
   exited: Promise<void>;
 
@@ -224,18 +229,44 @@ export class CodexServer {
       this.proc.on('exit', () => end(''));
       this.proc.on('error', e => end(e.message));
     });
-    this.proc.stdin.on('error', () => {});
+    const disconnect = () => {
+      this.disconnected = true;
+      for (const id of this.approvals.keys()) this.cancelApproval(id);
+    };
+    void this.exited.then(disconnect);
+    this.proc.stdin.on('error', disconnect);
+    this.proc.stdout.on('end', disconnect);
     createInterface({ input: this.proc.stdout }).on('line', line => {
       let m: any; try { m = JSON.parse(line); } catch { return; }
       if (m.id !== undefined && !m.method) {
         const w = this.waiting.get(m.id); this.waiting.delete(m.id);
         if (w) m.error ? w.bad(new Error(`${w.method}: ${m.error.message ?? JSON.stringify(m.error)}`)) : w.ok(m.result);
       } else if (m.id !== undefined) {
-        // the server asks us something. Sessions run with approvals off, so anything that still asks is refused.
-        if (/requestApproval$/.test(m.method)) this.write({ id: m.id, result: { decision: 'decline' } });
+        if (m.method === 'item/tool/requestUserInput' && this.onConnectorApproval) {
+          if (typeof m.id === 'string' || Number.isSafeInteger(m.id)) void this.handleApproval(m.id, m.params);
+        } else if (/requestApproval$/.test(m.method)) this.write({ id: m.id, result: { decision: 'decline' } });
         else this.write({ id: m.id, error: { code: -32601, message: 'Not supported by the harness' } });
-      } else if (m.method) { try { this.onNotify(m.method, m.params); } catch { /* a bad handler must not kill the reader */ } }
+      } else if (m.method) {
+        if (m.method === 'serverRequest/resolved') this.cancelApproval(m.params?.requestId);
+        try { this.onNotify(m.method, m.params); } catch { /* a bad handler must not kill the reader */ }
+      }
     });
+  }
+  private cancelApproval(id: string | number) {
+    const controller = this.approvals.get(id);
+    this.approvals.delete(id);
+    controller?.abort();
+  }
+  private async handleApproval(id: string | number, params: unknown) {
+    if (this.disconnected || this.approvals.has(id)) return;
+    const controller = new AbortController();
+    this.approvals.set(id, controller);
+    let result: ConnectorApprovalReply | undefined;
+    try { result = await this.onConnectorApproval?.(id, params, controller.signal); }
+    catch { /* handler failures leave the action ineligible */ }
+    if (this.approvals.get(id) !== controller) return;
+    this.approvals.delete(id);
+    this.write(result ? { id, result } : { id, error: { code: -32601, message: 'Not supported by the harness' } });
   }
   private write(o: unknown) { if (this.proc.stdin.writable) this.proc.stdin.write(JSON.stringify(o) + '\n'); }
   request<T = any>(method: string, params?: unknown, timeoutMs = 60_000): Promise<T> {
@@ -246,8 +277,12 @@ export class CodexServer {
     });
   }
   notify(method: string, params?: unknown) { this.write({ method, params }); }
-  async init() { await this.request('initialize', { clientInfo: { name: 'harness', title: 'Harness', version: '1.0.0' } }); this.notify('initialized'); }
-  kill() { try { this.proc.kill(); } catch { /* already gone */ } }
+  async init(experimentalApi = false) {
+    await this.request('initialize', { clientInfo: { name: 'harness', title: 'Harness', version: '1.0.0' },
+      ...(experimentalApi ? { capabilities: { experimentalApi: true } } : {}) });
+    this.notify('initialized');
+  }
+  kill() { for (const id of this.approvals.keys()) this.cancelApproval(id); try { this.proc.kill(); } catch { /* already gone */ } }
 }
 
 const iso = (seconds: number | null | undefined) => seconds ? new Date(seconds * 1000).toISOString() : null;

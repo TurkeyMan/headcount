@@ -6,3 +6,5 @@
 .attention button {min-height:32px; max-width:100%; white-space:normal; overflow-wrap:anywhere; margin:4px 8px 4px 0; cursor:pointer}
 .attention button:focus-visible {outline:2px solid var(--accent,#2467ce); outline-offset:2px}
 @media(max-width:759px) {.attention button {min-height:44px} .attention {padding:8px}}
+
+.attention-action-arguments { white-space: pre-wrap; overflow-wrap: anywhere; }

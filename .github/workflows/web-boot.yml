@@ -53,6 +53,8 @@ jobs:
       - run: node --disable-warning=ExperimentalWarning test/browser/burn.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/collaboration.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/decision-revise.ts
+      - run: node test/browser/connector-approval.mjs
+      - run: node --disable-warning=ExperimentalWarning test/browser/connector-approval-local.mjs
       - run: node --disable-warning=ExperimentalWarning test/browser/person-details-route-focus.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/roles-grouping.ts
       - run: node --disable-warning=ExperimentalWarning test/browser/roles-project-scoped.ts

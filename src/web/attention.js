@@ -81,7 +81,61 @@ export function createSingleHomeAttentionAdapter({ context, readState, readInbox
   };
 }
 
-export function mountAttention({ host, context, adapter, openOrigin, onCounts, onOutcome, mountRequest, pollMs = 3000 }) {
+const scopeLabels = {
+  session: 'This session',
+  role: 'This role',
+  project: 'This project',
+  company: 'Everyone in this company',
+};
+
+export function mountConnectorApproval({ element, request, origin, isCurrent, answer, reportOutcome }) {
+  const doc = element.ownerDocument;
+  const node = (tag, text) => { const el = doc.createElement(tag); el.textContent = text; return el; };
+  const action = request.action;
+  const detail = node('section', '');
+  const options = doc.createElement('select');
+  options.setAttribute('aria-label', 'Approval scope');
+  const addOption = (value, label) => {
+    const option = node('option', label); option.value = value; options.append(option);
+  };
+  addOption('', 'This action only');
+  for (const scope of request.scopes ?? []) if (Object.hasOwn(scopeLabels, scope)) addOption(scope, scopeLabels[scope]);
+  const status = node('p', ''); status.setAttribute('role', 'status');
+  const allow = node('button', 'Allow'), deny = node('button', 'Deny');
+  allow.type = deny.type = 'button';
+  let busy = false, disposed = false, answered = false;
+  const lock = () => { options.disabled = allow.disabled = deny.disabled = disposed || busy || answered; };
+  async function submit(decision) {
+    if (disposed || busy || answered || !isCurrent()) return;
+    const scope = decision === 'allow' ? options.value || undefined : undefined;
+    busy = true; lock(); status.textContent = 'Submitting decision…';
+    let outcome;
+    try {
+      const result = await answer(Object.freeze({ company: origin.id, id: request.id, decision, scope }));
+      if (!result) throw Error('Decision unavailable. The request may have expired.');
+      answered = true;
+      outcome = { context: origin, ok: true, message: decision === 'allow' ? 'Action approved.' : 'Action denied.' };
+    } catch (error) {
+      outcome = { context: origin, ok: false, message: String(error.message || error) };
+    }
+    busy = false;
+    if (!disposed && isCurrent()) { status.textContent = outcome.message; lock(); }
+    reportOutcome(outcome);
+  }
+  allow.addEventListener('click', () => { void submit('allow'); });
+  deny.addEventListener('click', () => { void submit('deny'); });
+  detail.append(node('h3', 'GitHub connector approval'),
+    node('p', [request.asker, request.ticket, request.question].filter(Boolean).join(' · ')),
+    node('p', request.reason || ''));
+  const args = node('pre', JSON.stringify(action.arguments, null, 2));
+  args.className = 'attention-action-arguments'; detail.append(args);
+  if (request.scopes?.length) detail.append(node('p', 'A saved approval applies when the same connector account, action, and arguments match.'));
+  detail.append(options, allow, deny, status);
+  element.append(detail);
+  return { dispose() { disposed = true; lock(); detail.remove(); } };
+}
+
+export function mountAttention({ host, context, adapter, openOrigin, onCounts, onOutcome, mountRequest, answerConnectorApproval, pollMs = 3000 }) {
   const doc = host.ownerDocument;
   const node = (tag, text, cls) => { const n = doc.createElement(tag); if (text) n.textContent = text; if (cls) n.className = cls; return n; };
   const root = node('section', '', 'attention'); root.setAttribute('aria-label', 'Attention');
@@ -93,9 +147,13 @@ export function mountAttention({ host, context, adapter, openOrigin, onCounts, o
   let selectedId = null, detail = null, latest, previousContext, detailEpoch = 0, active = true;
   function clearDetail() { detailEpoch++; detail?.dispose(); detail = null; selectedId = null; detailHost.replaceChildren(); }
   function selectRequest(id) {
-    clearDetail(); const request = latest?.requests?.find(r => r.id === id); if (!request || !mountRequest) return;
+    clearDetail(); const request = latest?.requests?.find(r => r.id === id);
+    const mount = request?.kind === 'connector-approval'
+      ? (answerConnectorApproval ? options => mountConnectorApproval({ ...options, answer: answerConnectorApproval }) : null)
+      : mountRequest;
+    if (!request || !mount) return;
     selectedId = id; const captured = Object.freeze({ ...latest.context }), generation = detailEpoch;
-    detail = mountRequest({ element: detailHost, request: structuredClone(request), origin: captured,
+    detail = mount({ element: detailHost, request: structuredClone(request), origin: captured,
       isCurrent: () => active && generation === detailEpoch && selectedId === id && latest?.context.id === captured.id,
       reportOutcome: onOutcome || (() => {}) });
   }
@@ -109,9 +167,9 @@ export function mountAttention({ host, context, adapter, openOrigin, onCounts, o
         const element = node('article', '', 'attention-row'), label = node('p'), detail = node('p'), links = node('div');
         element.append(label, detail, links); item = { element, label, detail, links, signature: null }; cache.set(key, item); container.append(element);
       }
-      item.label.textContent = kind === 'request' ? `${row.kind === 'assistance' ? 'Help' : 'Decision'} · ${row.id} · ${row.question}` : [row.type, row.created_at, row.urgent ? 'urgent' : null, row.read ? 'read' : 'unread'].filter(Boolean).join(' · ');
+      item.label.textContent = kind === 'request' ? `${row.kind === 'connector-approval' ? 'Approval' : row.kind === 'assistance' ? 'Help' : 'Decision'} · ${row.id} · ${row.question}` : [row.type, row.created_at, row.urgent ? 'urgent' : null, row.read ? 'read' : 'unread'].filter(Boolean).join(' · ');
       item.detail.textContent = kind === 'request' ? [row.asker, row.working_on, row.context].filter(Boolean).join(' · ') : row.body;
-      const refs = kind === 'request' ? [row.side_chat, row.ticket, row.id].filter(Boolean) : (row.origins || []);
+      const refs = kind === 'request' ? (row.kind === 'connector-approval' ? [row.ticket] : [row.side_chat, row.ticket, row.id]).filter(Boolean) : (row.origins || []);
       const signature = JSON.stringify([ctx, refs]);
       if (signature !== item.signature) {
         item.signature = signature; item.links.replaceChildren();
@@ -119,7 +177,7 @@ export function mountAttention({ host, context, adapter, openOrigin, onCounts, o
           const link = node('button', `Open ${ref}`); link.type = 'button';
           const captured = Object.freeze({ ...ctx }); link.addEventListener('click', () => openOrigin({ context: captured, ref })); item.links.append(link);
         }
-        if (kind === 'request' && mountRequest) { const button = node('button', `View ${row.id}`); button.type = 'button'; button.addEventListener('click', () => selectRequest(row.id)); item.links.append(button); }
+        if (kind === 'request' && (row.kind === 'connector-approval' ? answerConnectorApproval : mountRequest)) { const button = node('button', row.kind === 'connector-approval' ? 'Review action' : `View ${row.id}`); button.type = 'button'; button.addEventListener('click', () => selectRequest(row.id)); item.links.append(button); }
       }
     }
     for (const [key, item] of cache) if (!keep.has(key)) { item.element.remove(); cache.delete(key); }
