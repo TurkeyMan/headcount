@@ -649,6 +649,7 @@ export class DB {
         this.ensureColumn('projects', 'startup_guidance', "TEXT NOT NULL DEFAULT ''");
         this.ensureColumn('startup_guidance', 'review_criteria', "TEXT NOT NULL DEFAULT '[]'");   // T-245: ordered [{id,text}] every review must answer
         this.ensureColumn('projects', 'review_criteria', "TEXT NOT NULL DEFAULT '[]'");
+        this.ensureColumn('positions', 'review_criteria', "TEXT NOT NULL DEFAULT '[]'");
         this.ensureColumn('review_rounds', 'criteria_json', 'TEXT');   // T-245: the criteria snapshot this round is judged against
         this.ensureColumn('projects', 'rebase_behind_limit', 'INTEGER');   // T-247: overrides company pr.rebase_behind_limit; NULL inherits, 0 is off
         this.ensureColumn('forge_accounts', 'access', "TEXT NOT NULL DEFAULT 'read_only' CHECK (access IN ('read_only','read_write'))");

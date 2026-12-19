@@ -41,7 +41,7 @@ import { mergeWake, idleGapSeconds, estimateWarmth, NO_TURN_CACHE } from './cach
 import type { WakeCause, TurnCache, Warmth, WarmthRow } from './cache-warmth.ts';
 
 export type Position = {
-  id: number; slug: string; title: string; description: string; role_prompt: string;
+  id: number; slug: string; title: string; description: string; role_prompt: string; review_criteria: string;
   reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null; worker_model_pairs: string | null;
   deleted_at: string | null; project_id: number | null;
   network?: number | null;   // T-8: NULL inherits (on), 0 off, 1 on
@@ -529,7 +529,7 @@ export class Harness {
 
   /**
    * A new role with another role's whole configuration under a new slug and title: reporting line, kind, project, prompt,
-   * responsibilities, management rights, account/model choices with effort, network, quota handling, expertise and extra
+   * responsibilities, review criteria, management rights, account/model choices with effort, network, quota handling, expertise and extra
    * folders. Occupants and side-context stay with the source. Shell access and extra folders are grants: each is copied only
    * when the caller may grant it (`may`); otherwise the clone goes without and the result says so.
    */
@@ -544,8 +544,8 @@ export class Harness {
       const project = from.project_id ? this.project(from.project_id) : null;
       if (project?.status === 'complete') fail(`P:${project.slug} is complete, so a new role cannot join it. Move ${from.slug} to an active project or company-wide first.`);
       const shell = may.shellAccess ? from.codex_sandbox ?? null : null, folders = this.positionWorkdirs(from.id);
-      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,codex_sandbox,exhaustion_migration,project_id,created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, slug, title, from.description, from.role_prompt, from.reports_to, from.kind, from.model,
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,review_criteria,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,codex_sandbox,exhaustion_migration,project_id,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, slug, title, from.description, from.role_prompt, from.review_criteria, from.reports_to, from.kind, from.model,
         from.can_manage, from.account_id, from.worker_models, from.worker_model_pairs, from.network ?? null, shell, from.exhaustion_migration ?? null,
         from.project_id, now());
       const clone = this.position(slug);
@@ -2350,27 +2350,53 @@ export class Harness {
       'SELECT company_name,company_text FROM startup_guidance WHERE singleton=1');
   }
 
-  /** T-245: the company's and each project's ordered review criteria. */
-  reviewCriteria(): { company: ReviewCriterion[]; projects: { slug: string; name: string; criteria: ReviewCriterion[] }[] } {
+  /** The ordered review criteria for the company, projects and roles. */
+  reviewCriteria(): {
+    company: ReviewCriterion[];
+    projects: { slug: string; name: string; criteria: ReviewCriterion[] }[];
+    roles: { slug: string; title: string; criteria: ReviewCriterion[] }[];
+  } {
     const company = this.db.get<{ review_criteria: string }>('SELECT review_criteria FROM startup_guidance WHERE singleton=1');
-    return { company: JSON.parse(company?.review_criteria ?? '[]'),
+    return {
+      company: JSON.parse(company?.review_criteria ?? '[]'),
       projects: this.db.all<{ slug: string; name: string; review_criteria: string }>(`SELECT slug,name,review_criteria FROM projects ORDER BY slug`)
-        .map(p => ({ slug: p.slug, name: p.name, criteria: JSON.parse(p.review_criteria) })) };
+        .map(p => ({ slug: p.slug, name: p.name, criteria: JSON.parse(p.review_criteria) })),
+      roles: this.db.all<Pick<Position, 'slug' | 'title' | 'review_criteria'>>(
+        'SELECT slug,title,review_criteria FROM positions WHERE deleted_at IS NULL ORDER BY slug')
+        .map(p => ({ slug: p.slug, title: p.title, criteria: JSON.parse(p.review_criteria) })),
+    };
   }
 
-  /** The criteria a new round of this ticket is judged against: company first, then the ticket's project. */
+  /** Prefer the role recorded for this assignee's work on the ticket. Seat order does not resolve multiple roles. */
+  private reviewRoleFor(t: Ticket): Position | undefined {
+    if (!t.assignee_id) return;
+    const session = this.db.get<{ position_id: number }>(`
+      SELECT position_id FROM sessions WHERE staff_id=? AND ticket_id=? AND position_id IS NOT NULL
+      ORDER BY id DESC LIMIT 1`, t.assignee_id, t.id);
+    if (session) return this.position(session.position_id);
+    const seats = this.seatsOf(t.assignee_id);
+    if (seats.length === 1) return seats[0];
+  }
+
+  /** Criteria for the next review round and the author preview. */
   private roundCriteriaFor(t: Ticket): RoundCriterion[] {
     const company = this.db.get<{ review_criteria: string }>('SELECT review_criteria FROM startup_guidance WHERE singleton=1');
     const project = t.project_id ? this.db.get<{ slug: string; review_criteria: string }>('SELECT slug,review_criteria FROM projects WHERE id=?', t.project_id) : undefined;
+    const role = this.reviewRoleFor(t);
     return snapshotCriteria(JSON.parse(company?.review_criteria ?? '[]'),
-      project && { slug: project.slug, criteria: JSON.parse(project.review_criteria) });
+      project && { slug: project.slug, criteria: JSON.parse(project.review_criteria) },
+      role && { slug: role.slug, criteria: JSON.parse(role.review_criteria) });
   }
 
   setStartupGuidance(by: number, settings: {
     company?: { name: string; text: string };
     projects?: { slug: string; text: string }[];
     roles?: { slug: string; text: string }[];
-    review_criteria?: { company?: ReviewCriterion[]; projects?: { slug: string; criteria: ReviewCriterion[] }[] };
+    review_criteria?: {
+      company?: ReviewCriterion[];
+      projects?: { slug: string; criteria: ReviewCriterion[] }[];
+      roles?: { slug: string; criteria: ReviewCriterion[] }[];
+    };
   }) {
     if (!this.canManage(this.staff(by))) fail('Only a manager can configure startup guidance');
     this.db.tx(() => {
@@ -2386,6 +2412,8 @@ export class Harness {
       const criteria = settings.review_criteria;
       for (const { slug, criteria: list } of criteria?.projects ?? [])
         this.db.run('UPDATE projects SET review_criteria=?,updated_at=? WHERE id=?', JSON.stringify(reviewCriteriaSchema.parse(list)), now(), this.project(slug).id);
+      for (const { slug, criteria: list } of criteria?.roles ?? [])
+        this.db.run('UPDATE positions SET review_criteria=? WHERE id=?', JSON.stringify(reviewCriteriaSchema.parse(list)), this.position(slug).id);
       if (criteria?.company) {
         if (!this.startupGuidance()) fail('Save the company startup guidance record (company name) before its review criteria.');
         this.db.run('UPDATE startup_guidance SET review_criteria=? WHERE singleton=1', JSON.stringify(reviewCriteriaSchema.parse(criteria.company)));
@@ -4652,7 +4680,7 @@ export class Harness {
       if (source) {
         // T-245: snapshot the criteria now, so later edits never change what this round is judged against.
         const criteria = this.roundCriteriaFor(t), checklist = criteriaChecklist(criteria);
-        const criteriaSection = checklist ? `## Additional review criteria\n\nThis company and project set these criteria. Check each one, and answer every one by id in review_submit's \`criteria\` as \`{id, met, note}\`. A PASS needs all of them met. An unmet criterion counts as a P2 finding, so give a note saying what must change.\n\n${checklist}` : '';
+        const criteriaSection = checklist ? `## Additional review criteria\n\nCheck each criterion below and answer by id in review_submit's \`criteria\` as \`{id, met, note}\`. A PASS needs all of them met. An unmet criterion counts as a P2 finding, so give a note saying what must change.\n\n${checklist}` : '';
         const ask = (this.startupGuidance() ? renderEntry('review', {
           'task.round': String(round), 'task.ticket': `T-${t.id}`, 'task.requester': me.handle,
           'task.sourceid': source.id, 'task.packet': source.json, 'task.criteria': criteriaSection,

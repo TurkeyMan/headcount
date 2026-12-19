@@ -1,5 +1,5 @@
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
-// T-245: company and project review criteria, through identity-bound tool dispatch, no model calls.
+// Layered review criteria through identity-bound tool dispatch, without model calls.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -224,6 +224,56 @@ try {
   call(boss, 'startup_guidance_set', { review_criteria: { company: [], projects: [{ slug: 'core', criteria: [] }] } });
   assert.equal(section(make('bare', 'core')), undefined);
   ok('closed tickets and tickets with no applicable criteria show no section');
+
+  h.definePosition({ slug: 'core', title: 'Core role', kind: 'worker' });
+  const tests = { id: 'tests', text: 'Check the project tests.' };
+  const roleTests = { id: 'tests', text: 'Exercise the role’s entry points.' };
+  assert.throws(() => call(coder, 'startup_guidance_set', {
+    review_criteria: { roles: [{ slug: 'coder', criteria: [roleTests] }] },
+  }), /manager/i);
+  call(boss, 'startup_guidance_set', { review_criteria: {
+    company: [minimal], projects: [{ slug: 'core', criteria: [tests] }],
+    roles: [{ slug: 'coder', criteria: [series] }, { slug: 'core', criteria: [roleTests] }],
+  } });
+  const solo = make('single assignee seat');
+  assert.deepEqual(h.getReview(solo).criteria.map(c => c.id), ['minimal-patch', 'role:coder:clean-series']);
+  assert.deepEqual(h.getReview(early).criteria.map(c => c.id), ['core:tests'], 'previous rounds keep their criteria');
+
+  h.hire({ handle: 'multi', kind: 'agent', position: 'coder', manager: 'boss' });
+  const multi = h.staff('multi').id;
+  h.seat(multi, 'core');
+  const layered = h.createTicket({ title: 'Role criteria', by: boss, assignee: 'multi', project: 'core' });
+  const preview = () => h.renderReviewCriteria(h.ticket(layered)).join('\n');
+  assert.doesNotMatch(preview(), /role:/, 'multiple seats alone are ambiguous');
+  const unrelated = h.queuePrompt(multi, 'Other work', { position: 'core', ticket_id: solo });
+  assert.doesNotMatch(preview(), /role:/, 'a role from a different ticket does not apply');
+  h.db.run("UPDATE sessions SET status='done' WHERE id=?", unrelated);
+  const firstRole = h.queuePrompt(multi, 'Start the ticket', { position: 'coder', ticket_id: layered });
+  assert.match(preview(), /role:coder:clean-series/);
+  h.db.run("UPDATE sessions SET status='done' WHERE id=?", firstRole);
+  const lastRole = h.queuePrompt(multi, 'Continue the ticket', { position: 'core', ticket_id: layered });
+  h.db.run("UPDATE sessions SET status='done' WHERE id=?", lastRole);
+  assert.match(preview(), /core:tests \(project core\)[\s\S]*role:core:tests \(role core\)/);
+  call(boss, 'review_request', { ticket: `T-${layered}`, packet: { commit: 'e'.repeat(40) } });
+  const layeredIds = ['minimal-patch', 'core:tests', 'role:core:tests'];
+  assert.deepEqual(h.getReview(layered).criteria.map(c => c.id), layeredIds);
+  assert.match(prompt(layered), /3\. \[ \] `role:core:tests` \(role core\)/);
+  ok('a sole seat or the newest recorded ticket role supplies criteria, with distinct project and role ids');
+
+  call(boss, 'position_clone', { source: 'core', slug: 'core-copy', title: 'Core copy' });
+  call(boss, 'startup_guidance_set', { review_criteria: { roles: [{ slug: 'core', criteria: [] }] } });
+  assert.deepEqual(h.reviewCriteria().roles.find(r => r.slug === 'core-copy')?.criteria, [roleTests]);
+  assert.doesNotMatch(preview(), /role:/, 'clearing the selected role does not fall back to another seat');
+  assert.deepEqual(h.getReview(layered).criteria.map(c => c.id), layeredIds);
+  const answers = layeredIds.map(id => ({ id, met: true }));
+  assert.throws(() => submit(layered, { criteria: answers.slice(0, 2) }), /unanswered: role:core:tests/);
+  assert.match(submit(layered, { criteria: answers }) as string, /PASS[\s\S]*3\/3 met/);
+
+  call(boss, 'ticket_update', { ticket: `T-${layered}`, status: 'in_progress', assignee: 'coder' });
+  assert.match(preview(), /role:coder:clean-series/, 'a former assignee’s session does not select the new assignee’s role');
+  call(boss, 'review_request', { ticket: `T-${layered}`, packet: { commit: 'f'.repeat(40) } });
+  assert.deepEqual(h.getReview(layered).criteria.map(c => c.id), ['minimal-patch', 'core:tests', 'role:coder:clean-series']);
+  ok('role cloning preserves criteria and later edits or reassignment only affect new rounds');
 } finally {
   h.db.raw.close(); rmSync(dir, { recursive: true, force: true });
 }

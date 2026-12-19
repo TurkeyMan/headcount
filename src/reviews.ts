@@ -17,7 +17,7 @@ export type PinnedHead = { pr: string; head: string };
 export const reviewFindingSchema = z.object({
   priority: z.enum(['P1', 'P2', 'P3']), location: line, change: z.string().trim().min(1).max(2000),
 }).strict();
-/** T-245: a company or project review criterion. The harness holds no opinion on them; the reviewer answers each by id. */
+/** A configurable review criterion. Reviewers answer each criterion by id. */
 export const reviewCriterionSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/, 'Criterion id: lowercase letters, digits and hyphens (max 40)'),
   text: z.string().trim().min(1).max(1000),
@@ -25,7 +25,7 @@ export const reviewCriterionSchema = z.object({
 export const reviewCriteriaSchema = z.array(reviewCriterionSchema).max(30)
   .refine(list => new Set(list.map(c => c.id)).size === list.length, 'Criterion ids must be unique within the list');
 export type ReviewCriterion = z.infer<typeof reviewCriterionSchema>;
-/** A round's snapshot: company criteria keep their id; a project's are qualified as `<project>:<id>`. */
+/** A round's snapshot: company ids are bare, project ids use `<project>:<id>`, and role ids use `role:<role>:<id>`. */
 export type RoundCriterion = ReviewCriterion & { scope: string };
 export const reviewCriterionAnswerSchema = z.object({
   // No length cap of its own: project slugs are unbounded, so a qualified `<project>:<id>` can be long. The round's
@@ -49,10 +49,13 @@ export type ReviewRound = {
   superseded_at: string | null; criteria_json?: string | null;
 };
 export const roundCriteria = (r: Pick<ReviewRound, 'criteria_json'>): RoundCriterion[] => r.criteria_json ? JSON.parse(r.criteria_json) : [];
-/** The round's criteria snapshot, in order: company first, then the ticket's project. */
-export function snapshotCriteria(company: ReviewCriterion[], project?: { slug: string; criteria: ReviewCriterion[] }): RoundCriterion[] {
-  return [...company.map(c => ({ id: c.id, text: c.text, scope: 'company' })),
-    ...(project?.criteria ?? []).map(c => ({ id: `${project!.slug}:${c.id}`, text: c.text, scope: `project ${project!.slug}` }))];
+type ScopedCriteria = { slug: string; criteria: ReviewCriterion[] };
+/** The round's criteria snapshot in company, project, role order. */
+export function snapshotCriteria(company: ReviewCriterion[], project?: ScopedCriteria, role?: ScopedCriteria): RoundCriterion[] {
+  const snapshot = company.map(c => ({ ...c, scope: 'company' }));
+  if (project) snapshot.push(...project.criteria.map(c => ({ ...c, id: `${project.slug}:${c.id}`, scope: `project ${project.slug}` })));
+  if (role) snapshot.push(...role.criteria.map(c => ({ ...c, id: `role:${role.slug}:${c.id}`, scope: `role ${role.slug}` })));
+  return snapshot;
 }
 /** Every snapshot criterion answered exactly once, and nothing else. Returns the problem, or undefined. */
 export function criteriaProblem(snapshot: RoundCriterion[], answers: ReviewVerdict['criteria']): string | undefined {
