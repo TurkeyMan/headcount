@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, randomBytes, randomUUID, sign, type KeyObject } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { clearForgeConnection, GITHUB_API, GITHUB_PAT, setVerifiedGithubToken, type RepositoryInput } from './forge-config.ts';
@@ -1003,10 +1003,11 @@ export class GithubForge implements ForgeService {
  * no company's start can retire another company's credentials.
  */
 export function openGithubForges(serveHome: string, startup: StartupConfig, env = process.env, log = console.error, authDb?: string) {
-  const path = env.HARNESS_FORGE_CONFIG ?? startup.value.forgeConfigPath;
+  const defaultPath = join(serveHome, 'forge.json');
+  const path = env.HARNESS_FORGE_CONFIG ?? startup.value.forgeConfigPath ?? (existsSync(defaultPath) ? defaultPath : undefined);
   const tokenPath = env.HARNESS_FORGE_TOKEN_STORE ?? startup.value.forgeTokenStorePath;
   const store = new GithubTokenStore(tokenPath === undefined
-    ? join(dirname(serveAuthPath(serveHome, authDb ?? env.HARNESS_AUTH_DB)), 'github-credentials')
+    ? join(authDb || env.HARNESS_AUTH_DB ? dirname(serveAuthPath(serveHome, authDb ?? env.HARNESS_AUTH_DB)) : serveHome, 'github-credentials')
     : typeof tokenPath === 'string' ? tokenPath : '');
   let config: unknown;
   if (path !== undefined) try {

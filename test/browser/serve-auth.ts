@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,13 +22,24 @@ function company(id: string) {
   return h;
 }
 const primary = company('primary'), secondary = company('secondary');
-const authDb = join(root, 'auth.db');
+const serveHome = join(root, 'server');
+mkdirSync(serveHome);
+const authDb = join(serveHome, 'auth.db');
 const credentials = await seedFixtureLogin(authDb, [{ company_id: primary.context.id, staff_id: primary.staff('operator').id }]);
 const companies = openWebCompanies(primary, 'operator', { version: 2, revision: 'browser-auth', companies: [primary, secondary]
   .map(h => ({ home: h.context.home, id: h.context.id, operator: 'operator' })) });
 let web!: ReturnType<typeof startWeb>;
 try {
-  await new Promise<void>(onListening => { web = startWeb(primary, { me: 'operator', companies, port: 0, authDb, publicOrigin: '', onListening }); });
+  let paused = false;
+  const serveControls = {
+    status: () => ({ running: 0, paused }),
+    settings: () => ({ rows: [] }),
+    pause: (next: boolean) => ({ paused: paused = next }),
+    restart: (dry_run: boolean) => ({ dry_run, interrupted: [], queued: [] }),
+  };
+  await new Promise<void>(onListening => {
+    web = startWeb(primary, { me: 'operator', companies, port: 0, serveHome, serveControls, publicOrigin: '', onListening });
+  });
   const browser = await chromium.launch({ executablePath: process.env.WEB_BOOT_CHROMIUM });
   try {
     const context = await browser.newContext();
@@ -56,6 +67,13 @@ try {
     assert.equal((await context.request.get(web.url + '/c/secondary/')).status(), 404);
     await page.getByRole('link', { name: '@operator' }).click();
     await page.getByRole('heading', { name: 'Serve users' }).waitFor();
+    await page.getByRole('button', { name: 'Pause Serve' }).click();
+    await page.getByRole('button', { name: 'Resume Serve' }).waitFor();
+    assert.equal(paused, true);
+    await page.getByRole('button', { name: 'Resume Serve' }).click();
+    await page.getByRole('button', { name: 'Pause Serve' }).waitFor();
+    assert.equal(paused, false);
+    assert.equal(await page.evaluate(async () => (await fetch('/api/serve/status')).status), 403, 'browser GET omits Origin');
     // Account creation keeps both credential tokens; the token and grant forms and their fields opt out of autofill popups.
     assert.equal(await page.getByLabel('Username', { exact: true }).getAttribute('autocomplete'), 'username');
     assert.equal(await page.getByLabel('Username', { exact: true }).getAttribute('data-lpignore'), null);
@@ -87,6 +105,7 @@ try {
     const token = await tokenField.inputValue();
     assert.match(token, /^hc_pat_[A-Za-z0-9_-]{43}$/);
     const headers = { authorization: 'Bearer ' + token };
+    assert.equal((await fetch(web.url + '/api/serve/status', { headers: { ...headers, origin: web.url } })).status, 403);
     assert.equal((await fetch(web.url + '/api/company/primary/state', { headers })).status, 200);
     assert.equal((await fetch(web.url + '/api/company/secondary/state', { headers })).status, 404);
     await page.goto(web.url + '/c/primary/#/team');
@@ -109,7 +128,8 @@ try {
     assert.deepEqual(await page.getByRole('combobox', { name: 'Company', exact: true }).locator('option').allInnerTexts(), ['Secondary fixture']);
     assert.equal((await context.request.get(web.url + '/api/company/primary/state')).status(), 404);
     const adminResponse = await page.evaluate(async () => {
-      const response = await fetch('/api/auth/admin');
+      const response = await fetch('/api/serve/admin', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: '{}' });
       return { status: response.status, error: (await response.json()).error };
     });
     assert.deepEqual(adminResponse, { status: 403, error: 'Serve administrator required' });

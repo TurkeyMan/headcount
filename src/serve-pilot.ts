@@ -17,14 +17,14 @@ const locatorSchema = z.strictObject({ dir: z.string(), home: z.string() });
  * checks or occupancy rule: an occupancy record the operator has not released, a running or claimed session in the company,
  * or custody that cannot be read or has moved.
  */
-export function pilotCustodyClear(primary: Harness, companies: WebCompanies, config: StartupConfig): { clear: boolean; reason?: string } {
+export function pilotCustodyClear(serveHome: string, companies: WebCompanies, config: StartupConfig): { clear: boolean; reason?: string } {
   const company = companies.get(companyId);
   if (!company || company.primary) return { clear: true };
   const setting = config.value.companyPilotPath;
   if (setting !== undefined && !(typeof setting === 'string' && existsSync(join(setting, 'disabled'))))
     return { clear: false, reason: 'the one-turn pilot is enabled (companyPilotPath without its disabled marker)' };
   let raw: string;
-  try { raw = readFileSync(join(primary.context.home, 'company-pilot-state'), 'utf8'); }
+  try { raw = readFileSync(join(serveHome, 'company-pilot-state'), 'utf8'); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { clear: true };
     return { clear: false, reason: `pilot custody unreadable: ${(error as Error).message}` };
@@ -46,14 +46,14 @@ export function pilotCustodyClear(primary: Harness, companies: WebCompanies, con
  * After a verified release, ordinary scheduling owns the company: the retained custody locator is kept beside it as a record
  * and no longer read, so a later unclean stop under ordinary scheduling is recovered by that company's Host, not the pilot.
  */
-export function retirePilotCustody(primary: Harness): void {
-  const locator = join(primary.context.home, 'company-pilot-state');
+export function retirePilotCustody(serveHome: string): void {
+  const locator = join(serveHome, 'company-pilot-state');
   if (existsSync(locator)) renameSync(locator, `${locator}.released`);
 }
 
 /** Keep custody discoverable after disable or a bad rebind, before the primary Host takes its first slot. */
-export function openServePilot(primary: Harness, config: StartupConfig, opts: Omit<PilotOptions, 'dir' | 'serveBinding'>) {
-  const locator = join(primary.context.home, 'company-pilot-state');
+export function openServePilot(serveHome: string, config: StartupConfig, opts: Omit<PilotOptions, 'dir' | 'serveBinding'>) {
+  const locator = join(serveHome, 'company-pilot-state');
   const setting = config.value.companyPilotPath;
   const log = opts.log ?? console.error;
   let retained: z.infer<typeof locatorSchema> | undefined, pilot: SecondaryPilot | undefined;

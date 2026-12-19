@@ -6,34 +6,31 @@ The normal Serve web app serves every company whose SQLite database holds a veri
 
 ## Startup
 
-`openWebCompanies(primary, operator, config)` in `src/web-companies.ts`:
+Set `HARNESS_SERVE_HOME` or pass `harness serve --serve-home <directory>`. The flag takes precedence. The directory owns
+`companies.json`, `auth.db`, `github-credentials`, `forge.json` and `serve.db`. Use the same home for
+`auth-bootstrap`. With the setting unset, Serve uses `HARNESS_HOME` or the default data directory. Existing
+`--companies` and `config.json` registry path settings still work.
 
-- **No `--companies`, no record in the Serve DB:** this is the legacy app, unchanged. There is no selector and no company routes, and `/api/company-registry` returns `[]`.
-- **No `--companies`, record present:** Headcount alone, bound through the same company path as every other company.
-- **`--companies file.json`:** Headcount first, then the secondaries:
+A Serve home can start with only a registry. Each entry names its company ID, absolute data directory and active
+local human operator. The order is used for navigation. The companies have equal scheduling and permissions.
 
-  ```json
-  { "version": 2, "revision": "r1", "companies": [
-    { "id": "<Serve runtime company id>", "home": "<Serve home>", "operator": "<Serve operator>" },
-    { "id": "openwatt", "home": "D:/companies/openwatt", "operator": "<local human handle>" } ] }
-  ```
+```json
+{ "version": 2, "revision": "r1", "companies": [
+  { "id": "openwatt", "home": "D:/Companies/openwatt", "operator": "manu" },
+  { "id": "headcount", "home": "D:/Companies/headcount", "operator": "manu" }
+] }
+```
 
-Every company passes the same checks before any secondary handle opens:
-
-- `CompanyRegistry` checks root overlap, aliases, duplicate IDs and canonical paths.
-- Database files must be distinct (by canonical path and device/inode).
-- The DB record must match: `checkCompany` (read-only preflight), or `readCompany` on Headcount's borrowed handle. The record ID and home must equal the registered entry.
-- The operator must be an active local human in that company's own DB.
-
-After a secondary opens, its file identity and record are read again through the owned handle. Any failure closes every
-owned handle and refuses startup. The owner row confers no permission: each company's operator is mapped explicitly.
+The registry checks canonical roots, overlap, duplicate identities and each database's registration record before it
+opens the company handles. The legacy single-company launch also works without a registry. A registered single company
+gets the selector. An unregistered company gets the unqualified web routes.
 
 ## Binding
 
-- **Server:** `/api/company/<id>/<rest>` runs the ordinary `/api/<rest>` route on that company's `Harness`, as its operator. Unprefixed `/api/*` remains Headcount (legacy). An unknown or empty ID returns 404 and never falls back.
+- **Server:** `/api/company/<id>/<rest>` runs the ordinary `/api/<rest>` route on that company's `Harness`, as the signed-in user’s granted local human. Unqualified company routes use the first mounted company for legacy clients. An unknown or empty ID returns 404 and never falls back.
 - **Page:** `/c/<id>/` serves the same `index.html`. At load the page derives one immutable API base, and every `api()`, `tool()`, inbox, attachment, command-result, log/screenshot and review-report URL uses that base. Switching company loads the other company's page.
   - Bare `/` resumes the last still-registered company (`localStorage`).
-  - Unqualified hash deep links (`/#/tickets/T-1`) stay Headcount links.
+  - Unqualified hash deep links open in the first mounted company, subject to the user’s grant.
   - `/c/<unknown>/` returns a 404 page.
 
 ## Writes across navigation
@@ -50,8 +47,8 @@ Each write is journalled in `localStorage` (`headcount.writes`) before it is sen
 
 ## Lifecycle
 
-- **Headcount:** its `Harness`, `Host` and DB handle are borrowed. The CLI owns and closes them, and web close leaves them open.
-- **Secondaries:** web close stops accepting connections, waits for every admitted company-qualified handler to settle, then closes the owned secondary handles. A listen error closes them too.
+- Web close stops accepting connections, waits for admitted handlers, then closes the registry's handles. The CLI
+  drains the company Hosts and closes their scheduling handles. Legacy launches can lend the web a single open handle.
 - **Client abort (T-203 case):** a handler whose client disconnects mid-request still counts as admitted. Close waits for it to settle before closing owned handles. Two tests: (a) a secondary handler admitted and paused after parsing, whose client then disconnects; the owned DB stays open and usable until the handler is released, then close completes and closes it; (b) the parser case, half a request body then a dropped socket.
 
 ## Companies with no runtime here
@@ -71,10 +68,11 @@ selected company, and its own Host carries the work out. Each such Host also run
 PR ready/draft transitions and worktree requests. The condition is the Serve's actual scheduler membership
 (`ServeCompanies.harnessOf`), not the registry entry.
 
-Serve-wide controls are for Serve administrators from any company: `host_restart`, `host_pause` and `host_hold_release`,
-the `land_*` tools, and GitHub App connection. A company's pause holds that company alone; the pause of the database Serve
-was started with still holds every company. Restart is offered only where that company's Host can restart Serve, which
-until Serve-level controls exist is the Serve database's own Host.
+The Account page gives Serve administrators process-wide status and settings, pause and graceful restart, and user and
+company-grant management. Each `/api/serve/*` request needs the browser's session cookie, the exact configured Origin
+and `is_server_admin`. Browser reads use same-origin JSON POSTs so the browser supplies Origin. Bearer tokens have no
+access to these routes. A company pause holds its own workers. The Serve pause drains current turns across all companies,
+holds new work and survives restart.
 
 Classes:
 - **read:** no writes.

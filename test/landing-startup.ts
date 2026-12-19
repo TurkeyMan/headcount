@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
+import { ServeState } from '../src/serve-state.ts';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -55,7 +57,20 @@ function dependencyFixture(target: string, version = '1.0.0', rejectPromotion = 
   npm(target, 'install', '--ignore-scripts', '--no-audit', '--no-fund');
 }
 
-type Mode = 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-recovery' | 'github-dependency' | 'github-deps-repair' | 'github-deps-hold' | 'github-deps-bootstrap' | 'github-deps-bootstrap-fail' | 'github-deps-bootstrap-fallback'
+// The old pinned preload recognizes the legacy journal and emits no Serve-home capability marker.
+const legacyPreflight = join(stable, 'legacy-preflight.ts');
+const sourcePreflight = readFileSync(join(stable, files[0]), 'utf8');
+writeFileSync(legacyPreflight, sourcePreflight.replace(
+  "const journal = recoverJournals(target, serveDir, legacyDir, process.env.HARNESS_FOLLOW_GITHUB === '1');",
+  `const follower = process.env.HARNESS_FOLLOW_GITHUB === '1';
+   const legacyDb = join(legacyDir, 'harness.db');
+   recoverLocalLanding(target, legacyDb, follower);
+   const journal = { bootDeployment: withJournal(legacyDb, false, db => recoverGithubDeployment(db, target, follower)) };`)
+  .replace('githubFollower: true, serveHome: serveDir, ...journal', 'githubFollower: true, ...journal'));
+const legacyPin = [legacyPreflight, join(stable, files[1])].map(file =>
+  createHash('sha256').update(readFileSync(file)).digest('hex')).join(',');
+
+type Mode = 'staged' | 'mixed' | 'committed' | 'foreign-merge' | 'github' | 'github-legacy' | 'github-recovery' | 'github-dependency' | 'github-deps-repair' | 'github-deps-hold' | 'github-deps-bootstrap' | 'github-deps-bootstrap-fail' | 'github-deps-bootstrap-fallback'
   | 'plain-deps';
 function createFixture(mode: Mode) {
   const target = join(root, mode, 'checkout'), home = join(root, mode, 'home');
@@ -256,21 +271,22 @@ try {
       await exited;
     }
   }
-  for (const mode of bootstrapOnly ? [] : ['github', 'github-recovery', 'github-dependency', 'github-deps-repair', 'github-deps-hold'] as const) {
+  for (const mode of bootstrapOnly ? [] : ['github', 'github-legacy', 'github-recovery', 'github-dependency', 'github-deps-repair', 'github-deps-hold'] as const) {
     const fixture = createFixture(mode);
     const port = await unusedPort();
     if (mode === 'github-recovery') {
-      const db = new DB(fixture.dbPath);
+      const db = new ServeState(fixture.home, fixture.dbPath);
       db.run(`INSERT INTO github_deployments (base_id,candidate_id,run_id,run_attempt,state,detail)
         VALUES (?,?,123,2,'publishing','Crash after ref update')`, fixture.base, fixture.candidate);
-      db.raw.close();
+      db.close();
       await stage(fixture, 'committed');
     }
     if (mode === 'github-dependency') writeFileSync(join(fixture.home, 'ci-approved'), 'green');
-    const args = ['--disable-warning=ExperimentalWarning', '--import', preload,
+    const legacy = mode === 'github-legacy';
+    const args = ['--disable-warning=ExperimentalWarning', '--import', legacy ? pathToFileURL(legacyPreflight).href : preload,
       fixture.cli, 'serve', '--as', 'boss', '--max', '0', '--port', String(port)];
     const p = spawn(process.execPath, args, { cwd: fixture.target, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: {
-      ...process.env, HARNESS_HOME: fixture.home, HARNESS_LAND_SOURCE: fixture.remote, HARNESS_LAND_PREFLIGHT_SHA256: pin,
+      ...process.env, HARNESS_HOME: fixture.home, HARNESS_LAND_SOURCE: fixture.remote, HARNESS_LAND_PREFLIGHT_SHA256: legacy ? legacyPin : pin,
       HARNESS_FOLLOW_GITHUB: '1', HARNESS_GITHUB_CI_WORKFLOW_BLOB: '1'.repeat(40), HARNESS_LAND_SYNC_GITHUB: undefined,
     } });
     const exited = once(p, 'close');
@@ -278,10 +294,14 @@ try {
     p.stdout.on('data', chunk => { output += chunk; });
     p.stderr.on('data', chunk => { output += chunk; });
     const rows = () => {
-      const db = new DB(fixture.dbPath);
-      try { return db.all<{ state: string; candidate_id: string; run_id: number; run_attempt: number }>(
-        'SELECT state,candidate_id,run_id,run_attempt FROM github_deployments'); }
-      finally { db.raw.close(); }
+      const file = legacy ? fixture.dbPath : join(fixture.home, 'serve.db');
+      if (!existsSync(file)) return [];
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        db.exec('PRAGMA busy_timeout=5000');
+        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='github_deployments'").get()) return [];
+        return db.prepare('SELECT state,candidate_id,run_id,run_attempt FROM github_deployments').all();
+      } finally { db.close(); }
     };
     const markerFile = join(fixture.home, 'host.alive');
     try {
@@ -348,7 +368,7 @@ try {
           ? 'repairs a deleted package before restarting' : 'holds the restart while repair fails, keeps Serve up, alerts once, and resumes after repair'}`);
         continue;
       }
-      if (mode === 'github') {
+      if (mode === 'github' || legacy) {
         for (let tries = 0; tries < 150 && !output.includes('Fixture CI still running'); tries++) await delay(100);
         assert.match(output, /held by CI \(pending\): Fixture CI still running/);
         assert.equal(git(fixture.target, 'rev-parse', 'HEAD'), fixture.base);
@@ -364,7 +384,7 @@ try {
       assert.deepEqual(rows().map(row => ({ ...row })), [{ state: 'succeeded', candidate_id: fixture.candidate, run_id: 123, run_attempt: 2 }],
         output + (existsSync(handoffLog) ? readFileSync(handoffLog, 'utf8') : ''));
       const { pid } = JSON.parse(readFileSync(markerFile, 'utf8')) as { pid: number };
-      if (mode === 'github') {
+      if (mode === 'github' || legacy) {
         assert.notEqual(pid, p.pid);
         assert.equal((await exited)[0], 0);
       } else assert.equal(pid, p.pid);
@@ -376,6 +396,9 @@ try {
       assert.equal(readFileSync(join(fixture.target, 'seed.log'), 'utf8'), 'keep untracked');
       await delay(1800);
       assert.equal(rows().length, 1, 'same GitHub tip must not deploy twice');
+      const inactive = new DatabaseSync(legacy ? join(fixture.home, 'serve.db') : fixture.dbPath, { readOnly: true });
+      try { assert.equal(inactive.prepare("SELECT 1 FROM sqlite_master WHERE name='github_deployments'").get(), undefined); }
+      finally { inactive.close(); }
       console.log(`PASS actual serve entry with GitHub deployment: ${mode}`);
     } finally {
       if (existsSync(markerFile)) {
@@ -442,9 +465,11 @@ try {
     const marker = join(f.home, 'host.alive'), log = join(f.home, 'logs', 'host-serve.out.log');
     const version = (dir: string) => JSON.parse(readFileSync(join(dir, 'node_modules', 'fixture-dep', 'package.json'), 'utf8')).version;
     const readJournal = () => {
-      const db = new DB(f.dbPath);
-      try { return db.all<{ state: string; base_id: string; candidate_id: string; detail: string }>('SELECT * FROM github_deployments'); }
-      finally { db.raw.close(); }
+      const db = new DatabaseSync(join(f.home, 'serve.db'), { readOnly: true });
+      try {
+        db.exec('PRAGMA busy_timeout=5000');
+        return db.prepare('SELECT * FROM github_deployments').all() as { state: string; base_id: string; candidate_id: string; detail: string }[];
+      } finally { db.close(); }
     };
     const cli = (args: string[] = [], overrides: NodeJS.ProcessEnv = {}, candidate = f.candidate) =>
       execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', bootstrap, configPath, candidate, ...args],
@@ -464,7 +489,7 @@ try {
       assert.equal(existsSync(marker), true, output);
       const oldMarker = JSON.parse(readFileSync(marker, 'utf8'));
       assert.equal(oldMarker.pid, old.pid, output);
-      assert.equal(oldMarker.restartable, true, JSON.stringify(oldMarker));
+      assert.equal(oldMarker.clean, false, JSON.stringify(oldMarker));
       assert.ok(!existsSync(join(f.target, 'src', 'dependency-deploy.ts')), 'the old Serve has no bootstrap implementation');
       assert.equal(version(f.target), '1.0.0');
       setConfig({ ...config, staging: f.target });
@@ -541,7 +566,7 @@ try {
         renameSync(backups[0], join(f.target, 'node_modules'));
         assert.equal(version(f.target), '1.0.0');
         assert.deepEqual(await dependencyProblems(f.target), []);
-        const db = new DB(f.dbPath);
+        const db = new ServeState(f.home);
         try { db.run("UPDATE github_deployments SET state='rolled_back' WHERE state='blocked'"); }
         finally { db.raw.close(); }
         recovered = spawn(process.execPath, serveArgs, { cwd: f.target, env, windowsHide: true, stdio: 'ignore' });
@@ -609,7 +634,12 @@ try {
       assert.equal(alivePid(), p.pid, output);
       // Partial damage before the restart: the gate in the running Serve reinstalls the package, then restarts.
       rmSync(entry);
-      writeFileSync(join(fixture.home, 'host.restart'), JSON.stringify({ pid: p.pid }));
+      const request = (pid: number) => {
+        // The running process can accept requests even when its on-disk dependencies cannot load the CLI.
+        const state = new ServeState(fixture.home);
+        try { assert.equal(state.requestRestart(pid, 'boss'), true); } finally { state.close(); }
+      };
+      request(p.pid!);
       assert.equal((await exited)[0], 0, output);
       const second = await replacedBy(p.pid!);
       assert.match(output, /fixture-dep is missing index\.js[\s\S]*reinstalling damaged fixture-dep[\s\S]*repaired and verified/, output);
@@ -617,7 +647,7 @@ try {
       assert.match(readFileSync(hostLog, 'utf8'), /Old PID exited\. Starting replacement serve\./);
       // Damage after the gate passed: the replacement dies at startup, the waiter repairs, verifies and starts it again.
       writeFileSync(damageFlag, entry);
-      writeFileSync(join(fixture.home, 'host.restart'), JSON.stringify({ pid: second }));
+      request(second);
       await replacedBy(second);
       assert.equal(existsSync(damageFlag), false, 'the hook ran');
       assert.match(readFileSync(hostLog, 'utf8'), /Replacement serve exited: 1[\s\S]*fixture-dep is missing index\.js[\s\S]*repaired and verified\. Starting the replacement again/);

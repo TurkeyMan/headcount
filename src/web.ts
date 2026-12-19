@@ -40,7 +40,7 @@ import { GITHUB_CALLBACK, type GithubForge } from './github-forge.ts';
 import { ForgeConnect, type ForgeBrowser, type ForgeService } from './forge-service.ts';
 import { FencedHarness, secondaryAllows, type WebCompanies, type WebCompany } from './web-companies.ts';
 import { isRunnable } from './providers.ts';
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 import { ServeAuth, ServeAuthError, serveAuthPath } from './serve-auth.ts';
 import { publicOrigin, WebAuth } from './web-auth.ts';
 
@@ -100,8 +100,14 @@ function ticketLabels(h: Harness, ids: number[]) {
   return Object.fromEntries(rows.map(t => [`T-${t.id}`, { short: shortLabel(t), title: t.title }]));
 }
 
-/** Serve-wide controls: restarting Serve, its hold, and landing into the Serve checkout. Serve administrators only. */
-const SERVE_ADMIN_TOOLS = /^\/api\/tool\/(?:host_restart|host_pause|host_hold_release|land_\w+)$/;
+const LOCAL_LANDING_TOOLS = /^\/api\/tool\/land_\w+$/;
+
+export type ServeControls = {
+  status: () => unknown;
+  settings: () => unknown;
+  pause: (paused: boolean, username: string) => unknown;
+  restart: (dryRun: boolean, username: string) => unknown;
+};
 
 /** Labels for refs a page met in text it was not sent labels for: `T-n` gives a ticket's short label and title, and
  *  `@handle` gives the person's kind and the latest session an agent has had (null when none), so a mention can open
@@ -128,7 +134,7 @@ const MEMORY_IMPORT_ROUTES = new Set(['POST /api/session-import/memories', 'POST
 
 export function startWeb(primaryHarness: Harness, opts: { me: string; port?: number; onListening?: () => void; portSource?: string; hostSettings?: HostObservationCallback;
   companies?: WebCompanies; prStatuses?: PrStatusCache; forgeService?: ForgeService; githubForge?: GithubForge; sessionImports?: SessionImports;
-  authDb?: string; publicOrigin?: string;
+  authDb?: string; serveHome?: string; serveControls?: ServeControls; publicOrigin?: string;
   /** The unfenced handle of a registered company this Serve schedules (its Host runs here); undefined for any other. */
   scheduled?: (companyId: string) => Harness | undefined;
   /** The GitHub forge of a registered company this Serve schedules, bound to its scheduling handle. */
@@ -492,15 +498,13 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     }],
     ['GET /api/staff/:handle/activity', /^\/api\/staff\/([\w-]+)\/activity$/, (m, _b, url) => activityPage(m[1], url.searchParams.get('before'))],
     ['GET /api/settings', /^\/api\/settings$/, () => settingsView({ home: h.context.home, host: hostSettings?.(), port: boundPort(),
-      portSource: opts.portSource ?? (opts.port === undefined ? 'startWeb default' : 'startWeb port argument'), me: h.staff(meId).handle })],
+      companyOnly: !!opts.serveControls, portSource: opts.portSource ?? (opts.port === undefined ? 'startWeb default' : 'startWeb port argument'), me: h.staff(meId).handle })],
     ['GET /api/model-options', /^\/api\/model-options$/, () => modelOptions(h)],
     ['GET /api/state', /^\/api\/state$/, () => ({
       can_import_session: !!availableImports && h.canManageAdditionalWorkdirs(meId),
       // Whether this Serve runs the company's agents, so runtime actions such as spawning a worker can succeed here.
       worker_controls: workerControls,
-      host: hostAlive(), can_restart: serverAdmin && h.canManage(h.staff(meId)), host_paused: h.hostHold() ?? null,
-      // Whether this company's Host can restart Serve; until Serve controls move to Serve level, only the Serve home's can.
-      host_restartable: !!hostState(h.context)?.restartable,
+      host: hostAlive(), can_pause: serverAdmin && h.canManage(h.staff(meId)), host_paused: h.hostHold() ?? null,
       running_turns: h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE status='running'`)!.n, waiting_on_host: h.db.get<{ n: number }>(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id JOIN staff s ON s.id=n.staff_id WHERE n.delivered_at IS NULL AND e.type<>? AND s.kind='agent' AND s.status='active') + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)!.n,
       me: h.staff(meId).handle, server_admin: serverAdmin, unread: h.inbox(meId).length, decisions: h.requests({ to: meId }),
       accounts: h.accounts().map(a => { const v = h.accountView(a); const held = h.accountPause(a); return { name: v.name, provider: v.provider, runnable: v.runnable, ok: v.usage?.ok ?? null, windows: v.usage?.windows ?? [], unavailable: v.usage?.unavailable ?? [], error: v.usage?.error ?? null, paused_until: held?.until ?? null, paused_reason: held?.reason ?? null }; }),
@@ -657,11 +661,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const mounted = opts.companies?.list ?? [];
   if (mounted.some(c => c.primary && (c.h !== primaryHarness || c.operator !== primaryHarness.staff(opts.me).handle)))
     throw new HarnessError('The primary company must be the Serve database and operator');
-  const primary = mounted.find(c => c.primary) ?? { id: primaryHarness.context.id, name: 'Headcount',
+  const primary = mounted.find(c => c.primary) ?? mounted[0] ?? { id: primaryHarness.context.id, name: 'Headcount',
     primary: true, h: primaryHarness, operator: opts.me };
   const registry = new Map(mounted.map(c => [c.id, c]));
   const browserOrigin = publicOrigin(opts.publicOrigin ?? process.env.HARNESS_PUBLIC_ORIGIN);
-  const store = new ServeAuth(serveAuthPath(primaryHarness.context.home, opts.authDb));
+  const store = new ServeAuth(serveAuthPath(opts.serveHome ?? primaryHarness.context.home, opts.authDb));
   const auth = new WebAuth(store, mounted.length ? mounted : [primary], browserOrigin);
 
   const send = (res: ServerResponse, code: number, body: unknown, type = 'application/json') => {
@@ -693,6 +697,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       if (url.origin !== origin) return send(res, 400, { ok: false, error: 'Invalid request origin' });
       const pathname = url.pathname;
       const isApi = pathname === '/api' || pathname.startsWith('/api/');
+      const serveApi = pathname === '/api/serve' || pathname.startsWith('/api/serve/');
       const login = pathname === '/api/auth/login' && req.method === 'POST';
       const hasAuthorization = req.headers.authorization !== undefined;
       const actor = isApi ? auth.apiPrincipal(req, true) : auth.principal(req, true);
@@ -715,12 +720,36 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         res.writeHead(303, { location: '/login' + next, 'cache-control': 'no-store' });
         return res.end();
       }
-      if (!pat && (req.headers.origin !== undefined || req.method === 'POST') && req.headers.origin !== origin)
+      if (!pat && (serveApi || req.headers.origin !== undefined || req.method === 'POST') &&
+          (req.headers.origin !== origin || req.headersDistinct.origin?.length !== 1))
         return send(res, 403, { ok: false, error: 'Cross-origin request refused' });
       if (req.method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? ''))
         return send(res, 415, { ok: false, error: 'JSON only' });
       if (!pat && !login && req.headers['x-headcount-user'] !== undefined && req.headers['x-headcount-user'] !== String(actor?.id))
         return send(res, 401, { ok: false, error: 'Browser account changed. Sign in again.' });
+      if (serveApi) {
+        if (hasAuthorization) return send(res, 403, { ok: false, error: 'Browser sign-in required' });
+        const admin = auth.requireAdmin(req);
+        const body = async () => JSON.parse(await readBody(req, 16_384)) as unknown;
+        if (pathname === '/api/serve/admin' || pathname.startsWith('/api/serve/admin/'))
+          return await auth.adminRoute(req, res, pathname, send, body);
+        const controls = opts.serveControls;
+        if (controls && (req.method === 'GET' || req.method === 'POST')) {
+          if (pathname === '/api/serve/status') return send(res, 200, controls.status());
+          if (pathname === '/api/serve/settings') return send(res, 200, controls.settings());
+          if (req.method === 'POST' && pathname === '/api/serve/pause') {
+            const { paused } = z.strictObject({ paused: z.boolean() }).parse(await body());
+            return send(res, 200, controls.pause(paused, auth.requireAdmin(req).username));
+          }
+          if (req.method === 'POST' && pathname === '/api/serve/restart') {
+            const { dry_run } = z.strictObject({ dry_run: z.boolean().default(true) }).parse(await body());
+            const current = auth.requireAdmin(req);
+            if (admin.session_id !== current.session_id) throw new ServeAuthError('Sign in required', 401);
+            return send(res, 200, controls.restart(dry_run, current.username));
+          }
+        }
+        return send(res, 404, { ok: false, error: 'Not found' });
+      }
       if (pathname.startsWith('/api/auth/')) {
         if (pat) {
           if (pathname === '/api/auth/me' && requestMethod === 'GET')
@@ -766,7 +795,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       if ((selected && (!company || !staff)) || (pathname.startsWith('/api/company/') && !scoped) || (pathname.startsWith('/c/') && !page))
         return send(res, 404, { ok: false, error: 'Unknown company' });
       const path = scoped ? '/api' + (scoped[2] ?? '') : pathname;
-      if (scoped && (path === '/api' || /^\/api\/(?:companies|company-registry|auth)(?:\/|$)/.test(path)))
+      if (scoped && (path === '/api' || /^\/api\/(?:companies|company-registry|auth|serve)(?:\/|$)/.test(path)))
         return send(res, 404, { ok: false, error: 'Not found' });
       if (req.method === 'GET' && pathname === '/account') {
         res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'");
@@ -836,6 +865,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         return send(res, 200, html, 'text/html');
       }
       if (!company || !staff) return send(res, 404, { ok: false, error: 'Unknown company' });
+      if (path === '/api/tool/host_restart' || path === '/api/tool/host_hold_release')
+        return send(res, 403, { ok: false, error: 'Use the Serve administration page' });
       if (req.method === 'GET' && path === '/api/events') return auth.stream(req, res, actor, company, staff.id);
       // A company this Serve runs uses its scheduling handle, so its runtime actions reach its own Host. Every such company
       // has the same capabilities; only a registry mount with no runtime here keeps the record fence.
@@ -878,8 +909,8 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
             return send(res, 403, { ok: false, error: 'Browser sign-in required' });
           if (path.startsWith('/api/forge/connect/') && (!forgeBrowser || !stillAuthorized()))
             return send(res, 403, { ok: false, error: 'Browser administrator sign-in on the GitHub callback origin required' });
-          // Serve-wide controls (restart, the hold, landing) belong to Serve administrators, whichever company they act from.
-          if ((SERVE_ADMIN_TOOLS.test(path) || path.startsWith('/api/forge/connect/')) && !current.is_server_admin)
+          if ((LOCAL_LANDING_TOOLS.test(path) || path === '/api/tool/host_pause' || path.startsWith('/api/forge/connect/')) &&
+              (pat || !current.is_server_admin))
             return send(res, 403, { ok: false, error: 'Serve administrator required' });
         }
         // A mount with no runtime here: only classified record operations; everything else stops here, before its handler.

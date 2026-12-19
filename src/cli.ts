@@ -1,7 +1,7 @@
 // Human entry point. Humans are staff: every harness tool is available here as
 //   harness <tool> key=value ...        (run `harness tools` to list them)
 // plus a few shortcuts and the `daemon` command that hosts agent sessions.
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -11,11 +11,15 @@ const flag = (name: string): string | undefined => {
   return i < 0 ? undefined : argv.splice(i, 2)[1];
 };
 const asFlag = flag('as');
+const hasServeHomeFlag = argv.includes('--serve-home');
+const serveHomeFlag = flag('serve-home');
+if (hasServeHomeFlag && (!serveHomeFlag || serveHomeFlag.startsWith('--')))
+  throw new Error('Use --serve-home <directory>.');
 const [cmd = 'help', ...rest] = argv;
 const landingSource = cmd === 'serve' ? process.env.HARNESS_LAND_SOURCE : undefined;
 const followsGithub = cmd === 'serve' && process.env.HARNESS_FOLLOW_GITHUB === '1';
 const landingBoot = Reflect.get(globalThis, Symbol.for('harness.landing.preflight.v1')) as {
-  target: string; head: string; githubFollower?: boolean; bootDeployment?: number;
+  target: string; head: string; githubFollower?: boolean; bootDeployment?: number; serveHome?: string; serveDbRecovered?: boolean;
 } | undefined;
 if (landingSource && landingBoot?.target !== realpathSync(resolve(import.meta.dirname, '..')))
   throw new Error('Configured landings require the operator-pinned pre-serve recovery preload.');
@@ -56,7 +60,32 @@ const { Harness, HarnessError, parseId } = await import('./harness.ts');
 const { TOOLS, callTool } = await import('./tools.ts');
 const { recordsFor } = await import('./records.ts');
 const { companyName, registerCompany } = await import('./company-registration.ts');
-const h = new Harness();
+const { DEFAULT_COMPANY } = await import('./company.ts');
+const webCommand = cmd === 'serve' || cmd === 'web' || cmd === 'auth-bootstrap';
+const layout = webCommand || cmd === 'restart' ? (await import('./serve-home.ts')).resolveServeHome(serveHomeFlag) : undefined;
+if (landingSource && layout?.explicit && (landingBoot?.serveHome !== layout.home || !landingBoot.serveDbRecovered))
+  throw new Error('An explicit Serve home requires the updated operator-pinned landing preflight.');
+if (cmd === 'restart' && layout?.explicit && process.env.HARNESS_HOME === undefined)
+  throw new HarnessError('Use Account settings to restart a registry-only Serve.');
+const registryFlag = webCommand ? flag('companies') : undefined;
+const startupConfig = layout && webCommand ? (await import('./startup-config.ts')).readStartupConfig(join(layout.home, 'config.json')) : undefined;
+const registryPath = startupConfig?.value.companyRegistryPath;
+const legacyPreflight = !!landingSource && !landingBoot!.serveDbRecovered;
+const peerRegistry = layout && webCommand && !legacyPreflight &&
+  (layout.hasRegistry || layout.explicit && (registryFlag || registryPath !== undefined));
+const registryCompanies = peerRegistry ? await (async () => {
+  if (!registryFlag && registryPath !== undefined && (typeof registryPath !== 'string' || !registryPath.trim()))
+    throw new HarnessError('companyRegistryPath must be a nonempty path');
+  const path = registryFlag ? resolve(registryFlag) : typeof registryPath === 'string'
+    ? resolve(layout.home, registryPath) : layout.registry;
+  const { openWebCompanies } = await import('./web-companies.ts');
+  const companies = openWebCompanies(undefined, '', JSON.parse(readFileSync(path, 'utf8')));
+  console.info('[web] company registry source: ' + path);
+  return companies;
+})() : undefined;
+if (layout?.explicit && webCommand && !registryCompanies && process.env.HARNESS_HOME === undefined)
+  throw new HarnessError('Provide a companies.json registry in the Serve home, or set HARNESS_HOME for single-company operation.');
+const h = registryCompanies?.list[0]?.h ?? new Harness();
 const { captureSession, compressRecord, compressedPath, recordPath } = recordsFor(h.context);
 const CONFIG = h.context.configPath;
 // D101 authorizes only this company. Copied config is not authority for another home.
@@ -139,7 +168,7 @@ const HELP = `harness — agent cooperation harness
   auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]... [--grant-all <handle>]
                                              create the first Serve admin (password from standard input); with several
                                              registered companies, name each grant or grant one handle everywhere
-  serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional extra company databases in the selector
+  serve [--port 4780] [--max N] [--serve-home directory] [--companies file.json]  host agents and web; optional extra company databases in the selector
   restart [--dry-run]                       gracefully restart the running host (manager only)
   pilot-request <pilot-directory>            submit the enrolled request to an enabled Serve
   daemon [--max N]                          host agent sessions only
@@ -173,15 +202,15 @@ async function main() {
       const { activeHuman } = await import('./web-auth.ts');
       const { openStartupWebCompanies } = await import('./web-companies.ts');
       const username = flag('username'), email = flag('email'), name = flag('name'), requested: string[] = [];
-      const authDb = flag('auth-db'), registry = flag('companies'), grantAll = flag('grant-all');
+      const authDb = flag('auth-db'), grantAll = flag('grant-all');
       while (argv.includes('--grant')) {
         const value = flag('grant');
         if (!value) throw new HarnessError('Use --grant <company>:<handle>.');
         requested.push(value);
       }
       if (!username || argv.length !== 1) throw new HarnessError('Usage: harness auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]... [--grant-all <handle>]');
-      const operator = h.staff(me()).handle;
-      const companies = openStartupWebCompanies(h, operator, registry);
+      const operator = registryCompanies?.list[0].operator ?? h.staff(me()).handle;
+      const companies = registryCompanies ?? openStartupWebCompanies(h, operator, registryFlag, startupConfig);
       try {
         // Every registered company is granted the same way. Without a registry, Serve serves just this database.
         const all = companies.list.length ? companies.list : [{ id: h.context.id, name: 'Headcount', primary: true, operator, h }];
@@ -203,7 +232,8 @@ async function main() {
         // A single company needs no grant flag: the operator is granted there, as a peer list of one.
         if (!grants.size && all.length === 1) grant(all[0], operator);
         if (!grants.size) throw new HarnessError('Name the companies this user may open: --grant <company>:<handle> or --grant-all <handle>.');
-        const auth = new ServeAuth(serveAuthPath(h.context.home, authDb));
+        mkdirSync(layout!.home, { recursive: true });
+        const auth = new ServeAuth(serveAuthPath(layout!.home, authDb));
         try {
           if (auth.hasUsers()) throw new HarnessError('The first Serve user already exists.');
           const password = await readBootstrapPassword();
@@ -214,24 +244,48 @@ async function main() {
       } finally { companies.close(); }
       break;
     }
-    case 'restart': call('host_restart', { dry_run: rest.includes('--dry-run') }); break;
+    case 'restart': {
+      const dryRun = rest.includes('--dry-run');
+      const path = join(layout!.home, 'serve.db');
+      if (!existsSync(path)) { call('host_restart', { dry_run: dryRun }); break; }
+      const { DatabaseSync } = await import('node:sqlite');
+      const db = new DatabaseSync(path, { readOnly: dryRun });
+      try {
+        const staff = h.staff(me());
+        if (!h.canManage(staff)) throw new HarnessError('Restart requires management rights.');
+        const host = db.prepare('SELECT pid,heartbeat FROM serve_runtime WHERE clean=0').get();
+        if (!host || Date.now() - Date.parse(String(host.heartbeat)) >= 15_000) {
+          call('host_restart', { dry_run: dryRun });
+          break;
+        }
+        const { restartPlan } = await import('./host-control.ts');
+        if (!dryRun && db.prepare('UPDATE serve_runtime SET restart_by=? WHERE pid=? AND clean=0').run(staff.handle, host.pid).changes !== 1)
+          throw new HarnessError('Serve changed while requesting restart.');
+        console.log(JSON.stringify({ dry_run: dryRun, host, ...restartPlan(h), requested: !dryRun }));
+      } finally { db.close(); }
+      break;
+    }
     case 'daemon': case 'serve': case 'web': {
       const { isProviderHome } = await import('./provider-entry.ts');
-      if (isProviderHome(h)) throw new HarnessError('Coordinated homes require a qualified entry; ordinary serve/daemon/web is unavailable');
+      if (!registryCompanies && isProviderHome(h)) throw new HarnessError('Coordinated homes require a qualified entry; ordinary serve/daemon/web is unavailable');
       // Worker guidance is rendered from the startup guidance record; without one every session would start with no standing guidance.
       // This is not T-218's ownership registration (the company table), which serve does not require.
-      if (cmd !== 'web' && !h.startupGuidance()) throw new HarnessError('Incomplete setup: this database has no startup guidance record, so sessions would start without guidance. Run `harness startup_guidance_set company=\'{"name":"<company>","text":""}\'` as a manager, or `harness init --company-name <name>` for a new database.');
-      const companyConfig = flag('companies');
+      if (!registryCompanies && cmd !== 'web' && !h.startupGuidance()) throw new HarnessError('Incomplete setup: this database has no startup guidance record, so sessions would start without guidance. Run `harness startup_guidance_set company=\'{"name":"<company>","text":""}\'` as a manager, or `harness init --company-name <name>` for a new database.');
+      const companyConfig = cmd === 'daemon' ? flag('companies') : registryFlag;
       const authDb = cmd === 'daemon' ? undefined : flag('auth-db');
       if (companyConfig && cmd === 'daemon') throw new HarnessError('Company databases need a web listener');
-      const startupConfig = cmd === 'daemon' ? undefined : (await import('./startup-config.ts')).readStartupConfig(CONFIG);
-      // T-219: Headcount (this database) plus any registered company databases, each verified against its own company record.
-      const companies = cmd === 'daemon' ? undefined : (await import('./web-companies.ts')).openStartupWebCompanies(
-        h, h.staff(me()).handle, companyConfig, startupConfig);
-      // One credential store and App configuration for Serve; each company Serve runs gets its own forge over them.
-      const githubForges = cmd === 'serve' ? (await import('./github-forge.ts')).openGithubForges(h.context.home, startupConfig!, process.env, console.error, authDb) : undefined;
-      const githubForge = githubForges?.open(h);
+      const who = registryCompanies?.list[0].operator ?? h.staff(me()).handle;
+      const companies = cmd === 'daemon' ? undefined : registryCompanies ??
+        (await import('./web-companies.ts')).openStartupWebCompanies(h, who, companyConfig ??
+          (legacyPreflight && registryPath === undefined && layout?.hasRegistry ? layout.registry : undefined), startupConfig);
+      const serveHome = layout?.home ?? h.context.home;
+      const { ServeState, ensureDeploymentJournal } = await import('./serve-state.ts');
+      if (legacyPreflight) ensureDeploymentJournal(h.db.raw);
+      const serveState = cmd === 'serve' ? new ServeState(serveHome, layout!.legacyDb, legacyPreflight) : undefined;
+      const githubForges = cmd === 'serve' ? (await import('./github-forge.ts')).openGithubForges(serveHome, startupConfig!, process.env, console.error, authDb) : undefined;
+      const githubForge = registryCompanies ? undefined : githubForges?.open(h);
       const companyForges = new Map<string, import('./github-forge.ts').GithubForge>();
+      const journal = legacyPreflight ? h.db : serveState;
       let prStatuses: import('./pr-status.ts').PrStatusCache | undefined;
       let host: import('./host.ts').Host | undefined;
       let companyHosts: import('./serve-companies.ts').ServeCompanies | undefined;
@@ -241,10 +295,13 @@ async function main() {
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
       let preparingLandingRestart = false;
+      let checkingRestart = false;
+      let serveTick: ReturnType<typeof setInterval> | undefined;
       // A restart's replacement is started by its waiter once this process has exited (replaceServe).
       const shutdown = async () => {
         if (stopping || preparingLandingRestart) return;
         stopping = true;
+        clearInterval(serveTick);
         try {
           const pilotStopped = pilot?.stop();
           const closed = web?.close().finally(() => prStatuses?.dispose());
@@ -254,14 +311,13 @@ async function main() {
           const lifecycle = Promise.all([prLifecycle, ...companyLifecycles].map(l => l?.stop()));
           // Every company drains together; the Serve company's clean marker waits for all of them.
           const companiesStopped = companyHosts?.stop(500, 20_000);
-          await host?.stop(500, 20_000, [closed, lifecycle, pilotStopped, companiesStopped].filter(p => p !== undefined));
-          await pilotStopped;
-          await lifecycle;
-          await closed;
-          await companiesStopped;
+          const drained = Promise.all([closed, lifecycle, pilotStopped, companiesStopped]);
+          await host?.stop(500, 20_000, [drained]);
+          await drained;
           companyHosts?.close();
-          if (!host) h.db.get('PRAGMA wal_checkpoint(TRUNCATE)');
-          h.db.raw.close();
+          if (!registryCompanies) h.db.raw.close();
+          serveState?.heartbeat(process.pid, true);
+          serveState?.close();
           process.exit(0);
         } catch (e) { console.error('[host] shutdown failed:', e); process.exit(1); }
       };
@@ -273,14 +329,19 @@ async function main() {
         process.on('SIGTERM', () => { void shutdown(); });
       };
       // T-215: the replacement loads node_modules from disk; verify it before the old Serve stops.
+      const { HOST_DEFAULTS, observeHostEnvironment } = await import('./settings.ts');
+      const maxFlag = flag('max');
+      const maxConcurrent = maxFlag === undefined ? HOST_DEFAULTS.maxConcurrent : Number(maxFlag);
       const { ServeDependencyGate } = await import('./serve-dependencies.ts');
       const checkoutDir = realpathSync(resolve(import.meta.dirname, '..'));
       const dependencyGate = new ServeDependencyGate(checkoutDir, { log: console.error });
       let dependencyHold: string | undefined;
       const alertManagers = (type: string, summary: string, urgent: boolean) => {
         try {
-          const notify = h.staffList().filter(s => s.status !== 'retired' && h.canManage(s)).map(s => s.id);
-          h.emit({ type, entity: ['host', process.pid], summary, notify, urgent });
+          for (const { h: company } of registryCompanies?.list ?? [{ h }]) {
+            const notify = company.staffList().filter(s => s.status !== 'retired' && company.canManage(s)).map(s => s.id);
+            company.emit({ type, entity: ['host', process.pid], summary, notify, urgent });
+          }
         } catch (error) { console.error('[deps] Could not record the dependency alert:', error); }
       };
       const checkRestartDependencies = async () => {
@@ -291,7 +352,7 @@ async function main() {
           console.error(`[deps] ${summary}`);
           // One alert per hold: later polls report "still broken" until the check passes again.
           if (!dependencyHold) alertManagers('host.restart_held', `${summary} Repair node_modules in the live checkout ` +
-            '(npm install --no-audit --no-fund, not npm ci while Serve runs), then request host_restart.', true);
+            '(npm install --no-audit --no-fund, not npm ci while Serve runs), then request a restart in Serve administration.', true);
           dependencyHold = summary;
           throw error;
         }
@@ -302,13 +363,14 @@ async function main() {
       // replacement once this process has exited and repairs once if it dies at startup.
       const { prepareServeRestart, restartServe } = await import('./landing-restart.ts');
       const replaceServe = async (invocation?: Parameters<typeof prepareServeRestart>[1], log?: string) => {
-        if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
+        if (stopping || preparingLandingRestart || checkingRestart) throw new Error('Serve is already stopping or checking a restart.');
         // Before any waiter or shutdown: on failure the current Serve keeps running and the caller retries later.
-        await checkRestartDependencies();
+        checkingRestart = true;
+        try { await checkRestartDependencies(); } finally { checkingRestart = false; }
         if (stopping || preparingLandingRestart) throw new Error('Serve is already stopping.');
         preparingLandingRestart = true;
         try {
-          await restartServe(() => prepareServeRestart(h.context.home, invocation, checkoutDir, log), async () => {
+          await restartServe(() => prepareServeRestart(serveHome, invocation, checkoutDir, log), async () => {
             preparingLandingRestart = false;
             await shutdown();
           });
@@ -333,7 +395,8 @@ async function main() {
           };
         }
         replaceConfiguredServe = () => replaceServe();
-        landings = new Landings(h, {
+        landings = new Landings(registryCompanies ? undefined : h, {
+          journal,
           source, target: landingBoot!.target, expectedBootHead: landingBoot!.head, log: console.error,
           syncDestination: process.env.HARNESS_LAND_SYNC_GITHUB === '1' ? githubSyncDestination(source) : undefined,
           githubFollower,
@@ -348,7 +411,7 @@ async function main() {
         const { ForgeScheduler } = await import('./forge-host.ts');
         const { forgeServiceTransport } = await import('./forge-service.ts');
         const worktreeRepos = process.env.HARNESS_WORKTREE_REPOS;
-        const protectedRoots = cmd === 'serve' && worktreeRepos !== undefined ? [checkoutDir, realpathSync(h.context.home),
+        const protectedRoots = cmd === 'serve' && worktreeRepos !== undefined ? [checkoutDir, realpathSync(serveHome), realpathSync(h.context.home),
           ...(companies?.list.map(c => realpathSync(c.h.context.home)) ?? [])] : [];
         const { ManagedWorktrees } = await import('./managed-worktrees.ts');
         // The same company duties for every company this Serve runs, each bound to that company's own handle: PR ready and
@@ -379,18 +442,14 @@ async function main() {
           }
           return { lifecycle, worktreeQueue, forge, managedWorktrees };
         };
-        const duties = companyDuties(h, githubForge);
-        prLifecycle = duties.lifecycle;
-        const { worktreeQueue, forge, managedWorktrees: primaryWorktrees } = duties;
-        const maxFlag = flag('max');
         // Serve schedules every registered company on one cap. An enabled one-turn pilot, or one still in custody, keeps its company off it.
         let scheduled = cmd === 'serve' ? companies?.list.filter(c => !c.primary) ?? [] : [];
         let pilotSuperseded = false;
         if (scheduled.length) {
           const { pilotCustodyClear, retirePilotCustody } = await import('./serve-pilot.ts');
-          const custody = pilotCustodyClear(h, companies!, startupConfig!);
+          const custody = pilotCustodyClear(serveHome, companies!, startupConfig!);
           if (custody.clear && scheduled.some(c => c.id === 'beautifulcode')) {
-            try { retirePilotCustody(h); }
+            try { retirePilotCustody(serveHome); }
             catch (error) { Object.assign(custody, { clear: false, reason: `pilot custody could not be retired: ${(error as Error).message}` }); }
           }
           if (custody.clear) pilotSuperseded = scheduled.some(c => c.id === 'beautifulcode');
@@ -399,24 +458,34 @@ async function main() {
             scheduled = scheduled.filter(c => c.id !== 'beautifulcode');
           }
         }
-        const { HOST_DEFAULTS } = await import('./settings.ts');
-        const group = scheduled.length ? new (await import('./serve-companies.ts')).ServeCompanies({
-          maxConcurrent: maxFlag === undefined ? HOST_DEFAULTS.maxConcurrent : Number(maxFlag),
-          extraLoad: () => pilot?.load() ?? 0, stopping: () => stopping || preparingLandingRestart }) : undefined;
-        const primaryOptions = (shared: import('./host.ts').HostOptions = {}): import('./host.ts').HostOptions => ({ ...shared,
-          ...(maxFlag === undefined ? {} : { maxConcurrent: Number(maxFlag) }), onRestart: () => {
-          if (replaceConfiguredServe) void replaceConfiguredServe().catch(error => console.error('[host] restart handoff failed:', error));
-          // Plain restart: same invocation and child environment, replacement output to host.log as before.
-          else void replaceServe({ execPath: process.execPath, execArgv: process.execArgv, argv: process.argv.slice(1),
-            cwd: process.cwd(), env: h.context.childEnv(process.env) }, join(h.context.home, 'host.log'))
-            .catch(error => console.error('[host] restart handoff failed:', error));
-        },
-          restartAllowed: () => !preparingLandingRestart, worktreeQueue, managedWorktrees: primaryWorktrees, forge, otherLoad: shared.otherLoad ?? (() => pilot?.load() ?? 0),
-          landingTick: () => { if (!stopping) void landings?.tick(); if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
-        host = group ? group.primary(h, shared => new Host(h, primaryOptions(shared))) : new Host(h, primaryOptions());
+        const group = scheduled.length || registryCompanies ? new (await import('./serve-companies.ts')).ServeCompanies({
+          maxConcurrent,
+          extraLoad: () => pilot?.load() ?? 0, stopping: () => stopping || preparingLandingRestart,
+          serveHold: () => stopping || preparingLandingRestart || !!serveState?.hold() }) : undefined;
+        if (!registryCompanies) {
+          const { lifecycle, worktreeQueue, forge, managedWorktrees } = companyDuties(h, githubForge);
+          prLifecycle = lifecycle;
+          const build = (shared: import('./host.ts').HostOptions = {}) => new Host(h, { ...shared,
+            ...(maxFlag === undefined ? {} : { maxConcurrent }),
+            onRestart: cmd === 'daemon' ? () => {
+              void replaceServe({ execPath: process.execPath, execArgv: process.execArgv, argv: process.argv.slice(1),
+                cwd: process.cwd(), env: h.context.childEnv(process.env) }, join(h.context.home, 'host.log'))
+                .catch(error => console.error('[host] restart handoff failed:', error));
+            } : undefined,
+            // The old preload and operator launcher still hand off through the old file until the operator upgrades them.
+            ...(legacyPreflight ? { onRestart: () => void replaceConfiguredServe!().catch(error => console.error('[host] restart handoff failed:', error)) } : {}),
+            serveHold: shared.serveHold ?? (() => stopping || preparingLandingRestart || !!serveState?.hold()),
+            serveCompany: cmd === 'serve' ? 'Serve' : undefined,
+            restartAllowed: () => !preparingLandingRestart, worktreeQueue, managedWorktrees, forge,
+            otherLoad: shared.otherLoad ?? (() => pilot?.load() ?? 0),
+            landingTick: () => { if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
+          host = group ? group.primary(h, build) : build();
+        }
         for (const company of scheduled) {
           try {
             group!.company(company, (ch, shared) => {
+              if (isProviderHome(ch)) throw new HarnessError('Coordinated homes require a qualified entry');
+              if (!ch.startupGuidance()) throw new HarnessError('Company has no startup guidance record');
               const companyForge = githubForges?.open(ch);
               const d = companyDuties(ch, companyForge);
               const companyHost = new Host(ch, { ...shared, worktreeQueue: d.worktreeQueue, forge: d.forge, managedWorktrees: d.managedWorktrees,
@@ -432,17 +501,17 @@ async function main() {
         if (cmd === 'serve') {
           const { openServePilot } = await import('./serve-pilot.ts');
           if (pilotSuperseded) console.error('[pilot] beautifulcode is scheduled normally; the one-turn pilot is not activated');
-          else pilot = openServePilot(h, startupConfig!, {
+          else pilot = openServePilot(serveHome, startupConfig!, {
             companies: companies!, primaryLoad: () => group ? group.hosts.reduce((n, x) => n + x.busy, 0) : host!.busy,
-            maxConcurrent: host.settings().values.maxConcurrent,
-            primaryHold: () => stopping || preparingLandingRestart || !!h.hostHold(),
+            maxConcurrent,
+            primaryHold: () => stopping || preparingLandingRestart || !!serveState?.hold(),
           });
         }
         // T-307: before the first tick, which may already start gh; an unhandled SIGTERM there killed the host with no drain.
         handleSignals();
-        host.start();
+        host?.start();
         group?.start();
-        console.log(`[host] running; data in ${h.context.home}. Ctrl+C to stop.`);
+        console.log(`[host] running; Serve home ${serveHome}. Ctrl+C to stop.`);
       }
       handleSignals();
       // T-307: once signals are handled, a shutdown may win while startup awaits; allocate nothing after that.
@@ -451,22 +520,66 @@ async function main() {
         const { openStartupPrStatuses } = await import('./pr-status-startup.ts');
         if (stopping) return await new Promise<never>(() => {});
         const portFlag = flag('port');
-        const port = Number(portFlag ?? process.env.PORT ?? 4780), who = h.staff(me()).handle;
-        prStatuses = openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
+        const port = Number(portFlag ?? process.env.PORT ?? 4780);
+        if (!registryCompanies) prStatuses = openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
         const scheduledCompanies = companyHosts;
-        try { web = startWeb(h, { me: who, port, companies, prStatuses, githubForge, authDb,
+        const { restartPlan } = await import('./host-control.ts');
+        const hosts = () => companyHosts?.hosts ?? (host ? [host] : []);
+        const cycle = () => {
+          if (!serveState || stopping || preparingLandingRestart) return;
+          serveState.heartbeat(process.pid);
+          const hold = serveState.hold();
+          if (hold && !hold.confirmed_at && !hosts().some(member => member.inFlight)) serveState.confirmHold();
+          if (checkingRestart) return;
+          if (serveState.takeRestart(process.pid)) {
+            const restart = replaceConfiguredServe ?? (() => replaceServe(undefined, join(serveHome, 'host.log')));
+            void restart().catch(error => console.error('[host] restart handoff failed:', error));
+          } else void landings?.tick();
+        };
+        const tick = () => {
+          try { cycle(); } catch (error) { console.error('[serve] state update failed:', error); }
+        };
+        const portSource = portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default';
+        try { web = startWeb(h, { me: who, port, companies, prStatuses, githubForge, authDb, serveHome,
+          serveControls: serveState && {
+            status: () => ({ running: hosts().reduce((count, member) => count + member.busy, 0),
+              paused: serveState.hold(),
+              github_follower: !!journal?.get('SELECT 1 FROM github_follower WHERE singleton=1'),
+              restart_requested: checkingRestart || preparingLandingRestart || !!serveState.runtime()?.restart_by }),
+            settings: () => ({ rows: [
+              { key: 'Serve home', observed: serveHome },
+              { key: 'Loopback port', observed: Number(new URL(web!.url).port) },
+              { key: 'Concurrent turns', observed: maxConcurrent },
+              ...Object.entries(observeHostEnvironment()).filter(([key]) => /^HARNESS_(LAND_|FOLLOW_|GITHUB_|PR_LIFECYCLE)/.test(key))
+                .map(([key, observed]) => ({ key, observed })),
+            ] }),
+            pause: (paused, username) => ({ paused: serveState.pause(paused, username) }),
+            restart: (dryRun, username) => {
+              const plans = (companies?.list.length ? companies.list : [{ id: h.context.id, h }]).map(company => ({
+                id: company.id, plan: restartPlan(company.h),
+              }));
+              if (!dryRun && !serveState.requestRestart(process.pid, username)) throw new HarnessError('Serve is stopping.');
+              return { dry_run: dryRun, requested: !dryRun,
+                interrupted: plans.flatMap(({ id, plan }) => plan.interrupted.map(session => ({ ...session, company_id: id }))),
+                queued: plans.flatMap(({ id, plan }) => plan.queued.map(session => ({ ...session, company_id: id }))) };
+            },
+          },
           scheduled: scheduledCompanies ? id => scheduledCompanies.harnessOf(id) : undefined,
           githubForgeOf: id => companyForges.get(id), onListening: () => {
-          if (!stopping) { landings?.markServeReady(); pilot?.start(); }
+          if (!stopping) {
+            landings?.markServeReady(); pilot?.start();
+            if (serveState) { tick(); serveTick = setInterval(tick, 1500); }
+          }
         },
-          portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',
+          portSource,
           hostSettings: host ? () => {
             const snapshot = host!.settings();
             if (snapshot.sources.maxConcurrent === 'HostOptions.maxConcurrent constructor argument') snapshot.sources.maxConcurrent = 'CLI --max → HostOptions.maxConcurrent';
             return snapshot;
           } : undefined }); }
         catch (error) { prStatuses?.dispose(); companies?.close(); throw error; }
-        console.log(`[web] ${web.url} (login required, loopback only; configured operator @${who})`);
+        const operator = registryCompanies ? '' : `, configured operator @${who}`;
+        console.log(`[web] ${web.url} (login required, loopback only${operator})`);
       }
       await new Promise(() => {});
       break;

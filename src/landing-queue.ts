@@ -1,3 +1,4 @@
+import { legacyFollower, serveFollower } from './serve-state.ts';
 import { now } from './db.ts';
 import { HarnessError, type Harness, type Item } from './harness.ts';
 import type { ReviewRound, ReviewVerdict } from './reviews.ts';
@@ -149,7 +150,8 @@ export function requestLanding(h: Harness, by: number, a: Request & { rebase_ass
   requireManager(h, by);
   validateObjects(a);
   return h.db.tx(() => {
-    if (h.db.get('SELECT 1 FROM github_follower WHERE singleton=1'))
+    if (process.env.HARNESS_FOLLOW_GITHUB === '1' || (serveFollower(process.env.HARNESS_SERVE_HOME ?? h.context.home) ??
+        legacyFollower(h.db.raw)))
       throw new HarnessError('GitHub master is the integration source. Merge the reviewed PR on GitHub.');
     const review = assignedReview(h, a.review_item);
     const { event, verdict } = a.rebase_assertion === undefined

@@ -82,12 +82,6 @@ export class WebAuth {
   async accountRoute(req: IncomingMessage, res: ServerResponse, path: string, origin: string, actor: Principal | null,
     send: Reply, body: () => Promise<unknown>) {
     const method = req.method;
-    const admin = () => {
-      const current = this.principal(req);
-      if (!current) throw new ServeAuthError('Sign in required', 401);
-      if (!current.is_server_admin) throw new ServeAuthError('Serve administrator required', 403);
-      return current;
-    };
     if (path === '/api/auth/login' && method === 'POST') {
       const input = loginInput.parse(await body());
       const token = await this.store.signIn(input, req.headers['user-agent'] ?? '');
@@ -135,50 +129,61 @@ export class WebAuth {
       this.sweepStreams();
       return send(res, 200, { revoked });
     }
-    if (path.startsWith('/api/auth/admin')) {
+    return send(res, 404, { ok: false, error: 'Not found' });
+  }
+
+  requireAdmin(req: IncomingMessage) {
+    const current = this.principal(req);
+    if (!current) throw new ServeAuthError('Sign in required', 401);
+    if (!current.is_server_admin) throw new ServeAuthError('Serve administrator required', 403);
+    return current;
+  }
+
+  async adminRoute(req: IncomingMessage, res: ServerResponse, path: string, send: Reply, body: () => Promise<unknown>) {
+    const method = req.method;
+    const admin = () => this.requireAdmin(req);
+    admin();
+    if (path === '/api/serve/admin' && (method === 'GET' || method === 'POST')) return send(res, 200, {
+      users: this.store.users(), grants: this.store.grants(), companies: this.companies.map(({ id, name }) => ({ id, name })),
+    });
+    if (path === '/api/serve/admin/users' && method === 'POST') {
+      const input = userRegistration.parse(await body());
+      const id = await this.store.createUser(input, undefined, admin);
+      return send(res, 201, { id });
+    }
+    if (path === '/api/serve/admin/users/disabled' && method === 'POST') {
+      const input = disableInput.parse(await body());
+      const current = admin();
+      this.store.setDisabled(input.user_id, input.disabled, current.id);
+      this.sweepStreams();
+      return send(res, 200, { ok: true });
+    }
+    if (/^\/api\/serve\/admin\/users\/[1-9]\d*\/tokens$/.test(path) && (method === 'GET' || method === 'POST')) {
+      const id = userId.parse(Number(path.split('/').at(-2)));
+      return send(res, 200, { tokens: this.store.pats(id) });
+    }
+    if (path === '/api/serve/admin/tokens/revoke' && method === 'POST') {
+      const { user_id, token_id } = adminPatRevocation.parse(await body());
+      const current = admin();
+      const revoked = this.store.revokePats(current.id, user_id, token_id);
+      this.sweepStreams();
+      return send(res, 200, { revoked });
+    }
+    if (path === '/api/serve/admin/grants' && method === 'POST') {
+      const input = grantInput.parse(await body());
       admin();
-      if (path === '/api/auth/admin' && method === 'GET') return send(res, 200, {
-        users: this.store.users(), grants: this.store.grants(), companies: this.companies.map(({ id, name }) => ({ id, name })),
-      });
-      if (path === '/api/auth/admin/users' && method === 'POST') {
-        const input = userRegistration.parse(await body());
-        const id = await this.store.createUser(input, undefined, admin);
-        return send(res, 201, { id });
-      }
-      if (path === '/api/auth/admin/users/disabled' && method === 'POST') {
-        const input = disableInput.parse(await body());
-        const current = admin();
-        this.store.setDisabled(input.user_id, input.disabled, current.id);
-        this.sweepStreams();
-        return send(res, 200, { ok: true });
-      }
-      if (/^\/api\/auth\/admin\/users\/[1-9]\d*\/tokens$/.test(path) && method === 'GET') {
-        const id = userId.parse(Number(path.split('/').at(-2)));
-        return send(res, 200, { tokens: this.store.pats(id) });
-      }
-      if (path === '/api/auth/admin/tokens/revoke' && method === 'POST') {
-        const { user_id, token_id } = adminPatRevocation.parse(await body());
-        const current = admin();
-        const revoked = this.store.revokePats(current.id, user_id, token_id);
-        this.sweepStreams();
-        return send(res, 200, { revoked });
-      }
-      if (path === '/api/auth/admin/grants' && method === 'POST') {
-        const input = grantInput.parse(await body());
-        admin();
-        const company = this.companies.find(c => c.id === input.company_id), staff = company && activeHuman(company, input.staff_handle);
-        if (!staff) throw new ServeAuthError('Choose an active human staff member in a mounted company.');
-        this.store.setGrant(input.user_id, input.company_id, staff.id);
-        this.sweepStreams();
-        return send(res, 200, { ok: true });
-      }
-      if (path === '/api/auth/admin/grants/revoke' && method === 'POST') {
-        const input = removeGrantInput.parse(await body());
-        admin();
-        this.store.setGrant(input.user_id, input.company_id, null);
-        this.sweepStreams();
-        return send(res, 200, { ok: true });
-      }
+      const company = this.companies.find(c => c.id === input.company_id), staff = company && activeHuman(company, input.staff_handle);
+      if (!staff) throw new ServeAuthError('Choose an active human staff member in a mounted company.');
+      this.store.setGrant(input.user_id, input.company_id, staff.id);
+      this.sweepStreams();
+      return send(res, 200, { ok: true });
+    }
+    if (path === '/api/serve/admin/grants/revoke' && method === 'POST') {
+      const input = removeGrantInput.parse(await body());
+      admin();
+      this.store.setGrant(input.user_id, input.company_id, null);
+      this.sweepStreams();
+      return send(res, 200, { ok: true });
     }
     return send(res, 404, { ok: false, error: 'Not found' });
   }

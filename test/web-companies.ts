@@ -318,7 +318,7 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   // A company this Serve runs has every company capability: each of these reaches its own handler in BeautifulCode (which
   // may still refuse the arguments), never the fence. OpenWatt, with no runtime here, keeps refusing them all.
   const companyWide: [string, unknown][] = [
-    ['tool/host_restart', { dry_run: true }], ['tool/review_request', { ticket: 'T-1' }], ['tool/review_rebase', { ticket: 'T-1' }],
+    ['tool/review_request', { ticket: 'T-1' }], ['tool/review_rebase', { ticket: 'T-1' }],
     ['tool/land_request', {}], ['tool/account_define', { name: 'x' }], ['tool/vault_store', {}], ['tool/vault_fetch', {}],
     ['tool/pr_policy_set', {}], ['tool/forge_connection_get', {}], ['tool/forge_project_repository_set', {}],
     ['tool/forge_ci_policy_set', {}], ['tool/position_define', { slug: 'manager', codex_sandbox: 'full' }],
@@ -334,8 +334,7 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   }
   assert.equal(bcRun.position('manager').codex_sandbox, 'full', 'Shell access is set where Serve runs the company');
   assert.equal(ow.position('manager').codex_sandbox, owShell);
-  assert.equal((await call('/api/company/beautifulcode/state')).json.host_restartable, false,
-    'only a Host that can restart Serve offers it');
+  assert.equal((await call('/api/company/beautifulcode/tool/host_restart', { dry_run: true })).status, 403);
   for (const path of ['forge/accounts', 'project/same/forge']) {
     assert.equal((await call(`/api/company/beautifulcode/${path}`)).status, 200, path);
     assert.equal((await call(`/api/company/openwatt/${path}`)).status, 403, path);
