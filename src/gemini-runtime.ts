@@ -77,7 +77,9 @@ export type AcpTurnInput = {
   seed?(newId: string): AcpHistorySeed;
   signal: AbortSignal;
 };
-export type AcpTurnResult = { sessionId: string | null; stopReason?: string; usage?: AcpUsage; error?: string; authRequired?: true; model?: string | null };
+export type AcpTurnResult = { sessionId: string | null; stopReason?: string; usage?: AcpUsage; error?: string; authRequired?: true; model?: string | null;
+  /** The text after the turn's last tool call, and whether it made any tool call. */
+  reply?: string; usedTools?: boolean };
 
 const text = (c: any): string => c?.type === 'text' ? String(c.text ?? '') : c?.type === 'image' ? '[image]' : c?.type === 'resource_link' ? `[${String(c.uri ?? 'resource')}]` : '';
 
@@ -160,7 +162,7 @@ export function modelConfig(configOptions: unknown, model: string | null, effort
 /** Run one prompt turn. One pending prompt, one terminal outcome; history replayed by session/load is not this turn's output. */
 export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
   const { proc, cwd, mcp, signal } = input;
-  let sessionId: string | null = null, replaying = false, forking = false, prompting = false, said = '';
+  let sessionId: string | null = null, replaying = false, forking = false, prompting = false, said = '', usedTools = false;
   const flush = () => { if (said.trim()) input.onTranscript(`THINKS ${said.trim()}`); said = ''; };
   // The record never stops a turn: a failure to write it is the caller's to report.
   const record = (id: string | null, entries: Turnlet[]) => { if (id && entries.length) try { input.record?.(id, entries); } catch { /* bookkeeping */ } };
@@ -183,6 +185,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       record(sessionId, live.take());
       if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') said += u.content.text ?? '';
       else if (u?.sessionUpdate === 'tool_call') {
+        usedTools = true;
         flush();
         const raw = u.rawInput ?? {};
         if (raw.ServerName !== mcp.name) input.onTranscript(`USES ${String(u.name ?? u.kind ?? 'tool')} ${String(u.title ?? '').slice(0, 300)}`);
@@ -297,8 +300,9 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       try {
         const r: any = await ctx.request(methods.agent.session.prompt, { sessionId: sessionId!, prompt: [{ type: 'text', text: earlier + input.prompt }] });
         if (r?.stopReason !== 'cancelled') acceptHistory();
+        const reply = said.trim();
         flush();
-        return { sessionId, stopReason: String(r?.stopReason ?? 'unknown'), usage: r?.usage ?? undefined };
+        return { sessionId, stopReason: String(r?.stopReason ?? 'unknown'), usage: r?.usage ?? undefined, reply, usedTools };
       } finally { prompting = false; signal.removeEventListener('abort', onAbort); record(sessionId, live.drain()); }
     });
   } catch (e) {

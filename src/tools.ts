@@ -787,10 +787,10 @@ tool('session_effort', 'Set a live session’s reasoning effort from its next tu
 }, (c, a) => c.h.setSessionEffort(c.staffId, a.session, a.effort, a.expected));
 
 // T-7: changing how a live session runs, two ways, chosen by how much context must survive
-tool('session_switch', 'Move a live session to another model or account when its next turn starts, keeping the Headcount session. Gemini changes on the same Antigravity sign-in resume the native session. Across runtimes or Antigravity sign-ins, visible history (messages and tool activity) is translated. A new Antigravity session receives that history in its first prompt, with older exchanges available through record_read when the prompt reaches its size limit. For a cheap fresh start from a brief, use session_handover. To withdraw a swap that has not applied yet, pass cancel: true alone; asking for exactly the model, account and effort the session runs now also withdraws it. For humans, the agent\'s managers, or the agent itself.', {
+tool('session_switch', 'Move a live session to another model or account when its next turn starts, keeping the Headcount session. Gemini changes on the same Antigravity sign-in resume the native session. Across runtimes or Antigravity sign-ins, visible history (messages and tool activity) is translated. A new Antigravity session receives that history in its first prompt, with older exchanges available through record_read when the prompt reaches its size limit. For a cheap fresh start from a brief, use session_handover. To withdraw a swap that has not applied yet, or a handover still waiting for its brief, pass cancel: true alone; asking for exactly the model, account and effort the session runs now also withdraws it. For humans, the agent\'s managers, or the agent itself.', {
   session: id('S-n, or an agent handle for its live session'), model: z.string().optional().describe('Model id, or "default" for the account\'s default'), account: z.string().optional().describe('Account name; needed to move to the other runtime'),
   effort: modelEffort.optional(),
-  cancel: z.boolean().optional().describe('Cancel the pending swap instead of requesting one; name no model, account or effort with it'),
+  cancel: z.boolean().optional().describe('Cancel the pending swap or handover instead of requesting one; name no model, account or effort with it'),
 }, (c, a) => {
   if (!a.cancel) return c.h.requestSwitch(c.staffId, a.session, a);
   if (a.model !== undefined || a.account !== undefined || a.effort !== undefined) throw new HarnessError('Pass cancel alone; it takes no model, account or effort.');
@@ -800,7 +800,7 @@ tool('session_interrupt', 'Stop the turn a live session is running now, at once:
   session: id('S-n, or an agent handle for its live session'),
   expected_turns: z.number().int().nonnegative().optional().describe('Completed turn count when the running turn was observed'),
 }, (c, a) => c.h.interruptTurn(c.staffId, a.session, a.expected_turns));
-tool('session_handover', 'Ask a live session to hand over to a fresh session of the same agent (cheap, lower fidelity): the agent writes a brief, a new session starts from it on the target model/account (default: the same), and the old one closes. The new session can page the old one\'s record with record_read. Use it to change runtime cheaply, or to shed a long context. For humans, the agent\'s managers, or the agent itself.', {
+tool('session_handover', 'Ask a live session to hand over to a fresh session of the same agent (cheap, lower fidelity): the agent writes a brief, a new session starts from it on the target model/account (default: the same), and the old one closes. If the agent\'s account is out of quota, the host writes the brief instead, with its last messages. The new session can page the old one\'s record with record_read. Use it to change runtime cheaply, or to shed a long context. For humans, the agent\'s managers, or the agent itself.', {
   session: id('S-n, or an agent handle for its live session'), model: z.string().optional().describe('Model for the new session, or "default"'), account: z.string().optional().describe('Account for the new session'),
   effort: modelEffort.optional(),
   note: z.string().optional().describe('Anything the agent should know or cover in its brief'),

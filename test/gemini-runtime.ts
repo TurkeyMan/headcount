@@ -376,6 +376,28 @@ try {
   appendCap = true;
   console.log('PASS guidance: a turn fails before any session or prompt when the system-prompt append is not offered');
 
+  // agy reports a used-up quota as an ordinary reply: the account is held until the reset it names, and the input waits.
+  const reply = async (client: any, sid: string, text: string) => client.notify(methods.client.session.update,
+    { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } });
+  script = async (client, sid) => {
+    await reply(client, sid, '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 68h17m26s.\n');
+    return { stopReason: 'end_turn' };
+  };
+  const spent = await turn('Task on an empty quota');
+  assert.equal(spent.status, 'queued');
+  assert.equal(spent.error, null);
+  assert.match(spent.prompt ?? '', /Task on an empty quota/, 'what was never read is kept');
+  const hold = h.accountPause(h.account(gem.id))!;
+  assert.equal(hold.reason, 'Individual quota reached');
+  assert.ok(Math.abs(Date.parse(hold.until) - Date.now() - 245_846_000) < 60_000, 'held until the reset agy named');
+  assert.equal(h.db.all("SELECT 1 FROM events WHERE type='account.limited'").length, 1);
+  h.pauseAccount(gem.id, null);
+  script = async (client, sid) => { await reply(client, sid, 'The log said "⚠ Individual quota reached." so I waited. Done.'); return { stopReason: 'end_turn' }; };
+  const talked = await turn('Talk about quota');
+  assert.equal(talked.status, 'idle');
+  assert.equal(h.accountPause(h.account(gem.id)), null, 'an agent may mention it');
+  console.log('PASS quota: agy\'s quota reply holds the account and keeps the input');
+
   // Effective limits are stated, not implied.
   const networkOpts = { role: 0, runtime: 'gemini', codexSandbox: 'full', codexNetworkEnv: true } as const;
   assert.match(effectiveNetwork(networkOpts).label, /Confined.*agy may auto-approve web searches/);

@@ -9,7 +9,9 @@ const home = mkdtempSync(join(tmpdir(), 'harness-exhaustion-migration-'));
 process.env.HARNESS_HOME = home;
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
-const { Host } = await import('../src/host.ts');
+const { Host, LIMIT_RESUME } = await import('../src/host.ts');
+const { recordsFor } = await import('../src/records.ts');
+const { quotaReply } = await import('../src/quota-hold.ts');
 const { callTool } = await import('../src/tools.ts');
 
 const HELD = '2099-01-01T00:00:00.000Z';
@@ -244,6 +246,92 @@ for (const mode of [undefined, 'off'] as const) {
   assert.deepEqual(f.dispatched, []); assert.equal(f.h.switchState(f.h.session(f.sid)).pending, undefined);
   assert.equal(f.events('session.migration_waiting').length, 0);
   ok('a coordinated provider keeps its own handling');
+}
+
+// A handover someone asks for, when the session's account cannot write the brief.
+const say = (f: ReturnType<typeof fixture>, ...said: [role: 'user' | 'assistant', text: string][]) =>
+  recordsFor(f.h.context).appendGemini(f.sid, 'native-1', said.map(([role, text]) => ({ role, kind: 'text' as const, text })));
+const QUOTA = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 68h17m26s.\n';
+for (const how of ['hold', 'reading'] as const) {
+  const f = fixture(undefined);
+  rmSync(recordsFor(f.h.context).recordPath(f.sid), { force: true }); recordsFor(f.h.context).forgetRecord(f.sid);   // fixtures share session ids
+  for (let i = 1; i <= 12; i++) say(f, ['user', 'question ' + i + '.'], ['assistant', 'answer ' + i + '.']);
+  say(f, ['user', 'never answered'], ['assistant', QUOTA], ['user', 'x'.repeat(5000)]);
+  f.h.db.run("UPDATE sessions SET status='idle', prompt=NULL, prompt_convs='[]' WHERE id=?", f.sid);
+  if (how === 'reading') {
+    f.h.pauseAccount(f.a.id, null);
+    f.h.setAccountUsage(f.a.id, { ok: true, checked_at: new Date().toISOString(), windows: [{ key: 'claude:seven_day', label: 'Weekly', used_pct: 100, resets_at: HELD }],
+      models: [{ id: 'claude-opus-5-5' }] } as never);
+  }
+  const said = f.h.requestHandover(f.boss.id, f.sid, { account: 'beta', model: 'claude-opus-5-5', effort: 'high', note: 'finish the fixture' });
+  assert.match(said, /alpha is out of quota.*Handed over to S-\d+ on claude-opus-5-5 on beta/);
+  const [source, next] = f.sessions(), prompt = f.h.session(next.id).prompt!;
+  assert.deepEqual([source.status, next.status], ['done', 'queued']);
+  assert.match(prompt, /@boss asked for this handover/); assert.match(prompt, /finish the fixture/);
+  assert.match(prompt, new RegExp(`S-${f.sid}'s record`)); assert.match(prompt, /record_read/);
+  assert.doesNotMatch(prompt, /Write a brief for your successor|Individual quota reached/);
+  assert.match(prompt, /The last 10 messages/); assert.match(prompt, /\[to you\] never answered/); assert.match(prompt, /\[… cut\]/);
+  assert.match(prompt, /\[you\] answer 9\./); assert.doesNotMatch(prompt, /question 8\./);
+  assert.equal(f.h.switchState(f.h.session(next.id)).pending?.account_id, f.b.id);
+  assert.equal(JSON.parse(f.events('session.handover')[0].payload).by, 'host');
+  f.host.tick();
+  assert.deepEqual(f.dispatched, [next.id], 'the successor starts; the source does not');
+  ok(`a requested handover off an account with no quota (${how}) goes ahead at once with a host-written brief and the last messages`);
+}
+{
+  // The account runs out while the agent is writing the brief: the host takes over when the turn comes back.
+  const f = fixture(undefined);
+  f.h.pauseAccount(f.a.id, null);
+  f.h.db.run("UPDATE sessions SET status='idle', prompt=NULL, prompt_convs='[]' WHERE id=?", f.sid);
+  assert.match(f.h.requestHandover(f.boss.id, f.sid, { account: 'beta', model: 'claude-opus-5-5' }), /^Asked @agent to hand over/);
+  const ask = f.h.session(f.sid).prompt!;
+  assert.match(ask, /Write a brief for your successor/);
+  f.h.db.run('UPDATE sessions SET prompt=? WHERE id=?', LIMIT_RESUME + '\n\n' + ask + '\n\nsomething else', f.sid);
+  f.h.pauseAccount(f.a.id, HELD, 'weekly limit reached');
+  f.host.tick();
+  const [source, next] = f.sessions(), prompt = f.h.session(next.id).prompt!;
+  assert.deepEqual([source.status, next.status], ['done', 'queued']);
+  assert.match(prompt, /something else/);
+  assert.doesNotMatch(prompt, /Write a brief for your successor|The limit has reset/);
+  ok('an account that runs out before the brief is given is handed over by the host');
+}
+{
+  // With nowhere else to go the request is left for the agent.
+  const f = fixture(undefined);
+  f.h.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", f.sid);
+  assert.match(f.h.requestHandover(f.boss.id, f.sid, {}), /^Asked @agent to hand over/);
+  f.host.tick();
+  assert.equal(f.sessions().length, 1);
+  // Cancelling takes the request back, and the session is idle as before.
+  assert.match(f.h.cancelSwitch(f.boss.id, f.sid), /^Cancelled S-\d+'s handover/);
+  const s = f.h.session(f.sid);
+  assert.deepEqual([s.status, s.prompt, f.h.switchState(s).handover], ['idle', null, undefined]);
+  assert.throws(() => f.h.cancelSwitch(f.boss.id, f.sid), /no pending model swap or handover/);
+  // Other waiting input stays, and an agent already at work on the brief is told to stop.
+  f.h.queuePrompt(f.me.id, 'other work');
+  f.h.requestHandover(f.boss.id, f.sid, {});
+  f.h.cancelSwitch(f.boss.id, f.sid);
+  assert.deepEqual([f.h.session(f.sid).status, f.h.session(f.sid).prompt], ['queued', 'other work']);
+  f.h.requestHandover(f.boss.id, f.sid, {});
+  f.h.db.run("UPDATE sessions SET status='running', prompt=NULL WHERE id=?", f.sid);
+  f.h.cancelSwitch(f.boss.id, f.sid);
+  assert.match(f.h.session(f.sid).prompt!, /Handover cancelled by @boss.*Do not call handover_give/);
+  // Asking for a swap replaces a waiting handover.
+  f.h.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE id=?", f.sid);
+  f.h.requestHandover(f.boss.id, f.sid, {});
+  f.h.requestSwitch(f.boss.id, f.sid, { account: 'beta', model: 'claude-opus-5-5' });
+  const st = f.h.switchState(f.h.session(f.sid));
+  assert.equal(st.handover, undefined); assert.equal(st.pending?.account_id, f.b.id);
+  ok('a waiting handover can be cancelled, and a swap replaces it');
+}
+{
+  const at = Date.parse('2026-01-01T00:00:00Z');
+  assert.deepEqual(quotaReply(QUOTA, at), { reason: 'Individual quota reached', until: '2026-01-03T20:17:26.000Z' });
+  assert.equal(quotaReply('Some work first.\n\n⚠ Individual quota reached. Resets in 12m.', at)?.until, '2026-01-01T00:12:00.000Z');
+  assert.deepEqual(quotaReply('⚠ Individual quota reached.', at), { reason: 'Individual quota reached' });
+  assert.equal(quotaReply('It said "⚠ Individual quota reached." and then I moved on.\nDone.', at), null);
+  assert.equal(quotaReply('Individual quota reached is what it prints.', at), null);
+  ok('only Antigravity\'s own closing line counts as its quota running out');
 }
 
 {

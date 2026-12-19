@@ -41,7 +41,7 @@ try {
   assert.equal(h.switchState(h.session(sid)).explicit, true, 'only the queued swap is withdrawn');
   assert.deepEqual(events('session.switch_cancelled').map(e => e.actor_id), [boss.id]);
   assert.equal(h.session(sid).account_id, alpha.id);
-  assert.throws(() => tool(boss.id, { cancel: true }), /no pending model swap/);
+  assert.throws(() => tool(boss.id, { cancel: true }), /no pending model swap or handover/);
   console.log('ok 1 - session_switch cancel: true withdraws the queued swap and records who did');
 
   // Same authority as asking for a swap: the agent itself, its manager and any human; a peer is refused.

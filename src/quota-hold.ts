@@ -61,3 +61,16 @@ export function reconcileQuotaHold(hold: QuotaHold, previous: Partial<AccountUsa
     .map(w => Date.parse(w.resets_at!))) : until;
   return { ...hold, until: new Date(reset).toISOString(), quota: { ...hold.quota, since: hold.quota?.since ?? 0, keys } };
 }
+
+/**
+ * Antigravity reports a used-up quota as the agent's reply to a turn that otherwise ended normally:
+ * "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 68h17m26s."
+ * Only that line at the very end of the reply counts, so an agent may still talk about it.
+ */
+export function quotaReply(reply: string, at = Date.now()): { reason: string; until?: string } | null {
+  const line = /(?:^|\n)\s*⚠\uFE0F?\s*(Individual quota reached\b[^\n]*)$/.exec(reply.trim())?.[1];
+  if (!line) return null;
+  const [, d, h, m, s] = /Resets in (?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/.exec(line) ?? [];
+  const ms = (((Number(d ?? 0) * 24 + Number(h ?? 0)) * 60 + Number(m ?? 0)) * 60 + Number(s ?? 0)) * 1000;
+  return { reason: 'Individual quota reached', ...(ms > 0 ? { until: new Date(at + ms).toISOString() } : {}) };
+}
