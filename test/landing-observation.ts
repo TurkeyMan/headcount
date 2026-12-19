@@ -8,8 +8,9 @@ import { observeLocalLanding, observePullRequest, validateSyntheticPullRequestEv
   type ObservationRequest, type LocalSourceRegistration, type RepositoryIdentity, type SyntheticPullRequestFixture } from '../src/landing-observation.ts';
 
 const root = mkdtempSync(resolve('..', 'test-observation-'));
+// Automatic maintenance runs in the background and would write its lock file between two byte-for-byte snapshots.
 function git(repo: string, ...args: string[]) {
-  return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  return execFileSync('git', ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 function identity(repo: string): RepositoryIdentity {
   return { root: realpathSync.native(repo), gitDir: realpathSync.native(git(repo, 'rev-parse', '--absolute-git-dir')),
