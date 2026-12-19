@@ -12,7 +12,9 @@ interface AccountRow {
   github_login: string | null; label: string | null; access: ForgeAccess;
 }
 interface RepositoryRow { account_id: number; repo_id: string; name: string; base: string }
-interface ProjectRepositoryRow extends RepositoryRow { access: ForgeAccess }
+interface ProjectRepositoryRow extends RepositoryRow {
+  access: ForgeAccess; clone_state: 'pending' | 'cloning' | 'ready' | 'failed'; clone_error: string | null;
+}
 export interface RepositoryInput { name: string; id: string; base: string }
 export interface RequiredCheck { name: string; publisher: string }
 
@@ -249,6 +251,8 @@ export function setProjectForgeRepository(h: Harness, by: number, input: {
     } else {
       if (!h.db.get('SELECT 1 FROM forge_account_repositories WHERE account_id=? AND repo_id=?', input.account_id, input.repository_id))
         fail('Select an approved repository on this account.');
+      // Linking starts the clone, and saving the link again retries a failed one now.
+      h.db.run("DELETE FROM forge_repository_clones WHERE repo_id=? AND state='failed'", input.repository_id);
       const access = input.access ?? current?.access ?? 'read_write';
       if (current?.account_id === input.account_id && current.base === input.base && current.access === access)
         return projectForgeRepositories(h, project);
@@ -263,8 +267,10 @@ export function setProjectForgeRepository(h: Harness, by: number, input: {
 
 export function projectForgeRepositories(h: Harness, project: number | string) {
   const id = typeof project === 'string' ? projectId(h, project) : project;
-  return h.db.all<ProjectRepositoryRow>(`SELECT p.account_id,p.repo_id,r.name,p.base,p.access FROM forge_project_repositories p
-    JOIN forge_account_repositories r USING (account_id,repo_id) WHERE p.project_id=? ORDER BY r.name,p.repo_id`, id);
+  return h.db.all<ProjectRepositoryRow>(`SELECT p.account_id,p.repo_id,r.name,p.base,p.access,
+    COALESCE(c.state,'pending') AS clone_state, c.error AS clone_error FROM forge_project_repositories p
+    JOIN forge_account_repositories r USING (account_id,repo_id) LEFT JOIN forge_repository_clones c ON c.repo_id=p.repo_id
+    WHERE p.project_id=? ORDER BY r.name,p.repo_id`, id);
 }
 
 function projectLinks(h: Harness, id: number, repoId: string) {

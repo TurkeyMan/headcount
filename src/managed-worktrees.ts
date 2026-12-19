@@ -33,6 +33,7 @@ export type ManagedWorktree = {
   id: number; staff_id: number; session_id: number; project_id: number; ticket_id: number | null; account_id: number; repo_id: string;
   home: string; path: string; branch: string; base_ref: string; base: string; created_at: string; removed_at: string | null;
 };
+type LinkedRepo = { repo_id: string; name: string; account_id: number; project_id: number; state: string | null; error: string | null; updated_at: string | null };
 type Repo = { account_id: number; repo_id: string; name: string; base: string };
 type PushOp = { id: number; staff_id: number; session_id: number; worktree_id: number; args: string };
 
@@ -53,7 +54,7 @@ const UNSAFE_CONFIG = /^(?:url\.|https?\.|credential\.|include\.|includeif\.|pro
 const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
 /** Staging's whole config. Rewritten before every credentialed fetch. */
 const STAGING_CONFIG = '[core]\n\trepositoryformatversion = 0\n\tbare = true\n[gc]\n\tauto = 0\n';
-const FETCH_TIMEOUT = 15 * 60_000, LOCAL_TIMEOUT = 2 * 60_000, PRUNE_EVERY = 60_000;
+const FETCH_TIMEOUT = 15 * 60_000, LOCAL_TIMEOUT = 2 * 60_000, PRUNE_EVERY = 60_000, CLONE_RETRY = 5 * 60_000;
 
 const samePath = (a: string, b: string) => companyRootKey(a) === companyRootKey(b);
 function inside(root: string, path: string) {
@@ -339,6 +340,39 @@ export class ManagedWorktrees {
       return;
     }
     if (Date.now() >= this.pruneAt || this.pruneDue.size) await this.prune();
+    const clone = this.cloneDue();
+    if (clone) await this.clone(clone);
+  }
+
+  /** The next linked repository without a finished clone. A failed one waits CLONE_RETRY. */
+  private cloneDue() {
+    return this.h.db.all<LinkedRepo>(`SELECT r.repo_id, r.name, MIN(p.account_id) account_id, MIN(p.project_id) project_id, c.state, c.error, c.updated_at
+      FROM forge_project_repositories p JOIN forge_account_repositories r USING (account_id,repo_id) JOIN forge_accounts a ON a.id=p.account_id
+      LEFT JOIN forge_repository_clones c ON c.repo_id=p.repo_id WHERE a.state<>'disconnected' GROUP BY p.repo_id ORDER BY p.rowid`)
+      .find(row => row.state === 'ready' ? !existsSync(this.mirrorPath(row.repo_id))
+        : row.state !== 'failed' || Date.now() - Date.parse(row.updated_at!) >= CLONE_RETRY);
+  }
+
+  /** Clone a linked repository before anyone needs it, and tell the managers once if it fails and once when it recovers. */
+  private async clone(repo: LinkedRepo) {
+    const record = (state: 'cloning' | 'ready' | 'failed', error: string | null) =>
+      this.h.db.run(`INSERT INTO forge_repository_clones (repo_id,state,error,updated_at) VALUES (?,?,?,?)
+        ON CONFLICT(repo_id) DO UPDATE SET state=excluded.state,error=excluded.error,updated_at=excluded.updated_at`, repo.repo_id, state, error, now());
+    const tell = (type: string, summary: string, urgent: boolean) => this.h.emit({ type, entity: ['project', repo.project_id], project_id: repo.project_id,
+      summary, urgent, notify: this.h.staffList().filter(s => s.status !== 'retired' && this.h.canManage(s)).map(s => s.id) });
+    record('cloning', repo.error);
+    try { await this.sync(repo.account_id, repo.repo_id); }
+    catch (error) {
+      if (this.stopped) return;   // interrupted by shutdown: cloned after restart
+      const reason = (error as Error).message.slice(0, 2000);
+      record('failed', reason);
+      this.opts.log('[worktrees] could not clone ' + repo.name + ': ' + reason);
+      if (reason !== repo.error) tell('forge.clone_failed', 'Could not clone ' + repo.name + ': ' + reason
+        + ' Agents cannot get worktrees for it until this is fixed. Serve retries every 5 minutes, or now if you save the project link again.', true);
+      return;
+    }
+    record('ready', null);
+    if (repo.error) tell('forge.clone_recovered', 'Cloned ' + repo.name + '. The earlier failure is resolved.', false);
   }
 
   /** Retire registrations whose worktree directory is gone (deleted homes and workers) and prune those mirrors. */
