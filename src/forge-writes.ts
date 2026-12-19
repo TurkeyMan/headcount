@@ -10,9 +10,12 @@ import { linkedPullRequests, recordOwnFeedback, type FeedbackItem } from './forg
 import { callerSession, ownWorktree } from './managed-worktrees.ts';
 import type { PullKey } from './forge-merge.ts';
 import type { GithubForge, PullView, WriteRepo } from './github-forge.ts';
+import { issueWriteTarget, syncTicketIssues } from './ticket-forge-issues.ts';
+import { recordOwnIssueComment } from './forge-issues.ts';
+import { ForgeTransportError } from './forge-host.ts';
 
 type Op = {
-  id: number; op: 'push' | 'pr_create' | 'pr_update' | 'pr_comment' | 'pr_resolve' | 'pr_merge'; staff_id: number; session_id: number | null;
+  id: number; op: 'push' | 'pr_create' | 'pr_update' | 'pr_comment' | 'pr_resolve' | 'pr_merge' | 'issue_comment' | 'issue_close'; staff_id: number; session_id: number | null;
   project_id: number; ticket_id: number | null; account_id: number; repo_id: string; worktree_id: number | null; pr_number: number | null;
   args: string; state: 'pending' | 'ready' | 'failed'; result: string | null; error: string | null;
 };
@@ -213,6 +216,14 @@ export function queuePrMerge(h: Harness, by: number, sessionId: number | undefin
  * may still edit the PR). A binding, role or link revoked after queueing refuses the write before anything changes.
  */
 export function authorizeQueuedWrite(h: Harness, op: Pick<Op, 'op' | 'staff_id' | 'session_id' | 'account_id' | 'repo_id' | 'worktree_id' | 'pr_number' | 'args'>) {
+  if (op.op === 'issue_comment' || op.op === 'issue_close') {
+    const { url, generation, revision, project } = JSON.parse(op.args);
+    const { binding } = issueWriteTarget(h, op.staff_id, op.session_id ?? undefined, url);
+    if (binding.account_id !== op.account_id || binding.repo_id !== op.repo_id || binding.project_id !== project ||
+      binding.generation !== generation || binding.revision !== revision)
+      refuse('The GitHub issue repository or account changed. Make the request again.');
+    return;
+  }
   activeCaller(h, op.staff_id);
   requireWritableForgeAccount(h, op.account_id);
   const session = op.session_id ?? undefined;
@@ -236,6 +247,21 @@ export function authorizeQueuedWrite(h: Harness, op: Pick<Op, 'op' | 'staff_id' 
   if (op.op === 'pr_merge') requireManager(h, op.staff_id);
 }
 
+type IssueWrite = { issue: string; body?: string; reopen?: boolean; reason?: 'completed' | 'not_planned' };
+
+export function queueIssueWrite(h: Harness, by: number, session: number | undefined, op: 'issue_comment' | 'issue_close', input: IssueWrite) {
+  return h.db.tx(() => {
+    if ((op === 'issue_comment' || input.body !== undefined) && !input.body?.trim()) refuse('Write the comment body.');
+    if (input.reopen && input.reason) refuse('A close reason applies only when closing an issue.');
+    text(input.body, BODY, 'The body');
+    const { binding, number, url } = issueWriteTarget(h, by, session, input.issue);
+    return queue(h, { op, staff_id: by, session_id: session ?? null, project_id: binding.project_id, ticket_id: null,
+      account_id: binding.account_id, repo_id: binding.repo_id, worktree_id: null, pr_number: null,
+      args: JSON.stringify({ url, number, generation: binding.generation, revision: binding.revision, project: binding.project_id,
+        body: input.body, reopen: input.reopen, reason: input.reason }) });
+  });
+}
+
 export function forgeOpStatus(h: Harness, id: number, by: number) {
   const row = h.db.get<Op>('SELECT * FROM forge_write_ops WHERE id=?', id) ?? refuse('No such forge operation.');
   if (row.staff_id !== by && !h.canManage(h.staff(by))) refuse('Only the requester or a manager can read this result.');
@@ -246,7 +272,8 @@ export function forgeOpStatus(h: Harness, id: number, by: number) {
 // ───────────────────────────── Host side: GitHub API ─────────────────────────────
 
 export type ForgeWriteApi = Pick<GithubForge, 'writable' | 'pull' | 'createPull' | 'editPull' | 'setDraft' | 'comment' | 'resolveThread' | 'headChecks'
-  | 'merge' | 'deleteBranch'>;
+  | 'merge' | 'deleteBranch'
+  | 'readIssueForWrite' | 'postIssueComment' | 'setIssueState' | 'addIssueLabel' | 'removeIssueLabel'>;
 
 /** A project gate on this repository applies: the instance enforces CI and a project linking the repository opted in. */
 function gated(h: Harness, repoId: string) {
@@ -283,6 +310,7 @@ export class ForgeWriter {
           (error as Error).message.slice(0, 2000), now(), op.id);
       }
     }
+    if (!stopped()) await syncTicketIssues(this.h, this.api, this.clock, stopped);
     if (!stopped()) await this.readySignedOff(stopped);
   }
 
@@ -295,6 +323,7 @@ export class ForgeWriter {
     authorizeQueuedWrite(this.h, op);
     const args = JSON.parse(op.args);
     const repo = await this.repo(op);
+    if (op.op === 'issue_comment' || op.op === 'issue_close') return this.issueWrite(op, repo, args);
     if (op.op === 'pr_create') return this.create(op, repo, args);
     const number = op.pr_number!;
     if (op.op === 'pr_update') return this.update(op, repo, number, args);
@@ -306,6 +335,40 @@ export class ForgeWriter {
     }
     if (op.op === 'pr_merge') return this.merge(op, repo, number, args);
     return refuse('Unknown forge operation.');
+  }
+
+  private async issueWrite(op: Op, repo: WriteRepo, args: Omit<IssueWrite, 'issue'> & { number: number; url: string }) {
+    let changed = false;
+    try {
+      authorizeQueuedWrite(this.h, op);
+      const issue = await this.api.readIssueForWrite(repo, args.number);
+      authorizeQueuedWrite(this.h, op);
+      let state = issue.state;
+      if (op.op === 'issue_close') {
+        const desired = args.reopen ? 'open' : 'closed';
+        if (state !== desired || (desired === 'closed' && issue.state_reason !== (args.reason ?? 'completed'))) {
+          state = (await this.api.setIssueState(repo, args.number, desired, args.reason)).state;
+          changed = true;
+          this.h.db.run('UPDATE forge_issues SET state=?, state_reason=? WHERE repo_id=? AND number=?',
+            state, state === 'closed' ? args.reason ?? 'completed' : 'reopened', op.repo_id, args.number);
+        }
+      }
+      let comment;
+      if (args.body !== undefined) {
+        authorizeQueuedWrite(this.h, op);
+        comment = await this.api.postIssueComment(repo, args.number, args.body);
+        recordOwnIssueComment(this.h, op.repo_id, comment);
+      }
+      return { issue: issue.url, state, ...(comment ? { comment: comment.url, comment_id: Number(comment.id) } : {}) };
+    } catch (error) {
+      const prefix = changed ? 'The issue state changed, but Serve could not confirm the comment. ' : '';
+      if (error instanceof HarnessError) return refuse(prefix + error.message);
+      if (error instanceof ForgeTransportError) {
+        const hint = [401, 403, 404].includes(error.status) ? ' Check the issue and the token’s Issues: Read and write permission.' : '';
+        return refuse(prefix + `GitHub refused the issue request (${error.status}).` + hint);
+      }
+      return refuse(prefix + 'Serve could not confirm the GitHub issue request.');
+    }
   }
 
   private async create(op: Op, repo: WriteRepo, args: { title: string; body: string; head: string; base: string; draft: boolean }) {

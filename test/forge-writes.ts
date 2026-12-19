@@ -56,6 +56,8 @@ const SHA = (c: string) => c.repeat(40);
 /** Enough of GitHub's REST and GraphQL write APIs for one repository, acme/app (101). */
 class FakeGithub {
   pulls = new Map<number, any>();
+  issues = new Map<number, { number: number; id: number; state: string; state_reason?: string; labels: string[]; html_url: string; updated_at: string }>();
+  labels = new Set<string>();
   comments: { kind: string; pr: number; raw: any }[] = [];
   checks = new Map<string, any[]>();
   threads = new Map<string, { pr: number; resolved: boolean }>();
@@ -82,6 +84,30 @@ class FakeGithub {
     if (this.refuse && method !== 'GET') return this.json({ message: this.refuse.message }, this.refuse.status);
     const p = url.pathname;
     if (p === '/repositories/101') return this.json({ id: 101, full_name: 'acme/app' });
+    const label = /^\/repos\/acme\/app\/labels\/(.+)$/.exec(p)?.[1];
+    if (label) return this.labels.has(decodeURIComponent(label)) ? this.json({ name: decodeURIComponent(label) }) : this.json({}, 404);
+    if (p === '/repos/acme/app/labels' && method === 'POST') {
+      if (this.labels.has(body.name)) return this.json({}, 422);
+      this.labels.add(body.name);
+      return this.json(body, 201);
+    }
+    const issuePath = /^\/repos\/acme\/app\/issues\/(\d+)(?:\/labels(?:\/(.+))?)?$/.exec(p);
+    if (issuePath) {
+      const number = Number(issuePath[1]), issue = this.issues.get(number);
+      if (!issue && this.pulls.has(number)) return this.json({ pull_request: {} });
+      if (!issue) return this.json({}, 404);
+      if (method === 'PATCH') Object.assign(issue, body);
+      if (method === 'DELETE') {
+        const name = decodeURIComponent(issuePath[2]);
+        if (!issue.labels.includes(name)) return this.json({}, 404);
+        issue.labels = issue.labels.filter(value => value !== name);
+      }
+      if (method === 'POST') {
+        assert.ok(body.labels.every((label: string) => this.labels.has(label)), 'create missing repository labels first');
+        issue.labels.push(...body.labels);
+      }
+      return this.json(issue);
+    }
     let m = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(p);
     if (m) {
       const pr = this.pulls.get(Number(m[1]));
@@ -114,7 +140,7 @@ class FakeGithub {
     if (m && method === 'POST') {
       const pr = Number(m[2]), id = this.nextId++, kind = m[1] === 'issues' ? 'issue_comment' : 'review_comment';
       const raw = { id, node_id: 'C_' + id, user: { login: 'octo' }, author_association: 'OWNER', body: body.body,
-        html_url: `https://github.com/acme/app/pull/${pr}#c${id}`, created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+        html_url: `https://github.com/acme/app/${this.issues.has(pr) ? 'issues' : 'pull'}/${pr}#c${id}`, created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
         ...(kind === 'issue_comment' ? { issue_url: 'https://api.github.com/repos/acme/app/issues/' + pr }
           : { pull_request_url: 'https://api.github.com/repos/acme/app/pulls/' + pr, path: body.path ?? 'src/a.ts', line: body.line ?? 3,
             commit_id: body.commit_id ?? SHA('a'), in_reply_to_id: m[3] ? Number(m[3]) : undefined, pull_request_review_id: 9000 + id }) };
@@ -157,24 +183,31 @@ class FakeGithub {
 }
 
 try {
-  // ── an existing database whose forge_write_ops predates pr_merge keeps its rows and accepts merges once reopened ──
-  {
-    const legacy = new CompanyContext(join(root, 'legacy'), 'legacy');
+  // Upgrade both an older queue and one already carrying a pending PR merge.
+  for (const hadMerge of [false, true]) {
+    const legacy = new CompanyContext(join(root, hadMerge ? 'legacy-with-merge' : 'legacy'), 'legacy');
     const old = new Harness(new DB(legacy), true);
     const by = old.hire({ handle: 'owner', kind: 'human' }).id;
     const project = old.defineProject({ by, slug: 'app', name: 'App' }).id;
     const sql = old.db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name='forge_write_ops'")!.sql;
-    old.db.raw.exec("DROP TABLE forge_write_ops; " + sql.replace("'pr_resolve','pr_merge')", "'pr_resolve')"));
-    old.db.run("INSERT INTO forge_write_ops (op,staff_id,project_id,account_id,repo_id,created_at) VALUES ('pr_comment',?,?,1,'101',datetime('now'))", by, project);
-    assert.throws(() => old.db.run("INSERT INTO forge_write_ops (op,staff_id,project_id,account_id,repo_id,created_at) VALUES ('pr_merge',?,?,1,'101',datetime('now'))", by, project), /CHECK/);
+    const existing = hadMerge ? ['pr_comment', 'pr_merge'] : ['pr_comment'];
+    const insert = "INSERT INTO forge_write_ops (op,staff_id,project_id,account_id,repo_id,created_at) VALUES (?,?,?,1,'101',datetime('now'))";
+    let legacySql = sql.replace(",'issue_comment','issue_close'", '');
+    if (!hadMerge) legacySql = legacySql.replace(",'pr_merge'", '');
+    old.db.raw.exec('DROP TABLE forge_write_ops; ' + legacySql);
+    for (const op of existing) old.db.run(insert, op, by, project);
+    if (!hadMerge) assert.throws(() => old.db.run(insert, 'pr_merge', by, project), /CHECK/);
+    assert.throws(() => old.db.run(insert, 'issue_close', by, project), /CHECK/);
     old.db.raw.close();
+
     const reopened = new DB(legacy);
-    assert.deepEqual(reopened.all<{ op: string }>('SELECT op FROM forge_write_ops').map(row => row.op), ['pr_comment']);
-    reopened.run("INSERT INTO forge_write_ops (op,staff_id,project_id,account_id,repo_id,created_at) VALUES ('pr_merge',?,?,1,'101',datetime('now'))", by, project);
+    assert.deepEqual(reopened.all<{ op: string; state: string }>('SELECT op,state FROM forge_write_ops ORDER BY id')
+      .map(row => ({ ...row })), existing.map(op => ({ op, state: 'pending' })));
+    for (const op of ['pr_merge', 'issue_comment', 'issue_close']) reopened.run(insert, op, by, project);
     assert.ok(reopened.get("SELECT 1 FROM sqlite_master WHERE type='index' AND name='forge_write_ops_pending'"));
     reopened.raw.close();
-    ok('a database from before pr_merge keeps its forge operations and accepts merges after it reopens');
   }
+  ok('upgrading old forge queues preserves pending operations and accepts both PR merges and issue writes');
 
   // ── a GitHub stand-in for Git: a bare remote seeded with master ──
   const remote = join(root, 'remote.git'), seed = join(root, 'seed');
@@ -483,6 +516,117 @@ try {
   assert.equal(github.pulls.get(2).draft, true, 'a moved head is not marked ready');
   assert.match(h.db.get<{ summary: string }>("SELECT summary FROM events WHERE type='pr.ready_held' AND entity_id=?", moved)!.summary, /moved since sign-off/);
   ok('a signed-off draft is marked ready once through the forge account, and held when its head moved');
+
+  // Links, managed labels and explicit issue changes all go through their normal entry points.
+  const issue = (number: number) => {
+    const row = { number, id: 2000 + number, state: 'open', state_reason: '', labels: ['bug', 'enhancement'],
+      html_url: 'https://github.com/acme/app/issues/' + number, updated_at: new Date(clock).toISOString() };
+    github.issues.set(number, row);
+    return row;
+  };
+  const doneIssue = issue(19), cancelledIssue = issue(20), deniedIssue = issue(21);
+  const ticketFor = (title: string, issue_url: string) => h.createTicket({ by: owner, title, issue_url, project: 'app', assignee: 'coder' });
+  const doneTicket = ticketFor('Linked for landing', doneIssue.html_url + '/');
+  const cancelledTicket = ticketFor('Linked for cancellation', cancelledIssue.html_url);
+  const deniedTicket = ticketFor('Missing permissions', deniedIssue.html_url);
+  assert.match(callTool({ h, staffId: coder }, 'ticket_get', { ticket: doneTicket }), /GitHub issue: https:\/\/github\.com\/acme\/app\/issues\/19$/);
+  assert.throws(() => ticketFor('Duplicate', doneIssue.html_url), /already links/);
+  assert.throws(() => ticketFor('PR', pr), /GitHub issue URL/);
+  assert.throws(() => h.updateTicket(doneTicket, peer, { issue_url: '' }), /assignee, owner or a manager/);
+  assert.throws(() => h.updateTicket(doneTicket, owner, { project: 'web' }), /new ticket project/);
+  h.updateTicket(doneTicket, coder, { status: 'in_progress' });
+  h.updateTicket(cancelledTicket, coder, { status: 'blocked' });
+  await cycle();
+  assert.deepEqual(doneIssue.labels, ['bug', 'enhancement', 'status:in-progress']);
+  assert.deepEqual(cancelledIssue.labels, ['bug', 'enhancement', 'status:blocked']);
+  h.updateTicket(doneTicket, coder, { status: 'review' });
+  await cycle();
+  assert.deepEqual(doneIssue.labels, ['bug', 'enhancement', 'status:in-review']);
+  h.updateTicket(doneTicket, owner, { status: 'done' });
+  h.updateTicket(cancelledTicket, owner, { status: 'cancelled' });
+  assert.equal(doneIssue.state, 'open', 'local completion does no GitHub work');
+  await cycle();
+  assert.equal(doneIssue.state, 'closed');
+  assert.equal(doneIssue.state_reason, 'completed');
+  assert.equal(cancelledIssue.state, 'open');
+  for (const item of [doneIssue, cancelledIssue]) assert.deepEqual(item.labels, ['bug', 'enhancement']);
+  doneIssue.state = 'open';
+  await cycle();
+  assert.equal(doneIssue.state, 'open', 'a manual reopen is respected after completion');
+  assert.ok(!github.writes.some(w => w.method === 'PUT'), 'label reconciliation never replaces the remote label set');
+  ok('ticket links control only managed labels and close once on done, while cancellation leaves the issue open');
+
+  // Verified merge completion updates the same durable desired state as a manual completion.
+  const mergedIssue = issue(22), mergedTicket = ticketFor('Close after merge', mergedIssue.html_url);
+  const issuePr = 'https://github.com/acme/app/pull/4';
+  github.pulls.set(4, { number: 4, node_id: 'PR_4', state: 'open', merged: false, draft: false, title: 'Fix linked issue',
+    ref: 'issue-fix', base: 'master', head: rewritten });
+  h.updateTicket(mergedTicket, coder, { status: 'in_progress' });
+  h.signOffTicket(coder, mergedTicket, 'Verified', [issuePr]);
+  Object.assign(github.pulls.get(4), { merged: true, state: 'closed', merged_at: new Date(clock).toISOString(), merge_commit_sha: SHA('b') });
+  clock += 6_000;
+  await cycle();
+  assert.equal(h.ticket(mergedTicket).status, 'done');
+  await cycle();
+  assert.equal(mergedIssue.state, 'closed');
+  assert.equal(mergedIssue.state_reason, 'completed');
+  ok('the scheduler closes the issue after a verified merge completes the ticket');
+
+  const issueUrl = deniedIssue.html_url;
+  assert.throws(() => web.call('forge_issue_comment', { issue: issueUrl, body: 'Outside project' }), /outside the active project/);
+  const comment = await result(boss, boss.call('forge_issue_comment', { issue: issueUrl, body: 'Follow-up' }));
+  assert.equal(comment.status, 'ready', comment.error);
+  assert.equal(h.db.get<{ self_authored: number }>('SELECT self_authored FROM forge_issue_comments WHERE repo_id=? AND comment_id=?',
+    '101', String(comment.comment_id))?.self_authored, 1);
+  const closing = await result(me, me.call('forge_issue_close', { issue: issueUrl, reason: 'not_planned', body: 'Closing note' }));
+  assert.equal(closing.status, 'ready', closing.error);
+  assert.equal(deniedIssue.state_reason, 'not_planned');
+  assert.ok(closing.comment_id);
+  const reopened = await result(me, me.call('forge_issue_close', { issue: issueUrl, reopen: true }));
+  assert.equal(reopened.state, 'open');
+  const mistakenPr = await result(me, me.call('forge_issue_close', { issue: pr.replace('/pull/', '/issues/') }));
+  assert.match(mistakenPr.error, /does not identify a GitHub issue/);
+  const staleIssue = me.call('forge_issue_comment', { issue: issueUrl, body: 'Before the role moved' });
+  moveRole('web');
+  assert.match((await result(me, staleIssue)).error, /outside the active project/);
+  moveRole('app');
+  assert.equal(github.comments.filter(c => c.pr === deniedIssue.number).length, 2);
+  ok('explicit issue tools enforce project authorization, reject pull requests, and register their comments as self-authored');
+
+  const failures = () => h.db.all<{ summary: string }>("SELECT summary FROM events WHERE type='forge.issue.sync_failed' AND entity_id=?", deniedTicket);
+  access('read_only');
+  assert.throws(() => me.call('forge_issue_comment', { issue: issueUrl, body: 'Read only' }), /read-only/);
+  assert.throws(() => me.call('forge_issue_close', { issue: issueUrl }), /read-only/);
+  h.updateTicket(deniedTicket, coder, { status: 'blocked' });
+  await cycle();
+  assert.equal(h.ticket(deniedTicket).status, 'blocked');
+  assert.deepEqual(deniedIssue.labels, ['bug', 'enhancement']);
+  assert.equal(failures().length, 1);
+  assert.match(failures()[0].summary, /read-only/);
+  clock += 61_000;
+  await cycle();
+  assert.equal(failures().length, 1, 'read-only failure does not repeat');
+  access('read_write');
+  github.refuse = { status: 403, message: TOKEN };
+  clock += 61_000;
+  await cycle();
+  assert.equal(failures().length, 2);
+  assert.match(failures()[1].summary, /Issues: Read and write/);
+  assert.ok(!failures()[1].summary.includes(TOKEN));
+  assert.match((await result(me, me.call('forge_issue_close', { issue: issueUrl }))).error, /Issues: Read and write/);
+  github.refuse = { status: 503, message: 'Unavailable' };
+  h.updateTicket(deniedTicket, owner, { status: 'done' });
+  await cycle();
+  assert.equal(h.ticket(deniedTicket).status, 'done');
+  assert.equal(deniedIssue.state, 'open');
+  clock += 61_000;
+  github.refuse = undefined;
+  scheduler.writer = new ForgeWriter(h, forge, () => clock);
+  await cycle();
+  assert.equal(deniedIssue.state, 'closed', 'restart retries pending completion');
+  assert.deepEqual(deniedIssue.labels, ['bug', 'enhancement']);
+  scheduler.writer = writer;
+  ok('read-only and missing permission errors are recorded, and a retry after restart completes the pending sync');
 
   // ── pr_merge: managers only, ready PRs only, the CI gate on the exact head, and that head pinned on GitHub's merge ──
   writer.onMerged = (accountId, repoId) => managed.advance(accountId, repoId);

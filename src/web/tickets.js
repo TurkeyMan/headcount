@@ -160,6 +160,7 @@ function editTicket(t) {
     ['kind', 'Kind', values.kind, { choices: ['task', 'epic', 'issue'] }], ['priority', 'Priority', values.priority, { choices: ['low', 'normal', 'high', 'urgent'] }],
     ['brief', 'Brief', values.brief, { multi: true }], ['assignee', 'Assignee handle (blank for unassigned)', values.assignee], ['owner', 'Owner handle (defaults to you)', values.owner],
     ['project', 'Project (P:slug)', values.project], ['due_at', 'Due date (YYYY-MM-DD)', values.due_at], ['tags', 'Tags (comma separated)', values.tags?.join(', ')]];
+  if (fresh || t.can_edit_code_refs) fields.push(['issue_url', 'GitHub issue URL', t?.forge_issue?.issue_url, { max: 280 }]);
   if (fresh) for (const [k, cap] of ITEM_KINDS) fields.push([k, cap + ' (one item per line)', '', { multi: true }]);
   else fields.push(['status', 'Status', t.status, { choices: ['backlog', 'open', 'in_progress', 'blocked', 'review', 'done', 'cancelled', ...(t.status === 'signed_off' ? ['signed_off'] : [])] }],
     ['now', 'Now', t.now, { max: 160 }], ['result', 'Result', t.result, { multi: true }]);
@@ -167,7 +168,7 @@ function editTicket(t) {
     const args = fresh ? {} : { ticket: t.ref };
     for (const [k] of fields) {
       if (ITEM_KINDS.some(([kind]) => kind === k)) continue;
-      const old = k === 'tags' ? (values.tags || []).join(', ') : values[k] ?? '';
+      const old = k === 'tags' ? (values.tags || []).join(', ') : (k === 'issue_url' ? t?.forge_issue?.issue_url : values[k]) ?? '';
       if (!fresh && v[k] === old) continue;
       if (fresh && !v[k].trim()) continue;
       if ((k === 'owner' || k === 'project') && !v[k].trim()) throw new Error(k + ' cannot be cleared.');
@@ -340,6 +341,8 @@ export function createTicketsView({sidebarHost,detailHost,context,api,tool,repor
         el('p',{},[t.sign_off.by,t.sign_off.mode==='author'?'Independent review skipped':'Independent approval',t.sign_off.reason].filter(Boolean).join(' · ')),
         ...(t.sign_off.heads||[]).map(h=>el('p',{},el('a',{href:h.pr},h.pr),el('code',{},' '+h.head)))):null,
       t.review?el('section',{class:'ticket-review'},el('h3',{},`Review round ${t.review.round}${t.review.superseded?' · superseded':''}`),md(t.review.outcome)):null,
+      t.forge_issue ? el('div', {}, 'GitHub issue ', el('a', { href: t.forge_issue.issue_url, target: '_blank',
+      rel: 'noopener noreferrer' }, t.forge_issue.issue_url.replace('https://github.com/', '').replace('/issues/', '#'))) : null,
       sourceRefs,
       el('div',{class:'ticket-actions'},canEdit?action('Edit ticket',()=>editorFor().editTicket(t)):null,
         canItems?action('Add item',()=>editorFor().editTicketItem(t)):null,

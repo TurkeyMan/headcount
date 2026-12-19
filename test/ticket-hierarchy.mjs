@@ -23,7 +23,7 @@ const doc={body:new Node('body'),activeElement:null,getElementById:id=>all(doc.b
 const el=(tag,attrs={},...children)=>{const n=new Node(tag);for(const[k,v]of Object.entries(attrs)){if(k==='class')n.className=v;else if(k.startsWith('on'))n.addEventListener(k.slice(2),v);else if(v!=null)n[k]=v;}n.append(...children);return n;};
 const html=readFileSync(new URL('../src/web/index.html',import.meta.url),'utf8');
 const editors=html.slice(html.indexOf('function ticketForm('),html.indexOf('const ticketUi ='));
-assert.equal(createHash('sha256').update(editors.replaceAll('\r\n','\n')).digest('hex'),'6378713d869d856365c62532b451243756cf4abeea4fdfefc2da4835ad645d55','canonical ticket/item/signoff/code-reference editor block changed');
+assert.equal(createHash('sha256').update(editors.replaceAll('\r\n','\n')).digest('hex'),'bb881f405ecb7272efa925571fbbb73c11456c1b920d11eb76c76e8aee16d2c0','canonical ticket/item/signoff/code-reference editor block changed');
 const cost=html.slice(html.indexOf('const tok ='),html.indexOf('/** T-78:',html.indexOf('const tok =')));
 const renderer=html.slice(html.indexOf('const ticketUi ='),html.indexOf('async function viewTickets('));
 const calls=[],API='/api/company/alpha/';

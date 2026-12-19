@@ -1,3 +1,4 @@
+import { ticketIssue } from './ticket-forge-issues.ts';
 import {createTicketPageQuery} from './ticket-page.ts';
 import {projectSummary} from './project-summary.ts';
 import { burnOf, type BurnScope, type BurnWindow } from './burn.ts';
@@ -282,6 +283,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       pr_repo: soleRepo(t.project_id),
       code_refs: refs.map(r => ({ ...r, label: codeRefLabel(r), pr_label: (r.pr_url && prLabelIn(t.project_id, r.pr_url, Number(/\/pull\/(\d+)/.exec(r.pr_url)?.[1]), refs.flatMap(x => x.pr_url ? [x.pr_url] : [])) || codeRefLabel({ ...r, branch: null }).slice(1, -1)), branch_url: codeRefBranchUrl(r) })),
       can_edit_code_refs: h.canEditCodeRefs(id, meId),
+      forge_issue: ticketIssue(h, id),
       links: h.db.all<{ t: string; i: number; note: string | null }>(
         `SELECT to_type AS t, to_id AS i, note FROM links WHERE from_type='ticket' AND from_id=?
          UNION SELECT from_type, from_id, note FROM links WHERE to_type='ticket' AND to_id=?`, id, id)

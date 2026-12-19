@@ -151,7 +151,7 @@ function writeAccess(host, account, save) {
   const submit = el(host, 'button', 'Save write access');
   submit.type = 'submit';
   form.append(label(host, 'Write access', access),
-    el(host, 'p', 'Read and write needs a token with Contents and Pull requests: Read and write. Pushes never reach the base branch.'), submit);
+    el(host, 'p', 'Read and write needs a token with Contents and Pull requests: Read and write. GitHub issue writes also need Issues: Read and write. Pushes never reach the base branch.'), submit);
   form.addEventListener('submit', event => {
     event.preventDefault();
     if (access.value !== account.access) void save(access.value);
@@ -184,7 +184,7 @@ function connectToken(host, options, account, connected) {
   const status = el(host, 'p');
   status.setAttribute('role', 'status');
   form.append(guide, el(host, 'p', 'Select the repositories you want to link. Grant read access to Contents, Pull requests, Checks, and Metadata. ' +
-    'For agent pushes and PR changes, grant Contents and Pull requests: Read and write.'),
+    'For agent pushes and PR changes, grant Contents and Pull requests: Read and write. For issue sync and comments, grant Issues: Read and write.'),
     label(host, 'GitHub personal access token', secret), label(host, 'Account label (optional)', name), submit, cancel, status);
   form.addEventListener('submit', async event => {
     event.preventDefault();

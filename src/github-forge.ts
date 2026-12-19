@@ -450,14 +450,14 @@ export class GithubForge implements ForgeService {
   }
 
   private async repository(p: Pick<Parameters<ForgeService['readPull']>[0], 'company' | 'installationRef' | 'generation' | 'repositoryId'>,
-    timeout = 7500) {
+    timeout = 7500, permissions?: Record<string, 'read'>) {
     this.own(p.company);
     const id = checked(p.repositoryId, ID), binding = this.binding(p.installationRef, p.generation);
     if (!binding.repositories.some(repo => repo.id === id)) throw new ForgeTransportError(403);
     const signal = AbortSignal.timeout(timeout);
     const token = binding.provider === GITHUB_PAT
       ? this.tokenStore?.read(p.company, p.installationRef)
-      : await this.installationToken(binding.installationId, id, signal);
+      : await this.installationToken(binding.installationId, id, signal, permissions);
     if (!token) throw new ForgeTransportError(403);
     const repo = await this.body('/repositories/' + id, token, { signal });
     if (idOf(repo.id) !== id || /\/\.{1,2}$/.test(repo.full_name)) throw new ForgeTransportError(403);
@@ -660,6 +660,80 @@ export class GithubForge implements ForgeService {
     return this.checks(repo, head, base);
   }
 
+  /** GitHub gives issues and pull requests one number space. Check the resource before changing it. */
+  async readIssueForWrite(repo: WriteRepo, number: number) {
+    const raw = await this.body(`${repo.path}/issues/${checked(String(number), ID)}`, repo.token, { signal: repo.signal });
+    const issue = issueItem(raw, repo.name);
+    if (!issue || issue.number !== number) throw new HarnessError('That number does not identify a GitHub issue in this repository.');
+    // The observer bounds labels for display. A sync must see the entire set.
+    const labels = Array.isArray(raw.labels) ? raw.labels.map((label: any) => typeof label === 'string' ? label : label?.name)
+      .filter((label: unknown): label is string => typeof label === 'string') as string[] : [];
+    return { ...issue, labels };
+  }
+
+  private async issueRequest(repo: WriteRepo, method: string, path: string, payload?: unknown) {
+    const response = await this.api(repo.path + path, repo.token, { method, signal: repo.signal,
+      ...(payload === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }) });
+    if (!response.ok) {
+      await response.body?.cancel();
+      const { status, retryAt } = resultStatus(response, this.clock());
+      throw new ForgeTransportError(status, retryAt);
+    }
+    return response;
+  }
+
+  async postIssueComment(repo: WriteRepo, number: number, body: string) {
+    const response = await this.issueRequest(repo, 'POST', `/issues/${checked(String(number), ID)}/comments`, { body });
+    const comment = issueComment(await responseJson(response), repo.name);
+    if (!comment || comment.issue_number !== number) throw new HarnessError('GitHub returned a comment for a different issue.');
+    return comment;
+  }
+
+  async setIssueState(repo: WriteRepo, number: number, state: 'open' | 'closed', reason?: 'completed' | 'not_planned') {
+    const response = await this.issueRequest(repo, 'PATCH', `/issues/${checked(String(number), ID)}`,
+      { state, state_reason: state === 'open' ? 'reopened' : reason ?? 'completed' });
+    const issue = issueItem(await responseJson(response), repo.name);
+    if (!issue || issue.number !== number || issue.state !== state) throw new HarnessError('GitHub did not confirm the issue state change.');
+    return issue;
+  }
+
+  async removeIssueLabel(repo: WriteRepo, number: number, label: string) {
+    if (!label.toLowerCase().startsWith('status:')) throw new HarnessError('Only managed status labels may be removed.');
+    try {
+      const response = await this.issueRequest(repo, 'DELETE', `/issues/${checked(String(number), ID)}/labels/${encodeURIComponent(label)}`);
+      await response.body?.cancel();
+    } catch (error) {
+      if (!(error instanceof ForgeTransportError) || error.status !== 404) throw error;
+      // A maintainer may already have removed this label. Confirm it is gone before accepting a 404.
+      const current = await this.readIssueForWrite(repo, number);
+      if (current.labels.some(name => name.toLowerCase() === label.toLowerCase())) throw error;
+    }
+  }
+
+  async addIssueLabel(repo: WriteRepo, number: number, label: string, current: () => boolean) {
+    if (!/^status:(in-progress|blocked|in-review)$/.test(label)) throw new HarnessError('Unknown managed status label.');
+    const path = '/labels/' + encodeURIComponent(label);
+    try {
+      const response = await this.issueRequest(repo, 'GET', path);
+      await response.body?.cancel();
+    } catch (error) {
+      if (!(error instanceof ForgeTransportError) || error.status !== 404) throw error;
+      if (!current()) return;
+      try {
+        const created = await this.issueRequest(repo, 'POST', '/labels', { name: label, color: '1d76db' });
+        await created.body?.cancel();
+      } catch (creationError) {
+        if (!(creationError instanceof ForgeTransportError) || creationError.status !== 422) throw creationError;
+        // Another worker may have created the repository label after the lookup.
+        const response = await this.issueRequest(repo, 'GET', path);
+        await response.body?.cancel();
+      }
+    }
+    if (!current()) return;
+    const response = await this.issueRequest(repo, 'POST', `/issues/${checked(String(number), ID)}/labels`, { labels: [label] });
+    await response.body?.cancel();
+  }
+
   async readPull(p: Parameters<ForgeService['readPull']>[0]): Promise<PullResponse> {
     const number = checked(p.pullNumber, ID), repo = await this.repository(p);
     const headers: Record<string, string> = p.etag === undefined ? {} : { 'if-none-match': checked(p.etag, /^(?:W\/)?"[ -!#-~]{1,160}"$/) };
@@ -759,7 +833,7 @@ export class GithubForge implements ForgeService {
    * both watermarks at GitHub's current time.
    */
   async readIssues(p: Parameters<NonNullable<ForgeService['readIssues']>>[0]): Promise<IssuesRead> {
-    const repo = await this.repository(p, 30_000);
+    const repo = await this.repository(p, 30_000, { issues: 'read' });
     const cursors: IssueCursors = structuredClone(p.cursors);
     const issues: IssueItem[] = [], comments: IssueComment[] = [];
     const list = (body: unknown) => {
@@ -773,7 +847,9 @@ export class GithubForge implements ForgeService {
       for (const raw of list(response.body)) { const issue = issueItem(raw, repo.name); if (issue) issues.push(issue); }
       const date = Date.parse(response.date ?? '');
       const since = new Date(Number.isFinite(date) ? date : this.clock()).toISOString().replace(/\.\d{3}Z$/, 'Z');
-      return { cursors: { issues: fresh(since), comments: fresh(since) }, issues, comments, complete: true };
+      const linkedSince = p.linkedSince?.replace(/\.\d{3}Z$/, 'Z');
+      return { cursors: { issues: fresh(since), comments: fresh(linkedSince && linkedSince < since ? linkedSince : since) },
+        issues, comments, complete: true };
     }
     let complete = true;
     for (const kind of ['issues', 'comments'] as const) {

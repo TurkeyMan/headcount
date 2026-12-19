@@ -16,6 +16,18 @@ const SUBSCRIPTIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS subscriptions (
   project_id INTEGER REFERENCES projects(id) CHECK (project_id IS NULL OR target_type='event_type')
 );`;
 
+const FORGE_WRITE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS forge_write_ops (
+  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('push','pr_create','pr_update','pr_comment','pr_resolve','pr_merge','issue_comment','issue_close')),
+  staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER, project_id INTEGER NOT NULL REFERENCES projects(id),
+  ticket_id INTEGER REFERENCES tickets(id), account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, worktree_id INTEGER,
+  pr_number INTEGER, args TEXT NOT NULL DEFAULT '{}',
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','ready','failed')),
+  result TEXT, error TEXT, created_at TEXT NOT NULL, finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS forge_write_ops_pending ON forge_write_ops(op, id) WHERE state='pending';
+`;
+
 const SCHEMA = `
 -- Empty until explicitly registered after the local owner exists. Not launch configuration or grants.
 CREATE TABLE IF NOT EXISTS company (
@@ -216,15 +228,7 @@ CREATE TABLE IF NOT EXISTS managed_worktrees (
 CREATE UNIQUE INDEX IF NOT EXISTS managed_worktrees_live ON managed_worktrees(path) WHERE removed_at IS NULL;
 -- Agents' writes through a write-enabled forge account: pushes of their managed worktrees and PR changes. Tools queue them;
 -- the Host, which alone holds credentials, runs them. args is the validated request; result is what forge_op_status returns.
-CREATE TABLE IF NOT EXISTS forge_write_ops (
-  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('push','pr_create','pr_update','pr_comment','pr_resolve','pr_merge')),
-  staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER, project_id INTEGER NOT NULL REFERENCES projects(id),
-  ticket_id INTEGER REFERENCES tickets(id), account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, worktree_id INTEGER,
-  pr_number INTEGER, args TEXT NOT NULL DEFAULT '{}',
-  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','ready','failed')),
-  result TEXT, error TEXT, created_at TEXT NOT NULL, finished_at TEXT
-);
-CREATE INDEX IF NOT EXISTS forge_write_ops_pending ON forge_write_ops(op, id) WHERE state='pending';
+${FORGE_WRITE_SCHEMA}
 -- Signed-off PR heads Serve has made ready (or decided not to) through a write-enabled forge account.
 CREATE TABLE IF NOT EXISTS forge_pr_ready (
   ticket_id INTEGER NOT NULL REFERENCES tickets(id), pr TEXT NOT NULL, head TEXT NOT NULL,
@@ -371,7 +375,14 @@ CREATE TABLE IF NOT EXISTS forge_issue_repos (
   project_id INTEGER NOT NULL, binding_revision INTEGER, cursors TEXT NOT NULL DEFAULT '{}',
   baselined_at TEXT, observed_at TEXT, due_at INTEGER NOT NULL DEFAULT 0
 );
--- Every issue and issue comment seen on a watched repository, by number or immutable GitHub ID. Text is external and untrusted.
+-- Ticket observations have their own project/repository cursor even when a repository subscription reads the same issue.
+CREATE TABLE IF NOT EXISTS forge_ticket_issue_repos (
+  repo_id TEXT NOT NULL, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, account_id INTEGER NOT NULL, generation INTEGER NOT NULL, binding_revision INTEGER,
+  cursors TEXT NOT NULL DEFAULT '{}', baselined_at TEXT, observed_at TEXT, due_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (repo_id, project_id)
+);
+-- Every observed issue and issue comment, by number or immutable GitHub ID. Text is external and untrusted.
 CREATE TABLE IF NOT EXISTS forge_issues (
   repo_id TEXT NOT NULL, number INTEGER NOT NULL, issue_id TEXT NOT NULL, author TEXT NOT NULL, association TEXT NOT NULL,
   title TEXT NOT NULL, body TEXT NOT NULL, truncated INTEGER NOT NULL DEFAULT 0,
@@ -387,6 +398,13 @@ CREATE TABLE IF NOT EXISTS forge_issue_comments (
   PRIMARY KEY (repo_id, comment_id)
 );
 CREATE INDEX IF NOT EXISTS forge_issue_comments_issue ON forge_issue_comments (repo_id, issue_number, created_at);
+-- One ticket controls the managed state of a GitHub issue within this company.
+CREATE TABLE IF NOT EXISTS ticket_forge_issues (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL UNIQUE REFERENCES tickets(id) ON DELETE CASCADE,
+  repo_id TEXT NOT NULL, issue_number INTEGER NOT NULL, issue_url TEXT NOT NULL, linked_at TEXT NOT NULL,
+  synced_status TEXT, due_at INTEGER NOT NULL DEFAULT 0, failure_key TEXT,
+  UNIQUE (repo_id, issue_number)
+);
 CREATE TABLE IF NOT EXISTS github_deployments (
   id INTEGER PRIMARY KEY,
   base_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
@@ -530,6 +548,17 @@ export class DB {
       // observe the previous initializer's committed migrations, not stale columns.
       this.tx(() => {
         this.raw.exec(SCHEMA);
+        const forgeOps = this.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name='forge_write_ops'")!;
+        // SQLite cannot widen a CHECK in place. Keep existing queued operations under the combined schema.
+        if (!forgeOps.sql.includes("'pr_merge'") || !forgeOps.sql.includes("'issue_comment'") || !forgeOps.sql.includes("'issue_close'")) {
+          this.raw.exec('DROP INDEX forge_write_ops_pending; ALTER TABLE forge_write_ops RENAME TO forge_write_ops_legacy;');
+          this.raw.exec(FORGE_WRITE_SCHEMA);
+          this.raw.exec('INSERT INTO forge_write_ops SELECT * FROM forge_write_ops_legacy; DROP TABLE forge_write_ops_legacy;');
+        }
+        this.ensureColumn('forge_issue_comments', 'self_authored', 'INTEGER NOT NULL DEFAULT 0');
+        this.ensureColumn('forge_issues', 'repo_seen', 'INTEGER NOT NULL DEFAULT 1');
+        this.ensureColumn('forge_issue_comments', 'repo_seen', 'INTEGER NOT NULL DEFAULT 1');
+        this.ensureColumn('forge_issue_comments', 'ticket_link_id', 'INTEGER');
         this.ensureColumn('forge_accounts', 'github_login', 'TEXT');
         this.ensureColumn('forge_accounts', 'label', 'TEXT');
         this.ensureColumn('context', 'summary', "TEXT NOT NULL DEFAULT ''");
@@ -684,16 +713,6 @@ export class DB {
             this.raw.exec(replacement);
             this.raw.exec(`INSERT INTO ${table}_nullable SELECT * FROM ${table}; DROP TABLE ${table}; ALTER TABLE ${table}_nullable RENAME TO ${table};`);
           }
-        });
-        // Forge write operations gained pr_merge; SQLite cannot widen a CHECK in place, so copy the rows to the current shape.
-        this.tx(() => {
-          const original = this.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name='forge_write_ops'")?.sql;
-          if (!original || original.includes("'pr_merge'")) return;
-          this.raw.exec(original.replace(/CREATE TABLE (?:IF NOT EXISTS )?forge_write_ops/i, 'CREATE TABLE forge_write_ops_rebuild')
-            .replace("'pr_resolve')", "'pr_resolve','pr_merge')"));
-          this.raw.exec(`INSERT INTO forge_write_ops_rebuild SELECT * FROM forge_write_ops; DROP TABLE forge_write_ops;
-            ALTER TABLE forge_write_ops_rebuild RENAME TO forge_write_ops;
-            CREATE INDEX IF NOT EXISTS forge_write_ops_pending ON forge_write_ops(op, id) WHERE state='pending';`);
         });
         // A legacy-table rebuild drops its indexes. Create these only after columns and constraints have migrated.
         this.raw.exec(`CREATE INDEX IF NOT EXISTS usage_samples_window ON usage_samples(account_id,window_key,id);

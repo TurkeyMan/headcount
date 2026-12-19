@@ -24,7 +24,7 @@ export interface ForgeService {
   readPull(request: ObservationRequest & { pullNumber: string; etag?: string }): Promise<PullResponse>;
   readChecks(request: ObservationRequest & { head: string; base: string }): Promise<Omit<CheckObservation, 'key'> | undefined>;
   readFeedback?(request: ObservationRequest & { pullNumber: string; cursors: FeedbackCursors; threads: boolean }): Promise<FeedbackRead>;
-  readIssues?(request: ObservationRequest & { cursors: IssueCursors }): Promise<IssuesRead>;
+  readIssues?(request: ObservationRequest & { cursors: IssueCursors; linkedSince?: string }): Promise<IssuesRead>;
 }
 
 const connectInput = z.object({
@@ -168,7 +168,7 @@ export function forgeServiceTransport(h: Harness, service: ForgeService): ForgeT
       }),
     } : {}),
     ...(service.readIssues ? {
-      issues: (target, credentialRef, cursors) => service.readIssues!({ ...request(target.key, credentialRef), cursors }),
+      issues: (target, credentialRef, cursors) => service.readIssues!({ ...request(target.key, credentialRef), cursors, linkedSince: target.linkedSince }),
     } : {}),
   };
 }
