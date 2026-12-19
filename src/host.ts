@@ -1272,15 +1272,19 @@ export class Host {
       out = { error: invalidExecution, retryable: false, unanswered: [prompt], unansweredConvs: startConvs };
       initialCarried = true;
     } else try {
-      const { value, unsupported } = h.sessionEffort(s);
+      const { value, default_effort, unsupported } = h.sessionEffort(s);
       if (unsupported && this.reportedEffortFallback.get(s.id) !== unsupported) {
         this.reportedEffortFallback.set(s.id, unsupported);
         this.opts.log(`${tag} effort "${unsupported}" unavailable for ${s.model ?? 'the active model'}; using runtime default`);
       } else if (!unsupported) this.reportedEffortFallback.delete(s.id);
       const turn: Turn = { s, me, prompt: providerPrompt, home, cwd: h.importedSessionCwd(s) ?? home, account, tag, network, sandbox, effort: value ?? undefined, workspace };
+      // Publish the effort sent to the runtime with the active prompt. Later configuration edits apply to the next turn.
+      if (coordinated || !aborted) {
+        h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({
+          text: coordinated ? prompt : dispatch, convs: startConvs, wake: startWake, effort: { value, default_effort },
+        }), sessionId);
+      }
       if (coordinated) {
-        // Retain the fully prepared input (including switch/start context), once.
-        h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({ text: prompt, convs: startConvs, wake: startWake }), sessionId);
         let result: EntryResult<Outcome>;
         if (aborted || !account || !s.runtime || !s.model) result = { kind: 'denied', reason: 'Stopped or unresolved execution tuple' };
         else if (s.runtime === 'gemini') result = { kind: 'denied', reason: 'The coordinated provider contract has no Gemini runtime' };

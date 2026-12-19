@@ -209,14 +209,26 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     const t = h.db.get<{ title: string; label: string | null }>('SELECT title, label FROM tickets WHERE id=?', Number(n));
     return t ? `${head} ${shortLabel(t)}${k}` : whole;
   });
-  const staffRow = (s: Staff, w: WaitInputs = waitInputs(h)) => {
+  const dispatchedEffort = (activePrompt: string | null): { value: string | null; default_effort: string | null } | null => {
+    try { return activePrompt ? JSON.parse(activePrompt).effort ?? null : null; }
+    catch { return null; }
+  };
+  const staffRow = (s: Staff, w: WaitInputs = waitInputs(h), includeRuntimeBadge = false) => {
     const a = activity(s), live = w.live.get(s.id) ?? (s.status === 'retired' ? h.db.get<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 1', s.id) : undefined);
+    const preview = s.kind === 'agent' && !live ? h.explainRuntime(s) : null;
     // T-58: a live session keeps its model even after staff/role defaults change. NULL means it has not reported yet.
-    const model = s.kind === 'human' ? null : live
+    const model = preview ? { name: preview.model, runtime: preview.provider, source: 'default' } : s.kind === 'agent' && live
       ? { name: live.model, runtime: live.runtime, source: 'session' }
-      : (r => ({ name: r.model, runtime: r.provider, source: 'default' }))(h.explainRuntime(s));
+      : null;
+    const badge = includeRuntimeBadge && s.kind === 'agent' ? (() => {
+      const account = live?.account_id ? h.account(live.account_id).name : preview?.account ?? null;
+      const effort = live?.status === 'running' ? dispatchedEffort(live.active_prompt)
+        : preview ? h.previewEffort(s, preview)
+        : live?.runtime && a.live ? h.sessionEffort(live) : null;
+      return { account, effort: effort?.value ?? effort?.default_effort ?? null, default_effort: effort?.default_effort ?? null };
+    })() : {};
     const role = live?.position_id ? h.position(live.position_id) : h.seatsOf(s.id)[0];
-    return { handle: s.handle, name: s.name, name_custom: !!s.name_custom, display: displayName(s), kind: s.kind, status: s.status, admin_retired: !!s.admin_retired_at, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, model, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w),
+    return { handle: s.handle, name: s.name, name_custom: !!s.name_custom, display: displayName(s), kind: s.kind, status: s.status, admin_retired: !!s.admin_retired_at, positions: h.seatsOf(s.id).map(p => ({ slug: p.slug, title: p.title, kind: p.kind })), ...a, model, ...badge, waiting: waitingOn(s, a.state, w), rest: restOf(s, a.state, w),
       // T-222: why the host last could not start this agent, until a session starts
       start_error: s.kind === 'agent' && s.start_error ? { reason: s.start_error, at: s.start_error_at } : null,
       // T-8: the network the next turn gets, by the same rule the host applies
@@ -240,7 +252,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   // The one repository a ticket's naked #123 can mean: its project's only linked repository.
   const soleRepo = (project: number | null) => { const linked = linkedRepos(project); return linked.length === 1 ? linked[0] : null; };
   const stateRows = () => {
-    const waits = waitInputs(h), rows = h.staffList(true).map(s => staffRow(s, waits));
+    const waits = waitInputs(h), rows = h.staffList(true).map(s => staffRow(s, waits, true));
     const tickets = new Map<string, PrLink[]>();
     for (const row of rows) {
       if (row.kind !== 'agent' || row.status === 'retired' || !row.ticket || tickets.has(row.ticket)) continue;
