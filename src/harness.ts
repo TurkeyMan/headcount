@@ -32,7 +32,7 @@ import { CODE_REF_FIELDS, normalizeCodeRef, codeRefText } from './code-refs.ts';
 import type { CodeRef, CodeRefFields } from './code-refs.ts';
 import { checkTicketIssueProject, setTicketIssue, ticketIssue } from './ticket-forge-issues.ts';
 import { awarenessNoticeSql, batchedNoticeSql, QUIET_TYPES } from './notices.ts';
-import { recordsFor } from './records.ts';
+import { CodexForkHistoryError, recordsFor } from './records.ts';
 import { nativeSegments, nativeTranscriptTargets, removeNativeTargets } from './worker-delete.ts';
 import { removeHomeTree, trustedRepoRoots } from './home-cleanup.ts';
 import type { RecordLine } from './records.ts';
@@ -4473,9 +4473,15 @@ export class Harness {
             fail(`A record already exists for S-${sid}.`);
           records.beginImport(sid, fork.id);
           marked = sid;
-          const added = runtime === 'claude'
-            ? records.importClaude(sid, fork.id, fork.profileDir, p.cwd, p.source)
-            : records.captureSession({ id: sid, runtime, sdk_session_id: fork.id, home_dir: p.cwd }, fork.profileDir, fork.path).added;
+          let added: number;
+          try {
+            added = runtime === 'claude'
+              ? records.importClaude(sid, fork.id, fork.profileDir, p.cwd, p.source)
+              : records.captureSession({ id: sid, runtime, sdk_session_id: fork.id, home_dir: p.cwd }, fork.profileDir, fork.path).added;
+          } catch (error) {
+            if (error instanceof CodexForkHistoryError) fail(error.message);
+            throw error;
+          }
           if (!added || !records.history(sid, fork.id).length)
             fail(`The native fork was created but its conversation history could not be read.`);
           records.recordMark(sid, { type: 'segment', runtime, nid: fork.id, model, account: account.name, cwd: p.cwd });

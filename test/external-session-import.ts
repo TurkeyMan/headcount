@@ -1,6 +1,6 @@
 import { disposableHome } from './fixtures/disposable-home.ts';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ process.env.CLAUDE_CONFIG_DIR = join(root, 'default-claude-profile');
 process.env.HARNESS_CODEX_BIN = fileURLToPath(new URL('./fixtures/local-codex-fork.cjs', import.meta.url));
 for (const key of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[key];
 const { DB } = await import('../src/db.ts');
-const { Harness } = await import('../src/harness.ts');
+const { Harness, HarnessError } = await import('../src/harness.ts');
 const { CompanyContext } = await import('../src/company.ts');
 const { SessionImports, claudeProfile, forkClaudeSession } = await import('../src/external-session-import.ts');
 const { Host } = await import('../src/host.ts');
@@ -70,6 +70,7 @@ try {
   assert.deepEqual(other.occupants(other.position('lead').id).map(s => s.handle), ['lead-one', 'lead-two'], 'importing adds to a role that is already held');
 
   const source = { codex: randomUUID(), claude: randomUUID() }, switchSource = randomUUID();
+  process.env.FIXTURE_PAGINATED_SOURCE = source.codex;
   const forks: Partial<Record<'claude' | 'codex', string>> = {};
   const records = recordsFor(h.context);
   const projectPath = join(profile, 'projects', records.claudeProjectDir(cwd));
@@ -116,7 +117,7 @@ try {
     requests++;
     return [
       a.provider === 'claude' ? recovered! : { id:source.codex, title:'Found session', cwd, model:model.codex, effort:'high' },
-      ...(a.provider === 'codex' ? ['fork-fails', 'empty-history', 'slow-fork'].map(id => ({ id, cwd })) : [{ id: switchSource, cwd, model: model.claude }]),
+      ...(a.provider === 'codex' ? ['fork-fails', 'empty-history', 'broken-history', 'oversized-history', 'slow-fork'].map(id => ({ id, cwd })) : [{ id: switchSource, cwd, model: model.claude }]),
       { id: forks[a.provider as 'codex' | 'claude'], cwd },
       { id: 'service-owned', cwd: join(h.context.homesDir, 'S-9-sample') },
       { id: 'peer-owned', cwd: join(other.context.homesDir, 'S-5-sample') },
@@ -168,6 +169,11 @@ try {
   assertNoWorker();
   await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'empty-history' }), /history could not be read/i);
   assertNoWorker();
+  await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'broken-history' }), /ends inside a rollout entry/);
+  assertNoWorker();
+  await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'oversized-history' }),
+    error => error instanceof HarnessError && /inherited Codex history exceeds the import limit/i.test(error.message));
+  assertNoWorker();
 
   // A pending fork publishes nothing. Another company can't reserve the same source while it is in flight.
   seedModelCatalog(other, 'codex', model.codex);
@@ -215,6 +221,21 @@ try {
     assert.equal(h.session(sid).turns,0);
     assert.equal(h.session(sid).home_dir,null);
     assert.match(callTool({ h, staffId: manager.id }, 'record_read', { session: result.session }), /Preserved native history/);
+    if (provider === 'codex') {
+      const inherited = [
+        { role:'user', kind:'text', text:'Preserved native history 🧪' },
+        { role:'assistant', kind:'text', text:'Preserved native answer' },
+      ];
+      assert.deepEqual(records.history(sid, fork), inherited);
+      const rollout = join(defaultCodexHome, 'sessions', 'rollout-' + fork + '.jsonl');
+      const newEntry = { type:'response_item', ordinal:1,
+        payload:{ type:'message', role:'user', content:[{ type:'input_text', text:'New fork message' }] } };
+      appendFileSync(rollout, JSON.stringify(newEntry) + '\n');
+      records.forgetRecord(sid);
+      assert.equal(records.captureSession(h.session(sid), defaultCodexHome, rollout).added, 1);
+      assert.deepEqual(records.history(sid, fork), [...inherited, { role:'user', kind:'text', text:'New fork message' }]);
+      assert.equal(records.captureSession(h.session(sid), defaultCodexHome, rollout).added, 0);
+    }
     assert.deepEqual(h.db.all('SELECT id FROM sessions WHERE staff_id=?', worker.id).map(s => s.id), [sid]);
     assert.ok(!(await imports.list(other, peerOwner.id, provider)).some(row => row.id === fork || row.id === source[provider]));
     let prompts = 0, runtimeStarts = 0, activeSid = sid, native = fork;

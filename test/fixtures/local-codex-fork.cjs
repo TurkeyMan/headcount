@@ -1,6 +1,6 @@
 // A local App Server fixture. Any request that could start a model turn fails.
 const assert = require('node:assert/strict');
-const { mkdirSync, readFileSync, writeFileSync, existsSync } = require('node:fs');
+const { mkdirSync, readFileSync, writeFileSync, existsSync, truncateSync } = require('node:fs');
 const { join } = require('node:path');
 const { createInterface } = require('node:readline');
 
@@ -39,8 +39,43 @@ createInterface({ input: process.stdin }).on('line', async line => {
   const message = (role, text) => ({ type: 'response_item', payload: { type: 'message', role,
     content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] } });
   const entries = [{ type: 'session_meta', payload: { id: fork } }];
-  if (params.threadId !== 'empty-history')
+  if (params.threadId === 'oversized-history') {
+    const end = 64 * 1024 * 1024 + 1;
+    const source = join(dir, 'rollout-' + params.threadId + '.jsonl');
+    writeFileSync(source, JSON.stringify({ type:'session_meta', ordinal:0,
+      payload:{ id:params.threadId, history_mode:'paginated' } }) + '\n');
+    truncateSync(source, end);
+    Object.assign(entries[0].payload, { history_mode:'paginated', history_base:{
+      thread_id:params.threadId, end_byte_offset:end, end_ordinal_exclusive:2,
+    } });
+  } else if (process.env.FIXTURE_PAGINATED_SOURCE === params.threadId || params.threadId === 'broken-history') {
+    const rootId = 'original-source';
+    const archived = join(home, 'archived_sessions');
+    mkdirSync(archived, { recursive: true });
+    const rootEntries = [
+      { type:'session_meta', payload:{ id:rootId, history_mode:'paginated' } },
+      message('user', 'Preserved native history 🧪'),
+    ];
+    const encode = entries => entries.map((entry, ordinal) => JSON.stringify({ ...entry, ordinal })).join('\n') + '\n';
+    const rootPrefix = encode(rootEntries);
+    const rootTail = JSON.stringify({ ...message('user', 'Later root message'), ordinal:2 }) + '\n';
+    writeFileSync(join(archived, 'rollout-' + rootId + '.jsonl'), rootPrefix + rootTail);
+    const sourceEntries = [
+      { type:'session_meta', payload:{ id:params.threadId, history_mode:'paginated',
+        history_base:{ thread_id:rootId, end_byte_offset:Buffer.byteLength(rootPrefix), end_ordinal_exclusive:2 } } },
+      message('assistant', 'Preserved native answer'),
+    ];
+    const sourcePrefix = encode(sourceEntries);
+    const sourceTail = JSON.stringify({ ...message('user', 'Later source message'), ordinal:2 }) + '\n';
+    writeFileSync(join(dir, 'rollout-' + params.threadId + '.jsonl'), sourcePrefix + sourceTail);
+    Object.assign(entries[0].payload, { history_mode:'paginated', history_base:{
+      thread_id:params.threadId, end_byte_offset:Buffer.byteLength(sourcePrefix) - Number(params.threadId === 'broken-history'),
+      end_ordinal_exclusive:2,
+    } });
+    entries[0].ordinal = 0;
+  } else if (params.threadId !== 'empty-history') {
     entries.push(message('user', 'Preserved native history'), message('assistant', 'Preserved native answer'));
+  }
   writeFileSync(path, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
   if (params.threadId === 'slow-fork') {
     writeFileSync(join(home, 'fork-started'), '');
