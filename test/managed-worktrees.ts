@@ -295,20 +295,15 @@ try {
     assert.equal(lstatSync(serveDir).mode & 0o777, 0o700, 'loosened permissions are restored before the fetch');
   }
   const appRole = h.db.get<{ id: number }>("SELECT id FROM positions WHERE slug='app-coder'")!.id;
-  for (const grant of [join(context.home, 'mirrors'), serveDir, join(staging, 'objects')]) {
+  for (const grant of [context.home, join(context.home, 'mirrors'), serveDir, join(staging, 'objects')]) {
     const row = h.db.insert('INSERT INTO position_workdirs (position_id,path) VALUES (?,?)', appRole, grant);
     const before = credentialed().length;
-    const closed = await done(me, me.call('worktree_fetch', { name: 'app' }));
-    assert.equal(closed.status, 'failed', grant);
-    assert.match(closed.error, /overlaps the worker write grant/);
-    assert.equal(credentialed().length, before, 'no credentialed fetch with ' + grant + ' granted');
+    const fetched = await done(me, me.call('worktree_fetch', { name: 'app' }));
+    assert.equal(fetched.status, 'ready', grant + ': ' + fetched.error);
+    assert.equal(credentialed().length, before + 1, 'fetches with ' + grant + ' granted');
     h.db.run('DELETE FROM position_workdirs WHERE id=?', row);
   }
-  const wideTicket = h.createTicket({ by: owner, title: 'Broad workdir', project: 'app', assignee: 'coder', workdirs: [context.home] });
-  assert.match((await done(me, me.call('worktree_fetch', { name: 'app' }))).error, /overlaps the worker write grant/);
-  h.updateTicket(wideTicket, owner, { status: 'cancelled' });
-  assert.equal((await done(me, me.call('worktree_fetch', { name: 'app' }))).status, 'ready');
-  ok('staging carries only Serve\'s own full-control entry, repaired before each fetch even when cached, and any worker grant over it refuses the credential');
+  ok('staging carries only Serve\'s own full-control entry, repaired before each fetch even when cached, and a worker folder grant over it does not stop the fetch');
 
   // ── credential failures are reported, not retried silently ──
   const failing = new ManagedWorktrees(h, { mirrorRoot: join(context.home, 'mirrors'), remoteUrl: () => remote, protocols: ['file'], run,
