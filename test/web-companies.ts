@@ -10,7 +10,7 @@ import { DB } from '../src/db.ts';
 import { Harness } from '../src/harness.ts';
 import { startWeb } from './fixtures/web-authenticated.ts';
 import { registerCompany } from '../src/company-registration.ts';
-import { FencedHarness, openStartupWebCompanies, openWebCompanies, secondaryAllows, SCHEDULED_TOOLS, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
+import { FencedHarness, openStartupWebCompanies, openWebCompanies, secondaryAllows, SECONDARY_TOOLS, SECONDARY_ROUTES } from '../src/web-companies.ts';
 import { TOOLS } from '../src/tools.ts';
 const TOOL_NAMES = TOOLS.map(t => t.name);
 
@@ -67,7 +67,7 @@ const headcount = company('headcount');
   const companies = openWebCompanies(headcount.h, 'operator', undefined);
   assert.deepEqual(companies.list.map(c => [c.id, c.name, c.primary]), [['headcount', 'Headcount', true]]);
   const { web, call } = await listen(headcount.h, companies);
-  assert.deepEqual((await call('/api/company-registry')).json, { companies: [{ id: 'headcount', name: 'Headcount', primary: true }] });
+  assert.deepEqual((await call('/api/company-registry')).json, { companies: [{ id: 'headcount', name: 'Headcount' }] });
   for (const path of ['state', 'ticket/T-1', 'tickets', 'positions', 'conversation-page', 'inbox', 'accounts', 'settings', 'staff/operator']) {
     const [plain, scoped] = [await call('/api/' + path), await call('/api/company/headcount/' + path)];
     assert.equal(scoped.status, 200, path);
@@ -315,20 +315,31 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
   assert.equal((await call('/api/company/openwatt/tool/session_interrupt', { session: 'S-1' })).status, 403, 'an unscheduled mount cannot stop a turn');
   assert.deepEqual(others(), untouched, 'Headcount and OpenWatt are unchanged');
 
-  // Process-wide controls stay with the Serve company, even for a scheduled one.
-  const serveOnly: [string, unknown][] = [
-    ['tool/host_restart', { dry_run: false }], ['tool/review_request', { ticket: 'T-1' }], ['tool/review_rebase', { ticket: 'T-1' }],
-    ['tool/land_request', {}], ['tool/account_define', { name: 'x' }], ['tool/account_delete', { name: 'claude' }],
-    ['tool/vault_store', {}], ['tool/vault_fetch', {}], ['tool/pr_policy_set', {}], ['tool/future_tool', {}],
-    ['tool/position_define', { slug: 'manager', codex_sandbox: 'full' }], ['accounts/refresh', {}],
+  // A company this Serve runs has every company capability: each of these reaches its own handler in BeautifulCode (which
+  // may still refuse the arguments), never the fence. OpenWatt, with no runtime here, keeps refusing them all.
+  const companyWide: [string, unknown][] = [
+    ['tool/host_restart', { dry_run: true }], ['tool/review_request', { ticket: 'T-1' }], ['tool/review_rebase', { ticket: 'T-1' }],
+    ['tool/land_request', {}], ['tool/account_define', { name: 'x' }], ['tool/vault_store', {}], ['tool/vault_fetch', {}],
+    ['tool/pr_policy_set', {}], ['tool/forge_connection_get', {}], ['tool/forge_project_repository_set', {}],
+    ['tool/forge_ci_policy_set', {}], ['tool/position_define', { slug: 'manager', codex_sandbox: 'full' }],
   ];
-  const bcBefore = counts(bcRun);
-  for (const [path, body] of serveOnly) {
+  const owShell = ow.position('manager').codex_sandbox;
+  for (const [path, body] of companyWide) {
     const r = await call(`/api/company/beautifulcode/${path}`, body);
-    assert.equal(r.status, 403, path);
-    assert.match(r.json.error, /belongs to the headcount Serve company/, path);
+    assert.doesNotMatch(JSON.stringify(r.json), /Not available for company/, path);
+    assert.notEqual(r.status, 403, path);
+    const fenced = await call(`/api/company/openwatt/${path}`, body);
+    assert.equal(fenced.status, 403, path);
+    assert.match(fenced.json.error, /no runtime here/, path);
   }
-  assert.equal(counts(bcRun), bcBefore);
+  assert.equal(bcRun.position('manager').codex_sandbox, 'full', 'Shell access is set where Serve runs the company');
+  assert.equal(ow.position('manager').codex_sandbox, owShell);
+  assert.equal((await call('/api/company/beautifulcode/state')).json.host_restartable, false,
+    'only a Host that can restart Serve offers it');
+  for (const path of ['forge/accounts', 'project/same/forge']) {
+    assert.equal((await call(`/api/company/beautifulcode/${path}`)).status, 200, path);
+    assert.equal((await call(`/api/company/openwatt/${path}`)).status, 403, path);
+  }
   for (const prefix of ['/api/company', '/api/companies']) {
     const path = prefix + '/openwatt/session-import';
     assert.equal((await call(path + '/accounts')).status, 403);
@@ -346,14 +357,9 @@ const three = config([{ id: 'headcount', home: headcount.context.home }, { id: '
     assert.match(r.json.error, /no runtime here/, tool);
   }
   assert.deepEqual(others(), untouched);
-  // The table: a scheduled company adds exactly the runtime tools; every one of them is a real tool.
-  for (const name of TOOL_NAMES) assert.equal(secondaryAllows('POST /api/tool/:name', name, {}, true),
-    SCHEDULED_TOOLS.has(name) || (Object.hasOwn(SECONDARY_TOOLS, name) && name !== 'staff_hire'), name);
-  assert.ok([...SCHEDULED_TOOLS].every(name => TOOL_NAMES.includes(name)));
-  assert.equal(secondaryAllows('POST /api/accounts/refresh', undefined, {}, true), false);
   await web.close();
   bcRun.db.raw.close();
-  pass('a scheduled company takes hire, spawn, pause, lifecycle, session and wake actions through the selector; process-wide controls and unscheduled mounts stay refused');
+  pass('a scheduled company has every company capability through the selector, as the Serve company does; unscheduled mounts stay fenced');
 }
 
 // 6. Bad bindings refuse startup and leave no secondary handle open.

@@ -1306,7 +1306,7 @@ function renderSide() {
       try { await tool('host_pause',{paused:!paused}); await refresh(); } catch(error) {alert(error.message);}
     }}, paused ? 'Resume all agents' : 'Pause all agents'));
   }
-  if (injectedContext===undefined && S.host && S.can_restart) {
+  if (injectedContext===undefined && S.host && S.can_restart && S.host_restartable!==false) {
     const restartEpoch=contextEpoch;
     const currentRestart=()=>injectedContext===undefined && contextEpoch===restartEpoch;
     hoststate.append(el('button', {onclick:async()=>{
@@ -4123,7 +4123,7 @@ async function viewInbox() {
 }
 
 window.addEventListener('hashchange', route);
-// T-219: the registry lists every company whose database has a verified company record, Headcount first.
+// T-219: the registry lists every company this user may open whose database has a verified company record.
 const LAST_COMPANY = userStorage('headcount.company');
 async function startCompanies() {
   let registry = [];
@@ -4136,10 +4136,10 @@ async function startCompanies() {
   companyNames = new Map(registry.map(c => [c.id, c.name]));
   renderUnknownWrites(); // Resolve retained origin labels after the registry read; never settle or replay them.
   if (!COMPANY) {
-    // Unqualified deep links are Headcount links; a bare / resumes the last selection that is still registered.
-    const primary = registry.find(c => c.primary) || registry[0];
+    // A bare / resumes the last company this user opened, else their first granted one. An unqualified deep link from before
+    // company paths opens in the first listed company, where those links were written.
     let last = null; try { last = localStorage.getItem(LAST_COMPANY); } catch {}
-    const target = location.hash ? primary : registry.find(c => c.id === last) || primary;
+    const target = location.hash ? registry[0] : registry.find(c => c.id === last) || registry[0];
     location.replace(`/c/${encodeURIComponent(target.id)}/${location.hash}`);
     return false;
   }

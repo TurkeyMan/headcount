@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import type { inServeForgeFixture } from './in-serve-forge.ts';
+
+/** The directory of the git executable, for a Serve that runs managed mirror fetches. */
+function gitDir() {
+  const found = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['git'], { encoding: 'utf8' }).split(/\r?\n/)[0].trim();
+  return dirname(found);
+}
 
 async function portOf(server: Server) {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -45,11 +51,13 @@ export async function runForgeServe<T>(fixture: Awaited<ReturnType<typeof inServ
   const marker = join(fixture.root, 'github-token-interruption');
   if (exitOn) rmSync(marker, { force: true });
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', preload,
-    join(import.meta.dirname, '../../src/cli.ts'), 'serve', '--as', 'operator', '--max', '0', '--port', String(port), '--auth-db', fixture.authDb], {
+    join(import.meta.dirname, '../../src/cli.ts'), 'serve', '--as', 'operator', '--max', '0', '--port', String(port), '--auth-db', fixture.authDb,
+    ...(fixture.registryPath ? ['--companies', fixture.registryPath] : [])], {
     env: fixture.h.context.childEnv({ ...env, HARNESS_FIXTURE_HOME_ONLY: '1', HARNESS_PR_LIFECYCLE: 'off',
-      PATH: dirname(process.execPath), HOME: fixture.root, USERPROFILE: fixture.root, APPDATA: fixture.root, LOCALAPPDATA: fixture.root,
+      PATH: [dirname(process.execPath), ...(fixture.git.remote ? [gitDir()] : [])].join(delimiter), HOME: fixture.root, USERPROFILE: fixture.root, APPDATA: fixture.root, LOCALAPPDATA: fixture.root,
       ProgramW6432: join(fixture.root, 'absent-program-files'),
       HARNESS_FIXTURE_GITHUB_URL: gateway, ...(configured ? { HARNESS_FORGE_CONFIG: fixture.configPath } : {}),
+      ...(fixture.git.remote ? { HARNESS_FIXTURE_GIT_REMOTE: fixture.git.remote, HARNESS_FIXTURE_GIT_LOG: fixture.git.log } : {}),
       ...(exitOn ? { HARNESS_FIXTURE_GITHUB_EXIT: exitOn, HARNESS_FIXTURE_GITHUB_EXIT_MARKER: marker } : {}) }),
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });

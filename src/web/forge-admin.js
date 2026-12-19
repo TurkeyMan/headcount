@@ -82,7 +82,7 @@ async function mount({host, read, write, current, onSave}, title, render) {
   try {
     await refresh();
   } catch {
-    // The projected route is available only to a primary-company manager.
+    // The projected route is available only to a manager of this company.
   }
   return { refresh };
 }

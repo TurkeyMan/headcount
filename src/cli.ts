@@ -136,8 +136,9 @@ const HELP = `harness — agent cooperation harness
   init --company-name "Company" [--me handle] [--name "Your Name"]  create the database with a company record and a starter org
   company-register --name "Company" --owner handle  register the existing owning DB; never rename runtime ID
   company-check                            read-only existing DB company identity check
-  auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]
-                                             create the first Serve admin (password from standard input)
+  auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]... [--grant-all <handle>]
+                                             create the first Serve admin (password from standard input); with several
+                                             registered companies, name each grant or grant one handle everywhere
   serve [--port 4780] [--max N] [--companies file.json]  host agents and web; optional extra company databases in the selector
   restart [--dry-run]                       gracefully restart the running host (manager only)
   pilot-request <pilot-directory>            submit the enrolled request to an enabled Serve
@@ -172,26 +173,36 @@ async function main() {
       const { activeHuman } = await import('./web-auth.ts');
       const { openStartupWebCompanies } = await import('./web-companies.ts');
       const username = flag('username'), email = flag('email'), name = flag('name'), requested: string[] = [];
-      const authDb = flag('auth-db'), registry = flag('companies');
+      const authDb = flag('auth-db'), registry = flag('companies'), grantAll = flag('grant-all');
       while (argv.includes('--grant')) {
         const value = flag('grant');
         if (!value) throw new HarnessError('Use --grant <company>:<handle>.');
         requested.push(value);
       }
-      if (!username || argv.length !== 1) throw new HarnessError('Usage: harness auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]');
+      if (!username || argv.length !== 1) throw new HarnessError('Usage: harness auth-bootstrap --username <handle> [--email <address>] [--name <display>] [--grant <company>:<handle>]... [--grant-all <handle>]');
       const operator = h.staff(me()).handle;
       const companies = openStartupWebCompanies(h, operator, registry);
       try {
-        const primary = companies.list.find(c => c.primary) ?? { id: h.context.id, name: 'Headcount', primary: true, operator, h };
-        const person = activeHuman(primary, operator);
-        const grants = new Map(person ? [[primary.id, person.id]] : []);
+        // Every registered company is granted the same way. Without a registry, Serve serves just this database.
+        const all = companies.list.length ? companies.list : [{ id: h.context.id, name: 'Headcount', primary: true, operator, h }];
+        const grants = new Map<string, number>();
+        let person: { name: string } | undefined;
+        const grant = (company: (typeof all)[number], handle: string) => {
+          const local = activeHuman(company, handle);
+          if (!local) throw new HarnessError(`Company ${company.id} has no active local human @${handle}.`);
+          grants.set(company.id, local.id);
+          person ??= local;
+        };
+        if (grantAll) for (const company of all) grant(company, grantAll);
         for (const value of requested) {
           const [companyId, handle, extra] = value.split(':');
-          const company = companyId === primary.id ? primary : companies.get(companyId);
-          const local = company && handle && !extra ? activeHuman(company, handle) : null;
-          if (!local) throw new HarnessError('Each grant must name a mounted company and an active local human.');
-          grants.set(companyId, local.id);
+          const company = all.find(c => c.id === companyId);
+          if (!company || !handle || extra) throw new HarnessError('Each grant must name a mounted company and an active local human.');
+          grant(company, handle);
         }
+        // A single company needs no grant flag: the operator is granted there, as a peer list of one.
+        if (!grants.size && all.length === 1) grant(all[0], operator);
+        if (!grants.size) throw new HarnessError('Name the companies this user may open: --grant <company>:<handle> or --grant-all <handle>.');
         const auth = new ServeAuth(serveAuthPath(h.context.home, authDb));
         try {
           if (auth.hasUsers()) throw new HarnessError('The first Serve user already exists.');
@@ -217,12 +228,16 @@ async function main() {
       // T-219: Headcount (this database) plus any registered company databases, each verified against its own company record.
       const companies = cmd === 'daemon' ? undefined : (await import('./web-companies.ts')).openStartupWebCompanies(
         h, h.staff(me()).handle, companyConfig, startupConfig);
-      const githubForge = cmd === 'serve' ? (await import('./github-forge.ts')).openGithubForge(h, startupConfig!, process.env, console.error, authDb) : undefined;
+      // One credential store and App configuration for Serve; each company Serve runs gets its own forge over them.
+      const githubForges = cmd === 'serve' ? (await import('./github-forge.ts')).openGithubForges(h.context.home, startupConfig!, process.env, console.error, authDb) : undefined;
+      const githubForge = githubForges?.open(h);
+      const companyForges = new Map<string, import('./github-forge.ts').GithubForge>();
       let prStatuses: import('./pr-status.ts').PrStatusCache | undefined;
       let host: import('./host.ts').Host | undefined;
       let companyHosts: import('./serve-companies.ts').ServeCompanies | undefined;
       let pilot: ReturnType<typeof import('./serve-pilot.ts').openServePilot>;
       let prLifecycle: import('./pr-lifecycle.ts').PrLifecycle | undefined;
+      const companyLifecycles: import('./pr-lifecycle.ts').PrLifecycle[] = [];
       let web: ReturnType<typeof import('./web.ts').startWeb> | undefined;
       let stopping = false;
       let preparingLandingRestart = false;
@@ -236,7 +251,7 @@ async function main() {
           // T-307: a shutdown that won the race against Serve startup still owns what startup opened before the web took it.
           if (!closed) { prStatuses?.dispose(); companies?.close(); }
           // T-247: no GitHub action starts after this; the pass in flight is drained (its gh killed) before the DB closes.
-          const lifecycle = prLifecycle?.stop();
+          const lifecycle = Promise.all([prLifecycle, ...companyLifecycles].map(l => l?.stop()));
           // Every company drains together; the Serve company's clean marker waits for all of them.
           const companiesStopped = companyHosts?.stop(500, 20_000);
           await host?.stop(500, 20_000, [closed, lifecycle, pilotStopped, companiesStopped].filter(p => p !== undefined));
@@ -328,36 +343,38 @@ async function main() {
       if (cmd !== 'web') {
         const { Host } = await import('./host.ts');
         // T-247: PR ready/draft transitions and the behind-master nudge, through this host's own gh identity, on the host tick.
-        prLifecycle = process.env.HARNESS_PR_LIFECYCLE === 'off' ? undefined
-          : new (await import('./pr-lifecycle.ts')).PrLifecycle(h, { log: console.error });
-        let worktreeQueue: import('./worktree-requests.ts').WorktreeQueue | undefined;
+        const { PrLifecycle } = await import('./pr-lifecycle.ts');
+        const { WorktreeQueue } = await import('./worktree-requests.ts');
+        const { ForgeScheduler } = await import('./forge-host.ts');
+        const { forgeServiceTransport } = await import('./forge-service.ts');
         const worktreeRepos = process.env.HARNESS_WORKTREE_REPOS;
-        if (cmd === 'serve' && worktreeRepos !== undefined) {
-          try {
-            const { WorktreeQueue } = await import('./worktree-requests.ts');
-            worktreeQueue = new WorktreeQueue(h, [checkoutDir, realpathSync(h.context.home),
-              ...(companies?.list.map(c => realpathSync(c.h.context.home)) ?? [])], worktreeRepos);
-          } catch (error) { console.error('[host] worktree requests disabled: ' + (error as Error).message); }
-        }
-        let forge: import('./forge-host.ts').ForgeScheduler | undefined;
-        if (githubForge) {
-          const { ForgeScheduler } = await import('./forge-host.ts');
-          const { forgeServiceTransport } = await import('./forge-service.ts');
-          forge = new ForgeScheduler(h, forgeServiceTransport(h, githubForge));
-        }
-        // Serve-managed mirrors and worktrees, one set per scheduled company, all reading through Serve's forge credentials.
+        const protectedRoots = cmd === 'serve' && worktreeRepos !== undefined ? [checkoutDir, realpathSync(h.context.home),
+          ...(companies?.list.map(c => realpathSync(c.h.context.home)) ?? [])] : [];
         const { ManagedWorktrees } = await import('./managed-worktrees.ts');
-        const managedWorktrees = (company: typeof h) => {
-          if (cmd !== 'serve' || !githubForge) return undefined;
-          try { return new ManagedWorktrees(company, { credentials: (ch, account, repo, write) => githubForge.gitToken(ch, account, repo, write) }); }
-          catch (error) { console.error(`[host] managed worktrees disabled for ${company.context.id}: ${(error as Error).message}`); }
+        // The same company duties for every company this Serve runs, each bound to that company's own handle: PR ready and
+        // draft transitions, worktree requests for its own projects, observation through its own forge accounts, and
+        // Serve-managed mirrors and worktrees that read through that same forge and advance on its verified merges.
+        const { ForgeWriter } = await import('./forge-writes.ts');
+        const companyDuties = (ch: import("./harness.ts").Harness, githubForge?: import('./github-forge.ts').GithubForge) => {
+          const lifecycle = process.env.HARNESS_PR_LIFECYCLE === 'off' ? undefined : new PrLifecycle(ch, { log: console.error });
+          let worktreeQueue: import('./worktree-requests.ts').WorktreeQueue | undefined;
+          if (protectedRoots.length) {
+            try { worktreeQueue = new WorktreeQueue(ch, protectedRoots, worktreeRepos!); }
+            catch (error) { console.error(`[host] ${ch.context.id}: worktree requests disabled: ` + (error as Error).message); }
+          }
+          const forge = githubForge && new ForgeScheduler(ch, forgeServiceTransport(ch, githubForge));
+          if (forge) forge.writer = new ForgeWriter(ch, githubForge);
+          let managedWorktrees: import('./managed-worktrees.ts').ManagedWorktrees | undefined;
+          if (cmd === 'serve' && githubForge) {
+            try { managedWorktrees = new ManagedWorktrees(ch, { credentials: (company, account, repo, write) => githubForge.gitToken(company, account, repo, write) }); }
+            catch (error) { console.error(`[host] managed worktrees disabled for ${ch.context.id}: ${(error as Error).message}`); }
+          }
+          if (forge && managedWorktrees) { const mirrors = managedWorktrees; forge.onMerge = merge => mirrors.advance(merge.key.connection, merge.key.repository); }
+          return { lifecycle, worktreeQueue, forge, managedWorktrees };
         };
-        const primaryWorktrees = managedWorktrees(h);
-        if (forge && githubForge) {
-          const { ForgeWriter } = await import('./forge-writes.ts');
-          forge.writer = new ForgeWriter(h, githubForge);
-        }
-        if (forge && primaryWorktrees) forge.onMerge = merge => primaryWorktrees.advance(merge.key.connection, merge.key.repository);
+        const duties = companyDuties(h, githubForge);
+        prLifecycle = duties.lifecycle;
+        const { worktreeQueue, forge, managedWorktrees: primaryWorktrees } = duties;
         const maxFlag = flag('max');
         // Serve schedules every registered company on one cap. An enabled one-turn pilot, or one still in custody, keeps its company off it.
         let scheduled = cmd === 'serve' ? companies?.list.filter(c => !c.primary) ?? [] : [];
@@ -391,7 +408,17 @@ async function main() {
           landingTick: () => { if (!stopping) void landings?.tick(); if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
         host = group ? group.primary(h, shared => new Host(h, primaryOptions(shared))) : new Host(h, primaryOptions());
         for (const company of scheduled) {
-          try { group!.company(company, (ch, shared) => new Host(ch, { ...shared, managedWorktrees: managedWorktrees(ch) })); }
+          try {
+            group!.company(company, (ch, shared) => {
+              const companyForge = githubForges?.open(ch);
+              const d = companyDuties(ch, companyForge);
+              const companyHost = new Host(ch, { ...shared, worktreeQueue: d.worktreeQueue, forge: d.forge, managedWorktrees: d.managedWorktrees,
+                landingTick: () => { if (!stopping && !preparingLandingRestart) void d.lifecycle?.tick(); } });
+              if (companyForge) companyForges.set(ch.context.id, companyForge);
+              if (d.lifecycle) companyLifecycles.push(d.lifecycle);
+              return companyHost;
+            });
+          }
           catch (error) { console.error(`[host] ${company.id} is not scheduled: ${(error as Error).message}`); }
         }
         companyHosts = group;
@@ -421,7 +448,8 @@ async function main() {
         prStatuses = openStartupPrStatuses(h, startupConfig!, PR_STATUS_COMPANY_ID);
         const scheduledCompanies = companyHosts;
         try { web = startWeb(h, { me: who, port, companies, prStatuses, githubForge, authDb,
-          scheduled: scheduledCompanies ? id => scheduledCompanies.harnessOf(id) : undefined, onListening: () => {
+          scheduled: scheduledCompanies ? id => scheduledCompanies.harnessOf(id) : undefined,
+          githubForgeOf: id => companyForges.get(id), onListening: () => {
           if (!stopping) { landings?.markServeReady(); pilot?.start(); }
         },
           portSource: portFlag !== undefined ? 'CLI --port' : process.env.PORT !== undefined ? 'PORT environment' : 'CLI default',

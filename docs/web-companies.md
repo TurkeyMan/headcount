@@ -54,27 +54,27 @@ Each write is journalled in `localStorage` (`headcount.writes`) before it is sen
 - **Secondaries:** web close stops accepting connections, waits for every admitted company-qualified handler to settle, then closes the owned secondary handles. A listen error closes them too.
 - **Client abort (T-203 case):** a handler whose client disconnects mid-request still counts as admitted. Close waits for it to settle before closing owned handles. Two tests: (a) a secondary handler admitted and paused after parsing, whose client then disconnects; the owned DB stays open and usable until the handler is released, then close completes and closes it; (b) the parser case, half a request body then a dropped socket.
 
-## Secondary action table
+## Companies with no runtime here
 
-Headcount keeps every route and tool unchanged. For a secondary company that this Serve does not schedule (a mount under
-`web` or `daemon`, or a company whose Host could not start), nothing may queue, wake, restart or probe a runtime through
-the web app. The table lives in `SECONDARY_ROUTES` and `SECONDARY_TOOLS` in `src/web-companies.ts`. It is an
-allowlist: any route or tool missing from it, including tools added later, is refused with **403 before its handler runs**,
-before any DB access for that request.
+Every company this Serve runs has the same routes and tools. For a registered company that this Serve does not run (a mount
+under `web` or `daemon`, a company kept on its pilot, or one whose Host could not start), nothing may queue, wake, restart or
+probe a runtime through the web app. The table lives in `SECONDARY_ROUTES` and `SECONDARY_TOOLS` in `src/web-companies.ts`.
+It is an allowlist: any route or tool missing from it, including tools added later, is refused with **403 before its handler
+runs**, before any DB access for that request.
 
-### Scheduled companies
+### Companies this Serve runs
 
-When `serve` schedules the company (stage C of `company-rollout-runbook.md`), the web serves it on that company's
-scheduling handle instead of the fenced one, and also allows the runtime tools in `SCHEDULED_TOOLS`. Those are agent hires,
-`worker_spawn`, `staff_pause`, `staff_retire`, `staff_delete`, `staff_handover`, `handover_give`, the `session_*` actions,
-deleting an occupied role, wake broadcasts, and `host_pause` (Serve administrators only, as for Headcount). Each acts only on
-the selected company, and its own Host carries the work out. `host_pause` there pauses that company alone; Headcount's pause
-still holds every company.
+When `serve` runs a company's Host, the web serves that company on its scheduling handle instead of the fenced one, with
+every company capability: worker controls and session imports, reviews, PR policy, forge accounts, project repositories and
+the CI gate, AI accounts, Shell access (`codex_sandbox`), the vault and every other company tool. Each acts only on the
+selected company, and its own Host carries the work out. Each such Host also runs that company's own forge observation,
+PR ready/draft transitions and worktree requests. The condition is the Serve's actual scheduler membership
+(`ServeCompanies.harnessOf`), not the registry entry.
 
-Everything else keeps the record boundary and is refused with "this action belongs to the `<id>` Serve company":
-restarts, landings, review requests and rebases, PR policy, forge, account administration and usage refresh, Shell access
-(`codex_sandbox`), session imports, the vault and unclassified tools. The condition is the Serve's actual scheduler
-membership (`ServeCompanies.harnessOf`), not the registry entry.
+Serve-wide controls are for Serve administrators from any company: `host_restart`, `host_pause` and `host_hold_release`,
+the `land_*` tools, and GitHub App connection. A company's pause holds that company alone; the pause of the database Serve
+was started with still holds every company. Restart is offered only where that company's Host can restart Serve, which
+until Serve-level controls exist is the Serve database's own Host.
 
 Classes:
 - **read:** no writes.

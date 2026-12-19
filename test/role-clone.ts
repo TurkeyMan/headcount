@@ -167,12 +167,11 @@ try {
   assert.throws(() => h.position('lead'), /No such position/);
   ok('delete removes vacant roles and refuses occupied roles and roles others report to');
 
-  // ── secondary companies: clone is a record write; delete stays vacant-only unless the company is scheduled here ──
+  // ── a mount with no runtime here: clone is a record write; delete stays vacant-only (a company Serve runs is unfenced) ──
   assert.equal(secondaryAllows('POST /api/tool/:name', 'position_clone', { source: 'a', slug: 'b', title: 'B' }), true);
   assert.equal(secondaryAllows('POST /api/tool/:name', 'position_delete', { slug: 'a' }), true);
   assert.equal(secondaryAllows('POST /api/tool/:name', 'position_delete', { slug: 'a', expected_occupants: ['x'] }), false);
-  assert.equal(secondaryAllows('POST /api/tool/:name', 'position_delete', { slug: 'a', expected_occupants: ['x'] }, true), true);
-  ok('secondary rules: clone allowed, vacant delete allowed, occupied delete only where scheduled');
+  ok('unscheduled mount rules: clone allowed, vacant delete allowed, occupied delete refused');
 } finally {
   h.db.raw.close();
   rmSync(root, { recursive: true, force: true, maxRetries: 3 });

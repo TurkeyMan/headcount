@@ -58,12 +58,30 @@ try {
 
   const cli = join(import.meta.dirname, '..', 'src', 'cli.ts');
   const password = 'Disposable Serve fixture admin password!';
-  const boot = () => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'auth-bootstrap', '--as', 'operator',
-    '--username', 'admin', '--email', 'admin@example.test', '--name', 'Fixture administrator', '--auth-db', authDb,
-    '--companies', registryPath, '--grant', 'secondary:reader'], {
+  const bootInto = (db: string, ...grants: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'auth-bootstrap', '--as', 'operator',
+    '--username', 'admin', '--email', 'admin@example.test', '--name', 'Fixture administrator', '--auth-db', db,
+    '--companies', registryPath, ...grants], {
     env: { ...process.env, HARNESS_HOME: primary.context.home, HARNESS_COMPANY: primary.context.id },
     input: password + '\n', encoding: 'utf8', timeout: 10_000,
   });
+  // Every registered company is granted explicitly and the same way, the Serve's own database included.
+  const none = bootInto(authDb);
+  assert.notEqual(none.status, 0, 'several companies need named grants');
+  assert.match(none.stderr, /--grant <company>:<handle> or --grant-all <handle>/);
+  assert.notEqual(bootInto(authDb, '--grant-all', 'worker').status, 0, 'grants name active local humans in every company');
+  const everywhere = join(authDb, '..', 'grant-all.db');
+  assert.equal(bootInto(everywhere, '--grant-all', 'reader').status, 0);
+  const allGrants = new ServeAuth(everywhere);
+  try {
+    assert.deepEqual(allGrants.grants().map(g => g.company_id).sort(), ['primary', 'secondary']);
+  } finally { allGrants.close(); }
+  const onlySecondary = join(authDb, '..', 'secondary-only.db');
+  assert.equal(bootInto(onlySecondary, '--grant', 'secondary:reader').status, 0, 'no company is granted implicitly');
+  const secondaryGrants = new ServeAuth(onlySecondary);
+  try {
+    assert.deepEqual(secondaryGrants.grants().map(g => g.company_id), ['secondary']);
+  } finally { secondaryGrants.close(); }
+  const boot = () => bootInto(authDb, '--grant', 'primary:operator', '--grant', 'secondary:reader');
   const first = boot();
   assert.equal(first.status, 0, first.stderr);
   assert.doesNotMatch(first.stdout + first.stderr, /Disposable Serve fixture admin password/);

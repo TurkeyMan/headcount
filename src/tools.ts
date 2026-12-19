@@ -431,7 +431,7 @@ tool('ticket_list', 'List tickets, soonest due and highest priority first. With 
   const me = c.h.staff(c.staffId).handle;
   return c.h.listTickets({ ...a, assignee: a.mine ? me : a.assignee, owner: a.owned ? me : undefined, open_only: !a.include_closed && !a.status });
 });
-tool('worktree_request', 'Ask primary Serve to create this ticket’s Git worktree in a project destination within an existing write grant. Use the returned request number with worktree_status. An exact retry preserves a matching checkout and local changes. On Windows, Confined can edit checkout files, but Git add and commit hit the protected index.lock. Git publication is verified under Full access.', {
+tool('worktree_request', 'Ask Serve to create this ticket’s Git worktree in a project destination within an existing write grant. Use the returned request number with worktree_status. An exact retry preserves a matching checkout and local changes. On Windows, Confined can edit checkout files, but Git add and commit hit the protected index.lock. Git publication is verified under Full access.', {
   ticket: id('T-12'), path: z.string().min(1).max(1024).describe('Absolute destination directory'),
 }, (c, a) => requestWorktree(c.h, parseId(a.ticket), c.staffId, c.sessionId, a.path), true);
 tool('worktree_status', 'Read a worktree_request result (request) or a worktree_create, worktree_fetch or worktree_remove result (operation). When ready, a create returns the path, branch, repository and pinned base commit.', {

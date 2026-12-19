@@ -1,7 +1,7 @@
 import { disposableHome } from './disposable-home.ts';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { seedFixtureLogin } from './auth-client.ts';
 
@@ -12,7 +12,8 @@ export const GITHUB_PAT = 'github_pat_fixture_credential';
 export const CLASSIC_PAT = 'ghp_fixtureClassicCredential';
 export const INVALID_PAT = 'ghp_fixtureInvalidCredential';
 
-export async function inServeForgeFixture(configured = true) {
+/** peer: a second registered company in the same Serve, with the same local handles and project, granted to the same login. */
+export async function inServeForgeFixture(configured = true, { peer: withPeer = false } = {}) {
   const root = realpathSync.native(disposableHome('harness-github-app-'));
   process.env.HARNESS_HOME = join(root, 'company');
   const [{ Harness }, { DB }, { CompanyContext }, { registerCompany }, { openWebCompanies }, { GithubForge, openGithubForge },
@@ -20,15 +21,24 @@ export async function inServeForgeFixture(configured = true) {
     import('../../src/harness.ts'), import('../../src/db.ts'), import('../../src/company.ts'), import('../../src/company-registration.ts'),
     import('../../src/web-companies.ts'), import('../../src/github-forge.ts'), import('../../src/web.ts'), import('../../src/github-token-store.ts'),
   ]);
-  const h = new Harness(new DB(new CompanyContext(process.env.HARNESS_HOME, 'fixture-forge')));
-  const operator = h.hire({ handle: 'operator', kind: 'human' });
-  registerCompany(h.db, { name: 'Forge fixture', owner: 'operator' });
-  h.setStartupGuidance(operator.id, { company: { name: 'Forge fixture', text: '' } });
-  h.defineProject({ by: operator.id, slug: 'repo', name: 'Repository project' });
-  h.prHeadReader = () => ({ head: HEAD, state: 'OPEN' });
-  const companies = openWebCompanies(h, 'operator', undefined);
+  const company = (home: string, id: string, name: string) => {
+    const ch = new Harness(new DB(new CompanyContext(home, id)));
+    const person = ch.hire({ handle: 'operator', kind: 'human' });
+    registerCompany(ch.db, { name, owner: 'operator' });
+    ch.setStartupGuidance(person.id, { company: { name, text: '' } });
+    ch.defineProject({ by: person.id, slug: 'repo', name: 'Repository project' });
+    ch.prHeadReader = () => ({ head: HEAD, state: 'OPEN' });
+    return { ch, person };
+  };
+  const { ch: h, person: operator } = company(process.env.HARNESS_HOME, 'fixture-forge', 'Forge fixture');
+  const peer = withPeer ? company(join(root, 'peer'), 'peer-forge', 'Peer forge fixture') : undefined;
+  const registryPath = peer ? join(root, 'companies.json') : undefined;
+  if (registryPath) writeFileSync(registryPath, JSON.stringify({ version: 2, revision: 'forge-fixture',
+    companies: [h, peer!.ch].map(c => ({ id: c.context.id, home: c.context.home, operator: 'operator' })) }));
+  const companies = openWebCompanies(h, 'operator', registryPath ? JSON.parse(readFileSync(registryPath, 'utf8')) : undefined);
   const authDb = join(root, 'auth.db');
-  const credentials = await seedFixtureLogin(authDb, [{ company_id: h.context.id, staff_id: operator.id }], configured);
+  const credentials = await seedFixtureLogin(authDb, [{ company_id: h.context.id, staff_id: operator.id },
+    ...(peer ? [{ company_id: peer.ch.context.id, staff_id: peer.person.id }] : [])], configured);
   const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
   const config = { appId: '100', clientId: 'fixtureclient', clientSecret: 'fixture-secret', privateKey: key,
     githubAdminIds: ['20'], githubOwnerIds: ['30'] };
@@ -48,6 +58,8 @@ export async function inServeForgeFixture(configured = true) {
   const installation = { id: 40, app_id: 100, account: { id: 30 }, repository_selection: 'selected',
     permissions: { checks: 'read', pull_requests: 'read', metadata: 'read' } };
   const calls: { path: string; method: string; etag?: string }[] = [];
+  /** GitHub writes, with which fixture token made each. */
+  const writes: { path: string; token: 'GITHUB_PAT' | 'CLASSIC_PAT'; body: Record<string, unknown> }[] = [];
   let challenge = '';
   // GitHub reports one fixed merge time with second precision.
   let mergedAt: string | undefined;
@@ -73,6 +85,14 @@ export async function inServeForgeFixture(configured = true) {
     const authorization = headers.get('authorization');
     if (authorization === 'Bearer ' + INVALID_PAT) return Response.json({ message: INVALID_PAT }, { status: 401 });
     const pat = authorization === 'Bearer ' + GITHUB_PAT || authorization === 'Bearer ' + CLASSIC_PAT;
+    if (path === '/repos/example/repository/pulls' && method === 'POST') {
+      assert.ok(pat, 'pull requests are created with a token account');
+      const body = JSON.parse(String(options!.body));
+      writes.push({ path, token: authorization === 'Bearer ' + GITHUB_PAT ? 'GITHUB_PAT' : 'CLASSIC_PAT', body });
+      return Response.json({ number: 8, node_id: 'PR_8', html_url: 'https://github.com/example/repository/pull/8', state: 'open',
+        merged: false, draft: body.draft, title: body.title, head: { sha: HEAD, ref: body.head, repo: { id: 42 } },
+        base: { ref: body.base, repo: { id: 42 } } }, { status: 201 });
+    }
     if (pat) assert.equal(method, 'GET');
     if (path === '/user') return json({ id: 20, login: 'fixture-user' });
     if (path === '/user/repos') {
@@ -108,14 +128,25 @@ export async function inServeForgeFixture(configured = true) {
     throw new Error('Unexpected GitHub fixture call ' + method + ' ' + path);
   };
   const tokenPath = join(root, 'github-credentials');
-  const forge = new GithubForge(h, configured ? config : undefined, mock as typeof fetch, Date.now, new GithubTokenStore(tokenPath));
+  const store = new GithubTokenStore(tokenPath);
+  const forge = new GithubForge(h, configured ? config : undefined, mock as typeof fetch, Date.now, store);
+  // In this process the peer is scheduled as Serve schedules it: its unfenced handle and its own forge over the shared store.
+  const peerForge = peer && new GithubForge(peer.ch, configured ? config : undefined, mock as typeof fetch, Date.now, store);
   let web!: ReturnType<typeof startWeb>;
   await new Promise<void>(onListening => { web = startWeb(h, { me: operator.handle, port: 0, companies, authDb,
-    publicOrigin: '', githubForge: forge, onListening }); });
-  return { h, web, operator, credentials, authDb, forge, calls, root, config, configPath, tokenPath, mock: mock as typeof fetch,
+    publicOrigin: '', githubForge: forge, onListening,
+    ...(peer ? { scheduled: (id: string) => id === peer.ch.context.id ? peer.ch : undefined,
+      githubForgeOf: (id: string) => id === peer.ch.context.id ? peerForge : undefined } : {}) }); });
+  return { h, web, operator, credentials, authDb, forge, calls, writes, root, config, configPath, tokenPath, mock: mock as typeof fetch,
+    peer: peer && { h: peer.ch, operator: peer.person, forge: peerForge! }, registryPath,
+    /** Set remote to a local repository to let Serve's managed mirrors fetch it; credential use is logged to log. */
+    git: { remote: undefined as string | undefined, log: join(root, 'git-credentials.log') },
     tokenInventory(repos: typeof tokenRepos) { tokenRepos = repos; },
     challenge(url: URL) { challenge = url.searchParams.get('code_challenge') ?? ''; },
     merged() { mergedAt = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString(); },
-    async close() { await web.close(); h.db.raw.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); },
+    async close() {
+      await web.close(); h.db.raw.close(); peer?.ch.db.raw.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    },
   };
 }
