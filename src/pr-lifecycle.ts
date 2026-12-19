@@ -28,17 +28,20 @@ export class ForgeUnavailable extends Error {}
 
 /**
  * PrApi through the company's forge accounts. The ticket's project chooses the account: the one through which that project
- * links the PR's repository, never another project's. Reads take it as it is; ready and draft need it opted into writes.
+ * links the PR's repository, never another project's. Reads take it as it is; ready and draft need a read-write link through
+ * an account opted into writes.
  */
 export function forgePrApi(h: Harness, forge: Pick<GithubForge, 'readable' | 'writable' | 'pull' | 'setDraft' | 'behindBy'>): PrApi {
   const open = async (pr: string, ticket: number, write: boolean, signal: AbortSignal) => {
     const { owner, repo, n } = parts(pr), name = `${owner}/${repo}`.toLowerCase();
-    const row = h.db.get<{ account_id: number; repo_id: string; access: string }>(`SELECT p.account_id, p.repo_id, a.access
+    const row = h.db.get<{ account_id: number; repo_id: string; access: string; link_access: string }>(`SELECT p.account_id, p.repo_id, a.access, p.access link_access
       FROM tickets t JOIN projects j ON j.id=t.project_id JOIN forge_project_repositories p ON p.project_id=j.id
       JOIN forge_account_repositories r ON r.account_id=p.account_id AND r.repo_id=p.repo_id JOIN forge_accounts a ON a.id=p.account_id
       WHERE t.id=? AND r.name=? AND j.status='active' AND a.state<>'disconnected' AND a.credential_ref IS NOT NULL`, ticket, name);
     if (!row) throw new ForgeUnavailable(`the ticket's project does not link ${name} through a connected forge account. ` +
       'A manager links it under Projects → Forge repositories');
+    if (write && row.link_access !== 'read_write') throw new ForgeUnavailable(`the ticket's project links ${name} read-only. ` +
+      'A manager allows writes under Projects → Forge repositories');
     if (write && row.access !== 'read_write') throw new ForgeUnavailable(`the ticket's project links ${name} through a read-only forge account. ` +
       'A human manager allows writes for it in Company Settings → Forge accounts');
     const target = await (write ? forge.writable(h, row.account_id, row.repo_id, signal) : forge.readable(h, row.account_id, row.repo_id, signal));

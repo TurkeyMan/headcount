@@ -339,6 +339,7 @@ CREATE TABLE IF NOT EXISTS forge_project_revisions (
 CREATE TABLE IF NOT EXISTS forge_project_repositories (
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, base TEXT NOT NULL,
+  access TEXT NOT NULL DEFAULT 'read_write' CHECK (access IN ('read_write','read_only')),
   PRIMARY KEY (project_id, repo_id),
   FOREIGN KEY (account_id, repo_id) REFERENCES forge_account_repositories(account_id, repo_id) ON DELETE CASCADE
 );
@@ -549,6 +550,7 @@ export class DB {
         this.ensureColumn('forge_issue_comments', 'ticket_link_id', 'INTEGER');
         this.ensureColumn('forge_accounts', 'github_login', 'TEXT');
         this.ensureColumn('forge_accounts', 'label', 'TEXT');
+        this.ensureColumn('forge_project_repositories', 'access', "TEXT NOT NULL DEFAULT 'read_write' CHECK (access IN ('read_write','read_only'))");
         this.ensureColumn('context', 'summary', "TEXT NOT NULL DEFAULT ''");
         if (this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='forge_connections'")) {
           // The singleton recorded company approvals, but had no evidence of project ownership.

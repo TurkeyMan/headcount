@@ -8,7 +8,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFil
 import { join } from 'node:path';
 import { CompanyContext } from '../src/company.ts';
 import { DB } from '../src/db.ts';
-import { forgeConnectionView, setForgeAccountAccess, setForgeCiPolicy, setProjectForgeRepository, setVerifiedGithubToken } from '../src/forge-config.ts';
+import { forgeConnectionView, projectForgeRepositories, setForgeAccountAccess, setForgeCiPolicy, setProjectForgeRepository, setVerifiedGithubToken } from '../src/forge-config.ts';
 import { ForgeScheduler } from '../src/forge-host.ts';
 import { forgeServiceTransport } from '../src/forge-service.ts';
 import { ForgeWriter } from '../src/forge-writes.ts';
@@ -208,6 +208,21 @@ try {
     reopened.raw.close();
   }
   ok('upgrading old forge queues preserves pending operations and accepts both PR merges and issue writes');
+
+  // Links made before per-link access keep writing.
+  const linksHome = new CompanyContext(join(root, 'legacy-links'), 'legacy-links');
+  const before = new Harness(new DB(linksHome), true);
+  const linker = before.hire({ handle: 'owner', kind: 'human' }).id;
+  const linked = before.defineProject({ by: linker, slug: 'app', name: 'App' }).id;
+  before.db.raw.exec(`DROP TABLE forge_project_repositories; CREATE TABLE forge_project_repositories (
+    project_id INTEGER NOT NULL, account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, base TEXT NOT NULL, PRIMARY KEY (project_id, repo_id));`);
+  before.db.run("INSERT INTO forge_project_repositories VALUES (?,1,'101','master')", linked);
+  before.db.raw.close();
+  const after = new DB(linksHome);
+  assert.equal(after.get<{ access: string }>('SELECT access FROM forge_project_repositories')!.access, 'read_write');
+  assert.throws(() => after.run("UPDATE forge_project_repositories SET access='admin'"), /CHECK/);
+  after.raw.close();
+  ok('existing project repository links upgrade to read-write access');
 
   // ── a GitHub stand-in for Git: a bare remote seeded with master ──
   const remote = join(root, 'remote.git'), seed = join(root, 'seed');
@@ -478,6 +493,69 @@ try {
   git(path, 'reset', '-q', '--hard', 'HEAD~1');
   ok('a queued write whose project link or role was revoked before it ran is refused before anything changes');
 
+  // A project may link the repository read-only while another links it read-write through the same write-enabled account.
+  const linkApp = (access?: 'read_write' | 'read_only') =>
+    setProjectForgeRepository(h, owner, { project: 'app', account_id: account.id, repository_id: '101', base: 'master', access });
+  setProjectForgeRepository(h, owner, { project: 'web', account_id: account.id, repository_id: '101', base: 'master', access: 'read_only' });
+  assert.deepEqual(forgeConnectionView(h).accounts.find(row => row.id === account.id)!.repositories[0].projects.map(row => ({ ...row })),
+    [{ project: 'P:app', base: 'master', access: 'read_write' }, { project: 'P:web', base: 'master', access: 'read_only' }]);
+  assert.throws(() => callTool({ h, staffId: owner }, 'forge_project_repository_set',
+    { project: 'web', account_id: account.id, repository_id: '101', base: 'master', access: 'admin' }), /read_write|read_only/);
+  const opState = (queued: { operation: number }) =>
+    h.db.get<{ state: string; error: string | null }>('SELECT state, error FROM managed_worktree_ops WHERE id=?', queued.operation)!;
+  const webCreate = web.call('worktree_create', { project: 'web', name: 'backend' });
+  await drain();
+  assert.equal(opState(webCreate).state, 'ready', opState(webCreate).error ?? '');
+  const webPath = join(web.home, 'backend');
+  assert.equal(git(webPath, 'rev-parse', 'origin/master'), git(remote, 'rev-parse', 'refs/heads/master'));
+  const webFetch = web.call('worktree_fetch', { name: 'backend' });
+  await drain();
+  assert.equal(opState(webFetch).state, 'ready', opState(webFetch).error ?? '');
+  assert.ok(Array.isArray(web.call('forge_issues', { repo: 'acme/app' }).issues), 'issue reads work on a read-only link');
+  assert.match(callTool({ h, staffId: webby, sessionId: web.id }, 'subscribe', { target_type: 'forge_repo', target: 'acme/app' }), /Subscribed/);
+  commit(webPath, 'web-change', 'nope');
+  const webWrites = h.db.get<{ n: number }>('SELECT count(*) n FROM forge_write_ops')!.n;
+  for (const [name, args] of [['worktree_push', { name: 'backend' }], ['pr_create', { name: 'backend', title: 'x' }],
+    ['pr_update', { pr, title: 'x' }], ['pr_comment', { pr, body: 'x' }], ['pr_thread_resolve', { pr, thread: 'PRRT_1' }],
+    ['forge_issue_comment', { issue: 'https://github.com/acme/app/issues/1', body: 'x' }],
+    ['forge_issue_close', { issue: 'https://github.com/acme/app/issues/1' }]] as const)
+    assert.throws(() => web.call(name, args), /link acme\/app read-only|links this repository read-only/, name);
+  assert.equal(h.db.get<{ n: number }>('SELECT count(*) n FROM forge_write_ops')!.n, webWrites, 'nothing was queued');
+  const webRemove = web.call('worktree_remove', { name: 'backend', force: true });
+  await drain();
+  assert.equal(opState(webRemove).state, 'ready', opState(webRemove).error ?? '');
+  ok('a read-only project link allows worktree_create, worktree_fetch, worktree_remove and reads, and refuses every write');
+
+  // A link downgraded after a write was queued refuses it when Serve runs it; an update without access keeps the access.
+  commit(path, 'later', 'four');
+  const downgradedComment = me.call('pr_comment', { pr, body: 'Queued before the downgrade.' });
+  const downgradedPush = me.call('worktree_push', { name: 'app' });
+  linkApp('read_only');
+  setProjectForgeRepository(h, owner, { project: 'app', account_id: account.id, repository_id: '101', base: 'release' });
+  assert.equal(projectForgeRepositories(h, 'app')[0].access, 'read_only', 'an update without access keeps the link read-only');
+  linkApp();
+  assert.match((await result(me, downgradedComment)).error, /read-only/);
+  await drain();
+  assert.match(me.call('forge_op_status', { operation: downgradedPush.operation }).error, /read-only/);
+  assert.equal(github.writes.length, writesBefore, 'no write reached GitHub');
+  assert.equal(git(remote, 'rev-parse', 'refs/heads/' + branch), remoteBefore, 'no push reached GitHub');
+  assert.throws(() => boss.call('pr_comment', { pr, body: 'x' }), /read-only/, 'with every link read-only, nobody writes');
+  linkApp('read_write');
+  const mixed = await result(boss, boss.call('pr_comment', { pr, body: 'Through the read-write link.' }));
+  assert.equal(mixed.status, 'ready', mixed.error);
+  // A write queued through one project stays bound to that project's link, even when another linked project still writes.
+  setProjectForgeRepository(h, owner, { project: 'web', account_id: account.id, repository_id: '101', base: 'master', access: 'read_write' });
+  const boundComment = boss.call('pr_comment', { pr, body: 'Queued through the app project.' });
+  assert.equal(h.db.get<{ project_id: number }>('SELECT project_id FROM forge_write_ops WHERE id=?', boundComment.operation)!.project_id, app);
+  const boundWrites = github.writes.length;
+  linkApp('read_only');
+  assert.match((await result(boss, boundComment)).error, /P:app links this repository read-only/);
+  assert.equal(github.writes.length, boundWrites, 'the other project\'s read-write link never carries the queued write');
+  linkApp('read_write');
+  setProjectForgeRepository(h, owner, { project: 'web', account_id: account.id, repository_id: '101', base: null });
+  git(path, 'reset', '-q', '--hard', 'HEAD~1');
+  ok('a link downgraded to read-only after queueing refuses the write when Serve runs it; a mixed-access caller writes through its read-write link');
+
   // GitHub refusals carry its reason and the permission hint; read-only accounts refuse before anything is queued.
   github.refuse = { status: 403, message: 'Resource not accessible by personal access token' };
   const denied = await result(me, me.call('pr_comment', { pr, body: 'Denied.' }));
@@ -516,6 +594,18 @@ try {
   assert.equal(github.pulls.get(2).draft, true, 'a moved head is not marked ready');
   assert.match(h.db.get<{ summary: string }>("SELECT summary FROM events WHERE type='pr.ready_held' AND entity_id=?", moved)!.summary, /moved since sign-off/);
   ok('a signed-off draft is marked ready once through the forge account, and held when its head moved');
+
+  const heldReady = h.createTicket({ by: owner, owner: 'owner', title: 'Held by a read-only link', project: 'app', assignee: 'coder' });
+  h.updateTicket(heldReady, coder, { status: 'in_progress' });
+  github.pulls.set(5, { number: 5, node_id: 'PR_5', state: 'open', merged: false, draft: true, title: 'Held', ref: 'held', base: 'master', head: rewritten });
+  linkApp('read_only');
+  h.signOffTicket(coder, heldReady, 'Verified', ['https://github.com/acme/app/pull/5']);
+  await cycle();
+  assert.equal(github.pulls.get(5).draft, true, 'a read-only link never marks a PR ready');
+  linkApp('read_write');
+  await cycle();
+  assert.equal(github.pulls.get(5).draft, false);
+  ok('a signed-off draft waits while its project links the repository read-only');
 
   // Links, managed labels and explicit issue changes all go through their normal entry points.
   const issue = (number: number) => {
@@ -628,6 +718,20 @@ try {
   scheduler.writer = writer;
   ok('read-only and missing permission errors are recorded, and a retry after restart completes the pending sync');
 
+  const readOnlyIssue = issue(23), readOnlyTicket = ticketFor('Read-only link', readOnlyIssue.html_url);
+  linkApp('read_only');
+  h.updateTicket(readOnlyTicket, coder, { status: 'in_progress' });
+  clock += 61_000;
+  await cycle();
+  assert.deepEqual(readOnlyIssue.labels, ['bug', 'enhancement'], 'a read-only link never changes the issue');
+  assert.match(h.db.get<{ summary: string }>("SELECT summary FROM events WHERE type='forge.issue.sync_failed' AND entity_id=?", readOnlyTicket)!.summary,
+    /links this GitHub repository read-only/);
+  linkApp('read_write');
+  clock += 61_000;
+  await cycle();
+  assert.deepEqual(readOnlyIssue.labels, ['bug', 'enhancement', 'status:in-progress']);
+  ok('managed issue labels wait while the ticket project links the repository read-only');
+
   // ── pr_merge: managers only, ready PRs only, the CI gate on the exact head, and that head pinned on GitHub's merge ──
   writer.onMerged = (accountId, repoId) => managed.advance(accountId, repoId);
   const merged = async (queued: { operation: number; status: string }) => {
@@ -710,6 +814,11 @@ try {
   assert.equal(github.writes.length, flipsBefore, 'a read-only account never changes the PR');
   await assert.rejects(prApi.view('https://github.com/acme/elsewhere/pull/1', moved, signal), /does not link acme\/elsewhere/);
   access('read_write');
+  linkApp('read_only');
+  await assert.rejects(prApi.setDraft(second, moved, false, signal), (error: Error) => error instanceof ForgeUnavailable && /links acme\/app read-only/.test(error.message));
+  assert.equal((await prApi.view(second, moved, signal)).head, SHA('f'), 'reads still work on a read-only link');
+  assert.equal(github.writes.length, flipsBefore);
+  linkApp('read_write');
   await prApi.setDraft(second, moved, false, signal);
   assert.equal(github.pulls.get(2).draft, false);
   await prApi.setDraft(second, moved, true, signal);

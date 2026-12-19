@@ -602,11 +602,12 @@ tool('forge_connection_clear', 'Managers: disconnect one company forge account. 
   account_id: forgeAccountId.optional(),
   expected_generation: forgeGeneration.optional(),
 }, (c, a) => clearForgeConnection(c.h, c.staffId, a.account_id, a.expected_generation));
-tool('forge_project_repository_set', 'Managers: bind an approved repository and base to a project, or remove its link with a null base.', {
+tool('forge_project_repository_set', 'Managers: bind an approved repository and base to a project, or remove its link with a null base. access read_only lets the project check out, fetch and read the repository but never push or change its PRs and issues; an update without access keeps the current access, and a new link defaults to read_write.', {
   project: z.string(),
   account_id: forgeAccountId,
   repository_id: z.string(),
   base: z.string().nullable(),
+  access: z.enum(['read_write', 'read_only']).optional(),
 }, (c, a) => setProjectForgeRepository(c.h, c.staffId, a));
 tool('forge_ci_policy_set', 'Managers: set the required CI checks for one approved repository (repository + checks; [] clears), and/or turn the CI sign-off gate on or off for one project (project + gate). Turning a gate off signs off any ticket that was only waiting on CI.', {
   account_id: forgeAccountId.optional(),

@@ -5,7 +5,7 @@
 // pinned to the head the CI gate was checked on, and the merged repository's mirror advances at once.
 import { now } from './db.ts';
 import { HarnessError, type Harness } from './harness.ts';
-import { forgeCiRules, requireWritableForgeAccount } from './forge-config.ts';
+import { forgeCiRules, requireWritableForgeAccount, requireWritableProjectLink, type ForgeAccess } from './forge-config.ts';
 import { linkedPullRequests, recordOwnFeedback, type FeedbackItem } from './forge-feedback.ts';
 import { callerSession, ownWorktree } from './managed-worktrees.ts';
 import type { PullKey } from './forge-merge.ts';
@@ -19,7 +19,7 @@ type Op = {
   project_id: number; ticket_id: number | null; account_id: number; repo_id: string; worktree_id: number | null; pr_number: number | null;
   args: string; state: 'pending' | 'ready' | 'failed'; result: string | null; error: string | null;
 };
-type Binding = { project_id: number; account_id: number; repo_id: string; base: string; name: string };
+type Binding = { project_id: number; account_id: number; repo_id: string; base: string; name: string; access: ForgeAccess };
 
 const refuse = (why: string): never => { throw new HarnessError(why); };
 const PULL = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[\w.-]+)\/pull\/([1-9]\d{0,9})\/?$/i;
@@ -56,12 +56,15 @@ function writableProjects(h: Harness, by: number, sessionId: number | undefined)
   return projects;
 }
 
-/** The PR named by URL, through a write-enabled account linked to a project the caller may use. */
+/**
+ * The PR named by URL, through a write-enabled account linked to a project the caller may use. A project that links the
+ * repository read-only never lends the caller write access, even when another project links it read-write.
+ */
 function pullFor(h: Harness, by: number, sessionId: number | undefined, pr: string) {
   const match = PULL.exec(pr.trim());
   if (!match) refuse('Give a GitHub pull request URL, e.g. https://github.com/owner/repo/pull/12.');
   const [, name, number] = match!;
-  const rows = h.db.all<Binding>(`SELECT p.project_id, p.account_id, p.repo_id, p.base, r.name FROM forge_project_repositories p
+  const rows = h.db.all<Binding>(`SELECT p.project_id, p.account_id, p.repo_id, p.base, r.name, p.access FROM forge_project_repositories p
     JOIN forge_account_repositories r USING (account_id, repo_id) JOIN projects j ON j.id=p.project_id
     WHERE r.name=? AND j.status='active' ORDER BY p.project_id`, name.toLowerCase());
   if (!rows.length) refuse(name + ' is not linked to an active project. A manager links it under Projects → Forge repositories.');
@@ -70,8 +73,10 @@ function pullFor(h: Harness, by: number, sessionId: number | undefined, pr: stri
   if (!mine.length) refuse('Your role and assigned tickets do not cover a project that links ' + name + '.');
   if (new Set(mine.map(row => row.account_id)).size > 1)
     refuse('Projects link ' + name + ' through different forge accounts. A manager links it through one account.');
-  requireWritableForgeAccount(h, mine[0].account_id);
-  return { binding: mine[0], number: Number(number), url: `https://github.com/${name.toLowerCase()}/pull/${number}` };
+  const writable = mine.filter(row => row.access === 'read_write');
+  if (!writable.length) refuse('Your projects link ' + name + ' read-only. A manager allows writes under Projects → Forge repositories.');
+  requireWritableForgeAccount(h, writable[0].account_id);
+  return { binding: writable[0], number: Number(number), url: `https://github.com/${name.toLowerCase()}/pull/${number}` };
 }
 
 /** Title, body and draft state belong to the PR's author, the live tickets that link it, and managers. */
@@ -102,6 +107,7 @@ export function queueWorktreePush(h: Harness, by: number, sessionId: number | un
   return h.db.tx(() => {
     const s = callerSession(h, by, sessionId);
     const row = ownWorktree(h, by, s, args.name);
+    requireWritableProjectLink(h, row.project_id, row.repo_id);
     requireWritableForgeAccount(h, row.account_id);
     return queue(h, { op: 'push', staff_id: by, session_id: s.id, project_id: row.project_id, ticket_id: row.ticket_id,
       account_id: row.account_id, repo_id: row.repo_id, worktree_id: row.id, pr_number: null,
@@ -114,6 +120,7 @@ export function queuePrCreate(h: Harness, by: number, sessionId: number | undefi
   return h.db.tx(() => {
     const s = callerSession(h, by, sessionId);
     const row = ownWorktree(h, by, s, args.name);
+    requireWritableProjectLink(h, row.project_id, row.repo_id);
     requireWritableForgeAccount(h, row.account_id);
     const pushed = h.db.get<{ pushed_branch: string | null }>('SELECT pushed_branch FROM managed_worktrees WHERE id=?', row.id)?.pushed_branch;
     if (!pushed) refuse('Push the worktree first with worktree_push(name="' + args.name + '").');
@@ -212,10 +219,10 @@ export function queuePrMerge(h: Harness, by: number, sessionId: number | undefin
 
 /**
  * A queued write's authority, derived again as things are now: the requester is active, the account still allows writes,
- * the project still links the repository through it, and the requester still covers that project (and, for pr_update,
+ * the project the write was queued through still links the repository through it with write access, and the requester still covers that project (and, for pr_update,
  * may still edit the PR). A binding, role or link revoked after queueing refuses the write before anything changes.
  */
-export function authorizeQueuedWrite(h: Harness, op: Pick<Op, 'op' | 'staff_id' | 'session_id' | 'account_id' | 'repo_id' | 'worktree_id' | 'pr_number' | 'args'>) {
+export function authorizeQueuedWrite(h: Harness, op: Pick<Op, 'op' | 'staff_id' | 'session_id' | 'project_id' | 'account_id' | 'repo_id' | 'worktree_id' | 'pr_number' | 'args'>) {
   if (op.op === 'issue_comment' || op.op === 'issue_close') {
     const { url, generation, revision, project } = JSON.parse(op.args);
     const { binding } = issueWriteTarget(h, op.staff_id, op.session_id ?? undefined, url);
@@ -234,6 +241,7 @@ export function authorizeQueuedWrite(h: Harness, op: Pick<Op, 'op' | 'staff_id' 
     if (!h.db.get(`SELECT 1 FROM forge_project_repositories p JOIN projects j ON j.id=p.project_id
       WHERE p.project_id=? AND p.repo_id=? AND p.account_id=? AND j.status='active'`, worktree!.project_id, worktree!.repo_id, worktree!.account_id))
       refuse('The worktree\'s project no longer links its repository through this forge account.');
+    requireWritableProjectLink(h, worktree!.project_id, worktree!.repo_id);
     const allowed = writableProjects(h, op.staff_id, session);
     if (allowed !== 'all' && !allowed.has(worktree!.project_id)) refuse('Your role and assigned tickets no longer cover the worktree\'s project.');
     return;
@@ -242,6 +250,11 @@ export function authorizeQueuedWrite(h: Harness, op: Pick<Op, 'op' | 'staff_id' 
   const { binding } = pullFor(h, op.staff_id, session, url);
   if (binding.account_id !== op.account_id || binding.repo_id !== op.repo_id)
     refuse('The repository is now linked through a different forge account. Make the request again.');
+  // The project the write was queued through must still link the repository read-write, whatever other projects allow.
+  if (h.db.get<{ account_id: number }>('SELECT account_id FROM forge_project_repositories WHERE project_id=? AND repo_id=?',
+    op.project_id, op.repo_id)?.account_id !== op.account_id)
+    refuse('The project no longer links the repository through this forge account. Make the request again.');
+  requireWritableProjectLink(h, op.project_id, op.repo_id);
   if (op.op === 'pr_update' && !mayEdit(h, op.staff_id, op.repo_id, op.pr_number!, url))
     refuse('Only the PR\'s author, the assignee or owner of a live ticket that links it, or a manager can change it.');
   if (op.op === 'pr_merge') requireManager(h, op.staff_id);
@@ -501,7 +514,7 @@ export class ForgeWriter {
   /**
    * Signed-off tickets' draft PRs become ready through the company forge account, once per signed-off head: only while the
    * PR's head is still the signed-off one and, under a CI gate, every required check passed on it. A head that moved is held
-   * with a ticket note. Only repositories linked through a read_write account are touched.
+   * with a ticket note. Only repositories the ticket's project links read-write, through a read_write account, are touched.
    */
   private async readySignedOff(stopped: () => boolean) {
     let budget = READY_PER_CYCLE;
@@ -513,7 +526,8 @@ export class ForgeWriter {
         if (!match || this.h.db.get('SELECT 1 FROM forge_pr_ready WHERE ticket_id=? AND pr=? AND head=?', id, signed.pr, signed.head)) continue;
         const binding = this.h.db.get<{ account_id: number; repo_id: string }>(`SELECT p.account_id, p.repo_id FROM forge_project_repositories p
           JOIN forge_account_repositories r USING (account_id, repo_id) JOIN forge_accounts a ON a.id=p.account_id
-          JOIN tickets t ON t.project_id=p.project_id WHERE t.id=? AND r.name=? AND a.access='read_write' AND a.state<>'disconnected'`,
+          JOIN tickets t ON t.project_id=p.project_id WHERE t.id=? AND r.name=? AND p.access='read_write' AND a.access='read_write'
+          AND a.state<>'disconnected'`,
         id, match[1].toLowerCase());
         if (!binding) continue;
         const key = `${id} ${signed.pr} ${signed.head}`, retry = this.retries.get(key);

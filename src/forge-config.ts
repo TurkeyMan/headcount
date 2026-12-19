@@ -12,6 +12,7 @@ interface AccountRow {
   github_login: string | null; label: string | null; access: ForgeAccess;
 }
 interface RepositoryRow { account_id: number; repo_id: string; name: string; base: string }
+interface ProjectRepositoryRow extends RepositoryRow { access: ForgeAccess }
 export interface RepositoryInput { name: string; id: string; base: string }
 export interface RequiredCheck { name: string; publisher: string }
 
@@ -187,6 +188,18 @@ export function requireWritableForgeAccount(h: Harness, accountId: number) {
   return row;
 }
 
+/**
+ * A project's link to a repository allows writes: pushes, PR changes and issue changes. A read-only link still lets the
+ * project's workers check out, fetch and read the repository. Writes also need a write-enabled account.
+ */
+export function requireWritableProjectLink(h: Harness, projectId: number, repoId: string) {
+  const link = h.db.get<{ access: ForgeAccess; slug: string }>(`SELECT p.access, j.slug FROM forge_project_repositories p
+    JOIN projects j ON j.id=p.project_id WHERE p.project_id=? AND p.repo_id=?`, projectId, repoId);
+  if (!link) return fail('The project no longer links this repository.');
+  if (link.access !== 'read_write')
+    fail('P:' + link.slug + ' links this repository read-only. A manager allows writes under Projects → Forge repositories.');
+}
+
 /** A project may opt in regardless of account or repository connectivity. */
 export function setForgeCiPolicy(h: Harness, by: number, input: {
   account_id?: number; repository?: string; checks?: RequiredCheck[]; project?: string; gate?: boolean;
@@ -219,25 +232,29 @@ export function setForgeCiPolicy(h: Harness, by: number, input: {
   });
 }
 
+/** Link a repository to a project, or unlink it with a null base. An update without access keeps the link's current access. */
 export function setProjectForgeRepository(h: Harness, by: number, input: {
-  project: string; account_id: number; repository_id: string; base: string | null;
+  project: string; account_id: number; repository_id: string; base: string | null; access?: ForgeAccess;
 }) {
   requireManager(h, by);
   if (input.base !== null && !REF.test(input.base)) fail('Enter a valid base branch.');
+  if (input.access !== undefined && input.access !== 'read_write' && input.access !== 'read_only') fail('Choose read_write or read_only access.');
   return h.db.tx(() => {
     const project = projectId(h, input.project);
-    const current = h.db.get<{ account_id: number; base: string }>(
-      'SELECT account_id,base FROM forge_project_repositories WHERE project_id=? AND repo_id=?', project, input.repository_id);
+    const current = h.db.get<{ account_id: number; base: string; access: ForgeAccess }>(
+      'SELECT account_id,base,access FROM forge_project_repositories WHERE project_id=? AND repo_id=?', project, input.repository_id);
     if (input.base === null) {
       if (current?.account_id !== input.account_id) fail('The project repository has changed. Reload and try again.');
       h.db.run('DELETE FROM forge_project_repositories WHERE project_id=? AND repo_id=?', project, input.repository_id);
     } else {
       if (!h.db.get('SELECT 1 FROM forge_account_repositories WHERE account_id=? AND repo_id=?', input.account_id, input.repository_id))
         fail('Select an approved repository on this account.');
-      if (current?.account_id === input.account_id && current.base === input.base) return projectForgeRepositories(h, project);
-      h.db.run(`INSERT INTO forge_project_repositories (project_id,account_id,repo_id,base) VALUES (?,?,?,?)
-        ON CONFLICT(project_id,repo_id) DO UPDATE SET account_id=excluded.account_id,base=excluded.base`,
-      project, input.account_id, input.repository_id, input.base);
+      const access = input.access ?? current?.access ?? 'read_write';
+      if (current?.account_id === input.account_id && current.base === input.base && current.access === access)
+        return projectForgeRepositories(h, project);
+      h.db.run(`INSERT INTO forge_project_repositories (project_id,account_id,repo_id,base,access) VALUES (?,?,?,?,?)
+        ON CONFLICT(project_id,repo_id) DO UPDATE SET account_id=excluded.account_id,base=excluded.base,access=excluded.access`,
+      project, input.account_id, input.repository_id, input.base, access);
     }
     bumpProject(h, project);
     return projectForgeRepositories(h, project);
@@ -246,8 +263,13 @@ export function setProjectForgeRepository(h: Harness, by: number, input: {
 
 export function projectForgeRepositories(h: Harness, project: number | string) {
   const id = typeof project === 'string' ? projectId(h, project) : project;
-  return h.db.all<RepositoryRow>(`SELECT p.account_id,p.repo_id,r.name,p.base FROM forge_project_repositories p
+  return h.db.all<ProjectRepositoryRow>(`SELECT p.account_id,p.repo_id,r.name,p.base,p.access FROM forge_project_repositories p
     JOIN forge_account_repositories r USING (account_id,repo_id) WHERE p.project_id=? ORDER BY r.name,p.repo_id`, id);
+}
+
+function projectLinks(h: Harness, id: number, repoId: string) {
+  return h.db.all<{ project: string; base: string; access: ForgeAccess }>(`SELECT 'P:' || j.slug project, p.base, p.access
+    FROM forge_project_repositories p JOIN projects j ON j.id=p.project_id WHERE p.account_id=? AND p.repo_id=? ORDER BY j.slug`, id, repoId);
 }
 
 export function forgeConnectionView(h: Harness, id = 1) {
@@ -257,7 +279,7 @@ export function forgeConnectionView(h: Harness, id = 1) {
     access: row.access, state: row.state, detail: row.detail, paused_until: row.paused_until === null ? null : new Date(row.paused_until).toISOString(),
     generation: row.generation,
     repositories: repositories(h, row.id).map(repo => ({ name: repo.name, id: repo.repo_id, base: repo.base,
-      required_checks: requirements(h, row.id, repo.repo_id) })),
+      required_checks: requirements(h, row.id, repo.repo_id), projects: projectLinks(h, row.id, repo.repo_id) })),
   }));
   const selected = accounts.find(row => row.id === id);
   const gated = h.db.all<{ slug: string }>('SELECT p.slug FROM forge_ci_projects g JOIN projects p ON p.id=g.project_id ORDER BY p.slug')
