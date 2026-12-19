@@ -288,10 +288,10 @@ export type ForgeWriteApi = Pick<GithubForge, 'writable' | 'pull' | 'createPull'
   | 'merge' | 'deleteBranch'
   | 'readIssueForWrite' | 'postIssueComment' | 'setIssueState' | 'addIssueLabel' | 'removeIssueLabel'>;
 
-/** A project gate on this repository applies: the instance enforces CI and a project linking the repository opted in. */
+/** A project linking this repository explicitly enabled the CI gate. */
 function gated(h: Harness, repoId: string) {
-  return h.ciActivated && !!h.db.get(`SELECT 1 FROM forge_ci_projects g JOIN forge_project_repositories p ON p.project_id=g.project_id
-    WHERE p.repo_id=?`, repoId);
+  return !!h.db.get(`SELECT 1 FROM forge_ci_projects g JOIN forge_project_repositories p ON p.project_id=g.project_id
+    WHERE p.repo_id=? AND g.enforced=1`, repoId);
 }
 
 export class ForgeWriter {

@@ -151,8 +151,8 @@ function company(h: Company, github: FakeGithub) {
 }
 
 const github = new FakeGithub();
-const a = new Harness(undefined, true);
-const b = new Harness(new DB(new CompanyContext(otherHome)), true);
+const a = new Harness();
+const b = new Harness(new DB(new CompanyContext(otherHome)));
 try {
   const A = company(a, github);
   let scheduler = A.scheduler();

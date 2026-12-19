@@ -21,7 +21,7 @@ import { disposableHome } from './fixtures/disposable-home.ts';
 
 const root = realpathSync.native(disposableHome('forge-writes-'));
 const context = new CompanyContext(join(root, 'company'), 'fixture');
-const h = new Harness(new DB(context), true);
+const h = new Harness(new DB(context));
 const TOKEN = 'github_pat_' + 'Fixture0Write0Token0Never0Persisted';
 let count = 0;
 const ok = (text: string) => console.log(`ok ${++count} - ${text}`);
@@ -186,7 +186,7 @@ try {
   // Upgrade both an older queue and one already carrying a pending PR merge.
   for (const hadMerge of [false, true]) {
     const legacy = new CompanyContext(join(root, hadMerge ? 'legacy-with-merge' : 'legacy'), 'legacy');
-    const old = new Harness(new DB(legacy), true);
+    const old = new Harness(new DB(legacy));
     const by = old.hire({ handle: 'owner', kind: 'human' }).id;
     const project = old.defineProject({ by, slug: 'app', name: 'App' }).id;
     const sql = old.db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name='forge_write_ops'")!.sql;
@@ -211,7 +211,7 @@ try {
 
   // Links made before per-link access keep writing.
   const linksHome = new CompanyContext(join(root, 'legacy-links'), 'legacy-links');
-  const before = new Harness(new DB(linksHome), true);
+  const before = new Harness(new DB(linksHome));
   const linker = before.hire({ handle: 'owner', kind: 'human' }).id;
   const linked = before.defineProject({ by: linker, slug: 'app', name: 'App' }).id;
   before.db.raw.exec(`DROP TABLE forge_project_repositories; CREATE TABLE forge_project_repositories (

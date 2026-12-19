@@ -248,7 +248,6 @@ export class Harness {
   prHeadReader: PrHeadReader = ghPrHead;
   /** Whether this instance applies the CI gate. Stored gate rows are staged policy only: normal Serve and MCP never pass
    *  activation, so they keep the ungated lifecycle until a trusted activation path exists. */
-  readonly ciActivated: boolean;
   private peerCompanyHomes: readonly string[] = [];
 
   // Supplied by the verified company registry during startup, never from a request.
@@ -355,18 +354,17 @@ export class Harness {
     return this.availableAdditionalWorkdirs(roots).some(root => containsPath(root, path) && containsPath(root, actual));
   }
 
-  constructor(db: DB = new DB(), ciActivated = false) {
+  constructor(db: DB = new DB()) {
     this.db = db;
-    this.ciActivated = ciActivated;
     this.ensureDefaultAccounts();
     this.backfillAgyCompanions();
   }
 
-  /** Gated: an activated instance and a project with the gate on. Connection health does not matter, so a lost
+  /** Gated: a project explicitly enabled by a manager. Connection health does not matter, so a lost
    *  connection leaves sign-off pending rather than skipping checks. */
   private ticketCiEnabled(ticket: Ticket) {
-    return this.ciActivated && ticket.project_id !== null
-      && !!this.db.get('SELECT 1 FROM forge_ci_projects WHERE project_id=?', ticket.project_id);
+    return ticket.project_id !== null
+      && !!this.db.get('SELECT 1 FROM forge_ci_projects WHERE project_id=? AND enforced=1', ticket.project_id);
   }
 
   get context() { return this.db.context; }
@@ -2909,7 +2907,7 @@ export class Harness {
   /** Tickets waiting on CI, oldest candidate first, for the host poller. */
   pendingForgeSignoffTickets(): number[] {
     return this.db.all<{ id: number }>(`SELECT t.id FROM tickets t JOIN forge_ci_projects g ON g.project_id=t.project_id
-      WHERE t.status IN ('in_progress','review') AND EXISTS (SELECT 1 FROM events e WHERE e.entity_type='ticket' AND e.entity_id=t.id
+      WHERE g.enforced=1 AND t.status IN ('in_progress','review') AND EXISTS (SELECT 1 FROM events e WHERE e.entity_type='ticket' AND e.entity_id=t.id
         AND e.type='ticket.ci_pending') ORDER BY t.id`).map(row => row.id).filter(id => this.pendingForgeSignoff(id));
   }
 

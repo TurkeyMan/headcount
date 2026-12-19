@@ -54,15 +54,16 @@ try {
   assert.match(ref, /^github-app:100:/);
   assert.ok(!ref.includes(config.clientSecret));
 
-  function candidate(project: string, pull: string) {
+  function candidate(project: string, pull: string, expected = 'signed_off') {
     const ticket = h.createTicket({ by: operator.id, owner: operator.handle, assignee: operator.handle, title: 'Signed-off fixture', project });
     h.updateTicket(ticket, operator.id, { status: 'in_progress' });
     h.signOffTicket(operator.id, ticket, 'Verified fixture', [pull]);
-    assert.equal(h.ticket(ticket).status, 'signed_off');
+    assert.equal(h.ticket(ticket).status, expected);
     return ticket;
   }
   h.defineProject({ by: operator.id, slug: 'unlinked', name: 'Unlinked' });
   h.defineProject({ by: operator.id, slug: 'staged', name: 'Staged' });
+  h.db.run("INSERT INTO forge_ci_projects (project_id) SELECT id FROM projects WHERE slug='repo'");
   const ticket = candidate('repo', 'https://github.com/example/repository/pull/7');
   const unlinked = candidate('unlinked', 'https://github.com/example/repository/pull/9');
   const staged = candidate('staged', 'https://github.com/example/staged/pull/8');
@@ -91,13 +92,35 @@ try {
       '/app/installations/40/access_tokens', '/repositories/42', '/repos/example/repository/pulls/7',
     ]);
     console.log('PASS configured ordinary Serve polled its verified link and completed the merge, ignoring staged and unlinked tickets');
+
+    const forgeSettings = await fetch(origin + path + '/project/repo/forge', { headers: { cookie: childCookie } });
+    assert.equal(forgeSettings.status, 200);
+    assert.deepEqual((await forgeSettings.json()).ci_gate, { enabled: false, active: true });
+    const activate = await fetch(origin + path + '/tool/forge_ci_policy_set', {
+      method: 'POST', headers: { cookie: childCookie, origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ project: 'repo', gate: true, account_id: account.id,
+        repository: 'example/repository', checks: [{ name: 'Build', publisher: 'github-actions' }] }),
+    });
+    assert.equal(activate.status, 200);
+    assert.equal(h.db.get<{ enforced: number }>("SELECT enforced FROM forge_ci_projects WHERE project_id=(SELECT id FROM projects WHERE slug='repo')")?.enforced, 1);
+    fixture.checksPending();
+    const gated = candidate('repo', 'https://github.com/example/repository/pull/9', 'in_progress');
+    await until('ordinary Host polling exact-head CI', () => calls.some(c => c.path.endsWith('/commits/' + HEAD + '/check-runs')));
+    assert.equal(h.ticket(gated).status, 'in_progress', 'a running check holds sign-off');
+    fixture.checksEnd('success');
+    await until('CI-gated sign-off after checks pass', () => h.ticket(gated).status === 'signed_off');
+    assert.deepEqual(h.ticketSignOff(gated)?.heads, [{ pr: 'https://github.com/example/repository/pull/9', head: HEAD }]);
+    assert.equal(h.db.get<{ state: string }>(`SELECT json_extract(payload,'$.ci.state') AS state FROM events
+      WHERE entity_type='ticket' AND entity_id=? AND type='ticket.signed_off'`, gated)?.state, 'pass');
+    console.log('PASS ordinary Serve leaves saved gates dormant and enforces a manager-confirmed gate on the exact PR head');
   });
 
   const freshProvider = new GithubForge(h, config, fixture.mock);
-  const checks = await freshProvider.readChecks({ company: h.context.id, installationRef: ref, generation: account.generation, repositoryId: '42', head: HEAD, base: 'main' });
+  const { generation } = h.db.get<{ generation: number }>('SELECT generation FROM forge_accounts WHERE id=?', account.id)!;
+  const checks = await freshProvider.readChecks({ company: h.context.id, installationRef: ref, generation, repositoryId: '42', head: HEAD, base: 'main' });
   assert.equal(checks.testedSha, HEAD);
   assert.equal(checks.checks[0].state, 'success');
-  await assert.rejects(forge!.readChecks({ company: h.context.id, installationRef: ref, generation: account.generation, repositoryId: '99', head: HEAD, base: 'main' }), /403/);
+  await assert.rejects(forge!.readChecks({ company: h.context.id, installationRef: ref, generation, repositoryId: '99', head: HEAD, base: 'main' }), /403/);
 } finally { await fixture.close(); }
 
 const unconfigured = await inServeForgeFixture(false);

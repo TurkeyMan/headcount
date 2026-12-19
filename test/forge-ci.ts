@@ -12,7 +12,7 @@ const { callTool } = await import('../src/tools.ts');
 type CiRead = Parameters<typeof pollForgeCi>[3];
 type CiReply = NonNullable<Awaited<ReturnType<CiRead['checks']>>>;
 type Check = CiReply['checks'][number];
-const h = new Harness(new DB(), true);
+const h = new Harness(new DB());
 
 try {
   seedModelCatalog(h, 'claude', 'claude-opus-5-5');
