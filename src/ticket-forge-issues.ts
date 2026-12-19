@@ -1,6 +1,6 @@
 
 import { now } from './db.ts';
-import { requireWritableForgeAccount } from './forge-config.ts';
+import { requireWritableForgeAccount, type ForgeAccess } from './forge-config.ts';
 import { ForgeTransportError } from './forge-host.ts';
 import type { GithubForge } from './github-forge.ts';
 import { HarnessError, type Harness } from './harness.ts';
@@ -8,6 +8,7 @@ import { HarnessError, type Harness } from './harness.ts';
 const ISSUE_URL = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[\w.-]+)\/issues\/([1-9]\d{0,15})\/?$/i;
 const LABELS: Record<string, string> = { in_progress: 'status:in-progress', blocked: 'status:blocked', review: 'status:in-review' };
 const RETRY = 60_000;
+const fail = (message: string): never => { throw new HarnessError(message); };
 
 export interface TicketIssue {
   repo_id: string;
@@ -22,6 +23,7 @@ interface IssueBinding {
   account_id: number;
   generation: number;
   revision: number;
+  access: ForgeAccess;
 }
 
 export function canAccessIssueProject(h: Harness, by: number, session: number | undefined, project: number) {
@@ -33,7 +35,7 @@ export function canAccessIssueProject(h: Harness, by: number, session: number | 
   return roles.some(role => role.project_id === null || role.project_id === project);
 }
 
-const BINDINGS = `SELECT p.project_id, p.repo_id, r.name, p.account_id, a.generation, coalesce(v.revision,0) revision
+const BINDINGS = `SELECT p.project_id, p.repo_id, r.name, p.account_id, a.generation, coalesce(v.revision,0) revision, p.access
   FROM forge_project_repositories p JOIN forge_account_repositories r USING (account_id, repo_id)
   JOIN forge_accounts a ON a.id=p.account_id JOIN projects j ON j.id=p.project_id
   LEFT JOIN forge_project_revisions v ON v.project_id=p.project_id WHERE j.status='active'`;
@@ -53,7 +55,9 @@ export function issueWriteTarget(h: Harness, by: number, session: number | undef
   if (!bindings.length) throw new HarnessError('This GitHub issue is outside the active project repositories you can access.');
   if (new Set(bindings.map(b => b.account_id)).size > 1)
     throw new HarnessError('More than one forge account links this repository. Ask a manager to use one account.');
-  const binding = bindings[0];
+  // A read-only project link never lends write access, even when another project links the repository read-write.
+  const binding = bindings.find(b => b.access === 'read_write')
+    ?? fail('Your projects link ' + bindings[0].name + ' read-only. A manager allows writes under Projects → Forge repositories.');
   requireWritableForgeAccount(h, binding.account_id);
   return { binding, number, url: `https://github.com/${binding.name}/issues/${number}` };
 }
@@ -123,11 +127,13 @@ export async function syncTicketIssues(h: Harness, api: IssueSyncApi, clock: () 
       if (stopped() || !binding || !sameTicket()) return false;
       const current = lookup();
       return current?.account_id === binding.account_id && current.generation === binding.generation && current.revision === binding.revision
+        && current.access === 'read_write'
         && !!h.db.get("SELECT 1 FROM forge_accounts WHERE id=? AND access='read_write' AND state<>'disconnected' AND credential_ref IS NOT NULL", current.account_id);
     };
     const fence = binding ? [binding.account_id, binding.generation, binding.revision].join('/') : 'unbound';
     try {
       if (!binding) throw new HarnessError('The ticket project no longer links this GitHub repository.');
+      if (binding.access !== 'read_write') throw new HarnessError('The ticket project links this GitHub repository read-only, so Serve does not update the issue.');
       requireWritableForgeAccount(h, binding.account_id);
       const repo = await api.writable(h, binding.account_id, row.repo_id);
       if (!eligible()) continue;

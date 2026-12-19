@@ -622,7 +622,7 @@ export class ManagedWorktrees {
   private async push(op: PushOp) {
     const row = this.h.db.get<ManagedWorktree>('SELECT * FROM managed_worktrees WHERE id=?', op.worktree_id) ?? refuse('No such managed worktree.');
     if (row.removed_at !== null || row.staff_id !== op.staff_id) refuse('Only the owner of a live managed worktree can push it.');
-    authorizeQueuedWrite(this.h, { ...op, op: 'push', account_id: row.account_id, repo_id: row.repo_id, pr_number: null });
+    authorizeQueuedWrite(this.h, { ...op, op: 'push', project_id: row.project_id, account_id: row.account_id, repo_id: row.repo_id, pr_number: null });
     const home = this.home({ session_id: op.session_id, staff_id: op.staff_id } as Op);
     if (!samePath(home, row.home) || !inside(home, row.path) || !existsSync(row.path))
       refuse('Push from the session home that holds the worktree.');
@@ -651,7 +651,7 @@ export class ManagedWorktrees {
       { env: this.env([]), timeout: LOCAL_TIMEOUT, signal: this.abort.signal });
     const previous = remote.status === 0 ? remote.stdout.trim() : '';
     // Again after the fetch: a binding or role revoked meanwhile stops the push before the write credential is used.
-    authorizeQueuedWrite(this.h, { ...op, op: 'push', account_id: row.account_id, repo_id: row.repo_id, pr_number: null });
+    authorizeQueuedWrite(this.h, { ...op, op: 'push', project_id: row.project_id, account_id: row.account_id, repo_id: row.repo_id, pr_number: null });
     const token = await this.opts.credentials(this.h, row.account_id, row.repo_id, true);
     if (!token) refuse('Serve has no write credential for this repository.');
     await this.isolate(join(this.opts.mirrorRoot, '.serve'));

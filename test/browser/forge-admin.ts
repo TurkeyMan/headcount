@@ -81,6 +81,31 @@ try {
       await page.goto(company + '#/projects/' + other);
       await panel(page, 'Forge repositories').getByLabel('Repository', { exact: true }).waitFor();
       assert.equal(await panel(page, 'Forge repositories').getByRole('listitem').filter({ hasText: repository.name }).count(), 0);
+
+      // The same repository linked read-only to a second project, beside the first project's read-write link.
+      const reference = panel(page, 'Forge repositories');
+      await reference.getByLabel('Forge account').selectOption(String(account));
+      await reference.getByLabel('Repository', { exact: true }).selectOption(repository.id);
+      assert.equal(await reference.getByLabel('Access').inputValue(), 'read_write', 'new links default to read and write');
+      await reference.getByLabel('Access').selectOption({ label: 'Read-only' });
+      await reference.getByRole('button', { name: 'Save repository link' }).click();
+      const referenceItem = reference.getByRole('listitem').filter({ hasText: repository.name + ' · main' });
+      await referenceItem.getByText('read-only', { exact: true }).waitFor();
+      const access = (project: string) => page.request.get(api + 'project/' + project + '/forge')
+        .then(response => response.json())
+        .then(body => body.repositories.filter((row: { name: string }) => row.name === repository.name).map((row: { access: string }) => row.access));
+      assert.deepEqual(await access(other), ['read_only']);
+      assert.deepEqual(await access(slug), ['read_write']);
+      await reference.getByLabel('Forge account').selectOption(String(account));
+      await reference.getByLabel('Repository', { exact: true }).selectOption(repository.id);
+      assert.equal(await reference.getByLabel('Access').inputValue(), 'read_only', 'the form shows the current access');
+      await reference.getByLabel('Access').selectOption({ label: 'Read and write' });
+      await reference.getByRole('button', { name: 'Save repository link' }).click();
+      await page.waitForFunction(() => !document.querySelector('.forge-access'));
+      assert.deepEqual(await access(other), ['read_write']);
+      await referenceItem.getByRole('button', { name: 'Unlink' }).click();
+      await referenceItem.waitFor({ state: 'detached' });
+      await panel(page, 'Required CI').getByRole('form', { name: 'Required checks for ' + repository.name }).waitFor({ state: 'detached' });
       assert.equal(await panel(page, 'Required CI').getByRole('form', { name: 'Required checks for ' + repository.name }).count(), 0);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.deepEqual(errors, []);

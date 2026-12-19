@@ -17,3 +17,4 @@
 .project-editor input[type=checkbox] { width:auto; justify-self:start; }
 .project-editor fieldset { min-width:0; }
 .project-editor legend { overflow-wrap:anywhere; }
+.project-editor .forge-access { padding:0 6px; border:1px solid var(--line); border-radius:8px; font-size:11px; color:var(--muted); }

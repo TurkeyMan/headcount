@@ -18,7 +18,7 @@ try{
  const json=await forge.text();
  assert.ok(!json.includes('fixture-alpha')&&!json.includes('credential_ref'));
  assert.equal(JSON.parse(json).accounts.length,2);
- assert.deepEqual(JSON.parse(json).repositories,[{account_id:1,repo_id:'41',name:'example/alpha',base:'staging'}]);
+ assert.deepEqual(JSON.parse(json).repositories,[{account_id:1,repo_id:'41',name:'example/alpha',base:'staging',access:'read_write'}]);
  assert.equal((await fetch(f.url+'/api/company/t252-beta/project/same/forge')).status,403);
  assert.equal((await fetch(f.url+'/api/company/t252-beta/forge/accounts')).status,403);
  assert.equal((await post('t252-beta','forge_project_repository_set',bind)).status,403);
