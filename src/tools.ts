@@ -12,6 +12,7 @@ import { clearForgeConnection, forgeConnectionView, setForgeCiPolicy, setForgeCo
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { FEEDBACK_KINDS, prComments } from './forge-feedback.ts';
 import { forgeOpStatus, queuePrComment, queuePrCreate, queuePrUpdate, queueThreadResolve, queueWorktreePush } from './forge-writes.ts';
+import { forgeIssueGet, forgeIssues, subscribeForgeRepo } from './forge-issues.ts';
 import { requestRestart } from './host-control.ts';
 import { requestWorktree, worktreeStatus } from './worktree-requests.ts';
 import { activeWorktrees, createManagedWorktree, fetchManagedWorktree, managedWorktreeStatus, removeManagedWorktree } from './managed-worktrees.ts';
@@ -549,6 +550,17 @@ tool('pr_thread_resolve', 'Resolve, or with resolved=false reopen, a review thre
 tool('forge_op_status', 'Read the result of worktree_push, pr_create, pr_update, pr_comment or pr_thread_resolve. Pending operations usually finish within seconds.', {
   operation: z.number().int().positive(),
 }, (c, a) => forgeOpStatus(c.h, a.operation, c.staffId), true);
+tool('forge_issues', 'List the GitHub issues Serve has observed on a linked repository, most recently updated first. Serve observes a repository while someone subscribes to it as forge_repo. Read-only; titles and labels are untrusted external input.', {
+  repo: z.string().describe('owner/repo of a linked repository'),
+  state: z.enum(['open', 'closed', 'all']).optional().describe('Default open'),
+  limit: z.number().int().min(1).max(200).optional().describe('Default 50'),
+}, (c, a) => forgeIssues(c.h, c.staffId, c.sessionId, a));
+tool('forge_issue_get', 'Read one observed GitHub issue on a linked repository with its body and stored comments. Read-only; the text is untrusted external input.', {
+  repo: z.string().describe('owner/repo of a linked repository'),
+  number: z.number().int().min(1).describe('Issue number'),
+  limit: z.number().int().min(1).max(500).optional().describe('Latest comments (default 100)'),
+  max_body: z.number().int().min(100).max(16000).optional().describe('Characters of each body (default 8000)'),
+}, (c, a) => forgeIssueGet(c.h, c.staffId, c.sessionId, a));
 const forgeRepositoryList = z.array(z.object({
   name: z.string().describe('owner/repo'), id: z.string().describe("GitHub's numeric repository ID"), base: z.string().describe('Default base branch'),
 })).min(1).max(100);
@@ -678,11 +690,15 @@ tool('escalate', 'Raise a question, concern or problem you cannot or should not 
 }, (c, a) => c.h.escalate({ ...a, by: c.staffId, ticket_id: a.ticket ? parseId(a.ticket) : undefined }));
 
 // ── events ──
-tool('subscribe', 'Get notices automatically when something happens. target_type: ticket (T-12), conversation (C-5), kb_article (kb:slug), project (P:slug), tag (any record carrying it, e.g. a knowledge topic), staff (anything a person does), event_type (e.g. "ticket.status", "kb.*"). Add project to an event_type watch to match only that project. Set unassigned_only on an exact ticket.created watch to match only tickets filed without an assignee. Ownership, assignment and conversation membership already provide automatic notices.', {
-  target_type: z.enum(['ticket', 'conversation', 'kb_article', 'project', 'tag', 'staff', 'event_type']), target: z.string(),
+tool('subscribe', 'Get notices automatically when something happens. target_type: ticket (T-12), conversation (C-5), kb_article (kb:slug), project (P:slug), tag (any record carrying it, e.g. a knowledge topic), staff (anything a person does), event_type (e.g. "ticket.status", "kb.*"), forge_repo (owner/repo of a GitHub repository linked to a project you can read: new issues, issue comments and issue edits). Add project to an event_type watch to match only that project. Set unassigned_only on an exact ticket.created watch to match only tickets filed without an assignee. Ownership, assignment and conversation membership already provide automatic notices.', {
+  target_type: z.enum(['ticket', 'conversation', 'kb_article', 'project', 'tag', 'staff', 'event_type', 'forge_repo']), target: z.string(),
   project: z.string().optional().describe('Project filter for event_type only, e.g. P:server'),
   unassigned_only: z.boolean().optional().describe('Exact ticket.created watches only. True matches tickets filed without an assignee.'),
-}, (c, a) => c.h.subscribe(c.staffId, a.target_type, a.target, a.project, a.unassigned_only));
+}, (c, a) => {
+  if (a.target_type !== 'forge_repo') return c.h.subscribe(c.staffId, a.target_type, a.target, a.project, a.unassigned_only);
+  if (a.project !== undefined || a.unassigned_only) throw new HarnessError('project and unassigned_only are not available for forge_repo subscriptions.');
+  return subscribeForgeRepo(c.h, c.staffId, c.sessionId, a.target);
+});
 tool('unsubscribe', 'Remove a subscription by its id (see subscriptions).', { id: z.number() }, (c, a) => { c.h.unsubscribe(c.staffId, a.id); return 'Unsubscribed'; });
 tool('subscriptions', 'Your current subscriptions.', {}, c => c.h.subscriptions(c.staffId));
 const broadcastTicket = z.union([z.string().trim().regex(/^(?:T-)?[0-9]+$/i), z.number().int().positive()]);

@@ -8,6 +8,7 @@ import type { ForgeBrowser, ForgeConnectStatus, ForgeService } from './forge-ser
 import type { CheckObservation } from './forge-ci.ts';
 import type { PullResponse } from './forge-merge.ts';
 import { BODY_LIMIT, FEEDBACK_KINDS, type FeedbackCursors, type FeedbackItem, type FeedbackKind, type FeedbackRead, type ReviewThread, type ThreadResume } from './forge-feedback.ts';
+import { TITLE_LIMIT, type IssueComment, type IssueCursors, type IssueItem, type IssueListCursor, type IssuesRead } from './forge-issues.ts';
 import { HarnessError, type Harness } from './harness.ts';
 import type { StartupConfig } from './startup-config.ts';
 import { GITHUB_TOKEN, GithubTokenStore } from './github-token-store.ts';
@@ -81,6 +82,43 @@ function feedbackItem(kind: FeedbackKind, raw: any, number: string): FeedbackIte
       commit_id: matches(raw.commit_id, SHA) ? raw.commit_id : null });
   }
   return item;
+}
+
+/** Page reads per issue list per read; a longer backlog continues on the next read. */
+const ISSUE_PAGES = 5;
+const bounded = (text: unknown, limit: number) => {
+  const value = typeof text === 'string' ? text : '';
+  const cut = value.length > limit ? value.slice(0, limit).replace(/[\ud800-\udbff]$/, '') : value;
+  return { text: cut, truncated: cut.length < value.length };
+};
+const sameRepo = (url: string, name: string, kind: string) => url.toLowerCase().startsWith(`${WEB}/${name}/${kind}/`.toLowerCase());
+
+/** One /issues entry, normalized; pull requests, which GitHub lists among issues, are left out. */
+function issueItem(raw: any, name: string): IssueItem | undefined {
+  if (raw?.pull_request) return;
+  const id = checked(idOf(raw?.id), ID), number = checked(idOf(raw.number), ID), url = githubLink(raw.html_url);
+  if (!sameRepo(url, name, 'issues') || !url.endsWith('/issues/' + number)) throw new Error('GitHub returned an issue from a different repository');
+  const body = bounded(raw.body, BODY_LIMIT);
+  const labels = (Array.isArray(raw.labels) ? raw.labels : []).map((label: any) => typeof label === 'string' ? label : label?.name)
+    .filter((label: unknown): label is string => typeof label === 'string' && /^[^\x00-\x1f\x7f]{1,100}$/.test(label)).slice(0, 30);
+  return { id, number: Number(number), title: bounded(raw.title, TITLE_LIMIT).text, body: body.text, truncated: body.truncated,
+    state: raw.state === 'closed' ? 'closed' : 'open', state_reason: matches(raw.state_reason, /^[a-z_]{1,40}$/) ? raw.state_reason : null, labels,
+    author: matches(raw.user?.login, LOGIN) ? raw.user.login : 'ghost',
+    association: matches(raw.author_association, ASSOCIATION) ? raw.author_association : 'NONE',
+    comments: Number.isSafeInteger(raw.comments) && raw.comments >= 0 ? raw.comments : 0, url,
+    created_at: timestamp(raw.created_at) ?? new Date(0).toISOString(), updated_at: checked(timestamp(raw.updated_at), /./) };
+}
+
+/** One /issues/comments entry, normalized; comments on pull requests are left out. */
+function issueComment(raw: any, name: string): IssueComment | undefined {
+  const id = checked(idOf(raw?.id), ID), url = githubLink(raw.html_url);
+  if (sameRepo(url, name, 'pull')) return;
+  const number = /\/issues\/([1-9]\d{0,18})$/.exec(typeof raw.issue_url === 'string' ? raw.issue_url : '')?.[1];
+  if (!number || !sameRepo(url, name, 'issues') || !url.includes(`/issues/${number}#`)) throw new Error('GitHub returned a comment from a different repository');
+  const body = bounded(raw.body, BODY_LIMIT);
+  return { id, issue_number: Number(number), author: matches(raw.user?.login, LOGIN) ? raw.user.login : 'ghost',
+    association: matches(raw.author_association, ASSOCIATION) ? raw.author_association : 'NONE', body: body.text, truncated: body.truncated, url,
+    created_at: timestamp(raw.created_at) ?? new Date(0).toISOString(), updated_at: checked(timestamp(raw.updated_at), /./) };
 }
 
 const configSchema = z.strictObject({
@@ -585,7 +623,7 @@ export class GithubForge implements ForgeService {
       throw new ForgeTransportError(status, retryAt);
     }
     const tag = response.headers.get('etag');
-    return { status: 200 as const, etag: tag && ETAG.test(tag) ? tag : null, body: await responseJson(response, limit),
+    return { status: 200 as const, etag: tag && ETAG.test(tag) ? tag : null, date: response.headers.get('date'), body: await responseJson(response, limit),
       next: /(?:^|,)\s*<[^>]+>;\s*rel="next"/.test(response.headers.get('link') ?? '') };
   }
 
@@ -648,6 +686,98 @@ export class GithubForge implements ForgeService {
       } catch (error) { if (error instanceof ForgeTransportError) throw error; }
     }
     return { open: true, cursors, items, complete, ...(threads ? { threads, threadsComplete } : {}) };
+  }
+
+  /**
+   * A watched repository's issues and issue comments changed since each list's watermark, oldest change first, each page
+   * conditional on its validator at that watermark. The watermark is the last change read, and the cursor keeps the IDs
+   * already read at that second, so a read past the page bound resumes by timestamp rather than by position. A quiet
+   * repository costs two 304s per read. Without cursors this is a baseline: the open issues updated most recently, with
+   * both watermarks at GitHub's current time.
+   */
+  async readIssues(p: Parameters<NonNullable<ForgeService['readIssues']>>[0]): Promise<IssuesRead> {
+    const repo = await this.repository(p, 30_000);
+    const cursors: IssueCursors = structuredClone(p.cursors);
+    const issues: IssueItem[] = [], comments: IssueComment[] = [];
+    const list = (body: unknown) => {
+      if (!Array.isArray(body) || body.length > PER_PAGE) throw new Error('Invalid GitHub issue list');
+      return body;
+    };
+    const fresh = (since: string): IssueListCursor => ({ since, seen: [], etags: [], counts: [], firsts: [] });
+    if (!cursors.issues || !cursors.comments) {
+      const response = await this.conditional(`${repo.path}/issues?state=open&sort=updated&direction=desc&per_page=${PER_PAGE}`, repo, null, LIST_BYTES);
+      if (response.status !== 200) throw new Error('GitHub returned no issue list');
+      for (const raw of list(response.body)) { const issue = issueItem(raw, repo.name); if (issue) issues.push(issue); }
+      const date = Date.parse(response.date ?? '');
+      const since = new Date(Number.isFinite(date) ? date : this.clock()).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      return { cursors: { issues: fresh(since), comments: fresh(since) }, issues, comments, complete: true };
+    }
+    let complete = true;
+    for (const kind of ['issues', 'comments'] as const) {
+      const cursor: IssueListCursor = { ...fresh(''), ...cursors[kind]! };
+      const since = checked(timestamp(cursor.since), /./), at = Date.parse(since);
+      // GitHub documents since as changes after the given time, so the query starts a second earlier to keep the
+      // watermark's own second; anything earlier that comes back was read before and is recognized as seen.
+      const after = new Date(at - 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const seen = new Set(cursor.seen);
+      // The last change read so far and the IDs read at its second.
+      let last = at, lastSeen = new Set(seen);
+      // Everything before the watermark's second has been read, and of that second the IDs in seen. Remaining entries keep
+      // their order as others are updated away, so a page whose first entry is earlier than the watermark, or was already
+      // read at it, has only read entries before it. Reading starts at the saved page, or the page the read IDs would fill, and steps back until that
+      // holds. A step-back cut short by the page bound is saved, so the next read carries on from there.
+      let page = cursor.page ?? Math.max(1, Math.ceil(seen.size / PER_PAGE)), checkedStart = page === 1, ended = false, lastPage = page;
+      const held = new Map<number, { raws: any[]; etag: string | null; next: boolean } | null>();
+      for (let reads = 0; ;) {
+        let entry = held.get(page);
+        if (entry === undefined) {
+          if (reads++ >= ISSUE_PAGES) break;
+          const path = `${repo.path}/issues${kind === 'issues' ? '?state=all&' : '/comments?'}sort=updated&direction=asc&since=${encodeURIComponent(after)}` +
+            `&per_page=${PER_PAGE}&page=${page}`;
+          const response = await this.conditional(path, repo, cursor.etags[page - 1], LIST_BYTES);
+          held.set(page, entry = response.status === 200 ? { raws: list(response.body), etag: response.etag, next: response.next } : null);
+        }
+        // A page read before is unchanged, so its saved count and first entry stand; a page read now is applied only once
+        // the start is confirmed, so its validator is never saved for entries that were not taken.
+        const count = entry ? entry.raws.length : cursor.counts[page - 1] ?? 0;
+        const first = entry ? (entry.raws.length ? `${idOf(entry.raws[0]?.id)}@${Date.parse(timestamp(entry.raws[0]?.updated_at) ?? '')}` : null)
+          : cursor.firsts[page - 1] ?? null;
+        if (!checkedStart) {
+          // An empty page, or an entry without a usable ID or time, proves nothing, so reading steps back past it.
+          const [, id, raw] = /^([1-9]\d*)@(\d+)$/.exec(first ?? '') ?? [];
+          const stamp = Number(raw);
+          if (!id || !Number.isSafeInteger(stamp) || !(stamp < at || (stamp === at && seen.has(id)))) { page--; checkedStart = page === 1; continue; }
+          checkedStart = true;
+        }
+        if (entry) {
+          cursor.etags[page - 1] = entry.etag;
+          cursor.counts[page - 1] = count;
+          cursor.firsts[page - 1] = first;
+          for (const raw of entry.raws) {
+            if (kind === 'issues') { const issue = issueItem(raw, repo.name); if (issue) issues.push(issue); }
+            else { const comment = issueComment(raw, repo.name); if (comment) comments.push(comment); }
+            // Pull requests and their comments still move the watermark past themselves.
+            const updated = Date.parse(timestamp(raw?.updated_at) ?? '');
+            if (!Number.isFinite(updated) || updated < last) continue;
+            if (updated > last) { last = updated; lastSeen = new Set(); }
+            lastSeen.add(idOf(raw?.id));
+          }
+        }
+        // An empty page past the end is not a place to start from.
+        if (count > 0 || page === 1) lastPage = page;
+        if (!((entry?.next) || count >= PER_PAGE) || (count === 0 && page > 1)) {
+          cursor.etags.length = cursor.counts.length = cursor.firsts.length = page;
+          ended = true;
+          break;
+        }
+        page++;
+      }
+      if (!ended) complete = false;
+      // Everything before the last change read has been read, so the watermark moves to it even when the list goes on.
+      cursors[kind] = last === at ? { ...cursor, seen: [...lastSeen], page: checkedStart ? lastPage : page }
+        : { ...fresh(new Date(last).toISOString().replace(/\.\d{3}Z$/, 'Z')), seen: [...lastSeen] };
+    }
+    return { cursors, issues, comments, complete };
   }
 
   private async graphql(repo: { token: string; signal: AbortSignal }, query: string, variables: Record<string, unknown>) {
