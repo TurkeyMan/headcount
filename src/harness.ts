@@ -35,7 +35,7 @@ import { awarenessNoticeSql, batchedNoticeSql, QUIET_TYPES } from './notices.ts'
 import { CodexForkHistoryError, recordsFor } from './records.ts';
 import { cancelCodexArchive, queueCodexArchive, recordCodexThread } from './codex-archive.ts';
 import { nativeSegments, nativeTranscriptTargets, removeNativeTargets } from './worker-delete.ts';
-import { removeHomeTree, trustedRepoRoots } from './home-cleanup.ts';
+import { heldForRevival, removeHomeTree, trustedRepoRoots } from './home-cleanup.ts';
 import type { CodexForkSplit, RecordLine } from './records.ts';
 import type { NativeTarget } from './worker-delete.ts';
 import { mergeWake, idleGapSeconds, estimateWarmth, NO_TURN_CACHE } from './cache-warmth.ts';
@@ -87,6 +87,7 @@ export type Session = {
   import_account_id?: number | null;
   import_pending?: number;
   import_profile?: string | null;
+  native_profile?: string | null;
   launch_cwd?: string | null;
   id: number; staff_id: number; position_id: number | null; sdk_session_id: string | null; status: string;
   private_broadcast: number;
@@ -5073,12 +5074,17 @@ export class Harness {
     const role = this.lastWorkerPosition(s.id);
     if (!role || role.deleted_at) return;
     const last = this.db.get<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 1', s.id);
+    const warm = last && last.position_id === role.id && this.continuable(last) ? last : undefined;
     this.db.run(`UPDATE staff SET status='active' WHERE id=?`, s.id);
-    // Back before its threads were archived: they wait for the next retirement.
-    cancelCodexArchive(this, s.id);
     this.seat(s.id, role.slug);
+    // Within the hold its last session continues where it stopped: same home, same native session, a still-warm cache. Its
+    // threads wait for the next retirement; a fresh revival leaves the old sessions' archives due.
+    if (warm) cancelCodexArchive(this, warm.id);
+    if (warm) this.db.run(`UPDATE sessions SET status='idle', ended_at=NULL, end_requested=0, error=NULL,
+      ticket_id=COALESCE(?, ticket_id), updated_at=? WHERE id=?`, ticketId ?? null, now(), warm.id);
     if (queue) {
-      const earlier = last ? `Earlier session: S-${last.id}. Read its record if needed; its home and native session have ended. ` : '';
+      const earlier = warm ? `This continues your previous session S-${warm.id}: your home and context are as you left them. `
+        : last ? `Earlier session: S-${last.id}. Read its record if needed; its home and native session have ended. ` : '';
       const followup = ticketId ? `Read T-${ticketId} with ticket_get and reassess the issue in light of the follow-up assignment.`
         : post ? `Read the new message with conv_read ${post} (add before to see what led up to it) and answer it.`
         : `Read ${conversations.map(id => `C-${id}`).join(', ')} with conv_read and a limit, and answer the new message.`;
@@ -5087,7 +5093,23 @@ export class Harness {
       }) : `You have been revived for ${reason}. Your role is ${role.title}. ${earlier}${followup}`;
       this.queuePrompt(s.id, prompt, { ticket_id: ticketId, position: role.slug, conversations, wake: ['revival'] });
     }
-    this.emit({ type: 'staff.revived', entity: ['staff', s.id], summary: `@${s.handle} is back for ${reason}` });
+    this.emit({ type: 'staff.revived', entity: ['staff', s.id], payload: warm ? { continued: `S-${warm.id}` } : undefined,
+      summary: `@${s.handle} is back for ${reason}${warm ? `, continuing S-${warm.id}` : ''}` });
+  }
+
+  /**
+   * Whether a revival can continue this ended session rather than start a fresh one: it is still held (heldForRevival), its home
+   * is on disk, nothing was pending on it, its account still exists, is enabled and points to the native profile its last turn
+   * ran in, and a Codex thread has not been archived.
+   */
+  private continuable(s: Session): boolean {
+    if (!heldForRevival(this, s) || !existsSync(s.home_dir!)) return false;
+    const change = this.switchState(s);
+    if (change.pending || change.seed || change.handover || change.live_handover) return false;
+    const account = s.account_id ? this.db.get<Account>('SELECT * FROM accounts WHERE id=?', s.account_id) : undefined;
+    if (!account || account.disabled_at || !s.native_profile || nativeSessionProfile(account) !== s.native_profile) return false;
+    return s.runtime !== 'codex' || !this.db.get(`SELECT 1 FROM codex_threads WHERE thread_id=? AND profile=? AND archive IN ('archived','missing')`,
+      s.sdk_session_id, s.native_profile);
   }
 
   private lastWorkerPosition(staffId: number): Position | undefined {
