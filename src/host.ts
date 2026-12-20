@@ -1716,6 +1716,7 @@ export class Host {
     ] });
     let error: string | undefined, threadId = s.sdk_session_id ?? '', turnId = '', stopped = false, transient = false, limited: Outcome['limited'];
     let aborted = false, completed = false, succeeded = false, appServerExited = false;
+    let archiveRecoveryFailed = false;
     // Codex acknowledges acceptance, not an answer to each input. Keep accepted steers until this turn succeeds (T-46).
     // Entries are allocated before the RPC so concurrent replies cannot reorder distinct, even identical, inputs.
     const steers: { asPrompt: string; convs: number[]; accepted: boolean }[] = [], pending = new Set<Promise<boolean>>();
@@ -1798,7 +1799,7 @@ export class Host {
       };
       // T-7: history for a new thread, from the record. Responses API items, in batches.
       const inject = async (items: unknown[]) => { for (let i = 0; i < items.length; i += 100) await srv.request('thread/inject_items', { threadId, items: items.slice(i, i + 100) }, 60_000); };
-      let thread: { path?: string | null };
+      let thread: { id: string; path?: string | null };
       if (s.import_pending && s.import_source && !threadId) {
         h.validateImportProfile(s, s.account_id ? h.account(s.account_id) : null);
         const fork = await openThread('thread/fork', { threadId: s.import_source, excludeTurns: true, ...common });
@@ -1810,21 +1811,41 @@ export class Host {
         this.records.recordMark(sessionId, { type: 'segment', runtime: 'codex', nid: threadId, model: common.model ?? null });
       } else if (threadId) {
         this.captureRecord(s);
+        const resume = () => openThread('thread/resume', { threadId, excludeTurns: true, ...common });
         try {
-          thread = await openThread('thread/resume', { threadId, excludeTurns: true, ...common });
-          if (!s.model && common.model) {
-            h.db.run('UPDATE sessions SET model=COALESCE(model, ?) WHERE id=?', common.model, sessionId);
-          }
+          thread = await resume();
         } catch (e) {
-          // Codex no longer has the thread: carry on in a new one holding the recorded history
-          const lost = threadId, items = this.records.codexItems(sessionId, lost, { strip: true, ancestors: true });
-          if (!/not found|no rollout|unknown thread|does not exist|no such/i.test((e as Error).message) || !items.length) throw e;
-          this.opts.log(`${tag} Codex no longer has thread ${lost}; restoring it from the record (${items.length} items)`);
-          thread = await start();
-          await inject(items);
-          publishThread();
-          this.records.recordMark(sessionId, { type: 'restore', from_nid: lost, items: items.length });
+          const message = (e as Error).message;
+          if (s.import_fork === threadId && account && account.id === s.import_account_id
+              && message.startsWith(`thread/resume: session ${threadId} is archived.`)) {
+            if (aborted) throw e;
+            h.validateImportProfile(s, account);
+            // Imports own this fork. An ordinary resume may restore it from the
+            // archive without changing the original external thread or dispatching twice.
+            try {
+              const result = await srv.request<{ thread: { id: string } }>('thread/unarchive', { threadId });
+              if (result.thread?.id !== threadId) throw new Error('Codex returned a different thread.');
+              thread = await resume();
+              if (thread.id !== threadId) throw new Error('Codex resumed a different thread.');
+            } catch (recovery) {
+              archiveRecoveryFailed = true;
+              throw new Error(`Could not resume archived Codex fork ${threadId}. `
+                + `Unarchive it in its original Codex profile and contact an operator to retry the same Headcount session. `
+                + (recovery as Error).message);
+            }
+          } else {
+            // Codex no longer has the thread: carry on in a new one holding the recorded history.
+            const lost = threadId, items = this.records.codexItems(sessionId, lost, { strip: true, ancestors: true });
+            if (!/not found|no rollout|unknown thread|does not exist|no such/i.test(message) || !items.length) throw e;
+            this.opts.log(`${tag} Codex no longer has thread ${lost}; restoring it from the record (${items.length} items)`);
+            thread = await start();
+            await inject(items);
+            publishThread();
+            this.records.recordMark(sessionId, { type: 'restore', from_nid: lost, items: items.length });
+          }
         }
+        if (!s.model && common.model)
+          h.db.run('UPDATE sessions SET model=COALESCE(model, ?) WHERE id=?', common.model, sessionId);
       } else {
         thread = await start();
         const seed = h.switchState(s).seed;
@@ -1854,10 +1875,10 @@ export class Host {
       if (threadId) this.captureRecord(h.session(sessionId));   // T-7: the turn's rollout lines into the record
     }
     if (aborted) { error = 'aborted by host'; limited = undefined; transient = false; }   // a late failed completion must not replace the host stop
-    else if (!turnId && isLimitError(error)) limited = { reason: error!.slice(0, 160), initialUnanswered: true };
+    else if (!archiveRecoveryFailed && !turnId && isLimitError(error)) limited = { reason: error!.slice(0, 160), initialUnanswered: true };
     const accepted = steers.filter(x => x.accepted), answered = succeeded && !error;
     void tag;
-    return { error, ...(answered && appServerExited ? { completedNormally: true as const } : {}), ...((transient || isTransientError(error)) ? { transient: true as const } : {}), spend: codexTurnSpend(usageFirst, usageLatest), cache: codexTurnCache(usageFirst, usageLatest, usageAt),
+    return { error, ...(archiveRecoveryFailed ? { retryable: false as const } : {}), ...(answered && appServerExited ? { completedNormally: true as const } : {}), ...((transient || isTransientError(error)) ? { transient: true as const } : {}), spend: codexTurnSpend(usageFirst, usageLatest), cache: codexTurnCache(usageFirst, usageLatest, usageAt),
       unanswered: answered ? [] : accepted.map(x => x.asPrompt), unansweredConvs: answered ? [] : accepted.flatMap(x => x.convs),
       answeredConvs: answered ? accepted.flatMap(x => x.convs) : [], ...(limited ? { limited } : {}) };
   }

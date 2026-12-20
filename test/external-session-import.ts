@@ -254,7 +254,9 @@ try {
     assert.ok(!(await imports.list(other, peerOwner.id, provider)).some(row => row.id === fork || row.id === source[provider]));
     let prompts = 0, runtimeStarts = 0, activeSid = sid, native = fork;
     let legacySource: string | undefined;
-    let loseNativeFork = false;
+    let loseNativeFork = false, archived = false, denyUnarchive = false, unarchives = 0;
+    let recoveryInputs = 0, archiveRefusals = 0;
+    let changeProfileDuringResume = false, denyResumeAfterUnarchive = false;
     const restoredItems: unknown[] = [];
     const host = new Host(h,{codexSandbox:'confined',debounceMs:0,log:()=>{},backends:{
       forkClaude: async (env, source, dir) => {
@@ -290,6 +292,7 @@ try {
       codex: ()=>{
         runtimeStarts++;
         let exit!:()=>void;
+        let unarchivedOnServer = false;
         const srv = {stderr:'',async init(){},onNotify:(_method:string,_params:object)=>{},
           exited:new Promise<void>(resolve=>{exit=resolve}),kill(){exit();},
           async request(method:string,params:any){
@@ -306,7 +309,22 @@ try {
               }
               assert.equal(params.threadId,native);
               if (loseNativeFork) throw new Error('thread not found');
+              if (archived) {
+                archiveRefusals++;
+                if (changeProfileDuringResume) process.env.CODEX_HOME = replacement;
+                throw new Error(`thread/resume: session ${native} is archived. Run codex unarchive first.`);
+              }
+              if (unarchivedOnServer && denyResumeAfterUnarchive) throw new Error('Fixture refuses the second resume');
               return {thread:{id:native},model:model.codex};
+            }
+            if (method === 'thread/unarchive') {
+              assert.equal(params.threadId, fork);
+              assert.equal(archived, true);
+              unarchives++;
+              if (denyUnarchive) throw new Error('Fixture denies unarchive');
+              archived = false;
+              unarchivedOnServer = true;
+              return { thread:{ id:fork } };
             }
             if (method === 'thread/start') {
               assert.equal(loseNativeFork, true);
@@ -317,6 +335,10 @@ try {
             if(method==='turn/start'){
               prompts++;
               assert.equal(params.effort,'high');
+              if (params.input[0].text.includes('Resume the archived fork once')) {
+                assert.equal(params.threadId, fork);
+                recoveryInputs++;
+              }
               assert.ok(params.sandboxPolicy.writableRoots.includes(h.session(activeSid).home_dir));
               assert.ok(params.sandboxPolicy.writableRoots.includes(cwd));
               if(prompts===1 || legacySource) assert.match(params.input[0].text,/imported into Headcount.*rest_note/s);
@@ -350,11 +372,89 @@ try {
     assert.equal(h.session(sid).error,null);
     assert.equal(h.session(sid).sdk_session_id,fork);
     assert.equal(h.session(sid).import_pending,0);
+    if (provider === 'codex') {
+      const resetFixtureSession = () => h.db.run(`UPDATE sessions
+        SET status='idle', prompt=NULL, error=NULL, ended_at=NULL WHERE id=?`, sid);
+
+      archived = true;
+      h.db.run('UPDATE sessions SET import_fork=? WHERE id=?', randomUUID(), sid);
+      assert.equal(h.queuePrompt(worker.id, 'Mismatched fork must stay archived'), sid);
+      await host.runTurn(sid);
+      assert.equal(archiveRefusals, 1);
+      assert.equal(unarchives, 0);
+      assert.equal(prompts, 1);
+      assert.match(h.session(sid).error!, /is archived/);
+      h.db.run('UPDATE sessions SET import_fork=? WHERE id=?', fork, sid);
+      resetFixtureSession();
+
+      // The profile can change after preflight, while App Server is answering the resume.
+      changeProfileDuringResume = true;
+      try {
+        assert.equal(h.queuePrompt(worker.id, 'Changed profile must stay archived'), sid);
+        await host.runTurn(sid);
+        assert.equal(archiveRefusals, 2);
+        assert.equal(unarchives, 0);
+        assert.equal(prompts, 1);
+        assert.match(h.session(sid).error!, /profile changed/);
+      } finally {
+        process.env.CODEX_HOME = defaultCodexHome;
+        changeProfileDuringResume = false;
+      }
+      resetFixtureSession();
+
+      denyResumeAfterUnarchive = true;
+      assert.equal(h.queuePrompt(worker.id, 'Failed second resume must never dispatch'), sid);
+      await host.runTurn(sid);
+      assert.equal(archiveRefusals, 3);
+      assert.equal(unarchives, 1);
+      assert.equal(prompts, 1);
+      assert.equal(h.session(sid).status, 'failed');
+      assert.match(h.session(sid).error!, /Fixture refuses the second resume/);
+      denyResumeAfterUnarchive = false;
+      resetFixtureSession();
+
+      archived = denyUnarchive = true;
+      const text = 'Resume the archived fork once';
+      const originalHistory = records.history(sid, fork, { ancestors:true });
+      assert.equal(h.queuePrompt(worker.id, text), sid);
+      await host.runTurn(sid);
+      const failed = h.session(sid);
+      assert.equal(failed.status, 'failed');
+      assert.match(failed.error!, /Could not resume archived Codex fork.*original Codex profile/);
+      assert.equal(failed.prompt, null);
+      assert.equal(failed.active_prompt, null);
+      assert.equal(recoveryInputs, 0);
+      assert.equal(prompts, 1);
+      assert.equal(unarchives, 2);
+
+      // Rehearse the guarded one-off status correction with a failed imported session.
+      const clearFailure = () => h.db.run(`UPDATE sessions
+        SET status='idle', error=NULL, ended_at=NULL, updated_at=?
+        WHERE id=? AND staff_id=? AND status='failed' AND runtime='codex' AND import_provider='codex'
+          AND sdk_session_id=? AND import_fork=? AND account_id=import_account_id
+          AND error=? AND prompt IS NULL AND active_prompt IS NULL AND end_requested=0
+          AND EXISTS (SELECT 1 FROM staff WHERE id=? AND status='active')
+          AND NOT EXISTS (SELECT 1 FROM sessions WHERE staff_id=? AND (id>? OR status IN ('queued','running','idle')))`,
+        new Date().toISOString(), sid, worker.id, fork, fork, failed.error, worker.id, worker.id, sid);
+      assert.equal(clearFailure().changes, 1);
+      assert.equal(clearFailure().changes, 0);
+      denyUnarchive = false;
+      assert.equal(h.queuePrompt(worker.id, text), sid);
+      await host.runTurn(sid);
+      assert.equal(h.session(sid).status, 'idle');
+      assert.equal(h.session(sid).error, null);
+      assert.equal(h.session(sid).sdk_session_id, fork);
+      assert.equal(h.session(sid).import_fork, fork);
+      assert.equal(recoveryInputs, 1);
+      assert.equal(unarchives, 3);
+      assert.deepEqual(h.db.all<{ id: number }>('SELECT id FROM sessions WHERE staff_id=? ORDER BY id', worker.id).map(s => s.id), sessions.map(s => s.id));
+      assert.deepEqual(records.history(sid, fork, { ancestors:true }), originalHistory);
+    }
     loseNativeFork = provider === 'codex';
     assert.equal(h.queuePrompt(worker.id,'Second turn'),sid);
     await host.runTurn(sid);
     assert.equal(h.session(sid).error,null);
-    assert.equal(prompts,2);
+    assert.equal(prompts, provider === 'codex' ? 3 : 2);
     if (loseNativeFork) {
       assert.equal(h.session(sid).sdk_session_id, 'restored-import');
       assert.deepEqual(restoredItems, records.codexItems(sid, fork, { strip:true, ancestors:true }));
@@ -365,7 +465,7 @@ try {
     h.saveAdditionalWorkdirs(manager.id,'worker',worker.id,[],1);
     h.queuePrompt(worker.id,'Third turn');
     await host.runTurn(sid);
-    assert.equal(prompts,2);
+    assert.equal(prompts, provider === 'codex' ? 3 : 2);
     assert.match(h.staff(worker.id).start_error!,/personal grant was removed/);
     h.closeSession(sid);
 
@@ -395,7 +495,7 @@ try {
       assert.equal(h.session(activeSid).error, null);
       assert.equal(h.session(activeSid).import_pending, 0);
       assert.equal(h.session(activeSid).sdk_session_id, native);
-      assert.equal(prompts, 3);
+      assert.equal(prompts, provider === 'codex' ? 4 : 3);
       assert.match(callTool({ h, staffId:manager.id }, 'record_read', { session:pending.session }), /Preserved native history/);
     } finally {
       await host.stop();
