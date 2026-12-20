@@ -1,0 +1,193 @@
+/// The vault: files and folders kept past the session that made them.
+module headcount.company.vault;
+
+import std.conv : to;
+import std.file : copy, dirEntries, exists, getSize, isDir, isSymlink, mkdirRecurse, SpanMode;
+import std.path : absolutePath, baseName, buildNormalizedPath, buildPath, dirName, dirSeparator, filenameCmp, isAbsolute, relativePath;
+import std.typecons : Nullable;
+
+import headcount.db : DB, found, now;
+import headcount.company : Company;
+import headcount.company.events : Emit;
+import headcount.company.types;
+
+/// What to keep.
+struct Keep
+{
+    StaffId by;
+    SessionId session; /// the session keeping it, zero for none
+    string source; /// the file or folder, as a full path
+    string title, description;
+    string[] tags;
+    Nullable!TicketId ticket;
+}
+
+/// A kept item as a search lists it.
+struct Kept
+{
+    string id, title, description, file;
+    long bytes;
+    string[] tags;
+    string by;
+    Nullable!string ticket;
+    string stored; /// the day it was stored
+}
+
+/// What a search looks for; an empty search lists the latest.
+struct VaultSearch
+{
+    string query;
+    string[] tags;
+    Nullable!TicketId ticket;
+    long limit = 20;
+}
+
+/// Whether a path is a folder's own or lies under it. Both are taken as written: links are not followed.
+bool within(string folder, string path)
+{
+    const root = folder.absolutePath.buildNormalizedPath, target = path.absolutePath.buildNormalizedPath;
+    if (!filenameCmp(root, target)) return true;
+    return target.length > root.length + 1 && !filenameCmp(target[0 .. root.length], root) && (target[root.length] == '/' || target[root.length] == '\\');
+}
+
+/**
+ * Copy a file or a folder with all it holds, and return the bytes copied. Links are left out: a link need not
+ * stay within what was asked for, and what it points to is not the caller's to copy by naming the link.
+ */
+long copyTree(string from, string to)
+{
+    if (from.isSymlink) return 0;
+    if (!from.isDir)
+    {
+        mkdirRecurse(to.dirName);
+        copy(from, to);
+        return getSize(to);
+    }
+    mkdirRecurse(to);
+    long bytes;
+    foreach (entry; dirEntries(from, SpanMode.shallow, false)) bytes += copyTree(entry.name, buildPath(to, entry.name.baseName));
+    return bytes;
+}
+
+final class Vault
+{
+    private Company company;
+    private DB db;
+
+    this(Company company)
+    {
+        this.company = company;
+        db = company.db;
+    }
+
+    /// Keep a copy of a file or folder. It is filed under its own number, tagged, and linked to its ticket if it has one.
+    VaultId store(Keep k)
+    {
+        if (!exists(k.source)) fail("Nothing at " ~ k.source);
+        const id = VaultId(db.insert("INSERT INTO vault (title,description,rel_path,staff_id,session_id,ticket_id,created_at) VALUES (?,?,?,?,?,?,?)", k.title, k.description, "", k.by,
+            k.session ? Nullable!SessionId(k.session) : Nullable!SessionId.init, k.ticket, now()));
+        const name = "V-" ~ id.to!string;
+        // The stored path is written with the host's separator, as it always has been.
+        const rel = id.to!string ~ dirSeparator ~ k.source.buildNormalizedPath.baseName;
+        const bytes = copyTree(k.source, buildPath(company.context.vaultDir, rel));
+        db.run("UPDATE vault SET rel_path=?, bytes=? WHERE id=?", rel, bytes, id);
+        if (k.tags.length) company.tags.set(company.refer(id), k.tags);
+        if (!k.ticket.isNull) company.links.link("T-" ~ k.ticket.get.to!string, name, k.by);
+        company.events.emit(Emit(type: "vault.stored", entity: company.refer(id), actor: k.by, tags: k.tags,
+            summary: "@" ~ company.org.staff(k.by).handle ~ " stored " ~ name ~ ` "` ~ k.title ~ `" in the vault` ~ (k.ticket.isNull ? "" : " for T-" ~ k.ticket.get.to!string)));
+        return id;
+    }
+
+    /// Kept items, the latest first.
+    Kept[] search(VaultSearch s)
+    {
+        static struct Row
+        {
+            VaultId id;
+            string title, description, rel_path;
+            long bytes;
+            StaffId staff_id;
+            Nullable!SessionId session_id;
+            Nullable!TicketId ticket_id;
+            string created_at;
+        }
+
+        const like = "%" ~ s.query ~ "%";
+        const sql = "SELECT * FROM vault WHERE (?='' OR title LIKE ? OR description LIKE ?) AND (? IS NULL OR ticket_id=?)"
+            ~ (s.tags.length ? " AND id IN " ~ company.tags.taggedIds(Entity.vault, s.tags) : "") ~ " ORDER BY id DESC LIMIT ?";
+        Kept[] found;
+        foreach (v; db.list!Row(sql, s.query, like, like, s.ticket, s.ticket, s.limit))
+            found ~= Kept("V-" ~ v.id.to!string, v.title, v.description, fileName(v.rel_path), v.bytes, company.tags.of(company.refer(v.id)),
+                company.org.handleOf(Nullable!StaffId(v.staff_id)), v.ticket_id.isNull ? Nullable!string.init : Nullable!string("T-" ~ v.ticket_id.get.to!string), day(v.created_at));
+        return found;
+    }
+
+    /// Where a kept item lies.
+    string path(VaultId id)
+    {
+        auto v = db.get("SELECT rel_path FROM vault WHERE id=?", id);
+        if (!v.found) fail("No such vault item: V-" ~ id.to!string);
+        return buildPath(company.context.vaultDir, v["rel_path"].get!string);
+    }
+
+    /// Copy a kept item into a folder, under vault/V-n, and return where it went relative to that folder.
+    string fetch(VaultId id, string home)
+    {
+        const from = path(id);
+        const dest = buildPath(home, "vault", "V-" ~ id.to!string, fileName(from));
+        copyTree(from, dest);
+        return relativePath(dest, home);
+    }
+
+    // The last part of a stored path, whichever separator it was written with.
+    private static string fileName(string path)
+    {
+        import std.string : lastIndexOfAny;
+
+        return path[path.lastIndexOfAny(`/\`) + 1 .. $];
+    }
+}
+
+unittest
+{
+    import std.exception : collectExceptionMsg;
+    import std.file : readText, rmdirRecurse, tempDir, write;
+
+    import headcount.company : testCompany;
+    import headcount.company.context : CompanyContext;
+    import headcount.company.org : Hire;
+    import headcount.company.tickets : CreateTicket;
+
+    auto company = testCompany();
+    scope (exit) company.close();
+    const root = buildPath(tempDir, "headcount-vault-test");
+    if (exists(root)) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    company.db.context = new CompanyContext(root);
+    const ada = company.org.hire(Hire(handle: "ada", kind: StaffKind.human)).id;
+    const ticket = company.tickets.create(CreateTicket(by: ada, title: "Measure the store"));
+    const home = buildPath(company.context.home, "work");
+    mkdirRecurse(buildPath(home, "report", "data"));
+    write(buildPath(home, "report", "summary.md"), "Fast.");
+    write(buildPath(home, "report", "data", "runs.csv"), "1,2,3\n");
+
+    assert(within(home, buildPath(home, "report")) && within(home, home) && !within(home, home ~ "-other") && !within(home, buildPath(home, "..", "elsewhere")));
+    assert(collectExceptionMsg(company.vault.store(Keep(by: ada, source: buildPath(home, "none"), title: "x"))) == "Nothing at " ~ buildPath(home, "none"));
+
+    // A folder is kept whole, with its size, tags and a link from its ticket.
+    const id = company.vault.store(Keep(by: ada, source: buildPath(home, "report"), title: "Store timings", description: "Three runs", tags: ["perf"], ticket: Nullable!TicketId(ticket)));
+    assert(readText(buildPath(company.vault.path(id), "data", "runs.csv")) == "1,2,3\n");
+    const single = company.vault.store(Keep(by: ada, source: buildPath(home, "report", "summary.md"), title: "Summary"));
+    auto all = company.vault.search(VaultSearch());
+    assert(all.length == 2 && all[0].id == "V-2" && all[0].file == "summary.md" && all[0].bytes == 5 && all[0].ticket.isNull);
+    assert(all[1].file == "report" && all[1].bytes == 11 && all[1].tags == ["perf"] && all[1].by == "@ada" && all[1].ticket.get == "T-1");
+    assert(company.vault.search(VaultSearch(query: "timings")).length == 1 && company.vault.search(VaultSearch(tags: ["perf"])).length == 1
+        && company.vault.search(VaultSearch(ticket: Nullable!TicketId(ticket)))[0].id == "V-1" && !company.vault.search(VaultSearch(query: "nothing")).length);
+    assert(company.links.of(company.refer(ticket)).length == 1);
+
+    // Fetched, it lands under vault/V-n of the folder asked for.
+    const other = buildPath(company.context.home, "later");
+    assert(company.vault.fetch(single, other) == buildPath("vault", "V-2", "summary.md") && readText(buildPath(other, "vault", "V-2", "summary.md")) == "Fast.");
+    assert(company.vault.fetch(id, other) == buildPath("vault", "V-1", "report") && exists(buildPath(other, "vault", "V-1", "report", "data", "runs.csv")));
+    assert(collectExceptionMsg(company.vault.path(VaultId(9))) == "No such vault item: V-9");
+}
