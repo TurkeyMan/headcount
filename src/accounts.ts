@@ -206,6 +206,9 @@ export async function probeAgy(h: Harness, a: Account): Promise<AccountUsage> {
     note: 'Quota from agy usage; per-turn tokens are recorded with each session.' } as AccountUsage;
 }
 
+/** An error the app-server answered a request with, as opposed to a timeout or the process ending. */
+export class CodexRequestError extends Error {}
+
 /** A Codex app-server process spoken to over JSON-RPC on stdio. */
 export class CodexServer {
   private proc: ChildProcessWithoutNullStreams;
@@ -229,7 +232,7 @@ export class CodexServer {
       let m: any; try { m = JSON.parse(line); } catch { return; }
       if (m.id !== undefined && !m.method) {
         const w = this.waiting.get(m.id); this.waiting.delete(m.id);
-        if (w) m.error ? w.bad(new Error(`${w.method}: ${m.error.message ?? JSON.stringify(m.error)}`)) : w.ok(m.result);
+        if (w) m.error ? w.bad(new CodexRequestError(`${w.method}: ${m.error.message ?? JSON.stringify(m.error)}`)) : w.ok(m.result);
       } else if (m.id !== undefined) {
         // the server asks us something. Sessions run with approvals off, so anything that still asks is refused.
         if (/requestApproval$/.test(m.method)) this.write({ id: m.id, result: { decision: 'decline' } });

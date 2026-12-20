@@ -63,10 +63,27 @@ createInterface({ input: process.stdin }).on('line', async line => {
   if (faulted === 'late') await new Promise(resolve => setTimeout(resolve, 3_000));
   if (method === 'initialize') return reply(id, {});
   if (method === 'thread/list') {
-    const rows = JSON.parse(readFileSync(join(home, 'thread-list.json'), 'utf8'));
+    appendFileSync(join(home, 'thread-list.log'), JSON.stringify(params) + '\n');
+    // Rows may carry `archived: true`. A `thread-filter` file makes the server ignore `includedThreadIds` (`ignore`),
+    // reject it (`reject`), or honour it but still return a cursor (`cursor`), repeat the row (`duplicate`) or omit the cursor
+    // (`no-cursor`); otherwise it is honoured.
+    const filter = existsSync(join(home, 'thread-filter')) ? readFileSync(join(home, 'thread-filter'), 'utf8').trim() : 'honour';
+    let rows = JSON.parse(readFileSync(join(home, 'thread-list.json'), 'utf8')).filter(row => !!row.archived === params.archived);
     assert.equal(params.sortKey, 'updated_at');
     assert.equal(params.archived, false);
     assert.ok(Number.isInteger(params.limit) && params.limit > 0 && params.limit <= 160);
+    if (params.includedThreadIds !== undefined && existsSync(join(home, 'hold-lookup'))) {
+      writeFileSync(join(home, 'lookup-started'), '');
+      while (!existsSync(join(home, 'release-lookup'))) await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    if (params.includedThreadIds !== undefined && filter !== 'ignore') {
+      if (filter === 'reject') return error(id, 'Unknown field includedThreadIds');
+      rows = rows.filter(row => params.includedThreadIds.includes(row.id));
+      if (filter === 'cursor') return reply(id, { data: rows, nextCursor: '0' });
+      if (filter === 'duplicate') return reply(id, { data: [...rows, ...rows], nextCursor: null });
+      if (filter === 'no-cursor') return reply(id, { data: rows });
+    }
+    if (!rows.length) return reply(id, { data: [], nextCursor: null });
     const start = params.cursor === undefined ? 0 : Number(params.cursor);
     assert.ok(Number.isInteger(start) && start >= 0 && start < rows.length);
     const end = start + params.limit;
