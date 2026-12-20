@@ -2,6 +2,7 @@ import { disposableHome } from './fixtures/disposable-home.ts';
 import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -113,12 +114,16 @@ try {
   assert.ok(!JSON.stringify(listed).includes('Preserved native history'));
   const temp = join(root, 'temporary-workspaces');
   mkdirSync(temp);
+  const generationFailures = { 'generations-mismatch':/source rollout is unavailable/, 'generations-mid-line':/ends inside a rollout entry/,
+    'generations-truncated':/history is truncated/, 'generations-ordinal':/does not match its history boundary/,
+    'generations-corrupt':/could not be decompressed/ };
+  const generationIds = ['generations', 'generations-ancestor', ...Object.keys(generationFailures)];
   let requests = 0;
-  const imports = new SessionImports([h, other], async (_h, a) => {
+  const fixtureSessions: ConstructorParameters<typeof SessionImports>[1] = async (_h, a) => {
     requests++;
     return [
       a.provider === 'claude' ? recovered! : { id:source.codex, title:'Found session', cwd, model:model.codex, effort:'high' },
-      ...(a.provider === 'codex' ? ['fork-fails', 'empty-history', 'broken-history', 'large-history', 'compacted-history', 'legacy-no-newline', 'slow-fork'].map(id => ({ id, cwd })) : [{ id: switchSource, cwd, model: model.claude }]),
+      ...(a.provider === 'codex' ? ['fork-fails', 'empty-history', 'broken-history', 'large-history', 'compacted-history', 'legacy-no-newline', 'slow-fork', ...generationIds].map(id => ({ id, cwd })) : [{ id: switchSource, cwd, model: model.claude }]),
       { id: forks[a.provider as 'codex' | 'claude'], cwd },
       { id: 'service-owned', cwd: join(h.context.homesDir, 'S-9-sample') },
       { id: 'peer-owned', cwd: join(other.context.homesDir, 'S-5-sample') },
@@ -126,7 +131,19 @@ try {
       { id: 'protected', cwd: h.context.home },
       { id: 'cancelled-import', cwd },
     ];
-  }, join(root, 'unrelated-checkout'), temp);
+  };
+  const imports = new SessionImports([h, other], fixtureSessions, join(root, 'unrelated-checkout'), temp);
+  // Removing the decoded history removes it, then fails, as a sharing violation or permission error could.
+  const cleanupFailures: string[] = [];
+  class FailingCleanup extends SessionImports {
+    protected override removeSpool(path: string) {
+      super.removeSpool(path);
+      cleanupFailures.push(path);
+      throw new Error('Simulated cleanup failure');
+    }
+  }
+  const failingCleanup = new FailingCleanup([h, other], fixtureSessions, join(root, 'unrelated-checkout'), temp);
+  const reservations = (instance: InstanceType<typeof SessionImports>) => (instance as unknown as { importing: Set<string> }).importing.size;
   await assert.rejects(imports.list(h, agent.id, 'claude'), /human manager/);
   await assert.rejects(imports.import(h, agent.id, {}), /human manager/);
   assert.equal(requests, 0);
@@ -179,6 +196,20 @@ try {
   assertNoWorker();
   await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'compacted-history' }), /conversation history could not be read/);
   assertNoWorker();
+  const spools = () => readdirSync(tmpdir()).filter(name => name.startsWith('headcount-codex-import-')).length;
+  const spooled = spools();
+  for (const [id, failure] of Object.entries(generationFailures)) {
+    await assert.rejects(imports.import(h, manager.id, { ...codexPick, id }), failure);
+    assertNoWorker();
+  }
+  assert.equal(spools(), spooled, 'a failed import removes its decoded generations');
+  // A cleanup failure keeps the original error and releases the source, so a retry reaches the same error again.
+  for (let attempt = 0; attempt < 2; attempt++)
+    await assert.rejects(failingCleanup.import(h, manager.id, { ...codexPick, id:'generations-mid-line' }), /ends inside a rollout entry/);
+  assert.equal(cleanupFailures.length, 2);
+  assert.equal(reservations(failingCleanup), 0);
+  assertNoWorker();
+  console.log('PASS Codex generations with mismatched identities, invalid boundaries or corrupt compression import nothing');
 
   // A pending fork publishes nothing. Another company can't reserve the same source while it is in flight.
   seedModelCatalog(other, 'codex', model.codex);
@@ -614,6 +645,32 @@ try {
     h.closeSession(keptSid);
   } finally { h.setAccountUsage(codexAccount.id, codexUsage); }
   console.log('PASS imports keep a supported saved effort and inherit the default when it is stale');
+
+  // A fork can link to a later generation of a thread by its physical ID. That generation links to the compressed first one.
+  const generations = [{ role:'user', kind:'text', text:'Original generation' }, { role:'assistant', kind:'text', text:'Later generation' }];
+  const spooledBefore = spools();
+  // A cleanup failure after the import commits still returns the published worker and releases the source.
+  const selectedImport = await failingCleanup.import(h, manager.id, { ...codexPick, id:'generations', name:'Generations', handle:'generations' });
+  assert.equal(cleanupFailures.length, 3);
+  assert.equal(reservations(failingCleanup), 0);
+  await assert.rejects(failingCleanup.import(h, manager.id, { ...codexPick, id:'generations', name:'Again', handle:'generations-again' }),
+    /changed|already owned/i);
+  const selectedSid = Number(selectedImport.session.slice(2)), selectedFork = h.session(selectedSid).sdk_session_id!;
+  assert.deepEqual(h.db.all('SELECT id FROM sessions WHERE staff_id=?', h.staff('generations').id).map(s => s.id), [selectedSid],
+    'both generations of the selected thread belong to the active session');
+  assert.deepEqual(records.history(selectedSid, selectedFork, { ancestors:true }), generations);
+  const imported = readFileSync(records.recordPath(selectedSid), 'utf8');
+  assert.ok(!imported.includes('Past the saved boundary') && !imported.includes('fixture_padding'), 'nothing past a saved boundary is imported');
+  const ancestorImport = await imports.import(h, manager.id, { ...codexPick, id:'generations-ancestor', name:'Ancestor generations', handle:'ancestor-generations' });
+  const ancestorSid = Number(ancestorImport.session.slice(2));
+  const ancestorSessions = h.db.all<{ id: number; status: string }>('SELECT id,status FROM sessions WHERE staff_id=? ORDER BY id',
+    h.staff('ancestor-generations').id);
+  assert.deepEqual(ancestorSessions.map(s => s.status), ['done', 'queued'], 'an earlier thread appears once, however many generations it has');
+  assert.deepEqual(records.segments(ancestorSessions[0].id).map(s => s.nid), ['generations-earlier']);
+  assert.deepEqual(records.recordView(ancestorSessions[0].id), generations);
+  assert.deepEqual(records.recordView(ancestorSid), [{ role:'assistant', kind:'text', text:'Selected thread answer' }]);
+  assert.equal(spools(), spooledBefore, 'decoded generations are removed after the import');
+  console.log('PASS Codex import resolves physical generation IDs and reads compressed generations only to the saved boundary');
 
   for (const phase of ['before-commit', 'after-commit'] as const) {
     const context = new CompanyContext(join(root, phase));

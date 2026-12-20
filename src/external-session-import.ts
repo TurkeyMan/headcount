@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, isAbsolute, resolve } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { client, methods } from '@agentclientprotocol/sdk';
@@ -15,6 +15,7 @@ import { applyMemories, claudeFolderFor, previewRows, readClaudeMemories, sugges
 import { agyBucket, agyModelBucket } from './agy-accounts.ts';
 import { workerEnv } from './home-bootstrap.ts';
 import { canonicalIfAvailable, containsPath } from './worker-workdirs.ts';
+import { CodexForkHistoryError, recordsFor } from './records.ts';
 
 const profileHelper = fileURLToPath(new URL('./claude-session-profile.ts', import.meta.url));
 const nativeId = z.string().regex(/^[A-Za-z0-9_-]{1,180}$/);
@@ -406,11 +407,19 @@ export class SessionImports {
     // A Serve schedules all its companies. Reserve the source across them while the local fork is in flight.
     if (this.importing.has(key)) throw new HarnessError('This session is already being imported.');
     this.importing.add(key);
+    let spool: string | undefined;
     try {
       // Gemini replay needs the Host's ACP turn path until the runtime can capture it during a local fork.
       const fork = account.provider === 'gemini' ? undefined : await this.fork(h, account, row, cwd);
+      // Resolve the fork's saved history before the import transaction, since compressed generations decode asynchronously.
+      let split;
+      if (fork && account.provider === 'codex') {
+        spool = mkdtempSync(join(tmpdir(), 'headcount-codex-import-'));
+        try { split = await recordsFor(h.context).codexForkImport(fork.profileDir, fork.id, fork.path, p.id, spool); }
+        catch (error) { throw error instanceof CodexForkHistoryError ? new HarnessError(error.message) : error; }
+      }
       const imported = h.importWorker({ by, position: p.position, name: p.name, handle: p.handle, account: p.account,
-        model: row.model, effort: row.effort, source: p.id, profile: row.profile, cwd, fork });
+        model: row.model, effort: row.effort, source: p.id, profile: row.profile, cwd, fork: fork && { ...fork, split } });
       if (!memories) return imported;
       const scope = memories.scope === 'worker' ? imported.worker : memories.scope;
       try { return { ...imported, memories: applyMemories(h, h.staff(by), scope, memories.read, memories.keys) }; }
@@ -420,7 +429,17 @@ export class SessionImports {
       }
     } finally {
       this.importing.delete(key);
+      // A leftover temporary copy must not change the import's outcome, which may already be committed.
+      if (spool) {
+        try { this.removeSpool(spool); }
+        catch (error) { console.error(`[import] Could not remove decoded Codex history at ${spool}:`, error); }
+      }
     }
+  }
+
+  /** Remove the decoded copies of compressed Codex history made for one import. */
+  protected removeSpool(path: string) {
+    rmSync(path, { recursive: true, force: true, maxRetries: 3 });
   }
 
   private async fork(h: Harness, account: Account, row: ExternalSession, cwd: string | null) {
