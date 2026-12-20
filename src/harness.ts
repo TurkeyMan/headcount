@@ -5202,13 +5202,14 @@ export class Harness {
     if (summary) this.db.run('UPDATE sessions SET summary=? WHERE id=?', summary, s.id);
     this.db.run(`UPDATE sessions SET status='done', ended_at=? WHERE id=?`, now(), s.id);
     const summarySuffix = `: ${summary ?? s.summary ?? '(no summary)'}`;
-    this.emit({ type: 'session.ended', entity: ['session', s.id], actor: retiredBy ?? me.id, notify: this.managersOf(me).map(m => m.id),
+    const managers = this.managersOf(me).map(m => m.id);
+    this.emit({ type: 'session.ended', entity: ['session', s.id], actor: retiredBy ?? me.id, notify: managers,
       lazyForManagers: retiredBy === undefined,
       summary: retiredBy === undefined ? `@${me.handle} finished S-${s.id}${s.ticket_id ? ` (T-${s.ticket_id})` : ''}${summarySuffix}`
         : `Closed S-${s.id} for @${me.handle}'s administrative retirement.` });
     const seats = this.seatsOf(me.id);
     // a temporary worker leaves with its session, unless the session handed over to another of its own (T-7)
-    if (retiredBy === undefined && me.manager_id && seats.length && seats.every(p => p.kind === 'worker') && !this.activeSession(me.id)) this.retire(me.id);
+    if (retiredBy === undefined && managers.length && seats.length && seats.every(p => p.kind === 'worker') && !this.activeSession(me.id)) this.retire(me.id);
   }
 
   /**
