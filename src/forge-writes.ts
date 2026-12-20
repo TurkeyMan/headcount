@@ -15,7 +15,7 @@ import { recordOwnIssueComment } from './forge-issues.ts';
 import { ForgeTransportError } from './forge-host.ts';
 
 type Op = {
-  id: number; op: 'push' | 'pr_create' | 'pr_update' | 'pr_comment' | 'pr_resolve' | 'pr_merge' | 'issue_comment' | 'issue_close'; staff_id: number; session_id: number | null;
+  id: number; op: 'push' | 'pr_create' | 'pr_update' | 'pr_close' | 'pr_comment' | 'pr_resolve' | 'pr_merge' | 'issue_comment' | 'issue_close'; staff_id: number; session_id: number | null;
   project_id: number; ticket_id: number | null; account_id: number; repo_id: string; worktree_id: number | null; pr_number: number | null;
   args: string; state: 'pending' | 'ready' | 'failed'; result: string | null; error: string | null;
 };
@@ -158,6 +158,16 @@ export function queuePrUpdate(h: Harness, by: number, sessionId: number | undefi
   });
 }
 
+export function queuePrClose(h: Harness, by: number, sessionId: number | undefined, args: { pr: string }) {
+  return h.db.tx(() => {
+    const { binding, number, url } = pullFor(h, by, sessionId, args.pr);
+    if (!mayEdit(h, by, binding.repo_id, number, url))
+      refuse('Only the PR\'s author, the assignee or owner of a live ticket that links it, or a manager can close it.');
+    return queue(h, { op: 'pr_close', staff_id: by, session_id: sessionId ?? null, project_id: binding.project_id, ticket_id: null,
+      account_id: binding.account_id, repo_id: binding.repo_id, worktree_id: null, pr_number: number, args: JSON.stringify({ url }) });
+  });
+}
+
 export function queuePrComment(h: Harness, by: number, sessionId: number | undefined, args: {
   pr: string; body: string; path?: string; line?: number; start_line?: number; side?: 'LEFT' | 'RIGHT'; in_reply_to?: number;
 }) {
@@ -219,7 +229,7 @@ export function queuePrMerge(h: Harness, by: number, sessionId: number | undefin
 
 /**
  * A queued write's authority, derived again as things are now: the requester is active, the account still allows writes,
- * the project the write was queued through still links the repository through it with write access, and the requester still covers that project (and, for pr_update,
+ * the project the write was queued through still links the repository through it with write access, and the requester still covers that project (and, for pr_update and pr_close,
  * may still edit the PR). A binding, role or link revoked after queueing refuses the write before anything changes.
  */
 export function authorizeQueuedWrite(h: Harness, op: Pick<Op, 'op' | 'staff_id' | 'session_id' | 'project_id' | 'account_id' | 'repo_id' | 'worktree_id' | 'pr_number' | 'args'>) {
@@ -251,12 +261,19 @@ export function authorizeQueuedWrite(h: Harness, op: Pick<Op, 'op' | 'staff_id' 
   if (binding.account_id !== op.account_id || binding.repo_id !== op.repo_id)
     refuse('The repository is now linked through a different forge account. Make the request again.');
   // The project the write was queued through must still link the repository read-write, whatever other projects allow.
-  if (h.db.get<{ account_id: number }>('SELECT account_id FROM forge_project_repositories WHERE project_id=? AND repo_id=?',
+  if (h.db.get<{ account_id: number }>(`SELECT p.account_id FROM forge_project_repositories p JOIN projects j ON j.id=p.project_id
+      WHERE p.project_id=? AND p.repo_id=? AND j.status='active'`,
     op.project_id, op.repo_id)?.account_id !== op.account_id)
     refuse('The project no longer links the repository through this forge account. Make the request again.');
+  if (binding.project_id !== op.project_id) {
+    const allowed = writableProjects(h, op.staff_id, session);
+    if (allowed !== 'all' && !allowed.has(op.project_id)) refuse('Your role and assigned tickets no longer cover the project used for this write.');
+  }
   requireWritableProjectLink(h, op.project_id, op.repo_id);
   if (op.op === 'pr_update' && !mayEdit(h, op.staff_id, op.repo_id, op.pr_number!, url))
     refuse('Only the PR\'s author, the assignee or owner of a live ticket that links it, or a manager can change it.');
+  if (op.op === 'pr_close' && !mayEdit(h, op.staff_id, op.repo_id, op.pr_number!, url))
+    refuse('Only the PR\'s author, the assignee or owner of a live ticket that links it, or a manager can close it.');
   if (op.op === 'pr_merge') requireManager(h, op.staff_id);
 }
 
@@ -284,7 +301,7 @@ export function forgeOpStatus(h: Harness, id: number, by: number) {
 
 // ───────────────────────────── Host side: GitHub API ─────────────────────────────
 
-export type ForgeWriteApi = Pick<GithubForge, 'writable' | 'pull' | 'createPull' | 'editPull' | 'setDraft' | 'comment' | 'resolveThread' | 'headChecks'
+export type ForgeWriteApi = Pick<GithubForge, 'writable' | 'pull' | 'createPull' | 'editPull' | 'closePull' | 'setDraft' | 'comment' | 'resolveThread' | 'headChecks'
   | 'merge' | 'deleteBranch'
   | 'readIssueForWrite' | 'postIssueComment' | 'setIssueState' | 'addIssueLabel' | 'removeIssueLabel'>;
 
@@ -340,6 +357,7 @@ export class ForgeWriter {
     if (op.op === 'pr_create') return this.create(op, repo, args);
     const number = op.pr_number!;
     if (op.op === 'pr_update') return this.update(op, repo, number, args);
+    if (op.op === 'pr_close') return this.closePull(op, repo, number);
     if (op.op === 'pr_comment') return this.comment(repo, number, args);
     if (op.op === 'pr_resolve') {
       const resolved = await this.api.resolveThread(repo, number, args.thread, args.resolved);
@@ -418,6 +436,15 @@ export class ForgeWriter {
     if (args.draft === true && !pull.draft) pull = { ...pull, draft: await this.api.setDraft(repo, pull.node_id, true) };
     if (args.draft === false && pull.draft) pull = await this.markReady(op, repo, pull);
     return view(pull);
+  }
+
+  private async closePull(op: Op, repo: WriteRepo, number: number) {
+    const pull = await this.api.pull(repo, number);
+    if (pull.merged) refuse('The pull request is already merged.');
+    authorizeQueuedWrite(this.h, op);
+    const changed = pull.state === 'open';
+    const closed = changed ? await this.api.closePull(repo, number) : pull;
+    return { ...view(closed), state: closed.state, merged: closed.merged, changed };
   }
 
   /** Mark a draft ready; under a CI gate only with green required checks on its head, and back to draft if the head moves. */

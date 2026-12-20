@@ -11,7 +11,7 @@ import { now } from './db.ts';
 import { clearForgeConnection, forgeConnectionView, setForgeCiPolicy, setForgeConnection, setProjectForgeRepository, stageForgeAccount } from './forge-config.ts';
 import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { FEEDBACK_KINDS, prComments } from './forge-feedback.ts';
-import { forgeOpStatus, queueIssueWrite, queuePrComment, queuePrCreate, queuePrMerge, queuePrUpdate, queueThreadResolve, queueWorktreePush } from './forge-writes.ts';
+import { forgeOpStatus, queueIssueWrite, queuePrClose, queuePrComment, queuePrCreate, queuePrMerge, queuePrUpdate, queueThreadResolve, queueWorktreePush } from './forge-writes.ts';
 import { forgeIssueGet, forgeIssues, subscribeForgeRepo } from './forge-issues.ts';
 import { requestRestart } from './host-control.ts';
 import { requestWorktree, worktreeStatus } from './worktree-requests.ts';
@@ -539,6 +539,9 @@ tool('pr_update', 'Change a GitHub pull request\'s title, body or draft state th
   pr: prUrl, title: z.string().max(256).optional(), body: z.string().max(60000).optional(),
   draft: z.boolean().optional().describe('true: return to draft; false: mark ready for review'),
 }, (c, a) => queuePrUpdate(c.h, c.staffId, c.sessionId, a), true);
+tool('pr_close', 'Close a GitHub pull request without merging through the company forge account. Author, linked ticket assignee or owner, or a manager, with write access to the linked repository. Keeps the branch and ticket. Returns an operation number for forge_op_status.', {
+  pr: prUrl,
+}, (c, a) => queuePrClose(c.h, c.staffId, c.sessionId, a), true);
 tool('pr_comment', 'Post on a GitHub pull request through the company forge account: a conversation comment (body only), an inline comment on a file line of the PR\'s current head (path and line; start_line for a range), or a reply to an inline comment (in_reply_to, a comment_id from pr_comments). Your own posts never notify you. Returns an operation number for forge_op_status.', {
   pr: prUrl, body: z.string().max(60000),
   path: z.string().max(1024).optional().describe('File path relative to the repository root, for an inline comment'),

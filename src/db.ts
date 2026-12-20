@@ -26,7 +26,7 @@ const SUBSCRIPTIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS subscriptions (
 
 const FORGE_WRITE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS forge_write_ops (
-  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('push','pr_create','pr_update','pr_comment','pr_resolve','pr_merge','issue_comment','issue_close')),
+  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('push','pr_create','pr_update','pr_close','pr_comment','pr_resolve','pr_merge','issue_comment','issue_close')),
   staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER, project_id INTEGER NOT NULL REFERENCES projects(id),
   ticket_id INTEGER REFERENCES tickets(id), account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, worktree_id INTEGER,
   pr_number INTEGER, args TEXT NOT NULL DEFAULT '{}',
@@ -580,7 +580,7 @@ export class DB {
         this.raw.exec(SCHEMA);
         const forgeOps = this.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name='forge_write_ops'")!;
         // SQLite cannot widen a CHECK in place. Keep existing queued operations under the combined schema.
-        if (!forgeOps.sql.includes("'pr_merge'") || !forgeOps.sql.includes("'issue_comment'") || !forgeOps.sql.includes("'issue_close'")) {
+        if (!forgeOps.sql.includes("'pr_close'")) {
           this.raw.exec('DROP INDEX forge_write_ops_pending; ALTER TABLE forge_write_ops RENAME TO forge_write_ops_legacy;');
           this.raw.exec(FORGE_WRITE_SCHEMA);
           this.raw.exec('INSERT INTO forge_write_ops SELECT * FROM forge_write_ops_legacy; DROP TABLE forge_write_ops_legacy;');
