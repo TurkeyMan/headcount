@@ -583,6 +583,15 @@ export class GithubForge implements ForgeService {
     return this.pullView(await this.send(repo, 'PATCH', repo.path + '/pulls/' + n, input), repo, n);
   }
 
+  async closePull(repo: WriteRepo, number: number) {
+    const n = checked(String(number), ID);
+    const raw = await this.send(repo, 'PATCH', repo.path + '/pulls/' + n, { state: 'closed' });
+    if (raw?.merged === true) throw new HarnessError('The pull request was merged before it could be closed.');
+    if (raw?.state !== 'closed' || raw?.merged !== false)
+      throw new HarnessError('GitHub did not confirm that the pull request closed without merging.');
+    return this.pullView(raw, repo, n);
+  }
+
   /** Draft and ready exist only in GitHub's GraphQL API. Returns the PR's draft state afterwards. */
   async setDraft(repo: WriteRepo, nodeId: string, draft: boolean): Promise<boolean> {
     const field = draft ? 'convertPullRequestToDraft' : 'markPullRequestReadyForReview';

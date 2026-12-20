@@ -67,6 +67,8 @@ class FakeGithub {
   afterReady?: (pr: any) => void;
   /** Runs as GitHub receives a merge, before it checks the pinned head: a push racing the merge. */
   beforeMerge?: (pr: any) => void;
+  /** Runs as GitHub receives a close, after Serve has read the PR. */
+  beforeClose?: (pr: any) => void;
   /** Makes the merge on the Git remote and returns the commit the base branch now points at. */
   mergeCommit = (_pr: any, _method: string) => SHA('0');
   behind = 0;
@@ -112,7 +114,10 @@ class FakeGithub {
     if (m) {
       const pr = this.pulls.get(Number(m[1]));
       if (!pr) return this.json({ message: 'Not Found' }, 404);
-      if (method === 'PATCH') Object.assign(pr, body);
+      if (method === 'PATCH') {
+        if (body.state === 'closed') this.beforeClose?.(pr);
+        Object.assign(pr, body);
+      }
       return this.json(this.pullBody(pr));
     }
     m = /^\/repos\/acme\/app\/pulls\/(\d+)\/merge$/.exec(p);
@@ -183,31 +188,33 @@ class FakeGithub {
 }
 
 try {
-  // Upgrade both an older queue and one already carrying a pending PR merge.
-  for (const hadMerge of [false, true]) {
-    const legacy = new CompanyContext(join(root, hadMerge ? 'legacy-with-merge' : 'legacy'), 'legacy');
+  // Upgrade the historical queues, including the immediately preceding schema with issue writes.
+  for (const version of ['comments', 'merges', 'issues']) {
+    const legacy = new CompanyContext(join(root, 'legacy-' + version), 'legacy');
     const old = new Harness(new DB(legacy));
     const by = old.hire({ handle: 'owner', kind: 'human' }).id;
     const project = old.defineProject({ by, slug: 'app', name: 'App' }).id;
     const sql = old.db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name='forge_write_ops'")!.sql;
-    const existing = hadMerge ? ['pr_comment', 'pr_merge'] : ['pr_comment'];
+    const existing = ['pr_comment'];
     const insert = "INSERT INTO forge_write_ops (op,staff_id,project_id,account_id,repo_id,created_at) VALUES (?,?,?,1,'101',datetime('now'))";
-    let legacySql = sql.replace(",'issue_comment','issue_close'", '');
-    if (!hadMerge) legacySql = legacySql.replace(",'pr_merge'", '');
+    let legacySql = sql.replace(",'pr_close'", '');
+    if (version === 'comments') legacySql = legacySql.replace(",'pr_merge'", '');
+    else existing.push('pr_merge');
+    if (version !== 'issues') legacySql = legacySql.replace(",'issue_comment','issue_close'", '');
+    else existing.push('issue_comment', 'issue_close');
     old.db.raw.exec('DROP TABLE forge_write_ops; ' + legacySql);
     for (const op of existing) old.db.run(insert, op, by, project);
-    if (!hadMerge) assert.throws(() => old.db.run(insert, 'pr_merge', by, project), /CHECK/);
-    assert.throws(() => old.db.run(insert, 'issue_close', by, project), /CHECK/);
+    assert.throws(() => old.db.run(insert, 'pr_close', by, project), /CHECK/);
     old.db.raw.close();
 
     const reopened = new DB(legacy);
     assert.deepEqual(reopened.all<{ op: string; state: string }>('SELECT op,state FROM forge_write_ops ORDER BY id')
       .map(row => ({ ...row })), existing.map(op => ({ op, state: 'pending' })));
-    for (const op of ['pr_merge', 'issue_comment', 'issue_close']) reopened.run(insert, op, by, project);
+    for (const op of ['pr_merge', 'issue_comment', 'issue_close', 'pr_close']) reopened.run(insert, op, by, project);
     assert.ok(reopened.get("SELECT 1 FROM sqlite_master WHERE type='index' AND name='forge_write_ops_pending'"));
     reopened.raw.close();
   }
-  ok('upgrading old forge queues preserves pending operations and accepts both PR merges and issue writes');
+  ok('upgrading old forge queues preserves pending operations and accepts PR closure');
 
   // Links made before per-link access keep writing.
   const linksHome = new CompanyContext(join(root, 'legacy-links'), 'legacy-links');
@@ -552,6 +559,23 @@ try {
   assert.match((await result(boss, boundComment)).error, /P:app links this repository read-only/);
   assert.equal(github.writes.length, boundWrites, 'the other project\'s read-write link never carries the queued write');
   linkApp('read_write');
+  const dual = h.hire({ handle: 'dual', kind: 'agent' }).id;
+  h.seat(dual, 'app-coder');
+  h.seat(dual, 'web-coder');
+  const dualCall = (name: string, args: object) => JSON.parse(callTool({ h, staffId: dual }, name, args));
+  const lostScope = dualCall('pr_comment', { pr, body: 'Queued before project coverage changed.' });
+  assert.equal(h.db.get<{ project_id: number }>('SELECT project_id FROM forge_write_ops WHERE id=?', lostScope.operation)!.project_id, app);
+  h.unseat(dual, 'app-coder');
+  const writesBeforeLostScope = github.writes.length;
+  await cycle();
+  const lostScopeResult = dualCall('forge_op_status', { operation: lostScope.operation });
+  assert.equal(lostScopeResult.status, 'failed');
+  assert.match(lostScopeResult.error, /no longer cover the project used for this write/);
+  assert.equal(github.writes.length, writesBeforeLostScope, 'coverage of a different project cannot carry the queued write');
+  const allowed = dualCall('pr_comment', { pr, body: 'Queued through the remaining project.' });
+  await cycle();
+  assert.equal(dualCall('forge_op_status', { operation: allowed.operation }).status, 'ready');
+  ok('queued writes still need coverage of the original project when another project links the repository');
   setProjectForgeRepository(h, owner, { project: 'web', account_id: account.id, repository_id: '101', base: null });
   git(path, 'reset', '-q', '--hard', 'HEAD~1');
   ok('a link downgraded to read-only after queueing refuses the write when Serve runs it; a mixed-access caller writes through its read-write link');
@@ -661,6 +685,67 @@ try {
   assert.equal(mergedIssue.state, 'closed');
   assert.equal(mergedIssue.state_reason, 'completed');
   ok('the scheduler closes the issue after a verified merge completes the ticket');
+
+  const closePr = 'https://github.com/acme/app/pull/30';
+  const closeBranch = 'close-fixture';
+  git(remote, 'update-ref', 'refs/heads/' + closeBranch, rewritten);
+  github.pulls.set(30, { number: 30, node_id: 'PR_30', state: 'open', merged: false, draft: false,
+    title: 'Close fixture', ref: closeBranch, base: 'master', head: rewritten });
+  const closeTicket = h.createTicket({ by: owner, owner: 'owner', title: 'Keep after close', project: 'app', assignee: 'coder' });
+  h.saveCodeRef(closeTicket, coder, { repo_url: 'https://github.com/acme/app', branch: 'refs/heads/' + closeBranch, pr_url: closePr });
+  h.updateTicket(closeTicket, coder, { status: 'in_progress' });
+  h.signOffTicket(coder, closeTicket, 'Verified fixture', [closePr]);
+  const baseBeforeClose = git(remote, 'rev-parse', 'refs/heads/master');
+  assert.throws(() => web.call('pr_close', { pr: closePr }), /do not cover a project/);
+  assert.throws(() => other.call('pr_close', { pr: closePr }), /Only the PR's author/);
+  access('read_only');
+  assert.throws(() => me.call('pr_close', { pr: closePr }), /read-only/);
+  access('read_write');
+  const revokeClose = me.call('pr_close', { pr: closePr });
+  setProjectForgeRepository(h, owner, { project: 'app', account_id: account.id, repository_id: '101', base: 'master', access: 'read_only' });
+  assert.throws(() => me.call('pr_close', { pr: closePr }), /read-only/);
+  assert.match((await result(me, revokeClose)).error, /read-only/);
+  assert.equal(github.pulls.get(30).state, 'open');
+  setProjectForgeRepository(h, owner, { project: 'app', account_id: account.id, repository_id: '101', base: 'master', access: 'read_write' });
+  const queuedClose = me.call('pr_close', { pr: closePr });
+  assert.equal(me.call('pr_close', { pr: closePr + '/' }).operation, queuedClose.operation, 'pending retries reuse the operation');
+  const writesBeforeClose = github.writes.length;
+  const closed = await result(me, queuedClose);
+  assert.deepEqual([closed.status, closed.state, closed.merged, closed.changed], ['ready', 'closed', false, true], closed.error);
+  const retriedClose = await result(me, me.call('pr_close', { pr: closePr }));
+  assert.deepEqual([retriedClose.status, retriedClose.state, retriedClose.merged, retriedClose.changed], ['ready', 'closed', false, false]);
+  const mergedClose = managerCall('pr_close', { pr: issuePr });
+  await cycle();
+  assert.match(managerCall('forge_op_status', { operation: mergedClose.operation }).error, /already merged/);
+  assert.deepEqual(github.writes.slice(writesBeforeClose), [
+    { method: 'PATCH', path: '/repos/acme/app/pulls/30', body: { state: 'closed' } },
+  ]);
+  clock += 6_000;
+  await cycle();
+  assert.equal(git(remote, 'rev-parse', 'refs/heads/' + closeBranch), rewritten);
+  assert.equal(git(remote, 'rev-parse', 'refs/heads/master'), baseBeforeClose);
+  assert.equal(h.ticket(closeTicket).status, 'signed_off');
+  assert.equal(h.codeRefs(closeTicket)[0].pr_url, closePr);
+  assert.equal(h.db.get("SELECT 1 FROM events WHERE entity_type='ticket' AND entity_id=? AND type='ticket.landed'", closeTicket), undefined);
+  ok('pr_close enforces project and PR authority, closes once and preserves the branch and signed-off ticket');
+
+  github.pulls.set(31, { ...github.pulls.get(30), number: 31, node_id: 'PR_31', state: 'open', merged: false });
+  github.beforeClose = pull => {
+    assert.equal(pull.state, 'open');
+    Object.assign(pull, { state: 'closed', merged: true });
+  };
+  const race = managerCall('pr_close', { pr: 'https://github.com/acme/app/pull/31' });
+  const writesBeforeRace = github.writes.length;
+  await cycle();
+  github.beforeClose = undefined;
+  assert.deepEqual(github.writes.slice(writesBeforeRace), [
+    { method: 'PATCH', path: '/repos/acme/app/pulls/31', body: { state: 'closed' } },
+  ]);
+  const racedClose = managerCall('forge_op_status', { operation: race.operation });
+  assert.equal(racedClose.status, 'failed');
+  assert.match(racedClose.error, /merged before it could be closed/);
+  assert.equal(h.db.get<{ result: string | null }>('SELECT result FROM forge_write_ops WHERE id=?', race.operation)?.result, null);
+  ok('a merge racing pr_close fails and stores no successful close result');
 
   const issueUrl = deniedIssue.html_url;
   assert.throws(() => web.call('forge_issue_comment', { issue: issueUrl, body: 'Outside project' }), /outside the active project/);
