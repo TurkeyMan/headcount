@@ -460,9 +460,12 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   };
   const routes: [key: string, pattern: RegExp, handler: (m: RegExpExecArray, body: any, url: URL) => unknown][] = [
     ['GET /api/session-import/accounts', /^\/api\/session-import\/accounts$/, () => sessionImports().accounts(h, meId)],
-    ['GET /api/session-import/list', /^\/api\/session-import\/list$/, (_m, _b, url) =>
-      sessionImports().list(h, meId, url.searchParams.get('account') ?? '', url.searchParams.get('q') ?? '',
-        url.searchParams.get('group_titles') === '1')],
+    // cache=1 answers { sessions, refreshing, refresh_error? } at once; refresh=1 also asks for a background listing.
+    ['GET /api/session-import/list', /^\/api\/session-import\/list$/, (_m, _b, url) => {
+      const p = url.searchParams;
+      const args = [h, meId, p.get('account') ?? '', p.get('q') ?? '', p.get('group_titles') === '1'] as const;
+      return p.get('cache') === '1' ? sessionImports().cachedList(...args, p.get('refresh') === '1') : sessionImports().list(...args);
+    }],
     ['POST /api/session-import', /^\/api\/session-import$/, (_m, body) => sessionImports().import(h, meId, body)],
     // Claude project memories read host files, so they are POST-only interactive actions (see MEMORY_IMPORT_ROUTES).
     ['POST /api/session-import/memories', /^\/api\/session-import\/memories$/, (_m, body) => sessionImports().memoryPreview(h, meId, body)],
