@@ -33,6 +33,7 @@ import type { CodeRef, CodeRefFields } from './code-refs.ts';
 import { checkTicketIssueProject, setTicketIssue, ticketIssue } from './ticket-forge-issues.ts';
 import { awarenessNoticeSql, batchedNoticeSql, QUIET_TYPES } from './notices.ts';
 import { CodexForkHistoryError, recordsFor } from './records.ts';
+import { cancelCodexArchive, queueCodexArchive, recordCodexThread } from './codex-archive.ts';
 import { nativeSegments, nativeTranscriptTargets, removeNativeTargets } from './worker-delete.ts';
 import { removeHomeTree, trustedRepoRoots } from './home-cleanup.ts';
 import type { RecordLine } from './records.ts';
@@ -1455,6 +1456,8 @@ export class Harness {
       SELECT 'remove',w.staff_id,w.session_id,w.project_id,w.ticket_id,w.account_id,w.repo_id,w.id,w.branch,1,1,? FROM managed_worktrees w
       WHERE w.staff_id=? AND w.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM managed_worktree_ops o
         WHERE o.worktree_id=w.id AND o.op='remove' AND o.state='pending')`, now(), staffId);
+    // The Host archives the Codex threads Headcount created for them, in the profile each was created in.
+    queueCodexArchive(this, staffId);
     // Keep conversations and history: retirement is reversible (T-64).
     this.db.run(`UPDATE seats SET until=? WHERE staff_id=? AND (until IS NULL OR until>?)`, now(), staffId, now());
   }
@@ -3412,7 +3415,10 @@ export class Harness {
       if (who.kind !== 'agent') fail(`@${who.handle} is a human; only agents can be retired here.`);
       if (who.id === me.id) fail('You cannot retire yourself. Use session_end, or ask your manager.');
       if (me.kind !== 'human' && !this.managersOf(who).some(m => m.id === me.id)) fail(`Only a human or @${who.handle}'s manager can retire them.`);
-      if (who.admin_retired_at) return { retired: '@' + who.handle, closed_session: null, already_retired: true };
+      if (who.admin_retired_at) {
+        queueCodexArchive(this, who.id);   // retiring again retries Codex archives that failed
+        return { retired: '@' + who.handle, closed_session: null, already_retired: true };
+      }
       return this.retireChecked(me, who, 'retire');
     });
   }
@@ -3574,6 +3580,7 @@ export class Harness {
         context: count("DELETE FROM context WHERE owner_type='staff' AND owner_id=?", id),
         rest_notes: count(`DELETE FROM rest_notes WHERE staff_id=? OR session_id IN ${list}`, id),
         seats: count('DELETE FROM seats WHERE staff_id=?', id),
+        codex_threads: count('DELETE FROM codex_threads WHERE staff_id=?', id),
         expertise: count("DELETE FROM taggings WHERE entity_type='staff' AND entity_id=?", id),
       };
       // Retired workers who reported to them fall back to their position's line rather than to a tombstone.
@@ -4565,6 +4572,7 @@ export class Harness {
           if (!visible)
             fail(`The native fork was created but its conversation history could not be read.`);
           records.recordMark(sid, { type: 'segment', runtime, nid: fork.id, model, account: account.name, cwd: p.cwd });
+          if (runtime === 'codex') recordCodexThread(this, { thread: fork.id, session: sid, staff: worker.id, account, profile: p.profile });
         }
         this.db.run(`UPDATE sessions SET account_id=?,runtime=?,model=?,effort=?,import_source=?,import_provider=?,import_profile=?,
           import_pending=?,sdk_session_id=?,import_fork=?,import_account_id=?,launch_cwd=?,prompt=? WHERE id=?`,
@@ -5061,6 +5069,8 @@ export class Harness {
     if (!role || role.deleted_at) return;
     const last = this.db.get<Session>('SELECT * FROM sessions WHERE staff_id=? ORDER BY id DESC LIMIT 1', s.id);
     this.db.run(`UPDATE staff SET status='active' WHERE id=?`, s.id);
+    // Back before its threads were archived: they wait for the next retirement.
+    cancelCodexArchive(this, s.id);
     this.seat(s.id, role.slug);
     if (queue) {
       const earlier = last ? `Earlier session: S-${last.id}. Read its record if needed; its home and native session have ended. ` : '';
