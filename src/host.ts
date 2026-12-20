@@ -15,6 +15,8 @@ import { freshReading, knownExhaustion } from './worker-selection.ts';
 import { exhaustedQuotaKeys, quotaReply } from './quota-hold.ts';
 import type { Account, MigrationOutcome, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
+import { CodexArchiver, recordCodexThread } from './codex-archive.ts';
+import { nativeSessionProfile } from './native-session-profile.ts';
 import { awarenessNoticeSql, batchedNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 import { CodexServer, accountProcessEnv, agyCommand, refreshAccounts, runAgy } from './accounts.ts';
@@ -339,6 +341,7 @@ export class Host {
     return new RegExp(`@${this.h.staff(staffId).handle}(?![a-z0-9_-])`).test(text);
   }
   private get records() { return recordsFor(this.h.context); }
+  private archiver?: CodexArchiver;
   private claudeQuery = query;   // SDK boundary, replaceable by model-free event-stream fixtures
 
   private track(p: Promise<unknown>) {
@@ -541,6 +544,12 @@ export class Host {
       const work = this.opts.managedWorktrees?.tick();
       if (work) this.track(work);
     } catch (error) { this.opts.log('[host] managed worktree work failed: ' + (error as Error).message); }
+    // Retired workers' Codex threads, one archive at a time; stop() drains it and anything unfinished stays pending.
+    try {
+      this.archiver ??= new CodexArchiver(this.h, { log: line => this.opts.log(line), server: this.backends.codex });
+      const work = this.archiver.tick();
+      if (work) this.track(work);
+    } catch (error) { this.opts.log('[host] Codex archive failed: ' + (error as Error).message); }
     // At most one forge cycle runs at a time; stop() drains it.
     try {
       const cycle = this.opts.forge?.tick();
@@ -1698,6 +1707,9 @@ export class Host {
       HARNESS_HOME: h.context.home, HARNESS_COMPANY: h.context.id, HARNESS_SESSION: String(sessionId), HARNESS_TOKEN: token });
     // the sandbox cannot write the user's npm cache; give npm one inside the worker's home
     env.npm_config_cache ??= join(home, '.npm-cache');
+    // The profile this app-server writes threads to, so a thread created here is archived only there when its worker retires.
+    const profile = account ? nativeSessionProfile(account) : null;
+    const owned = (thread: string) => { if (account && profile) recordCodexThread(h, { thread, session: sessionId, staff: s.staff_id, account, profile }); };
     const srv = (this.backends.codex ?? (options => new CodexServer(options)))({ env, config: [
       `mcp_servers.harness.command=${toml(process.execPath)}`,
       `mcp_servers.harness.args=${toml(['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'])}`,
@@ -1786,7 +1798,10 @@ export class Host {
       };
 
       const publishThread = () => {
-        h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', threadId, common.model ?? null, sessionId);
+        h.db.tx(() => {
+          h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', threadId, common.model ?? null, sessionId);
+          owned(threadId);
+        });
         try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'codex', nid: threadId, model: common.model ?? null }); } catch { /* bookkeeping */ }
       };
       const start = async () => {
@@ -1805,8 +1820,11 @@ export class Host {
         if (!fork.id || fork.id === s.import_source) throw new Error('Codex did not create a distinct fork.');
         thread = fork;
         threadId = fork.id;
-        h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?), effort=COALESCE(effort, ?), import_pending=0 WHERE id=?',
-          threadId, common.model ?? null, nativeEffort ?? null, sessionId);
+        h.db.tx(() => {
+          h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?), effort=COALESCE(effort, ?), import_pending=0 WHERE id=?',
+            threadId, common.model ?? null, nativeEffort ?? null, sessionId);
+          owned(threadId);
+        });
         this.records.recordMark(sessionId, { type: 'segment', runtime: 'codex', nid: threadId, model: common.model ?? null });
       } else if (threadId) {
         this.captureRecord(s);
