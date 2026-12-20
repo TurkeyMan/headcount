@@ -123,6 +123,8 @@ export type Ticket = {
   owner_id: number | null; assignee_id: number | null; origin_ticket_id: number | null; origin_session_id: number | null;
   due_at: string | null; workdirs: string; result: string | null; created_at: string; updated_at: string;
 };
+type TicketBlocker = { kind: 'explicit'; reason: string }
+  | { kind: 'dependency'; ref: string; title: string; status: string };
 export type TicketQuery = { status?: string; kind?: string; assignee?: string; owner?: string; project?: string; tags?: string[]; open_only?: boolean; unassigned?: boolean; query?: string; limit?: number };
 type TicketPatch = Partial<{
   status: string; title: string; label: string; brief: string; kind: string; priority: string; due_at: string; owner: string; assignee: string;
@@ -244,6 +246,8 @@ function terse(s: string, max: number, what: string): string {
   return t;
 }
 const closed = (status: string) => status === 'done' || status === 'cancelled';
+const unfinishedTicketDependency = `EXISTS (SELECT 1 FROM ticket_deps d JOIN tickets prerequisite ON prerequisite.id=d.depends_on
+  WHERE d.ticket_id=t.id AND prerequisite.status NOT IN ('done','cancelled'))`;
 
 export class RoleAccountUnavailableError extends HarnessError {}
 
@@ -2854,8 +2858,25 @@ export class Harness {
           transitioned ? parent?.assignee_id : null, exception ? parent?.owner_id : null,
         ],
         fyiNotify: landed ? [...this.landingExperts(after, by), ...this.reviewersOf(id)] : undefined, summary });
+      if (!closed(before.status) && closed(after.status)) {
+        const dependents = this.db.all<Ticket>(`SELECT t.* FROM ticket_deps d JOIN tickets t ON t.id=d.ticket_id
+          WHERE d.depends_on=? AND t.status NOT IN ('done','cancelled','blocked') ORDER BY t.id`, id);
+        for (const dependent of dependents) this.notifyTicketUnblocked(dependent, after);
+      } else if (before.status === 'blocked' && after.status !== 'blocked') {
+        this.notifyTicketUnblocked(after);
+      }
       return dropped ? `${body}; ${dropped}` : body;
     });
+  }
+
+  /** Called only for the explicit blocker clearing or an open prerequisite closing, inside the status transaction. */
+  private notifyTicketUnblocked(t: Ticket, prerequisite?: Ticket) {
+    if (closed(t.status) || this.ticketBlocking(t).blocked) return;
+    const reason = prerequisite ? `T-${prerequisite.id} ${prerequisite.status === 'done' ? 'completed' : 'was cancelled'}` : 'the explicit blocker cleared';
+    this.emit({ type: 'ticket.unblocked', entity: ['ticket', t.id], notify: [t.assignee_id],
+      project_id: t.project_id, tags: this.tagsOf('ticket', t.id), delivery: 'batched', urgent: t.priority === 'urgent',
+      summary: `T-${t.id} "${t.title}" is unblocked because ${reason}.`,
+      payload: prerequisite ? { prerequisite_id: prerequisite.id, prerequisite_status: prerequisite.status } : undefined });
   }
 
   /** Author sign-off is an attestation about the deliverable, never a review verdict. */
@@ -3234,9 +3255,24 @@ export class Harness {
     if (criteria.length) return { [after.assignee_id]: `${summary}\n${criteria.join('\n')}` };
   }
 
+  ticketDependencies(id: number): Ticket[] {
+    return this.db.all<Ticket>('SELECT t.* FROM ticket_deps d JOIN tickets t ON t.id=d.depends_on WHERE d.ticket_id=? ORDER BY t.id', id);
+  }
+
+  ticketBlocking(t: Ticket, dependencies?: Ticket[]): { blocked: boolean; blockers: TicketBlocker[] } {
+    const blockers: TicketBlocker[] = [];
+    if (closed(t.status)) return { blocked: false, blockers };
+    if (t.status === 'blocked') blockers.push({ kind: 'explicit', reason: t.now || 'Explicitly marked blocked' });
+    for (const d of dependencies ?? this.ticketDependencies(t.id)) {
+      if (!closed(d.status)) blockers.push({ kind: 'dependency', ref: `T-${d.id}`, title: d.title, status: d.status });
+    }
+    return { blocked: blockers.length > 0, blockers };
+  }
+
   /** One-line ticket summary. */
   ticketLine(t: Ticket): string {
-    const bits = [t.status, t.priority !== 'normal' ? t.priority : '', this.handleOf(t.assignee_id) ?? 'unassigned', t.due_at ? `due ${day(t.due_at)}` : ''].filter(Boolean);
+    const blocked = t.status !== 'blocked' && this.ticketBlocking(t).blocked;
+    const bits = [t.status, blocked ? 'blocked by dependencies' : '', t.priority !== 'normal' ? t.priority : '', this.handleOf(t.assignee_id) ?? 'unassigned', t.due_at ? `due ${day(t.due_at)}` : ''].filter(Boolean);
     return `T-${t.id} [${t.kind}] ${t.title}${t.label ? ` (${t.label})` : ''} — ${bits.join(' · ')}${t.now ? ` — now: ${t.now}` : ''}`;
   }
 
@@ -3254,7 +3290,9 @@ export class Harness {
     out.push(...this.renderItems('ticket', id));
     const review = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', id);
     out.push(...this.renderReviewCriteria(t, review));
-    const deps = this.db.all<{ id: number; status: string }>('SELECT t.id, t.status FROM ticket_deps d JOIN tickets t ON t.id=d.depends_on WHERE d.ticket_id=?', id);
+    const deps = this.ticketDependencies(id), { blockers } = this.ticketBlocking(t, deps);
+    if (blockers.length) out.push('Blocked by:', ...blockers.map(b => b.kind === 'explicit'
+      ? `  Explicit blocker — ${b.reason}` : `  ${b.ref} "${b.title}" (${b.status})`));
     if (deps.length) out.push('Depends on: ' + deps.map(d => `T-${d.id} (${d.status})`).join(', '));
     const workdirs = JSON.parse(t.workdirs) as string[];
     if (workdirs.length) out.push('Workdirs: ' + workdirs.join(', '));
@@ -5139,7 +5177,7 @@ export class Harness {
   /**
    * Idle sessions of temporary workers the host should end (T-36 #139, #145): idle longer than `idleMs` (by sessions.updated_at),
    * staff with an explicit manager whose seats are all worker pools (never a standing seat). Skipped (C-35): paused staff, and anyone
-   * waiting on someone (T-49's strong signals: assignee of an open ticket in review or blocked, or asker of an open decision), and anyone
+   * waiting on someone (a ticket in review or blocked, or an open decision), and anyone
    * with an undelivered notice that is work (C-41 review: one still settling in the debounce window would otherwise be lost).
    * `awarenessTypes` (the host's quiet and lazy event types) never hold a session back: they would keep it alive forever.
    */
@@ -5150,7 +5188,8 @@ export class Harness {
         WHERE x.status='idle' AND x.updated_at<? AND s.kind='agent' AND s.status='active' AND s.manager_id IS NOT NULL
           AND EXISTS (SELECT 1 FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=s.id AND (st.until IS NULL OR st.until>?))
           AND NOT EXISTS (SELECT 1 FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=s.id AND (st.until IS NULL OR st.until>?) AND p.kind<>'worker')
-          AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.assignee_id=s.id AND t.status IN ('review','blocked'))
+          AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.assignee_id=s.id AND t.status NOT IN ('done','cancelled')
+                          AND (t.status IN ('review','blocked') OR ${unfinishedTicketDependency}))
           AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.asker_id=s.id AND r.status='open')
           AND NOT EXISTS (SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=s.id AND n.delivered_at IS NULL
                           AND NOT ${awarenessNoticeSql(awarenessTypes)})
@@ -5281,7 +5320,7 @@ export class Harness {
 
   /**
    * Idle workers the host should look at for a nudge (T-56): an idle session untouched for `idleMs`, a temporary worker (all seats worker
-   * pools; standing seats are never nudged, C-44), active (not paused), assigned an in_progress ticket, no fresh rest note, no open
+   * pools; standing seats are never nudged, C-44), active (not paused), assigned unblocked work in progress, no fresh rest note, no open
    * request, and no undelivered notice that is work (it will wake them anyway). The host still drops anyone T-49 shows as waiting.
    */
   nudgeCandidates(idleMs: number, awarenessTypes: string[] = [], onlySession?: number): (Session & { work_ticket: number })[] {
@@ -5292,13 +5331,14 @@ export class Harness {
           AND x.id=(SELECT MAX(y.id) FROM sessions y WHERE y.staff_id=s.id AND y.status IN ('queued','running','idle'))
           AND EXISTS (SELECT 1 FROM seats st WHERE st.staff_id=s.id AND (st.until IS NULL OR st.until>?))
           AND NOT EXISTS (SELECT 1 FROM seats st JOIN positions p ON p.id=st.position_id WHERE st.staff_id=s.id AND (st.until IS NULL OR st.until>?) AND p.kind<>'worker')
-          AND EXISTS (SELECT 1 FROM tickets t WHERE t.assignee_id=s.id AND t.status='in_progress')
+          AND EXISTS (SELECT 1 FROM tickets t WHERE t.assignee_id=s.id AND t.status='in_progress' AND NOT ${unfinishedTicketDependency})
           AND NOT EXISTS (SELECT 1 FROM rest_notes r WHERE r.staff_id=s.id AND r.session_id=x.id AND x.turns<=r.turns+1)
           AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.asker_id=s.id AND r.status='open')
           AND NOT EXISTS (SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=s.id AND n.delivered_at IS NULL
                           AND NOT ${awarenessNoticeSql(awarenessTypes)})
         ORDER BY x.id`, cutoff, onlySession ?? null, onlySession ?? null, at, at)
-      .map(x => { const own = this.db.all<{ id: number }>(`SELECT id FROM tickets WHERE assignee_id=? AND status='in_progress' ORDER BY id`, x.staff_id);
+      .map(x => { const own = this.db.all<{ id: number }>(`SELECT t.id FROM tickets t WHERE t.assignee_id=? AND t.status='in_progress'
+        AND NOT ${unfinishedTicketDependency} ORDER BY t.id`, x.staff_id);
         return { ...x, work_ticket: (own.find(t => t.id === x.ticket_id) ?? own[0]).id }; });
   }
 

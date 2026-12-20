@@ -325,8 +325,12 @@ export class Host {
   private parked = new Map<number, number>();
   /** A notice someone aimed at this agent (T-221): a post in a two-person chat it is in, an @mention by a human or
    *  manager (as Harness.post revives retired workers: a plain agent's mention must not start a paid session), a decision
-   *  it is asked to make, or the answer to a decision or assistance request it asked. */
+   *  it is asked to make, the answer to a request it asked, or a ticket it can now resume. */
   private addressed(staffId: number, n: { type: string; entity_type: string; entity_id: number; body: string; actor_id: number | null }) {
+    if (n.type === 'ticket.unblocked' && n.entity_type === 'ticket') {
+      const t = this.h.ticket(n.entity_id);
+      return t.assignee_id === staffId && t.status !== 'done' && t.status !== 'cancelled' && !this.h.ticketBlocking(t).blocked;
+    }
     // Subscribers to the actor or the event type get these notices too: only the decider / asker is addressed.
     if (/^(decision|assistance)\.(requested|answered)$/.test(n.type)) {
       const r = n.entity_type === 'request' ? this.h.db.get<{ asker_id: number; to_id: number }>('SELECT asker_id, to_id FROM requests WHERE id=?', n.entity_id) : undefined;
@@ -638,7 +642,8 @@ export class Host {
             }
           }
           const text = deliveryText(notices, false, live?.id);
-          if (text) this.h.queuePrompt(p.staff_id, text + more + this.unreadLine(p.staff_id), { conversations: convsOf(notices),
+          const resumed = !live ? notices.findLast(n => n.type === 'ticket.unblocked' && this.addressed(p.staff_id, n)) : undefined;
+          if (text) this.h.queuePrompt(p.staff_id, text + more + this.unreadLine(p.staff_id), { ticket_id: resumed?.entity_id ?? undefined, conversations: convsOf(notices),
             wake: noticeWake(notices, live?.id, n => this.addressed(p.staff_id, n)) });
         });
         this.startFailures.delete(p.staff_id);
