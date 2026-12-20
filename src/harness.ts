@@ -1120,10 +1120,14 @@ export class Harness {
     return { id, entry: usage?.models?.find(m => m.id === id) };
   }
 
+  private effortSupported(account: Account | null, model: string | null, effort: string, runtime = account?.provider ?? 'claude', backendDefault = false) {
+    return !!this.effortModel(account, model, runtime, backendDefault).entry?.effort_levels?.includes(effort);
+  }
+
   private checkEffort(account: Account | null, model: string | null, effort: string | null | undefined, runtime = account?.provider ?? 'claude', backendDefault = false) {
     if (effort == null) return;
-    const { id, entry } = this.effortModel(account, model, runtime, backendDefault);
-    if (!entry?.effort_levels?.includes(effort)) {
+    if (!this.effortSupported(account, model, effort, runtime, backendDefault)) {
+      const { id } = this.effortModel(account, model, runtime, backendDefault);
       fail(`Effort "${effort}" is not reported for ${id ?? 'the current model'}${account ? ' on ' + account.name : ''}.`);
     }
   }
@@ -4532,7 +4536,8 @@ export class Harness {
         if (p.cwd) this.saveAdditionalWorkdirs(p.by, 'worker', worker.id, [p.cwd], 0);
         const runtime = this.runtimeOf(account);
         const model = p.model ?? fork?.model ?? null;
-        if (p.effort && p.model) this.checkEffort(account, p.model, p.effort, runtime, false);
+        // Saved effort is history, not a request. Keep it only while the model still offers it; otherwise inherit the default.
+        const effort = [p.effort, fork?.effort].find(level => level && this.effortSupported(account, model, level, runtime, model === null)) ?? null;
         const split = fork && runtime === 'codex' ? records.codexForkImport(fork.profileDir, fork.id, fork.path, p.source) : undefined;
         const ancestors: { id: number; nid: string }[] = [];
         let visible = false;
@@ -4576,7 +4581,7 @@ export class Harness {
         }
         this.db.run(`UPDATE sessions SET account_id=?,runtime=?,model=?,effort=?,import_source=?,import_provider=?,import_profile=?,
           import_pending=?,sdk_session_id=?,import_fork=?,import_account_id=?,launch_cwd=?,prompt=? WHERE id=?`,
-          account.id, runtime, model, p.effort ?? fork?.effort ?? null, p.source, runtime, p.profile, fork ? 0 : 1,
+          account.id, runtime, model, effort, p.source, runtime, p.profile, fork ? 0 : 1,
           fork?.id ?? null, fork?.id ?? null, fork ? account.id : null, p.cwd, prompt, sid);
         this.setSwitchState(sid, { explicit: true, ...(model === null ? { backend_default: true as const } : {}) });
         return { worker: '@' + worker.handle, session: `S-${sid}` };

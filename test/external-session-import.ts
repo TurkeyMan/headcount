@@ -587,6 +587,34 @@ try {
   assert.match(callTool({ h, staffId:manager.id }, 'record_read', { session:legacy.session }), /Legacy final line/);
   console.log('PASS legacy Codex import accepts a complete response item without a terminal newline');
 
+  // An older session saved an effort the model has since dropped. Both the listing and the fork still report it.
+  const codexAccount = h.account('codex'), codexUsage = JSON.parse(codexAccount.usage_json!);
+  const effortPicker = new SessionImports([h], async () => [
+    { id:'stale-effort', cwd, model:model.codex, effort:'high' },
+    { id:'supported-effort', cwd, model:model.codex, effort:'low' },
+  ], join(root, 'unrelated-checkout'), temp);
+  try {
+    h.setAccountUsage(codexAccount.id, { ...codexUsage, models:[{ id:model.codex, effort_levels:['low', 'medium'], default_effort:'medium' }] });
+    const stale = await effortPicker.import(h, manager.id, { ...codexPick, id:'stale-effort', name:'Stale effort', handle:'stale-effort' });
+    const staleSid = Number(stale.session.slice(2));
+    assert.equal(h.session(staleSid).effort, null, 'a dropped saved effort falls back to inheritance');
+    assert.deepEqual(h.sessionEffort(h.session(staleSid)).value, null);
+    assert.equal(h.sessionEffort(h.session(staleSid)).default_effort, 'medium');
+    // An explicit request is still validated strictly.
+    assert.throws(() => h.setSessionEffort(manager.id, staleSid, 'high'), /Effort "high" is not reported for gpt-fixture on codex/);
+    assert.equal(h.session(staleSid).effort, null);
+    assert.equal(h.setSessionEffort(manager.id, staleSid, 'medium').value, 'medium');
+    h.closeSession(staleSid);
+
+    h.setAccountUsage(codexAccount.id, codexUsage);
+    const kept = await effortPicker.import(h, manager.id, { ...codexPick, id:'supported-effort', name:'Supported effort', handle:'supported-effort' });
+    const keptSid = Number(kept.session.slice(2));
+    assert.equal(h.session(keptSid).effort, 'low', 'a saved effort the model still offers is kept over the fork default');
+    assert.equal(h.sessionEffort(h.session(keptSid)).value, 'low');
+    h.closeSession(keptSid);
+  } finally { h.setAccountUsage(codexAccount.id, codexUsage); }
+  console.log('PASS imports keep a supported saved effort and inherit the default when it is stale');
+
   for (const phase of ['before-commit', 'after-commit'] as const) {
     const context = new CompanyContext(join(root, phase));
     const publication = new Harness(new DB(context));
