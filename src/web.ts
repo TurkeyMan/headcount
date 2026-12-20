@@ -275,6 +275,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const ticketSummary = (t: Ticket) => {
     const items = h.itemsOf('ticket', t.id).filter(i => i.state !== 'struck');
     return { ref: `T-${t.id}`, kind: t.kind, title: t.title, label: t.label, short: shortLabel(t), status: t.status, priority: t.priority,
+      ...h.ticketBlocking(t),
       assignee: handleOf(t.assignee_id), assignee_paused: !!t.assignee_id && h.staff(t.assignee_id).status === 'paused', owner: handleOf(t.owner_id), due_at: t.due_at, now: t.now, updated_at: t.updated_at,
       done: items.filter(i => i.state === 'done').length, total: items.length, tags:h.tagsOf('ticket',t.id) };
   };
@@ -298,7 +299,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       project: t.project_id ? 'P:' + h.project(t.project_id).slug : null, milestone: t.milestone_id ? `M-${t.milestone_id}` : null,
       parent: t.parent_id ? ticketSummary(h.ticket(t.parent_id)) : null, origin: t.origin_ticket_id ? ticketSummary(h.ticket(t.origin_ticket_id)) : null,
       items: h.itemsOf('ticket', id).map(i => ({ id: i.id, kind: i.kind, text: i.text, state: i.state, outcome: i.outcome, sub: i.sub_ticket_id ? ticketSummary(h.ticket(i.sub_ticket_id)) : null })),
-      depends_on: h.db.all<Ticket>('SELECT t.* FROM ticket_deps d JOIN tickets t ON t.id=d.depends_on WHERE d.ticket_id=? ORDER BY t.id', id).map(ticketSummary),
+      depends_on: h.ticketDependencies(id).map(ticketSummary),
       command_results: commandResults(h, id).map(r => ({ ...r, by: '@' + h.staff(r.staff_id).handle, tail: commandOutput(h, r.id).slice(-4000) })),
       workdirs: JSON.parse(t.workdirs) as string[],
       pr_repo: soleRepo(t.project_id),
@@ -342,7 +343,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   const activityLabels: Record<string, string> = {
     'worker.progress': 'Progress', 'ticket.created': 'Filed ticket', 'ticket.updated': 'Updated ticket',
     'ticket.revised': 'Revised ticket', 'ticket.progress': 'Ticket progress', 'ticket.misdirection': 'Changed ticket',
-    'ticket.status': 'Changed ticket status', 'ticket.assigned': 'Changed ticket assignment',
+    'ticket.status': 'Changed ticket status', 'ticket.assigned': 'Changed ticket assignment', 'ticket.unblocked': 'Unblocked ticket',
     'ticket.landed': 'Completed ticket', 'ticket.signed_off': 'Signed off ticket', 'review.requested': 'Requested review',
     'kb.created': 'Wrote article', 'kb.updated': 'Updated article', 'kb.archived': 'Archived article',
     'conversation.opened': 'Opened conversation', 'conversation.invited': 'Invited participants',

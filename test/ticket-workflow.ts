@@ -11,6 +11,7 @@ const { DB } = await import('../src/db.ts');
 const { Host } = await import('../src/host.ts');
 const { callTool, TOOLS } = await import('../src/tools.ts');
 const { startupDocuments } = await import('../src/startup-documents.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 
 const h = new Harness();
 const hosts: InstanceType<typeof Host>[] = [];
@@ -117,6 +118,89 @@ try {
   assert.equal(pending(owner, ticket).filter(n => n.urgent === 1).length, 1);
   h.updateTicket(ticket, author, { status: 'in_progress' });
   flush();
+
+  {
+    const first = h.createTicket({ by: owner, title: 'First prerequisite' });
+    const last = h.createTicket({ by: owner, title: 'Last prerequisite' });
+    h.hire({ handle: 'dependency-worker', kind: 'agent', position: 'coder', manager: 'owner' });
+    const worker = id('dependency-worker');
+    const dependent = h.createTicket({ by: owner, assignee: 'dependency-worker', title: 'Dependent work', depends_on: [first, last] });
+    const closedDependent = h.createTicket({ by: owner, assignee: 'author', title: 'Closed dependent', depends_on: [last] });
+    h.updateTicket(closedDependent, owner, { status: 'cancelled' });
+    h.updateTicket(dependent, worker, { status: 'in_progress' });
+    const status = (id: number, status: string) => h.updateTicket(id, owner, { status });
+    const blockers = () => h.ticketBlocking(h.ticket(dependent));
+    const unblockCount = () => count(worker, dependent, 'ticket.unblocked');
+    flush();
+    const waiting = h.queuePrompt(worker, 'waiting for prerequisites', { ticket_id: dependent });
+    h.db.run("UPDATE sessions SET status='idle', prompt=NULL, updated_at='2025-01-01T00:00:00Z' WHERE id=?", waiting);
+    assert.ok(!h.sweepable(1000).some(s => s.id === waiting), 'do not retire a worker waiting on a prerequisite');
+    assert.ok(!h.nudgeCandidates(1000).some(s => s.id === waiting), 'do not nudge a worker about dependency-blocked work');
+    h.db.run("UPDATE sessions SET status='done' WHERE id=?", waiting);
+    const web = await new Promise<ReturnType<typeof startWeb>>(resolve => {
+      const server = startWeb(h, { me: 'owner', port: 0, onListening: () => resolve(server) });
+    });
+    try {
+      const detail = async () => {
+        const response = await fetch(`${web.url}/api/ticket/${dependent}`);
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const read = call(worker, 'ticket_get', { ticket: `T-${dependent}` });
+      assert.match(read, /in_progress.*\n[\s\S]*Blocked by:/);
+      assert.ok(read.includes(`T-${first} "First prerequisite" (open)`));
+      const listing = await (await fetch(`${web.url}/api/tickets?filters=1&state=in_progress`)).json();
+      const entry = listing.tickets.find((row: { ref: string }) => row.ref === `T-${dependent}`);
+      assert.equal(entry.status, 'in_progress');
+      assert.deepEqual(entry.blockers, blockers().blockers);
+      assert.equal((await detail()).blocked, true);
+      status(first, 'done');
+      assert.equal(unblockCount(), 0);
+      assert.deepEqual((await detail()).blockers.map((b: { ref: string }) => b.ref), [`T-${last}`]);
+
+      h.updateTicket(dependent, worker, { status: 'blocked', now: 'Waiting for test credentials' });
+      assert.deepEqual((await detail()).blockers.map((b: { kind: string }) => b.kind), ['explicit', 'dependency']);
+      status(last, 'cancelled');
+      assert.equal(unblockCount(), 0, 'cancellation clears the dependency but the explicit blocker remains');
+      assert.deepEqual((await detail()).blockers, [{ kind: 'explicit', reason: 'Waiting for test credentials' }]);
+      status(dependent, 'in_progress');
+      assert.equal(unblockCount(), 1, 'clearing the explicit blocker releases the ticket');
+      status(last, 'open');
+      assert.equal((await detail()).blocked, true, 'reopening immediately restores the prerequisite');
+      const unblockEvents = () => h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM events
+        WHERE type='ticket.unblocked' AND entity_type='ticket' AND entity_id=?`, dependent)!.n;
+      const beforeEvents = unblockEvents(), beforeNotices = unblockCount();
+      h.db.raw.exec(`CREATE TEMP TRIGGER refuse_unblock_notice BEFORE INSERT ON notices
+        WHEN NEW.staff_id=${worker} AND EXISTS (SELECT 1 FROM events WHERE id=NEW.event_id
+          AND type='ticket.unblocked' AND entity_type='ticket' AND entity_id=${dependent})
+        BEGIN SELECT RAISE(ABORT, 'injected unblock notice failure'); END`);
+      try {
+        assert.throws(() => status(last, 'cancelled'), /injected unblock notice failure/);
+        assert.equal(h.ticket(last).status, 'open');
+        assert.equal(h.ticket(dependent).status, 'in_progress');
+        assert.deepEqual(blockers().blockers, [{ kind: 'dependency', ref: `T-${last}`, title: 'Last prerequisite', status: 'open' }]);
+        assert.equal(unblockEvents(), beforeEvents, 'failed notice writes leave no unblock event');
+        assert.equal(unblockCount(), beforeNotices, 'failed notice writes leave no unblock notice');
+      } finally { h.db.raw.exec('DROP TRIGGER refuse_unblock_notice'); }
+      status(last, 'cancelled');
+      assert.equal(unblockEvents(), beforeEvents + 1, 'retry records exactly one unblock event');
+      assert.equal(unblockCount(), beforeNotices + 1, 'retry delivers exactly one assignee notice');
+      status(last, 'cancelled');
+      status(last, 'done');
+      assert.equal(unblockEvents(), beforeEvents + 1);
+      assert.equal(unblockCount(), 2, 'the final prerequisite clears once, including across duplicate or alternative terminal updates');
+      assert.equal(count(author, closedDependent, 'ticket.unblocked'), 0);
+      assert.equal(h.ticket(closedDependent).status, 'cancelled');
+      assert.equal((await detail()).blocked, false);
+      assert.equal(h.ticket(dependent).status, 'in_progress');
+
+      const host = new Host(h, { maxConcurrent: 0, batchMs: 0, log: () => {}, accountProbes: false });
+      hosts.push(host);
+      host.tick();
+      assert.match(h.activeSession(worker)?.prompt ?? '', /is unblocked because T-\d+ was cancelled/, 'an actionable notice wakes a parked worker');
+      assert.equal(h.activeSession(worker)?.ticket_id, dependent);
+    } finally { await web.close(); }
+  }
 
   const pr = 'https://github.com/example/headcount/pull/1';
   let head = 'a'.repeat(40);

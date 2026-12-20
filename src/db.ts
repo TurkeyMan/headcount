@@ -274,6 +274,7 @@ CREATE TABLE IF NOT EXISTS ticket_deps (
   ticket_id INTEGER NOT NULL REFERENCES tickets(id), depends_on INTEGER NOT NULL REFERENCES tickets(id),
   PRIMARY KEY (ticket_id, depends_on)
 );
+CREATE INDEX IF NOT EXISTS ticket_deps_prerequisite ON ticket_deps(depends_on, ticket_id);
 CREATE TABLE IF NOT EXISTS ticket_log (                -- terse: one short line per entry
   id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id), author_id INTEGER NOT NULL,
   kind TEXT NOT NULL,                          -- note | change
