@@ -82,6 +82,7 @@ export type Session = {
   workdirs_told?: string | null;
   import_source?: string | null;
   import_fork?: string | null;
+  import_ancestor?: number;
   import_account_id?: number | null;
   import_pending?: number;
   import_profile?: string | null;
@@ -4472,7 +4473,13 @@ export class Harness {
     if (!this.canManageAdditionalWorkdirs(p.by)) fail('Only a human manager can import an external session.');
     const records = recordsFor(this.context);
     const fork = p.fork;
-    let marked: number | undefined;
+    const marked = new Map<number, string>();
+    const mark = (id: number, nid: string) => {
+      if (existsSync(records.recordPath(id)) || existsSync(records.compressedPath(id)))
+        fail(`A record already exists for S-${id}.`);
+      records.beginImport(id, nid);
+      marked.set(id, nid);
+    };
     let committed = false;
     try {
       const result = this.db.tx(() => {
@@ -4491,11 +4498,24 @@ export class Harness {
         const reportsTo = this.managersOf(worker).map(m => '@' + m.handle).join(' and ');
         this.setStaff(worker.handle, { account: account.name, model: p.model ?? '' });
         if (p.cwd) this.saveAdditionalWorkdirs(p.by, 'worker', worker.id, [p.cwd], 0);
-        // The imported profile is already chosen. Its quota affects dispatch, even if the native model is unknown.
-        const sid = this.insertQueuedSession(worker, pos, 'Prepare the imported session.');
         const runtime = this.runtimeOf(account);
         const model = p.model ?? fork?.model ?? null;
         if (p.effort && p.model) this.checkEffort(account, p.model, p.effort, runtime, false);
+        const split = fork && runtime === 'codex' ? records.codexForkImport(fork.profileDir, fork.id, fork.path, p.source) : undefined;
+        const ancestors: { id: number; nid: string }[] = [];
+        let visible = false;
+        for (const prefix of split?.ancestors ?? []) {
+          const when = prefix.timestamp ?? now();
+          // A historical copy has no resumable native session and does not claim ownership of the source thread.
+          const id = this.db.insertSession(`INSERT INTO sessions
+            (staff_id,position_id,status,runtime,account_id,import_ancestor,created_at,updated_at,ended_at)
+            VALUES (?,?,'done','codex',?,1,?,?,?)`, worker.id, pos.id, account.id, when, when, when);
+          mark(id, prefix.nid);
+          visible = records.writeCodexImport(id, prefix.nid, prefix, visible);
+          ancestors.push({ id, nid: prefix.nid });
+        }
+        // The active fork is the newest session and its already chosen account affects dispatch.
+        const sid = this.insertQueuedSession(worker, pos, 'Prepare the imported session.');
         const home = join(this.context.homesDir, `S-${sid}-${worker.handle}`);
         const prompt = [
           `You were imported into Headcount as @${worker.handle}, ${pool ? `in the ${pos.title} pool` : `as ${pos.title}`}${reportsTo ? `, reporting to ${reportsTo}` : ''}.`,
@@ -4506,20 +4526,18 @@ export class Harness {
           'Keep your prior context. Confirm readiness with rest_note and wait for instructions.',
         ].join(' ');
         if (fork) {
-          if (existsSync(records.recordPath(sid)) || existsSync(records.compressedPath(sid)))
-            fail(`A record already exists for S-${sid}.`);
-          records.beginImport(sid, fork.id);
-          marked = sid;
-          let added: number;
-          try {
-            added = runtime === 'claude'
+          mark(sid, fork.id);
+          if (split) {
+            if (split.selected) visible = records.writeCodexImport(sid, fork.id, split.selected, visible, true);
+            visible = records.writeCodexImport(sid, fork.id, split.fork, visible);
+            if (ancestors.length) records.recordMark(sid, { type: 'codex_import_ancestors', nid: fork.id, sessions: ancestors });
+          } else {
+            const added = runtime === 'claude'
               ? records.importClaude(sid, fork.id, fork.profileDir, p.cwd, p.source)
               : records.captureSession({ id: sid, runtime, sdk_session_id: fork.id, home_dir: p.cwd }, fork.profileDir, fork.path).added;
-          } catch (error) {
-            if (error instanceof CodexForkHistoryError) fail(error.message);
-            throw error;
+            visible = added > 0 && records.history(sid, fork.id).length > 0;
           }
-          if (!added || !records.history(sid, fork.id).length)
+          if (!visible)
             fail(`The native fork was created but its conversation history could not be read.`);
           records.recordMark(sid, { type: 'segment', runtime, nid: fork.id, model, account: account.name, cwd: p.cwd });
         }
@@ -4532,10 +4550,12 @@ export class Harness {
       });
       committed = true;
       return result;
+    } catch (error) {
+      if (error instanceof CodexForkHistoryError) fail(error.message);
+      throw error;
     } finally {
-      if (marked !== undefined && fork) {
-        const sid = marked;
-        try { this.db.tx(() => records.finishImport(sid, fork.id, committed)); }
+      if (marked.size) {
+        try { this.db.tx(() => { for (const [sid, nid] of marked) records.finishImport(sid, nid, committed); }); }
         catch { /* The marker allows a later writer to recover cleanup. */ }
       }
     }

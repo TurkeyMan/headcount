@@ -1,6 +1,6 @@
 import { disposableHome } from './fixtures/disposable-home.ts';
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -15,13 +15,14 @@ process.env.CLAUDE_CONFIG_DIR = join(root, 'default-claude-profile');
 process.env.HARNESS_CODEX_BIN = fileURLToPath(new URL('./fixtures/local-codex-fork.cjs', import.meta.url));
 for (const key of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[key];
 const { DB } = await import('../src/db.ts');
-const { Harness, HarnessError } = await import('../src/harness.ts');
+const { Harness } = await import('../src/harness.ts');
 const { CompanyContext } = await import('../src/company.ts');
 const { SessionImports, claudeProfile, forkClaudeSession } = await import('../src/external-session-import.ts');
 const { Host } = await import('../src/host.ts');
 const { nativeSessionProfile } = await import('../src/native-session-profile.ts');
 const { recordsFor } = await import('../src/records.ts');
 const { callTool } = await import('../src/tools.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 
 const h = new Harness(new DB(new CompanyContext(process.env.HARNESS_HOME)));
 const other = new Harness(new DB(new CompanyContext(join(root, 'other-company'))));
@@ -117,7 +118,7 @@ try {
     requests++;
     return [
       a.provider === 'claude' ? recovered! : { id:source.codex, title:'Found session', cwd, model:model.codex, effort:'high' },
-      ...(a.provider === 'codex' ? ['fork-fails', 'empty-history', 'broken-history', 'oversized-history', 'slow-fork'].map(id => ({ id, cwd })) : [{ id: switchSource, cwd, model: model.claude }]),
+      ...(a.provider === 'codex' ? ['fork-fails', 'empty-history', 'broken-history', 'large-history', 'compacted-history', 'legacy-no-newline', 'slow-fork'].map(id => ({ id, cwd })) : [{ id: switchSource, cwd, model: model.claude }]),
       { id: forks[a.provider as 'codex' | 'claude'], cwd },
       { id: 'service-owned', cwd: join(h.context.homesDir, 'S-9-sample') },
       { id: 'peer-owned', cwd: join(other.context.homesDir, 'S-5-sample') },
@@ -166,7 +167,8 @@ try {
   const assertNoWorker = () => {
     assert.throws(() => h.staff('failed-import'), /No such staff member/);
     assert.deepEqual(h.listSessions(), []);
-    assert.equal(existsSync(records.recordPath(1)), false);
+    if (existsSync(records.RECORDS_DIR))
+      assert.deepEqual(readdirSync(records.RECORDS_DIR, { recursive: true }).filter(name => name !== '.imports'), []);
     assert.equal(existsSync(h.context.homesDir), false);
   };
   await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'fork-fails' }), /could not fork/i);
@@ -175,8 +177,7 @@ try {
   assertNoWorker();
   await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'broken-history' }), /ends inside a rollout entry/);
   assertNoWorker();
-  await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'oversized-history' }),
-    error => error instanceof HarnessError && /inherited Codex history exceeds the import limit/i.test(error.message));
+  await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'compacted-history' }), /conversation history could not be read/);
   assertNoWorker();
 
   // A pending fork publishes nothing. Another company can't reserve the same source while it is in flight.
@@ -224,26 +225,37 @@ try {
     assert.equal(h.session(sid).import_pending,0);
     assert.equal(h.session(sid).turns,0);
     assert.equal(h.session(sid).home_dir,null);
-    assert.match(callTool({ h, staffId: manager.id }, 'record_read', { session: result.session }), /Preserved native history/);
+    assert.match(callTool({ h, staffId: manager.id }, 'record_read', { session: result.session }),
+      provider === 'codex' ? /Preserved native answer/ : /Preserved native history/);
+    const sessions = h.db.all<{ id: number; status: string; sdk_session_id: string | null }>(
+      'SELECT id,status,sdk_session_id FROM sessions WHERE staff_id=? ORDER BY id', worker.id);
     if (provider === 'codex') {
       const inherited = [
         { role:'user', kind:'text', text:'Preserved native history 🧪' },
+        { role:'assistant', kind:'text', text:'Preserved ancestor 1' },
         { role:'assistant', kind:'text', text:'Preserved native answer' },
       ];
-      assert.deepEqual(records.history(sid, fork), inherited);
+      assert.deepEqual(sessions.map(s => s.status), ['done', 'done', 'queued']);
+      assert.deepEqual(sessions.map(s => s.sdk_session_id), [null, null, fork]);
+      assert.deepEqual(records.recordView(sessions[0].id), [inherited[0]]);
+      assert.deepEqual(records.recordView(sessions[1].id), [inherited[1]]);
+      assert.deepEqual(records.recordView(sid), [inherited[2]]);
+      assert.deepEqual(records.history(sid, fork, { ancestors:true }), inherited);
       const rollout = join(defaultCodexHome, 'sessions', 'rollout-' + fork + '.jsonl');
       const newEntry = { type:'response_item', ordinal:1,
         payload:{ type:'message', role:'user', content:[{ type:'input_text', text:'New fork message' }] } };
       appendFileSync(rollout, JSON.stringify(newEntry) + '\n');
       records.forgetRecord(sid);
       assert.equal(records.captureSession(h.session(sid), defaultCodexHome, rollout).added, 1);
-      assert.deepEqual(records.history(sid, fork), [...inherited, { role:'user', kind:'text', text:'New fork message' }]);
+      assert.deepEqual(records.history(sid, fork), [inherited[2], { role:'user', kind:'text', text:'New fork message' }]);
       assert.equal(records.captureSession(h.session(sid), defaultCodexHome, rollout).added, 0);
-    }
-    assert.deepEqual(h.db.all('SELECT id FROM sessions WHERE staff_id=?', worker.id).map(s => s.id), [sid]);
+    } else assert.deepEqual(sessions.map(s => s.id), [sid]);
+    assert.equal(sessions.at(-1)?.id, sid);
     assert.ok(!(await imports.list(other, peerOwner.id, provider)).some(row => row.id === fork || row.id === source[provider]));
     let prompts = 0, runtimeStarts = 0, activeSid = sid, native = fork;
     let legacySource: string | undefined;
+    let loseNativeFork = false;
+    const restoredItems: unknown[] = [];
     const host = new Host(h,{codexSandbox:'confined',debounceMs:0,log:()=>{},backends:{
       forkClaude: async (env, source, dir) => {
         assert.ok(legacySource, 'the first turn of an eager import must resume its fork');
@@ -289,12 +301,19 @@ try {
                 assert.equal(params.threadId,legacySource);
                 native = randomUUID();
                 const path = join(defaultCodexHome, 'sessions', `rollout-${native}.jsonl`);
-                writeFileSync(path, records.codexItems(sid, fork).map(payload => JSON.stringify({ type:'response_item', payload })).join('\n') + '\n');
+                writeFileSync(path, records.codexItems(sid, fork, { ancestors:true }).map(payload => JSON.stringify({ type:'response_item', payload })).join('\n') + '\n');
                 return {thread:{id:native,path},model:model.codex};
               }
               assert.equal(params.threadId,native);
+              if (loseNativeFork) throw new Error('thread not found');
               return {thread:{id:native},model:model.codex};
             }
+            if (method === 'thread/start') {
+              assert.equal(loseNativeFork, true);
+              native = 'restored-import';
+              return { thread:{ id:native }, model:model.codex };
+            }
+            if (method === 'thread/inject_items') restoredItems.push(...params.items);
             if(method==='turn/start'){
               prompts++;
               assert.equal(params.effort,'high');
@@ -331,10 +350,16 @@ try {
     assert.equal(h.session(sid).error,null);
     assert.equal(h.session(sid).sdk_session_id,fork);
     assert.equal(h.session(sid).import_pending,0);
+    loseNativeFork = provider === 'codex';
     assert.equal(h.queuePrompt(worker.id,'Second turn'),sid);
     await host.runTurn(sid);
     assert.equal(h.session(sid).error,null);
     assert.equal(prompts,2);
+    if (loseNativeFork) {
+      assert.equal(h.session(sid).sdk_session_id, 'restored-import');
+      assert.deepEqual(restoredItems, records.codexItems(sid, fork, { strip:true, ancestors:true }));
+      assert.equal(restoredItems.length, 4, 'restore includes both ancestors and both messages from the selected session');
+    }
     assert.ok(h.session(sid).home_dir!.startsWith(h.context.homesDir));
     for(const file of ['AGENTS.md','package.json']) assert.equal(existsSync(join(cwd,file)),false);
     h.saveAdditionalWorkdirs(manager.id,'worker',worker.id,[],1);
@@ -436,6 +461,28 @@ try {
     await host.stop();
   }
   assert.equal(readFileSync(sourceFile,'utf8'),sourceTranscript);
+
+  const large = await imports.import(h, manager.id, { ...codexPick, id:'large-history', name:'Large import', handle:'large-import' });
+  const largeWorker = h.staff(large.worker.slice(1));
+  const largeSessions = h.db.all<{ id: number; status: string }>('SELECT id,status FROM sessions WHERE staff_id=? ORDER BY id DESC', largeWorker.id);
+  assert.equal(largeSessions.length, 14);
+  assert.equal(large.session, 'S-' + largeSessions[0].id);
+  assert.ok(largeSessions.slice(1).every(row => row.status === 'done'));
+  assert.ok(largeSessions.reduce((sum, row) => sum + statSync(records.recordPath(row.id)).size, 0) > 64 * 1024 * 1024);
+  let web!: ReturnType<typeof startWeb>;
+  await new Promise<void>(onListening => { web = startWeb(h, { me:manager.handle, port:0, onListening }); });
+  try {
+    const staff = await fetch(web.url + '/api/staff/' + largeWorker.handle);
+    assert.equal(staff.status, 200);
+    const body = await staff.json();
+    assert.equal(body.active.session, large.session);
+    assert.deepEqual(body.sessions.map((row: { id: string }) => row.id), largeSessions.map(row => 'S-' + row.id));
+  } finally { await web.close(); }
+  console.log('PASS imported fourteen separate sessions with more than 64 MiB of saved history, all listed by Serve');
+
+  const legacy = await imports.import(h, manager.id, { ...codexPick, id:'legacy-no-newline', name:'Legacy import', handle:'legacy-import' });
+  assert.match(callTool({ h, staffId:manager.id }, 'record_read', { session:legacy.session }), /Legacy final line/);
+  console.log('PASS legacy Codex import accepts a complete response item without a terminal newline');
 
   for (const phase of ['before-commit', 'after-commit'] as const) {
     const context = new CompanyContext(join(root, phase));
