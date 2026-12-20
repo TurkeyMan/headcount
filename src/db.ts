@@ -9,6 +9,14 @@ import { recordsFor } from './records.ts';
 // Compatibility export; runtime consumers use their owning Harness context.
 export const DATA_DIR = DEFAULT_COMPANY.home;
 
+// This expression indexes the persisted, successful live handovers that extend record access.
+export const RECORD_HANDOVER_RECIPIENT = `CASE WHEN json_valid(switch_json) THEN
+  CASE WHEN COALESCE(json_extract(switch_json, '$.live_handover.given_at'), '') <> ''
+    AND COALESCE(json_extract(switch_json, '$.live_handover.failure'), '') = ''
+    AND json_type(switch_json, '$.live_handover.to') IN ('integer', 'real')
+  THEN json_extract(switch_json, '$.live_handover.to') END
+END`;
+
 const SUBSCRIPTIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS subscriptions (
   id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id),
   target_type TEXT NOT NULL,                   -- ticket | conversation | kb_article | project | tag | event_type | staff | forge_repo
@@ -668,6 +676,11 @@ export class DB {
         this.ensureColumn('landings', 'sync_detail', 'TEXT');
         this.ensureColumn('requests', 'kind', "TEXT NOT NULL DEFAULT 'decision'");   // T-56: decision | assistance (the human does something; options are its outcomes)
         this.ensureColumn('sessions', 'switch_json', 'TEXT');   // T-7: a model/account change or handover waiting to be applied, and how the session came to be (JSON)
+        this.raw.exec(`CREATE INDEX IF NOT EXISTS sessions_record_owner ON sessions(staff_id, id);
+          CREATE INDEX IF NOT EXISTS sessions_record_handover ON sessions((${RECORD_HANDOVER_RECIPIENT}), id)
+            WHERE (${RECORD_HANDOVER_RECIPIENT}) IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS staff_record_manager ON staff(manager_id);
+          CREATE INDEX IF NOT EXISTS positions_reports_to ON positions(reports_to);`);
         this.ensureColumn('sessions', 'import_source', 'TEXT');
         this.ensureColumn('sessions', 'import_fork', 'TEXT');
         this.ensureColumn('sessions', 'import_account_id', 'INTEGER');

@@ -137,6 +137,8 @@ type Conversation = { id: number; title: string; agenda: string; kind: string; s
 type Project = { id: number; slug: string; name: string; description: string; lead_id: number | null; status: string; now: string; health: string; startup_guidance: string };
 export type EntityRef = [type: string, id: number];
 
+const MANAGEMENT_ROLE_HOPS = 20;
+
 export class HarnessError extends Error {}
 const fail = (msg: string): never => { throw new HarnessError(msg); };
 /** An agy sign-in's catalogue as pickers read it: combined model-effort IDs it also offers as base model plus effort are marked. */
@@ -1491,12 +1493,12 @@ export class Harness {
   }
 
   /** Who this person answers to: an explicit manager, else whoever sits in the positions above theirs. */
-  managersOf(s: Staff): Staff[] {
+  managersOf(s: Pick<Staff, 'id' | 'manager_id'>): Staff[] {
     if (s.manager_id) return [this.staff(s.manager_id)];
     const out = new Map<number, Staff>();
     for (const seat of this.seatsOf(s.id)) {
       let pos: Position | undefined = seat;
-      for (let hops = 0; pos?.reports_to && hops < 20; hops++) {   // walk past vacant positions
+      for (let hops = 0; pos?.reports_to && hops < MANAGEMENT_ROLE_HOPS; hops++) {   // walk past vacant positions
         const above = this.occupants(pos.reports_to).filter(o => o.id !== s.id);
         if (above.length) { for (const o of above) out.set(o.id, o); break; }
         pos = this.position(pos.reports_to);
@@ -3772,7 +3774,7 @@ export class Harness {
 
   // ───────────────────────────── switching and handover (T-7) ─────────────────────────────
 
-  switchState(s: Session): SwitchState { try { return s.switch_json ? JSON.parse(s.switch_json) : {}; } catch { return {}; } }
+  switchState(s: Pick<Session, 'switch_json'>): SwitchState { try { return s.switch_json ? JSON.parse(s.switch_json) : {}; } catch { return {}; } }
   setSwitchState(sessionId: number, st: SwitchState) {
     const keep = Object.fromEntries(Object.entries(st).filter(([, v]) => v !== undefined));
     this.db.run('UPDATE sessions SET switch_json=? WHERE id=?', Object.keys(keep).length ? JSON.stringify(keep) : null, sessionId);
@@ -4376,8 +4378,31 @@ export class Harness {
     return summary;
   }
 
+  /** Owners whose sessions the caller can generally read, apart from individual live handovers. */
+  managedRecordOwners(caller: Staff): number[] {
+    const owners = this.db.all<{ id: number }>('SELECT id FROM staff WHERE manager_id=?', caller.id).map(row => row.id);
+    if (caller.status === 'retired') return owners;
+    const roles = this.seatsOf(caller.id).map(role => role.id);
+    if (!roles.length) return owners;
+    // Only descendants of a role the caller occupies can report to them by role.
+    // Resolve those candidates with the same rule as an individual record read,
+    // including occupied intermediate roles, multiple seats and vacant roles.
+    const possible = this.db.all<Pick<Staff, 'id' | 'manager_id'>>(`
+      WITH RECURSIVE below(id, depth) AS (
+        SELECT value, 0 FROM json_each(?)
+        UNION
+        SELECT p.id, b.depth + 1 FROM below b JOIN positions p ON p.reports_to=b.id WHERE b.depth < ?
+      )
+      SELECT DISTINCT st.id, st.manager_id FROM below b
+      JOIN seats s ON s.position_id=b.id JOIN staff st ON st.id=s.staff_id
+      WHERE b.depth > 0 AND (s.until IS NULL OR s.until>?) AND st.manager_id IS NULL AND st.id<>?
+    `, JSON.stringify(roles), MANAGEMENT_ROLE_HOPS, now(), caller.id);
+    for (const staff of possible) if (this.managersOf(staff).some(manager => manager.id === caller.id)) owners.push(staff.id);
+    return owners;
+  }
+
   /** Humans, the agent and its managers can read a session's record. Receiving an announcement changes nothing (T-223). */
-  mayReadRecord(by: number, s: Session): boolean {
+  mayReadRecord(by: number, s: Pick<Session, 'staff_id' | 'switch_json'>): boolean {
     const me = this.staff(by), who = this.staff(s.staff_id);
     if (me.kind === 'human' || me.id === who.id || this.managersOf(who).some(m => m.id === me.id)) return true;
     // T-238: the agent a live handover brief was given to may page the source's record for detail the brief leaves out.

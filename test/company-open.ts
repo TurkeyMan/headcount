@@ -39,7 +39,7 @@ try {
         const db = new DB(context);
         if (legacy) db.raw.exec(`ALTER TABLE staff DROP COLUMN model;
           ALTER TABLE positions DROP COLUMN worker_models; ALTER TABLE sessions DROP COLUMN active_prompt;
-          ALTER TABLE sessions DROP COLUMN switch_json; ALTER TABLE notices DROP COLUMN claimed_session;`);
+          DROP INDEX sessions_record_handover; ALTER TABLE sessions DROP COLUMN switch_json; ALTER TABLE notices DROP COLUMN claimed_session;`);
         db.raw.close();
       }
       const workers = Array.from({ length: count }, (_, i) => {

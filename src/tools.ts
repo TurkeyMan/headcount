@@ -22,6 +22,7 @@ import { backfillSessionInstructions } from './home-bootstrap.ts';
 import { startupDocuments } from './startup-documents.ts';
 import type { Session } from './harness.ts';
 import { recordsFor } from './records.ts';
+import { querySessionRecords } from './record-query.ts';
 import { AGY_PLANS, AGY_PLAN_CHECKED } from './agy-quota.ts';
 import { hasProviderEntry } from './provider-entry.ts';
 import { NETWORK_NOT_APPLIED } from './network.ts';
@@ -835,6 +836,13 @@ tool('record_read', 'Read a page of a session\'s full record (every message, too
   if (!page.total) return `S-${s.id} has no record yet${a.find ? ' matching that' : ''}.`;
   return [`S-${s.id}: ${page.total} entries${a.find ? ` matching "${a.find}"` : ''}. Page with offset; entries are numbered.`, ...page.lines].join('\n\n');
 });
+
+tool('record_query', 'Search visible entries across agent session records you can read in this company, including ended sessions. Matches are literal, case-insensitive, in newest-session order. Pass next_cursor back on the same tool connection with the same query to continue, even after an empty page. Results use record_read entry numbers. Batches report when oversized records were skipped; use record_read to inspect a known session directly.', {
+  query: z.string().trim().min(1).max(160).describe('Text or phrase to find in messages and tool activity'),
+  limit: z.number().int().min(1).max(20).default(10).describe('Maximum matches on this page'),
+  context: z.number().int().min(0).max(2).default(0).describe('Adjacent entries to include on each side of a match'),
+  cursor: z.uuid().optional().describe('Opaque next_cursor from a previous page with the same query'),
+}, (c, a) => querySessionRecords(c.h, c.staffId, a));
 
 export const TOOLS: readonly ToolDef[] = defs;
 

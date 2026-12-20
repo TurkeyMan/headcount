@@ -126,10 +126,10 @@ function recordText(sessionId: number): string {
 }
 
 /** The record's lines, parsed, with the text each was stored as. */
-function recordLines(sessionId: number): { raw: string; l: RecordLine }[] {
+function recordLines(sessionId: number, text = recordText(sessionId)): { raw: string; l: RecordLine }[] {
   const out: { raw: string; l: RecordLine }[] = [];
   let last = 0;
-  for (const raw of recordText(sessionId).split('\n')) {
+  for (const raw of text.split('\n')) {
     if (!raw.trim()) continue;
     let l: RecordLine;
     try { l = JSON.parse(raw); } catch { continue; }   // a torn line from a crash: skip it
@@ -447,24 +447,30 @@ function captureCodex(sessionId: number, nid: string, file: string | undefined, 
  * history before it. `reasoning: false` leaves out encrypted reasoning, which only the account that produced it can read back.
  */
 function codexItems(sessionId: number, nid: string, opts: { reasoning?: boolean; strip?: boolean; ancestors?: boolean } = {}): unknown[] {
-  let items: any[] = [];
-  const add = (lines: RecordLine[], native: string) => {
-    for (const l of lines) {
-      if (l.src !== 'codex' || l.nid !== native) continue;
-      if (l.e.type === 'compacted' && Array.isArray(l.e.payload?.replacement_history)) items = [...l.e.payload.replacement_history];
-      else if (l.e.type === 'response_item') items.push(l.e.payload);
-    }
-  };
-  const current = readRecord(sessionId);
-  if (opts.ancestors) {
-    const marker = current.find(l => l.src === 'harness' && l.e.type === 'codex_import_ancestors' && l.e.nid === nid);
-    for (const earlier of marker?.e.sessions ?? []) add(readRecord(earlier.id), earlier.nid);
-  }
-  add(current, nid);
+  let items = codexSegmentItems(readRecord(sessionId), nid, opts.ancestors);
   if (opts.reasoning === false) items = items.filter(i => i?.type !== 'reasoning');
   // a new thread writes its own instructions and environment: leave out the old thread's copies
   if (opts.strip) items = items.filter(i => !(i?.type === 'message' && (i.role === 'developer' || i.role === 'system'
     || (i.role === 'user' && /^\s*(<environment_context>|<user_instructions>|# AGENTS\.md|<permissions instructions>)/.test(asText(i.content))))));
+  return items;
+}
+
+function codexSegmentItems(current: RecordLine[], nid: string, ancestors?: boolean): any[] {
+  let items: any[] = [];
+  if (ancestors) {
+    const marker = current.find(l => l.src === 'harness' && l.e.type === 'codex_import_ancestors' && l.e.nid === nid);
+    for (const earlier of marker?.e.sessions ?? [])
+      items = codexRecordItems(readRecord(earlier.id).filter(l => l.nid === earlier.nid), items);
+  }
+  return codexRecordItems(current.filter(l => l.nid === nid), items);
+}
+
+function codexRecordItems(lines: RecordLine[], items: any[] = []): any[] {
+  for (const l of lines) {
+    if (l.src !== 'codex') continue;
+    if (l.e.type === 'compacted' && Array.isArray(l.e.payload?.replacement_history)) items = [...l.e.payload.replacement_history];
+    else if (l.e.type === 'response_item') items.push(l.e.payload);
+  }
   return items;
 }
 
@@ -535,7 +541,13 @@ function segments(sessionId: number): { src: 'claude' | 'codex' | 'gemini'; nid:
  * recorded, including history seeded from an earlier session unless `seeded: false`.
  */
 function history(sessionId: number, nid: string, opts: { seeded?: boolean; ancestors?: boolean } = {}): Turnlet[] {
-  const lines = readRecord(sessionId).filter(l => l.nid === nid && !l.sub && l.src !== 'harness');
+  const current = readRecord(sessionId);
+  const restoreItems = opts.ancestors ? () => codexSegmentItems(current, nid, true) : undefined;
+  return projectSegment(current.filter(l => l.nid === nid), opts, restoreItems);
+}
+
+function projectSegment(segment: RecordLine[], opts: { seeded?: boolean }, loadCodex = () => codexRecordItems(segment)): Turnlet[] {
+  const lines = segment.filter(l => !l.sub && l.src !== 'harness');
   if (!lines.length) return [];
   const out: Turnlet[] = [], names = new Map<string, string>();
   if (lines[0].src === 'gemini') {
@@ -566,7 +578,7 @@ function history(sessionId: number, nid: string, opts: { seeded?: boolean; ances
       }
     }
   } else {
-    for (const i of codexItems(sessionId, nid, { ancestors: opts.ancestors }) as any[]) {
+    for (const i of loadCodex()) {
       if (i?.type === 'message') {
         const text = codexMessageText(i);
         if (text !== null) out.push({ role: i.role, kind: 'text', text });
@@ -583,11 +595,69 @@ function history(sessionId: number, nid: string, opts: { seeded?: boolean; ances
 }
 
 /** The whole record's visible history, every segment in order. History seeded into a later segment appears once, where it ran. */
-function fullHistory(sessionId: number): Turnlet[] { return segments(sessionId).flatMap(s => history(sessionId, s.nid, { seeded: false })); }
+function fullHistory(sessionId: number, lines = readRecord(sessionId)): Turnlet[] {
+  const grouped = new Map<string, RecordLine[]>(), order = new Set<string>();
+  for (const line of lines) {
+    if (line.src === 'harness' || !line.nid) continue;
+    if (!line.sub) order.add(line.nid);
+    const group = grouped.get(line.nid);
+    if (group) group.push(line);
+    else grouped.set(line.nid, [line]);
+  }
+  return [...order].flatMap(nid => projectSegment(grouped.get(nid)!, { seeded: false }));
+}
 
 /** Hide broadcast arguments already recorded by the runtime before the tool handler can mark its session private. */
 function recordView(sessionId: number): Turnlet[] {
   return fullHistory(sessionId);
+}
+
+/** Charge stored archive bytes, decoded archive bytes and plain bytes before projecting a record. */
+function queryRecord(sessionId: number, budget: number): { entries: Turnlet[]; bytes: number } | undefined {
+  const open = (path: string): number | undefined => {
+    try { return openSync(path, 'r'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+  };
+  const read = (fd: number | undefined, size: number): Buffer => {
+    const data = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (fd !== undefined && offset < size) {
+      const count = readSync(fd, data, offset, size - offset, offset);
+      if (!count) break;
+      offset += count;
+    }
+    return data.subarray(0, offset);
+  };
+
+  // Open the archive first, as record_read does around a sweep.
+  const archiveFd = open(compressedPath(sessionId));
+  let plainFd: number | undefined;
+  try {
+    plainFd = open(recordPath(sessionId));
+    const packedSize = archiveFd === undefined ? 0 : fstatSync(archiveFd).size;
+    const plainSize = plainFd === undefined ? 0 : fstatSync(plainFd).size;
+    const archiveBudget = budget - packedSize - plainSize;
+    if (archiveBudget < 0 || (packedSize > 0 && archiveBudget === 0)) return;
+
+    const packed = read(archiveFd, packedSize);
+    let archived = packed;
+    if (packed.length) {
+      try { archived = zstdDecompressSync(packed, { maxOutputLength: archiveBudget }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') return;
+        throw error;
+      }
+    }
+    const plain = read(plainFd, plainSize);
+    const lines = recordLines(sessionId, archived.toString('utf8') + '\n' + plain.toString('utf8'));
+    return { entries: fullHistory(sessionId, lines.map(row => row.l)), bytes: archived.length + plain.length + packed.length };
+  } finally {
+    if (plainFd !== undefined) closeSync(plainFd);
+    if (archiveFd !== undefined) closeSync(archiveFd);
+  }
 }
 
 const RESULT_CAP = 12_000;
@@ -679,7 +749,7 @@ function recordSize(sessionId: number): number {
   return [recordPath(sessionId), compressedPath(sessionId)].reduce((n, p) => n + (existsSync(p) ? statSync(p).size : 0), 0);
 }
 
-return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, beginImport, finishImport, recoverImports, discardInterruptedImport, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, codexForkImport, writeCodexImport, captureCodex, codexItems, appendGemini, hasSegment, captureSession, segments, history, fullHistory, recordView, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
+return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, beginImport, finishImport, recoverImports, discardInterruptedImport, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, codexForkImport, writeCodexImport, captureCodex, codexItems, appendGemini, hasSegment, captureSession, segments, history, fullHistory, recordView, queryRecord, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
 }
 
 // Legacy single-home API uses the same explicit default context.

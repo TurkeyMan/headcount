@@ -1,6 +1,7 @@
 // Complete synthetic company/project/grant/record fixtures. No providers or children.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { zstdCompressSync } from 'node:zlib';
 import { join } from 'node:path';
 import { CompanyContext } from '../src/company.ts';
 import { DB } from '../src/db.ts';
@@ -94,6 +95,118 @@ try {
     const foreign = h.context.id === 'alpha' ? 'beta' : 'alpha';
     assert.doesNotMatch(visible, new RegExp(`Private ${foreign}|Final ${foreign}`));
   }
+  const h = a.h, operator = h.staff('operator').id, worker = h.staff('worker').id;
+  const manager = h.hire({ handle:'manager', kind:'agent' }).id;
+  const peer = h.hire({ handle:'peer', kind:'agent' }).id;
+  const recipient = h.hire({ handle:'recipient', kind:'agent' }).id;
+  h.db.run('UPDATE staff SET manager_id=? WHERE id=?', manager, worker);
+  h.db.run("UPDATE sessions SET status='done' WHERE id=?", a.session);
+
+  const records = recordsFor(h.context);
+  const ended = (staff: number) => h.db.insertSession(`INSERT INTO sessions
+    (staff_id,status,created_at,updated_at,ended_at) VALUES (?,'done',datetime('now'),datetime('now'),datetime('now'))`, staff);
+  const recent = ended(worker);
+  records.appendGemini(recent, 'recent-native', [
+    { kind:'text', role:'user', text:'Context before' },
+    { kind:'text', role:'assistant', text:'x'.repeat(280) + ' PRIVATE alpha [literal]' },
+    { kind:'call', role:'assistant', id:'call-1', name:'needle', input:'Private alpha result' },
+    { kind:'text', role:'assistant', text:'Context after' },
+  ]);
+  records.appendGemini(recent, 'seeded-native', [
+    { kind:'text', role:'assistant', text:'Private alpha duplicate seed' },
+  ], { seeded:true });
+
+  const denied = ended(peer);
+  records.appendGemini(denied, 'peer-native', [{ kind:'text', role:'user', text:'Private alpha forbidden' }]);
+  const handover = ended(peer);
+  h.db.run('UPDATE sessions SET switch_json=? WHERE id=?',
+    JSON.stringify({ live_handover:{ to:recipient, given_at:'2026-01-01T00:00:00Z' } }), handover);
+  records.appendGemini(handover, 'handover-native', [{ kind:'text', role:'user', text:'Private alpha received' }]);
+
+  const query = (as: number, args: Record<string, unknown> = {}) =>
+    JSON.parse(callTool({ h, staffId:as }, 'record_query', { query:'private alpha', ...args }));
+  const head = query(manager, { limit:1, context:2 });
+  assert.deepEqual(head.matches.map((row: any) => [row.session, row.agent, row.entry]), [['S-' + recent, '@worker', 2]]);
+  assert.match(head.matches[0].excerpt, /PRIVATE alpha \[literal\]/);
+  assert.ok(head.matches[0].excerpt.length <= 242);
+  assert.deepEqual(head.matches[0].context.map((row: any) => row.entry), [1, 3, 4]);
+  assert.equal(query(manager, { query:'[literal]' }).matches.length, 1, 'query is literal');
+  const rest = query(manager, { cursor:head.next_cursor });
+  assert.deepEqual(rest.matches.map((row: any) => [row.session, row.entry]), [['S-' + recent, 3], ['S-' + a.session, 1]]);
+  assert.equal(rest.next_cursor, null);
+  assert.deepEqual(query(worker).matches, query(manager).matches);
+  assert.deepEqual(query(recipient).matches.map((row: any) => row.session), ['S-' + handover]);
+  assert.deepEqual(query(recipient, { query:'forbidden' }), { matches:[], next_cursor:null, skipped_large_records:0 });
+  assert.throws(() => query(recipient, { cursor:head.next_cursor }), /cursor is invalid or expired/);
+  assert.throws(() => query(manager, { query:'other phrase', cursor:head.next_cursor }), /cursor is invalid or expired/);
+  const otherManager = b.h.hire({ handle:'manager', kind:'agent' }).id;
+  assert.equal(otherManager, manager);
+  assert.throws(() => callTool({ h:b.h, staffId:otherManager }, 'record_query', { query:'private alpha', cursor:head.next_cursor }),
+    /cursor is invalid or expired/);
+  assert.equal(query(operator).matches.length, 5, 'humans can also see both peer records');
+  assert.equal(query(operator, { query:'private beta' }).matches.length, 0, 'company records stay isolated');
+  const around = callTool({ h, staffId:manager }, 'record_read', { session:recent, offset:head.matches[0].entry - 1, limit:1 });
+  assert.match(around, /#2 assistant: .*PRIVATE alpha/);
+
+  const large = ended(worker);
+  const largeLine = JSON.stringify({ seq:1, at:'2026-01-01T00:00:00Z', src:'gemini', nid:'large',
+    e:{ role:'user', kind:'text', text:'private alpha ' + 'x'.repeat(17 * 1024 * 1024) } });
+  writeFileSync(records.compressedPath(large), zstdCompressSync(Buffer.from(largeLine + '\n')));
+  const limited = query(manager);
+  assert.equal(limited.skipped_large_records, 1);
+  assert.deepEqual(limited.matches, []);
+  const workerLimited = query(worker);
+  assert.deepEqual(query(manager, { cursor:limited.next_cursor }).matches, query(worker, { cursor:workerLimited.next_cursor }).matches);
+  assert.equal(query(recipient).skipped_large_records, 0);
+
+  const budgetRecord = (size: number, label: string) => Buffer.from(JSON.stringify({ seq:1, at:'2026-01-01T00:00:00Z',
+    src:'gemini', nid:label, e:{ role:'user', kind:'text', text:`budget needle ${label} ` + 'x'.repeat(size * 1024 * 1024) } }) + '\n');
+  const budgetOlder = ended(worker);
+  writeFileSync(records.compressedPath(budgetOlder), zstdCompressSync(budgetRecord(8, 'archived')));
+  const budgetNewer = ended(worker);
+  writeFileSync(records.recordPath(budgetNewer), budgetRecord(9, 'plain'));
+  const budgetFirstPage = query(manager, { query:'budget needle' });
+  assert.deepEqual(budgetFirstPage.matches.map((row: any) => row.session), ['S-' + budgetNewer]);
+  assert.equal(budgetFirstPage.skipped_large_records, 0);
+  const budgetSecondPage = query(manager, { query:'budget needle', cursor:budgetFirstPage.next_cursor });
+  assert.deepEqual(budgetSecondPage.matches.map((row: any) => row.session), ['S-' + budgetOlder]);
+  assert.equal(budgetSecondPage.skipped_large_records, 0, 'a record deferred by this page still fits on the next');
+
+  // The same readable histories must yield the same result and continuation,
+  // even when hundreds of invisible records and failed handovers are added.
+  const noAccess = h.hire({ handle:'no-access', kind:'agent' }).id;
+  const sparseBefore = query(recipient, { limit:1 });
+  const emptyBefore = query(noAccess);
+  assert.deepEqual(sparseBefore.matches.map((row: any) => row.session), ['S-' + handover]);
+  assert.equal(sparseBefore.next_cursor, null);
+  assert.deepEqual(emptyBefore, { matches:[], next_cursor:null, skipped_large_records:0 });
+  for (let i = 0; i < 300; i++) {
+    const hidden = ended(peer);
+    h.db.run('UPDATE sessions SET switch_json=? WHERE id=?',
+      JSON.stringify({ live_handover:{ to:recipient, given_at:'2026-01-01T00:00:00Z', failure:'failed' } }), hidden);
+  }
+  assert.deepEqual(query(recipient, { limit:1 }), sparseBefore);
+  assert.deepEqual(query(noAccess), emptyBefore);
+  assert.deepEqual(query(recipient, { query:'absent phrase' }), emptyBefore);
+
+  // An indirect role manager may read through a vacant intermediate role.
+  // Occupying that role or adding an explicit manager changes access at once.
+  h.definePosition({ slug:'role-lead', title:'Role lead' });
+  h.definePosition({ slug:'intermediate', title:'Intermediate', reports_to:'role-lead' });
+  h.definePosition({ slug:'role-worker', title:'Role worker', reports_to:'intermediate' });
+  const roleLead = h.hire({ handle:'role-lead', kind:'agent', position:'role-lead' }).id;
+  const roleWorker = h.hire({ handle:'role-worker', kind:'agent', position:'role-worker' }).id;
+  const roleRecord = ended(roleWorker);
+  records.appendGemini(roleRecord, 'role-native', [{ kind:'text', role:'user', text:'Role needle' }]);
+  assert.deepEqual(query(roleLead, { query:'role needle' }).matches.map((row: any) => row.session), ['S-' + roleRecord]);
+  const intermediate = h.hire({ handle:'intermediate', kind:'agent', position:'intermediate' }).id;
+  assert.deepEqual(query(roleLead, { query:'role needle' }), emptyBefore);
+  assert.deepEqual(query(intermediate, { query:'role needle' }).matches.map((row: any) => row.session), ['S-' + roleRecord]);
+  h.db.run('UPDATE staff SET manager_id=? WHERE id=?', roleLead, roleWorker);
+  assert.deepEqual(query(intermediate, { query:'role needle' }), emptyBefore);
+  assert.deepEqual(query(roleLead, { query:'role needle' }).matches.map((row: any) => row.session), ['S-' + roleRecord]);
+  console.log('PASS record_query paging depends only on readable sessions and respects current management and handover access');
+
   const Ra = recordsFor(a.h.context), Rb = recordsFor(b.h.context);
   const untouched = readFileSync(Rb.recordPath(b.session));
   Ra.recordMark(a.session, { type: 'alpha-only' });
