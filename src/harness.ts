@@ -11,7 +11,7 @@ import { codexCostEstimate } from './codex-cost.ts';
 import type { CostGroup } from './codex-cost.ts';
 import { checkPlan, resolvePlan } from './agy-quota.ts';
 import type { AccountUsage } from './accounts.ts';
-import { longestQuotaHold, quotaHoldFields, quotaReply, reconcileQuotaHold, type QuotaHold, type StoredQuotaHolds } from './quota-hold.ts';
+import { activeQuotaHolds, applicableQuotaHold, quotaHoldFields, quotaReply, reconcileQuotaHold, type QuotaHold, type StoredQuotaHolds } from './quota-hold.ts';
 import { isAgySignIn, markAgyAliases } from './model-options.ts';
 import { addAgyCompanion, agyBucket, agyModelBucket, signInKey, validateAgyUsage } from './agy-accounts.ts';
 import { freshReading, knownExhaustion, selectWorker } from './worker-selection.ts';
@@ -966,20 +966,17 @@ export class Harness {
   usageHistory(id: number) { return usageHistory(this, id); }
   archivedUsage() { return archivedUsage(this); }
 
-  /** The pause on an account, if it hit a usage limit and the reset time has not come yet. */
-  accountPause(a: Account | null | undefined): QuotaHold | null {
-    return longestQuotaHold(this.accountHolds(a));
+  /** The active hold that would keep this model waiting. Without a model, any active hold may apply. */
+  accountPause(a: Account | null | undefined, model: string | null = null): QuotaHold | null {
+    return a ? applicableQuotaHold(a.provider, this.accountHolds(a), model) : null;
   }
 
   accountHolds(a: Account | null | undefined): QuotaHold[] {
     if (!a?.usage_json) return [];
-    const u = JSON.parse(a.usage_json) as StoredQuotaHolds;
-    const holds = u.quota_holds ?? (u.paused_until ? [{ until: u.paused_until, reason: u.paused_reason ?? 'usage limit reached' }] : []);
-    const at = Date.now();
-    return holds.filter(hold => Date.parse(hold.until) > at);
+    return activeQuotaHolds(JSON.parse(a.usage_json) as StoredQuotaHolds);
   }
 
-  /** Hold every session on this account until `until` (null lifts the hold). Kept with the usage reading, so the UI can show it. */
+  /** Hold this account until `until` (null lifts the hold). Quota keys may narrow the hold to specific models. */
   pauseAccount(id: number, until: string | null, reason = '', quota?: QuotaHold['quota']) {
     this.setAccountHolds(id, until ? [{ until, reason, ...(quota ? { quota } : {}) }] : []);
   }
@@ -3845,15 +3842,24 @@ export class Harness {
     return { runtime: rt.provider, model: rt.model, account_id: (rt.account ?? this.defaultAccount())?.id ?? null };
   }
 
-  /** The account the next turn would start on, including the target of a pending switch. */
-  dispatchAccount(s: Session): Account | null {
-    const pending = this.switchState(s).pending;
-    if (pending?.account_id) {
-      try { return this.resolveSessionTarget(s, pending).account; }
+  quotaModel(runtime: Runtime | null, model: string | null, backendDefault?: boolean): string | null {
+    return model ?? (runtime === 'claude' && !backendDefault ? process.env.HARNESS_MODEL ?? null : null);
+  }
+
+  /** The account and model the next turn would use, including the target of a pending switch. */
+  dispatchTarget(s: Session): { account: Account | null; model: string | null } {
+    const st = this.switchState(s), pending = st.pending;
+    if (pending) {
+      try {
+        const target = this.resolveSessionTarget(s, pending);
+        const backendDefault = pending.model === null || (pending.model === undefined && target.account?.id === s.account_id && st.backend_default);
+        return { account: target.account, model: this.quotaModel(target.runtime, target.model, backendDefault) };
+      }
       catch { /* applySwitch reports an invalid target when the turn starts */ }
     }
-    return s.account_id ? this.account(s.account_id) :
-      this.runtimeFor(this.staff(s.staff_id), s.position_id ? this.position(s.position_id) : undefined).account ?? this.defaultAccount() ?? null;
+    const source = this.sourceExecution(s);
+    return { account: source.account_id ? this.account(source.account_id) : this.defaultAccount() ?? null,
+      model: this.quotaModel(source.runtime, source.model, st.backend_default) };
   }
 
   /** Resolve and validate a stored target against the execution settings in force now, before lifecycle writes. */
@@ -4023,7 +4029,8 @@ export class Harness {
       st.handover = { model: t.model, account_id: t.account_id, effort: opts.effort ?? null, by, note: opts.note, ...(who.id !== by ? { ask } : {}) };
       this.setSwitchState(s.id, st);
       const source = this.sourceExecution(s), from = source.account_id ? this.account(source.account_id) : null;
-      const hold = this.accountPause(from), known = from && !hold ? knownExhaustion(from, source.model) : null;
+      const sourceModel = this.quotaModel(source.runtime, source.model, st.backend_default);
+      const hold = this.accountPause(from, sourceModel), known = from && !hold ? knownExhaustion(from, sourceModel) : null;
       if (from && (hold || known) && s.status !== 'running' && target.account?.id !== from.id) {
         const to = this.exhaustedHandover(this.session(s.id), from, hold ?? { reason: `${known!.key} used up`, until: known!.resets_at ?? undefined });
         return `S-${s.id}'s account ${from.name} is out of quota, so @${who.handle} cannot write a brief. Handed over to S-${to.session} on ${to.to} with a host-written one.`;

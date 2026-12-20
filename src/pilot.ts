@@ -410,7 +410,7 @@ export class SecondaryPilot {
 
   private checkUsage(h: Harness, account: Account, model: string) {
     const ref = `${h.context.id}/${account.name}`;
-    const pause = h.accountPause(account);
+    const pause = h.accountPause(account, model);
     if (pause) deny(`account ${ref} is held until ${pause.until} (${pause.reason})`);
     const exhausted = knownExhaustion(account, model);
     if (exhausted) deny(`account ${ref} has used all of ${exhausted.key} for ${model}${exhausted.resets_at ? ` until ${exhausted.resets_at}` : ''}`);

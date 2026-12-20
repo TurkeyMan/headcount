@@ -13,6 +13,7 @@ const { Host, LIMIT_RESUME } = await import('../src/host.ts');
 const { recordsFor } = await import('../src/records.ts');
 const { quotaReply } = await import('../src/quota-hold.ts');
 const { callTool } = await import('../src/tools.ts');
+const { startWeb } = await import('./fixtures/web-authenticated.ts');
 
 const HELD = '2099-01-01T00:00:00.000Z';
 type Mode = 'off' | 'swap' | 'handover' | undefined;
@@ -50,6 +51,55 @@ function fixture(mode: Mode, opts: { personAccount?: boolean; personModel?: stri
 }
 let checks = 0;
 const ok = (text: string) => console.log(`ok ${++checks} - ${text}`);
+
+{
+  const f = fixture('swap');
+  const fable = 'claude-fable-5-2', opus = 'claude-opus-5-5';
+  seedModelCatalog(f.h, f.a.name, fable, opus);
+  f.h.pauseAccount(f.a.id, HELD, 'weekly limit', { since: Date.now(), keys: ['claude:model:Fable'] });
+  const server = await new Promise<ReturnType<typeof startWeb>>(ready => {
+    const web = startWeb(f.h, { me: f.boss.handle, port: 0, onListening: () => ready(web) });
+  });
+  const activity = async () => {
+    const response = await fetch(`${server.url}/api/state`);
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    const { state, held_until } = body.staff.find((row: { handle: string }) => row.handle === f.me.handle);
+    return [state, held_until];
+  };
+  try {
+    assert.deepEqual(await activity(), ['queued', null]);
+    f.host.tick();
+    assert.deepEqual(f.dispatched, [f.sid]);
+    assert.equal(f.events('session.migrated').length, 0, 'an unaffected session stays on its account');
+    f.dispatched.length = 0;
+
+    f.h.requestSwitch(f.boss.id, f.sid, { model: fable });
+    assert.deepEqual(await activity(), ['held', HELD]);
+    f.host.tick();
+    assert.deepEqual(f.dispatched, [], 'a model-only switch into the held bucket waits');
+
+    f.h.setSwitchState(f.sid, {});
+    f.h.db.run('UPDATE sessions SET model=? WHERE id=?', fable, f.sid);
+    assert.deepEqual(await activity(), ['held', HELD]);
+    f.h.requestSwitch(f.boss.id, f.sid, { model: opus });
+    assert.deepEqual(await activity(), ['queued', null]);
+    f.host.tick();
+    assert.deepEqual(f.dispatched, [f.sid], 'a model-only switch out of the held bucket dispatches');
+
+    f.dispatched.length = 0;
+    f.h.setSwitchState(f.sid, {});
+    f.host.tick();
+    assert.equal(f.events('session.migrated').length, 1, 'Fable still follows its role migration setting');
+    assert.deepEqual(f.dispatched, []);
+    f.host.tick();
+    assert.deepEqual(f.dispatched, [f.sid]);
+  } finally {
+    await server.close();
+    f.h.db.raw.close();
+  }
+  ok('model-scoped holds govern dispatch, queued swaps, staff status and role migration');
+}
 
 for (const mode of [undefined, 'off'] as const) {
   const f = fixture(mode);

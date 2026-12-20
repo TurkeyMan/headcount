@@ -2,8 +2,9 @@
 import type { Account } from './harness.ts';
 import { modelFits, noRuntimeReason } from './providers.ts';
 import { agyBucket, agyModelBucket } from './agy-accounts.ts';
+import { activeQuotaHolds, applicableQuotaHold, claudeQuotaBucket as bucketOf, modelInQuotaBucket as inBucket, WORKER_USAGE_MAX_AGE_MS } from './quota-hold.ts';
 
-export const WORKER_USAGE_MAX_AGE_MS = 15 * 60_000;
+export { WORKER_USAGE_MAX_AGE_MS } from './quota-hold.ts';
 export const WEEK_MS = 7 * 86400_000;
 export const WEEKLY_TARGET_RAMP_HOURS = 48;
 export const WEEKLY_TARGET_FINAL_HOURS = 24;
@@ -14,14 +15,6 @@ type Reading = { account: Account; model: string | null; order: number; compatib
 export const SAME_RESET_MS = 60_000;
 // Windows the provider reports without a duration: Claude model buckets and extra usage.
 const undated = (provider: string, key: unknown) => provider === 'claude' && typeof key === 'string' && (key.startsWith('claude:model:') || key === 'claude:extra_usage');
-// Claude model bucket name from a claude:model:<Name> key (lowercase), else null.
-function bucketOf(provider: string, key: unknown): string | null {
-  if (provider !== 'claude' || typeof key !== 'string') return null;
-  if (key === 'claude:seven_day_opus') return 'opus';
-  if (key === 'claude:seven_day_sonnet') return 'sonnet';
-  return key.startsWith('claude:model:') ? key.slice(13).trim().toLowerCase() || null : null;
-}
-const inBucket = (model: string, bucket: string) => model.toLowerCase().split(/[^a-z0-9]+/).includes(bucket);
 const object = (s: string | null): any => { try { const o = JSON.parse(s ?? 'null'); return o && typeof o === 'object' ? o : {}; } catch { return {}; } };
 
 /** Score adjustment for a fresh weekly window. Usage and target are fractions. */
@@ -99,7 +92,8 @@ export function selectWorker(models: (string | { account_id: number; model: stri
     if (typeof entry === 'string' && account.provider === 'gemini' && !modelFits('gemini', entry)) continue;
     const reject = (reason: string) => excluded.push({ account: account.name, model, reason });
     if (account.disabled_at) { reject('account disabled' + (account.disabled_reason ? `: ${account.disabled_reason}` : '')); continue; }
-    if (Date.parse(u.paused_until) > at) { reject('account held until ' + u.paused_until); continue; }
+    const hold = applicableQuotaHold(account.provider, activeQuotaHolds(u, at), model);
+    if (hold) { reject('account held until ' + hold.until); continue; }
     const exhausted = exhaustedWindow(account, model);
     if (exhausted) {
       reject('observed exhausted quota' + (bucketOf(account.provider, exhausted.key) !== null ? ` (${exhausted.key}${model === null ? ' may apply to the provider default' : ''})` : '')

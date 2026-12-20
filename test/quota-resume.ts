@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { mock } from 'node:test';
 import type { AccountUsage } from '../src/accounts.ts';
 import { reconcileQuotaHold } from '../src/quota-hold.ts';
+import { selectWorker } from '../src/worker-selection.ts';
 import { seedModelCatalog } from './fixtures/model-catalog.ts';
 
 const home = mkdtempSync(join(tmpdir(), 'harness-quota-resume-'));
@@ -14,6 +15,7 @@ const { Harness } = await import('../src/harness.ts');
 const { Host, LIMIT_RESUME } = await import('../src/host.ts');
 const model = 'claude-opus-5-5';
 const fiveHour = 'claude:five_hour', weekly = 'claude:seven_day';
+const fable = 'claude-fable-5-2', fableKey = 'claude:model:Fable';
 const start = Date.now();
 const iso = (at: number) => new Date(at).toISOString();
 const reset = start + 3_600_000;
@@ -41,9 +43,74 @@ const unknown = { ...hold, until: iso(start + 900_000), quota: { since: start, k
 assert.deepEqual(reconcileQuotaHold(unknown, undefined, reading(at, {}), at), unknown);
 assert.deepEqual(reconcileQuotaHold(unknown, undefined, reading(at, { [weekly]: 100 }), at),
   { ...unknown, until: iso(reset), quota: { ...unknown.quota, keys: [weekly] } });
+assert.deepEqual(reconcileQuotaHold(unknown, undefined, reading(at, { [fableKey]: 100 }), at), unknown,
+  'an unclassified hold cannot acquire a model scope from an unrelated poll');
 
 mock.timers.enable({ apis: ['Date'], now: start });
 try {
+  const scope = new Harness(new DB(':memory:'));
+  try {
+    const account = scope.defineAccount({ name: 'scope', provider: 'claude', kind: 'default' });
+    scope.setAccountUsage(account.id, { ...reading(start, { [fableKey]: 80, [weekly]: 77 }), models: [{ id: fable }, { id: model }] });
+    const latest = () => scope.account(account.id);
+    const picked = (candidate: string | null) => selectWorker([{ account_id: account.id, model: candidate }], [latest()], new Map(), start).choice;
+    scope.pauseAccount(account.id, iso(reset), 'weekly limit', { since: start, keys: [fableKey] });
+    assert.ok(picked(model));
+    assert.equal(picked(fable), undefined);
+    assert.equal(picked(null), undefined, 'an unresolved default may be in the held bucket');
+
+    const short = { ...hold, until: iso(reset - 1000) };
+    scope.setAccountHolds(account.id, [short, { ...hold, quota: { since: start, keys: [fableKey] } }]);
+    assert.equal(scope.accountPause(latest(), model)?.until, short.until, 'use the latest applicable deadline');
+    assert.equal(scope.accountPause(latest(), fable)?.until, hold.until);
+    for (const keys of [[fableKey, weekly], ['future:quota'], ['claude:model:'], []]) {
+      scope.pauseAccount(account.id, iso(reset), 'limit', { since: start, keys });
+      assert.equal(picked(model), undefined, `account-wide guard for ${JSON.stringify(keys)}`);
+    }
+    scope.db.run('UPDATE accounts SET usage_json=? WHERE id=?', JSON.stringify({ paused_until: iso(reset), paused_reason: 'legacy' }), account.id);
+    assert.equal(picked(model), undefined, 'legacy pause without keys still holds the account');
+  } finally { scope.db.raw.close(); }
+
+  for (const { type, rejectedModel, otherModel, key, scoped } of [
+    { type: 'seven_day_overage_included', rejectedModel: fable, otherModel: model, key: fableKey, scoped: false },
+    { type: 'seven_day_opus', rejectedModel: model, otherModel: fable, key: 'claude:seven_day_opus', scoped: true },
+  ]) {
+    const h = new Harness(new DB(':memory:'));
+    try {
+      h.definePosition({ slug: 'worker', title: 'Worker' });
+      const account = h.defineAccount({ name: 'fixture', provider: 'claude', kind: 'default' });
+      seedModelCatalog(h, account.name, rejectedModel, otherModel);
+      const me = h.hire({ handle: 'agent', kind: 'agent', position: 'worker' });
+      const other = h.hire({ handle: 'other', kind: 'agent', position: 'worker', account: account.name, model: otherModel });
+      const sid = h.queuePrompt(me.id, 'work through the provider adapter');
+      const snapshot = (used: number) => ({ ...reading(Date.now(), { [key]: used, [weekly]: 77, [fiveHour]: 32 }),
+        models: [{ id: rejectedModel }, { id: otherModel }] });
+      h.setAccountUsage(account.id, snapshot(100));
+      const host = new Host(h, { debounceMs: 0, log: () => {}, accountProbes: false });
+      host['claudeQuery'] = (() => (async function* () {
+        yield { type: 'system', subtype: 'init', model: rejectedModel, session_id: `native-${type}` };
+        yield { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: type, resetsAt: reset } };
+      })()) as unknown as typeof host['claudeQuery'];
+      await host.runTurn(sid);
+      assert.equal(h.session(sid).status, 'queued');
+      assert.match(h.session(sid).prompt!, /work through the provider adapter/);
+      const paused = () => h.accountPause(h.account(account.id), otherModel);
+      assert.equal(paused()?.until ?? null, scoped ? null : iso(reset), `${type}: hold scope follows rejection evidence`);
+      const otherId = h.queuePrompt(other.id, 'work in a different Claude bucket');
+      host['runClaude'] = async () => ({ completedNormally: true });
+      host.tick();
+      await Promise.all(host['tasks']);
+      assert.equal(h.session(sid).status, 'queued', `${type}: the rejected model is held`);
+      assert.equal(h.session(otherId).status, scoped ? 'idle' : 'queued', `${type}: dispatch respects hold scope`);
+      mock.timers.tick(1);
+      h.setAccountUsage(account.id, snapshot(10));
+      assert.equal(paused()?.until ?? null, scoped ? null : iso(reset), `${type}: refresh preserves unclassified scope`);
+      assert.equal(h.accountPause(h.account(account.id), rejectedModel)?.until ?? null, scoped ? null : iso(reset));
+      await host.stop();
+      console.log(`PASS Claude ${type} hold scope follows the provider rejection and survives reconciliation`);
+    } finally { h.db.raw.close(); }
+  }
+
   for (const path of ['known 5-hour', 'Claude weekly rejection', 'raw rate-limit error'] as const) {
     const h = new Harness(new DB(':memory:'));
     try {
