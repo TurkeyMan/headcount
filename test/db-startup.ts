@@ -101,7 +101,7 @@ if (!isMainThread) {
         if (kind === 'legacy') db.raw.exec(`ALTER TABLE staff DROP COLUMN model;
           ALTER TABLE positions DROP COLUMN worker_models; ALTER TABLE sessions DROP COLUMN active_prompt;
           ALTER TABLE positions DROP COLUMN review_criteria;
-          ALTER TABLE sessions DROP COLUMN switch_json; ALTER TABLE notices DROP COLUMN claimed_session;`);
+          DROP INDEX sessions_record_handover; ALTER TABLE sessions DROP COLUMN switch_json; ALTER TABLE notices DROP COLUMN claimed_session;`);
         db.raw.close();
       }
       for (let round = 0; round < 4; round++) await concurrent(Array(4).fill(path));
@@ -165,7 +165,7 @@ if (!isMainThread) {
     db = new DB(combinedPath);
     db.run("INSERT INTO accounts(id,name,created_at) VALUES(41,'preserved-account','fixture')");
     db.raw.exec(`ALTER TABLE positions DROP COLUMN worker_models;
-      ALTER TABLE sessions DROP COLUMN active_prompt; ALTER TABLE sessions DROP COLUMN switch_json;
+      ALTER TABLE sessions DROP COLUMN active_prompt; DROP INDEX sessions_record_handover; ALTER TABLE sessions DROP COLUMN switch_json;
       ALTER TABLE notices DROP COLUMN claimed_session;`);
     const combinedBefore = db.all('SELECT name,sql FROM sqlite_master ORDER BY name');
     db.raw.close();

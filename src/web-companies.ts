@@ -206,7 +206,7 @@ export const SECONDARY_ROUTES: Readonly<Record<string, ActionClass>> = Object.fr
 export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   account_list: 'read', attachment_view: 'read', command_result_view: 'read', conv_list: 'read', conv_read: 'read',
   decision_get: 'read', decision_list: 'read', events_recent: 'read', kb_history: 'read', kb_read: 'read', knowledge_query: 'read',
-  org_chart: 'read', project_list: 'read', project_status: 'read', record_read: 'read', review_get: 'read', search: 'read',
+  org_chart: 'read', project_list: 'read', project_status: 'read', record_query: 'read', record_read: 'read', review_get: 'read', search: 'read',
   sessions_list: 'read', sessions_summary: 'read', staff_list: 'read', stoppages: 'read', subscriptions: 'read',
   tags_list: 'read', template_list: 'read', ticket_get: 'read', ticket_list: 'read', vault_search: 'read', who_knows: 'read',
   whoami: 'read', context_get: 'read',
