@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { client, methods } from '@agentclientprotocol/sdk';
 import { z } from 'zod';
-import { accountProcessEnv, CodexServer } from './accounts.ts';
+import { accountProcessEnv, CodexRequestError, CodexServer } from './accounts.ts';
 import { spawnAgyAcp } from './gemini-runtime.ts';
 import { HarnessError, type Account, type Harness } from './harness.ts';
 import { isRunnable, PROVIDER_LABEL } from './providers.ts';
@@ -48,7 +48,8 @@ type CodexThreadPage = {
 };
 type ExternalSession = { id: string; profile: string; title: string; cwd: string; model: string | null; effort: string | null;
   updated: number | null; launch: 'original' | 'home' | 'unavailable'; liveCheckout: boolean };
-export type NativeSessionList = (h: Harness, account: Account) => Promise<NativeRow[]>;
+/** Native rows for an account. With `source`, the result must include that session if it is listed; other rows may appear. */
+export type NativeSessionList = (h: Harness, account: Account, source?: string) => Promise<NativeRow[]>;
 /** The picker's cached answer: the last native listing filtered for this request, and whether a refresh is running. */
 export type CachedSessionList = { sessions: ExternalSession[]; refreshing: boolean; refresh_error?: string };
 /** One native profile's last listing. Rows stay unfiltered; eligibility is applied to every answer. */
@@ -71,6 +72,27 @@ export class NativeListingError extends Error {
   }
 }
 
+const codexRow = (t: CodexThreadPage['data'][number]): NativeRow => ({ id: t.id, title: t.name || t.preview, cwd: t.cwd,
+  model: t.model, effort: t.reasoningEffort, updated: t.updatedAt && t.updatedAt * 1000 });
+
+/**
+ * One unarchived Codex thread by id, or null when the answer can't be trusted. A runtime that honours `includedThreadIds`
+ * answers with exactly that one row and a null cursor. One that ignores the filter answers with other threads or a cursor,
+ * and one that rejects it answers with an error. An empty answer may only mean Codex's thread index lags its sessions.
+ * In every such case the caller confirms with the bounded scan.
+ */
+async function codexThread(request: () => Promise<CodexThreadPage>, source: string): Promise<NativeRow[] | null> {
+  let page: CodexThreadPage;
+  try { page = await request(); }
+  catch (error) {
+    if (error instanceof CodexRequestError) return null;
+    throw error;
+  }
+  const { data, nextCursor } = page ?? {};
+  if (!Array.isArray(data) || data.length !== 1 || nextCursor !== null || data[0]?.id !== source) return null;
+  return [codexRow(data[0])];
+}
+
 /** How many times a background refresh lists before it reports a failure. A cold App Server can miss its first deadline. */
 const REFRESH_ATTEMPTS = 2;
 
@@ -79,7 +101,7 @@ const REFRESH_ATTEMPTS = 2;
  * the deadline the listing fails at once, whether or not the App Server has exited, and nothing it answers later is read.
  */
 export const nativeSessionList = (deadlineMs = 15_000,
-  server = (env: NodeJS.ProcessEnv) => new CodexServer({ env })): NativeSessionList => async (h, account) => {
+  server = (env: NodeJS.ProcessEnv) => new CodexServer({ env })): NativeSessionList => async (h, account, source) => {
   const env = envFor(h, account);
   if (account.provider === 'claude') return z.array(z.object({ id: nativeId, title: z.string().optional(), cwd: z.string().optional(),
     model: z.string().optional(), effort: z.string().optional(), updated: z.number().optional() })).parse(await claudeProfile(env, ['list']));
@@ -96,6 +118,12 @@ export const nativeSessionList = (deadlineMs = 15_000,
       srv = server(env);
       phase = 'initialize';
       await within(srv.init());
+      if (source) {
+        phase = 'lookup';
+        const exact = await codexThread(() => within(srv!.request<CodexThreadPage>('thread/list',
+          { limit: 2, sortKey: 'updated_at', archived: false, includedThreadIds: [source] }, deadlineMs)), source);
+        if (exact) return exact;
+      }
       const cursors = new Set<string>();
       let cursor: string | undefined;
       // Read a bounded recent window. Eligibility and search apply before the picker limit.
@@ -104,10 +132,9 @@ export const nativeSessionList = (deadlineMs = 15_000,
         const { data, nextCursor }: CodexThreadPage = await within(srv.request('thread/list',
           { limit: 160, sortKey: 'updated_at', archived: false, ...(cursor ? { cursor } : {}) }, deadlineMs));
         pages++;
-        for (const t of data.slice(0, 160)) {
-          if (!rows.has(t.id)) rows.set(t.id, { id: t.id, title: t.name || t.preview, cwd: t.cwd, model: t.model,
-            effort: t.reasoningEffort, updated: t.updatedAt && t.updatedAt * 1000 });
-        }
+        for (const t of data.slice(0, 160)) if (!rows.has(t.id)) rows.set(t.id, codexRow(t));
+        // A single-session lookup can stop once the window has reached that session.
+        if (source && rows.has(source)) break;
         if (!nextCursor || cursors.has(nextCursor)) break;
         cursors.add(nextCursor);
         cursor = nextCursor;
@@ -259,7 +286,7 @@ export class SessionImports {
   private async select(h: Harness, by: number, name: string, source?: string) {
     const { account, profile } = this.chosen(h, by, name);
     let native: NativeRow[];
-    try { native = await this.listNative(h, account); }
+    try { native = await this.listNative(h, account, source); }
     catch (error) { throw listFailure(error); }
     if (nativeSessionProfile(h.account(name)) !== profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
     return { account, rows: this.eligible(h, account, profile, native, source) };

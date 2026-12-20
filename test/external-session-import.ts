@@ -188,6 +188,85 @@ try {
       assert.deepEqual(readdirSync(records.RECORDS_DIR, { recursive: true }).filter(name => name !== '.imports'), []);
     assert.equal(existsSync(h.context.homesDir), false);
   };
+
+  {
+    // Import validates the chosen thread with a point lookup. `fork-fails` passes validation and then stops at the fork,
+    // so reaching "could not fork" proves the thread was accepted without publishing a worker.
+    const listFile = join(defaultCodexHome, 'thread-list.json'), log = join(defaultCodexHome, 'thread-list.log');
+    const filterFile = join(defaultCodexHome, 'thread-filter');
+    const listing = readFileSync(listFile, 'utf8');
+    writeFileSync(listFile, JSON.stringify([
+      ...Array.from({length:161}, (_, i) => ({ id:`worker-home-${i}`, cwd:join(other.context.homesDir, `S-${i}-worker`) })),
+      ...Array.from({length:100}, (_, i) => ({ id:`external-${i}`, name:'External session', cwd })),
+      { id:'fork-fails', name:'Selected session', cwd },
+      { id:'archived-thread', cwd, archived:true },
+      ...Array.from({length:100}, (_, i) => ({ id:`later-${i}`, cwd })),
+    ]));
+    const pick = { position:'pool', name:'Looked up', handle:'looked-up', account:'codex', launch:'original', cwd,
+      profile:nativeSessionProfile(h.account('codex')), confirmed:true };
+    const lookups = async (id: string, expected: RegExp) => {
+      rmSync(log, { force:true });
+      await assert.rejects(nativeImports.import(h, manager.id, { ...pick, id }), expected);
+      assertNoWorker();
+      return readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    };
+    const point = { limit:2, sortKey:'updated_at', archived:false, includedThreadIds:['fork-fails'] };
+    const fullPages = (n: number) => Array.from({length:n}, (_, i) => ({ limit:160, sortKey:'updated_at', archived:false,
+      ...(i ? { cursor:String(i * 160) } : {}) }));
+    try {
+      assert.deepEqual(await lookups('fork-fails', /could not fork/i), [point], 'an exact hit reads one filtered page');
+      for (const id of ['archived-thread', 'missing-thread']) {
+        const requests = await lookups(id, /changed.*reload/i);
+        assert.deepEqual(requests[0].includedThreadIds, [id]);
+        assert.equal(requests.length, 4, 'an empty point answer is confirmed with the bounded scan before it is reported gone');
+      }
+      // The point result is still subject to every listing check.
+      await assert.rejects(nativeImports.import(h, manager.id, { ...pick, id:'fork-fails', cwd:root }), /changed.*reload/i);
+      await assert.rejects(nativeImports.import(h, manager.id, { ...pick, id:'worker-home-3' }), /changed.*reload/i);
+      await assert.rejects(nativeImports.import(h, manager.id, { ...pick, id:'fork-fails', launch:'home' }), /changed.*reload/i);
+      for (const mode of ['ignore', 'reject', 'cursor', 'duplicate', 'no-cursor']) {
+        writeFileSync(filterFile, mode);
+        // The fallback stops at the page that holds the thread rather than reading the whole window.
+        assert.deepEqual(await lookups('fork-fails', /could not fork/i), [point, ...fullPages(2)], `a ${mode} filter falls back`);
+        // Unrelated rows from an ignored filter never stand in for the chosen thread.
+        assert.equal((await lookups('worker-home-0', /changed.*reload/i)).length, 2);
+        assert.equal((await lookups('missing-thread', /changed.*reload/i)).length, 4);
+      }
+      rmSync(filterFile);
+
+      // A profile changed before or during the lookup refuses the import.
+      await assert.rejects(nativeImports.import(h, manager.id, { ...pick, id:'fork-fails', profile:'0'.repeat(64) }), /profile changed/i);
+      writeFileSync(join(defaultCodexHome, 'hold-lookup'), '');
+      const held = assert.rejects(nativeImports.import(h, manager.id, { ...pick, id:'fork-fails' }), /profile changed/i);
+      try {
+        const until = Date.now() + 5_000;
+        while (!existsSync(join(defaultCodexHome, 'lookup-started'))) {
+          assert.ok(Date.now() < until, 'lookup did not start');
+          await delay(10);
+        }
+        process.env.CODEX_HOME = join(root, 'replacement-codex-profile');
+      } finally {
+        writeFileSync(join(defaultCodexHome, 'release-lookup'), '');
+        try { await held; } finally { process.env.CODEX_HOME = defaultCodexHome; }
+      }
+      assertNoWorker();
+      // The lookup reads the profile the account resolves to now: another profile without the thread reports it gone.
+      const replacement = join(root, 'lookup-replacement-codex-profile');
+      mkdirSync(replacement);
+      writeFileSync(join(replacement, 'thread-list.json'), '[]');
+      process.env.CODEX_HOME = replacement;
+      try {
+        await assert.rejects(nativeImports.import(h, manager.id, { ...pick, id:'fork-fails',
+          profile:nativeSessionProfile(h.account('codex')) }), /changed.*reload/i);
+      } finally { process.env.CODEX_HOME = defaultCodexHome; }
+      assertNoWorker();
+    } finally {
+      for (const file of ['thread-filter', 'thread-list.log', 'hold-lookup', 'lookup-started', 'release-lookup'])
+        rmSync(join(defaultCodexHome, file), { force:true });
+      writeFileSync(listFile, listing);
+    }
+    console.log('PASS Codex import validates the selected thread with a point lookup and a bounded fallback');
+  }
   await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'fork-fails' }), /could not fork/i);
   assertNoWorker();
   await assert.rejects(imports.import(h, manager.id, { ...codexPick, id:'empty-history' }), /history could not be read/i);
