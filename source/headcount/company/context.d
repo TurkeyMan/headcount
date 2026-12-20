@@ -40,8 +40,8 @@ private string osTempDir()
     return t;
 }
 
-/// Resolve an existing path through every link to where writes would really land.
-private string realPath(string path)
+/// Resolve an existing path through every link to where writes would really land. Throws when it cannot be resolved.
+string realPath(string path)
 {
     version (Windows)
     {

@@ -150,6 +150,21 @@ unittest
     assert(Ref(3, Entity.ticket, 12) in seen);
 }
 
+/// How far a Codex session's shell may reach.
+enum CodexSandbox : string
+{
+    confined = "confined",
+    full = "full", /// the host's own privileges
+}
+
+/// What happens to a session whose account runs out of quota.
+enum ExhaustionMigration : string
+{
+    off = "off", /// it waits
+    swap = "swap", /// it moves to another account the role offers
+    handover = "handover", /// its work is handed to a fresh session on another account
+}
+
 /// A change to a setting that can also be returned to its default. Not given, the setting stays as it is.
 struct Change(T)
 {
@@ -281,7 +296,9 @@ struct Position
     Nullable!string worker_models, worker_model_pairs, deleted_at;
     Nullable!ProjectId project_id;
     Nullable!long network; /// NULL inherits (on), 0 off, 1 on
-    Nullable!string codex_sandbox, exhaustion_migration;
+    Nullable!CodexSandbox codex_sandbox; /// NULL inherits the host default
+    Nullable!ExhaustionMigration exhaustion_migration; /// NULL is off
+    bool cross_company_send; /// its agents may write to people in other companies on this host
 
     /// Models a fresh worker in this role may be given, on whichever account offers them.
     string[] workerModels() const
@@ -356,6 +373,10 @@ struct Session
     Nullable!string import_profile, launch_cwd, native_profile;
     long import_ancestor; /// a session met only as the history an imported one came from
 }
+
+/// In a query that names a ticket `t`: whether it waits on another ticket that is not finished.
+enum UNFINISHED_DEPENDENCY = "EXISTS (SELECT 1 FROM ticket_deps d JOIN tickets prerequisite ON prerequisite.id=d.depends_on
+  WHERE d.ticket_id=t.id AND prerequisite.status NOT IN ('done','cancelled'))";
 
 struct Ticket
 {

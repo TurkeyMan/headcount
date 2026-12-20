@@ -1,6 +1,7 @@
 /// The organisation: roles, the people in them, and who answers to whom.
 module headcount.company.org;
 
+import core.time : minutes;
 import std.algorithm : any, filter, map, startsWith;
 import std.array : array, join, replicate;
 import std.conv : to;
@@ -8,6 +9,7 @@ import std.regex : ctRegex, matchFirst, replaceFirst;
 import std.string : strip, toLower;
 import std.typecons : Nullable;
 
+import headcount.agent : backendOf;
 import headcount.db : DB, found, now;
 import headcount.company : Company, notPorted;
 import headcount.company.events : Emit;
@@ -24,6 +26,34 @@ struct Hire
     string manager; /// handle of an explicit manager, if any
     StaffId by; /// acting staff ID, zero for none
     string account, model, effort; /// agents only: an explicit pair, given together or not at all
+}
+
+/// How long a retired worker's last session stays ready to be continued where it stopped.
+enum REVIVAL_HOLD = 60.minutes;
+
+/// What to change of a staff member's own settings. Null leaves a setting as it is.
+struct StaffPatch
+{
+    Nullable!string model, account; /// empty clears the override
+    Change!string effort; /// reset returns to the effort their role or model gives
+    Nullable!string persona, name;
+    Nullable!(string[]) expertise;
+}
+
+/// A staff member as a colleague sees them: where they sit, what they run on, and what they are doing.
+struct StaffCard
+{
+    import vibe.data.serialization : embedNullable;
+
+    string handle; /// "@handle"
+    string name;
+    StaffKind kind;
+    StaffStatus status;
+    string[] positions; /// "Title (slug)"
+    @embedNullable Nullable!string model, account; /// agents only
+    string[] reports_to, expertise;
+    Nullable!string session; /// "S-12 running"
+    Nullable!string working_on; /// "T-12"
 }
 
 final class Org
@@ -84,6 +114,33 @@ final class Org
         return id.get(StaffId.init) ? "@" ~ staff(id.get).handle : null;
     }
 
+    /// Describe a staff member. Their expertise is their own and that of the roles they sit in.
+    StaffCard describe(const Staff s)
+    {
+        import std.algorithm : canFind, map;
+        import std.array : array;
+        import std.conv : to;
+
+        const seats = seatsOf(s.id);
+        StaffCard card = {handle: "@" ~ s.handle, name: s.name, kind: s.kind, status: s.status, positions: seats.map!(p => p.title ~ " (" ~ p.slug ~ ")").array,
+            reports_to: managersOf(s).map!(m => "@" ~ m.handle).array};
+        if (s.kind == StaffKind.agent)
+        {
+            const runtime = company.runtimes.resolve(s);
+            card.model = runtime.model.get("(host default)");
+            card.account = runtime.account.isNull ? "(host default)" : runtime.account.get.name;
+        }
+        foreach (topic; company.tags.of(company.refer(s.id)) ~ seats.map!(p => company.tags.of(company.refer(p.id))).join)
+            if (!card.expertise.canFind(topic)) card.expertise ~= topic;
+        const session = company.sessions.active(s.id);
+        if (!session.isNull)
+        {
+            card.session = "S-" ~ session.get.id.to!string ~ " " ~ cast(string) session.get.status;
+            if (!session.get.ticket_id.isNull) card.working_on = "T-" ~ session.get.ticket_id.get.to!string;
+        }
+        return card;
+    }
+
     /// A line for each retired person a text mentions, so that whoever wrote it knows nobody will answer. Empty when it mentions none.
     string retiredMentions(string text)
     {
@@ -131,15 +188,99 @@ final class Org
                 fail("Only an agent can be hired with an account, model or effort.");
             if (!account.length != !model.length) fail("Give both an account and a model, or neither for automatic selection.");
             if (p.effort.length && !account.length) fail("Effort needs an account and model to apply to.");
-            if (account.length) notPorted("hiring with an explicit account and model");
+            if (account.length)
+            {
+                const a = company.accounts.usable(account);
+                if (!company.accounts.offers(a, model))
+                    fail(backendOf(a).catalogueKeyed ? model ~ " is not a model " ~ a.name ~ " offers." : model ~ " is not a " ~ a.provider ~ " model; choose a model " ~ a.name ~ " offers.");
+            }
 
             const id = StaffId(db.insert("INSERT INTO staff (handle,name,kind,manager_id,persona,created_at) VALUES (?,?,?,?,?,?)", handle,
                 p.name.length ? p.name : handle, p.kind, p.manager.length ? Nullable!StaffId(staff(p.manager).id) : Nullable!StaffId.init,
                 p.persona.length ? Nullable!string(p.persona) : Nullable!string.init, now()));
+            if (account.length)
+            {
+                StaffPatch pair = {account: Nullable!string(account), model: Nullable!string(model)};
+                if (p.effort.length) pair.effort = Change!string.set(p.effort);
+                set(handle, pair);
+            }
             if (p.position.length) seat(id, p.position);
             company.events.emit(Emit(type: "staff.hired", entity: company.refer(id), actor: p.by,
                 summary: "@" ~ handle ~ " joined" ~ (p.position.length ? " as " ~ position(p.position).title : "")));
             return staff(id);
+        });
+    }
+
+    /**
+     * Change a staff member's own settings. A model or account set here overrides what their role offers, and an
+     * empty one clears the override. Changing either drops their effort unless one is given with it, since an
+     * effort belongs to the model it was chosen for.
+     */
+    Staff set(string handle, StaffPatch patch)
+    {
+        import std.uni : isControl;
+
+        return db.tx({
+            const s = staff(handle);
+            const name = patch.name.isNull ? s.name : patch.name.get.strip;
+            if (!patch.name.isNull && (!name.length || name.jsLength > 120 || patch.name.get.any!(c => isControl(c))))
+                fail("Name must be 1–120 characters with no control characters.");
+            if (!patch.expertise.isNull) company.tags.set(company.refer(s.id), patch.expertise.get);
+            if (patch.model.get("").length) company.accounts.providerOf(patch.model.get); // refuses a model no account that runs sessions offers
+            Staff next = cast(Staff) s;
+            if (!patch.model.isNull) next.model = patch.model.get.length ? patch.model : Nullable!string.init;
+            if (!patch.account.isNull) next.account_id = patch.account.get.length ? Nullable!AccountId(company.accounts.usable(patch.account.get).id) : Nullable!AccountId.init;
+            const changedPair = next.model != s.model || next.account_id != s.account_id;
+            next.effort = patch.effort.given ? patch.effort.value : changedPair ? Nullable!string.init : s.effort;
+            if (next.effort.get("").length && (next.effort != s.effort || changedPair))
+            {
+                const runtime = company.runtimes.resolve(next);
+                company.runtimes.checkEffort(runtime.account.isNull ? company.accounts.fallback : runtime.account, runtime.model, next.effort, runtime.provider);
+            }
+            db.run("UPDATE staff SET model=?, account_id=?, effort=?, persona=?, name=?, name_custom=? WHERE id=?", next.model, next.account_id, next.effort,
+                patch.persona.isNull ? s.persona : patch.persona.get.length ? patch.persona : Nullable!string.init, name, patch.name.isNull ? s.name_custom : 1, s.id);
+            return staff(s.id);
+        });
+    }
+
+    /**
+     * Pause or resume an agent. While paused nothing of theirs runs: no session starts, and word for them
+     * waits. A turn in progress finishes first unless `stopNow` asks for it to be cut short. Returns what
+     * happened, in words.
+     */
+    string setPaused(StaffId by, string handle, bool paused, bool stopNow = false)
+    {
+        return db.tx({
+            const me = staff(by), who = staff(handle);
+            const at = "@" ~ who.handle;
+            if (who.kind != StaffKind.agent) fail(at ~ " is a human; only agents can be paused.");
+            if (who.status == StaffStatus.retired) fail(at ~ " has left; there is nothing to pause.");
+            auto managers = managersOf(who).map!(m => m.id).array;
+            if (me.kind != StaffKind.human && !managers.any!(m => m == me.id)) fail("Only a human or " ~ at ~ "'s manager can pause or resume them.");
+            if (who.id == me.id) fail("You cannot pause yourself. Use session_end, or ask your manager.");
+            const live = company.sessions.active(who.id);
+            const session = live.isNull ? "" : "S-" ~ live.get.id.to!string;
+            const running = !live.isNull && live.get.status == SessionStatus.running;
+            if (paused)
+            {
+                const already = who.status == StaffStatus.paused;
+                if (!already) db.run("UPDATE staff SET status='paused' WHERE id=?", who.id);
+                const stopping = stopNow && running;
+                if (stopping) db.run("UPDATE sessions SET pause_now=1 WHERE id=?", live.get.id);
+                if (already && !stopping) return at ~ " is already paused.";
+                if (!already)
+                    company.events.emit(Emit(type: "staff.paused", entity: company.refer(who.id), actor: by, notify: managers,
+                        summary: "@" ~ me.handle ~ " paused " ~ at ~ (session.length ? " (" ~ session ~ ")" : "") ~ ". Nothing of theirs runs until they are resumed; notices to them wait."));
+                return "Paused " ~ at ~ ". " ~ (stopping ? session ~ " is being stopped now and will carry on from there when resumed."
+                    : running ? session ~ " finishes the turn in progress, then waits." : "No session of theirs will start until they are resumed.");
+            }
+            if (who.status != StaffStatus.paused) return at ~ " is not paused.";
+            db.run("UPDATE staff SET status='active' WHERE id=?", who.id);
+            // A stop that was asked for and not yet carried out is dropped.
+            if (!live.isNull) db.run("UPDATE sessions SET pause_now=0 WHERE id=?", live.get.id);
+            company.events.emit(Emit(type: "staff.resumed", entity: company.refer(who.id), actor: by, notify: managers,
+                summary: "@" ~ me.handle ~ " resumed " ~ at ~ (session.length ? " (" ~ session ~ ")" : "") ~ "."));
+            return "Resumed " ~ at ~ "." ~ (live.isNull ? "" : " " ~ session ~ " carries on" ~ (live.get.status == SessionStatus.queued ? " with what was waiting for it" : "") ~ ".");
         });
     }
 
@@ -152,7 +293,28 @@ final class Org
             SELECT 'remove',w.staff_id,w.session_id,w.project_id,w.ticket_id,w.account_id,w.repo_id,w.id,w.branch,1,1,? FROM managed_worktrees w
             WHERE w.staff_id=? AND w.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM managed_worktree_ops o
               WHERE o.worktree_id=w.id AND o.op='remove' AND o.state='pending')`, now(), staffId);
+        archiveThreads(staffId);
         db.run("UPDATE seats SET until=? WHERE staff_id=? AND (until IS NULL OR until>?)", now(), staffId, now());
+    }
+
+    /**
+     * Queue the threads and sessions made for this person to be archived, each in the account store it was
+     * made in. The host does it once the revival hold is over, or at once for one that failed before.
+     */
+    void archiveThreads(StaffId staffId)
+    {
+        import std.datetime.systime : Clock;
+        import std.datetime.timezone : UTC;
+        import headcount.db : timestamp;
+
+        db.run(`INSERT INTO native_threads (runtime,thread_id,session_id,staff_id,account_id,profile,created_at)
+            SELECT 'codex', import_fork, id, staff_id, import_account_id, import_profile, ? FROM sessions
+            WHERE staff_id=? AND runtime='codex' AND import_fork IS NOT NULL AND import_account_id IS NOT NULL AND import_profile IS NOT NULL
+              AND COALESCE(import_ancestor,0)=0
+            ON CONFLICT(profile, thread_id) DO NOTHING`, now(), staffId);
+        // Each queueing is a new generation, so that a job still holding an earlier one never acts on this one.
+        db.run(`UPDATE native_threads SET archive='pending', generation=generation+1, attempts=0, next_at=CASE WHEN archive='failed' THEN ? ELSE ? END, error=NULL
+            WHERE staff_id=? AND (archive IS NULL OR archive='failed')`, now(), (Clock.currTime(UTC()) + REVIVAL_HOLD).timestamp, staffId);
     }
 
     // ── seats ──
@@ -213,14 +375,20 @@ final class Org
     Staff[] managersOf(const Staff s)
     {
         if (s.manager_id.get(StaffId.init)) return [staff(s.manager_id.get)];
+        return managersAbove(s.id, seatsOf(s.id));
+    }
+
+    /// Whoever sits in the nearest occupied role above each of these roles, other than the person themself.
+    Staff[] managersAbove(StaffId staffId, const Position[] seats)
+    {
         Staff[] managers;
-        foreach (seat; seatsOf(s.id))
+        foreach (seat; seats)
         {
-            auto pos = seat;
+            Position pos = cast(Position) seat;
             // Walk up past vacant roles; the hop limit guards against a reporting loop.
             for (int hops = 0; pos.reports_to.get(PositionId.init) && hops < 20; hops++)
             {
-                auto above = occupants(pos.reports_to.get).filter!(o => o.id != s.id).array;
+                auto above = occupants(pos.reports_to.get).filter!(o => o.id != staffId).array;
                 if (above.length)
                 {
                     foreach (o; above)

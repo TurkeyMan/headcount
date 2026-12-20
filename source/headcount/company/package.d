@@ -20,6 +20,8 @@ import headcount.company.org : Org;
 import headcount.company.projects : Projects;
 import headcount.company.requests : Requests;
 import headcount.company.reviews : Reviews;
+import headcount.company.roles : Roles;
+import headcount.company.runtimes : Runtimes;
 import headcount.company.sessions : Sessions;
 import headcount.company.spend : Spend;
 import headcount.company.tags : Tags;
@@ -44,6 +46,8 @@ final class Company
     CodeRefs codeRefs; /// where a ticket's code is said to be
     Reviews reviews; /// review rounds and their verdicts
     Accounts accounts; /// the sign-ins sessions run on
+    Roles roles; /// defining roles and what their workers run on
+    Runtimes runtimes; /// what a session would run on
     Sessions sessions;
     Spend spend; /// what the work cost
 
@@ -86,6 +90,8 @@ final class Company
         codeRefs = new CodeRefs(this);
         reviews = new Reviews(this);
         accounts = new Accounts(this);
+        roles = new Roles(this);
+        runtimes = new Runtimes(this);
         sessions = new Sessions(this);
         spend = new Spend(this);
     }
