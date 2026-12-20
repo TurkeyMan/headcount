@@ -871,7 +871,7 @@ export class Host {
       note = `[Your session was moved from ${from} to ${to}. Your full history came with it.]`; mode = 'resume';
     } else {
       // A target that never accepted its seed has no history of its own. Translate from the original segment again.
-      const hist = this.records.history(s.id, historyNid);
+      const hist = this.records.history(s.id, historyNid, { ancestors: true });
       if (!hist.length) throw new Error(nid && fromRt === 'gemini'
         ? 'this Gemini session has no recorded history to carry over; use session_handover to continue from a brief'
         : `the record holds no history for native session ${historyNid}`);
@@ -1817,7 +1817,7 @@ export class Host {
           }
         } catch (e) {
           // Codex no longer has the thread: carry on in a new one holding the recorded history
-          const lost = threadId, items = this.records.codexItems(sessionId, lost, { strip: true });
+          const lost = threadId, items = this.records.codexItems(sessionId, lost, { strip: true, ancestors: true });
           if (!/not found|no rollout|unknown thread|does not exist|no such/i.test((e as Error).message) || !items.length) throw e;
           this.opts.log(`${tag} Codex no longer has thread ${lost}; restoring it from the record (${items.length} items)`);
           thread = await start();
@@ -1829,7 +1829,7 @@ export class Host {
         thread = await start();
         const seed = h.switchState(s).seed;
         if (seed) {
-          const items = seed.mode === 'raw' ? this.records.codexItems(sessionId, seed.from_nid, { strip: true, reasoning: false }) : this.records.toCodexItems(this.records.history(sessionId, seed.from_nid));
+          const items = seed.mode === 'raw' ? this.records.codexItems(sessionId, seed.from_nid, { strip: true, reasoning: false, ancestors: true }) : this.records.toCodexItems(this.records.history(sessionId, seed.from_nid, { ancestors: true }));
           await inject(items);
           h.db.tx(() => {
             publishThread();
@@ -1920,7 +1920,7 @@ export class Host {
             catch (e) { this.opts.log(`[S-${sessionId}] could not update its record: ${(e as Error).message}`); }
           },
           seed: seed && (nid => {
-            const hist = this.records.history(sessionId, seed.from_nid);
+            const hist = this.records.history(sessionId, seed.from_nid, { ancestors: true });
             if (!hist.length) throw new Error('The record no longer holds the history for this Antigravity switch.');
             return {
               prefix: this.records.seedText(hist, { sessionId, why: 'carried over from the previous runtime session' }),

@@ -254,19 +254,138 @@ function importClaude(sessionId: number, nid: string, configDir?: string, cwd?: 
 // ─────────────────────────────── Codex ───────────────────────────────
 
 /** Where Codex keeps a thread's rollout file. */
-function codexRolloutFile(codexHome: string | undefined, nid: string): string | undefined {
+function codexRolloutFile(codexHome: string | undefined, nid: string, matches?: (file: string) => boolean): string | undefined {
   const root = codexHome || join(homedir(), '.codex');
   for (const sub of ['sessions', 'archived_sessions']) {
     const dir = join(root, sub);
     if (!existsSync(dir)) continue;
-    const hit = (readdirSync(dir, { recursive: true }) as string[]).find(f => f.endsWith(`${nid}.jsonl`));
+    const hit = (readdirSync(dir, { recursive: true }) as string[]).find(f => f.endsWith(`${nid}.jsonl`) && (!matches || matches(join(dir, f))));
     if (hit) return join(dir, hit);
   }
 }
 
 type RolloutEntry = { type: string; ordinal?: number; payload?: any };
+type RolloutPrefix = { nid: string; path: string; end: number; ordinal?: number; timestamp?: string };
 const MAX_INHERITED_CODEX_BYTES = 64 * 1024 * 1024;
 const MAX_CODEX_FORK_ANCESTORS = 64;
+const MAX_CODEX_ROLLOUT_LINE_BYTES = 64 * 1024 * 1024;
+
+function profileRolloutPath(profile: string, file: string): string {
+  const path = realpathSync(file);
+  const rel = relative(realpathSync(profile), path);
+  if (isAbsolute(rel) || !['sessions', 'archived_sessions'].some(dir => rel.startsWith(dir + sep)))
+    throw new CodexForkHistoryError('Codex fork source is outside the account rollouts.');
+  return path;
+}
+
+function parseRolloutEntry(parts: Buffer[], length: number): RolloutEntry | undefined {
+  const line = (parts.length === 1 ? parts[0] : Buffer.concat(parts, length)).toString('utf8').trim();
+  if (!line) return;
+  let entry: RolloutEntry;
+  try { entry = JSON.parse(line); }
+  catch { throw new CodexForkHistoryError('Codex fork history contains an invalid rollout entry.'); }
+  if (!entry || typeof entry.type !== 'string') throw new CodexForkHistoryError('Codex fork history contains an invalid rollout entry.');
+  return entry;
+}
+
+/** Read lines up to the saved byte boundary, buffering at most one line and a fixed-size chunk. */
+function* rolloutPrefix(path: string, end: number, allowFinalLine = false): Generator<RolloutEntry> {
+  const fd = openSync(path, 'r');
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || end > info.size) throw new CodexForkHistoryError('Codex fork history is truncated.');
+    let pending: Buffer[] = [], length = 0;
+    for (let offset = 0; offset < end;) {
+      const chunk = Buffer.allocUnsafe(Math.min(256 * 1024, end - offset));
+      const count = readSync(fd, chunk, 0, chunk.length, offset);
+      if (!count) throw new CodexForkHistoryError('Codex fork history is truncated.');
+      offset += count;
+      for (let start = 0; start < count;) {
+        const newline = chunk.indexOf(10, start);
+        const complete = newline >= 0 && newline < count;
+        const part = chunk.subarray(start, complete ? newline : count);
+        length += part.length;
+        if (length > MAX_CODEX_ROLLOUT_LINE_BYTES) throw new CodexForkHistoryError('A Codex rollout entry exceeds the import limit.');
+        pending.push(part);
+        start = complete ? newline + 1 : count;
+        if (!complete) continue;
+        const entry = parseRolloutEntry(pending, length);
+        pending = [];
+        length = 0;
+        if (entry) yield entry;
+      }
+    }
+    if (length) {
+      if (!allowFinalLine) throw new CodexForkHistoryError('Codex fork history ends inside a rollout entry.');
+      const entry = parseRolloutEntry(pending, length);
+      if (entry) yield entry;
+    }
+  } finally { closeSync(fd); }
+}
+
+function rolloutHeader(path: string, end: number, allowFinalLine = false): RolloutEntry | undefined {
+  for (const entry of rolloutPrefix(path, end, allowFinalLine)) return entry;
+}
+
+/** Resolve each Codex-supplied prefix from metadata only. The newest source prefix belongs to the active record if it matches the selected thread. */
+function codexForkImport(home: string | undefined, nid: string, file: string | undefined, source: string) {
+  const profile = home || join(homedir(), '.codex');
+  const leaf = file ?? codexRolloutFile(profile, nid);
+  if (!leaf || !existsSync(leaf)) return;
+  const end = statSync(leaf).size;
+  let header = rolloutHeader(leaf, end, true);
+  if (header?.type !== 'session_meta' || header.payload?.history_base == null) return;
+  if (header.payload.id !== nid) throw new CodexForkHistoryError('Codex fork rollout does not match the new thread.');
+  const fork: RolloutPrefix = { nid, path: profileRolloutPath(profile, leaf), end };
+  const prefixes: RolloutPrefix[] = [], seen = new Set([nid]);
+  while (header.payload?.history_base != null) {
+    const { thread_id: parent, end_ordinal_exclusive: ordinal, end_byte_offset: cutoff } = header.payload.history_base;
+    if (header.payload.history_mode !== 'paginated' || typeof parent !== 'string' || !/^[A-Za-z0-9_-]{1,180}$/.test(parent) ||
+        seen.has(parent) || !Number.isSafeInteger(ordinal) || ordinal <= 0 || !Number.isSafeInteger(cutoff) || cutoff <= 0)
+      throw new CodexForkHistoryError('Invalid Codex fork history boundary.');
+    seen.add(parent);
+    const path = codexRolloutFile(profile, parent, candidate => {
+      const resolved = profileRolloutPath(profile, candidate);
+      const first = rolloutHeader(resolved, statSync(resolved).size);
+      return first?.type === 'session_meta' && first.payload?.id === parent;
+    });
+    if (!path) throw new CodexForkHistoryError('Codex fork source rollout is unavailable.');
+    const resolved = profileRolloutPath(profile, path);
+    header = rolloutHeader(resolved, cutoff);
+    if (header?.type !== 'session_meta' || header.payload?.id !== parent)
+      throw new CodexForkHistoryError('Codex fork source does not match its history boundary.');
+    const timestamp = header.payload.timestamp;
+    prefixes.push({ nid: parent, path: resolved, end: cutoff, ordinal,
+      timestamp: typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp)) ? new Date(timestamp).toISOString() : undefined });
+  }
+  const selected = prefixes[0]?.nid === source ? prefixes.shift() : undefined;
+  return { fork, selected, ancestors: prefixes.reverse() };
+}
+
+/** Write one record in bounded batches. Inherited rows do not count towards the cursor in the native fork file. */
+function writeCodexImport(sessionId: number, nid: string, prefix: RolloutPrefix, visible: boolean, inherited = false) {
+  const st = state(sessionId), at = new Date().toISOString();
+  let lines = 0, last: RolloutEntry | undefined, output = '';
+  const fd = openSync(recordPath(sessionId), 'a');
+  try {
+    for (const e of rolloutPrefix(prefix.path, prefix.end)) {
+      if (!lines && (e.type !== 'session_meta' || e.payload?.id !== prefix.nid))
+        throw new CodexForkHistoryError('Codex fork source does not match its history boundary.');
+      last = e;
+      output += JSON.stringify({ seq: ++st.seq, at, src: 'codex', nid, ...(inherited ? { inherited: true } : {}), e }) + '\n';
+      if (output.length >= 256 * 1024) { writeFileSync(fd, output); output = ''; }
+      lines++;
+      if (e.type === 'response_item' && visibleCodexItem(e.payload)) visible = true;
+      if (e.type === 'compacted' && Array.isArray(e.payload?.replacement_history))
+        visible = e.payload.replacement_history.some(visibleCodexItem);
+    }
+    if (!lines || (prefix.ordinal !== undefined && last?.ordinal !== prefix.ordinal - 1))
+      throw new CodexForkHistoryError('Codex fork source does not match its history boundary.');
+    if (output) writeFileSync(fd, output);
+  } finally { closeSync(fd); }
+  if (!inherited) st.codex.set(nid, (st.codex.get(nid) ?? 0) + lines);
+  return visible;
+}
 
 /** A paginated fork stores its starting history as references to fixed prefixes of other rollouts. */
 function inheritedCodexEntries(home: string | undefined, nid: string, first: RolloutEntry | undefined): RolloutEntry[] {
@@ -286,10 +405,7 @@ function inheritedCodexEntries(home: string | undefined, nid: string, first: Rol
     seen.add(parent);
     const file = codexRolloutFile(profile, parent);
     if (!file) throw new CodexForkHistoryError('Codex fork source rollout is unavailable.');
-    const path = realpathSync(file);
-    const rel = relative(realpathSync(profile), path);
-    const withinRollouts = !isAbsolute(rel) && ['sessions', 'archived_sessions'].some(dir => rel.startsWith(dir + sep));
-    if (!withinRollouts) throw new CodexForkHistoryError('Codex fork source is outside the account rollouts.');
+    const path = profileRolloutPath(profile, file);
     const fd = openSync(path, 'r');
     let prefix: Buffer;
     try {
@@ -330,13 +446,21 @@ function captureCodex(sessionId: number, nid: string, file: string | undefined, 
  * The Responses API items a Codex thread's model saw, from the record, ready for `thread/inject_items`. A compaction replaces the
  * history before it. `reasoning: false` leaves out encrypted reasoning, which only the account that produced it can read back.
  */
-function codexItems(sessionId: number, nid: string, opts: { reasoning?: boolean; strip?: boolean } = {}): unknown[] {
+function codexItems(sessionId: number, nid: string, opts: { reasoning?: boolean; strip?: boolean; ancestors?: boolean } = {}): unknown[] {
   let items: any[] = [];
-  for (const l of readRecord(sessionId)) {
-    if (l.src !== 'codex' || l.nid !== nid) continue;
-    if (l.e.type === 'compacted' && Array.isArray(l.e.payload?.replacement_history)) items = [...l.e.payload.replacement_history];
-    else if (l.e.type === 'response_item') items.push(l.e.payload);
+  const add = (lines: RecordLine[], native: string) => {
+    for (const l of lines) {
+      if (l.src !== 'codex' || l.nid !== native) continue;
+      if (l.e.type === 'compacted' && Array.isArray(l.e.payload?.replacement_history)) items = [...l.e.payload.replacement_history];
+      else if (l.e.type === 'response_item') items.push(l.e.payload);
+    }
+  };
+  const current = readRecord(sessionId);
+  if (opts.ancestors) {
+    const marker = current.find(l => l.src === 'harness' && l.e.type === 'codex_import_ancestors' && l.e.nid === nid);
+    for (const earlier of marker?.e.sessions ?? []) add(readRecord(earlier.id), earlier.nid);
   }
+  add(current, nid);
   if (opts.reasoning === false) items = items.filter(i => i?.type !== 'reasoning');
   // a new thread writes its own instructions and environment: leave out the old thread's copies
   if (opts.strip) items = items.filter(i => !(i?.type === 'message' && (i.role === 'developer' || i.role === 'system'
@@ -382,6 +506,17 @@ const asText = (c: unknown): string => typeof c === 'string' ? c
     : b?.type === 'image' || b?.type === 'input_image' ? '[image]' : '').filter(Boolean).join('\n')
   : c == null ? '' : JSON.stringify(c);
 
+function codexMessageText(item: any): string | null {
+  if (item.role !== 'user' && item.role !== 'assistant') return null;
+  const text = asText(item.content);
+  return !text.trim() || (item.role === 'user' && /^\s*(<environment_context>|<user_instructions>|# AGENTS\.md|<permissions instructions>)/.test(text)) ? null : text;
+}
+
+function visibleCodexItem(item: any): boolean {
+  if (item?.type === 'message') return codexMessageText(item) !== null;
+  return ['function_call', 'custom_tool_call', 'local_shell_call', 'function_call_output', 'custom_tool_call_output', 'web_search_call'].includes(item?.type);
+}
+
 /** The segments of a record, in order: each native session it ran as. */
 function segments(sessionId: number): { src: 'claude' | 'codex' | 'gemini'; nid: string; lines: number }[] {
   const out: { src: 'claude' | 'codex' | 'gemini'; nid: string; lines: number }[] = [];
@@ -399,7 +534,7 @@ function segments(sessionId: number): { src: 'claude' | 'codex' | 'gemini'; nid:
  * The visible history of one segment. Claude: from its last compaction on. Codex: the model's own items. Gemini: the entries as
  * recorded, including history seeded from an earlier session unless `seeded: false`.
  */
-function history(sessionId: number, nid: string, opts: { seeded?: boolean } = {}): Turnlet[] {
+function history(sessionId: number, nid: string, opts: { seeded?: boolean; ancestors?: boolean } = {}): Turnlet[] {
   const lines = readRecord(sessionId).filter(l => l.nid === nid && !l.sub && l.src !== 'harness');
   if (!lines.length) return [];
   const out: Turnlet[] = [], names = new Map<string, string>();
@@ -431,12 +566,10 @@ function history(sessionId: number, nid: string, opts: { seeded?: boolean } = {}
       }
     }
   } else {
-    for (const i of codexItems(sessionId, nid) as any[]) {
+    for (const i of codexItems(sessionId, nid, { ancestors: opts.ancestors }) as any[]) {
       if (i?.type === 'message') {
-        if (i.role !== 'user' && i.role !== 'assistant') continue;   // developer/system: the runtime's own instructions
-        const text = asText(i.content);
-        if (!text.trim() || (i.role === 'user' && /^\s*(<environment_context>|<user_instructions>|# AGENTS\.md|<permissions instructions>)/.test(text))) continue;
-        out.push({ role: i.role, kind: 'text', text });
+        const text = codexMessageText(i);
+        if (text !== null) out.push({ role: i.role, kind: 'text', text });
       } else if (i?.type === 'function_call' || i?.type === 'custom_tool_call' || i?.type === 'local_shell_call') {
         const name = i.namespace ? `${i.namespace}.${i.name}` : i.name ?? 'shell';
         names.set(i.call_id, name);
@@ -546,7 +679,7 @@ function recordSize(sessionId: number): number {
   return [recordPath(sessionId), compressedPath(sessionId)].reduce((n, p) => n + (existsSync(p) ? statSync(p).size : 0), 0);
 }
 
-return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, beginImport, finishImport, recoverImports, discardInterruptedImport, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, captureCodex, codexItems, appendGemini, hasSegment, captureSession, segments, history, fullHistory, recordView, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
+return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, beginImport, finishImport, recoverImports, discardInterruptedImport, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, codexForkImport, writeCodexImport, captureCodex, codexItems, appendGemini, hasSegment, captureSession, segments, history, fullHistory, recordView, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
 }
 
 // Legacy single-home API uses the same explicit default context.

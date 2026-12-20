@@ -674,6 +674,7 @@ export class DB {
         this.ensureColumn('sessions', 'import_provider', 'TEXT');
         this.ensureColumn('sessions', 'import_profile', 'TEXT');
         this.ensureColumn('sessions', 'import_pending', 'INTEGER NOT NULL DEFAULT 0');
+        this.ensureColumn('sessions', 'import_ancestor', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('sessions', 'launch_cwd', 'TEXT');
         if (path === this.context.dbPath)
           recordsFor(this.context).recoverImports(id => !!this.get('SELECT 1 FROM sessions WHERE id=?', id));
