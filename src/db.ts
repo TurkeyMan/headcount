@@ -709,6 +709,8 @@ export class DB {
           CREATE UNIQUE INDEX IF NOT EXISTS session_import_reservation ON sessions(import_provider,import_source)
           WHERE import_source IS NOT NULL AND (import_pending=0 OR status<>'done');`);
         this.ensureColumn('sessions', 'home_removed_at', 'TEXT');
+        // The native profile fingerprint the session's last turn ran its native session in: a revival reopens it only there.
+        this.ensureColumn('sessions', 'native_profile', 'TEXT');
         // Clear legacy retention even on databases that already track home removal.
         this.run("UPDATE sessions SET keep_home=0 WHERE keep_home<>0 AND status IN ('done','failed')");
         this.ensureColumn('sessions', 'workdirs_told', 'TEXT');

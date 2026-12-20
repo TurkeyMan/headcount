@@ -10,6 +10,25 @@ import { isInside, removeTreeWithin } from './worker-delete.ts';
 export const HOME_GRACE_MS = 5 * 60_000;
 /** How often the host looks for ended homes on disk. */
 export const HOME_SWEEP_MS = 5 * 60_000;
+/**
+ * A retired worker's last session keeps its home and native session this long after it ends: past the provider's prompt-cache
+ * lifetime, so a revival meanwhile continues the same session warm. Its Codex threads are archived after the same wait.
+ */
+export const REVIVAL_HOLD_MS = 60 * 60_000;
+
+/**
+ * Whether a revival may still continue this ended session: the newest session of a plainly retired agent (not administratively
+ * retired or deleted), ended normally with a native session and a home still on record, within REVIVAL_HOLD_MS of its end.
+ */
+export function heldForRevival(h: Harness, s: Session, at = Date.now()): boolean {
+  if (s.status !== 'done' || !s.sdk_session_id || !s.home_dir || s.home_removed_at || s.import_ancestor || s.import_pending) return false;
+  const ended = Date.parse(s.ended_at ?? '');
+  if (!Number.isFinite(ended) || at - ended >= REVIVAL_HOLD_MS) return false;
+  const staff = h.db.get<{ kind: string; status: string; admin_retired_at: string | null; deleted_at: string | null }>(
+    'SELECT kind, status, admin_retired_at, deleted_at FROM staff WHERE id=?', s.staff_id);
+  if (!staff || staff.kind !== 'agent' || staff.status !== 'retired' || staff.admin_retired_at || staff.deleted_at) return false;
+  return !h.db.get('SELECT 1 FROM sessions WHERE staff_id=? AND id>?', s.staff_id, s.id);
+}
 
 const LIVE = new Set(['queued', 'running', 'idle']);
 const key = (p: string) => { const r = resolve(p); return process.platform === 'win32' ? r.toLowerCase() : r; };
@@ -204,7 +223,7 @@ export const HOME_SWEEP_BUDGET_MS = 2_000;
  * Remove every ended home in the company's homes folders: homes of finished or failed sessions, homes whose session is gone, and
  * homes left behind by a removal that failed before a restart. Prunes still pending from earlier removals are retried first.
  * Only `S-<id>-*` entries directly in a homes folder are considered, and each is checked against the database just before
- * removal. Recently ended homes wait HOME_GRACE_MS.
+ * removal. Recently ended homes wait HOME_GRACE_MS, and a retired worker's last session waits REVIVAL_HOLD_MS.
  */
 export function sweepHomes(h: Harness, at = Date.now(), graceMs = HOME_GRACE_MS, budgetMs = Infinity, opts: TeardownOptions = {}): SweepResult {
   const result: SweepResult = { removed: [], kept: [], failed: [], pruneFailed: retryPrunes(h) }, started = Date.now();
@@ -216,7 +235,7 @@ export function sweepHomes(h: Harness, at = Date.now(), graceMs = HOME_GRACE_MS,
       const home = join(root, name), users = homeUsers(h, home);
       if (users.some(s => LIVE.has(s.status))) continue;
       const ended = Math.max(0, ...users.map(s => Date.parse(s.ended_at ?? s.updated_at) || 0), users.length ? 0 : lstat(home)?.mtimeMs ?? 0);
-      if (at - ended < graceMs) continue;
+      if (at - ended < graceMs || users.some(s => heldForRevival(h, s, at))) continue;
       if (Date.now() - started > budgetMs) { result.more = true; return result; }
       try {
         const done = tearDownHome(h, home, opts);

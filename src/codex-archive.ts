@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { accountProcessEnv, CodexServer } from './accounts.ts';
 import type { Account, Harness } from './harness.ts';
 import { workerEnv } from './home-bootstrap.ts';
+import { REVIVAL_HOLD_MS } from './home-cleanup.ts';
 import { nativeProfileDir, nativeSessionProfile } from './native-session-profile.ts';
 import { now } from './db.ts';
 
@@ -21,10 +22,10 @@ export type CodexThreadRow = {
 };
 
 /**
- * How long a retired worker's threads wait before they are archived: past the provider's prompt-cache lifetime, so a worker
- * brought back soon after retiring to talk about its job is not cut off from a warm session. Reviving it cancels the wait.
+ * How long a retired worker's threads wait before they are archived: the same hold that keeps its last session's home, so a
+ * revival meanwhile continues that session. Reviving it cancels the wait.
  */
-export const ARCHIVE_DELAY_MS = 3_600_000;
+export const ARCHIVE_DELAY_MS = REVIVAL_HOLD_MS;
 /** Attempts before a pending archive is reported as failed. Retiring the worker again queues it once more. */
 export const ARCHIVE_ATTEMPTS = 5;
 const BACKOFF_MS = 60_000, BACKOFF_MAX_MS = 6 * 3_600_000;
@@ -52,9 +53,9 @@ export function queueCodexArchive(h: Harness, staffId: number, delayMs = ARCHIVE
     WHERE staff_id=? AND (archive IS NULL OR archive='failed')`, now(), new Date(Date.now() + delayMs).toISOString(), staffId);
 }
 
-/** A revived worker keeps its threads until it retires again. */
-export function cancelCodexArchive(h: Harness, staffId: number) {
-  h.db.run(`UPDATE codex_threads SET archive=NULL, generation=generation+1, next_at=NULL, error=NULL WHERE staff_id=? AND archive='pending'`, staffId);
+/** A session a revival continues keeps its threads until the worker retires again; other sessions' due archives go ahead. */
+export function cancelCodexArchive(h: Harness, sessionId: number) {
+  h.db.run(`UPDATE codex_threads SET archive=NULL, generation=generation+1, next_at=NULL, error=NULL WHERE session_id=? AND archive='pending'`, sessionId);
 }
 
 /** The thread id a rollout's opening session_meta line names, read from at most its first 64 KiB. */
@@ -102,13 +103,14 @@ export class CodexArchiver {
 
   /**
    * Checked before starting and again just before the request, from the database rather than what this job read earlier, so a
-   * job that went stale while Codex started cannot archive. It is still this generation, due, its worker still retired, no live
-   * session uses the thread, and its account still exists and points to the profile the thread was created in.
+   * job that went stale while Codex started cannot archive. It is still this generation and due, the session that created it
+   * has not been continued, no live session uses the thread, and its account still exists and points to the profile the thread
+   * was created in. A worker revived into a fresh session does not stop its old sessions' archives.
    */
   private due(row: CodexThreadRow): { go: Account } | { stop: 'gone' } | { retry: string } | { fail: string } {
     const h = this.h;
     if (!h.db.get(`SELECT 1 FROM codex_threads WHERE ${this.mine} AND next_at<=?`, row.id, row.generation, now())) return { stop: 'gone' };
-    if (!h.db.get(`SELECT 1 FROM staff WHERE id=? AND status='retired'`, row.staff_id)) {
+    if (h.db.get(`SELECT 1 FROM sessions WHERE id=? AND status IN ('queued','running','idle')`, row.session_id)) {
       h.db.run(`UPDATE codex_threads SET archive=NULL, generation=generation+1, next_at=NULL, error=NULL WHERE ${this.mine}`, row.id, row.generation);
       return { stop: 'gone' };
     }

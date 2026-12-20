@@ -237,12 +237,35 @@ await test('a thread made live again is kept, even by a job that was already que
   assert.equal(calls.length, 0);
   assert.equal(rows(w.id)[0].archive, 'pending');
   assert.match(rows(w.id)[0].error!, /live session/);
-  // A revived worker keeps its threads until it retires again.
+  // A session reopened meanwhile keeps its threads until the worker retires again.
   h.db.run("UPDATE sessions SET status='done', sdk_session_id=NULL WHERE id=?", live);
-  h.db.run("UPDATE staff SET status='active' WHERE id=?", w.id);
+  h.db.run("UPDATE sessions SET status='idle' WHERE id=?", sid);
   dueNow(); await drain(archiver);
   assert.equal(calls.length, 0);
   assert.equal(rows(w.id)[0].archive, null);
+  h.db.run("UPDATE sessions SET status='done' WHERE id=?", sid);
+});
+
+await test('a worker revived into a fresh session after the hold still has its old threads archived', async () => {
+  const calls: Call[] = [];
+  const archiver = new CodexArchiver(h, { log: () => {}, server: fakeCodex(calls) });
+  const host = new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex([]) } });
+  const w = worker(), sid = queueTurn(w.id);
+  await host.runTurn(sid);
+  h.closeSession(sid);
+  const [old] = rows(w.id);
+  // The hold has passed but the archiver has not run yet (a backlog or downtime) when a DM revives the worker.
+  const late = new Date(Date.now() - ARCHIVE_DELAY_MS - 60_000).toISOString();
+  h.db.run('UPDATE sessions SET ended_at=? WHERE id=?', late, sid);
+  h.db.run('UPDATE codex_threads SET next_at=? WHERE id=?', late, old.id);
+  h.openConversation({ by: h.staff('lead').id, members: [w.handle], message: 'One more thing.' });
+  const fresh = h.activeSession(w.id)!;
+  assert.notEqual(fresh.id, sid, 'too late to continue: a fresh session');
+  h.db.run('UPDATE sessions SET home_dir=?, token=? WHERE id=?', join(fixture, `session-${fresh.id}`), `t-${fresh.id}`, fresh.id);
+  await host.runTurn(fresh.id);
+  for (let work = archiver.tick(); work; work = archiver.tick()) await work;
+  assert.deepEqual(calls.filter(c => c.method === 'thread/archive').map(c => c.params.threadId), [old.thread_id]);
+  assert.deepEqual(rows(w.id).map(r => [r.thread_id, r.archive]), [[old.thread_id, 'archived'], [h.session(fresh.id).sdk_session_id, null]]);
 });
 
 /** An archive job whose app-server start is held until release(), so state can change while it starts. */

@@ -3,7 +3,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { HOME_SWEEP_BUDGET_MS, HOME_SWEEP_MS, sweepHomes, tearDownHome, type Teardown, type TeardownOptions } from './home-cleanup.ts';
+import { heldForRevival, HOME_SWEEP_BUDGET_MS, HOME_SWEEP_MS, sweepHomes, tearDownHome, type Teardown, type TeardownOptions } from './home-cleanup.ts';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { ForgeScheduler } from './forge-host.ts';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -840,6 +840,29 @@ export class Host {
   }
 
   /**
+   * The session's account now points to another native profile than its native session lives in. Codex threads and Antigravity
+   * sessions belong to their profile, so the old id is dropped and the next turn starts a new one seeded from the record, as an
+   * account switch does. Claude sessions resume from the record itself, so their id carries over, as it does across accounts.
+   */
+  private rebindProfile(s: Session, account: Account): string | undefined {
+    const h = this.h, nid = s.sdk_session_id!, runtime = s.runtime ?? 'claude';
+    if (runtime === 'claude') return;
+    if (runtime === 'gemini') {
+      const hist = this.records.history(s.id, nid, { ancestors: true });
+      h.db.tx(() => {
+        h.db.run('UPDATE sessions SET sdk_session_id=NULL, usage_mark=NULL WHERE id=?', s.id);
+        h.setSwitchState(s.id, { ...h.switchState(s), ...(hist.length ? { seed: { from_nid: nid, mode: 'translated' as const } } : {}) });
+      });
+    } else h.db.tx(() => {
+      h.db.run('UPDATE sessions SET sdk_session_id=NULL WHERE id=?', s.id);
+      h.setSwitchState(s.id, { ...h.switchState(s), seed: { from_nid: nid, mode: 'raw' } });
+    });
+    this.records.recordMark(s.id, { type: 'switch', mode: 'profile', from: { runtime, model: s.model, account: account.name, nid }, to: { runtime, model: s.model, account: account.name } });
+    this.transcript(s.id, `PROFILE CHANGED: ${account.name} now points to another native profile; continuing in a new ${runtime} session with the recorded history`);
+    return `[Account ${account.name} now signs in from a different profile than your session ran in, so your session continues in a new native session there. Your history came with it; check the state of anything you were in the middle of before carrying on.]`;
+  }
+
+  /**
    * Apply a pending model/account change before a turn. Same runtime: the session resumes on the new model with its history as
    * it is (Claude resumes from the record, so another account works too; Codex on another account gets a new thread seeded with
    * the recorded items, minus reasoning that only the old account can read). Across runtimes or Antigravity sign-ins, visible
@@ -876,7 +899,9 @@ export class Host {
       note = `[Your session now runs on ${to}.]`; mode = 'retarget';
     } else if (nid && toRt === fromRt && (toRt !== 'gemini' || h.keepsAgySession(s, target))) {
       if (toRt === 'codex' && acct?.id !== s.account_id) set({ model, account_id: acct?.id ?? null, sdk_session_id: null }, { seed: { from_nid: nid, mode: 'raw' } });
-      else set({ model, account_id: acct?.id ?? null });
+      // Carried to another account (Claude from the record, Antigravity on the same sign-in), the native session now belongs to
+      // that account's profile. On the same account it keeps the profile it ran in, so the dispatch check still sees a move.
+      else set({ model, account_id: acct?.id ?? null, ...(acct && s.native_profile && acct.id !== s.account_id ? { native_profile: nativeSessionProfile(acct) } : {}) });
       note = `[Your session was moved from ${from} to ${to}. Your full history came with it.]`; mode = 'resume';
     } else {
       // A target that never accepted its seed has no history of its own. Translate from the original segment again.
@@ -1241,6 +1266,12 @@ export class Host {
     }
     s = h.session(sessionId);
     const account = s.account_id ? h.account(s.account_id) : null;
+    // A native session is resumed only in the profile its last turn ran in: one queued meanwhile (a revival, a wake) whose account
+    // now points elsewhere continues in a new native session there, carrying its history.
+    if (account && s.native_profile && s.sdk_session_id && !s.import_pending && nativeSessionProfile(account) !== s.native_profile) {
+      const note = this.rebindProfile(s, account);
+      if (note) { prompt = `${note}\n\n${prompt}`; s = h.session(sessionId); }
+    }
     const hasUnreadBroadcast = h.db.get(
       'SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND n.read_at IS NULL AND e.type=? LIMIT 1',
       me.id, BROADCAST_TYPE);
@@ -1287,6 +1318,8 @@ export class Host {
         this.opts.log(`${tag} effort "${unsupported}" unavailable for ${s.model ?? 'the active model'}; using runtime default`);
       } else if (!unsupported) this.reportedEffortFallback.delete(s.id);
       const turn: Turn = { s, me, prompt: providerPrompt, home, cwd: h.importedSessionCwd(s) ?? home, account, tag, network, sandbox, effort: value ?? undefined, workspace };
+      // Where this turn's native session lives, so a revival reopens the session only while its account still points there.
+      if (account) h.db.run('UPDATE sessions SET native_profile=? WHERE id=?', nativeSessionProfile(account), sessionId);
       // Publish the effort sent to the runtime with the active prompt. Later configuration edits apply to the next turn.
       if (coordinated || !aborted) {
         h.db.run('UPDATE sessions SET active_prompt=? WHERE id=?', JSON.stringify({
@@ -2017,7 +2050,8 @@ export class Host {
       const current = this.h.session(s.id);
       if (current.status !== s.status || (s.status === 'idle' && current.updated_at !== s.updated_at)) return;
       this.h.closeSession(current.id, summary);
-      return current.home_dir;
+      // A retired worker's last session is held so a revival can continue it; the home sweep removes it after the hold.
+      return heldForRevival(this.h, this.h.session(current.id)) ? null : current.home_dir;
     });
     if (home) this.removeHome(home);
   }
