@@ -48,6 +48,13 @@ type CodexThreadPage = {
 type ExternalSession = { id: string; profile: string; title: string; cwd: string; model: string | null; effort: string | null;
   updated: number | null; launch: 'original' | 'home' | 'unavailable'; liveCheckout: boolean };
 export type NativeSessionList = (h: Harness, account: Account) => Promise<NativeRow[]>;
+/** The picker's cached answer: the last native listing filtered for this request, and whether a refresh is running. */
+export type CachedSessionList = { sessions: ExternalSession[]; refreshing: boolean; refresh_error?: string };
+/** One native profile's last listing. Rows stay unfiltered; eligibility is applied to every answer. */
+type Snapshot = { profile: string; rows: NativeRow[] | null; refreshing: Promise<void> | null; error: string | null };
+
+const listFailure = (error: unknown) => error instanceof HarnessError ? error
+  : new HarnessError('Could not list sessions from the selected account. Check the runtime installation and sign-in.');
 
 const allNativeSessions: NativeSessionList = async (h, account) => {
   const env = envFor(h, account);
@@ -112,6 +119,8 @@ export class SessionImports {
   private readonly temp: string;
 
   private readonly importing = new Set<string>();
+  /** Codex listings by company and account. A changed native profile replaces the entry instead of reusing it. */
+  private readonly snapshots = new Map<string, Snapshot>();
 
   private requireHuman(h: Harness, by: number) {
     if (!h.canManageAdditionalWorkdirs(by)) throw new HarnessError('Only a human manager can import external sessions.');
@@ -201,20 +210,28 @@ export class SessionImports {
     return { folder, ...applyMemories(h, h.staff(by), scope, read, keys) };
   }
 
-  private async select(h: Harness, by: number, name: string, source?: string) {
+  /** The account a human manager chose, with the native profile it resolves to now. */
+  private chosen(h: Harness, by: number, name: string) {
     this.requireHuman(h, by);
     if (!this.accounts(h, by).some(a => a.name === name)) throw new HarnessError('Choose a runnable account with a session profile.');
-    const account = h.account(name), companies = new Set([h, ...this.peers]);
-    const profile = nativeSessionProfile(account);
-    const owned = new Set<string>();
-    const homes = [...companies].map(company => canonicalIfAvailable(company.context.homesDir) ?? company.context.homesDir);
+    const account = h.account(name);
+    return { account, profile: nativeSessionProfile(account) };
+  }
+
+  private async select(h: Harness, by: number, name: string, source?: string) {
+    const { account, profile } = this.chosen(h, by, name);
     let native: NativeRow[];
     try { native = await this.listNative(h, account); }
-    catch (error) {
-      if (error instanceof HarnessError) throw error;
-      throw new HarnessError('Could not list sessions from the selected account. Check the runtime installation and sign-in.');
-    }
+    catch (error) { throw listFailure(error); }
     if (nativeSessionProfile(h.account(name)) !== profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
+    return { account, rows: this.eligible(h, account, profile, native, source) };
+  }
+
+  /** Native rows this company may import now: not owned by any mounted company, outside worker homes, and launchable. */
+  private eligible(h: Harness, account: Account, profile: string, native: readonly NativeRow[], source?: string) {
+    const companies = new Set([h, ...this.peers]);
+    const owned = new Set<string>();
+    const homes = [...companies].map(company => canonicalIfAvailable(company.context.homesDir) ?? company.context.homesDir);
     for (const company of companies) {
       const ids = company.db.all<{ id: string }>(`SELECT sdk_session_id AS id FROM sessions WHERE (runtime=? OR runtime IS NULL) AND sdk_session_id IS NOT NULL
         UNION SELECT import_source FROM sessions WHERE import_provider=? AND import_source IS NOT NULL
@@ -225,31 +242,73 @@ export class SessionImports {
     const rows: ExternalSession[] = [];
     const checkout = canonicalIfAvailable(this.checkout) ?? this.checkout;
     const temp = canonicalIfAvailable(this.temp) ?? this.temp;
+    // Many sessions share a folder. Check each folder once per answer, so cached polls stay cheap.
+    const folders = new Map<string, Pick<ExternalSession, 'cwd' | 'launch' | 'liveCheckout'> | null>();
+    const folder = (raw: string) => {
+      const actual = canonicalIfAvailable(raw);
+      if (homes.some(home => containsPath(home, raw) || actual && containsPath(home, actual))) return null;
+      if (account.provider === 'claude') {
+        if (!actual || containsPath(this.temp, raw) || containsPath(temp, actual)) return null;
+        try { if (!statSync(actual).isDirectory()) return null; }
+        catch { return null; }
+      }
+      let cwd = raw, launch: ExternalSession['launch'] = 'original';
+      try { cwd = h.importWorkdir(cwd); } catch { launch = account.provider === 'codex' ? 'home' : 'unavailable'; }
+      return { cwd, launch, liveCheckout: containsPath(checkout, actual ?? cwd) || containsPath(actual ?? cwd, checkout) };
+    };
     for (const row of native) {
       const id = nativeId.safeParse(row.id);
       if (!id.success || (source && id.data !== source) || owned.has(id.data) ||
           typeof row.cwd !== 'string' || !isAbsolute(row.cwd) || row.cwd.length > 1024) continue;
-      const actual = canonicalIfAvailable(row.cwd);
-      if (homes.some(home => containsPath(home, row.cwd as string) || actual && containsPath(home, actual))) continue;
-      if (account.provider === 'claude') {
-        if (!actual || containsPath(this.temp, row.cwd) || containsPath(temp, actual)) continue;
-        try { if (!statSync(actual).isDirectory()) continue; }
-        catch { continue; }
-      }
+      if (!folders.has(row.cwd)) folders.set(row.cwd, folder(row.cwd));
+      const place = folders.get(row.cwd);
+      if (!place) continue;
       const model = boundedString(row.model, 160) || null;
       if (account.provider === 'gemini' && model && agyModelBucket(model) !== agyBucket(account)) continue;
       const effort = boundedString(row.effort, 20) || null;
-      let cwd = row.cwd, launch: ExternalSession['launch'] = 'original';
-      try { cwd = h.importWorkdir(cwd); } catch { launch = account.provider === 'codex' ? 'home' : 'unavailable'; }
-      rows.push({ id: id.data, profile, title: boundedString(row.title, 180) || basename(cwd), cwd, model, effort,
-        updated: typeof row.updated === 'number' && row.updated > 0 && row.updated <= 8.64e15 ? row.updated : null, launch,
-        liveCheckout: containsPath(checkout, actual ?? cwd) || containsPath(actual ?? cwd, checkout) });
+      rows.push({ id: id.data, profile, title: boundedString(row.title, 180) || basename(place.cwd), ...place, model, effort,
+        updated: typeof row.updated === 'number' && row.updated > 0 && row.updated <= 8.64e15 ? row.updated : null });
     }
-    return { account, rows };
+    return rows;
   }
 
   async list(h: Harness, by: number, name: string, query = '', groupTitles = false) {
-    const { rows } = await this.select(h, by, name);
+    return this.pick((await this.select(h, by, name)).rows, query, groupTitles);
+  }
+
+  /**
+   * The picker's fast path. Codex answers at once from the profile's last listing, filtered for this caller now. `refresh`
+   * starts a background listing unless one is already running; a cold profile starts one by itself. Searches and polls share
+   * the profile's listing and its running refresh. Other runtimes list directly and never report a refresh.
+   */
+  async cachedList(h: Harness, by: number, name: string, query = '', groupTitles = false, refresh = false): Promise<CachedSessionList> {
+    const { account, profile } = this.chosen(h, by, name);
+    if (account.provider !== 'codex') return { sessions: await this.list(h, by, name, query, groupTitles), refreshing: false };
+    const key = `${h.context.id}/${account.id}`;
+    let snapshot = this.snapshots.get(key);
+    if (snapshot?.profile !== profile) this.snapshots.set(key, snapshot = { profile, rows: null, refreshing: null, error: null });
+    if (!snapshot.refreshing && (refresh || (!snapshot.rows && !snapshot.error))) this.refresh(h, name, account, snapshot);
+    const sessions = this.pick(this.eligible(h, account, profile, snapshot.rows ?? []), query, groupTitles);
+    return { sessions, refreshing: !!snapshot.refreshing, ...(snapshot.error ? { refresh_error: snapshot.error } : {}) };
+  }
+
+  private refresh(h: Harness, name: string, account: Account, snapshot: Snapshot) {
+    snapshot.error = null;
+    snapshot.refreshing = (async () => {
+      try {
+        const rows = await this.listNative(h, account);
+        // Rows read from a profile that changed meanwhile belong to neither profile.
+        if (nativeSessionProfile(h.account(name)) !== snapshot.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
+        snapshot.rows = rows;
+      } catch (error) {
+        snapshot.error = listFailure(error).message;
+      } finally {
+        snapshot.refreshing = null;
+      }
+    })();
+  }
+
+  private pick(rows: ExternalSession[], query: string, groupTitles: boolean) {
     const needle = query.trim().slice(0, 256).toLowerCase();
     if (groupTitles && !needle) {
       const titles = new Set<string>();
