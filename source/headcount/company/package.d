@@ -8,6 +8,7 @@ public import headcount.company.types;
 
 import headcount.company.context : CompanyContext;
 import headcount.db : DB;
+import headcount.company.accounts : Accounts;
 import headcount.company.coderefs : CodeRefs;
 import headcount.company.conversations : Conversations;
 import headcount.company.events : Events;
@@ -20,6 +21,7 @@ import headcount.company.projects : Projects;
 import headcount.company.requests : Requests;
 import headcount.company.reviews : Reviews;
 import headcount.company.sessions : Sessions;
+import headcount.company.spend : Spend;
 import headcount.company.tags : Tags;
 import headcount.company.vault : Vault;
 import headcount.company.tickets : Tickets;
@@ -41,7 +43,9 @@ final class Company
     Tickets tickets;
     CodeRefs codeRefs; /// where a ticket's code is said to be
     Reviews reviews; /// review rounds and their verdicts
+    Accounts accounts; /// the sign-ins sessions run on
     Sessions sessions;
+    Spend spend; /// what the work cost
 
     /**
      * This company's place in the table of loaded companies. It is the company part of every `Ref`, means
@@ -81,7 +85,9 @@ final class Company
         tickets = new Tickets(this);
         codeRefs = new CodeRefs(this);
         reviews = new Reviews(this);
+        accounts = new Accounts(this);
         sessions = new Sessions(this);
+        spend = new Spend(this);
     }
 
     /// Where this company keeps its files; null for a database opened without one.
