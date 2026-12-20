@@ -15,7 +15,7 @@ import { freshReading, knownExhaustion } from './worker-selection.ts';
 import { exhaustedQuotaKeys, quotaReply } from './quota-hold.ts';
 import type { Account, MigrationOutcome, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
-import { CodexArchiver, recordCodexThread } from './codex-archive.ts';
+import { ThreadArchiver, recordNativeThread, setClaudeArchived } from './thread-archive.ts';
 import { nativeSessionProfile } from './native-session-profile.ts';
 import { awarenessNoticeSql, batchedNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
 export { LAZY_TYPES, QUIET_TYPES } from './notices.ts';
@@ -90,7 +90,7 @@ export function buildSystemPrompt(h: Harness, session: Session, sharedWorkdirs =
   return out.join('\n\n');
 }
 
-export type WorkerBackends = { query?: typeof query; forkClaude?: typeof forkClaudeSession; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer; gemini?: (env: NodeJS.ProcessEnv, cwd: string) => AcpProcess;
+export type WorkerBackends = { query?: typeof query; forkClaude?: typeof forkClaudeSession; claudeArchive?: typeof setClaudeArchived; codex?: (options: ConstructorParameters<typeof CodexServer>[0]) => CodexServer; gemini?: (env: NodeJS.ProcessEnv, cwd: string) => AcpProcess;
   /** One `agy usage --json` read for the plan allocation probes (default: run agy for the account). */
   agyQuota?: (account: Account) => Promise<QuotaRead> };
 export type HostOptions = {
@@ -341,7 +341,7 @@ export class Host {
     return new RegExp(`@${this.h.staff(staffId).handle}(?![a-z0-9_-])`).test(text);
   }
   private get records() { return recordsFor(this.h.context); }
-  private archiver?: CodexArchiver;
+  private archiver?: ThreadArchiver;
   private claudeQuery = query;   // SDK boundary, replaceable by model-free event-stream fixtures
 
   private track(p: Promise<unknown>) {
@@ -544,12 +544,12 @@ export class Host {
       const work = this.opts.managedWorktrees?.tick();
       if (work) this.track(work);
     } catch (error) { this.opts.log('[host] managed worktree work failed: ' + (error as Error).message); }
-    // Retired workers' Codex threads, one archive at a time; stop() drains it and anything unfinished stays pending.
+    // Retired workers' Codex threads and Claude sessions, one archive at a time; stop() drains it and anything unfinished stays pending.
     try {
-      this.archiver ??= new CodexArchiver(this.h, { log: line => this.opts.log(line), server: this.backends.codex });
+      this.archiver ??= new ThreadArchiver(this.h, { log: line => this.opts.log(line), server: this.backends.codex, claude: this.backends.claudeArchive });
       const work = this.archiver.tick();
       if (work) this.track(work);
-    } catch (error) { this.opts.log('[host] Codex archive failed: ' + (error as Error).message); }
+    } catch (error) { this.opts.log('[host] thread archive failed: ' + (error as Error).message); }
     // At most one forge cycle runs at a time; stop() drains it.
     try {
       const cycle = this.opts.forge?.tick();
@@ -1644,6 +1644,8 @@ export class Host {
         const added = this.records.importClaude(sessionId, nid, env.CLAUDE_CONFIG_DIR || this.profileDir(s), cwd);
         if (!added) throw new Error('Claude Code created a fork but its history could not be read.');
         h.db.run('UPDATE sessions SET sdk_session_id=?, import_pending=0 WHERE id=?', nid, sessionId);
+        // The fork was just written to this account's profile; that is where it is archived when the worker retires.
+        if (account) recordNativeThread(h, { runtime: 'claude', thread: nid, session: sessionId, staff: s.staff_id, account });
         s = h.session(sessionId);
       }
       this.captureRecord(s);   // T-7: import missing native entries before resuming from the record
@@ -1674,6 +1676,11 @@ export class Host {
       for await (const m of run) {
         if (m.type === 'system' && m.subtype === 'init') {
           h.db.run('UPDATE sessions SET sdk_session_id=?, model=COALESCE(model, ?) WHERE id=?', m.session_id, m.model ?? null, sessionId);   // record the model actually in use
+          // A session this turn created is written to this account's profile, where it is archived when the worker retires. A
+          // resumed one keeps the profile that created it: a resume from the record can bring it into another profile, which is
+          // not Headcount's to archive. An imported original is never Headcount's either.
+          if (account && m.session_id !== s.sdk_session_id && m.session_id !== s.import_source)
+            recordNativeThread(h, { runtime: 'claude', thread: m.session_id, session: sessionId, staff: s.staff_id, account });
           if (m.session_id !== s.sdk_session_id) try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'claude', nid: m.session_id, model: m.model ?? s.model }); } catch { /* bookkeeping */ }
         }
         else if (m.type === 'user' && 'isReplay' in m && m.isReplay) { if (typeof m.message.content === 'string') { unread = Math.max(0, unread - 1); replayed.add(m.uuid); } }
@@ -1742,7 +1749,7 @@ export class Host {
     env.npm_config_cache ??= join(home, '.npm-cache');
     // The profile this app-server writes threads to, so a thread created here is archived only there when its worker retires.
     const profile = account ? nativeSessionProfile(account) : null;
-    const owned = (thread: string) => { if (account && profile) recordCodexThread(h, { thread, session: sessionId, staff: s.staff_id, account, profile }); };
+    const owned = (thread: string) => { if (account && profile) recordNativeThread(h, { runtime: 'codex', thread, session: sessionId, staff: s.staff_id, account, profile }); };
     const srv = (this.backends.codex ?? (options => new CodexServer(options)))({ env, config: [
       `mcp_servers.harness.command=${toml(process.execPath)}`,
       `mcp_servers.harness.args=${toml(['--disable-warning=ExperimentalWarning', join(import.meta.dirname, 'cli.ts'), 'mcp'])}`,
