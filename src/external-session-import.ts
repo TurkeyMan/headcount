@@ -56,22 +56,53 @@ type Snapshot = { profile: string; rows: NativeRow[] | null; refreshing: Promise
 const listFailure = (error: unknown) => error instanceof HarnessError ? error
   : new HarnessError('Could not list sessions from the selected account. Check the runtime installation and sign-in.');
 
-const allNativeSessions: NativeSessionList = async (h, account) => {
+/**
+ * A Codex listing that failed, described by where and how it stopped. The message holds only the phase, the cause class,
+ * timing and counts, so it can be logged without session titles, folders or runtime output.
+ */
+export class NativeListingError extends Error {
+  readonly phase: string;
+  readonly reason: 'deadline' | 'timeout' | 'exit' | 'error';
+  constructor(phase: string, reason: NativeListingError['reason'], ms: number, pages: number, rows: number) {
+    super(`stopped at ${phase} by ${reason} after ${ms} ms (${pages} pages, ${rows} rows read)`);
+    this.phase = phase;
+    this.reason = reason;
+  }
+}
+
+/** How many times a background refresh lists before it reports a failure. A cold App Server can miss its first deadline. */
+const REFRESH_ATTEMPTS = 2;
+
+/**
+ * Lists an account's native sessions. A Codex listing must finish within `deadlineMs`, from spawn to its last page. At
+ * the deadline the listing fails at once, whether or not the App Server has exited, and nothing it answers later is read.
+ */
+export const nativeSessionList = (deadlineMs = 15_000,
+  server = (env: NodeJS.ProcessEnv) => new CodexServer({ env })): NativeSessionList => async (h, account) => {
   const env = envFor(h, account);
   if (account.provider === 'claude') return z.array(z.object({ id: nativeId, title: z.string().optional(), cwd: z.string().optional(),
     model: z.string().optional(), effort: z.string().optional(), updated: z.number().optional() })).parse(await claudeProfile(env, ['list']));
   if (account.provider === 'codex') {
-    const srv = new CodexServer({ env });
-    const timer = setTimeout(() => srv.kill(), 15_000);
+    const started = Date.now();
+    let phase = 'start', pages = 0, overdue = false;
+    const rows = new Map<unknown, NativeRow>();
+    let srv: CodexServer | undefined, timer: NodeJS.Timeout | undefined;
+    const expired = new Promise<never>((_, fail) => {
+      timer = setTimeout(() => { overdue = true; fail(new Error('deadline')); srv?.kill(); }, deadlineMs);
+    });
+    const within = <T>(step: Promise<T>) => Promise.race([step, expired]);
     try {
-      await srv.init();
-      const rows = new Map<unknown, NativeRow>();
+      srv = server(env);
+      phase = 'initialize';
+      await within(srv.init());
       const cursors = new Set<string>();
       let cursor: string | undefined;
       // Read a bounded recent window. Eligibility and search apply before the picker limit.
       for (let page = 0; page < 20; page++) {
-        const { data, nextCursor }: CodexThreadPage = await srv.request('thread/list',
-          { limit: 160, sortKey: 'updated_at', archived: false, ...(cursor ? { cursor } : {}) }, 15_000);
+        phase = `page ${page + 1}`;
+        const { data, nextCursor }: CodexThreadPage = await within(srv.request('thread/list',
+          { limit: 160, sortKey: 'updated_at', archived: false, ...(cursor ? { cursor } : {}) }, deadlineMs));
+        pages++;
         for (const t of data.slice(0, 160)) {
           if (!rows.has(t.id)) rows.set(t.id, { id: t.id, title: t.name || t.preview, cwd: t.cwd, model: t.model,
             effort: t.reasoningEffort, updated: t.updatedAt && t.updatedAt * 1000 });
@@ -81,7 +112,11 @@ const allNativeSessions: NativeSessionList = async (h, account) => {
         cursor = nextCursor;
       }
       return [...rows.values()];
-    } finally { clearTimeout(timer); srv.kill(); }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const reason = overdue ? 'deadline' : / timed out$/.test(message) ? 'timeout' : /^Codex exited/.test(message) ? 'exit' : 'error';
+      throw new NativeListingError(phase, reason, Date.now() - started, pages, rows.size);
+    } finally { clearTimeout(timer); srv?.kill(); }
   }
 
   const proc = spawnAgyAcp(env, tmpdir());
@@ -106,13 +141,15 @@ const allNativeSessions: NativeSessionList = async (h, account) => {
 };
 
 export class SessionImports {
-  constructor(peers: readonly Harness[], listNative = allNativeSessions,
-    checkout = resolve(import.meta.dirname, '..'), temp = tmpdir()) {
+  constructor(peers: readonly Harness[], listNative = nativeSessionList(),
+    checkout = resolve(import.meta.dirname, '..'), temp = tmpdir(), log: (line: string) => void = console.error) {
     this.peers = peers;
     this.listNative = listNative;
     this.checkout = checkout;
     this.temp = temp;
+    this.log = log;
   }
+  private readonly log: (line: string) => void;
   private readonly peers: readonly Harness[];
   private readonly listNative: NativeSessionList;
   private readonly checkout: string;
@@ -292,14 +329,34 @@ export class SessionImports {
     return { sessions, refreshing: !!snapshot.refreshing, ...(snapshot.error ? { refresh_error: snapshot.error } : {}) };
   }
 
+  /**
+   * One background listing for the snapshot. A failure Headcount did not report itself, such as a deadline or an App
+   * Server exit, is retried once in the same refresh, so opens and polls keep sharing it. Each failed attempt is logged
+   * by phase and timing only.
+   */
   private refresh(h: Harness, name: string, account: Account, snapshot: Snapshot) {
     snapshot.error = null;
+    const label = `${h.context.id}/${account.name}`;
     snapshot.refreshing = (async () => {
       try {
-        const rows = await this.listNative(h, account);
-        // Rows read from a profile that changed meanwhile belong to neither profile.
-        if (nativeSessionProfile(h.account(name)) !== snapshot.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
-        snapshot.rows = rows;
+        for (let attempt = 1; ; attempt++) {
+          const started = Date.now();
+          try {
+            const rows = await this.listNative(h, account);
+            // Rows read from a profile that changed meanwhile belong to neither profile.
+            if (nativeSessionProfile(h.account(name)) !== snapshot.profile) throw new HarnessError(IMPORT_PROFILE_CHANGED);
+            snapshot.rows = rows;
+            if (attempt > 1) this.log(`[session-import] ${label}: Codex listing recovered on attempt ${attempt} in ${Date.now() - started} ms`);
+            return;
+          } catch (error) {
+            if (error instanceof HarnessError) throw error;
+            const detail = error instanceof NativeListingError ? error.message
+              : `failed after ${Date.now() - started} ms (${error instanceof Error ? error.name : typeof error})`;
+            const last = attempt >= REFRESH_ATTEMPTS || nativeSessionProfile(h.account(name)) !== snapshot.profile;
+            this.log(`[session-import] ${label}: Codex listing attempt ${attempt} of ${REFRESH_ATTEMPTS} ${detail}; ${last ? 'giving up' : 'retrying'}`);
+            if (last) throw error;
+          }
+        }
       } catch (error) {
         snapshot.error = listFailure(error).message;
       } finally {

@@ -27,4 +27,4 @@ jobs:
         run: >-
           node --disable-warning=ExperimentalWarning tools/run-tests.ts
           test/github-forge.ts test/managed-worktrees.ts test/forge-writes.ts
-          test/serve-home.ts test/home-cleanup.ts
+          test/serve-home.ts test/home-cleanup.ts test/session-import-cache.ts

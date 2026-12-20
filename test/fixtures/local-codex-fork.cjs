@@ -1,6 +1,6 @@
 // A local App Server fixture. Any request that could start a model turn fails.
 const assert = require('node:assert/strict');
-const { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync } = require('node:fs');
+const { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } = require('node:fs');
 const { join } = require('node:path');
 const { createInterface } = require('node:readline');
 
@@ -11,9 +11,28 @@ const home = process.env.CODEX_HOME;
 const reply = (id, result) => console.log(JSON.stringify({ id, result }));
 const error = (id, message) => console.log(JSON.stringify({ id, error: { message } }));
 
+// A listing-fault file names where this process stalls, answers 3 s late or exits: "hang initialize", "late initialize",
+// "hang page 2" (any page after the first) or "exit initialize". A trailing " once" removes the file first, so only the
+// next App Server meets the fault. When CODEX_HOME holds a requests.log, each request is appended to it with this pid.
+const faultFile = join(home, 'listing-fault'), requestLog = join(home, 'requests.log');
+const fault = (where) => {
+  if (!existsSync(faultFile)) return null;
+  const [action, ...rest] = readFileSync(faultFile, 'utf8').trim().split(' ');
+  const once = rest.at(-1) === 'once';
+  if ((once ? rest.slice(0, -1) : rest).join(' ') !== where) return null;
+  if (once) rmSync(faultFile);
+  if (action === 'exit') process.exit(1);
+  return action;
+};
+
 createInterface({ input: process.stdin }).on('line', async line => {
   const { id, method, params } = JSON.parse(line);
+  if (existsSync(requestLog)) appendFileSync(requestLog, `${process.pid} ${method}\n`);
   if (method === 'initialized') return;
+  const faulted = method === 'initialize' ? fault('initialize')
+    : method === 'thread/list' ? fault(`page ${params.cursor === undefined ? 1 : 2}`) : null;
+  if (faulted === 'hang') return;
+  if (faulted === 'late') await new Promise(resolve => setTimeout(resolve, 3_000));
   if (method === 'initialize') return reply(id, {});
   if (method === 'thread/list') {
     const rows = JSON.parse(readFileSync(join(home, 'thread-list.json'), 'utf8'));
