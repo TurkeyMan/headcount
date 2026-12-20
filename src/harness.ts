@@ -33,7 +33,7 @@ import type { CodeRef, CodeRefFields } from './code-refs.ts';
 import { checkTicketIssueProject, setTicketIssue, ticketIssue } from './ticket-forge-issues.ts';
 import { awarenessNoticeSql, batchedNoticeSql, QUIET_TYPES } from './notices.ts';
 import { CodexForkHistoryError, recordsFor } from './records.ts';
-import { cancelCodexArchive, queueCodexArchive, recordCodexThread } from './codex-archive.ts';
+import { cancelThreadArchive, queueThreadArchive, recordNativeThread } from './thread-archive.ts';
 import { nativeSegments, nativeTranscriptTargets, removeNativeTargets } from './worker-delete.ts';
 import { heldForRevival, removeHomeTree, trustedRepoRoots } from './home-cleanup.ts';
 import type { CodexForkSplit, RecordLine } from './records.ts';
@@ -1461,8 +1461,8 @@ export class Harness {
       SELECT 'remove',w.staff_id,w.session_id,w.project_id,w.ticket_id,w.account_id,w.repo_id,w.id,w.branch,1,1,? FROM managed_worktrees w
       WHERE w.staff_id=? AND w.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM managed_worktree_ops o
         WHERE o.worktree_id=w.id AND o.op='remove' AND o.state='pending')`, now(), staffId);
-    // The Host archives the Codex threads Headcount created for them, in the profile each was created in.
-    queueCodexArchive(this, staffId);
+    // The Host archives the Codex threads and Claude sessions Headcount created for them, each in its own profile.
+    queueThreadArchive(this, staffId);
     // Keep conversations and history: retirement is reversible (T-64).
     this.db.run(`UPDATE seats SET until=? WHERE staff_id=? AND (until IS NULL OR until>?)`, now(), staffId, now());
   }
@@ -3421,7 +3421,7 @@ export class Harness {
       if (who.id === me.id) fail('You cannot retire yourself. Use session_end, or ask your manager.');
       if (me.kind !== 'human' && !this.managersOf(who).some(m => m.id === me.id)) fail(`Only a human or @${who.handle}'s manager can retire them.`);
       if (who.admin_retired_at) {
-        queueCodexArchive(this, who.id);   // retiring again retries Codex archives that failed
+        queueThreadArchive(this, who.id);   // retiring again retries archives that failed
         return { retired: '@' + who.handle, closed_session: null, already_retired: true };
       }
       return this.retireChecked(me, who, 'retire');
@@ -3585,7 +3585,7 @@ export class Harness {
         context: count("DELETE FROM context WHERE owner_type='staff' AND owner_id=?", id),
         rest_notes: count(`DELETE FROM rest_notes WHERE staff_id=? OR session_id IN ${list}`, id),
         seats: count('DELETE FROM seats WHERE staff_id=?', id),
-        codex_threads: count('DELETE FROM codex_threads WHERE staff_id=?', id),
+        native_threads: count('DELETE FROM native_threads WHERE staff_id=?', id),
         expertise: count("DELETE FROM taggings WHERE entity_type='staff' AND entity_id=?", id),
       };
       // Retired workers who reported to them fall back to their position's line rather than to a tombstone.
@@ -4578,7 +4578,7 @@ export class Harness {
           if (!visible)
             fail(`The native fork was created but its conversation history could not be read.`);
           records.recordMark(sid, { type: 'segment', runtime, nid: fork.id, model, account: account.name, cwd: p.cwd });
-          if (runtime === 'codex') recordCodexThread(this, { thread: fork.id, session: sid, staff: worker.id, account, profile: p.profile });
+          if (runtime === 'codex' || runtime === 'claude') recordNativeThread(this, { runtime, thread: fork.id, session: sid, staff: worker.id, account, profile: p.profile });
         }
         this.db.run(`UPDATE sessions SET account_id=?,runtime=?,model=?,effort=?,import_source=?,import_provider=?,import_profile=?,
           import_pending=?,sdk_session_id=?,import_fork=?,import_account_id=?,launch_cwd=?,prompt=? WHERE id=?`,
@@ -5079,7 +5079,7 @@ export class Harness {
     this.seat(s.id, role.slug);
     // Within the hold its last session continues where it stopped: same home, same native session, a still-warm cache. Its
     // threads wait for the next retirement; a fresh revival leaves the old sessions' archives due.
-    if (warm) cancelCodexArchive(this, warm.id);
+    if (warm) cancelThreadArchive(this, warm.id);
     if (warm) this.db.run(`UPDATE sessions SET status='idle', ended_at=NULL, end_requested=0, error=NULL,
       ticket_id=COALESCE(?, ticket_id), updated_at=? WHERE id=?`, ticketId ?? null, now(), warm.id);
     if (queue) {
@@ -5108,7 +5108,7 @@ export class Harness {
     if (change.pending || change.seed || change.handover || change.live_handover) return false;
     const account = s.account_id ? this.db.get<Account>('SELECT * FROM accounts WHERE id=?', s.account_id) : undefined;
     if (!account || account.disabled_at || !s.native_profile || nativeSessionProfile(account) !== s.native_profile) return false;
-    return s.runtime !== 'codex' || !this.db.get(`SELECT 1 FROM codex_threads WHERE thread_id=? AND profile=? AND archive IN ('archived','missing')`,
+    return s.runtime !== 'codex' || !this.db.get(`SELECT 1 FROM native_threads WHERE thread_id=? AND profile=? AND archive IN ('archived','missing')`,
       s.sdk_session_id, s.native_profile);
   }
 

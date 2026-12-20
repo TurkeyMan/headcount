@@ -14,7 +14,7 @@ const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
 const { heldForRevival, REVIVAL_HOLD_MS, HOME_GRACE_MS, sweepHomes } = await import('../src/home-cleanup.ts');
-const { ARCHIVE_DELAY_MS } = await import('../src/codex-archive.ts');
+const { ARCHIVE_DELAY_MS } = await import('../src/thread-archive.ts');
 const { nativeSessionProfile } = await import('../src/native-session-profile.ts');
 
 const h = new Harness(new DB(join(fixture, 'main.db')));
@@ -129,7 +129,7 @@ await test('a revival within the hold continues the same session, home and nativ
   assert.match(s.prompt!, new RegExp(`continues your previous session S-${sid}`));
   assert.match(h.db.get<{ summary: string }>("SELECT summary FROM events WHERE type='staff.revived' AND entity_id=? ORDER BY id DESC", w.id)!.summary,
     new RegExp(`continuing S-${sid}`));
-  assert.deepEqual(h.db.all("SELECT archive FROM codex_threads WHERE thread_id=?", thread).map(r => ({ ...r })), [{ archive: null }], 'its archive is cancelled');
+  assert.deepEqual(h.db.all("SELECT archive FROM native_threads WHERE thread_id=?", thread).map(r => ({ ...r })), [{ archive: null }], 'its archive is cancelled');
 
   calls.length = 0;
   await host.runTurn(sid);
@@ -211,7 +211,7 @@ await test('a session is not continued when its account points elsewhere, is dis
     // A disabled account also blocks a fresh start for a worker pinned to it, so this worker is moved to another account first.
     ['account disabled', sid => { h.db.run("UPDATE accounts SET disabled_at=? WHERE name='codex'", ago(0)); h.setStaff(h.staff(h.session(sid).staff_id).handle, { account: 'codex-other', model: 'gpt-6.1-sol' }); },
       () => h.db.run("UPDATE accounts SET disabled_at=NULL WHERE name='codex'")],
-    ['thread archived', (_sid, thread) => h.db.run("UPDATE codex_threads SET archive='archived' WHERE thread_id=?", thread), () => {}],
+    ['thread archived', (_sid, thread) => h.db.run("UPDATE native_threads SET archive='archived' WHERE thread_id=?", thread), () => {}],
     ['home gone', sid => rmSync(h.session(sid).home_dir!, { recursive: true, force: true }), () => {}],
     ['no recorded profile', sid => h.db.run('UPDATE sessions SET native_profile=NULL WHERE id=?', sid), () => {}],
   ];

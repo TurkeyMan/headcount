@@ -226,11 +226,12 @@ CREATE TABLE IF NOT EXISTS managed_worktree_ops (
   result TEXT, error TEXT, created_at TEXT NOT NULL, finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS managed_worktree_ops_pending ON managed_worktree_ops(id) WHERE state='pending';
--- Codex threads Headcount created (started or forked), with the account and native profile fingerprint they were written to.
--- Only these are archived when their worker retires; imported originals and historical copies are never listed.
--- archive: NULL kept | pending | archived | missing | failed. The Host works pending rows whose next_at has passed.
-CREATE TABLE IF NOT EXISTS codex_threads (
-  id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, session_id INTEGER NOT NULL, staff_id INTEGER NOT NULL,
+-- Codex threads and Claude sessions Headcount created (started or forked), with the account and native profile fingerprint
+-- they were written to. Only these are archived when their worker retires; imported originals and historical copies are never
+-- listed. archive: NULL kept | pending | archived | missing | failed. The Host works pending rows whose next_at has passed.
+CREATE TABLE IF NOT EXISTS native_threads (
+  id INTEGER PRIMARY KEY, runtime TEXT NOT NULL DEFAULT 'codex' CHECK(runtime IN ('codex','claude')),
+  thread_id TEXT NOT NULL, session_id INTEGER NOT NULL, staff_id INTEGER NOT NULL,
   account_id INTEGER NOT NULL, profile TEXT NOT NULL, created_at TEXT NOT NULL,
   archive TEXT CHECK(archive IN ('pending','archived','missing','failed')),
   generation INTEGER NOT NULL DEFAULT 0,   -- bumped by each queuing or cancellation; a job writes only its own generation
@@ -238,8 +239,8 @@ CREATE TABLE IF NOT EXISTS codex_threads (
   next_at TEXT, error TEXT, archived_at TEXT,
   UNIQUE(profile, thread_id)
 );
-CREATE INDEX IF NOT EXISTS codex_threads_staff ON codex_threads(staff_id);
-CREATE INDEX IF NOT EXISTS codex_threads_pending ON codex_threads(next_at) WHERE archive='pending';
+CREATE INDEX IF NOT EXISTS native_threads_staff ON native_threads(staff_id);
+CREATE INDEX IF NOT EXISTS native_threads_pending ON native_threads(next_at) WHERE archive='pending';
 CREATE TABLE IF NOT EXISTS managed_worktrees (
   id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER NOT NULL,
   project_id INTEGER NOT NULL REFERENCES projects(id), ticket_id INTEGER REFERENCES tickets(id),
@@ -569,6 +570,12 @@ export class DB {
       // Take the write lock before any schema inspection: a waiting opener must
       // observe the previous initializer's committed migrations, not stale columns.
       this.tx(() => {
+        // Codex threads were recorded before Claude sessions were: keep them, now marked as Codex.
+        if (this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_threads'")
+            && !this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_threads'"))
+          this.raw.exec(`DROP INDEX IF EXISTS codex_threads_staff; DROP INDEX IF EXISTS codex_threads_pending;
+            ALTER TABLE codex_threads RENAME TO native_threads;
+            ALTER TABLE native_threads ADD COLUMN runtime TEXT NOT NULL DEFAULT 'codex' CHECK(runtime IN ('codex','claude'));`);
         this.raw.exec(SCHEMA);
         const forgeOps = this.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name='forge_write_ops'")!;
         // SQLite cannot widen a CHECK in place. Keep existing queued operations under the combined schema.

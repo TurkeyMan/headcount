@@ -1,5 +1,5 @@
 /** Isolate the Agent SDK's environment-dependent filesystem APIs from the Serve process. */
-import { forkSession, listSessions } from '@anthropic-ai/claude-agent-sdk';
+import { archiveSession, forkSession, getSessionInfo, listSessions, unarchiveSession } from '@anthropic-ai/claude-agent-sdk';
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { homedir } from 'node:os';
@@ -81,5 +81,18 @@ try {
   } else if (action === 'fork' && source && cwd) {
     const result = await forkSession(source, { dir: cwd, title: 'Headcount worker session' });
     console.log(JSON.stringify({ id: result.sessionId }));
+  } else if ((action === 'archive' || action === 'unarchive') && source && transcriptName.test(source + '.jsonl')) {
+    // The mark lives beside the local transcript in this profile; the transcript itself is left as it is.
+    const want = action === 'archive';
+    let state: string;
+    try {
+      await (want ? archiveSession : unarchiveSession)(source);
+      const info = await getSessionInfo(source);
+      state = info && (info.archived === true) === want ? `${action}d` : 'unconfirmed';
+    } catch (error) {
+      if (!/not found in any project directory/i.test((error as Error).message)) throw error;
+      state = 'missing';
+    }
+    console.log(JSON.stringify({ state }));
   } else process.exitCode = 1;
 } catch { process.exitCode = 1; }

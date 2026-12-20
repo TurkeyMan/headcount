@@ -348,7 +348,7 @@ try {
       assert.deepEqual(sessions.map(s => s.status), ['done', 'done', 'queued']);
       assert.deepEqual(sessions.map(s => s.sdk_session_id), [null, null, fork]);
       // Only the fork Headcount created is owned, bound to the profile the import verified; the source and its ancestors are not.
-      assert.deepEqual(h.db.all('SELECT thread_id, session_id, account_id, profile, archive FROM codex_threads WHERE staff_id=?', worker.id).map(r => ({ ...r })),
+      assert.deepEqual(h.db.all('SELECT thread_id, session_id, account_id, profile, archive FROM native_threads WHERE staff_id=?', worker.id).map(r => ({ ...r })),
         [{ thread_id:fork, session_id:sid, account_id:initialAccount.id, profile:originalRow.profile, archive:null }]);
       assert.deepEqual(records.recordView(sessions[0].id), [inherited[0]]);
       assert.deepEqual(records.recordView(sessions[1].id), [inherited[1]]);

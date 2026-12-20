@@ -10,7 +10,7 @@ delete process.env.HARNESS_WORKER_WORKDIRS;
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
-const { ARCHIVE_ATTEMPTS, ARCHIVE_DELAY_MS, CodexArchiver } = await import('../src/codex-archive.ts');
+const { ARCHIVE_ATTEMPTS, ARCHIVE_DELAY_MS, ThreadArchiver } = await import('../src/thread-archive.ts');
 const { nativeSessionProfile } = await import('../src/native-session-profile.ts');
 type Row = { id: number; thread_id: string; staff_id: number; account_id: number; profile: string; archive: string | null; generation: number; attempts: number; next_at: string | null; error: string | null };
 
@@ -57,11 +57,11 @@ function queueTurn(staffId: number, account = 'codex-a') {
   h.db.run('UPDATE sessions SET home_dir=?,runtime=?,account_id=?,model=?,token=? WHERE id=?', home, 'codex', h.account(account).id, 'gpt-6.1-sol', `t-${id}`, id);
   return id;
 }
-const rows = (staffId: number) => h.db.all<Row>('SELECT * FROM codex_threads WHERE staff_id=? ORDER BY id', staffId);
-const dueNow = (staffId?: number) => h.db.run("UPDATE codex_threads SET next_at=? WHERE archive='pending' AND (? IS NULL OR staff_id=?)", new Date(0).toISOString(), staffId ?? null, staffId ?? null);
+const rows = (staffId: number) => h.db.all<Row>('SELECT * FROM native_threads WHERE staff_id=? ORDER BY id', staffId);
+const dueNow = (staffId?: number) => h.db.run("UPDATE native_threads SET next_at=? WHERE archive='pending' AND (? IS NULL OR staff_id=?)", new Date(0).toISOString(), staffId ?? null, staffId ?? null);
 /** Let the retirement delay pass, then run every archive that is due. */
-async function drain(archiver: InstanceType<typeof CodexArchiver>) {
-  h.db.run("UPDATE codex_threads SET next_at=? WHERE archive='pending' AND attempts=0", new Date(0).toISOString());
+async function drain(archiver: InstanceType<typeof ThreadArchiver>) {
+  h.db.run("UPDATE native_threads SET next_at=? WHERE archive='pending' AND attempts=0", new Date(0).toISOString());
   for (let work = archiver.tick(); work; work = archiver.tick()) await work;
 }
 function archived(profile: string, thread: string, metaId = thread) {
@@ -96,7 +96,7 @@ await test('a Host turn records the thread it starts with its account and profil
 
 await test('retirement waits out the prompt-cache lifetime, and a worker revived meanwhile keeps its threads', async () => {
   const calls: Call[] = [];
-  const archiver = new CodexArchiver(h, { log: () => {}, server: fakeCodex(calls) });
+  const archiver = new ThreadArchiver(h, { log: () => {}, server: fakeCodex(calls) });
   const w = worker(), sid = queueTurn(w.id);
   await new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex([]) } }).runTurn(sid);
   const before = Date.now();
@@ -115,7 +115,7 @@ await test('retirement waits out the prompt-cache lifetime, and a worker revived
 
 await test('retiring again leaves archived threads alone; a revived worker’s new thread is archived at its next retirement', async () => {
   const calls: Call[] = [];
-  const archiver = new CodexArchiver(h, { log: () => {}, server: fakeCodex(calls) });
+  const archiver = new ThreadArchiver(h, { log: () => {}, server: fakeCodex(calls) });
   const w = worker(), first = queueTurn(w.id);
   await new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex([]) } }).runTurn(first);
   h.closeSession(first);
@@ -143,7 +143,7 @@ await test('retiring again leaves archived threads alone; a revived worker’s n
 await test('a failing archive backs off and retries, gives up visibly after its attempts, and retiring again retries it', async () => {
   let fail = true;
   const calls: Call[] = [], logs: string[] = [];
-  const archiver = new CodexArchiver(h, { log: line => logs.push(line), server: fakeCodex(calls, () => { if (fail) throw new Error('thread/archive: disk is busy'); return {}; }) });
+  const archiver = new ThreadArchiver(h, { log: line => logs.push(line), server: fakeCodex(calls, () => { if (fail) throw new Error('thread/archive: disk is busy'); return {}; }) });
   const w = worker(), sid = queueTurn(w.id);
   await new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex([]) } }).runTurn(sid);
   h.retireWorker(h.staff('lead').id, w.handle);
@@ -174,7 +174,7 @@ await test('a failing archive backs off and retries, gives up visibly after its 
 
 await test('only the retiring worker’s threads are archived, each in its own profile', async () => {
   const calls: Call[] = [];
-  const archiver = new CodexArchiver(h, { log: () => {}, server: fakeCodex(calls) });
+  const archiver = new ThreadArchiver(h, { log: () => {}, server: fakeCodex(calls) });
   const a = worker('codex-a'), b = worker('codex-b'), c = worker('codex-a');
   const run = async (s: { id: number }, account: string) => { const id = queueTurn(s.id, account); await new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex([]) } }).runTurn(id); return id; };
   await run(a, 'codex-a'); await run(b, 'codex-b'); await run(c, 'codex-a');
@@ -188,7 +188,7 @@ await test('only the retiring worker’s threads are archived, each in its own p
 
 await test('a thread is never archived from a profile its account no longer points to', async () => {
   const calls: Call[] = [];
-  const archiver = new CodexArchiver(h, { log: () => {}, server: fakeCodex(calls) });
+  const archiver = new ThreadArchiver(h, { log: () => {}, server: fakeCodex(calls) });
   const w = worker('codex-b'), sid = queueTurn(w.id, 'codex-b');
   await new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex([]) } }).runTurn(sid);
   h.db.run('UPDATE accounts SET value=? WHERE name=?', elsewhere, 'codex-b');
@@ -208,7 +208,7 @@ await test('a thread is never archived from a profile its account no longer poin
 
 await test('an eager import archives its fork, never the external original or the historical copies of its ancestors', async () => {
   const calls: Call[] = [];
-  const archiver = new CodexArchiver(h, { log: () => {}, server: fakeCodex(calls) });
+  const archiver = new ThreadArchiver(h, { log: () => {}, server: fakeCodex(calls) });
   const w = worker(), account = h.account('codex-a');
   const sid = h.queuePrompt(w.id, 'Imported', { position: 'coder' });
   // Recorded by a build that did not record threads yet: only the bound import columns prove the fork.
@@ -225,7 +225,7 @@ await test('an eager import archives its fork, never the external original or th
 
 await test('a thread made live again is kept, even by a job that was already queued', async () => {
   const calls: Call[] = [];
-  const archiver = new CodexArchiver(h, { log: () => {}, server: fakeCodex(calls) });
+  const archiver = new ThreadArchiver(h, { log: () => {}, server: fakeCodex(calls) });
   const w = worker(), sid = queueTurn(w.id);
   await new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex([]) } }).runTurn(sid);
   h.closeSession(sid);
@@ -248,7 +248,7 @@ await test('a thread made live again is kept, even by a job that was already que
 
 await test('a worker revived into a fresh session after the hold still has its old threads archived', async () => {
   const calls: Call[] = [];
-  const archiver = new CodexArchiver(h, { log: () => {}, server: fakeCodex(calls) });
+  const archiver = new ThreadArchiver(h, { log: () => {}, server: fakeCodex(calls) });
   const host = new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex([]) } });
   const w = worker(), sid = queueTurn(w.id);
   await host.runTurn(sid);
@@ -257,7 +257,7 @@ await test('a worker revived into a fresh session after the hold still has its o
   // The hold has passed but the archiver has not run yet (a backlog or downtime) when a DM revives the worker.
   const late = new Date(Date.now() - ARCHIVE_DELAY_MS - 60_000).toISOString();
   h.db.run('UPDATE sessions SET ended_at=? WHERE id=?', late, sid);
-  h.db.run('UPDATE codex_threads SET next_at=? WHERE id=?', late, old.id);
+  h.db.run('UPDATE native_threads SET next_at=? WHERE id=?', late, old.id);
   h.openConversation({ by: h.staff('lead').id, members: [w.handle], message: 'One more thing.' });
   const fresh = h.activeSession(w.id)!;
   assert.notEqual(fresh.id, sid, 'too late to continue: a fresh session');
@@ -273,7 +273,7 @@ function pausedJob(calls: Call[]) {
   let release!: () => void, started!: () => void;
   const gate = new Promise<void>(r => { release = r; }), starting = new Promise<void>(r => { started = r; });
   const inner = fakeCodex(calls);
-  const archiver = new CodexArchiver(h, { log: () => {}, server: options => {
+  const archiver = new ThreadArchiver(h, { log: () => {}, server: options => {
     const srv = inner(options);
     return Object.assign(srv, { init: async () => { started(); await gate; } });
   } });
@@ -352,7 +352,7 @@ await test('a job that went stale while Codex started never archives: revival an
 await test('a late result from an earlier generation cannot overwrite the job that replaced it', async () => {
   let answer!: () => void;
   const calls: Call[] = [];
-  const archiver = new CodexArchiver(h, { log: () => {}, server: fakeCodex(calls, () => new Promise(r => { answer = () => r({}); })) });
+  const archiver = new ThreadArchiver(h, { log: () => {}, server: fakeCodex(calls, () => new Promise(r => { answer = () => r({}); })) });
   const w = await retiredWithThread();
   const work = archiver.tick()!;
   while (!calls.some(c => c.method === 'thread/archive')) await new Promise(r => setTimeout(r, 5));
@@ -366,7 +366,7 @@ await test('a late result from an earlier generation cannot overwrite the job th
 
 await test('“no rollout found” is archived only when this profile’s archive holds that exact thread', async () => {
   const calls: Call[] = [];
-  const archiver = new CodexArchiver(h, { log: () => {}, server: fakeCodex(calls, thread => { throw new Error(`thread/archive: no rollout found for thread id ${thread}`); }) });
+  const archiver = new ThreadArchiver(h, { log: () => {}, server: fakeCodex(calls, thread => { throw new Error(`thread/archive: no rollout found for thread id ${thread}`); }) });
   const w = worker(), sid = queueTurn(w.id), x = worker(), xid = queueTurn(x.id);
   for (const id of [sid, xid]) await new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex([]) } }).runTurn(id);
   const done = rows(w.id)[0].thread_id, gone = rows(x.id)[0].thread_id;
@@ -381,7 +381,7 @@ await test('“no rollout found” is archived only when this profile’s archiv
 
 await test('deleting a worker removes its thread records', () => {
   const w = worker();
-  h.db.run(`INSERT INTO codex_threads (thread_id,session_id,staff_id,account_id,profile,created_at) VALUES ('t-del',0,?,?,'p',?)`, w.id, h.account('codex-a').id, new Date().toISOString());
+  h.db.run(`INSERT INTO native_threads (thread_id,session_id,staff_id,account_id,profile,created_at) VALUES ('t-del',0,?,?,'p',?)`, w.id, h.account('codex-a').id, new Date().toISOString());
   h.deleteWorker(h.staff('lead').id, w.handle);
   assert.deepEqual(rows(w.id), []);
 });
