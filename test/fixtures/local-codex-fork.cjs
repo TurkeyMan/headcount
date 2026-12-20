@@ -3,6 +3,34 @@ const assert = require('node:assert/strict');
 const { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } = require('node:fs');
 const { join } = require('node:path');
 const { createInterface } = require('node:readline');
+const { createHash, randomBytes } = require('node:crypto');
+const { zstdCompressSync } = require('node:zlib');
+
+/**
+ * Rollout generations as Codex writes them: thread T's first generation compressed to `rollout-<ts>-T.jsonl.zst`, and a later
+ * generation `rollout-<ts>-T_R.jsonl` that links to it by T. Links into the later one name its physical ID R. Ordinals continue
+ * across generations, and both files hold entries past the saved boundaries. Returns the link to T's later generation.
+ */
+function writeGenerations(dir, thread, mode, message) {
+  // Ending the physical ID with the thread ID checks that a later generation is never taken for the first one.
+  const physical = createHash('sha256').update(thread).digest('hex').slice(0, 8) + '-' + thread;
+  const line = (entry, ordinal) => JSON.stringify({ ...entry, ordinal }) + '\n';
+  const meta = (extra = {}, id = thread) => ({ type:'session_meta', payload:{ id, session_id:id, history_mode:'paginated', ...extra } });
+  const first = line(meta(), 0) + line(message('user', 'Original generation'), 1);
+  // Incompressible padding keeps the corrupt tail well past anything a bounded reader buffers.
+  let tail = '';
+  for (let i = 0; i < 32; i++) tail += line({ type:'event_msg', payload:{ type:'fixture_padding', padding:randomBytes(48 * 1024).toString('base64') } }, 2 + i);
+  const compressed = Buffer.concat([zstdCompressSync(Buffer.from(first + tail)), Buffer.from('not a zstd frame')]);
+  writeFileSync(join(dir, `rollout-2026-12-01T10-00-00-${thread}.jsonl.zst`), mode === 'generations-corrupt' ? Buffer.from('not a zstd frame') : compressed);
+  const firstBase = { thread_id:thread, end_ordinal_exclusive:mode === 'generations-ordinal' ? 3 : 2,
+    end_byte_offset:Buffer.byteLength(first) + (mode === 'generations-mid-line' ? -1 : mode === 'generations-truncated' ? 64 * 1024 * 1024 : 0) };
+  const owner = mode === 'generations-mismatch' ? 'impostor-thread' : thread;
+  const later = line(meta({ history_base:firstBase }, owner), 2) + line(message('assistant', 'Later generation'), 3);
+  writeFileSync(join(dir, `rollout-2026-12-02T10-00-00-${thread}_${physical}.jsonl`), later + line(message('user', 'Past the saved boundary'), 4));
+  // A file claiming the same name for another thread must be passed over.
+  writeFileSync(join(dir, `rollout-2026-01-01T00-00-00-${thread}_${physical}.jsonl`), line({ type:'session_meta', payload:{ id:'impostor-thread' } }, 0));
+  return { thread_id:physical, end_ordinal_exclusive:4, end_byte_offset:Buffer.byteLength(later) };
+}
 
 assert.equal(process.argv[2], 'app-server');
 assert.ok(process.env.CODEX_HOME);
@@ -89,6 +117,18 @@ createInterface({ input: process.stdin }).on('line', async line => {
     if (params.threadId === 'broken-history') base.end_byte_offset--;
     Object.assign(entries[0].payload, { history_mode:'paginated', history_base:base });
     entries[0].ordinal = 0;
+  } else if (params.threadId.startsWith('generations')) {
+    let base;
+    if (params.threadId === 'generations-ancestor') {
+      // The selected thread continues from a thread whose history spans two generations.
+      const selected = JSON.stringify({ type:'session_meta', ordinal:4, payload:{ id:params.threadId, history_mode:'paginated',
+        history_base:writeGenerations(dir, 'generations-earlier', params.threadId, message) } }) + '\n'
+        + JSON.stringify({ ...message('assistant', 'Selected thread answer'), ordinal:5 }) + '\n';
+      writeFileSync(join(dir, `rollout-2026-12-03T10-00-00-${params.threadId}.jsonl`), selected + JSON.stringify({ ...message('user', 'Later source message'), ordinal:6 }) + '\n');
+      base = { thread_id:params.threadId, end_ordinal_exclusive:6, end_byte_offset:Buffer.byteLength(selected) };
+    } else base = writeGenerations(dir, params.threadId, params.threadId, message);
+    Object.assign(entries[0].payload, { history_mode:'paginated', history_base:base, forked_from_id:params.threadId });
+    entries[0].ordinal = base.end_ordinal_exclusive;
   } else if (params.threadId === 'legacy-no-newline') {
     entries.splice(0, 1, message('user', 'Legacy final line'));
   } else if (params.threadId !== 'empty-history') {

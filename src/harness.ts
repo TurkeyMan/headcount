@@ -36,7 +36,7 @@ import { CodexForkHistoryError, recordsFor } from './records.ts';
 import { cancelCodexArchive, queueCodexArchive, recordCodexThread } from './codex-archive.ts';
 import { nativeSegments, nativeTranscriptTargets, removeNativeTargets } from './worker-delete.ts';
 import { removeHomeTree, trustedRepoRoots } from './home-cleanup.ts';
-import type { RecordLine } from './records.ts';
+import type { CodexForkSplit, RecordLine } from './records.ts';
 import type { NativeTarget } from './worker-delete.ts';
 import { mergeWake, idleGapSeconds, estimateWarmth, NO_TURN_CACHE } from './cache-warmth.ts';
 import type { WakeCause, TurnCache, Warmth, WarmthRow } from './cache-warmth.ts';
@@ -4505,7 +4505,7 @@ export class Harness {
   /** Publish the worker, native record and queued orientation together. Legacy and Gemini imports can still defer the fork. */
   importWorker(p: { by: number; position: string; name: string; handle: string; account: string; model: string | null;
     effort: string | null; source: string; profile: string; cwd: string | null;
-    fork?: { id: string; path?: string; profileDir?: string; model?: string; effort?: string } }) {
+    fork?: { id: string; path?: string; profileDir?: string; model?: string; effort?: string; split?: CodexForkSplit } }) {
     if (!this.canManageAdditionalWorkdirs(p.by)) fail('Only a human manager can import an external session.');
     const records = recordsFor(this.context);
     const fork = p.fork;
@@ -4538,7 +4538,7 @@ export class Harness {
         const model = p.model ?? fork?.model ?? null;
         // Saved effort is history, not a request. Keep it only while the model still offers it; otherwise inherit the default.
         const effort = [p.effort, fork?.effort].find(level => level && this.effortSupported(account, model, level, runtime, model === null)) ?? null;
-        const split = fork && runtime === 'codex' ? records.codexForkImport(fork.profileDir, fork.id, fork.path, p.source) : undefined;
+        const split = runtime === 'codex' ? fork?.split : undefined;
         const ancestors: { id: number; nid: string }[] = [];
         let visible = false;
         for (const prefix of split?.ancestors ?? []) {

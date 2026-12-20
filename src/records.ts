@@ -24,16 +24,22 @@
  * - Across runtimes nothing native carries over: the visible history (text, tool calls and results) is translated, and reasoning
  *   is left behind, because each provider's is readable only by itself.
  */
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { constants as zlib, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import { appendFileSync, closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { constants as zlib, createZstdDecompress, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { CompanyContext, DEFAULT_COMPANY } from './company.ts';
 
 
 export type RecordLine = { seq: number; at: string; src: 'claude' | 'codex' | 'gemini' | 'harness'; nid?: string; sub?: string; inherited?: true; e: any };
 export class CodexForkHistoryError extends Error {}
+/** A saved prefix of one rollout file. `ordinal`: the boundary's exclusive end ordinal, when the prefix is a history link. */
+type RolloutPart = { path: string; end: number; ordinal?: number };
+/** One thread's saved history: its generations' prefixes, oldest first. */
+type RolloutPrefix = { nid: string; parts: RolloutPart[]; timestamp?: string };
+/** A Codex fork's history: the fork itself, the selected thread it continues, and earlier threads, oldest first. */
+export type CodexForkSplit = { fork: RolloutPrefix; selected?: RolloutPrefix; ancestors: RolloutPrefix[] };
 type Entry = { type: string; uuid?: string; timestamp?: string; [k: string]: unknown };
 export type Turnlet =
   | { role: 'user' | 'assistant'; kind: 'text'; text: string }
@@ -265,7 +271,6 @@ function codexRolloutFile(codexHome: string | undefined, nid: string, matches?: 
 }
 
 type RolloutEntry = { type: string; ordinal?: number; payload?: any };
-type RolloutPrefix = { nid: string; path: string; end: number; ordinal?: number; timestamp?: string };
 const MAX_INHERITED_CODEX_BYTES = 64 * 1024 * 1024;
 const MAX_CODEX_FORK_ANCESTORS = 64;
 const MAX_CODEX_ROLLOUT_LINE_BYTES = 64 * 1024 * 1024;
@@ -327,8 +332,88 @@ function rolloutHeader(path: string, end: number, allowFinalLine = false): Rollo
   for (const entry of rolloutPrefix(path, end, allowFinalLine)) return entry;
 }
 
-/** Resolve each Codex-supplied prefix from metadata only. The newest source prefix belongs to the active record if it matches the selected thread. */
-function codexForkImport(home: string | undefined, nid: string, file: string | undefined, source: string) {
+/**
+ * Stream a compressed rollout's decoded bytes to `take` until it returns false or `end` bytes have passed. Memory stays bounded
+ * by the stream buffers, however large the file decodes. Returns the number of decoded bytes passed.
+ */
+async function decodeCompressedRollout(path: string, end: number, take: (chunk: Buffer) => boolean | void): Promise<number> {
+  const input = createReadStream(path, { highWaterMark: 256 * 1024 }), decoder = createZstdDecompress();
+  input.on('error', error => decoder.destroy(error));
+  input.pipe(decoder);
+  let total = 0;
+  try {
+    for await (const chunk of decoder as AsyncIterable<Buffer>) {
+      const part = chunk.subarray(0, Math.min(chunk.length, end - total));
+      total += part.length;
+      if (take(part) === false || total >= end) break;
+    }
+  } catch (error) {
+    if (error instanceof CodexForkHistoryError) throw error;
+    throw new CodexForkHistoryError('Codex fork history could not be decompressed.');
+  } finally { input.destroy(); decoder.destroy(); }
+  return total;
+}
+
+/** The first entry of a compressed rollout. */
+async function compressedRolloutHeader(path: string): Promise<RolloutEntry | undefined> {
+  const parts: Buffer[] = [];
+  let length = 0;
+  await decodeCompressedRollout(path, MAX_CODEX_ROLLOUT_LINE_BYTES + 1, chunk => {
+    const newline = chunk.indexOf(10);
+    const part = newline >= 0 ? chunk.subarray(0, newline) : chunk;
+    parts.push(part);
+    length += part.length;
+    return newline < 0;
+  });
+  if (length > MAX_CODEX_ROLLOUT_LINE_BYTES) throw new CodexForkHistoryError('A Codex rollout entry exceeds the import limit.');
+  return parseRolloutEntry(parts, length);
+}
+
+/**
+ * Find the rollout file a history link names. Codex names a thread's first generation `rollout-<ts>-<thread>.jsonl` and later
+ * generations `rollout-<ts>-<thread>_<generation>.jsonl`, and compresses older ones to `.jsonl.zst`. A link names the physical ID:
+ * the thread for a first generation, the suffix for a later one. Every header carries the thread ID, so a candidate is accepted only
+ * when its header agrees with its file name. Returns the file and the thread it belongs to.
+ */
+async function codexGeneration(profile: string, link: string) {
+  for (const sub of ['sessions', 'archived_sessions']) {
+    const dir = join(profile, sub);
+    if (!existsSync(dir)) continue;
+    const candidates = (readdirSync(dir, { recursive: true }) as string[]).map(name => {
+      const file = basename(name), compressed = file.endsWith('.jsonl.zst');
+      const stem = file.slice(0, compressed ? -'.jsonl.zst'.length : -'.jsonl'.length);
+      return { name, stem, compressed, rollout: file.startsWith('rollout-') && (compressed || file.endsWith('.jsonl')) };
+    }).filter(c => c.rollout && (c.stem.endsWith('-' + link) || c.stem.endsWith('_' + link)))
+      .sort((a, b) => Number(a.compressed) - Number(b.compressed));
+    for (const candidate of candidates) {
+      const path = profileRolloutPath(profile, join(dir, candidate.name));
+      const header = candidate.compressed ? await compressedRolloutHeader(path) : rolloutHeader(path, statSync(path).size);
+      const thread = header?.type === 'session_meta' ? header.payload?.id : undefined;
+      if (typeof thread !== 'string' || !CODEX_THREAD_ID.test(thread)) continue;
+      if (thread === link ? candidate.stem.endsWith('-' + link) && !candidate.stem.includes(`-${thread}_`) : candidate.stem.endsWith(`-${thread}_${link}`))
+        return { path, thread, compressed: candidate.compressed };
+    }
+  }
+}
+
+/** Decode a compressed generation's saved prefix into a plain file in `spool`, reading no further than the boundary. */
+async function spoolCompressedPrefix(path: string, end: number, out: string): Promise<string> {
+  const fd = openSync(out, 'wx');
+  try {
+    const decoded = await decodeCompressedRollout(path, end, chunk => { writeFileSync(fd, chunk); });
+    if (decoded < end) throw new CodexForkHistoryError('Codex fork history is truncated.');
+  } finally { closeSync(fd); }
+  return out;
+}
+
+const CODEX_THREAD_ID = /^[A-Za-z0-9_-]{1,180}$/;
+
+/**
+ * Resolve each Codex-supplied prefix from metadata. Consecutive generations of one thread become one prefix, so the thread appears
+ * once. The newest source prefix belongs to the active record if it matches the selected thread. Compressed prefixes are decoded
+ * into `spool`, which the caller removes once the import is written.
+ */
+async function codexForkImport(home: string | undefined, nid: string, file: string | undefined, source: string, spool: string): Promise<CodexForkSplit | undefined> {
   const profile = home || join(homedir(), '.codex');
   const leaf = file ?? codexRolloutFile(profile, nid);
   if (!leaf || !existsSync(leaf)) return;
@@ -336,27 +421,33 @@ function codexForkImport(home: string | undefined, nid: string, file: string | u
   let header = rolloutHeader(leaf, end, true);
   if (header?.type !== 'session_meta' || header.payload?.history_base == null) return;
   if (header.payload.id !== nid) throw new CodexForkHistoryError('Codex fork rollout does not match the new thread.');
-  const fork: RolloutPrefix = { nid, path: profileRolloutPath(profile, leaf), end };
-  const prefixes: RolloutPrefix[] = [], seen = new Set([nid]);
+  const fork: RolloutPrefix = { nid, parts: [{ path: profileRolloutPath(profile, leaf), end }] };
+  const prefixes: RolloutPrefix[] = [], links = new Set([nid]), threads = new Set([nid]);
   while (header.payload?.history_base != null) {
-    const { thread_id: parent, end_ordinal_exclusive: ordinal, end_byte_offset: cutoff } = header.payload.history_base;
-    if (header.payload.history_mode !== 'paginated' || typeof parent !== 'string' || !/^[A-Za-z0-9_-]{1,180}$/.test(parent) ||
-        seen.has(parent) || !Number.isSafeInteger(ordinal) || ordinal <= 0 || !Number.isSafeInteger(cutoff) || cutoff <= 0)
+    const { thread_id: link, end_ordinal_exclusive: ordinal, end_byte_offset: cutoff } = header.payload.history_base;
+    if (header.payload.history_mode !== 'paginated' || typeof link !== 'string' || !CODEX_THREAD_ID.test(link) ||
+        links.has(link) || !Number.isSafeInteger(ordinal) || ordinal <= 0 || !Number.isSafeInteger(cutoff) || cutoff <= 0)
       throw new CodexForkHistoryError('Invalid Codex fork history boundary.');
-    seen.add(parent);
-    const path = codexRolloutFile(profile, parent, candidate => {
-      const resolved = profileRolloutPath(profile, candidate);
-      const first = rolloutHeader(resolved, statSync(resolved).size);
-      return first?.type === 'session_meta' && first.payload?.id === parent;
-    });
-    if (!path) throw new CodexForkHistoryError('Codex fork source rollout is unavailable.');
-    const resolved = profileRolloutPath(profile, path);
-    header = rolloutHeader(resolved, cutoff);
-    if (header?.type !== 'session_meta' || header.payload?.id !== parent)
+    links.add(link);
+    const generation = await codexGeneration(profile, link);
+    if (!generation) throw new CodexForkHistoryError('Codex fork source rollout is unavailable.');
+    const path = generation.compressed
+      ? await spoolCompressedPrefix(generation.path, cutoff, join(spool, `${links.size}.jsonl`))
+      : generation.path;
+    header = rolloutHeader(path, cutoff);
+    if (header?.type !== 'session_meta' || header.payload?.id !== generation.thread)
       throw new CodexForkHistoryError('Codex fork source does not match its history boundary.');
+    const part = { path, end: cutoff, ordinal };
+    let prefix = prefixes.at(-1);
+    if (prefix?.nid === generation.thread) prefix.parts.unshift(part);
+    else {
+      // A thread's generations link to each other directly. Returning to a thread after another is not a history Codex writes.
+      if (threads.has(generation.thread)) throw new CodexForkHistoryError('Invalid Codex fork history boundary.');
+      threads.add(generation.thread);
+      prefixes.push(prefix = { nid: generation.thread, parts: [part] });
+    }
     const timestamp = header.payload.timestamp;
-    prefixes.push({ nid: parent, path: resolved, end: cutoff, ordinal,
-      timestamp: typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp)) ? new Date(timestamp).toISOString() : undefined });
+    if (typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp))) prefix.timestamp = new Date(timestamp).toISOString();
   }
   const selected = prefixes[0]?.nid === source ? prefixes.shift() : undefined;
   return { fork, selected, ancestors: prefixes.reverse() };
@@ -365,22 +456,26 @@ function codexForkImport(home: string | undefined, nid: string, file: string | u
 /** Write one record in bounded batches. Inherited rows do not count towards the cursor in the native fork file. */
 function writeCodexImport(sessionId: number, nid: string, prefix: RolloutPrefix, visible: boolean, inherited = false) {
   const st = state(sessionId), at = new Date().toISOString();
-  let lines = 0, last: RolloutEntry | undefined, output = '';
+  let lines = 0, output = '';
   const fd = openSync(recordPath(sessionId), 'a');
   try {
-    for (const e of rolloutPrefix(prefix.path, prefix.end)) {
-      if (!lines && (e.type !== 'session_meta' || e.payload?.id !== prefix.nid))
+    for (const part of prefix.parts) {
+      let first: RolloutEntry | undefined, last: RolloutEntry | undefined;
+      for (const e of rolloutPrefix(part.path, part.end)) {
+        if (!first && (e.type !== 'session_meta' || e.payload?.id !== prefix.nid))
+          throw new CodexForkHistoryError('Codex fork source does not match its history boundary.');
+        first ??= e;
+        last = e;
+        output += JSON.stringify({ seq: ++st.seq, at, src: 'codex', nid, ...(inherited ? { inherited: true } : {}), e }) + '\n';
+        if (output.length >= 256 * 1024) { writeFileSync(fd, output); output = ''; }
+        lines++;
+        if (e.type === 'response_item' && visibleCodexItem(e.payload)) visible = true;
+        if (e.type === 'compacted' && Array.isArray(e.payload?.replacement_history))
+          visible = e.payload.replacement_history.some(visibleCodexItem);
+      }
+      if (!first || (part.ordinal !== undefined && last?.ordinal !== part.ordinal - 1))
         throw new CodexForkHistoryError('Codex fork source does not match its history boundary.');
-      last = e;
-      output += JSON.stringify({ seq: ++st.seq, at, src: 'codex', nid, ...(inherited ? { inherited: true } : {}), e }) + '\n';
-      if (output.length >= 256 * 1024) { writeFileSync(fd, output); output = ''; }
-      lines++;
-      if (e.type === 'response_item' && visibleCodexItem(e.payload)) visible = true;
-      if (e.type === 'compacted' && Array.isArray(e.payload?.replacement_history))
-        visible = e.payload.replacement_history.some(visibleCodexItem);
     }
-    if (!lines || (prefix.ordinal !== undefined && last?.ordinal !== prefix.ordinal - 1))
-      throw new CodexForkHistoryError('Codex fork source does not match its history boundary.');
     if (output) writeFileSync(fd, output);
   } finally { closeSync(fd); }
   if (!inherited) st.codex.set(nid, (st.codex.get(nid) ?? 0) + lines);
