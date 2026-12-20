@@ -12,7 +12,7 @@ import { BROADCAST_TYPE, Harness, HarnessError, LIMIT_RESUME, RoleAccountUnavail
 import { waitInputs, waitingOn } from './waiting.ts';
 import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import { freshReading, knownExhaustion } from './worker-selection.ts';
-import { exhaustedQuotaKeys, quotaReply } from './quota-hold.ts';
+import { applicableQuotaHold, exhaustedQuotaKeys, quotaReply } from './quota-hold.ts';
 import type { Account, MigrationOutcome, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
 import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
 import { ThreadArchiver, recordNativeThread, setClaudeArchived } from './thread-archive.ts';
@@ -144,7 +144,9 @@ function executionRole(h: Harness, s: Session) {
 type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; cwd?: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox; workspace?: ReturnType<Host['workspace']> };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
-export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: { until?: string; reason: string; window?: string; initialUnanswered?: boolean }; paused?: boolean; restarting?: boolean; interrupted?: boolean;
+// A null window records a structured rejection whose quota window the adapter could not identify.
+type RuntimeLimit = { until?: string; reason: string; window?: string | null; initialUnanswered?: boolean };
+export type Outcome = { error?: string; completedNormally?: true; totals?: Totals; spend?: Spend; cache?: TurnCache; unanswered?: string[]; unansweredConvs?: number[]; answeredConvs?: number[]; retryable?: false; transient?: true; limited?: RuntimeLimit; paused?: boolean; restarting?: boolean; interrupted?: boolean;
   /** The Antigravity quota cluster this turn joined. */
   quotaCluster?: number };   // paused: the host stopped it for a "Pause now" (T-43)   // interrupted: stopped on request (session_interrupt); lands idle   // limited: the account hit a usage limit   // retryable false: retrying would fail the same way (no usable account)
 
@@ -659,7 +661,6 @@ export class Host {
       this.opts.log(`[S-${id}] paused: stopping the turn in progress`);
       live.abort();
     }
-    const held = new Map<number, boolean>();
     // a paused agent's queued session waits, including a worker's first one (T-43)
     // With other companies' hosts on the same cap, a company that found no free slot is first for the next one.
     let waiting = false;
@@ -672,12 +673,15 @@ export class Host {
         const outage = this.outageState(s.id);
         if (outage.heldAt && Date.now() < Date.parse(outage.heldAt) + outageDelay(s.id, outage.attempts)) continue;
       }
-      const a = this.h.dispatchAccount(s);
+      const { account: a, model } = this.h.dispatchTarget(s);
       if (a) {
-        if (!held.has(a.id)) held.set(a.id, this.isHeld(a));
-        if (held.get(a.id)) { this.onExhausted(s, a); continue; }   // waits for the reset, or its role moves the work
-        if (this.waitsOnExhaustion(s, a)) continue;
-        if (this.movesOnKnownExhaustion(s, a)) continue;
+        const hold = this.dispatchHold(a, model);
+        if (hold) {
+          if (!this.h.switchState(s).pending) this.onExhausted(s, a, hold);
+          continue;
+        }
+        if (this.waitsOnExhaustion(s, a, model)) continue;
+        if (this.movesOnKnownExhaustion(s, a, model)) continue;
       }
       this.exhaustionWait.delete(s.id);
       this.migrationWait.delete(s.id);
@@ -931,15 +935,15 @@ export class Host {
    * again every tick, so a reset or a refreshed reading releases it. Nothing is paused: one model's bucket says nothing about the
    * account's other models.
    */
-  private waitsOnExhaustion(s: Session, a: Account): boolean {
+  private waitsOnExhaustion(s: Session, a: Account, model: string | null): boolean {
     const st = this.h.switchState(s);
-    const known = st.explicit && !st.pending ? knownExhaustion(a, s.model) : null;
+    const known = st.explicit && !st.pending ? knownExhaustion(a, model) : null;
     if (!known) return false;
     if (this.exhaustionWait.get(s.id) !== known.key) {
       this.exhaustionWait.set(s.id, known.key);
       const until = known.resets_at ? ` until ${known.resets_at}` : ' until usage is refreshed';
-      this.transcript(s.id, `WAITING: ${a.name} has used all of ${known.key} for ${s.model}${until}`);
-      this.opts.log(`[S-${s.id}] waiting: ${a.name} ${known.key} exhausted for ${s.model}${until}`);
+      this.transcript(s.id, `WAITING: ${a.name} has used all of ${known.key} for ${model}${until}`);
+      this.opts.log(`[S-${s.id}] waiting: ${a.name} ${known.key} exhausted for ${model}${until}`);
     }
     return true;
   }
@@ -949,13 +953,11 @@ export class Host {
 
   /**
    * Queued work on an exhausted account: its role may move it (Harness.migrateExhausted). A coordinated provider keeps its own
-   * account handling. A move takes effect from the next tick; a wait is reported once to the agent's managers. Without a given
-   * reason the account's hold supplies it.
+   * account handling. A move takes effect from the next tick; a wait is reported once to the agent's managers.
    */
-  private onExhausted(s: Session, a: Account, exhausted?: { reason: string; until?: string }): MigrationOutcome['outcome'] {
+  private onExhausted(s: Session, a: Account, why: { reason: string; until?: string }): MigrationOutcome['outcome'] {
     if (this.opts.coordinated || hasProviderEntry(this.h)) return 'skip';
-    const h = this.h, pause = h.accountPause(a);
-    const why = exhausted ?? { reason: pause?.reason ?? 'usage limit reached', until: pause?.until };
+    const h = this.h;
     let r: MigrationOutcome;
     try { r = h.migrateExhausted(s.id, { account_id: a.id, ...why }); }
     catch (e) { r = { outcome: 'wait', reason: (e as Error).message }; }
@@ -980,44 +982,46 @@ export class Host {
    * such work, it moves now rather than spending a turn to find out; otherwise it starts as before and a limit hit pauses the
    * account. Pinned pairs are handled by waitsOnExhaustion; a pending switch dispatches toward its own target.
    */
-  private movesOnKnownExhaustion(s: Session, a: Account): boolean {
+  private movesOnKnownExhaustion(s: Session, a: Account, model: string | null): boolean {
     const st = this.h.switchState(s);
     if (st.explicit || st.pending || s.account_id !== a.id) return false;
-    const known = knownExhaustion(a, s.model);
+    const known = knownExhaustion(a, model);
     if (!known) return false;
     return this.onExhausted(s, a, { reason: `${known.key} used up`, until: known.resets_at ?? undefined }) !== 'skip';
   }
 
-  /** Is this account paused for a usage limit? A pause whose time has passed is lifted here, once. */
-  private isHeld(a: Account): boolean {
-    if (this.h.accountPause(a)) return true;
-    if (a.usage_json && JSON.parse(a.usage_json).paused_until) {
+  /** Expire account storage only after every hold has elapsed. Dispatch checks each model independently. */
+  private dispatchHold(a: Account, model: string | null) {
+    const holds = this.h.accountHolds(a);
+    if (!holds.length && a.usage_json && JSON.parse(a.usage_json).paused_until) {
       this.h.pauseAccount(a.id, null);
       this.opts.log(`[host] ${a.name}: limit reset time reached, resuming its sessions`);
       this.usageSoon();
     }
-    return false;
+    return applicableQuotaHold(a.provider, holds, model);
   }
 
   /**
    * Hold the account until its reset or a newer quota reading confirms recovery. Without a runtime reset,
    * hold for at least 15 minutes unless usage confirms recovery, and let the next probe extend that deadline.
    */
-  private pauseFor(a: Account, limited: NonNullable<Outcome['limited']>, me: Staff) {
+  private pauseFor(a: Account, limited: RuntimeLimit, me: Staff) {
     const h = this.h, since = Date.now(), current = h.account(a.id), holds = h.accountHolds(current);
     const runtimeReset = Date.parse(limited.until ?? '');
     const provisional = !(runtimeReset > since);
     const until = new Date(provisional ? since + 15 * 60_000 : runtimeReset).toISOString();
-    const keys = limited.window ? [limited.window] : exhaustedQuotaKeys(freshReading(current, since), since);
-    h.setAccountHolds(a.id, [...holds, { until, reason: limited.reason, quota: { since, keys, provisional } }]);
+    const keys = limited.window === undefined ? exhaustedQuotaKeys(freshReading(current, since), since)
+      : limited.window === null ? [] : [limited.window];
+    h.setAccountHolds(a.id, [...holds, { until, reason: limited.reason,
+      quota: { since, keys, provisional, ...(limited.window === null ? { unclassified: true } : {}) } }]);
     try { this.opts.onAccountLimited?.(a); }
     catch (e) { this.opts.log(`[host] ${a.name}: could not hold the same sign-in in other companies: ${(e as Error).message}`); }
     this.usageSoon();
     if (!holds.length) {
-      this.opts.log(`[host] ${a.name}: usage limit reached (${limited.reason}); holding its sessions until ${until}`);
+      this.opts.log(`[host] ${a.name}: usage limit reached (${limited.reason}); holding affected sessions until ${until}`);
       h.emit({ type: 'account.limited', entity: ['account', a.id], actor: me.id, urgent: true,
         notify: h.staffList().filter(x => x.kind === 'human' && x.status === 'active').map(x => x.id),
-        summary: `The ${a.name} account reached its usage limit (${limited.reason}). Its agents are paused until ${new Date(until).toLocaleString()} and resume by themselves.` });
+        summary: `The ${a.name} account reached a usage limit (${limited.reason}). Affected sessions wait until ${new Date(until).toLocaleString()} and resume by themselves.` });
     }
   }
 
@@ -1206,7 +1210,7 @@ export class Host {
         try {
           h.importedSessionCwd(s);
           if (s.import_pending) h.validateImportProfile(s, this.accountOf(s));
-          else if (s.import_fork) h.validateImportProfile(s, h.dispatchAccount(s));
+          else if (s.import_fork) h.validateImportProfile(s, h.dispatchTarget(s).account);
         } catch (error) { refusal = (error as Error).message; return; }
         const claimed = this.claimTurn(s, me, tag);
         // A session that starts settles any earlier start failure: this one never passes through queuePrompt again.
@@ -1307,9 +1311,14 @@ export class Host {
       h.validateSessionExecution(s);
       h.validateImportProfile(s, account);
     } catch (e) { invalidExecution = (e as Error).message; }
+    const turnModel = h.quotaModel(s.runtime, s.model, h.switchState(s).backend_default);
     if (invalidExecution) {
       // No provider saw this work. Retain it for recovery and do not automatically retry an incompatible execution tuple.
       out = { error: invalidExecution, retryable: false, unanswered: [prompt], unansweredConvs: startConvs };
+      initialCarried = true;
+    } else if (h.accountPause(account, turnModel)) {
+      // A hold may arrive after claim, or a failed switch may leave the turn on its held source.
+      out = { error: 'aborted by host', unanswered: [prompt], unansweredConvs: startConvs };
       initialCarried = true;
     } else try {
       const { value, default_effort, unsupported } = h.sessionEffort(s);
@@ -1663,7 +1672,7 @@ export class Host {
           // Network off removes Claude's web tools. It does not restrict Bash networking on native Windows.
           disallowedTools: [...CLAUDE_BACKGROUND_TOOLS, ...(network.on ? [] : CLAUDE_WEB_TOOLS)],
           settingSources: [],                   // isolated: no user/project settings, memory files or extra MCP servers leak in
-          model: s.model ?? (h.switchState(s).backend_default ? undefined : process.env.HARNESS_MODEL),
+          model: h.quotaModel('claude', s.model, h.switchState(s).backend_default) ?? undefined,
           effort: effort as import('@anthropic-ai/claude-agent-sdk').Options['effort'],
           env,
           resume: s.sdk_session_id ?? undefined,
@@ -1728,7 +1737,8 @@ export class Host {
     const unanswered = lost.map(x => x.asPrompt!), unansweredConvs = lost.flatMap(x => x.convs ?? []);
     const answeredConvs = [...sent].filter(([u]) => answered.has(u)).flatMap(([, x]) => x.convs ?? []);
     const limitType = rejected?.rateLimitType;
-    const window = limitType && /^(five_hour|seven_day(?:_opus|_sonnet)?)$/.test(limitType) ? `claude:${limitType}` : undefined;
+    const window = rejected && (!rejected.limitScope && rejected.errorCode !== 'credits_required'
+      && limitType && /^(five_hour|seven_day(?:_opus|_sonnet)?)$/.test(limitType) ? `claude:${limitType}` : null);
     const limited = error !== 'aborted by host' && ((rejected && !completedNormally) || isLimitError(error)) ? {
       until: rejected?.resetsAt ? new Date(rejected.resetsAt < 1e12 ? rejected.resetsAt * 1000 : rejected.resetsAt).toISOString() : undefined,
       reason: limitType ? `${LIMIT_NAMES[limitType] ?? limitType} limit` : error?.replace(/^.*?(you'?ve hit|usage limit|rate limit)/i, '$1').slice(0, 160) ?? 'usage limit reached',

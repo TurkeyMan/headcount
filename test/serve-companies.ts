@@ -396,6 +396,37 @@ try {
   probe = async () => { throw new Error('no provider probe in this test'); };
   pass('one usage poll releases a shared limit across all companies while Host pauses still govern dispatch');
 
+  // A model-only limit still follows a shared sign-in, but only matching work waits on it.
+  const fable = 'claude-fable-5-2', opus = 'claude-opus-5-5', fableKey = 'claude:model:Fable';
+  const modelWork = IDS.map(id => {
+    const h = companyH(id), account = h.account('claude');
+    const fableJob = queue(h, 'worker', 'claude', 'Fable waits for its reset', fable);
+    h.db.run(`UPDATE sessions SET updated_at='2025-01-01' WHERE id=?`, fableJob);
+    h.hire({ handle: 'opus-worker', kind: 'agent', position: 'coder' });
+    const opusJob = queue(h, 'opus-worker', 'claude', 'Opus can use the same sign-in', opus);
+    return { h, account, fableJob, opusJob };
+  });
+  const source = companyH('openwatt');
+  source.setAccountUsage(owClaude.id, { ok: true, checked_at: new Date().toISOString(), models: [{ id: fable }, { id: opus }], windows: [
+    { key: fiveHour, label: '5-hour', used_pct: 32.6, resets_at: until },
+    { key: weekly, label: 'Weekly', used_pct: 77.2, resets_at: until },
+    { key: fableKey, label: 'Fable', used_pct: 100, resets_at: until },
+  ] });
+  // Match the persisted scope from the incident. The original SDK rejection was unavailable.
+  source.pauseAccount(owClaude.id, until, 'weekly limit', { since: Date.now(), keys: [fableKey] });
+  group.sync();
+  tickAll(); await settle(); tickAll(); await settle();
+  for (const { h, account, fableJob, opusJob } of modelWork) {
+    assert.deepEqual(h.accountHolds(h.account(account.id)).map(hold => hold.quota?.keys), [[fableKey]], `${h.context.id} keeps the shared hold`);
+    assert.equal(session(h, fableJob).status, 'queued', `${h.context.id} keeps Fable queued`);
+    assert.equal(session(h, opusJob).turns, 1, `${h.context.id} dispatches Opus on the shared sign-in`);
+  }
+  for (const { h, account, fableJob } of modelWork) {
+    h.pauseAccount(account.id, null);
+    h.db.run(`UPDATE sessions SET status='done' WHERE id=?`, fableJob);
+  }
+  pass('a Fable-only hold follows the shared sign-in and leaves Opus eligible in every company');
+
   // Usage readings: the first company on a sign-in owns its reading; the others store a copy without history or alerts.
   const reading = { ok: true, checked_at: new Date().toISOString(), windows: [{ key: 'five_hour', label: '5h', used_pct: 40, resets_at: until }], models: [{ id: 'claude-fixture' }] };
   const hcClaude = hc.h.accounts().find(a => a.name === 'claude')!;

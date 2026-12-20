@@ -193,10 +193,10 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     // stopped: finished a turn recently and will wake on the next notice. sleeping: nothing for a long while, or no session at all.
     const asking = h.db.get<{ n: number }>(`SELECT COUNT(*) n FROM requests WHERE asker_id=? AND status='open'`, s.id)!.n;
     // Held work waits on the account it would dispatch on, including the target of a queued switch.
-    const account = live?.status === 'queued' ? h.dispatchAccount(live) : null;
+    const { account, model } = live?.status === 'queued' ? h.dispatchTarget(live) : { account: null, model: null };
     const sw = live && h.switchState(live);
-    const exhausted = live && account && sw?.explicit && !sw.pending ? knownExhaustion(account, live.model) : null;
-    const pause = h.accountPause(account) ?? (exhausted ? { until: exhausted.resets_at } : null);
+    const exhausted = account && sw?.explicit && !sw.pending ? knownExhaustion(account, model) : null;
+    const pause = h.accountPause(account, model) ?? (exhausted ? { until: exhausted.resets_at } : null);
     // T-43: paused by a person (staff.status); pausing = paused, but the turn in progress is still finishing
     const state = s.status === 'retired' ? 'retired' : s.status === 'paused' ? (live?.status === 'running' ? 'pausing' : 'paused')
       : live?.status === 'running' ? 'working' : pause ? 'held' : live?.status === 'queued' ? 'queued' : asking ? 'needs_input'
