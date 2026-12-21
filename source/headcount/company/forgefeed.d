@@ -289,7 +289,7 @@ final class ForgeFeed
     }
 
     // People, managers and company-wide roles read any linked repository; a project's role reads its project's.
-    private bool mayRead(StaffId by, SessionId session, ProjectId project)
+    package bool mayRead(StaffId by, SessionId session, ProjectId project)
     {
         const me = company.org.staff(by);
         if (me.status == StaffStatus.retired) return false;

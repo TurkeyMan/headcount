@@ -16,9 +16,10 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json, parseJsonString;
 
-import headcount.db : DB, found, ftsQuery;
+import headcount.db : DB, found, ftsQuery, P;
 import headcount.company : Company;
 import headcount.company.tags : Tags;
+import headcount.company.peerchats : reader, VISIBLE;
 import headcount.company.types;
 
 enum KnowledgeType : string
@@ -106,6 +107,9 @@ final class KnowledgeSearch
         const key = sha256Of(Json([Json(identity), Json(by.value), Json(kinds.map!(k => Json(cast(string) k.type)).array), Json(tags.dup.sort.map!(t => Json(t)).array), Json(query)]).toString)
             .toHexString.idup;
         const at = revision();
+        // Another person's cross-company chat is left out before anything is scanned or counted.
+        string candidates(const Kind k) => k.type == KnowledgeType.conversations ? "conversations c WHERE " ~ VISIBLE : k.table ~ " WHERE 1=1";
+        P[] bound(const Kind k) => k.type == KnowledgeType.conversations ? [reader(by)] : null;
         long[KnowledgeType] before = [KnowledgeType.articles: 0, KnowledgeType.conversations: 0, KnowledgeType.tickets: 0];
         if (q.continuation.length)
         {
@@ -122,7 +126,7 @@ final class KnowledgeSearch
             foreach (type; [KnowledgeType.articles, KnowledgeType.conversations, KnowledgeType.tickets]) before[type] = cursor["before"][cast(string) type].get!long;
         }
         else
-            foreach (k; kinds) before[k.type] = db.get("SELECT COALESCE(MAX(id),0)+1 AS n FROM " ~ k.table)["n"].get!long;
+            foreach (k; kinds) before[k.type] = db.get("SELECT COALESCE(MAX(id),0)+1 AS n FROM " ~ candidates(k), bound(k))["n"].get!long;
 
         auto result = Json.emptyObject, counts = Json.emptyObject;
         static struct Facet
@@ -143,7 +147,7 @@ final class KnowledgeSearch
         {
             if (!before[k.type]) continue;
             long count;
-            foreach (candidate; db.all("SELECT id FROM " ~ k.table ~ " WHERE id<? ORDER BY id DESC LIMIT ?", before[k.type], CANDIDATES))
+            foreach (candidate; db.all("SELECT id FROM " ~ candidates(k) ~ " AND id<? ORDER BY id DESC LIMIT ?", bound(k), before[k.type], CANDIDATES))
             {
                 if (scanned && MonoTime.currTime >= deadline) break;
                 const id = candidate["id"].get!long;
@@ -169,7 +173,7 @@ final class KnowledgeSearch
                 }
             }
             counts[cast(string) k.type] = count;
-            if (!db.get("SELECT id FROM " ~ k.table ~ " WHERE id<? LIMIT 1", before[k.type]).found) before[k.type] = 0;
+            if (!db.get("SELECT id FROM " ~ candidates(k) ~ " AND id<? LIMIT 1", bound(k), before[k.type]).found) before[k.type] = 0;
         }
         const complete = kinds.all!(k => before[k.type] == 0);
         if (revision() != at) fail("Knowledge changed during this search. Start a new search.");

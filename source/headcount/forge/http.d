@@ -36,6 +36,13 @@ struct Answer
 interface Wire
 {
     Answer send(Ask ask);
+
+    /**
+     * Send a request and take its answer as it comes, however long it is. `wanted` sees the status and the
+     * headers and says whether the body is to be read; if so each part of it goes to `part` in turn. What
+     * either of them throws ends the request and is thrown on. The limit of the request does not apply.
+     */
+    void stream(Ask ask, scope bool delegate(const Answer head) wanted, scope void delegate(const(ubyte)[]) part);
 }
 
 /// The network.
@@ -72,6 +79,61 @@ final class Network : Wire
         }
         return answer;
     }
+
+    void stream(Ask ask, scope bool delegate(const Answer head) wanted, scope void delegate(const(ubyte)[]) part)
+    {
+        import std.string : toLower;
+        import std.uni : toUpper;
+        import vibe.http.client : HTTPClientSettings, requestHTTP;
+        import vibe.http.common : httpMethodFromString;
+
+        auto settings = new HTTPClientSettings;
+        settings.connectTimeout = ask.timeout;
+        settings.readTimeout = ask.timeout;
+        // What the caller's own delegates throw is theirs, and is not put down to the network.
+        Exception theirs;
+        try
+        {
+            requestHTTP(ask.url, (scope req) {
+                req.method = httpMethodFromString(ask.method.toUpper);
+                foreach (name, value; ask.headers) req.headers[name] = value;
+            }, (scope res) {
+                Answer head;
+                head.status = res.statusCode;
+                foreach (name, value; res.headers.byKeyValue) head.headers[name.toLower] = value;
+                try
+                {
+                    if (!wanted(head)) return;
+                }
+                catch (Exception e)
+                {
+                    theirs = e;
+                    return;
+                }
+                auto buffer = new ubyte[](64 * 1024);
+                auto reader = res.bodyReader;
+                while (!reader.empty)
+                {
+                    const most = reader.leastSize;
+                    auto got = buffer[0 .. most < buffer.length ? cast(size_t) most : buffer.length];
+                    reader.read(got);
+                    try part(got);
+                    catch (Exception e)
+                    {
+                        theirs = e;
+                        // The rest is not wanted, and the connection with it.
+                        res.disconnect();
+                        return;
+                    }
+                }
+            }, settings);
+        }
+        catch (Exception e)
+        {
+            if (theirs is null) throw new ForgeError("no answer from " ~ hostOf(ask.url) ~ ": " ~ e.msg);
+        }
+        if (theirs !is null) throw theirs;
+    }
 }
 
 /// The host a link names, for saying where a request went without saying what it asked.
@@ -96,6 +158,16 @@ version (unittest) final class TestWire : Wire
         asked ~= ask;
         if (answer is null) throw new ForgeError("no answer from " ~ hostOf(ask.url) ~ ": nothing is listening");
         return answer(ask);
+    }
+
+    // The body comes in two parts, as a long one would in several.
+    void stream(Ask ask, scope bool delegate(const Answer head) wanted, scope void delegate(const(ubyte)[]) part)
+    {
+        const whole = send(ask);
+        if (!wanted(Answer(whole.status, cast(string[string]) whole.headers.dup))) return;
+        const bytes = cast(const(ubyte)[]) whole.body;
+        if (bytes.length > 1) part(bytes[0 .. $ / 2]);
+        if (bytes.length) part(bytes[bytes.length > 1 ? $ / 2 : 0 .. $]);
     }
 }
 

@@ -7,7 +7,7 @@
  */
 module headcount.forge.githubapi;
 
-import core.time : Duration, seconds;
+import core.time : Duration, MonoTime, seconds;
 import std.algorithm : canFind, filter, map;
 import std.array : array, join;
 import std.conv : to;
@@ -16,7 +16,8 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json, parseJsonString;
 
-import headcount.forge : ForgeError;
+import headcount.forge : ForgeError, PullHead;
+import artifactReads = headcount.forge.githubartifacts;
 import headcount.forge.http : Answer, Ask, Wire;
 import headcount.forge.repository;
 
@@ -25,6 +26,7 @@ private enum WEB = "https://github.com";
 
 private bool isId(string s) => !s.matchFirst(ctRegex!`^[1-9]\d{0,18}$`).empty;
 private bool isRepositoryName(string s) => !s.matchFirst(ctRegex!`^[A-Za-z0-9-]+/[\w.-]+$`).empty && !s.matchFirst(ctRegex!`/\.{1,2}$`).length;
+private bool isLogin(string s) => !s.matchFirst(ctRegex!`^[A-Za-z0-9-]{1,39}$`).empty;
 private bool isCommit(string s) => !s.matchFirst(ctRegex!`^[a-f0-9]{40}$`).empty;
 private bool isNode(string s) => !s.matchFirst(ctRegex!`^[A-Za-z0-9_=-]{1,200}$`).empty;
 
@@ -58,8 +60,37 @@ private string idOf(const Json j)
 /// How many entries of a feedback list are asked for at once, how many pages one reading takes over all lists, and how often the lists are read from their start.
 enum FEEDBACK_PER_PAGE = 50, FEEDBACK_PAGES = 12, FEEDBACK_SWEEP_MS = 10 * 60_000;
 
+/// How many pages of each issue list one reading takes, and how many labels of an issue and how much of each are shown.
+enum ISSUE_PAGES = 5, LABELS_SHOWN = 30, LABEL_KEPT = 100;
+
+// A time as milliseconds since 1970; -1 when it is none.
+private long msOf(string iso)
+{
+    import std.datetime.systime : SysTime;
+
+    if (stamp(Json(iso)) is null) return -1;
+    try
+    {
+        const t = SysTime.fromISOExtString(iso);
+        return t.toUnixTime!long * 1000 + t.fracSecs.total!"msecs";
+    }
+    catch (Exception) return -1;
+}
+
+// A time in milliseconds as GitHub writes one, to the second.
+private string toSecond(long ms)
+{
+    import std.datetime.systime : SysTime;
+    import std.datetime.timezone : UTC;
+
+    return SysTime.fromUnixTime(ms / 1000, UTC()).toISOExtString;
+}
+
 /// How many times GitHub's other API is asked in one inventory of review threads. Past it the inventory is carried on next time.
 enum THREAD_QUERIES = 40;
+
+/// How long the several readings of one commit's checks may take together.
+enum CHECKS_WITHIN = 30.seconds;
 
 private bool isValidator(string s) => !s.matchFirst(ctRegex!`^(?:W/)?"[ -!#-~]{1,160}"$`).empty;
 
@@ -139,6 +170,22 @@ long limitedUntil(const Answer a, long now)
     return retry > now ? retry : now + 60_000;
 }
 
+/// A repository a token reaches.
+struct Reached
+{
+    string id, name, base;
+}
+
+/// Whose a token is, and every repository it reaches.
+struct Holding
+{
+    string id, login;
+    Reached[] repositories;
+}
+
+/// How long finding out whose a token is may take, and how many pages of repositories are read for it.
+enum HOLDING_WITHIN = 20.seconds, HOLDING_PAGES = 100;
+
 /// GitHub's API, asked with one token.
 final class GitHubApi
 {
@@ -165,6 +212,22 @@ final class GitHubApi
         if (body.length) a.headers["Content-Type"] = "application/json";
         foreach (name, value; more) a.headers[name] = value;
         return wire.send(a);
+    }
+
+    /**
+     * One request whose answer is taken as it comes. With `own` false it goes to storage the API sent a request
+     * on to, at the link given, and carries nothing that says who asks.
+     */
+    void stream(string url, bool own, string accept, Duration timeout, scope bool delegate(const Answer) wanted, scope void delegate(const(ubyte)[]) part)
+    {
+        Ask a = {method: "GET", url: url, timeout: timeout};
+        a.headers = ["Accept": accept, "User-Agent": "headcount"];
+        if (own)
+        {
+            a.headers["Authorization"] = "Bearer " ~ token;
+            a.headers["X-GitHub-Api-Version"] = "2022-11-28";
+        }
+        wire.stream(a, wanted, part);
     }
 
     private static Json parsed(const Answer a)
@@ -240,6 +303,53 @@ final class GitHubApi
         if (idOf(at(repo, "id")) != repositoryId || !isRepositoryName(text(at(repo, "full_name")))) throw new ForgeError("GitHub returned a different repository.");
         return new GitHubRepository(this, repositoryId, text(at(repo, "full_name")));
     }
+
+    /// Whose its token is and every repository it reaches. Refuses in words a person can act on.
+    Holding holding()
+    {
+        try
+        {
+            const until = MonoTime.currTime + HOLDING_WITHIN;
+            Duration left()
+            {
+                const d = until - MonoTime.currTime;
+                if (d <= Duration.zero) unreadable();
+                return d;
+            }
+
+            const user = read("/user", left());
+            auto h = Holding(checked!isId(idOf(at(user, "id"))), checked!isLogin(text(at(user, "login"))));
+            size_t[string] seen;
+            foreach (page; 1 .. HOLDING_PAGES + 1)
+            {
+                const a = ask("GET", "/user/repos?visibility=all&sort=full_name&per_page=100&page=" ~ page.to!string, null, left());
+                if (a.status < 200 || a.status > 299) throw new ForgeRefused("GitHub answered " ~ a.status.to!string ~ ".", a.status, limitedUntil(a, clock()));
+                const list = parsed(a);
+                if (list.type != Json.Type.array || list.length > 100) unreadable();
+                foreach (r; list)
+                {
+                    const repo = Reached(checked!isId(idOf(at(r, "id"))), checked!isRepositoryName(text(at(r, "full_name"))), checked!isRef(text(at(r, "default_branch"))));
+                    // Nothing that is kept may carry the token.
+                    if (repo.name.canFind(token) || repo.base.canFind(token)) unreadable();
+                    if (auto known = repo.id in seen) h.repositories[*known] = repo;
+                    else
+                    {
+                        seen[repo.id] = h.repositories.length;
+                        h.repositories ~= repo;
+                    }
+                }
+                if (a.header("link").matchFirst(ctRegex!`(?:^|,)\s*<[^>]+>;\s*rel="next"`).empty) return h;
+            }
+        }
+        catch (ForgeRefused e)
+        {
+            if (e.retryAt) throw new ForgeError("GitHub rate limited this request. Try again later.");
+            if (e.status == 401 || e.status == 403 || e.status == 404)
+                throw new ForgeError("GitHub rejected the token or its repository access. Check its expiration and permissions.");
+        }
+        catch (Exception) {}
+        throw new ForgeError("Serve could not verify the GitHub user and repositories. Try again.");
+    }
 }
 
 final class GitHubRepository : Repository
@@ -273,6 +383,36 @@ final class GitHubRepository : Repository
         p.mergedAt = stamp(at(raw, "merged_at"));
         if (isCommit(text(at(raw, "merge_commit_sha")))) p.mergeCommit = text(at(raw, "merge_commit_sha"));
         return p;
+    }
+
+    // The merge a pull request's own reading proves: merged, at full commits, into a named branch, at a moment that has passed.
+    private Nullable!MergeProof proven(const Json raw)
+    {
+        import std.datetime.systime : SysTime;
+
+        enum None = Nullable!MergeProof.init;
+        if (at(raw, "merged").type != Json.Type.bool_ || !at(raw, "merged").get!bool) return None;
+        MergeProof m = {head: text(at(at(raw, "head"), "sha")), commit: text(at(raw, "merge_commit_sha")), base: text(at(at(raw, "base"), "ref")), at: text(at(raw, "merged_at"))};
+        if (!isCommit(m.head) || !isCommit(m.commit) || !m.base.length) return None;
+        try
+        {
+            const when = SysTime.fromISOExtString(m.at);
+            if (when.toUnixTime!long * 1000 + when.fracSecs.total!"msecs" > api.clock()) return None;
+        }
+        catch (Exception) return None;
+        const login = text(at(at(raw, "merged_by"), "login"));
+        if (!login.matchFirst(ctRegex!`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$`).empty) m.by = login;
+        return Nullable!MergeProof(m);
+    }
+
+    override PullHead pullHead(long number, MonoTime until) => artifactReads.pullHead(api, path, id_, number, until);
+    override Json runs(RunQuery query, MonoTime until) => artifactReads.runs(api, path, id_, query, until);
+    override Json artifacts(ArtifactQuery query, MonoTime until) => artifactReads.artifacts(api, path, id_, query, until);
+    override Json releases(ReleaseQuery query, MonoTime until) => artifactReads.releases(api, path, query, until);
+
+    override void download(DownloadKind kind, long id, MonoTime until, scope void delegate(const Download) begin, scope void delegate(const(ubyte)[]) part)
+    {
+        artifactReads.download(api, path, id_, kind, id, until, begin, part);
     }
 
     override Pull pull(long number)
@@ -356,9 +496,50 @@ final class GitHubRepository : Repository
         return at(b, "behind_by").get!long;
     }
 
-    override Check[] checks(string head)
+    /**
+     * The suites are read before the checks and again after them. One that changed between may have gained or
+     * finished checks the list of checks missed, so the suites then count as not read. All of it shares one
+     * allowance of time.
+     */
+    override Checks checks(string head, bool suites = false)
     {
-        const b = api.read(path ~ "/commits/" ~ checked!isCommit(head) ~ "/check-runs?filter=latest&per_page=100");
+        import core.time : MonoTime;
+
+        const commit = path ~ "/commits/" ~ checked!isCommit(head), until = MonoTime.currTime + CHECKS_WITHIN;
+        Json get(string rest)
+        {
+            const left = until - MonoTime.currTime;
+            if (left <= Duration.zero) throw new ForgeError("GitHub did not answer in time.");
+            return api.read(commit ~ rest, left < 8.seconds ? left : 8.seconds);
+        }
+
+        // Each suite, and what would differ had it moved on.
+        static struct Listed
+        {
+            CheckSuite suite;
+            string moved;
+        }
+
+        Listed[] inventory()
+        {
+            const b = get("/check-suites?per_page=100");
+            const all = at(b, "check_suites");
+            if (all.type != Json.Type.array || at(b, "total_count").type != Json.Type.int_ || at(b, "total_count").get!long > 100 || all.length != at(b, "total_count").get!long)
+                unreadable("Invalid GitHub check suite inventory");
+            Listed[] found;
+            foreach (s; all)
+            {
+                const count = at(s, "latest_check_runs_count"), app = text(at(at(s, "app"), "slug"));
+                if (text(at(s, "head_sha")) != head || count.type != Json.Type.int_ || count.get!long < 0) unreadable("Invalid GitHub check suite");
+                if (!isId(idOf(at(s, "id"))) || app.matchFirst(ctRegex!`^[\w-]{1,100}$`).empty) unreadable();
+                found ~= Listed(CheckSuite(idOf(at(s, "id")).to!long, app, text(at(s, "status")) == "completed", count.get!long),
+                    text(at(s, "status")) ~ "\n" ~ text(at(s, "conclusion")) ~ "\n" ~ text(at(s, "updated_at")));
+            }
+            return found;
+        }
+
+        const before = suites ? inventory() : null;
+        const b = get("/check-runs?filter=latest&per_page=100");
         const runs = at(b, "check_runs");
         if (runs.type != Json.Type.array || at(b, "total_count").type != Json.Type.int_ || at(b, "total_count").get!long > 100 || runs.length != at(b, "total_count").get!long)
             unreadable("Invalid GitHub check inventory");
@@ -370,12 +551,16 @@ final class GitHubRepository : Repository
             if (link.length < WEB.length + 1 || link[0 .. WEB.length + 1] != WEB ~ "/") unreadable("Invalid GitHub check link");
             if (!name.length || name.length > 200 || name.canFind!(c => c < 0x20) || publisher.matchFirst(ctRegex!`^[\w-]{1,100}$`).empty || !isId(idOf(at(run, "id")))) unreadable();
             const status = text(at(run, "status")), conclusion = text(at(run, "conclusion"));
-            const state = status == "completed" ? conclusion == "success" ? CheckState.success
+            const state = status == "completed" ? conclusion == "success" ? CheckState.success : ["neutral", "skipped"].canFind(conclusion) ? CheckState.neutral
                 : ["failure", "timed_out", "cancelled", "action_required"].canFind(conclusion) ? CheckState.failure : CheckState.other
                 : status == "in_progress" ? CheckState.running : CheckState.queued;
-            found ~= Check(name, publisher, idOf(at(run, "id")).to!long, link, state);
+            const suite = at(at(run, "check_suite"), "id");
+            if (suite.type != Json.Type.undefined && !isId(idOf(suite))) unreadable();
+            found ~= Check(name, publisher, idOf(at(run, "id")).to!long, link, state, suite.type == Json.Type.undefined ? 0 : idOf(suite).to!long);
         }
-        return found;
+        if (!suites) return Checks(found);
+        const after = inventory();
+        return after == before ? Checks(found, after.map!(l => cast() l.suite).array, true) : Checks(found);
     }
 
     // A comment as GitHub lists it. Who it is and where it is must be sound; what describes it falls back.
@@ -469,6 +654,7 @@ final class GitHubRepository : Repository
         string validator;
         Json body;
         bool more; /// the forge says another page follows
+        string date; /// when the forge answered, as it says
     }
 
     private Page conditional(string rest, string validator, size_t limit = 2 * 1024 * 1024)
@@ -478,7 +664,211 @@ final class GitHubRepository : Repository
         if (a.status == 304) return Page(true, validator);
         if (a.status < 200 || a.status > 299) throw new ForgeRefused("GitHub answered " ~ a.status.to!string ~ ".", a.status, limitedUntil(a, api.clock()));
         const tag = a.header("etag");
-        return Page(false, isValidator(tag) ? tag : null, GitHubApi.parsed(a), !a.header("link").matchFirst(ctRegex!`(?:^|,)\s*<[^>]+>;\s*rel="next"`).empty);
+        return Page(false, isValidator(tag) ? tag : null, GitHubApi.parsed(a), !a.header("link").matchFirst(ctRegex!`(?:^|,)\s*<[^>]+>;\s*rel="next"`).empty, a.header("date"));
+    }
+
+    // A comment as GitHub lists it among a repository's issue comments. Those on pull requests are none.
+    private Nullable!Comment issueComment(const Json raw)
+    {
+        const id = checked!isId(idOf(at(raw, "id"))), url = link(at(raw, "html_url"));
+        if (here(url, "pull")) return Nullable!Comment.init;
+        auto on = text(at(raw, "issue_url")).matchFirst(ctRegex!`/issues/([1-9]\d{0,18})$`);
+        if (on.empty || !here(url, "issues") || !url.canFind("/issues/" ~ on[1] ~ "#")) throw new ForgeError("GitHub returned a comment from a different repository");
+        const whole = text(at(raw, "body")), kept = bounded(whole, BODY_KEPT);
+        Comment c = {id: id.to!long, kind: "issue_comment", on: on[1].to!long, url: url, author: login(raw), association: association(raw), body: kept, truncated: kept.length < whole.length,
+            createdAt: stamp(at(raw, "created_at")).length ? stamp(at(raw, "created_at")) : "1970-01-01T00:00:00.000Z", updatedAt: stamp(at(raw, "updated_at"))};
+        if (!c.updatedAt.length) unreadable();
+        return Nullable!Comment(c);
+    }
+
+    // An issue as it is shown and kept: with the first of its labels that can be shown.
+    private Nullable!Issue shownIssue(const Json raw)
+    {
+        auto found = issueOf(raw);
+        if (found.isNull) return found;
+        auto i = found.get;
+        i.labels = i.labels.filter!(l => l.length && l.length <= LABEL_KEPT * 4 && bounded(l, LABEL_KEPT) == l && !l.canFind!(c => c < 0x20 || c == 0x7f)).array;
+        if (i.labels.length > LABELS_SHOWN) i.labels = i.labels[0 .. LABELS_SHOWN];
+        return Nullable!Issue(i);
+    }
+
+    /**
+     * Each list is read by time of change from a mark: the last change read, with the numbers of what was read
+     * at that very second, so that a reading cut short goes on by time and not by position. Each page is read
+     * only if it changed, and a quiet repository costs two answers of "unchanged".
+     */
+    override IssuesRead issues(string kept, string linkedSince = null)
+    {
+        import std.algorithm : max, sort;
+        import std.uri : encodeComponent;
+
+        enum PER = FEEDBACK_PER_PAGE, LIST = 24 * 1024 * 1024;
+        Json cursors = Json.emptyObject;
+        try
+            if (kept.length) cursors = parseJsonString(kept);
+        catch (Exception) {}
+        IssuesRead read = {complete: true};
+        static Json mark(string since, string[] seen = null)
+        {
+            return Json(["since": Json(since), "seen": Json(seen.map!(s => Json(s)).array), "etags": Json.emptyArray, "counts": Json.emptyArray, "firsts": Json.emptyArray]);
+        }
+
+        static Json[] listed(Json body)
+        {
+            if (body.type != Json.Type.array || body.length > PER) throw new ForgeError("Invalid GitHub issue list");
+            Json[] all;
+            foreach (raw; body) all ~= raw;
+            return all;
+        }
+
+        if (at(cursors, "issues").type != Json.Type.object || at(cursors, "comments").type != Json.Type.object)
+        {
+            import std.datetime.systime : parseRFC822DateTime;
+
+            auto got = conditional("/issues?state=open&sort=updated&direction=desc&per_page=" ~ PER.to!string, null, LIST);
+            if (got.unchanged) throw new ForgeError("GitHub returned no issue list");
+            foreach (raw; listed(got.body))
+            {
+                auto issue = shownIssue(raw);
+                if (!issue.isNull) read.issues ~= issue.get;
+            }
+            long now = api.clock();
+            try now = parseRFC822DateTime(got.date).toUnixTime!long * 1000;
+            catch (Exception) {}
+            const since = toSecond(now), linked = msOf(linkedSince) < 0 ? null : toSecond(msOf(linkedSince));
+            read.cursors = Json(["issues": mark(since), "comments": mark(linked.length && linked < since ? linked : since)]).toString;
+            return read;
+        }
+        foreach (kind; ["issues", "comments"])
+        {
+            const was = at(cursors, kind);
+            const at_ = msOf(text(at(was, "since")));
+            if (at_ < 0) unreadable();
+            string[] seen, validators, firsts;
+            long[] counts;
+            if (at(was, "seen").type == Json.Type.array)
+                foreach (s; at(was, "seen")) seen ~= text(s);
+            if (at(was, "etags").type == Json.Type.array)
+                foreach (e; at(was, "etags")) validators ~= text(e);
+            if (at(was, "counts").type == Json.Type.array)
+                foreach (c; at(was, "counts")) counts ~= c.type == Json.Type.int_ ? c.get!long : 0;
+            if (at(was, "firsts").type == Json.Type.array)
+                foreach (f; at(was, "firsts")) firsts ~= text(f);
+            void reach(size_t pages)
+            {
+                if (validators.length < pages) validators.length = pages;
+                if (counts.length < pages) counts.length = pages;
+                if (firsts.length < pages) firsts.length = pages;
+            }
+            // GitHub gives what changed after a time, so the question is put a second earlier to keep the mark's own second; what comes back from before was read already and is known by its number.
+            const after = toSecond(at_ - 1000);
+            long last = at_;
+            bool[string] lastSeen;
+            foreach (s; seen) lastSeen[s] = true;
+            /*
+             * All before the mark's second has been read, and of that second what `seen` names. What remains keeps
+             * its order as other entries are changed away, so a page whose first entry is earlier than the mark, or
+             * was read at it, has only read entries before it. Reading starts at the page kept, or the one the read
+             * entries would fill, and steps back until that holds.
+             */
+            const savedPage = at(was, "page").type == Json.Type.int_ && at(was, "page").get!long > 0 ? cast(size_t) at(was, "page").get!long : 0;
+            size_t page = savedPage ? savedPage : max(1, (seen.length + PER - 1) / PER), lastPage = page;
+            bool startKnown = page == 1, ended;
+            static struct Held
+            {
+                bool fresh; /// read now, not left unchanged
+                Json[] raws;
+                string validator;
+                bool more;
+            }
+
+            Held[size_t] held;
+            for (size_t reads = 0;;)
+            {
+                Held entry;
+                if (auto have = page in held) entry = *have;
+                else
+                {
+                    if (reads++ >= ISSUE_PAGES) break;
+                    reach(page);
+                    auto got = conditional("/issues" ~ (kind == "issues" ? "?state=all&" : "/comments?") ~ "sort=updated&direction=asc&since=" ~ encodeComponent(after)
+                        ~ "&per_page=" ~ PER.to!string ~ "&page=" ~ page.to!string, validators[page - 1], LIST);
+                    entry = got.unchanged ? Held(false) : Held(true, listed(got.body), got.validator, got.more);
+                    held[page] = entry;
+                }
+                // A page left unchanged stands as it was kept. A page read now is taken only once the start is known, so that no validator is kept for entries not taken.
+                reach(page);
+                const count = entry.fresh ? cast(long) entry.raws.length : counts[page - 1];
+                const first = !entry.fresh ? firsts[page - 1]
+                    : entry.raws.length ? idOf(at(entry.raws[0], "id")) ~ "@" ~ msOf(text(at(entry.raws[0], "updated_at"))).to!string : null;
+                if (!startKnown)
+                {
+                    // An empty page, or a first entry with no number or time to go by, proves nothing: reading steps back past it.
+                    auto m = first.matchFirst(ctRegex!`^([1-9]\d*)@(\d{1,15})$`);
+                    const when = m.empty ? -1 : m[2].to!long;
+                    if (m.empty || !(when < at_ || (when == at_ && seen.canFind(m[1]))))
+                    {
+                        page--;
+                        startKnown = page == 1;
+                        continue;
+                    }
+                    startKnown = true;
+                }
+                if (entry.fresh)
+                {
+                    validators[page - 1] = entry.validator;
+                    counts[page - 1] = count;
+                    firsts[page - 1] = first;
+                    foreach (raw; entry.raws)
+                    {
+                        if (kind == "issues")
+                        {
+                            auto issue = shownIssue(raw);
+                            if (!issue.isNull) read.issues ~= issue.get;
+                        }
+                        else
+                        {
+                            auto comment = issueComment(raw);
+                            if (!comment.isNull) read.comments ~= comment.get;
+                        }
+                        // Pull requests and what is said on them still carry the mark past themselves.
+                        const changed = msOf(text(at(raw, "updated_at")));
+                        if (changed < 0 || changed < last) continue;
+                        if (changed > last)
+                        {
+                            last = changed;
+                            lastSeen = null;
+                        }
+                        if (idOf(at(raw, "id")).length) lastSeen[idOf(at(raw, "id"))] = true;
+                    }
+                }
+                // An empty page past the end is no place to start from.
+                if (count > 0 || page == 1) lastPage = page;
+                if (!((entry.fresh && entry.more) || count >= PER) || (count == 0 && page > 1))
+                {
+                    validators.length = counts.length = firsts.length = page;
+                    ended = true;
+                    break;
+                }
+                page++;
+            }
+            if (!ended) read.complete = false;
+            // All before the last change read has been read, so the mark moves to it even when the list goes on.
+            auto now = lastSeen.keys.sort.array;
+            if (last != at_) cursors[kind] = mark(toSecond(last), now);
+            else
+            {
+                static Json texts(string[] all) => Json(all.map!(s => s.length ? Json(s) : Json(null)).array);
+                auto same = mark(text(at(was, "since")), now);
+                same["etags"] = texts(validators);
+                same["counts"] = Json(counts.map!(c => Json(c)).array);
+                same["firsts"] = texts(firsts);
+                same["page"] = cast(long)(startKnown ? lastPage : page);
+                cursors[kind] = same;
+            }
+        }
+        read.cursors = cursors.toString;
+        return read;
     }
 
     /**
@@ -509,6 +899,7 @@ final class GitHubRepository : Repository
         Feedback read = {open: at(cursors, "open").get!bool, complete: true, threadsComplete: true};
         if (!read.open)
         {
+            if (!pull.unchanged) read.merge = proven(pull.body);
             read.cursors = cursors.toString;
             return read;
         }
@@ -689,7 +1080,7 @@ final class GitHubRepository : Repository
     override Issue issue(long number)
     {
         auto found = issueOf(api.read(path ~ "/issues/" ~ checked!isId(number.to!string)));
-        if (found.isNull || found.get.number != number) throw new ForgeError("That number does not identify a GitHub issue in this repository.");
+        if (found.isNull || found.get.number != number) throw new NoSuchIssue;
         return found.get;
     }
 
@@ -704,6 +1095,51 @@ final class GitHubRepository : Repository
         if (!c.updatedAt.length) unreadable();
         c.on = number;
         return c;
+    }
+
+    // A request about an issue or a label that carries nothing back.
+    private void issueAsk(string method, string rest, string payload = null)
+    {
+        const a = api.ask(method, path ~ rest, payload);
+        if (a.status < 200 || a.status > 299) throw new ForgeRefused("GitHub answered " ~ a.status.to!string ~ ".", a.status, limitedUntil(a, api.clock()));
+    }
+
+    override void labelIssue(long number, string label, scope bool delegate() still)
+    {
+        import std.uri : encodeComponent;
+
+        if (label.matchFirst(ctRegex!`^status:(in-progress|blocked|in-review)$`).empty) throw new ForgeError("Unknown managed status label.");
+        const known = "/labels/" ~ encodeComponent(label);
+        try issueAsk("GET", known);
+        catch (ForgeRefused e)
+        {
+            if (e.status != 404) throw e;
+            if (!still()) return;
+            try issueAsk("POST", "/labels", Json(["name": Json(label), "color": Json("1d76db")]).toString);
+            catch (ForgeRefused made)
+            {
+                // Someone else may have made the label since it was looked for.
+                if (made.status != 422) throw made;
+                issueAsk("GET", known);
+            }
+        }
+        if (!still()) return;
+        issueAsk("POST", "/issues/" ~ checked!isId(number.to!string) ~ "/labels", Json(["labels": Json([Json(label)])]).toString);
+    }
+
+    override void unlabelIssue(long number, string label)
+    {
+        import std.algorithm : startsWith;
+        import std.string : toLower;
+        import std.uri : encodeComponent;
+
+        if (!label.toLower.startsWith("status:")) throw new ForgeError("Only managed status labels may be removed.");
+        try issueAsk("DELETE", "/issues/" ~ checked!isId(number.to!string) ~ "/labels/" ~ encodeComponent(label));
+        catch (ForgeRefused e)
+        {
+            // A maintainer may have taken it off already. A 404 is accepted only once the label is seen to be gone.
+            if (e.status != 404 || issue(number).labels.canFind!(name => name.toLower == label.toLower)) throw e;
+        }
     }
 
     override Issue setIssueOpen(long number, bool open, string reason = null)
@@ -813,8 +1249,28 @@ unittest
         ~ `{"id":1,"name":"D backend","head_sha":"` ~ HEAD ~ `","html_url":"https://github.com/acme/site/runs/1","status":"completed","conclusion":"success","app":{"slug":"github-actions"}},`
         ~ `{"id":2,"name":"Full test suite","head_sha":"` ~ HEAD ~ `","html_url":"https://github.com/acme/site/runs/2","status":"in_progress","conclusion":null,"app":{"slug":"github-actions"}},`
         ~ `{"id":3,"name":"Lint","head_sha":"` ~ HEAD ~ `","html_url":"https://github.com/acme/site/runs/3","status":"completed","conclusion":"timed_out","app":{"slug":"github-actions"}}]}`);
-    const checks = repo.checks(HEAD);
+    const checks = repo.checks(HEAD).checks;
     assert(checks.map!(c => c.state).array == [CheckState.success, CheckState.running, CheckState.failure] && checks[0].name == "D backend" && checks[2].attempt == 3);
+
+    // With their suites: read before and after, and not relied on if they moved meanwhile.
+    enum SUITES = "GET /repos/acme/site/commits/" ~ HEAD ~ "/check-suites?per_page=100";
+    static string suiteJson(string status) => `{"total_count":2,"check_suites":[{"id":70,"head_sha":"` ~ HEAD ~ `","status":"` ~ status
+        ~ `","conclusion":null,"updated_at":"2026-12-22T00:00:00Z","latest_check_runs_count":1,"app":{"slug":"github-actions"}},`
+        ~ `{"id":71,"head_sha":"` ~ HEAD ~ `","status":"queued","conclusion":null,"updated_at":null,"latest_check_runs_count":0,"app":{"slug":"dependabot"}}]}`;
+    canned["GET /repos/acme/site/commits/" ~ HEAD ~ "/check-runs?filter=latest&per_page=100"] = Answer(200, null, `{"total_count":1,"check_runs":[{"id":1,"name":"D backend","head_sha":"`
+        ~ HEAD ~ `","html_url":"https://github.com/acme/site/runs/1","status":"completed","conclusion":"skipped","app":{"slug":"github-actions"},"check_suite":{"id":70}}]}`);
+    canned[SUITES] = Answer(200, null, suiteJson("completed"));
+    const rolled = repo.checks(HEAD, true);
+    assert(rolled.suitesRead && rolled.suites == [CheckSuite(70, "github-actions", true, 1), CheckSuite(71, "dependabot", false, 0)]);
+    assert(rolled.checks[0].suite == 70 && rolled.checks[0].state == CheckState.neutral && !repo.checks(HEAD).suitesRead);
+    size_t suiteReads;
+    auto plain = wire.answer;
+    wire.answer = (Ask a) {
+        if (a.method ~ " " ~ a.url[GITHUB_API.length .. $] == SUITES) return Answer(200, null, suiteJson(suiteReads++ ? "completed" : "in_progress"));
+        return plain(a);
+    };
+    assert(!repo.checks(HEAD, true).suitesRead && suiteReads == 2);
+    wire.answer = plain;
 
     // Comments: on the conversation, on lines, in reply.
     canned["POST /repos/acme/site/issues/7/comments"] = Answer(201, null, `{"id":900,"html_url":"https://github.com/acme/site/pull/7#issuecomment-900","user":{"login":"ada"},"body":"Done","created_at":"2026-12-22T00:00:00Z"}`);
@@ -865,6 +1321,24 @@ unittest
         ~ `"body":"Fixed","created_at":"2026-12-03T00:00:00Z","updated_at":"2026-12-03T00:00:00Z","issue_url":"https://api.github.com/repos/acme/site/issues/12"}`);
     const note = repo.commentIssue(12, "Fixed");
     assert(note.id == 950 && note.on == 12 && note.body == "Fixed");
+
+    // A status label is made in the repository when it has none, then put on the issue; nothing is changed once the grounds for it have gone.
+    string[] changes() => wire.asked.filter!(a => a.method != "GET").map!(a => a.method ~ " " ~ a.url[GITHUB_API.length .. $]).array;
+    const before = changes().length;
+    canned["POST /repos/acme/site/labels"] = Answer(201, null, `{}`);
+    canned["POST /repos/acme/site/issues/12/labels"] = Answer(200, null, `[]`);
+    repo.labelIssue(12, "status:in-review", () => true);
+    assert(changes()[before .. $] == ["POST /repos/acme/site/labels", "POST /repos/acme/site/issues/12/labels"] && parseJsonString(wire.asked[$ - 1].body)["labels"][0] == "status:in-review");
+    canned["GET /repos/acme/site/labels/status%3Ain-review"] = Answer(200, null, `{}`);
+    repo.labelIssue(12, "status:in-review", () => true);
+    assert(changes().length == before + 3);
+    repo.labelIssue(12, "status:in-review", () => false);
+    assert(changes().length == before + 3 && collectExceptionMsg(repo.labelIssue(12, "bug", () => true)) == "Unknown managed status label.");
+    // A label that is already off is no failure; one that GitHub will not take off, though it is still on, is.
+    canned["DELETE /repos/acme/site/issues/12/labels/status%3Ablocked"] = Answer(404, null, `{}`);
+    assert(collectExceptionMsg(repo.unlabelIssue(12, "status:blocked")) == "GitHub answered 404." && collectExceptionMsg(repo.unlabelIssue(12, "bug")) == "Only managed status labels may be removed.");
+    canned["DELETE /repos/acme/site/issues/12/labels/status%3Adone"] = Answer(404, null, `{}`);
+    repo.unlabelIssue(12, "status:done");
     canned["POST /repos/acme/site/issues/12/comments"] = Answer(403, null, `{"message":"Resource not accessible"}`);
     auto refused = cast(ForgeRefused) collectException(repo.commentIssue(12, "Fixed"));
     assert(refused !is null && refused.status == 403);
@@ -914,4 +1388,148 @@ unittest
 
     // A body longer than is kept is cut between characters, counted as GitHub counts.
     assert(bounded("a😀b", 2) == "a" && bounded("a😀b", 3) == "a😀" && bounded("abc", 3) == "abc");
+}
+
+// A repository's issues, read by time of change.
+unittest
+{
+    import std.algorithm : count, sort, startsWith;
+    import std.array : split;
+    import std.exception : collectException;
+    import std.digest : toHexString;
+    import std.digest.crc : crc32Of;
+    import std.string : indexOf;
+    import std.uri : decodeComponent;
+    import headcount.forge.http : TestWire;
+
+    // A forge that lists what it holds as GitHub does: by time of change, a page at a time, and nothing again that has not changed.
+    static struct Held
+    {
+        long id, on; /// `on` is the issue a comment is on; zero for an issue
+        string changed, title;
+        bool pull;
+    }
+
+    Held[] held;
+    size_t unchanged;
+    auto wire = new TestWire;
+    wire.answer = (Ask a) {
+        const key = a.url[GITHUB_API.length .. $];
+        if (key == "/repositories/42") return Answer(200, null, `{"id":42,"full_name":"acme/site"}`);
+        const comments = key.startsWith("/repos/acme/site/issues/comments?");
+        string param(string name)
+        {
+            foreach (part; key[key.indexOf('?') + 1 .. $].split("&"))
+                if (part.startsWith(name ~ "=")) return decodeComponent(part[name.length + 1 .. $]);
+            return null;
+        }
+
+        const since = param("since"), page = param("page").length ? param("page").to!size_t : 1, per = param("per_page").to!size_t;
+        auto all = held.filter!(h => (h.on != 0) == comments && h.changed >= since && (since.length || !h.pull)).array;
+        all.sort!((x, y) => since.length ? x.changed < y.changed || (x.changed == y.changed && x.id < y.id) : x.changed > y.changed);
+        const from = (page - 1) * per < all.length ? (page - 1) * per : all.length, to = from + per < all.length ? from + per : all.length;
+        const body = "[" ~ all[from .. to].map!((h) {
+            if (h.on) return `{"id":` ~ h.id.to!string ~ `,"html_url":"https://github.com/acme/site/` ~ (h.pull ? "pull" : "issues") ~ `/` ~ h.on.to!string ~ `#issuecomment-` ~ h.id.to!string
+                    ~ `","issue_url":"https://api.github.com/repos/acme/site/issues/` ~ h.on.to!string ~ `","user":{"login":"octo"},"author_association":"NONE","body":"` ~ h.title
+                    ~ `","created_at":"` ~ h.changed ~ `","updated_at":"` ~ h.changed ~ `"}`;
+            return `{"id":` ~ h.id.to!string ~ `,"number":` ~ (h.id - 9000).to!string ~ `,"html_url":"https://github.com/acme/site/` ~ (h.pull ? "pull" : "issues") ~ `/` ~ (h.id - 9000).to!string
+                ~ `","title":"` ~ h.title ~ `","body":"","state":"open","labels":[{"name":"bug"},{"name":"bad\nlabel"}],"user":{"login":"octo"},"comments":0,` ~ (h.pull ? `"pull_request":{},` : "")
+                ~ `"created_at":"2026-12-01T00:00:00Z","updated_at":"` ~ h.changed ~ `"}`;
+        }).join(",") ~ "]";
+        const etag = `"` ~ crc32Of(body).toHexString.idup ~ `"`;
+        if (a.headers.get("If-None-Match", null) == etag)
+        {
+            unchanged++;
+            return Answer(304, null, "");
+        }
+        string[string] headers = ["etag": etag, "date": "Wed, 02 Dec 2026 10:00:00 GMT"];
+        if (to < all.length) headers["link"] = `<https://api.github.com/x?page=` ~ (page + 1).to!string ~ `>; rel="next"`;
+        return Answer(200, headers, body);
+    };
+    auto api = new GitHubApi(wire, "ghp_secret");
+    api.clock = () => 1_000_000L;
+    auto repo = api.open("42");
+    size_t asks() => wire.asked.length;
+
+    // A first reading takes the open issues as they are, never a pull request, and marks both lists at the forge's own time; comments from the linking on when that is earlier.
+    held = [Held(9001, 0, "2026-12-01T09:00:00Z", "Crash"), Held(9002, 0, "2026-12-01T08:00:00Z", "A change", true), Held(801, 1, "2026-12-01T09:30:00Z", "Old talk")];
+    auto first = repo.issues(null, "2026-12-01T09:15:00.123Z");
+    assert(first.complete && first.issues.length == 1 && first.issues[0].number == 1 && first.issues[0].labels == ["bug"] && !first.comments.length);
+    auto marks = parseJsonString(first.cursors);
+    assert(marks["issues"]["since"] == "2026-12-02T10:00:00Z" && marks["comments"]["since"] == "2026-12-01T09:15:00Z" && marks["issues"]["seen"].length == 0, first.cursors);
+
+    // What changed since is read the oldest first; a comment on a pull request is none, yet the mark moves past it.
+    held ~= [Held(9003, 0, "2026-12-02T11:00:00Z", "Slow"), Held(9001, 0, "2026-12-02T12:00:00Z", "Crash again"), Held(802, 3, "2026-12-02T11:30:00Z", "Me too"),
+        Held(803, 2, "2026-12-02T11:45:00Z", "On a pull", true)];
+    held = held.filter!(h => !(h.id == 9001 && h.title == "Crash")).array;
+    auto next = repo.issues(first.cursors);
+    assert(next.complete && next.issues.map!(i => i.title).array == ["Slow", "Crash again"] && next.comments.map!(c => c.body).array == ["Old talk", "Me too"] && next.comments[1].on == 3,
+        next.complete.to!string ~ " " ~ next.issues.map!(i => i.title).join("|") ~ " " ~ next.comments.map!(c => c.body).join("|") ~ " " ~ next.cursors);
+    marks = parseJsonString(next.cursors);
+    assert(marks["issues"]["since"] == "2026-12-02T12:00:00Z" && marks["issues"]["seen"][0] == "9001" && marks["comments"]["since"] == "2026-12-02T11:45:00Z" && marks["comments"]["seen"][0] == "803");
+
+    // A quiet repository: what was read at the mark's second comes back once more and is known; after that both lists answer "unchanged".
+    auto quiet = repo.issues(next.cursors);
+    assert(quiet.complete && quiet.issues.map!(i => i.title).array == ["Crash again"] && !quiet.comments.length);
+    const before = asks(), was = unchanged;
+    auto still = repo.issues(quiet.cursors);
+    assert(still.complete && !still.issues.length && !still.comments.length && asks() == before + 2 && unchanged == was + 2 && still.cursors == quiet.cursors);
+
+    // More than one reading takes: it stops at its bound of pages, says it is not done, and the next goes on from the mark with nothing lost.
+    foreach (n; 0 .. 300) held ~= Held(9100 + n, 0, "2026-12-03T00:00:" ~ (n % 60 < 10 ? "0" : "") ~ (n % 60).to!string ~ "Z", "Flood " ~ n.to!string);
+    bool[long] got;
+    auto cursors = still.cursors;
+    size_t rounds;
+    for (bool done; !done; rounds++)
+    {
+        assert(rounds < 6);
+        auto part = repo.issues(cursors);
+        foreach (i; part.issues) got[i.number] = true;
+        cursors = part.cursors;
+        done = part.complete;
+    }
+    assert(rounds == 2 && got.length == 301 && parseJsonString(cursors)["issues"]["since"] == "2026-12-03T00:00:59Z", rounds.to!string ~ " " ~ got.length.to!string);
+
+    // Cursors that cannot be read are not gone on from.
+    assert(collectException(repo.issues(`{"issues":{"since":"soon"},"comments":{"since":"soon"}}`)) !is null);
+}
+
+unittest
+{
+    import std.exception : collectExceptionMsg;
+    import std.string : indexOf;
+
+    import headcount.forge.http : TestWire;
+
+    auto wire = new TestWire;
+    Answer[string] canned;
+    wire.answer = (Ask a) {
+        const key = a.url[GITHUB_API.length .. $];
+        return key in canned ? canned[key] : Answer(404, null, "{}");
+    };
+    auto api = new GitHubApi(wire, "ghp_secret");
+    api.clock = () => 1_000_000L;
+    enum REPOS = "/user/repos?visibility=all&sort=full_name&per_page=100&page=";
+
+    // Whose the token is, and what it reaches over every page; a repository listed again is taken as it was last given.
+    canned["/user"] = Answer(200, null, `{"id":42,"login":"octo"}`);
+    canned[REPOS ~ "1"] = Answer(200, ["link": `<https://api.github.com/x?page=2>; rel="next"`],
+        `[{"id":7,"full_name":"acme/site","default_branch":"master"},{"id":8,"full_name":"acme/docs","default_branch":"main"}]`);
+    canned[REPOS ~ "2"] = Answer(200, ["link": `<https://api.github.com/x?page=1>; rel="prev"`], `[{"id":7,"full_name":"acme/web","default_branch":"master"}]`);
+    const held = api.holding();
+    assert(held.id == "42" && held.login == "octo" && held.repositories == [Reached("7", "acme/web", "master"), Reached("8", "acme/docs", "main")]);
+    assert(wire.asked.length == 3 && wire.asked[2].headers["Authorization"] == "Bearer ghp_secret");
+
+    // Nothing that carries the token, or that is not what GitHub gives, is taken.
+    canned[REPOS ~ "2"] = Answer(200, null, `[{"id":9,"full_name":"acme/x","default_branch":"ghp_secret"}]`);
+    assert(collectExceptionMsg(api.holding()) == "Serve could not verify the GitHub user and repositories. Try again.");
+    canned[REPOS ~ "1"] = Answer(200, null, `{"message":"no"}`);
+    assert(collectExceptionMsg(api.holding()) == "Serve could not verify the GitHub user and repositories. Try again.");
+    // A refusal says what to look at; a limit says to wait.
+    canned[REPOS ~ "1"] = Answer(403, null, "{}");
+    assert(collectExceptionMsg(api.holding()) == "GitHub rejected the token or its repository access. Check its expiration and permissions.");
+    canned["/user"] = Answer(429, ["retry-after": "30"], "{}");
+    assert(collectExceptionMsg(api.holding()) == "GitHub rate limited this request. Try again later.");
+    canned["/user"] = Answer(500, null, "{}");
+    assert(collectExceptionMsg(api.holding()) == "Serve could not verify the GitHub user and repositories. Try again.");
 }

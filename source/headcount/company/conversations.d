@@ -21,6 +21,7 @@ import vibe.data.serialization : embedNullable, optional;
 import headcount.db : DB, found, ftsQuery, isSafeInteger, now, P;
 import headcount.company : Company;
 import headcount.company.events : Emit;
+import headcount.company.peerchats : PeerChats, PeerDelivery, reader, VISIBLE;
 import headcount.company.requests : Request;
 import headcount.company.types;
 
@@ -49,6 +50,7 @@ struct OpenConversation
     bool urgent;
     ImageFile[] images;
     Nullable!string collaboration_id; /// a retry with the same key and intent returns the first conversation
+    SessionId session; /// the agent session opening it, when one is
 }
 
 /// A problem raised with someone who can settle it.
@@ -111,6 +113,8 @@ struct Transcript
     long total_messages;
     Message[] messages;
     @optional @embedNullable Nullable!Window window; /// only when the read was centred on a message
+    @optional @embedNullable Nullable!bool cross_company; /// only on a chat with someone in another company
+    @optional @embedNullable Nullable!PeerDelivery delivery; /// ditto: how far its newest message has got
 }
 
 /// A conversation as an index lists it.
@@ -123,11 +127,14 @@ struct ConversationLine
     Nullable!string summary;
     long messages;
     string[] tags, members;
+    @optional @embedNullable Nullable!bool cross_company; /// only on a chat with someone in another company
+    @optional @embedNullable Nullable!PeerDelivery delivery; /// ditto: how far its newest message has got
 }
 
 /// Which conversations to list.
 struct ConversationFilter
 {
+    StaffId reader; /// who is asking; another person's cross-company chat is not listed
     StaffId member; /// staff ID, zero for anyone
     Nullable!ConversationKind kind;
     Nullable!ConversationStatus status;
@@ -349,6 +356,7 @@ final class Conversations
 
     ConversationId start(OpenConversation p)
     {
+        if (PeerChats.addressed(p.members)) return company.peerChats.open(p);
         if (p.images.length) checkImages(p.images); // refuse before anything is created
         return db.tx({
             StaffId[] others;
@@ -397,12 +405,8 @@ final class Conversations
             auto title = p.title.strip.length ? p.title.strip
                 : others.length == 1 ? "@" ~ opener.handle ~ " ↔ @" ~ company.org.staff(others[0]).handle
                 : (p.by ~ others).map!(id => "@" ~ company.org.staff(id).handle).join(", ");
-            auto id = ConversationId(db.insert("INSERT INTO conversations (title,agenda,kind,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?)",
-                title, p.agenda, p.kind, p.by, now(), now()));
+            auto id = create(p.by, title, p.agenda, p.kind, p.by ~ others, p.tags);
             auto conv = "C-" ~ id.to!string;
-            foreach (m; p.by ~ others) enter(id, m);
-            company.tags.set(company.refer(id), p.tags);
-            reindex(id);
             foreach (reference; p.about) company.links.link(conv, reference, p.by);
             if (!collaborator.isNull)
                 company.events.emit(Emit(type: "collaboration.requested", entity: company.refer(id), actor: p.by,
@@ -416,6 +420,17 @@ final class Conversations
                         ~ (p.agenda.length ? " — agenda: " ~ excerpt(p.agenda, 300) : "")));
             return id;
         });
+    }
+
+    /// Make a conversation with its members and tags, saying nothing to anyone yet.
+    package ConversationId create(StaffId by, string title, string agenda, ConversationKind kind, const StaffId[] members, const string[] tags)
+    {
+        auto id = ConversationId(db.insert("INSERT INTO conversations (title,agenda,kind,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+            title, agenda, kind, by, now(), now()));
+        foreach (m; members) enter(id, m);
+        company.tags.set(company.refer(id), tags);
+        reindex(id);
+        return id;
     }
 
     /// An image posted with a message, and where its file lies.
@@ -478,8 +493,14 @@ final class Conversations
      * without its file.
      */
     MessageId post(ConversationId convId, StaffId authorId, string body, bool urgent = false, const ImageFile[] images = null,
-        Nullable!StaffId excludeNoticeFor = Nullable!StaffId.init)
+        Nullable!StaffId excludeNoticeFor = Nullable!StaffId.init, SessionId session = SessionId.init)
     {
+        const peer = company.peerChats.link(convId, authorId);
+        if (!peer.isNull)
+        {
+            if (images.length) fail("Peer chats support text only.");
+            return company.peerChats.post(peer.get, authorId, body, urgent, session);
+        }
         auto author = company.org.staff(authorId);
         auto conv = "C-" ~ convId.to!string;
         if (author.kind == StaffKind.agent && !isMember(convId, authorId) && !mentionedSince(convId, author))
@@ -492,17 +513,7 @@ final class Conversations
             fail("You are not in " ~ conv ~ (answered ? ", and you have already answered the mention there" : "")
                 ~ ". To reach someone, open a chat with just the people you need (conv_open), or ask a member to invite you if you genuinely belong in this one.");
         }
-        // Circuit breaker: agents answering each other wake each other every time.
-        if (author.kind == StaffKind.agent)
-        {
-            auto lastHuman = db.get("SELECT MAX(x.id) AS id FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND s.kind='human'", convId)["id"];
-            auto burst = db.get(`SELECT COUNT(*) n FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND s.kind='agent'
-                AND x.created_at>strftime('%Y-%m-%dT%H:%M:%fZ','now',?) AND x.id>?`,
-                convId, "-" ~ AGENT_BURST_MINUTES.to!string ~ " minutes", lastHuman.type == Json.Type.int_ ? lastHuman.get!long : 0)["n"].get!long;
-            if (burst >= AGENT_BURST)
-                fail(conv ~ " has had " ~ burst.to!string ~ " agent messages in " ~ AGENT_BURST_MINUTES.to!string
-                    ~ " minutes with no human in between, so agents are paused there. Put the outcome or the open question on the ticket, or ask a human (ask_decision) if you are stuck. Do not move the discussion to another chat.");
-        }
+        checkBurst(convId, author);
         auto types = checkImages(images);
         string[] temporary, placed;
         scope (exit)
@@ -524,6 +535,31 @@ final class Conversations
             rename(temporary[i], path);
             placed ~= path;
         }, excludeNoticeFor);
+    }
+
+    /**
+     * The circuit breaker: agents answering each other wake each other every time. Past AGENT_BURST agent messages
+     * in a conversation within AGENT_BURST_MINUTES and no human message among them, agents are refused there until
+     * a human posts or the window passes. Someone writing from another company counts as what they are.
+     */
+    package void checkBurst(ConversationId convId, const Staff author)
+    {
+        if (author.kind != StaffKind.agent) return;
+        auto lastHuman = db.get("SELECT MAX(x.id) AS id FROM messages x LEFT JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND COALESCE(s.kind,x.remote_kind)='human'", convId)["id"];
+        auto burst = db.get(`SELECT COUNT(*) n FROM messages x LEFT JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND COALESCE(s.kind,x.remote_kind)='agent'
+            AND x.created_at>strftime('%Y-%m-%dT%H:%M:%fZ','now',?) AND x.id>?`,
+            convId, "-" ~ AGENT_BURST_MINUTES.to!string ~ " minutes", lastHuman.type == Json.Type.int_ ? lastHuman.get!long : 0)["n"].get!long;
+        if (burst >= AGENT_BURST)
+            fail("C-" ~ convId.to!string ~ " has had " ~ burst.to!string ~ " agent messages in " ~ AGENT_BURST_MINUTES.to!string
+                ~ " minutes with no human in between, so agents are paused there. Put the outcome or the open question on the ticket, or ask a human (ask_decision) if you are stuck. Do not move the discussion to another chat.");
+    }
+
+    /// Make a new message findable and its conversation current. A local author has then read up to it.
+    package void index(ConversationId convId, MessageId id, Nullable!StaffId author, string body)
+    {
+        db.run("INSERT INTO messages_fts (rowid, body) VALUES (?,?)", id, body);
+        db.run("UPDATE conversations SET updated_at=?, status='open' WHERE id=?", now(), convId); // posting reopens a concluded conversation
+        if (!author.isNull) db.run("UPDATE conversation_members SET last_read_id=? WHERE conversation_id=? AND staff_id=?", id, convId, author.get);
     }
 
     private static struct PostedImage
@@ -558,9 +594,7 @@ final class Conversations
                 body = lines.join("\n");
                 db.run("UPDATE messages SET body=? WHERE id=?", body, id);
             }
-            db.run("INSERT INTO messages_fts (rowid, body) VALUES (?,?)", id, body);
-            db.run("UPDATE conversations SET updated_at=?, status='open' WHERE id=?", now(), convId); // posting reopens a concluded conversation
-            db.run("UPDATE conversation_members SET last_read_id=? WHERE conversation_id=? AND staff_id=?", id, convId, authorId);
+            index(convId, id, Nullable!StaffId(authorId), body);
             StaffId[] mentioned;
             foreach (m; body.matchAll(ctRegex!`@([a-z0-9][a-z0-9_-]*)`))
             {
@@ -631,7 +665,7 @@ final class Conversations
 
     // ── reading ──
 
-    private enum messageColumns = "SELECT m.id, '@'||s.handle AS author, m.created_at AS at, m.body FROM messages m JOIN staff s ON s.id=m.author_id WHERE m.conversation_id=? AND ";
+    private enum messageColumns = "SELECT m.id, COALESCE(m.remote_author,'@'||s.handle) AS author, m.created_at AS at, m.body FROM messages m LEFT JOIN staff s ON s.id=m.author_id WHERE m.conversation_id=? AND ";
 
     /**
      * Read part of a transcript with the conversation's header: the latest messages, a page before or after a
@@ -646,7 +680,7 @@ final class Conversations
         const limit = pageCount(opts.limit, "limit", 40, 200);
         if (!opts.before_id.isNull && (!isSafeInteger(opts.before_id.get.value) || opts.before_id.get.value < 1)) fail("before_id must be a message ID (a positive whole number).");
         if (!opts.after_id.isNull && (!isSafeInteger(opts.after_id.get.value) || opts.after_id.get.value < 1)) fail("after_id must be a message ID (a positive whole number).");
-        auto result = header(get(convId));
+        auto result = header(get(convId, readerId));
         const forward = !opts.after_id.isNull;
         notePagedBack(convId, readerId, opts.trackRead, opts.before_id.isNull ? "read further back" : "read further back (before " ~ opts.before_id.get.to!string ~ ")");
         result.messages = db.list!Message(messageColumns ~ "m.id>? AND m.id<? ORDER BY m.id " ~ (forward ? "ASC" : "DESC") ~ " LIMIT ?",
@@ -673,7 +707,7 @@ final class Conversations
         const aroundId = opts.around_id.get;
         if (!isSafeInteger(aroundId.value) || aroundId.value < 1) fail("around_id must be a message ID (a positive whole number).");
         const before = pageCount(opts.before, "before", AROUND_DEFAULT, AROUND_MAX), after = pageCount(opts.after, "after", AROUND_DEFAULT, AROUND_MAX);
-        auto result = header(get(convId));
+        auto result = header(get(convId, readerId));
         // The target must belong to the conversation; otherwise nothing of the transcript is given.
         if (!db.get("SELECT 1 FROM messages WHERE id=? AND conversation_id=?", aroundId, convId).found)
             fail("Message " ~ aroundId.to!string ~ " is not in C-" ~ convId.to!string
@@ -702,9 +736,21 @@ final class Conversations
 
     private Transcript header(const Conversation c)
     {
-        return Transcript("C-" ~ c.id.to!string, c.title, c.kind, c.status, c.agenda.length ? Nullable!string(c.agenda) : Nullable!string.init, c.summary,
-            company.tags.of(company.refer(c.id)), memberHandles(c.id), company.links.of(company.refer(c.id)),
+        auto result = Transcript("C-" ~ c.id.to!string, c.title, c.kind, c.status, c.agenda.length ? Nullable!string(c.agenda) : Nullable!string.init, c.summary,
+            company.tags.of(company.refer(c.id)), null, company.links.of(company.refer(c.id)),
             db.get("SELECT COUNT(*) n FROM messages WHERE conversation_id=?", c.id)["n"].get!long);
+        result.members = membership(c.id, result.cross_company, result.delivery);
+        return result;
+    }
+
+    /// Who is in a conversation as an index or header shows it. A chat with another company says so, and how far its newest message has got.
+    string[] membership(ConversationId id, out Nullable!bool crossCompany, out Nullable!PeerDelivery delivery)
+    {
+        const peer = company.peerChats.link(id);
+        if (peer.isNull) return memberHandles(id);
+        crossCompany = true;
+        delivery = company.peerChats.delivery(id);
+        return company.peerChats.members(peer.get);
     }
 
     // ── the index ──
@@ -724,15 +770,16 @@ final class Conversations
 
     private ConversationLine line(IndexRow r)
     {
-        return ConversationLine("C-" ~ r.id.to!string, r.title, r.kind, r.status, r.updated_at, r.summary, r.messages,
-            company.tags.of(company.refer(r.id)), memberHandles(r.id));
+        auto result = ConversationLine("C-" ~ r.id.to!string, r.title, r.kind, r.status, r.updated_at, r.summary, r.messages, company.tags.of(company.refer(r.id)));
+        result.members = membership(r.id, result.cross_company, result.delivery);
+        return result;
     }
 
     /// Conversations by member, kind, status or tags, most recently active first.
     ConversationLine[] list(ConversationFilter opts = ConversationFilter.init)
     {
-        string[] where = ["1=1"];
-        P[] params;
+        string[] where = [VISIBLE];
+        P[] params = [reader(opts.reader ? opts.reader : opts.member)];
         if (opts.member)
         {
             where ~= "EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)";
@@ -766,8 +813,8 @@ final class Conversations
         if (opts.limit < 1 || opts.limit > 100) fail("Page size must be 1–100");
         const q = ftsQuery(query);
         if (!mine && !q.length) return IndexPage(null, Nullable!string.init, false, true);
-        string[] where = ["1=1"];
-        P[] params;
+        string[] where = [VISIBLE];
+        P[] params = [reader(opts.member)];
         if (mine)
         {
             where ~= "EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)";
@@ -826,9 +873,10 @@ final class Conversations
                 ~ ". Outcome: " ~ excerpt(summary, 500)));
     }
 
-    Conversation get(ConversationId id)
+    /// A conversation as one reader may see it. Another person's cross-company chat does not exist for them, nor for a caller who names no reader.
+    Conversation get(ConversationId id, StaffId asReader = StaffId.init)
     {
-        auto c = db.one!Conversation("SELECT * FROM conversations WHERE id=?", id);
+        auto c = db.one!Conversation("SELECT c.* FROM conversations c WHERE c.id=? AND " ~ VISIBLE, id, reader(asReader));
         return c.isNull ? fail("No such conversation: C-" ~ id.to!string) : c.get;
     }
 

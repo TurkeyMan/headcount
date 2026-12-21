@@ -118,6 +118,7 @@ struct Signoff
     string reason;
     Json heads = Json.undefined; /// the pull request heads it covers
     Nullable!EventId review_event_id;
+    bool assessment; /// the work was an assessment: the pull requests its result cites are not its own, and are left alone
 
     Json toJson() const
     {
@@ -125,6 +126,7 @@ struct Signoff
         if (reason.length) j["reason"] = reason;
         if (heads.type != Json.Type.undefined) j["heads"] = heads;
         if (!review_event_id.isNull) j["review_event_id"] = review_event_id.get.toJson;
+        if (assessment) j["assessment"] = true;
         return j;
     }
 }
@@ -322,7 +324,7 @@ final class Tickets
                 owner.isNull ? P(null) : P(owner.get.id), assignee.isNull ? P(null) : P(assignee.get.id),
                 p.origin_ticket ? P(p.origin_ticket) : P(null), p.origin_session ? P(p.origin_session) : P(null), p.due_at,
                 workdirs, now(), now()));
-            if (p.issue_url.length) notPorted("linking a ticket to a GitHub issue");
+            if (p.issue_url.length) company.ticketIssues.link(id, p.by, p.session ? p.session : p.origin_session, p.issue_url);
             foreach (d; p.depends_on) db.run("INSERT OR IGNORE INTO ticket_deps VALUES (?,?)", id, get(d).id);
             auto tags = (tpl.isNull ? null : tpl.get.tags) ~ p.tags;
             if (tags.length) company.tags.set(company.refer(id), tags);
@@ -447,13 +449,21 @@ final class Tickets
                 auto project = company.projects.get(patch.project.get);
                 if (project.id != before.project_id.get(ProjectId.init))
                 {
-                    if (patch.issue_url.isNull && db.get("SELECT 1 FROM ticket_forge_issues WHERE ticket_id=?", id).found)
-                        notPorted("moving a ticket that is linked to a GitHub issue");
+                    if (patch.issue_url.isNull) company.ticketIssues.checkProject(id, project.id);
                     set("project_id", project.id);
                     changes ~= "project → P:" ~ project.slug;
                 }
             }
-            if (!patch.issue_url.isNull) notPorted("linking a ticket to a GitHub issue");
+            if (!patch.issue_url.isNull)
+            {
+                if (!by || !company.codeRefs.mayEdit(id, by)) fail("Only the ticket assignee, owner or a manager may edit its GitHub issue link.");
+                const linked = company.ticketIssues.link(id, by, session, patch.issue_url.get);
+                if (linked.length)
+                {
+                    changes ~= linked;
+                    substantial();
+                }
+            }
             if (!patch.milestone.isNull)
             {
                 set("milestone_id", patch.milestone.get ? patch.milestone : Nullable!MilestoneId.init);
@@ -479,6 +489,7 @@ final class Tickets
                 set("result", patch.result.get);
                 changes ~= "result: " ~ excerpt(patch.result.get, 200);
                 substantial();
+                company.pullMerges.resultChanged(id, patch.result.get);
             }
             if (given(patch.owner))
             {

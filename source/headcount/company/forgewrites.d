@@ -619,13 +619,13 @@ final class ForgeWrites
         });
     }
 
-    /// Say that a pull request was merged: on the ticket the merge was asked for, or else to its project.
+    /// Say that a pull request was merged through the server, to everyone its tickets and project concern.
     void merged(const Queued q, string summary, Json payload)
     {
-        import headcount.company.events : Emit;
+        import headcount.company.pullmerges : MergeNews, PullMerge;
 
-        if (!q.ticket.isNull) transition(q.ticket.get, q.by, "pr.merged", summary, payload);
-        else company.events.emit(Emit(type: "pr.merged", entity: company.refer(q.project), actor: q.by, summary: summary, payload: payload, project_id: Nullable!ProjectId(q.project)));
+        company.pullMerges.record(PullMerge(q.repository, q.number, payload["pr"].get!string, payload["head"].get!string, payload["commit"].get!string, payload["base"].get!string),
+            MergeNews(actor: q.by, confirmed: true, tickets: q.ticket.isNull ? null : [q.ticket.get], project: Nullable!ProjectId(q.project), summary: summary, payload: payload));
     }
 
     /// The branches of a repository that projects build on, which are never deleted.

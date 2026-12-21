@@ -8,9 +8,79 @@
  */
 module headcount.forge.repository;
 
+import core.time : MonoTime;
 import std.typecons : Nullable;
 
-import headcount.forge : ForgeError;
+import vibe.data.json : Json;
+
+import headcount.forge : ForgeError, PullHead, PullState;
+public import headcount.forge.checks : Check, Checks, CheckState, CheckSuite;
+
+/// A read that cannot be had, said in words meant for whoever asked for it.
+class Unavailable : ForgeError
+{
+    this(string msg, string file = __FILE__, size_t line = __LINE__)
+    {
+        super(msg, file, line);
+    }
+}
+
+/// A number that names no issue of the repository: none at all, or a pull request.
+class NoSuchIssue : ForgeError
+{
+    this(string file = __FILE__, size_t line = __LINE__)
+    {
+        super("That number does not identify a GitHub issue in this repository.", file, line);
+    }
+}
+
+/// A read was given up because the time allowed for it ran out.
+class TookTooLong : ForgeError
+{
+    this(string file = __FILE__, size_t line = __LINE__)
+    {
+        super("The forge took too long to answer.", file, line);
+    }
+}
+
+/// Which workflow runs to list: those of a pull request's head, of a branch, or of a commit; all of them when none is named.
+struct RunQuery
+{
+    long pr; /// zero for none
+    string branch, sha, workflow, status;
+    long page = 1, perPage = 20;
+}
+
+/// Which kept files to list: those of one run, or the newest of all runs; by name when one is given.
+struct ArtifactQuery
+{
+    long run; /// zero for all runs
+    string name;
+    long page = 1, perPage = 20;
+}
+
+/// Which releases to list: one by its tag, the files of one by its number, or all of them.
+struct ReleaseQuery
+{
+    string tag;
+    long release; /// zero for none
+    long page = 1, perPage = 20;
+}
+
+/// What can be downloaded from a forge.
+enum DownloadKind : string
+{
+    artifact = "artifact", /// what a workflow run kept
+    asset = "asset", /// what a release carries
+}
+
+/// A file a forge has agreed to send.
+struct Download
+{
+    string name;
+    long size = -1; /// as the forge lists it; -1 when it does not say
+    long length = -1; /// as the answer carrying it announces; -1 when it does not
+}
 
 /// The forge answered and would not do it.
 class ForgeRefused : ForgeError
@@ -27,6 +97,18 @@ class ForgeRefused : ForgeError
 
     /// Whether the credential was turned away, as opposed to the request.
     bool denied() const => !retryAt && (status == 401 || status == 403);
+}
+
+/**
+ * What changed among a repository's issues since they were last read: the issues and the comments on them,
+ * the oldest change first, and where to read on from next time. Everything in it is an outsider's.
+ */
+struct IssuesRead
+{
+    string cursors; /// what the next reading goes on from, kept as it is
+    Issue[] issues;
+    Comment[] comments; /// each with the issue it is `on`
+    bool complete; /// both lists were read to their end
 }
 
 /// A pull request as its forge has it now.
@@ -55,24 +137,6 @@ enum MergeMethod : string
     merge = "merge",
     squash = "squash",
     rebase = "rebase",
-}
-
-/// How one check on a commit stands.
-enum CheckState : string
-{
-    queued = "queued",
-    running = "running",
-    success = "success",
-    failure = "failure",
-    other = "other", /// finished without passing or failing: skipped, neutral
-}
-
-struct Check
-{
-    string name, publisher; /// what it is called, and the application that reported it
-    long attempt;
-    string url;
-    CheckState state;
 }
 
 /// A comment to make on a pull request: on the conversation, on lines of a file, or in reply to a comment on lines.
@@ -122,6 +186,14 @@ struct Feedback
     bool threadsRead; /// the threads were looked at, and `threads` is what was found
     Thread[] threads;
     bool threadsComplete; /// and all of them were; otherwise the next reading carries on
+    Nullable!MergeProof merge; /// the merge, when this reading found the pull request merged and the forge vouches for all of it
+}
+
+/// A pull request's merge as its forge vouches for it: full commits, the branch, and a moment in the past.
+struct MergeProof
+{
+    string head, commit, base, at;
+    string by; /// who merged it, as the forge names them; empty when it did not say. Theirs, not ours.
 }
 
 /// An issue as its forge has it now.
@@ -175,8 +247,43 @@ abstract class Repository
     /// How many commits of `base` the commit `head` lacks.
     abstract long behindBy(string base, string head);
 
-    /// The checks on a commit, the latest attempt of each.
-    abstract Check[] checks(string head);
+    /// The checks on a commit, the latest attempt of each; with `suites`, the suites they run in as well, for a commit judged by all of its checks.
+    abstract Checks checks(string head, bool suites = false);
+
+    /// The head of one of its pull requests and where it stands, read within a time.
+    PullHead pullHead(long number, MonoTime until)
+    {
+        const read = pull(number);
+        return PullHead(read.head, read.merged ? PullState.merged : read.open ? PullState.open : PullState.closed);
+    }
+
+    /// The runs of its workflows, the newest first: one page of them, as data to show. Not every forge has any.
+    Json runs(RunQuery query, MonoTime until)
+    {
+        throw new Unavailable("This forge lists no workflow runs.");
+    }
+
+    /// What its workflow runs kept: one page, as data to show.
+    Json artifacts(ArtifactQuery query, MonoTime until)
+    {
+        throw new Unavailable("This forge lists no workflow artifacts.");
+    }
+
+    /// Its releases with what they carry, or one release, or one page of what a release carries, as data to show.
+    Json releases(ReleaseQuery query, MonoTime until)
+    {
+        throw new Unavailable("This forge lists no releases.");
+    }
+
+    /**
+     * Fetch one file a workflow run kept, or one a release carries. `begin` is told what it is before any of it
+     * comes, and may refuse it by throwing; then its bytes go to `part` as they arrive. Where the forge sends
+     * the request on to its storage, that is followed here and never told: such a link is a credential.
+     */
+    void download(DownloadKind kind, long id, MonoTime until, scope void delegate(const Download) begin, scope void delegate(const(ubyte)[]) part)
+    {
+        throw new Unavailable("This forge keeps no files to download.");
+    }
 
     abstract Comment comment(long number, NewComment comment);
 
@@ -196,4 +303,29 @@ abstract class Repository
 
     /// Close an issue for a reason, "completed" or "not_planned", or open it again.
     abstract Issue setIssueOpen(long number, bool open, string reason = null);
+
+    /**
+     * The issues and issue comments changed since the cursors of the reading before. With no cursors it is a
+     * first reading: the open issues changed most lately, and cursors that begin now, or, for comments, at
+     * `linkedSince` when that is earlier.
+     */
+    IssuesRead issues(string cursors, string linkedSince = null)
+    {
+        throw new Unavailable("This forge lists no issues.");
+    }
+
+    /**
+     * Put one of the status labels on an issue, making the label in the repository when it has none. `still`
+     * is asked before each change, and nothing more is changed once it says no.
+     */
+    void labelIssue(long number, string label, scope bool delegate() still)
+    {
+        throw new Unavailable("This forge labels no issues.");
+    }
+
+    /// Take a status label off an issue. One already gone is no failure.
+    void unlabelIssue(long number, string label)
+    {
+        throw new Unavailable("This forge labels no issues.");
+    }
 }

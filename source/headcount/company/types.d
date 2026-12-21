@@ -33,6 +33,46 @@ noreturn fail(string msg, string file = __FILE__, size_t line = __LINE__)
     throw new HeadcountError(msg, file, line);
 }
 
+/**
+ * What a call gives that may first have to wait for the host: its outcome, or the means to look for it.
+ * Work the host must do is queued, and the call is finished by whoever asks `poll` once that is done. A
+ * caller that cannot wait takes the value as it is, which drops and refuses a call that would have to.
+ */
+struct Awaited(T)
+{
+    import core.time : Duration;
+
+    private Nullable!T value;
+    Nullable!T delegate() poll; /// finishes the call once the host has done its part; null while it has not, and a refusal is thrown
+    void delegate() retire; /// drops what was queued, whatever came of it
+    Duration within; /// how long the host's part may take
+
+    this(T value)
+    {
+        this.value = value;
+    }
+
+    this(Nullable!T delegate() poll, void delegate() retire, Duration within)
+    {
+        this.poll = poll;
+        this.retire = retire;
+        this.within = within;
+    }
+
+    bool waits() const => poll !is null;
+
+    /// The outcome of a call that had nothing to wait for.
+    T now()
+    {
+        if (!waits) return value.get;
+        retire();
+        fail(UNSERVED);
+    }
+}
+
+/// Said to a caller that cannot wait for the host.
+enum UNSERVED = "Linked PRs require a running Serve. Use MCP or the web tool.";
+
 /// The kinds of thing that can be referred to, tagged, linked, or be the subject of an event.
 enum Entity : string
 {

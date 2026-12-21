@@ -19,6 +19,7 @@ import headcount.company.startup : Startup;
 import headcount.company.links : Links;
 import headcount.company.memories : Memories;
 import headcount.company.org : Org;
+import headcount.company.peerchats : PeerChats;
 import headcount.company.presence : Presence;
 import headcount.company.projects : Projects;
 import headcount.company.requests : Requests;
@@ -38,13 +39,21 @@ import headcount.company.evidence : Evidence;
 import headcount.company.finalisation : Finalisation;
 import headcount.company.forgeaccounts : ForgeAccounts;
 import headcount.company.forgefeed : ForgeFeed;
+import headcount.company.forgeartifacts : ForgeArtifacts;
+import headcount.company.forgewatch : ForgeWatch;
+import headcount.company.issuewatch : IssueWatch;
+import headcount.company.pullmerges : PullMerges;
+import headcount.company.ticketissues : TicketIssues;
+import headcount.company.pullactions : PullActions;
 import headcount.company.forgewrites : ForgeWrites;
 import headcount.company.deletion : Deletion;
 import headcount.company.homecleanup : HomeCleanup;
+import headcount.company.workdirs : Workdirs;
 import headcount.company.host : HostControl;
 import headcount.company.landings : Landings;
 import headcount.company.worktrees : Worktrees;
 import headcount.company.handover : Handovers;
+import headcount.company.imports : Imports;
 import headcount.company.knowledgequery : KnowledgeSearch;
 import headcount.company.recordsearch : RecordSearch;
 import headcount.records : Records;
@@ -59,6 +68,7 @@ final class Company
     Events events; /// what happened, and who is told
     Memories memories; /// side-context kept for a person, a role or a project
     Conversations conversations;
+    PeerChats peerChats; /// private chats with people in other companies on this host
     Requests requests; /// decisions and assistance asked of someone
     Kb kb; /// the knowledge base, and search across everything
     Startup startup; /// what a session is told when it starts
@@ -78,13 +88,21 @@ final class Company
     ForgeAccounts forgeAccounts; /// its accounts on forges, and the repositories its projects are linked to
     ForgeFeed forgeFeed; /// what the host has read from them: pull request feedback and issues
     ForgeWrites forgeWrites; /// the writes workers queue for the host to make there
+    ForgeWatch forgeWatch; /// what the host watches for there: merges that complete tickets, checks that sign-offs wait for
+    ForgeArtifacts forgeArtifacts; /// what agents ask to read and fetch of a linked repository's builds, for the host to do
+    PullMerges pullMerges; /// the pull requests seen merged, each told once
+    PullActions pullActions; /// what reviews ask of pull requests, for the host to do
+    TicketIssues ticketIssues; /// the issue on a forge that each ticket answers
+    IssueWatch issueWatch; /// the issues of its repositories, watched for what is new
     Landings landings; /// reviewed commits queued to be published to master
     HostControl host; /// the host running its sessions, when one is
     HomeCleanup homeCleanup; /// taking session homes off the disk
+    Workdirs workdirs; /// where each session may work
     Deletion deletion; /// deleting a worker's records
     Worktrees worktrees; /// the checkouts the host makes for its workers
     Evidence evidence; /// commands put on record against tickets
     Handovers handovers; /// passing work to a fresh session or to another agent
+    Imports imports; /// taking in sessions somebody ran by hand in a vendor's client
     KnowledgeSearch knowledgeSearch; /// searching articles, conversations and tickets together, step by step
     RecordSearch recordSearch; /// finding text in the session records a person may read
     Spend spend; /// what the work cost
@@ -122,6 +140,7 @@ final class Company
         memories = new Memories(this);
         vault = new Vault(this);
         conversations = new Conversations(this);
+        peerChats = new PeerChats(this);
         requests = new Requests(this);
         kb = new Kb(this);
         startup = new Startup(this);
@@ -142,12 +161,20 @@ final class Company
         forgeAccounts = new ForgeAccounts(this);
         forgeFeed = new ForgeFeed(this);
         forgeWrites = new ForgeWrites(this);
+        forgeWatch = new ForgeWatch(this);
+        pullMerges = new PullMerges(this);
+        ticketIssues = new TicketIssues(this);
+        issueWatch = new IssueWatch(this);
+        forgeArtifacts = new ForgeArtifacts(this);
+        pullActions = new PullActions(this);
         landings = new Landings(this);
         host = new HostControl(this);
         homeCleanup = new HomeCleanup(this);
+        workdirs = new Workdirs(this);
         deletion = new Deletion(this);
         worktrees = new Worktrees(this);
         handovers = new Handovers(this);
+        imports = new Imports(this);
         knowledgeSearch = new KnowledgeSearch(this);
         recordSearch = new RecordSearch(this);
         spend = new Spend(this);

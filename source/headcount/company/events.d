@@ -1,7 +1,7 @@
 /// Events: the record of what happened, the notices each one sends, broadcasts, and the watches people keep.
 module headcount.company.events;
 
-import std.algorithm : canFind, filter, map, min;
+import std.algorithm : any, canFind, filter, map, min;
 import std.array : array, join, replace, split;
 import std.conv : to;
 import std.regex : ctRegex, matchFirst;
@@ -77,12 +77,14 @@ struct Notice
     string body, created_at;
     bool read;
     string type;
-    Ref origin; /// the conversation a collaboration request came from; zero for none
+    Ref origin; /// the conversation a collaboration request or a cross-company message came from; zero for none
+    bool cross_company; /// it came from a chat with another company
 
     /// On the wire the origin, when there is one, is its kind's text and its row.
     Json toJson() const
     {
         auto notice = Json(["id": id.toJson, "urgent": Json(urgent), "body": Json(body), "created_at": Json(created_at), "read": Json(read), "type": Json(type)]);
+        if (cross_company) notice["cross_company"] = Json(true);
         if (origin) notice["origin"] = Json(["type": Json(cast(string) origin.kind), "id": Json(origin.row)]);
         return notice;
     }
@@ -220,8 +222,9 @@ final class Events
     /// The latest events, optionally of a type; `*` in the type is a wildcard.
     EventLine[] recent(long limit = 30, string type = null)
     {
-        const sql = "SELECT id, type, summary, created_at FROM events " ~ (type.length ? "WHERE type LIKE ?" : "")
-            ~ " ORDER BY id DESC LIMIT " ~ min(limit ? limit : 30, 200).to!string;
+        // What happens in a chat with another company is for its one member alone.
+        const sql = "SELECT id, type, summary, created_at FROM events WHERE (entity_type<>'conversation' OR entity_id NOT IN (SELECT conversation_id FROM peer_chats)) "
+            ~ (type.length ? "AND type LIKE ?" : "") ~ " ORDER BY id DESC LIMIT " ~ min(limit ? limit : 30, 200).to!string;
         return type.length ? db.list!EventLine(sql, type.replace("*", "%")) : db.list!EventLine(sql);
     }
 
@@ -367,19 +370,23 @@ final class Events
             string body, created_at;
             bool read;
             string type;
-            Nullable!ConversationId conversation_origin;
+            Nullable!ConversationId conversation_origin, peer;
         }
 
         P[] params = [P(staffId)];
         if (opts.broadcasts_only) params ~= P(BROADCAST_TYPE);
         params ~= P(opts.limit);
         return db.list!Row(`SELECT n.id, n.urgent, n.body, n.created_at, n.read_at IS NOT NULL AS read, e.type,
-            CASE WHEN e.type='collaboration.requested' AND e.entity_type='conversation' THEN e.entity_id END AS conversation_origin
-            FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? ` ~ (opts.include_read ? "" : "AND n.read_at IS NULL") ~ `
+            CASE WHEN e.type='collaboration.requested' AND e.entity_type='conversation' THEN e.entity_id END AS conversation_origin,
+            pc.conversation_id AS peer
+            FROM notices n JOIN events e ON e.id=n.event_id
+            LEFT JOIN peer_chats pc ON e.entity_type='conversation' AND pc.conversation_id=e.entity_id
+            WHERE n.staff_id=? ` ~ (opts.include_read ? "" : "AND n.read_at IS NULL") ~ `
             ` ~ (opts.broadcasts_only ? "AND e.type=?" : "") ~ `
             ` ~ (opts.collaborations_only ? "AND e.type='collaboration.requested'" : "") ~ ` ORDER BY n.id DESC LIMIT ?`, params)
             .map!(r => Notice(r.id, r.urgent, r.body, r.created_at, r.read, r.type,
-                r.conversation_origin.get(ConversationId.init) > ConversationId.init ? company.refer(r.conversation_origin.get) : Ref.init))
+                r.conversation_origin.get(ConversationId.init) > ConversationId.init ? company.refer(r.conversation_origin.get)
+                    : !r.peer.isNull ? company.refer(r.peer.get) : Ref.init, !r.peer.isNull))
             .array;
     }
 
@@ -415,6 +422,147 @@ final class Events
             FROM notices n JOIN events e ON e.id=n.event_id
             WHERE n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL AND e.type<>? ` ~ deliverable(ridingAlong)
             ~ ` ORDER BY n.urgent DESC, n.id`, staffId, BROADCAST_TYPE);
+    }
+
+    // ── what a backend has taken in ──
+    //
+    // The host claiming a notice, or putting its text in a queued prompt, does not hand it to the agent. A notice is
+    // received when the agent's backend takes its text in: when the prompt that carries it starts a turn, or when a
+    // message put into a running turn is accepted. Until then it waits.
+
+    /// These notices' text now waits in a session's queued prompt.
+    void carry(const NoticeId[] ids, SessionId session)
+    {
+        foreach (id; ids) db.run("UPDATE notices SET carried_session=? WHERE id=? AND received_at IS NULL", session, id);
+    }
+
+    /// What one session's prompt carried and no backend has received now waits on the session that holds that prompt.
+    void moveCarried(SessionId from, SessionId to)
+    {
+        if (from != to) db.run("UPDATE notices SET carried_session=? WHERE carried_session=? AND received_at IS NULL", to, from);
+    }
+
+    /// A backend took these notices' text in. `place` is JSON saying where it lands in the session's record, or null; the first acceptance stands.
+    void receive(const NoticeId[] ids, SessionId session, string place)
+    {
+        const at = now();
+        foreach (id; ids)
+            db.run("UPDATE notices SET received_at=?, received_session=?, received_ref=? WHERE id=? AND received_at IS NULL", at, session, place is null ? P(null) : P(place), id);
+    }
+
+    /// The notices a session's prompt carries that no backend has received.
+    NoticeId[] carriedBy(SessionId session)
+    {
+        return db.all("SELECT id FROM notices WHERE carried_session=? AND received_at IS NULL", session).map!(n => NoticeId(n["id"].get!long)).array;
+    }
+
+    /**
+     * Whether a viewer may see a notice's text. This is asked of each notice, apart from who may read the session's
+     * record: the viewer must be the person it was for, a human or that person's manager, and must be allowed to
+     * read what the notice is about.
+     */
+    bool mayReadNotice(StaffId viewerId, StaffId addresseeId, Entity about, long row)
+    {
+        const viewer = company.org.staff(viewerId), addressee = company.org.staff(addresseeId);
+        if (viewer.id != addressee.id && viewer.kind != StaffKind.human && !company.org.managersOf(addressee).any!(m => m.id == viewer.id)) return false;
+        switch (about)
+        {
+        case Entity.request: // as a decision is read: by who asked, who was asked, or anyone who can manage
+            auto r = db.get("SELECT asker_id, to_id FROM requests WHERE id=?", row);
+            return r.found && (r["asker_id"] == viewer.id.value || r["to_id"] == viewer.id.value || company.org.canManage(viewer));
+        case Entity.session: // typed input and session events: whoever may read that session's record
+            auto s = db.one!Session("SELECT * FROM sessions WHERE id=?", row);
+            return !s.isNull && company.sessions.mayReadRecord(viewer.id, s.get);
+        case Entity.conversation: // a chat with another company is its one member's alone
+            const peer = company.peerChats.link(ConversationId(row));
+            return peer.isNull || peer.get.local_staff == viewer.id;
+        default: return true; // tickets, articles and the rest are open to everyone in the company
+        }
+    }
+
+    /// Which of a session's notices to list.
+    static struct NoticeQuery
+    {
+        Nullable!long limit;
+        string state; /// "waiting", "received", or empty for both
+        string since; /// the version the asker already has
+    }
+
+    /**
+     * The notices of one session, as a viewer may see them: those a backend received in it and, on the agent's
+     * current session, those still waiting for it. What was typed shows only on the session it was typed into.
+     * Broadcasts never ride a prompt and are left out. The newest `limit` the viewer may see, oldest first; `entry`
+     * is where a received one stands in the session's record.
+     */
+    Json sessionNotices(StaffId viewer, SessionId sessionId, NoticeQuery opts = NoticeQuery.init)
+    {
+        import std.base64 : Base64URLNoPadding;
+        import std.digest.sha : sha256Of;
+        import headcount.company.conversations : Conversations;
+        import headcount.rawjson : quoted;
+        import headcount.records : Records;
+
+        const s = company.sessions.get(sessionId);
+        const limit = Conversations.pageCount(opts.limit, "limit", 50, 200);
+        if (opts.state.length && opts.state != "waiting" && opts.state != "received") fail("state must be waiting or received.");
+        auto live = company.sessions.active(s.staff_id);
+        const current = !live.isNull && live.get.id == s.id;
+        // Only the agent's current session has anything waiting: an ended one lists only what it received.
+        enum waiting = "n.received_at IS NULL AND (n.claimed_session=?2 OR n.carried_session=?2 OR (n.delivered_at IS NULL AND n.claimed_session IS NULL))";
+        const which = opts.state == "waiting" ? (current ? waiting : "0") : opts.state == "received" || !current ? "n.received_session=?2" : "(n.received_session=?2 OR " ~ waiting ~ ")";
+
+        Json[] visible;
+        // Newest first, a page at a time, until one more than `limit` that the viewer may see are found: what is withheld is not counted.
+        for (long before = long.max; visible.length <= limit;)
+        {
+            auto page = db.all(`SELECT n.id, n.staff_id, n.urgent, n.body, n.created_at, n.received_at, n.received_ref, e.type, e.entity_type, e.entity_id, e.actor_id
+                FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=?1 AND e.type<>?3 AND n.id<?4 AND ` ~ which ~ `
+                    AND (e.type<>'session.input' OR e.entity_id=?2) ORDER BY n.id DESC LIMIT 200`, s.staff_id, s.id, BROADCAST_TYPE, before);
+            foreach (r; page)
+            {
+                Entity about;
+                try about = r["entity_type"].get!string.to!Entity;
+                catch (Exception) continue;
+                if (!mayReadNotice(viewer, s.staff_id, about, r["entity_id"].get!long)) continue;
+                visible ~= r;
+                if (visible.length > limit) break;
+            }
+            if (page.length < 200) break;
+            before = page[$ - 1]["id"].get!long;
+        }
+        const more = visible.length > limit;
+        auto rows = visible[0 .. more ? limit : $].dup;
+        import std.algorithm : reverse;
+
+        rows.reverse();
+        Records.Delivery[] placed;
+        foreach (r; rows)
+            if (r["received_ref"].type == Json.Type.string) placed ~= Records.Delivery(r["id"].get!long, r["received_ref"].get!string);
+        const landings = company.records.landings(s.id.value, placed);
+
+        auto notices = Json.emptyArray;
+        // The version is taken over exactly what this viewer is shown, so a change in what they may see or in delivery changes it.
+        string shown = s.id.to!string ~ (more ? ",1" : ",0");
+        foreach (r; rows)
+        {
+            const id = r["id"].get!long, typed = r["type"] == "session.input";
+            const took = r["received_at"].type == Json.Type.string;
+            auto n = Json(["id": Json(id), "at": r["created_at"], "urgent": Json(r["urgent"].get!long != 0), "kind": Json(typed ? "typed" : "notice"),
+                "from": r["actor_id"].type == Json.Type.int_ ? Json("@" ~ company.org.staff(StaffId(r["actor_id"].get!long)).handle) : Json(null),
+                "text": r["body"], "state": Json(took ? "received" : "waiting"), "received_at": took ? r["received_at"] : Json(null),
+                "entry": Json(null), "live_key": Json(null)]);
+            if (auto place = id in landings)
+            {
+                if (place.entry) n["entry"] = place.entry;
+                if (place.compacted) n["compacted"] = true;
+            }
+            notices ~= n;
+            shown ~= "\n" ~ id.to!string ~ "," ~ n["at"].toString ~ n["urgent"].toString ~ n["kind"].toString ~ n["from"].toString ~ quoted(n["text"].get!string)
+                ~ n["received_at"].toString ~ n["entry"].toString ~ (n["compacted"].type == Json.Type.bool_ ? "c" : "");
+        }
+        const version_ = Base64URLNoPadding.encode(sha256Of(shown))[0 .. 22].idup;
+        if (opts.since == version_) return Json(["session": Json(s.id.value), "unchanged": Json(true), "version": Json(version_)]);
+        return Json(["session": Json(s.id.value), "version": Json(version_), "more": Json(more), "notices": notices]);
     }
 
     /// Collect a staff member's undelivered notices. With a session they are claimed for it; otherwise they are marked delivered and read.

@@ -14,6 +14,7 @@ import vibe.data.serialization : embedNullable, optional, storedAs = name;
 import headcount.db : DB, found, ftsQuery, now, P;
 import headcount.company : Company;
 import headcount.company.events : Emit;
+import headcount.company.peerchats : PeerDelivery, reader, VISIBLE;
 import headcount.company.types;
 
 /// An article to create or revise. A null leaves that part of an existing article as it is.
@@ -151,6 +152,7 @@ enum SearchPlace : string
 /// What to search for, and where.
 struct Search
 {
+    StaffId reader; /// who is asking; another person's cross-company chat is not found
     string query;
     string[] tags;
     SearchPlace[] places; /// empty means everywhere
@@ -177,6 +179,8 @@ struct SearchResults
         string[] tags, members;
         string updated_at;
         @optional @embedNullable Nullable!string agenda, summary;
+        @optional @embedNullable Nullable!bool cross_company;
+        @optional @embedNullable Nullable!PeerDelivery delivery;
     }
 
     static struct Message
@@ -404,14 +408,22 @@ final class Kb
         {
             const tagged = opts.tags.length ? "AND c.id IN " ~ company.tags.taggedIds(Entity.conversation, opts.tags) : "";
             auto rows = q.length
-                ? db.list!Conversation("SELECT c.* FROM conv_fts JOIN conversations c ON c.id=conv_fts.rowid WHERE conv_fts MATCH ? " ~ tagged ~ " ORDER BY rank LIMIT ?", q, opts.limit)
-                : db.list!Conversation("SELECT c.* FROM conversations c WHERE 1=1 " ~ tagged ~ " ORDER BY c.updated_at DESC LIMIT ?", opts.limit);
-            result.conversations = rows.map!(c => SearchResults.Conversation("C-" ~ c.id.to!string, c.title, c.kind, c.status, company.tags.of(company.refer(c.id)),
-                company.conversations.memberHandles(c.id), day(c.updated_at), c.agenda.length ? Nullable!string(c.agenda) : Nullable!string.init, c.summary)).array;
+                ? db.list!Conversation("SELECT c.* FROM conv_fts JOIN conversations c ON c.id=conv_fts.rowid WHERE conv_fts MATCH ? AND " ~ VISIBLE ~ " " ~ tagged ~ " ORDER BY rank LIMIT ?",
+                    q, reader(opts.reader), opts.limit)
+                : db.list!Conversation("SELECT c.* FROM conversations c WHERE " ~ VISIBLE ~ " " ~ tagged ~ " ORDER BY c.updated_at DESC LIMIT ?", reader(opts.reader), opts.limit);
+            SearchResults.Conversation[] conversations;
+            foreach (c; rows)
+            {
+                auto line = SearchResults.Conversation("C-" ~ c.id.to!string, c.title, c.kind, c.status, company.tags.of(company.refer(c.id)), null, day(c.updated_at),
+                    c.agenda.length ? Nullable!string(c.agenda) : Nullable!string.init, c.summary);
+                line.members = company.conversations.membership(c.id, line.cross_company, line.delivery);
+                conversations ~= line;
+            }
+            result.conversations = conversations;
             if (q.length)
-                result.messages = db.list!(SearchResults.Message)(`SELECT 'C-'||c.id AS reference, c.title, m.id AS message_id, '@'||s.handle AS author, substr(m.created_at,1,10) AS at, snippet(messages_fts, 0, '«', '»', '…', 24) AS snippet
-                    FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid JOIN conversations c ON c.id=m.conversation_id JOIN staff s ON s.id=m.author_id
-                    WHERE messages_fts MATCH ? ` ~ tagged ~ " ORDER BY rank LIMIT ?", q, opts.limit);
+                result.messages = db.list!(SearchResults.Message)(`SELECT 'C-'||c.id AS reference, c.title, m.id AS message_id, COALESCE(m.remote_author,'@'||s.handle) AS author, substr(m.created_at,1,10) AS at, snippet(messages_fts, 0, '«', '»', '…', 24) AS snippet
+                    FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid JOIN conversations c ON c.id=m.conversation_id LEFT JOIN staff s ON s.id=m.author_id
+                    WHERE messages_fts MATCH ? AND ` ~ VISIBLE ~ " " ~ tagged ~ " ORDER BY rank LIMIT ?", q, reader(opts.reader), opts.limit);
         }
         return result;
     }
@@ -489,7 +501,7 @@ final class Kb
             add(t.owner_id.get(StaffId.init), 1, "owns T-" ~ t.id.to!string);
         }
         if (q.length)
-            foreach (c; db.all("SELECT rowid AS id FROM conv_fts WHERE conv_fts MATCH ? ORDER BY rank LIMIT 6", q))
+            foreach (c; db.all("SELECT rowid AS id FROM conv_fts WHERE conv_fts MATCH ? AND rowid NOT IN (SELECT conversation_id FROM peer_chats) ORDER BY rank LIMIT 6", q))
                 foreach (m; company.conversations.members(ConversationId(c["id"].get!long))) add(m.id, 1, "took part in C-" ~ c["id"].get!long.to!string);
 
         Knowledge result;

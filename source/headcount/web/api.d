@@ -7,7 +7,7 @@
  */
 module headcount.web.api;
 
-import std.algorithm : canFind, filter, map, min;
+import std.algorithm : any, canFind, filter, map, min;
 import std.array : array;
 import std.conv : to;
 import std.regex : ctRegex, matchFirst, Regex;
@@ -15,21 +15,25 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json, parseJsonString;
 
-import headcount.agent : Account;
+import headcount.agent : Account, Turnlet;
 import headcount.company : Company;
 import headcount.company.conversations : ConversationFilter, ConversationPage, IndexMode, Message, ReadOptions;
 import headcount.company.events : InboxOptions;
 import headcount.company.memories : MemoryEntry;
 import headcount.company.roles : hostCodexSandbox, ModelChoices, RoleFolder, Roles;
+import headcount.company.workdirs : WorkdirList, WorkdirScope;
 import headcount.company.runtimes : RuntimeExplanation;
-import headcount.company.tickets : TicketPage, TicketQuery;
+import headcount.company.tickets : Blocker, TicketPage, TicketQuery;
 import headcount.company.types;
-import headcount.db : enumOf, isSafeInteger;
-import headcount.web.server : Call, Route;
+import headcount.db : enumOf, isSafeInteger, now;
+import headcount.tools : allTools, Caller;
+import headcount.web.server : Call, FileReply, Route;
 import headcount.wire : toWire;
 
 private Route reading(R)(R pattern, Json delegate(ref Call) run) => Route("GET", cast(Regex!char) pattern, run);
 private Route writing(R)(R pattern, Json delegate(ref Call) run) => Route("POST", cast(Regex!char) pattern, run);
+
+private Route filing(R)(R pattern, FileReply delegate(ref Call) file) => Route("GET", cast(Regex!char) pattern, null, 0, file);
 
 private void managersOnly(ref Call call, string what)
 {
@@ -68,7 +72,7 @@ struct RoleView
     PositionKind kind;
     string[] worker_models;
     string model;
-    bool can_manage;
+    bool can_manage, cross_company_send;
     Nullable!long network;
     bool network_applies;
     ExhaustionMigration exhaustion_migration;
@@ -87,6 +91,23 @@ struct RoleView
     string[] expertise;
     RuntimeExplanation resolved; /// what a fresh worker in this role would run on
     RuntimeExplanation[string] by_account; /// the same, were each runnable account chosen
+}
+
+private WorkdirScope folderScope(string kind) => kind == "project" ? WorkdirScope.project : kind == "staff" ? WorkdirScope.worker : WorkdirScope.session;
+
+// Whose list a route names: a project's slug, a person's handle, or a session's number, with or without its "S-".
+private string folderOwner(string[] captures)
+{
+    import std.string : stripLeft;
+
+    return captures[0] == "session" ? captures[1].stripLeft("S").stripLeft("-") : captures[1];
+}
+
+private Json folderList(WorkdirList list)
+{
+    import vibe.data.json : serializeToJson;
+
+    return Json(["configured": serializeToJson(list.configured), "available": serializeToJson(list.available), "version": Json(list.version_)]);
 }
 
 /// The folders the host grants every worker.
@@ -129,7 +150,7 @@ private RoleView roleView(Company company, Position p, bool sandboxEditable, Acc
 {
     RoleView view = {
         id: p.id, slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind,
-        worker_models: p.workerModels, model: p.model.get(""), can_manage: p.can_manage, network: p.network, network_applies: true,
+        worker_models: p.workerModels, model: p.model.get(""), can_manage: p.can_manage, cross_company_send: p.cross_company_send, network: p.network, network_applies: true,
         exhaustion_migration: p.exhaustion_migration.get(ExhaustionMigration.off), worker_model_pairs: p.workerPairs,
         role_model_choices: company.roles.choices(Nullable!Position(p)), codex_sandbox: p.codex_sandbox, codex_sandbox_editable: sandboxEditable,
         codex_sandbox_default: hostCodexSandbox(), workdirs: folderView(company.roles.folders(p.id), p.codex_sandbox),
@@ -167,6 +188,8 @@ struct TicketSummary
     string short_;
     TicketStatus status;
     Priority priority;
+    bool blocked; /// by its own status or an open prerequisite
+    Blocker[] blockers;
     Nullable!string assignee;
     bool assignee_paused;
     Nullable!string owner;
@@ -197,7 +220,7 @@ Json personPage(Company company, StaffId viewer, string handle)
     auto sessions = company.sessions.recent(s.id);
     auto active = company.sessions.active(s.id);
     auto page = toWire(company.presence.of(s));
-    page["pr_links"] = Json.emptyArray; // pull request status is read by the host, which this server does not run
+    page["pr_links"] = Json.emptyArray; // pull request status is not shown beside people yet
     page["persona"] = toWire(s.persona);
 
     // The chat of just the two of them, the most recently used.
@@ -332,6 +355,8 @@ TicketSummary[] summariesOf(Company company, const Ticket[] tickets)
             assignee: handle(t.assignee_id), assignee_paused: !t.assignee_id.isNull && people[t.assignee_id.get].paused,
             owner: handle(t.owner_id), due_at: t.due_at, now: t.now, updated_at: t.updated_at, done: c.done, total: c.total, tags: tags.get(t.id, null),
         };
+        s.blockers = company.tickets.blockers(t);
+        s.blocked = s.blockers.length > 0;
         summaries ~= s;
     }
     return summaries;
@@ -448,6 +473,7 @@ Json ticketRefs(Company company, const Message[] messages)
     size_t scanned;
     scan: foreach (m; messages)
     {
+        if (m.author.canFind(':')) continue; // written in another company: its references are that company's
         const text = m.body.length > MAX_TEXT - scanned ? m.body[0 .. MAX_TEXT - scanned] : m.body;
         scanned += text.length;
         foreach (hit; text.matchAll(ctRegex!`\bT-([1-9]\d{0,15})\b`))
@@ -517,10 +543,10 @@ Route[] companyRoutes()
             auto company = call.company;
             const me = company.org.staff(call.staff);
             auto state = Json.emptyObject;
-            // This server answers for the company but runs none of its agents.
-            state["can_import_session"] = false;
-            state["worker_controls"] = false;
+            state["can_import_session"] = false; // sessions begun outside the company are not taken in by this server
             state["host"] = company.presence.hostAlive();
+            // Workers can be spawned only where something runs them.
+            state["worker_controls"] = state["host"];
             state["can_pause"] = call.principal.is_server_admin && company.org.canManage(me);
             auto hold = company.db.get("SELECT h.paused_at, s.handle AS paused_by, h.confirmed_at FROM host_hold h JOIN staff s ON s.id=h.paused_by WHERE h.singleton=1");
             state["host_paused"] = hold.type == Json.Type.object ? hold : Json(null);
@@ -550,7 +576,7 @@ Route[] companyRoutes()
             }).array);
             state["staff"] = Json(company.presence.everyone.map!((person) {
                 auto row = toWire(person);
-                row["pr_links"] = Json.emptyArray; // pull request status is read by the host, which this server does not run
+                row["pr_links"] = Json.emptyArray; // pull request status is not shown beside people yet
                 return row;
             }).array);
             state["pr_repos"] = Json(company.db.all(`SELECT DISTINCT r.name FROM forge_project_repositories p
@@ -602,7 +628,7 @@ Route[] companyRoutes()
             return toWire(call.company.conversations.page(page));
         }),
         reading(ctRegex!`^/api/conversations$`, (ref Call call) {
-            ConversationFilter filter = {member: call.query.get("mine", "") == "1" ? call.staff : StaffId.init, limit: 100};
+            ConversationFilter filter = {reader: call.staff, member: call.query.get("mine", "") == "1" ? call.staff : StaffId.init, limit: 100};
             return toWire(call.company.conversations.list(filter));
         }),
         reading(ctRegex!`^/api/conversation/C?-?(\d{1,15})$`, (ref Call call) {
@@ -672,7 +698,162 @@ Route[] companyRoutes()
             }
             return toWire(call.company.sessions.log(SessionId(call.captures[0].to!long), tail));
         }),
+        // What a session's record shows, newest last. A turn in progress is in it: the host takes in what the turn writes as it goes.
+        reading(ctRegex!`^/api/session/S?-?(\d+)/record$`, (ref Call call) {
+            const session = call.company.sessions.get(SessionId(call.captures[0].to!long));
+            const version_ = call.company.records.size(session.id.value).to!string ~ ".0";
+            if (call.query.get("since", null) == version_) return Json(["unchanged": Json(true), "version": Json(version_)]);
+            long tail = 400;
+            try tail = call.query.get("tail", "400").to!long;
+            catch (Exception) {}
+            call.company.records.ahead(session.id.value);
+            const all = call.company.records.history(session.id.value);
+            const shown = all[$ - min(cast(size_t)(tail < 0 ? 0 : tail), $) .. $];
+            auto entries = Json.emptyArray;
+            foreach (i, t; shown)
+                entries ~= Json(["n": Json(all.length - shown.length + i + 1), "kind": Json(t.kind.to!string), "role": Json(t.role),
+                    "name": t.kind == Turnlet.Kind.text ? Json(null) : Json(t.name), "text": Json(t.content)]);
+            return Json(["total": Json(all.length), "version": Json(version_), "entries": entries, "live": Json(null)]);
+        }),
+        // A session's notices as the asker may see them: those waiting, and those its backend received, each placed in the record once it is there.
+        reading(ctRegex!`^/api/session/S?-?(\d+)/notices$`, (ref Call call) {
+            import headcount.company.events : Events;
+
+            Events.NoticeQuery opts = {state: call.query.get("state", ""), since: call.query.get("since", "")};
+            if (auto limit = "limit" in call.query)
+            {
+                try opts.limit = (*limit).to!long;
+                catch (Exception) opts.limit = -1;
+            }
+            call.company.records.ahead(call.captures[0].to!long);
+            return call.company.events.sessionNotices(call.staff, SessionId(call.captures[0].to!long), opts);
+        }),
+        // Sessions somebody ran by hand in a vendor's client, and taking one in for a new worker.
+        reading(ctRegex!`^/api/session-import/accounts$`, (ref Call call) => call.company.imports.accounts(call.staff)),
+        // cache=1 answers at once from what was last found; refresh=1 also asks the client again.
+        reading(ctRegex!`^/api/session-import/list$`, (ref Call call) {
+            auto imports = call.company.imports;
+            const account = call.query.get("account", ""), query = call.query.get("q", ""), grouped = call.query.get("group_titles", "") == "1";
+            if (call.query.get("cache", "") != "1") return toWire(imports.list(call.staff, account, query, grouped));
+            const answer = imports.cached(call.staff, account, query, grouped, call.query.get("refresh", "") == "1");
+            auto shown = Json(["sessions": toWire(answer.sessions), "refreshing": Json(answer.refreshing)]);
+            if (answer.refresh_error.length) shown["refresh_error"] = answer.refresh_error;
+            return shown;
+        }),
+        writing(ctRegex!`^/api/session-import$`, (ref Call call) {
+            import headcount.company.imports : Launch, Taking;
+
+            enum INCOMPLETE = "Choose a session, confirm its working folder and enter a worker name.";
+            const b = call.body;
+            if (b.type != Json.Type.object || b["confirmed"].type != Json.Type.bool_ || !b["confirmed"].get!bool) fail(INCOMPLETE);
+            string field(string name, size_t max)
+            {
+                import std.string : strip;
+
+                if (b[name].type != Json.Type.string) fail(INCOMPLETE);
+                const value = b[name].get!string.strip;
+                if (!value.length || value.length > max) fail(INCOMPLETE);
+                return value;
+            }
+
+            Taking wanted = {position: field("position", 80), name: field("name", 80), handle: field("handle", 80), account: field("account", 80), id: field("id", 180),
+                profile: field("profile", 64), cwd: field("cwd", 1024)};
+            const launch = field("launch", 8);
+            if (launch != "original" && launch != "home") fail(INCOMPLETE);
+            wanted.launch = cast(Launch) launch;
+            if (b["memories"].type != Json.Type.undefined) fail("Claude memories cannot be imported with a session yet.");
+            return toWire(call.company.imports.take(call.staff, wanted));
+        }),
+        reading(ctRegex!`^/api/forge/accounts$`, (ref Call call) {
+            managersOnly(call, "administer forge accounts");
+            const forge = call.company.forgeAccounts;
+            // Accounts are connected with a person's token only; the GitHub App is not offered here.
+            return Json(["accounts": call.company.forgeAccounts.view()["accounts"], "can_connect": Json(false),
+                "can_use_token": Json(forge.keepsTokens && call.managing !is null && call.managing()), "callback_url": Json(null)]);
+        }),
+        Route("POST", cast(Regex!char) ctRegex!`^/api/forge/token/(connect|refresh|disconnect|access)$`, (ref Call call) {
+            import headcount.company.forgeaccounts : ForgeAccess, TOKEN_WANTED, TokenGiven;
+
+            auto forge = call.company.forgeAccounts;
+            if (!forge.keepsTokens) fail("GitHub token sign-in is unavailable.");
+            const action = call.captures[0], b = call.body;
+            bool authorized() => call.managing !is null && call.managing();
+            // A request names exactly what its action takes, and an account by its number and the generation it was seen at.
+            bool only(const string[] allowed...) => b.type == Json.Type.object && b.byKeyValue.map!(kv => kv.key).filter!(k => !allowed.canFind(k)).empty;
+            bool whole(string key) => b[key].type == Json.Type.int_ && b[key].get!long > 0 && isSafeInteger(b[key].get!long);
+            if (action == "access")
+            {
+                const access = b.type == Json.Type.object && b["access"].type == Json.Type.string ? b["access"].get!string : null;
+                if (b.type != Json.Type.object || b["account_id"].type != Json.Type.int_ || b["expected_generation"].type != Json.Type.int_ || (access != "read_only" && access != "read_write"))
+                    fail("Choose a current forge account and read_only or read_write access.");
+                return forge.setAccess(call.staff, b["account_id"].get!long, b["expected_generation"].get!long, cast(ForgeAccess) access);
+            }
+            if (action == "connect")
+            {
+                const named = only("token", "label", "account_id", "expected_generation") && b["token"].type == Json.Type.string
+                    && (b["label"].type == Json.Type.undefined || b["label"].type == Json.Type.string)
+                    && (b["account_id"].type == Json.Type.undefined) == (b["expected_generation"].type == Json.Type.undefined)
+                    && (b["account_id"].type == Json.Type.undefined || (whole("account_id") && whole("expected_generation")));
+                if (!named) fail(TOKEN_WANTED);
+                auto given = TokenGiven(b["token"].get!string, b["label"].type == Json.Type.string ? b["label"].get!string : null);
+                if (b["account_id"].type != Json.Type.undefined)
+                {
+                    given.account = b["account_id"].get!long;
+                    given.expectedGeneration = b["expected_generation"].get!long;
+                }
+                return forge.connectWith(call.staff, given, &authorized);
+            }
+            if (!only("account_id", "expected_generation") || !whole("account_id") || !whole("expected_generation")) fail("Choose a current GitHub token account.");
+            const id = b["account_id"].get!long, generation = b["expected_generation"].get!long;
+            return action == "refresh" ? forge.refreshToken(call.staff, id, generation, &authorized) : forge.disconnectToken(call.staff, id, generation);
+        }, 4096, null, true),
+        reading(ctRegex!`^/api/project/([a-z0-9-]+)/forge$`, (ref Call call) {
+            managersOnly(call, "administer project forge repositories");
+            auto forge = call.company.forgeAccounts, all = forge.view();
+            const project = "P:" ~ call.captures[0];
+            return Json(["accounts": all["accounts"], "repositories": forge.links(call.captures[0]),
+                "ci_gate": Json(["enabled": Json(all["ci_gate"]["projects"][].canFind!(p => p == project)), "active": all["ci_gate"]["active"]])]);
+        }),
+        reading(ctRegex!`^/api/pr-policy$`, (ref Call call) {
+            managersOnly(call, "read PR policy settings");
+            auto policy = Json(["company": Json(call.company.forgeAccounts.behindLimit()), "override": Json(null)]);
+            if (auto project = "project" in call.query)
+            {
+                auto row = call.company.db.get("SELECT rebase_behind_limit FROM projects WHERE slug=?", *project);
+                if (row.type == Json.Type.undefined) fail("No such project.");
+                policy["override"] = row["rebase_behind_limit"];
+            }
+            return policy;
+        }),
+        filing(ctRegex!`^/api/tickets/(\d+)/reviews/(\d+)/report$`, (ref Call call) {
+            const review = call.company.reviews.get(TicketId(call.captures[0].to!long), Nullable!long(call.captures[1].to!long));
+            if (review.result.isNull) fail("This review report is still pending.");
+            return FileReply("text/plain; charset=utf-8",
+                cast(immutable(ubyte)[])((review.superseded ? "Historical/superseded round.\n\n" : "") ~ review.outcome ~ "\n\n" ~ review.result.get.report).idup);
+        }),
+        filing(ctRegex!`^/api/command-result/R?-?(\d+)/(log|screenshot)$`, (ref Call call) {
+            const id = call.captures[0].to!long;
+            if (call.captures[1] == "log") return FileReply("text/plain; charset=utf-8", cast(immutable(ubyte)[]) call.company.evidence.output(id).idup);
+            string mime;
+            auto image = call.company.evidence.screenshot(id, mime);
+            return FileReply(mime, image);
+        }),
+        // The image behind an attachment. Only files the company recorded are served; the number is the only input.
+        filing(ctRegex!`^/api/attachment/A?-?(\d+)$`, (ref Call call) {
+            import std.file : read;
+
+            const a = call.company.conversations.attachment(AttachmentId(call.captures[0].to!long));
+            return FileReply(a.mime, cast(immutable(ubyte)[]) read(a.file));
+        }),
         reading(ctRegex!`^/api/staff/([\w-]+)$`, (ref Call call) => personPage(call.company, call.staff, call.captures[0])),
+        reading(ctRegex!`^/api/(project|staff|session)/(S?-?\d+|[\w-]+)/workdirs$`, (ref Call call) {
+            return folderList(call.company.workdirs.list(call.staff, folderScope(call.captures[0]), folderOwner(call.captures)));
+        }),
+        writing(ctRegex!`^/api/(project|staff|session)/(S?-?\d+|[\w-]+)/workdirs$`, (ref Call call) {
+            const sent = call.body.type == Json.Type.object;
+            return folderList(call.company.workdirs.save(call.staff, folderScope(call.captures[0]), folderOwner(call.captures),
+                sent ? call.body["folders"] : Json.undefined, sent ? call.body["version"] : Json.undefined));
+        }),
         reading(ctRegex!`^/api/staff/([\w-]+)/progress$`, (ref Call call) {
             const person = call.company.org.staff(call.captures[0]);
             return person.kind == StaffKind.agent ? toWire(call.company.activity.progress(person.id)) : Json.emptyArray;
@@ -771,6 +952,26 @@ Route[] companyRoutes()
             InboxOptions options = {include_read: !collaborations, collaborations_only: collaborations, limit: 60};
             return toWire(call.company.events.inbox(call.staff, options));
         }),
+        // Answers once the readings are in, so that the page that asked shows them.
+        writing(ctRegex!`^/api/accounts/refresh$`, (ref Call call) {
+            import core.time : msecs, MonoTime, seconds;
+            import vibe.core.core : sleep;
+
+            auto host = call.company.host.running, accounts = call.company.accounts;
+            if (host is null) return Json(["ok": Json(true)]);
+            const name = call.body.type == Json.Type.object && call.body["name"].type == Json.Type.string ? call.body["name"].get!string : null;
+            const began = now();
+            host.refreshUsage(name);
+            const until = MonoTime.currTime + 60.seconds;
+            // A sign-in several companies share may be read by another of them: it is the account that says when a reading is in.
+            bool waiting() => name.length ? accounts.get(name).usage_at.get("") < began
+                : accounts.all.any!(a => a.disabled_at.isNull && a.usage_at.get("") < began);
+            while (waiting && MonoTime.currTime < until) sleep(100.msecs);
+            // Asked of them all, each account shows for itself what came of it.
+            if (!name.length) return Json(["ok": Json(true)]);
+            if (auto why = unread(accounts.get(name), began)) throw new HeadcountError(why);
+            return Json(["ok": Json(true)]);
+        }),
         writing(ctRegex!`^/api/inbox/read$`, (ref Call call) {
             if (call.body.type == Json.Type.object && call.body["collaborations_only"].type == Json.Type.bool_ && call.body["collaborations_only"].get!bool)
             {
@@ -780,7 +981,57 @@ Route[] companyRoutes()
             else call.company.events.markRead(call.staff);
             return done();
         }),
+        // Everything else a person does goes through the tool table, as it does for an agent.
+        writing(ctRegex!`^/api/tool/(\w+)$`, (ref Call call) {
+            auto caller = Caller(call.company, call.staff);
+            auto reply = done();
+            // A person's client gets an image as the line that says what it is; it shows images from their own routes.
+            // A call the host must do part of is waited for here, as an agent's is.
+            const output = allTools().callWaiting(caller, call.captures[0], call.body, call.pause, call.check);
+            reply["result"] = output.picture.isNull ? output.value : Json(output.text);
+            return reply;
+        }),
     ];
+}
+
+// Why an account asked for a new reading at a time has none; null when it has.
+private string unread(const Account a, string since)
+{
+    const last = a.usage.isNull ? "" : a.usage.get.checked_at;
+    const shown = last.length ? " What is shown was read at " ~ last ~ "." : "";
+    if (a.usage_at.get("") < since) return "No new usage reading of " ~ a.name ~ " came within a minute." ~ shown;
+    if (a.usage.isNull) return "The usage of " ~ a.name ~ " could not be read.";
+    const u = a.usage.get;
+    if (!u.failed_probe.isNull && u.failed_probe.get.at >= since) return "The usage of " ~ a.name ~ " could not be read: " ~ u.failed_probe.get.error ~ "." ~ shown;
+    if (!u.ok) return "The usage of " ~ a.name ~ " could not be read: " ~ u.error.get("no reason given") ~ ".";
+    return null;
+}
+
+unittest
+{
+    import headcount.agent : FailedProbe, UsageReading;
+
+    enum BEFORE = "2026-12-23T10:00:00.000Z", ASKED = "2026-12-23T12:00:00.000Z", AFTER = "2026-12-23T12:00:05.000Z";
+    Account account(UsageReading r, string at)
+    {
+        Account a;
+        a.name = "codex";
+        a.usage_json = r.toJson;
+        a.usage_at = at;
+        return a;
+    }
+
+    UsageReading r;
+    r.ok = true;
+    r.checked_at = AFTER;
+    assert(unread(account(r, AFTER), ASKED) is null);
+    r.checked_at = BEFORE;
+    assert(unread(account(r, BEFORE), ASKED) == "No new usage reading of codex came within a minute. What is shown was read at " ~ BEFORE ~ ".");
+    r.failed_probe = FailedProbe(AFTER, "timed out");
+    assert(unread(account(r, AFTER), ASKED) == "The usage of codex could not be read: timed out. What is shown was read at " ~ BEFORE ~ ".");
+    r = UsageReading.init;
+    r.error = "Not signed in";
+    assert(unread(account(r, AFTER), ASKED) == "The usage of codex could not be read: Not signed in.");
 }
 
 unittest
@@ -852,6 +1103,35 @@ unittest
     assert(ask("GET", "/api/conversations", manu, Json.undefined, ["mine": "1"]).type == Json.Type.array);
     assert(ask("GET", "/api/accounts", manu)["accounts"][0]["name"].type == Json.Type.string && ask("GET", "/api/accounts", manu)["agy_plans"]["plans"].length > 2);
     assert(ask("GET", "/api/inbox", ada).type == Json.Type.array && ask("POST", "/api/inbox/read", ada)["ok"] == true);
+    assert(ask("POST", "/api/accounts/refresh", manu, Json(["name": Json("main")]))["ok"] == true);
+    // A route that answers with a file.
+    FileReply fetch(string path, StaffId staff)
+    {
+        foreach (route; routes)
+        {
+            auto m = path.matchFirst(route.pattern);
+            if (route.file is null || m.empty) continue;
+            auto call = Call(company, staff);
+            call.captures = m.array[1 .. $].map!(c => c.idup).array;
+            return route.file(call);
+        }
+        assert(0, "no file route for " ~ path);
+    }
+
+    assert(collectExceptionMsg(fetch("/api/attachment/A-9", manu)) == "No such attachment: A-9" && collectExceptionMsg(fetch("/api/command-result/R-9/log", manu)) == "No such command result: R-9");
+    assert(collectExceptionMsg(fetch("/api/tickets/1/reviews/1/report", manu)).length);
+    assert(ask("GET", "/api/pr-policy", manu)["override"].type == Json.Type.null_ && collectExceptionMsg(ask("GET", "/api/pr-policy", manu, Json.undefined, ["project": "nowhere"])) == "No such project.");
+    assert(collectExceptionMsg(ask("GET", "/api/pr-policy", ada)) == "Only a manager can read PR policy settings");
+
+    // Forge accounts, as Company Settings and a project's page read them; no token is taken where none can be kept.
+    auto forgeView = ask("GET", "/api/forge/accounts", manu);
+    assert(forgeView["accounts"].length == 0 && forgeView["can_use_token"] == false && forgeView["can_connect"] == false && forgeView["callback_url"].type == Json.Type.null_);
+    assert(collectExceptionMsg(ask("GET", "/api/forge/accounts", ada)) == "Only a manager can administer forge accounts");
+    assert(collectExceptionMsg(ask("POST", "/api/forge/token/connect", manu, Json(["token": Json("ghp_x")]))) == "GitHub token sign-in is unavailable.");
+    assert(collectExceptionMsg(ask("GET", "/api/project/nowhere/forge", manu)) == "No such project.");
+    assert(collectExceptionMsg(ask("GET", "/api/project/nowhere/forge", ada)) == "Only a manager can administer project forge repositories");
+    assert(ask("GET", "/api/session-import/accounts", manu).type == Json.Type.array && collectExceptionMsg(ask("GET", "/api/session-import/list", ada)) == "Only a human manager can import external sessions.");
+    assert(collectExceptionMsg(ask("POST", "/api/session-import", manu, Json(["confirmed": Json(true), "position": Json("coder")]))) == "Choose a session, confirm its working folder and enter a worker name.");
     // Ticket pages: filtered, in due order, each continued by the cursor of the one before.
     company.tickets.create(CreateTicket(by: manu, title: "Second", tags: ["edge"]));
     company.tickets.create(CreateTicket(by: manu, title: "Third", tags: ["edge"]));
@@ -899,6 +1179,52 @@ unittest
     const run = company.db.get("SELECT MAX(id) id FROM sessions")["id"].get!long.to!string;
     company.db.run("INSERT INTO ledger (session_id, staff_id, at, runtime, model, tokens_in, tokens_out, cache_read, cache_write) VALUES (?,?,?,'claude','opus-5',10,5,90,0)", run.to!long, ada, now());
     auto ran = ask("GET", "/api/session/S-" ~ run, manu);
+    // The record, newest last, and nothing again for a reader who has it already.
+    {
+        import std.file : exists, rmdirRecurse, tempDir;
+        import std.path : buildPath;
+        import headcount.company.context : CompanyContext;
+
+        const root = buildPath(tempDir, "headcount-record-route-test");
+        if (exists(root)) rmdirRecurse(root);
+        scope (exit) rmdirRecurse(root);
+        company.db.context = new CompanyContext(root);
+        scope (exit) company.db.context = null;
+        company.records.addEntries(run.to!long, "gemini", "g-1", [Turnlet.said("user", "Begin").json, Turnlet.call("q", "read", "{}").json, Turnlet.said("assistant", "Done").json]);
+        auto record = ask("GET", "/api/session/S-" ~ run ~ "/record", manu, Json.undefined, ["tail": "2"]);
+        assert(record["total"] == 3 && record["entries"].length == 2 && record["entries"][0]["n"] == 2 && record["entries"][0]["kind"] == "call" && record["entries"][0]["name"] == "read");
+        assert(record["entries"][1]["text"] == "Done" && record["entries"][1]["name"].type == Json.Type.null_ && record["live"].type == Json.Type.null_);
+        assert(ask("GET", "/api/session/" ~ run ~ "/record", manu, Json.undefined, ["since": record["version"].get!string])["unchanged"] == true);
+
+        // Its notices: one its backend received, placed at the entry that carried it, and one still waiting.
+        import std.algorithm : all;
+        import headcount.company.events : Emit;
+
+        const session = SessionId(run.to!long), worker = company.sessions.get(session).staff_id;
+        NoticeId tell(string summary)
+        {
+            company.events.emit(Emit(type: "ticket.updated", entity: company.refer(Entity.ticket, 1), actor: manu, summary: summary, notify: [worker]));
+            return NoticeId(company.db.get("SELECT max(id) id FROM notices WHERE staff_id=?", worker)["id"].get!long);
+        }
+
+        const before = company.db.get("SELECT COALESCE(max(id),0) id FROM notices WHERE staff_id=?", worker)["id"].get!long;
+        company.db.run("UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=?", now(), now(), worker);
+        const took = tell("Begin."), waits = tell("Later.");
+        company.events.receive([took], session, `{"runtime":"gemini","seq":0,"d":"one"}`);
+        auto listed = ask("GET", "/api/session/S-" ~ run ~ "/notices", manu);
+        auto shown = listed["notices"].get!(Json[]).filter!(n => n["id"].get!long > before).array;
+        assert(listed["session"] == session.value && listed["more"] == false && shown.length == 2);
+        assert(shown[0]["id"] == took.value && shown[0]["state"] == "received" && shown[0]["entry"] == 1 && shown[0]["live_key"].type == Json.Type.null_
+            && shown[0]["kind"] == "notice" && shown[0]["from"] == "@manu" && shown[0]["text"].get!string.canFind("Begin.") && shown[0]["received_at"].type == Json.Type.string);
+        assert(shown[1]["id"] == waits.value && shown[1]["state"] == "waiting" && shown[1]["entry"].type == Json.Type.null_ && shown[1]["received_at"].type == Json.Type.null_);
+        assert(ask("GET", "/api/session/" ~ run ~ "/notices", manu, Json.undefined, ["since": listed["version"].get!string])["unchanged"] == true);
+        assert(ask("GET", "/api/session/" ~ run ~ "/notices", manu, Json.undefined, ["state": "received"])["notices"].get!(Json[]).all!(n => n["state"] == "received"));
+        assert(collectExceptionMsg(ask("GET", "/api/session/" ~ run ~ "/notices", manu, Json.undefined, ["state": "lost"])) == "state must be waiting or received.");
+        // Receipt changes the version.
+        company.events.receive([waits], session, null);
+        assert(ask("GET", "/api/session/" ~ run ~ "/notices", manu)["version"] != listed["version"]);
+        company.db.run("UPDATE notices SET delivered_at=?, read_at=? WHERE staff_id=?", now(), now(), worker);
+    }
     assert(ran["id"] == "S-" ~ run && ran["status"] == "idle" && ran["resumable"] == "not_started" && ran["ticket"] == "T-1" && ran["home"] == "/homes/ada"
         && ran["progress"].type == Json.Type.null_ && ran["selection"].type == Json.Type.null_ && ran["imported"] == false && ran["record_bytes"] == 0);
     assert(ran["cache"]["share"] == 0.9 && ran["cache"]["input_total"] == 100 && ran["cache"]["scope"] == "turn aggregate" && ran["cache"]["unreported"].length == 0);
@@ -911,6 +1237,12 @@ unittest
     assert(burnt["scope"]["kind"] == "staff" && burnt["scope"]["ref"] == "@ada" && burnt["totals"]["turns"] == 1 && burnt["quick"]["1h"]["turns"] == 1
         && burnt["totals"]["agy_estimate"]["partials"].type == Json.Type.object && burnt["totals"]["codex_estimate"]["scope"].type == Json.Type.undefined
         && burnt["notes"]["attribution"].type == Json.Type.undefined && burnt["breakdowns"][0]["rows"][0]["label"] == "No ticket" && burnt["breakdowns"][0]["rows"][0]["ref"].type == Json.Type.null_ && burnt["split_available"] == true);
+
+    // The folders kept for a worker and for a session, each with the version a save must send back.
+    auto folders = ask("GET", "/api/staff/ada/workdirs", manu);
+    assert(folders["configured"].length == 0 && folders["available"].length == 0 && folders["version"] == 0);
+    assert(ask("POST", "/api/staff/ada/workdirs", manu, Json(["folders": Json.emptyArray, "version": Json(0)]))["version"] == 0);
+    assert(ask("GET", "/api/session/S-" ~ run ~ "/workdirs", manu)["version"] == 0 && ask("GET", "/api/session/" ~ run ~ "/workdirs", manu)["configured"].type == Json.Type.array);
 
     // A person's page.
     auto person = ask("GET", "/api/staff/ada", manu);
@@ -942,6 +1274,10 @@ unittest
     assert(waits["blocked"] == true && waits["blockers"][0]["kind"] == "dependency" && waits["blockers"][0]["ref"] == "T-1" && waits["depends_on"][0]["ref"] == "T-1"
         && waits["can_edit_code_refs"] == false);
 
+    // Tools, by name.
+    auto listed = ask("POST", "/api/tool/decision_list", manu);
+    assert(listed["ok"] == true && listed["result"]["asked_of_you"].length == 0 && listed["result"]["asked_by_you"].length == 0);
+    assert(collectExceptionMsg(ask("POST", "/api/tool/nope", manu)) == "No such tool: nope");
 
     // A transcript, with what it cost and what the tickets it mentions are.
     const chat = company.conversations.start(OpenConversation(by: manu, title: "Edge", members: ["ada"], message: "see T-1 and T-99"));

@@ -18,6 +18,7 @@ import std.typecons : Nullable;
 import vibe.data.json : Json;
 
 import headcount.db : DB, found, now, timestamp;
+public import headcount.forge.checks : RequiredCheck;
 import headcount.forge.http : Wire;
 import headcount.forge.repository : ForgeRefused, ForgeRepository = Repository;
 import headcount.forge.tokens : TokenStore;
@@ -48,12 +49,6 @@ struct Repository
     string base;
 }
 
-/// A check a repository requires, and who must have published it.
-struct RequiredCheck
-{
-    string name, publisher;
-}
-
 /// An account to stage, or to stage again.
 struct Connection
 {
@@ -70,6 +65,18 @@ struct TokenOwner
     string id, login;
     Nullable!string label;
 }
+
+/// A token to connect an account with: a new account, or one there already as it was at a generation.
+struct TokenGiven
+{
+    string token;
+    string label;
+    Nullable!long account;
+    Nullable!long expectedGeneration;
+}
+
+/// What is said of a token or a label that cannot be one.
+enum TOKEN_WANTED = "Enter a GitHub personal access token and an optional account label.";
 
 /// A change to what a repository requires, to whether a project waits for it, or both.
 struct CiPolicy
@@ -256,6 +263,107 @@ final class ForgeAccounts
         });
     }
 
+    // ── accounts connected with a person's token ──
+
+    /// Whether tokens are kept here, without which no account can be connected with one.
+    bool keepsTokens() const => tokens !is null;
+
+    private Json tokenAccount(long id, long generation)
+    {
+        auto row = db.get("SELECT id,installation_id,credential_ref,label FROM forge_accounts WHERE provider=? AND id=? AND generation=?", GITHUB_PAT, id, generation);
+        if (!row.found) fail("The GitHub token account changed. Reload and try again.");
+        return row;
+    }
+
+    // Whose a token is and what it reaches, as the forge says now. Waits for the forge.
+    private Connection reached(string token, out TokenOwner owner)
+    {
+        import headcount.forge : ForgeError;
+        import headcount.forge.githubapi : GitHubApi;
+        import headcount.forge.http : Network;
+
+        try
+        {
+            const held = new GitHubApi(wire is null ? new Network : wire, token).holding();
+            owner = TokenOwner(held.id, held.login);
+            return Connection(repositories: held.repositories.map!(r => Repository(r.name, r.id, r.base)).array);
+        }
+        catch (ForgeError e) fail(e.msg);
+    }
+
+    /**
+     * Connect an account with a person's token, or give one that is connected another token of the same
+     * person. The forge is asked whose the token is and what it reaches, which takes a while; `authorized`
+     * says afterwards whether the one who asked may still do this.
+     */
+    Json connectWith(StaffId by, TokenGiven given, scope bool delegate() authorized)
+    {
+        import std.utf : byDchar;
+        import std.range : walkLength;
+        import std.uuid : randomUUID;
+        import headcount.forge.tokens : isToken, newTokenRef;
+
+        if (tokens is null) fail("GitHub token sign-in is unavailable.");
+        const token = given.token.strip, label = given.label.strip;
+        if (token.length > 512 || !isToken(token) || label.byDchar.walkLength > 80 || label.any!(c => c < 0x20 || c == 0x7f) || given.account.isNull != given.expectedGeneration.isNull)
+            fail(TOKEN_WANTED);
+        if (label.length && (label.canFind(token) || label.toLower.canFind("github_pat_") || label.toLower.canFind("ghp_"))) fail("The account label must not contain a token.");
+        auto account = given.account.isNull ? Json.undefined : tokenAccount(given.account.get, given.expectedGeneration.get);
+        TokenOwner owner;
+        auto c = reached(token, owner);
+        if (!authorized()) fail("The browser authorization changed. Reload and try again.");
+        owner.label = label.length ? Nullable!string(label) : Nullable!string.init;
+        c.account = given.account;
+        c.expectedGeneration = given.expectedGeneration;
+        c.installation = account.found ? account["installation_id"].get!string : randomUUID().toString;
+        c.credentialRef = newTokenRef();
+        Json saved;
+        try
+            saved = db.tx({
+                auto view = connectToken(by, c, owner);
+                // The token is kept before the account that names it is.
+                tokens.put(company.context.id, c.credentialRef, token);
+                return view;
+            });
+        catch (Exception e)
+        {
+            try tokens.drop(company.context.id, c.credentialRef);
+            catch (Exception) {} // what is left is swept when the server next starts
+            throw e;
+        }
+        // The token it had is dropped only now, so that an account whose change failed still has one.
+        if (account.found && account["credential_ref"].type == Json.Type.string) tokens.drop(company.context.id, account["credential_ref"].get!string);
+        return saved;
+    }
+
+    /// Read again what an account's token reaches.
+    Json refreshToken(StaffId by, long id, long generation, scope bool delegate() authorized)
+    {
+        auto account = tokenAccount(id, generation);
+        const reference = account["credential_ref"].type == Json.Type.string ? account["credential_ref"].get!string : null;
+        auto token = reference is null || tokens is null ? Nullable!string.init : tokens.read(company.context.id, reference);
+        if (token.isNull) fail("Reconnect this account to refresh its repositories.");
+        TokenOwner owner;
+        auto c = reached(token.get, owner);
+        if (!authorized()) fail("The browser authorization changed. Reload and try again.");
+        owner.label = account["label"].type == Json.Type.string ? Nullable!string(account["label"].get!string) : Nullable!string.init;
+        c.account = id;
+        c.expectedGeneration = generation;
+        c.installation = account["installation_id"].get!string;
+        c.credentialRef = reference;
+        return connectToken(by, c, owner);
+    }
+
+    /// Disconnect an account connected with a token, and forget the token.
+    Json disconnectToken(StaffId by, long id, long generation)
+    {
+        if (tokens is null) fail("Choose a current GitHub token account.");
+        auto account = tokenAccount(id, generation);
+        auto saved = disconnect(by, id, Nullable!long(generation), true);
+        if (account["credential_ref"].type == Json.Type.string) tokens.drop(company.context.id, account["credential_ref"].get!string);
+        return saved;
+    }
+
     /// Let an account push and change pull requests, or take that away. Only a human manager decides this, and only for a token.
     Json setAccess(StaffId by, long id, long generation, ForgeAccess access)
     {
@@ -354,6 +462,9 @@ final class ForgeAccounts
         return Json(db.all("SELECT p.account_id,p.repo_id,r.name,p.base,p.access, COALESCE(c.state,'pending') AS clone_state, c.error AS clone_error FROM forge_project_repositories p "
             ~ "JOIN forge_account_repositories r USING (account_id,repo_id) LEFT JOIN forge_repository_clones c ON c.repo_id=p.repo_id WHERE p.project_id=? ORDER BY r.name,p.repo_id", project));
     }
+
+    /// The same, of a project by its name.
+    Json links(string project) => links(projectOf(project));
 
     /// The checks a repository requires.
     RequiredCheck[] requiredChecks(long account, string repository)
@@ -677,4 +788,45 @@ unittest
     assert(company.db.get("SELECT state FROM forge_accounts WHERE id=?", account)["state"] == "denied");
     forge.health(account, now_, null, 100_000);
     assert(forge.canRead(account, now_, 100_000) && company.db.get("SELECT state FROM forge_accounts WHERE id=?", account)["state"] == "ok");
+
+    // A manager connects an account with a token of their own: the forge says whose it is and what it reaches, and the token is kept.
+    string login = "octo";
+    string repos = `[{"id":7,"full_name":"Acme/Site","default_branch":"master"}]`;
+    wire.answer = (Ask a) => a.url.endsWith("/user") ? Answer(200, null, `{"id":77,"login":"` ~ login ~ `"}`) : Answer(200, null, repos);
+    bool allowed = true;
+    bool authorized() => allowed;
+    enum TOKEN = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    assert(collectExceptionMsg(forge.connectWith(manu, TokenGiven("not a token"), &authorized)) == TOKEN_WANTED);
+    assert(collectExceptionMsg(forge.connectWith(manu, TokenGiven(TOKEN, "mine ghp_x"), &authorized)) == "The account label must not contain a token.");
+    assert(collectExceptionMsg(forge.connectWith(manu, TokenGiven(TOKEN, null, Nullable!long(account), Nullable!long(99)), &authorized)) == "The GitHub token account changed. Reload and try again.");
+    allowed = false;
+    assert(collectExceptionMsg(forge.connectWith(manu, TokenGiven(TOKEN), &authorized)) == "The browser authorization changed. Reload and try again.");
+    allowed = true;
+    auto made = forge.connectWith(manu, TokenGiven(" " ~ TOKEN ~ " ", " Work "), &authorized)["connection"];
+    const mine = made["id"].get!long;
+    assert(made["provider"] == GITHUB_PAT && made["github_login"] == "octo" && made["label"] == "Work" && made["verified"] == true && made["state"] == "ok"
+        && made["repositories"].length == 1 && made["repositories"][0]["name"] == "acme/site" && forge.token(mine, "7") == TOKEN);
+    const firstRef = company.db.get("SELECT credential_ref FROM forge_accounts WHERE id=?", mine)["credential_ref"].get!string;
+
+    // Reading again takes what the token reaches now, and keeps the label.
+    repos = `[{"id":7,"full_name":"acme/site","default_branch":"main"},{"id":8,"full_name":"acme/docs","default_branch":"main"}]`;
+    login = "octo-renamed";
+    assert(collectExceptionMsg(forge.refreshToken(manu, mine, 9, &authorized)) == "The GitHub token account changed. Reload and try again.");
+    auto again = forge.refreshToken(manu, mine, made["generation"].get!long, &authorized)["connection"];
+    assert(again["repositories"].length == 2 && again["github_login"] == "octo-renamed" && again["label"] == "Work" && again["generation"] == made["generation"].get!long + 1);
+
+    // Another token of the same person replaces the one kept; someone else's is refused, and the one kept stays.
+    enum OTHER = "ghp_zyxwvutsrqponmlkjihgfedcba9876543210";
+    wire.answer = (Ask a) => a.url.endsWith("/user") ? Answer(200, null, `{"id":78,"login":"other"}`) : Answer(200, null, repos);
+    assert(collectExceptionMsg(forge.connectWith(manu, TokenGiven(OTHER, null, Nullable!long(mine), Nullable!long(again["generation"].get!long)), &authorized))
+        == "Use a token for the GitHub user who owns this account.");
+    assert(forge.token(mine, "7") == TOKEN);
+    wire.answer = (Ask a) => a.url.endsWith("/user") ? Answer(200, null, `{"id":77,"login":"octo"}`) : Answer(200, null, repos);
+    auto replaced = forge.connectWith(manu, TokenGiven(OTHER, null, Nullable!long(mine), Nullable!long(again["generation"].get!long)), &authorized)["connection"];
+    assert(forge.token(mine, "8") == OTHER && forge.tokens.read(company.context.id, firstRef).isNull && replaced["label"].type == Json.Type.null_);
+
+    // Disconnecting forgets the token.
+    const lastRef = company.db.get("SELECT credential_ref FROM forge_accounts WHERE id=?", mine)["credential_ref"].get!string;
+    assert(forge.disconnectToken(manu, mine, replaced["generation"].get!long)["connection"]["state"] == "disconnected" && forge.tokens.read(company.context.id, lastRef).isNull);
+    assert(collectExceptionMsg(forge.refreshToken(manu, mine, replaced["generation"].get!long + 1, &authorized)) == "Reconnect this account to refresh its repositories.");
 }

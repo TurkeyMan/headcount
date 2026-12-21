@@ -8,7 +8,7 @@
  */
 module headcount.company.reviews;
 
-import std.algorithm : any, canFind, count, filter, map;
+import std.algorithm : any, canFind, count, countUntil, filter, map;
 import std.array : array, join, replace;
 import std.conv : to;
 import std.typecons : Nullable;
@@ -207,6 +207,9 @@ struct Packet
         if (!commit.get("").length && !(artifact.get("").length && artifact_sha256.get("").length) && !prs.length)
             issues ~= "(root): Provide PR link(s), or for work with no PR an exact commit or artifact ID plus SHA-256";
         if (!artifact.get("").length != !artifact_sha256.get("").length) issues ~= "(root): Artifact ID and SHA-256 must be supplied together";
+        // Links mixed with a commit or an artifact would go unpinned, and the round's CI would wait for ever.
+        if (prs.length && (commit.get("").length || branch.get("").length || artifact.get("").length || artifact_sha256.get("").length))
+            issues ~= "(root): For PR review, send only packet.prs. The harness pins each head. Omit commit, branch, artifact and artifact_sha256.";
         return issues;
     }
 }
@@ -502,32 +505,56 @@ final class Reviews
     // ── asking for a review ──
 
     /**
-     * The head of each pull request, read from its forge now. A link no forge knows, a pull request that is
-     * not open and one that cannot be read are each refused with one clear message.
+     * Do something with the head of each pull request, as its forge has it now. A pull request in a repository
+     * the company links is read by the host through the company's forge account, which is waited for outside
+     * any transaction; any other is read here and now. Then, in one transaction, the links are looked at again
+     * and `commit` is given the heads. A link no forge knows, a pull request that is not open and one that
+     * cannot be read are each refused with one clear message.
      */
-    PinnedHead[] readHeads(const string[] prs, HeadsFor purpose)
+    private Awaited!T pinned(T)(const string[] prs, HeadsFor purpose, StaffId by, TicketId ticketId, Nullable!SessionId session, T delegate(PinnedHead[]) commit)
     {
-        import headcount.forge : ForgeError, PullState;
+        import headcount.forge : ForgeError, PullHead, PullState;
 
-        if (!prs.length) fail("Give the PR link(s) to review, or for work with no PR an exact commit or artifact.");
+        if (!prs.length) return Awaited!T(db.tx(() => commit(null)));
         const bad = prs.filter!(u => company.forgeOf(u) is null).array;
         if (bad.length)
             fail("Not a " ~ company.forges.map!(f => f.label).join(" or ") ~ " pull request URL: " ~ bad.join(", ") ~ ". Use " ~ company.forges.map!(f => f.pullForm).join(" or ")
                     ~ ", or give an exact commit.");
-        PinnedHead[] heads;
+        string[] each;
         foreach (pr; prs)
+            if (!each.canFind(pr)) each ~= pr;
+        const project = company.tickets.get(ticketId).project_id;
+        auto read = db.tx(() => company.forgeArtifacts.heads(by, each, project, session));
+        PullHead[string] local;
+        foreach (pr; each)
         {
-            if (heads.canFind!(h => h.pr == pr)) continue;
-            try
-            {
-                const read = company.forgeOf(pr).pullHead(pr);
-                if (read.state != PullState.open) fail(pr ~ " is " ~ cast(string) read.state ~ "; " ~ cast(string) purpose ~ " requires an open PR.");
-                heads ~= PinnedHead(pr, read.head);
-            }
+            if (read !is null && read.covers(pr)) continue;
+            try local[pr] = company.forgeOf(pr).pullHead(pr);
             catch (ForgeError e)
+            {
+                if (read !is null) read.retire();
                 fail("Could not read the head of " ~ pr ~ ": " ~ e.msg ~ ". " ~ (purpose == HeadsFor.review ? "Retry, or give the exact commit in the packet." : "Retry shortly."));
+            }
         }
-        return heads;
+        Nullable!T finish()
+        {
+            return db.tx({
+                if (company.tickets.get(ticketId).project_id != project) fail("Ticket project changed during the PR read. Retry.");
+                PullHead[string] linked;
+                if (read !is null && !read.poll(linked)) return Nullable!T.init;
+                PinnedHead[] heads;
+                foreach (pr; each)
+                {
+                    const found = pr in linked ? linked[pr] : local[pr];
+                    if (found.state != PullState.open) fail(pr ~ " is " ~ cast(string) found.state ~ "; " ~ cast(string) purpose ~ " requires an open PR.");
+                    heads ~= PinnedHead(pr, found.head);
+                }
+                return Nullable!T(commit(heads));
+            });
+        }
+
+        if (read is null) return Awaited!T(finish().get);
+        return Awaited!T(&finish, &read.retire, read.within);
     }
 
     /**
@@ -537,7 +564,7 @@ final class Reviews
      * and its assignee stays. With a packet the round is a structured one and the reviewer answers with one
      * verdict; without, the findings go in one review conversation per ticket. Returns what happened, in words.
      */
-    string request(StaffId by, TicketId ticketId, string note = null, Nullable!Packet packet = Nullable!Packet.init)
+    Awaited!string request(StaffId by, TicketId ticketId, string note = null, Nullable!Packet packet = Nullable!Packet.init, Nullable!SessionId session = Nullable!SessionId.init)
     {
         import std.file : exists;
         import std.path : buildPath;
@@ -562,10 +589,17 @@ final class Reviews
             parsed = p;
         }
         // A packet of pull request links alone is pinned to each head as read now, before the transaction: a forge is slow.
-        PinnedHead[] heads;
-        if (!parsed.isNull && parsed.get.commit.isNull && parsed.get.artifact.isNull) heads = readHeads(parsed.get.prs, HeadsFor.review);
+        const string[] prs = !parsed.isNull && parsed.get.commit.isNull && parsed.get.artifact.isNull ? parsed.get.prs : null;
+        void mayAsk(const Ticket t, const Staff me)
+        {
+            if (Nullable!StaffId(by) != t.assignee_id && Nullable!StaffId(by) != t.owner_id && !company.org.canManage(me))
+                fail("Only the assignee or owner of T-" ~ t.id.to!string ~ " (or a manager) can ask for its review.");
+        }
 
-        return db.tx({
+        // Nobody else has the forge read for them.
+        if (prs.length) mayAsk(company.tickets.get(ticketId), company.org.staff(by));
+
+        return pinned!string(prs, HeadsFor.review, by, ticketId, session, (PinnedHead[] heads) {
             const t = company.tickets.get(ticketId), me = company.org.staff(by);
             const name = "T-" ~ t.id.to!string;
             Nullable!Source source;
@@ -577,8 +611,7 @@ final class Reviews
                 if (!exists(buildPath(company.context.vaultDir, kept["rel_path"].get!string))) fail("Review artifact is not accessible in the vault.");
             }
             if (closed(t.status)) fail(name ~ " is " ~ cast(string) t.status ~ "; there is nothing to review. Ask the owner to reopen it.");
-            if (Nullable!StaffId(by) != t.assignee_id && Nullable!StaffId(by) != t.owner_id && !company.org.canManage(me))
-                fail("Only the assignee or owner of " ~ name ~ " (or a manager) can ask for its review.");
+            mayAsk(t, me);
             auto blocking = company.tickets.itemsOf(company.refer(t.id)).filter!(i => i.state == ItemState.open && i.reviewer_id.isNull).array;
             if (blocking.length)
                 fail(name ~ " has open items: " ~ blocking.map!(i => "#" ~ i.id.to!string ~ " " ~ i.text).join("; ")
@@ -956,7 +989,7 @@ final class Reviews
      * pass stands on its new head. Only the assignee may say so. The reviewer is told quietly. A rebase that
      * resolved conflicts or changed behaviour needs a new round instead.
      */
-    Rebased rebase(StaffId by, TicketId ticketId, string note)
+    Awaited!Rebased rebase(StaffId by, TicketId ticketId, string note, Nullable!SessionId session = Nullable!SessionId.init)
     {
         import std.regex : ctRegex, matchFirst;
         import std.string : strip;
@@ -994,10 +1027,12 @@ final class Reviews
 
         // The forge is read outside the transaction, and the round is looked at again inside it.
         const before = standing();
-        const fresh = readHeads(before.current.map!(h => h.pr).array, HeadsFor.rebase);
-        return db.tx({
+        return pinned!Rebased(before.current.map!(h => h.pr).array, HeadsFor.rebase, by, ticketId, session, (PinnedHead[] fresh) {
+            const live = company.tickets.get(ticketId);
             const now_ = standing();
-            if (now_.r.request_event_id != before.r.request_event_id) fail("The review round changed while the PR was being read. Retry.");
+            if (closed(live.status) || Nullable!StaffId(by) != live.assignee_id || company.org.staff(by).status != StaffStatus.active
+                || now_.r.request_event_id != before.r.request_event_id || now_.current != before.current)
+                fail("The review round or ticket changed while the PR was being read. Retry.");
             Rebase.Move[] moved;
             foreach (f; fresh)
             {
@@ -1015,6 +1050,7 @@ final class Reviews
                 payload: Json(["request_event_id": Json(now_.r.request_event_id.value), "round": Json(round),
                     "moved": Json(moved.map!(m => Json(["pr": Json(m.pr), "from": Json(m.from), "to": Json(m.to)])).array), "note": Json(text)])));
             company.tickets.log(t.id, by, "note", "Trivial rebase, round " ~ round.to!string ~ " PASS kept: " ~ lines ~ " (" ~ text ~ ")");
+            renewHeld(t.id);
             // The pass now covers the new head, so a pull request the host could not mark ready while its head had moved can be marked now.
             queueActions(t.id, now_.r.request_event_id, "ready", moved.map!(m => m.pr).array, by);
             return Rebased(event, round, moved, text,
@@ -1028,7 +1064,7 @@ final class Reviews
      * Sign a ticket off on its assignee's word, with no review: they say in a line why none is needed. The
      * heads of its pull requests, those given and those the ticket records, are read and kept with it.
      */
-    string signOffByAuthor(StaffId by, TicketId ticketId, string reason, const string[] prs = null)
+    Awaited!string signOffByAuthor(StaffId by, TicketId ticketId, string reason, const string[] prs = null, Nullable!SessionId session = Nullable!SessionId.init, bool assessment = false)
     {
         import std.algorithm : sort, uniq;
         import headcount.company.tickets : Signoff, SignoffMode;
@@ -1042,15 +1078,35 @@ final class Reviews
             auto last = db.one!Round("SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1", ticketId);
             if (!last.isNull && (last.get.superseded_at.isNull || (!last.get.result_json.isNull && last.get.verdict.get.verdict == VerdictKind.changesRequested)))
                 fail("An active review or unresolved review findings require a review verdict.");
+            // Before any pull request is read or anything is kept: a ticket with open items is never signed off.
+            auto open = company.tickets.itemsOf(company.refer(ticketId)).filter!(i => i.state == ItemState.open).array;
+            if (open.length)
+            {
+                static string numbers(Item[] items) => items.map!(i => "#" ~ i.id.to!string).join(", ");
+                auto reviews = open.filter!(i => !i.reviewer_id.isNull).array, others = open.filter!(i => i.reviewer_id.isNull).array;
+                string[] said = ["Sign-off refused: T-" ~ ticketId.to!string ~ " has open items " ~ numbers(open) ~ ". Nothing was recorded."];
+                if (others.length) said ~= "Mark " ~ numbers(others) ~ " done with its outcome, or strike it with the reason.";
+                if (reviews.length)
+                    said ~= numbers(reviews) ~ " is a review check reopened when an earlier round was superseded. "
+                        ~ "Call review_request for a fresh round, or, if author sign-off is explicitly approved, ask the ticket owner or a manager to strike it with a reason.";
+                fail(said.join(" "));
+            }
+            if (assessment)
+            {
+                // A pull request the ticket declares as its code is work to hand off, whatever the ticket was called.
+                auto declared = company.codeRefs.of(ticketId).filter!(r => r.pr_url.get("").length).map!(r => r.pr_url.get).array ~ prs;
+                if (declared.length)
+                    fail("An assessment hands off no pull request, and this one names " ~ declared.join(", ") ~ " as its own. Sign off without assessment, or remove the code reference if the work is not this ticket's.");
+                return null;
+            }
             string[] all = prs.dup ~ recordedPulls(t);
             return all.sort.uniq.array;
         }
 
         const read = links();
-        const heads = read.length ? readHeads(read, HeadsFor.signOff) : null;
-        return db.tx({
+        return pinned!string(read, HeadsFor.signOff, by, ticketId, session, (PinnedHead[] heads) {
             if (links() != read) fail("The ticket PR links changed while being read. Retry sign-off.");
-            return offerSignoff(ticketId, by, Signoff(SignoffMode.author, why, headsJson(heads)));
+            return offerSignoff(ticketId, by, Signoff(SignoffMode.author, why, headsJson(heads), Nullable!EventId.init, assessment));
         });
     }
 
@@ -1101,13 +1157,19 @@ final class Reviews
         return Nullable!HeldSignoff(HeldSignoff(EventId(row["id"].get!long), StaffId(candidate["by"].get!long), signoff, candidate["binding"].get!string));
     }
 
-    // Whether a held sign-off is still what the ticket would be signed off on: nothing it was made of has moved, and its evidence holds.
-    private bool stands(TicketId ticketId, const HeldSignoff held, bool gated)
+    /**
+     * A held sign-off as the ticket would be signed off on it now: null unless nothing it was made of has moved
+     * and its evidence holds. With `carry`, a review's pass that was since carried over trivial rebases stands
+     * at the heads it was carried to, and the sign-off comes back at those.
+     */
+    private Nullable!HeldSignoff standing(TicketId ticketId, const HeldSignoff held, bool gated, bool carry = false)
     {
+        enum None = Nullable!HeldSignoff.init;
+        auto same = Nullable!HeldSignoff(cast() held);
         const t = company.tickets.get(ticketId);
-        if (gated && (t.project_id.isNull || !db.get("SELECT 1 FROM forge_ci_projects WHERE project_id=? AND enforced=1", t.project_id.get).found)) return false;
-        if (signoffBinding(t) != held.binding || company.org.staff(held.by).status != StaffStatus.active) return false;
-        if (company.tickets.itemsOf(company.refer(ticketId)).any!(i => i.state == ItemState.open)) return false;
+        if (gated && (t.project_id.isNull || !db.get("SELECT 1 FROM forge_ci_projects WHERE project_id=? AND enforced=1", t.project_id.get).found)) return None;
+        if (signoffBinding(t) != held.binding) return None;
+        if (company.tickets.itemsOf(company.refer(ticketId)).any!(i => i.state == ItemState.open)) return None;
         bool covered(string pull)
         {
             if (held.signoff.heads.type != Json.Type.array) return false;
@@ -1116,14 +1178,93 @@ final class Reviews
             return false;
         }
 
-        if (recordedPulls(t).any!(p => !covered(p))) return false;
+        if (recordedPulls(t).any!(p => !covered(p))) return None;
         auto round = db.one!Round("SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1", ticketId);
         bool asked(string verdict) => !round.get.result_json.isNull && parseJsonString(round.get.result_json.get)["verdict"] == Json(verdict);
+        const actor = company.org.staff(held.by);
         if (held.signoff.mode == SignoffMode.author)
-            return t.assignee_id == Nullable!StaffId(held.by) && (round.isNull || (!round.get.superseded_at.isNull && !asked("changes_requested")));
+            return actor.status == StaffStatus.active && t.assignee_id == Nullable!StaffId(held.by)
+                && (round.isNull || (!round.get.superseded_at.isNull && !asked("changes_requested"))) ? same : None;
         if (held.signoff.mode != SignoffMode.review || round.isNull || !round.get.superseded_at.isNull || round.get.result_event_id != held.signoff.review_event_id || !asked("pass"))
-            return false;
-        return headsJson(headsOf(round.get).current_heads) == held.signoff.heads;
+            return None;
+        const r = round.get;
+        auto latest = db.get("SELECT id FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1", ticketId);
+        auto item = db.get("SELECT state, reviewer_id FROM items WHERE id=?", r.item_id);
+        // The pass was given by a reviewer then active. Finishing with it gives them no new work, so they may have retired since.
+        if (!latest.found || latest["id"].get!long != r.request_event_id.value || !item.found || item["state"] != Json("done") || item["reviewer_id"] != Json(r.reviewer_id.value)
+            || actor.id != r.reviewer_id || Nullable!StaffId(actor.id) == t.owner_id || Nullable!StaffId(actor.id) == t.assignee_id || !actor.deleted_at.isNull
+            || (actor.status != StaffStatus.active && actor.status != StaffStatus.retired)) return None;
+        auto heads = headsOf(r);
+        if (headsJson(heads.current_heads) == held.signoff.heads) return same;
+        if (carry && heads.heads.length && held.signoff.heads.type == Json.Type.array && held.signoff.heads.length && carriedFrom(r, held, heads))
+        {
+            same.get.signoff.heads = headsJson(heads.current_heads);
+            return same;
+        }
+        return None;
+    }
+
+    // Whether a round's recorded rebases lead from its pinned heads through those a sign-off was held at, all of them after its verdict and at least one after the hold.
+    private static bool carriedFrom(const Round round, const HeldSignoff held, const Heads heads)
+    {
+        import std.regex : ctRegex, matchFirst;
+
+        PinnedHead[] current = heads.heads.dup;
+        foreach (i, h; current)
+            if (current[0 .. i].any!(o => o.pr == h.pr)) return false;
+        if (round.result_event_id.isNull || held.event <= round.result_event_id.get) return false;
+        bool reached;
+        foreach (rebase; heads.rebases)
+        {
+            if (rebase.event > held.event && !reached)
+            {
+                if (headsJson(current) != held.signoff.heads) return false;
+                reached = true;
+            }
+            if (rebase.event <= round.result_event_id.get || !rebase.moved.length) return false;
+            foreach (i, m; rebase.moved)
+                if (rebase.moved[0 .. i].any!(o => o.pr == m.pr)) return false;
+            foreach (m; rebase.moved)
+            {
+                auto at = current.countUntil!(h => h.pr == m.pr);
+                if (at < 0 || current[at].head != m.from || m.from == m.to || m.to.matchFirst(ctRegex!`^[a-fA-F0-9]{40}$`).empty) return false;
+                current[at].head = m.to;
+            }
+        }
+        return reached;
+    }
+
+    // Whether a ticket still waits on a held sign-off: it is where the sign-off left it and its status has not moved since.
+    private bool waitsOn(TicketId ticket, const HeldSignoff held)
+    {
+        const status = company.tickets.get(ticket).status;
+        return (status == TicketStatus.inProgress || (status == TicketStatus.review && held.signoff.mode == SignoffMode.review))
+            && !db.get(`SELECT 1 FROM events WHERE entity_type='ticket' AND entity_id=? AND id>? AND type IN ('ticket.status','ticket.signed_off','ticket.landed')
+                AND json_extract(payload, '$.to') IS NOT NULL LIMIT 1`, ticket, held.event).found;
+    }
+
+    /**
+     * Bring a waiting sign-off up to the heads its review's pass was carried to, so that the checks are read on
+     * those. Returns whether the ticket holds a sign-off that stands, renewed or not.
+     */
+    bool renewHeld(TicketId ticket)
+    {
+        import headcount.company.events : Emit;
+
+        return db.tx({
+            auto held = latestHeld(ticket);
+            if (held.isNull || !waitsOn(ticket, held.get)) return false;
+            auto now_ = standing(ticket, held.get, true, true);
+            if (now_.isNull) return false;
+            if (now_.get.signoff.heads != held.get.signoff.heads)
+            {
+                auto candidate = parseJsonString(db.get("SELECT payload FROM events WHERE id=?", held.get.event)["payload"].get!string)["candidate"];
+                candidate["signoff"]["heads"] = now_.get.signoff.heads;
+                company.events.emit(Emit(type: "ticket.ci_pending", entity: company.refer(ticket), actor: held.get.by, explicitOnly: true, summary: "Waiting for required CI.",
+                    payload: Json(["candidate": candidate])));
+            }
+            return true;
+        });
     }
 
     /**
@@ -1133,12 +1274,7 @@ final class Reviews
     Nullable!HeldSignoff heldSignoff(TicketId ticket, bool gated = true)
     {
         auto held = latestHeld(ticket);
-        if (held.isNull) return held;
-        const moved = db.get(`SELECT 1 FROM events WHERE entity_type='ticket' AND entity_id=? AND id>? AND type IN ('ticket.status','ticket.signed_off','ticket.landed')
-            AND json_extract(payload, '$.to') IS NOT NULL LIMIT 1`, ticket, held.get.event).found;
-        if (moved || !stands(ticket, held.get, gated)) return Nullable!HeldSignoff.init;
-        const status = company.tickets.get(ticket).status;
-        return status == TicketStatus.inProgress || (status == TicketStatus.review && held.get.signoff.mode == SignoffMode.review) ? held : Nullable!HeldSignoff.init;
+        return !held.isNull && waitsOn(ticket, held.get) && !standing(ticket, held.get, gated).isNull ? held : Nullable!HeldSignoff.init;
     }
 
     /// A project's gate was turned off: every sign-off it was holding that stands on its own evidence goes through now. Returns the tickets signed off.
@@ -1165,7 +1301,7 @@ final class Reviews
 
         const t = company.tickets.get(ticketId);
         const gated = !t.project_id.isNull && db.get("SELECT 1 FROM forge_ci_projects WHERE project_id=? AND enforced=1", t.project_id.get).found;
-        const hasPull = (signoff.heads.type == Json.Type.array && signoff.heads.length) || recordedPulls(t).length;
+        const hasPull = !signoff.assessment && ((signoff.heads.type == Json.Type.array && signoff.heads.length) || recordedPulls(t).length);
         if (!gated || !hasPull) return company.tickets.update(ticketId, by, TicketPatch(status: Nullable!TicketStatus(TicketStatus.signedOff)), Nullable!Signoff(signoff));
 
         const binding = signoffBinding(t);
@@ -1291,7 +1427,10 @@ unittest
     assert(!exact.check().length && identity(exact).id == "7af672cd3b577d8020217782822c3af18113b11592958fdd8163d40866e6d7bf");
     Packet empty, lopsided = {artifact: Nullable!string("V-3"), prs: ["ftp://x/y", "nonsense"]};
     assert(empty.check() == ["(root): Provide PR link(s), or for work with no PR an exact commit or artifact ID plus SHA-256"]);
-    assert(lopsided.check() == ["prs.0: Use HTTP(S) PR references", "prs.1: Invalid URL", "prs.1: Use HTTP(S) PR references", "(root): Artifact ID and SHA-256 must be supplied together"]);
+    assert(lopsided.check() == ["prs.0: Use HTTP(S) PR references", "prs.1: Invalid URL", "prs.1: Use HTTP(S) PR references", "(root): Artifact ID and SHA-256 must be supplied together",
+        "(root): For PR review, send only packet.prs. The harness pins each head. Omit commit, branch, artifact and artifact_sha256."]);
+    Packet mixed = {prs: ["https://github.com/a/b/pull/1"], branch: Nullable!string("topic")};
+    assert(mixed.check() == ["(root): For PR review, send only packet.prs. The harness pins each head. Omit commit, branch, artifact and artifact_sha256."]);
     Packet blank = {branch: Nullable!string("  "), artifact: Nullable!string("V-1")};
     assert(blank.check() == ["branch: Too small: expected string to have >=1 characters",
         "(root): Provide PR link(s), or for work with no PR an exact commit or artifact ID plus SHA-256", "(root): Artifact ID and SHA-256 must be supplied together"]);
@@ -1329,7 +1468,7 @@ unittest
 
     // A first round by pull request link: a fresh reviewer, the head pinned, the pull request sent back to draft, and the reviewer's session queued with the request.
     const source = identity(Packet(prs: ["https://forge.test/store/pull/4"], brief: Nullable!string("Mind the locks")), [PinnedHead("https://forge.test/store/pull/4", SHA)]);
-    assert(company.reviews.request(ada, ticket, " Mind the locks ", with_(byLink)) == "Review round 1 of T-1 → @reviewer-t1 (new reviewer). Source " ~ source.id
+    assert(company.reviews.request(ada, ticket, " Mind the locks ", with_(byLink)).now == "Review round 1 of T-1 → @reviewer-t1 (new reviewer). Source " ~ source.id
         ~ "; use review_get for packet/report. One result notice will return to @ada.");
     const reviewer = company.org.staff("reviewer-t1");
     auto round = company.reviews.get(ticket);
@@ -1342,7 +1481,7 @@ unittest
         && session.ticket_id.get == ticket);
 
     // Asking again for the same source changes nothing; another source is refused while the round is pending.
-    assert(company.reviews.request(ada, ticket, "Mind the locks", with_(byLink)) == "Review round 1 of T-1 is already pending with @reviewer-t1; source " ~ source.id
+    assert(company.reviews.request(ada, ticket, "Mind the locks", with_(byLink)).now == "Review round 1 of T-1 is already pending with @reviewer-t1; source " ~ source.id
         ~ ". Use review_get; no new round created.");
     assert(collectExceptionMsg(company.reviews.request(ada, ticket, "Something else", with_(byLink)))
         == "This pending round has an immutable packet. Enter rework before requesting a different source; use review_get for its packet.");
@@ -1352,7 +1491,7 @@ unittest
     // A review without a packet runs in a conversation of its own, with a check for the verdict. Only the ticket's people may ask.
     const other = company.tickets.create(CreateTicket(by: manu, title: "Read the store", assignee: "ada"));
     assert(collectExceptionMsg(company.reviews.request(reviewer.id, other)) == "Only the assignee or owner of T-2 (or a manager) can ask for its review.");
-    const answer = company.reviews.request(ada, other, "First cut");
+    const answer = company.reviews.request(ada, other, "First cut").now;
     const second = company.org.staff("reviewer-t2");
     const check = company.db.get("SELECT id FROM items WHERE owner_type='ticket' AND owner_id=? AND reviewer_id=?", other, second.id)["id"].get!long;
     assert(answer == "Review round 1 of T-2 → @reviewer-t2 (new reviewer). T-2 is in review with check #" ~ check.to!string
@@ -1360,7 +1499,7 @@ unittest
     const asked = company.sessions.active(second.id).get;
     assert(asked.prompt.get.startsWith("You have been asked to review T-2 (C-1).\n\nReview round 1 of T-2 \"Read the store\", requested by @ada.\n\nFirst cut\n\n@reviewer-t2: read the ticket with ticket_get, then check")
         && asked.prompt_convs == "[1]");
-    assert(company.reviews.request(ada, other).startsWith("Review round 1 of T-2 is already pending with @reviewer-t2; check #" ~ check.to!string ~ ", findings in C-1."));
+    assert(company.reviews.request(ada, other).now.startsWith("Review round 1 of T-2 is already pending with @reviewer-t2; check #" ~ check.to!string ~ ", findings in C-1."));
 
     // The verdict: only the round's reviewer, only for the packet shown, and a request for changes must name some.
     Verdict changes = {verdict: VerdictKind.changesRequested, summary: " Locks leak ", findings: [Finding(FindingPriority.p1, "store.d:10", "Release the lock\non error")],
@@ -1388,7 +1527,7 @@ unittest
 
     // After rework the same reviewer takes the next round; a pass ticks the check, signs the ticket off and asks the host to mark the pull request ready.
     company.tickets.update(ticket, ada, TicketPatch(status: Nullable!TicketStatus(TicketStatus.inProgress)));
-    assert(company.reviews.request(ada, ticket, "Mind the locks", with_(byLink)).startsWith("Review round 2 of T-1 → @reviewer-t1 (reviewer of this ticket). Source " ~ source.id));
+    assert(company.reviews.request(ada, ticket, "Mind the locks", with_(byLink)).now.startsWith("Review round 2 of T-1 → @reviewer-t1 (reviewer of this ticket). Source " ~ source.id));
     assert(collectExceptionMsg(company.reviews.submit(reviewer.id, ticket, 1, source.id, pass)) == "This review round is superseded or rerouted. Read the latest packet.");
     assert(company.reviews.submit(reviewer.id, ticket, 2, source.id, pass).startsWith("T-1 review round 2: PASS — Good"));
     reviewCheck = company.db.one!Item("SELECT * FROM items WHERE id=?", reviewCheck.id).get;
@@ -1402,7 +1541,7 @@ unittest
     assert(collectExceptionMsg(company.reviews.rebase(ada, ticket, "clean rebase")) == "No PR head has moved since the reviewed (or last recorded) head; nothing to record.");
     assert(collectExceptionMsg(company.reviews.rebase(reviewer.id, ticket, "clean rebase")) == "Only the active assignee of T-1 can record a rebase of its reviewed PR.");
     forge.pulls["https://forge.test/store/pull/4"] = PullHead(MOVED, PullState.open);
-    const rebased = company.reviews.rebase(ada, ticket, " clean rebase ");
+    const rebased = company.reviews.rebase(ada, ticket, " clean rebase ").now;
     assert(rebased.round == 2 && rebased.note == "clean rebase" && rebased.moved == [Rebase.Move("https://forge.test/store/pull/4", SHA, MOVED)]);
     assert(company.reviews.get(ticket).current_heads.get == [PinnedHead("https://forge.test/store/pull/4", MOVED)] && company.reviews.signOff(ticket).get.heads.get[0].head == MOVED);
 
@@ -1411,7 +1550,21 @@ unittest
     assert(collectExceptionMsg(company.reviews.signOffByAuthor(ada, docs, "Docs only")).startsWith("Author sign-off requires an in-progress ticket."));
     company.tickets.update(docs, ada, TicketPatch(status: Nullable!TicketStatus(TicketStatus.inProgress)));
     assert(collectExceptionMsg(company.reviews.signOffByAuthor(manu, docs, "Docs only")) == "Only the active assignee can sign off without independent review.");
-    company.reviews.signOffByAuthor(ada, docs, "Docs only", ["https://forge.test/store/pull/4"]);
+    // Not while an item is open, and then nothing is read or kept.
+    import std.format : format;
+    import headcount.db : now;
+
+    const ordinary = company.db.insert("INSERT INTO items (owner_type,owner_id,kind,text,state,created_by,created_at,updated_at) VALUES ('ticket',?,'check','spelling','open',?,?,?)", docs, manu, now(), now());
+    const reopened = company.db.insert("INSERT INTO items (owner_type,owner_id,kind,text,state,reviewer_id,created_by,created_at,updated_at) VALUES ('ticket',?,'check','review','open',?,?,?,?)",
+        docs, reviewer.id, manu, now(), now());
+    const eventsBefore = company.db.get("SELECT max(id) n FROM events")["n"];
+    assert(collectExceptionMsg(company.reviews.signOffByAuthor(ada, docs, "Docs only", ["https://forge.test/store/pull/4"])) == format(
+        "Sign-off refused: T-%s has open items #%s, #%s. Nothing was recorded. Mark #%s done with its outcome, or strike it with the reason. #%s is a review check reopened when an earlier round was superseded. "
+        ~ "Call review_request for a fresh round, or, if author sign-off is explicitly approved, ask the ticket owner or a manager to strike it with a reason.",
+        docs, ordinary, reopened, ordinary, reopened));
+    assert(company.db.get("SELECT max(id) n FROM events")["n"] == eventsBefore && company.tickets.get(docs).status == TicketStatus.inProgress);
+    company.db.run("UPDATE items SET state='done' WHERE id IN (?,?)", ordinary, reopened);
+    company.reviews.signOffByAuthor(ada, docs, "Docs only", ["https://forge.test/store/pull/4"]).now;
     const vouched = company.reviews.signOff(docs).get;
     assert(company.tickets.get(docs).status == TicketStatus.signedOff && vouched.mode == "author" && vouched.reason.get == "Docs only" && vouched.heads.get[0].head == MOVED);
 
@@ -1421,8 +1574,8 @@ unittest
     company.db.run("INSERT INTO forge_ci_projects (project_id, enforced) VALUES (?,1)", gatedProject);
     const gated = company.tickets.create(CreateTicket(by: manu, title: "Vacuum the store", assignee: "ada", project: "store"));
     company.tickets.update(gated, ada, TicketPatch(status: Nullable!TicketStatus(TicketStatus.inProgress)));
-    assert(company.reviews.signOffByAuthor(ada, gated, "One line", ["https://forge.test/store/pull/4"]) == "Sign-off recorded. Waiting for required CI on the exact pull request heads.");
-    assert(company.reviews.signOffByAuthor(ada, gated, "One line", ["https://forge.test/store/pull/4"]) == "Sign-off is already waiting for required CI.");
+    assert(company.reviews.signOffByAuthor(ada, gated, "One line", ["https://forge.test/store/pull/4"]).now == "Sign-off recorded. Waiting for required CI on the exact pull request heads.");
+    assert(company.reviews.signOffByAuthor(ada, gated, "One line", ["https://forge.test/store/pull/4"]).now == "Sign-off is already waiting for required CI.");
     assert(company.tickets.get(gated).status == TicketStatus.inProgress && company.db.get("SELECT COUNT(*) n FROM events WHERE type='ticket.ci_pending'")["n"] == 1);
 
     // The held sign-off stands while nothing it was made of moves, and goes through when the project's gate is turned off.
@@ -1434,5 +1587,45 @@ unittest
 
     // A related ticket goes to a reviewer already on its lineage.
     const child = company.tickets.create(CreateTicket(by: manu, title: "Index the store", assignee: "ada", parent: ticket));
-    assert(company.reviews.request(ada, child).startsWith("Review round 1 of T-5 → @reviewer-t1 (reviewer of a related ticket)."));
+    assert(company.reviews.request(ada, child).now.startsWith("Review round 1 of T-5 → @reviewer-t1 (reviewer of a related ticket)."));
+
+    // A pass held for checks is carried with a trivial rebase: the checks are then awaited on the new head, also once the reviewer has retired.
+    enum NEXT = "fedcba9876543210fedcba9876543210fedcba98";
+    company.db.run("INSERT INTO forge_ci_projects (project_id, enforced) VALUES (?,1)", gatedProject);
+    const carried = company.tickets.create(CreateTicket(by: manu, title: "Lock the store", assignee: "ada", project: "store"));
+    company.tickets.update(carried, ada, TicketPatch(status: Nullable!TicketStatus(TicketStatus.inProgress)));
+    company.reviews.request(ada, carried, null, with_(byLink)).now;
+    const judge = company.org.staff(company.reviews.get(carried).reviewer[1 .. $]);
+    company.reviews.submit(judge.id, carried, 1, company.reviews.get(carried).source_id, pass);
+    assert(company.tickets.get(carried).status == TicketStatus.review && company.reviews.heldSignoff(carried).get.signoff.heads[0]["head"] == MOVED);
+    assert(company.reviews.renewHeld(carried) && company.db.get("SELECT COUNT(*) n FROM events WHERE type='ticket.ci_pending' AND entity_id=?", carried)["n"] == 1);
+    forge.pulls["https://forge.test/store/pull/4"] = PullHead(NEXT, PullState.open);
+    company.reviews.rebase(ada, carried, "clean rebase").now;
+    auto renewed = company.reviews.heldSignoff(carried).get;
+    assert(renewed.signoff.heads[0]["head"] == NEXT && renewed.by == judge.id && renewed.signoff.mode == SignoffMode.review);
+    assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='ticket.ci_pending' AND entity_id=?", carried)["n"] == 2);
+    company.db.run("UPDATE staff SET status='retired' WHERE id=?", judge.id);
+    assert(company.reviews.renewHeld(carried) && !company.reviews.heldSignoff(carried).isNull);
+    // One stranded at the old head, as an earlier build left it, is brought forward when next looked at.
+    company.db.run("DELETE FROM events WHERE id=?", renewed.event);
+    assert(company.reviews.heldSignoff(carried).isNull && company.reviews.renewHeld(carried) && company.reviews.heldSignoff(carried).get.signoff.heads[0]["head"] == NEXT);
+
+    // An assessment keeps the pull requests it cites as citations: none is pinned, waited on for checks or marked ready.
+    const looked = company.tickets.create(CreateTicket(by: manu, title: "Weigh up the parked store", assignee: "ada", project: "store"));
+    company.tickets.update(looked, ada, TicketPatch(status: Nullable!TicketStatus(TicketStatus.inProgress), result: Nullable!string("Keep https://forge.test/store/pull/4 parked.")));
+    const waits = company.db.get("SELECT COUNT(*) n FROM events WHERE type='ticket.ci_pending'")["n"];
+    assert(collectExceptionMsg(company.reviews.signOffByAuthor(ada, looked, "Assessed", ["https://forge.test/store/pull/4"], Nullable!SessionId.init, true)).startsWith("An assessment hands off no pull request"));
+    company.reviews.signOffByAuthor(ada, looked, "Assessed", null, Nullable!SessionId.init, true).now;
+    const assessed = company.reviews.signOff(looked).get;
+    assert(company.tickets.get(looked).status == TicketStatus.signedOff && (assessed.heads.isNull || !assessed.heads.get.length) && company.tickets.get(looked).result.get.canFind("pull/4"));
+    assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='ticket.ci_pending'")["n"] == waits && company.forgeWatch.landing(looked).isNull);
+    assert(company.db.get("SELECT json_extract(payload, '$.signoff.assessment') a FROM events WHERE type='ticket.signed_off' AND entity_id=?", looked)["a"] == 1);
+    // One that declares a pull request as its code has work to hand off, and says so.
+    import headcount.company.coderefs : CodeTarget;
+
+    const built = company.tickets.create(CreateTicket(by: manu, title: "Build the store", assignee: "ada", project: "store"));
+    company.tickets.update(built, ada, TicketPatch(status: Nullable!TicketStatus(TicketStatus.inProgress)));
+    CodeTarget code = {repo_url: Nullable!string("https://forge.test/store"), pr_url: Nullable!string("https://forge.test/store/pull/4")};
+    company.codeRefs.add(built, ada, code);
+    assert(collectExceptionMsg(company.reviews.signOffByAuthor(ada, built, "Assessed", null, Nullable!SessionId.init, true)).canFind("names https://forge.test/store/pull/4 as its own"));
 }
