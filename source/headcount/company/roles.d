@@ -36,6 +36,7 @@ struct DefineRole
     Change!bool network; /// reset returns the role to the default, which is on
     Change!CodexSandbox codex_sandbox;
     Change!ExhaustionMigration exhaustion_migration; /// reset returns the role to the default, which is off
+    Nullable!bool cross_company_send;
     Nullable!string project; /// a project slug; empty makes the role company-wide
 }
 
@@ -76,6 +77,17 @@ struct RoleFolder
 }
 
 enum MAX_FOLDERS = 64, MAX_WORKER_MODELS = 50;
+
+/// The host's default for how far a session's shell may reach, where a role does not say.
+CodexSandbox hostCodexSandbox()
+{
+    import std.process : environment;
+
+    const value = environment.get("HARNESS_CODEX_SANDBOX", "");
+    if (!value.length || value == "confined") return CodexSandbox.confined;
+    if (value == "full") return CodexSandbox.full;
+    throw new Exception("HARNESS_CODEX_SANDBOX must be confined or full");
+}
 
 /**
  * Folders as they are granted: each an absolute path to an existing directory, resolved through links and
@@ -151,17 +163,18 @@ final class Roles
             if (p.exhaustion_migration.given)
                 role.exhaustion_migration = p.exhaustion_migration.value.get(ExhaustionMigration.off) == ExhaustionMigration.off
                     ? Nullable!ExhaustionMigration.init : p.exhaustion_migration.value;
+            if (!p.cross_company_send.isNull) role.cross_company_send = p.cross_company_send.get;
 
             if (existing.isNull)
                 role.id = PositionId(db.insert(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,
-                    worker_model_pairs,network,codex_sandbox,exhaustion_migration,project_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                    worker_model_pairs,network,codex_sandbox,exhaustion_migration,cross_company_send,project_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
                     role.slug, role.title, role.description, role.role_prompt, role.reports_to, role.kind, role.model, role.can_manage, role.account_id,
-                    role.worker_models, role.worker_model_pairs, role.network, role.codex_sandbox, role.exhaustion_migration, role.project_id, now()));
+                    role.worker_models, role.worker_model_pairs, role.network, role.codex_sandbox, role.exhaustion_migration, role.cross_company_send, role.project_id, now()));
             else
                 db.run(`UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?,
-                    worker_model_pairs=?, network=?, codex_sandbox=?, exhaustion_migration=?, project_id=? WHERE id=?`,
+                    worker_model_pairs=?, network=?, codex_sandbox=?, exhaustion_migration=?, cross_company_send=?, project_id=? WHERE id=?`,
                     role.title, role.description, role.role_prompt, role.reports_to, role.kind, role.model, role.can_manage, role.account_id,
-                    role.worker_models, role.worker_model_pairs, role.network, role.codex_sandbox, role.exhaustion_migration, role.project_id, role.id);
+                    role.worker_models, role.worker_model_pairs, role.network, role.codex_sandbox, role.exhaustion_migration, role.cross_company_send, role.project_id, role.id);
             if (!p.expertise.isNull) company.tags.set(company.refer(role.id), p.expertise.get);
             return company.org.position(role.id);
         });
@@ -280,6 +293,83 @@ final class Roles
     }
 
     // ── extra folders ──
+
+    /// What removing a role did.
+    struct Removed
+    {
+        string position;
+        bool already_deleted;
+        string[] retired, closed_sessions;
+    }
+
+    /**
+     * Remove a role and keep its history. A standing role must be vacant. A worker pool's occupants are
+     * retired for good with it, provided the caller names exactly who they are, each sits nowhere else, and
+     * none has work, word or a session that is not at rest. A role that others report to stays.
+     */
+    Removed remove(StaffId by, string slug, string[] expectedOccupants = null, PositionId expectedId = PositionId.init)
+    {
+        import std.regex : replaceFirst;
+        import std.string : toLower;
+
+        return db.tx({
+            if (!company.org.canManage(company.org.staff(by))) fail("Your position does not carry management rights for this. Ask your manager.");
+            // The live role, else the last one removed under this name, so that removing twice says so.
+            auto found = db.one!Position("SELECT * FROM positions WHERE slug=? ORDER BY deleted_at IS NOT NULL, id DESC LIMIT 1", slug);
+            if (found.isNull) fail("No such position: " ~ slug);
+            const role = found.get;
+            if (expectedId && expectedId != role.id) fail("This role has been replaced. Reload Roles before deleting it.");
+            if (!role.deleted_at.isNull) return Removed(slug, true);
+
+            const at = now();
+            auto occupants = db.list!Staff("SELECT DISTINCT st.* FROM staff st JOIN seats s ON s.staff_id=st.id WHERE s.position_id=? AND (s.until IS NULL OR s.until>?) ORDER BY st.id",
+                role.id, at);
+            const handles = occupants.map!(s => s.handle).array;
+            const expected = expectedOccupants.map!(h => h.replaceFirst(ctRegex!`^@`, "").toLower).array;
+            if (handles.length != expected.length || handles.any!(h => !expected.canFind(h)))
+                fail("Current occupants of " ~ slug ~ " differ from the expected list: " ~ (handles.length ? handles.map!(h => "@" ~ h).join(", ") : "(none)") ~ ".");
+            if (role.kind != PositionKind.worker && occupants.length) fail("End all standing role seats before removing the role.");
+            auto child = db.get("SELECT slug FROM positions WHERE reports_to=? AND deleted_at IS NULL", role.id);
+            if (child.found) fail("Reassign the reporting line of " ~ child["slug"].get!string ~ " before removing " ~ slug ~ ".");
+
+            Session[] ending;
+            foreach (worker; occupants)
+            {
+                const at_ = "@" ~ worker.handle;
+                if (worker.kind != StaffKind.agent || worker.id == by || company.org.seatsOf(worker.id).any!(seat => seat.id != role.id))
+                    fail(at_ ~ " cannot be retired as an exclusive agent occupant of " ~ slug ~ ".");
+                auto ticket = db.get(`SELECT t.id FROM tickets t WHERE t.status NOT IN ('done','cancelled') AND (t.assignee_id=? OR t.owner_id=? OR EXISTS (SELECT 1 FROM items i
+                    WHERE i.owner_type='ticket' AND i.owner_id=t.id AND i.reviewer_id=? AND i.state='open'))`, worker.id, worker.id, worker.id);
+                if (ticket.found) fail("Resolve " ~ at_ ~ "'s work on T-" ~ ticket["id"].get!long.to!string ~ " before retirement.");
+                if (db.get("SELECT 1 FROM requests WHERE status='open' AND (asker_id=? OR to_id=?)", worker.id, worker.id).found
+                        || db.get("SELECT 1 FROM notices WHERE staff_id=? AND delivered_at IS NULL", worker.id).found
+                        || db.get("SELECT 1 FROM projects WHERE lead_id=?", worker.id).found
+                        || db.get("SELECT 1 FROM staff WHERE manager_id=? AND status<>'retired'", worker.id).found)
+                    fail("Resolve " ~ at_ ~ "'s pending work or responsibilities before retirement.");
+                foreach (x; db.list!Session("SELECT * FROM sessions WHERE staff_id=? AND status IN ('idle','queued','running')", worker.id))
+                {
+                    if (!company.sessions.quiescent(x) || db.get("SELECT 1 FROM notices WHERE claimed_session=? AND delivered_at IS NULL", x.id).found
+                            || (!x.ticket_id.isNull && db.get("SELECT 1 FROM tickets WHERE id=? AND status NOT IN ('done','cancelled')", x.ticket_id.get).found))
+                        fail("S-" ~ x.id.to!string ~ " is not quiescent. Resolve its pending work before retiring " ~ at_ ~ ".");
+                    ending ~= x;
+                }
+            }
+            foreach (x; db.all("SELECT id FROM sessions WHERE position_id=? AND status IN ('idle','queued','running')", role.id))
+                if (!ending.any!(e => e.id.value == x["id"].get!long)) fail("End the sessions still using " ~ slug ~ " before removing it.");
+
+            foreach (x; ending) company.sessions.close(x.id, null, by);
+            foreach (worker; occupants)
+            {
+                company.org.retire(worker.id);
+                db.run("UPDATE staff SET admin_retired_at=? WHERE id=?", at, worker.id);
+                company.events.emit(Emit(type: "staff.retired", entity: company.refer(worker.id), actor: by, summary: "@" ~ worker.handle ~ " retired during removal of " ~ slug ~ "."));
+            }
+            db.run("DELETE FROM position_workdirs WHERE position_id=?", role.id);
+            db.run("UPDATE positions SET deleted_at=?, reports_to=NULL, can_manage=0, model=NULL, account_id=NULL, worker_models=NULL, worker_model_pairs=NULL WHERE id=?", at, role.id);
+            company.events.emit(Emit(type: "position.deleted", entity: company.refer(role.id), actor: by, summary: "Removed position " ~ slug ~ "."));
+            return Removed(slug, false, handles.map!(h => "@" ~ h).array, ending.map!(x => "S-" ~ x.id.to!string).array);
+        });
+    }
 
     /// The folders a role grants, in their saved order.
     RoleFolder[] folders(PositionId positionId)

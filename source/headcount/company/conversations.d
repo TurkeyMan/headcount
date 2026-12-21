@@ -306,7 +306,7 @@ final class Conversations
         return members(convId).map!(m => "@" ~ m.handle).array;
     }
 
-    private void enter(ConversationId convId, StaffId staffId)
+    package void enter(ConversationId convId, StaffId staffId)
     {
         db.run("INSERT OR IGNORE INTO conversation_members (conversation_id,staff_id,joined_at) VALUES (?,?,?)", convId, staffId, now());
     }
@@ -416,6 +416,36 @@ final class Conversations
                         ~ (p.agenda.length ? " — agenda: " ~ excerpt(p.agenda, 300) : "")));
             return id;
         });
+    }
+
+    /// An image posted with a message, and where its file lies.
+    static struct Attached
+    {
+        AttachmentId id;
+        MessageId message_id;
+        string path, mime;
+        long bytes;
+        StaffId created_by;
+        string created_at;
+        ConversationId conversation_id;
+        string author; /// "@handle"
+        string file;
+    }
+
+    Attached attachment(AttachmentId id)
+    {
+        import std.file : exists;
+        import std.path : buildNormalizedPath, buildPath, dirName;
+
+        auto found = db.one!Attached("SELECT a.*, m.conversation_id, '@'||s.handle AS author, '' AS file FROM attachments a JOIN messages m ON m.id=a.message_id
+            JOIN staff s ON s.id=a.created_by WHERE a.id=?", id);
+        const name = "A-" ~ id.to!string;
+        if (found.isNull) fail("No such attachment: " ~ name);
+        auto a = found.get;
+        a.file = buildNormalizedPath(buildPath(company.context.home, a.path));
+        if (a.file.dirName != company.context.attachmentsDir.buildNormalizedPath) fail(name ~ " has a bad path on record.");
+        if (!a.file.exists) fail("The file for " ~ name ~ " is missing.");
+        return a;
     }
 
     /// Validate the images of one message: count, size, and type by content. Returns each one's type.
@@ -545,7 +575,7 @@ final class Conversations
                 foreach (sid; mentioned)
                     if (!contacted.canFind(sid)) contacted ~= sid;
             foreach (sid; contacted)
-                if (sid != authorId) company.sessions.revive(company.org.staff(sid), "a message in " ~ post, TicketId.init, [convId], true, post);
+                if (sid != authorId) company.workers.revive(company.org.staff(sid), "a message in " ~ post, TicketId.init, [convId], true, post);
             // Members (and humans, who join by posting) hear the message as usual; an agent mentioned from outside gets it with its own context window.
             auto guests = mentioned.filter!(x => !isMember(convId, x) && company.org.staff(x).kind == StaffKind.agent).array;
             // A question in an open request's side-chat may change what is being asked, so its asker hears it with what to do next.

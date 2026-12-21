@@ -331,7 +331,7 @@ final class Tickets
                     "ticket", id, it.kind, terse(it.text, LINE, "Item"), p.by, now(), now());
             auto t = get(id);
             auto name = "T-" ~ id.to!string;
-            if (!assignee.isNull) company.sessions.revive(assignee.get, "assignment to " ~ name, id);
+            if (!assignee.isNull) company.workers.revive(assignee.get, "assignment to " ~ name, id);
             // A sub-ticket shows up on its parent as a scope item whose state follows it.
             if (!parent.isNull && !db.get("SELECT 1 FROM items WHERE owner_type='ticket' AND owner_id=? AND sub_ticket_id=?", parent.get.id, id).found)
                 db.run("INSERT INTO items (owner_type,owner_id,kind,text,sub_ticket_id,created_by,created_at,updated_at) VALUES ('ticket',?,?,?,?,?,?,?)",
@@ -497,7 +497,7 @@ final class Tickets
                 {
                     auto assignee = company.org.staff(newAssignee.get);
                     checkTicketRecipient(assignee, "assignee");
-                    company.sessions.revive(assignee, "assignment to " ~ name, id);
+                    company.workers.revive(assignee, "assignment to " ~ name, id);
                     changes ~= "assigned to @" ~ assignee.handle;
                 }
                 else changes ~= "unassigned";

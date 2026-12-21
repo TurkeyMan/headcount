@@ -179,11 +179,11 @@ struct UsageHistory
 /// The quota history of a registered account.
 UsageHistory usageHistory(DB db, const Account a, SysTime at)
 {
-    import headcount.agent.account : AccountKind;
+    import headcount.agent : backendOf;
     import headcount.agent.antigravity : PlanEstimate;
 
     UsageHistory h = {account: a.name};
-    const agy = a.provider == "gemini" && a.kind != AccountKind.apiKey;
+    const agy = backendOf(a).planned(a.kind);
     if (agy)
     {
         PlanEstimate[string] recent;

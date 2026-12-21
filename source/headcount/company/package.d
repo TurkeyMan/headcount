@@ -7,6 +7,8 @@ module headcount.company;
 public import headcount.company.types;
 
 import headcount.company.context : CompanyContext;
+import headcount.forge : Forge;
+import headcount.forge.github : GitHub;
 import headcount.db : DB;
 import headcount.company.accounts : Accounts;
 import headcount.company.coderefs : CodeRefs;
@@ -17,16 +19,35 @@ import headcount.company.startup : Startup;
 import headcount.company.links : Links;
 import headcount.company.memories : Memories;
 import headcount.company.org : Org;
+import headcount.company.presence : Presence;
 import headcount.company.projects : Projects;
 import headcount.company.requests : Requests;
 import headcount.company.reviews : Reviews;
 import headcount.company.roles : Roles;
 import headcount.company.runtimes : Runtimes;
 import headcount.company.sessions : Sessions;
+import headcount.company.activity : Activity;
+import headcount.company.burn : Burn;
 import headcount.company.spend : Spend;
 import headcount.company.tags : Tags;
 import headcount.company.vault : Vault;
 import headcount.company.tickets : Tickets;
+import headcount.company.workers : Workers;
+import headcount.company.control : Control;
+import headcount.company.evidence : Evidence;
+import headcount.company.finalisation : Finalisation;
+import headcount.company.forgeaccounts : ForgeAccounts;
+import headcount.company.forgefeed : ForgeFeed;
+import headcount.company.forgewrites : ForgeWrites;
+import headcount.company.deletion : Deletion;
+import headcount.company.homecleanup : HomeCleanup;
+import headcount.company.host : HostControl;
+import headcount.company.landings : Landings;
+import headcount.company.worktrees : Worktrees;
+import headcount.company.handover : Handovers;
+import headcount.company.knowledgequery : KnowledgeSearch;
+import headcount.company.recordsearch : RecordSearch;
+import headcount.records : Records;
 
 final class Company
 {
@@ -46,10 +67,29 @@ final class Company
     CodeRefs codeRefs; /// where a ticket's code is said to be
     Reviews reviews; /// review rounds and their verdicts
     Accounts accounts; /// the sign-ins sessions run on
+    Presence presence; /// who is doing what right now
     Roles roles; /// defining roles and what their workers run on
     Runtimes runtimes; /// what a session would run on
     Sessions sessions;
+    Forge[] forges; /// the services that host its repositories
+    Workers workers; /// spawning temporary workers and bringing them back
+    Control control; /// directing a live session from outside it
+    Finalisation finalisation; /// records about finishing a ticket's work; records only
+    ForgeAccounts forgeAccounts; /// its accounts on forges, and the repositories its projects are linked to
+    ForgeFeed forgeFeed; /// what the host has read from them: pull request feedback and issues
+    ForgeWrites forgeWrites; /// the writes workers queue for the host to make there
+    Landings landings; /// reviewed commits queued to be published to master
+    HostControl host; /// the host running its sessions, when one is
+    HomeCleanup homeCleanup; /// taking session homes off the disk
+    Deletion deletion; /// deleting a worker's records
+    Worktrees worktrees; /// the checkouts the host makes for its workers
+    Evidence evidence; /// commands put on record against tickets
+    Handovers handovers; /// passing work to a fresh session or to another agent
+    KnowledgeSearch knowledgeSearch; /// searching articles, conversations and tickets together, step by step
+    RecordSearch recordSearch; /// finding text in the session records a person may read
     Spend spend; /// what the work cost
+    Activity activity; /// what each member has been doing
+    Burn burn; /// cost and tokens over time
 
     /**
      * This company's place in the table of loaded companies. It is the company part of every `Ref`, means
@@ -90,10 +130,37 @@ final class Company
         codeRefs = new CodeRefs(this);
         reviews = new Reviews(this);
         accounts = new Accounts(this);
+        presence = new Presence(this);
         roles = new Roles(this);
         runtimes = new Runtimes(this);
         sessions = new Sessions(this);
+        forges = [new GitHub];
+        workers = new Workers(this);
+        control = new Control(this);
+        evidence = new Evidence(this);
+        finalisation = new Finalisation(this);
+        forgeAccounts = new ForgeAccounts(this);
+        forgeFeed = new ForgeFeed(this);
+        forgeWrites = new ForgeWrites(this);
+        landings = new Landings(this);
+        host = new HostControl(this);
+        homeCleanup = new HomeCleanup(this);
+        deletion = new Deletion(this);
+        worktrees = new Worktrees(this);
+        handovers = new Handovers(this);
+        knowledgeSearch = new KnowledgeSearch(this);
+        recordSearch = new RecordSearch(this);
         spend = new Spend(this);
+        activity = new Activity(this);
+        burn = new Burn(this);
+    }
+
+    /// The forge a pull request link belongs to; null when none of the company's knows it.
+    Forge forgeOf(string url)
+    {
+        foreach (forge; forges)
+            if (forge.isPull(url)) return forge;
+        return null;
     }
 
     /// Where this company keeps its files; null for a database opened without one.
@@ -102,6 +169,15 @@ final class Company
         // A company opened on a bare database, as tests do, has no folders: say so instead of crashing on the first path.
         if (db.context is null) fail("This company has no home on disk.");
         return db.context;
+    }
+
+    private Records kept;
+
+    /// The records of this company's agent sessions.
+    Records records()
+    {
+        if (kept is null) kept = new Records(context.recordsDir);
+        return kept;
     }
 
     /// Close the company's database and give its slot back.

@@ -6,7 +6,8 @@ module headcount.company.accounts;
 
 import std.algorithm : any, canFind, filter, map;
 import std.array : array, join;
-import std.datetime.systime : SysTime;
+import std.datetime.systime : Clock, SysTime;
+import std.datetime.timezone : UTC;
 import std.typecons : Nullable;
 
 import vibe.data.json : Json, serializeToJson, serializeToJsonString;
@@ -111,6 +112,32 @@ final class Accounts
         auto a = db.one!Account("SELECT * FROM accounts WHERE id=?", id);
         if (a.isNull) fail("No such account: " ~ id.toString ~ ". See account_list.");
         return resolved(a.get);
+    }
+
+    /**
+     * The environment an account's client is run in: this process's, without what names the host's own company,
+     * with what the account needs to sign in. None, for the machine's own sign-in.
+     */
+    string[string] environment(const Nullable!Account account)
+    {
+        import std.algorithm : startsWith;
+        import std.process : environment;
+        import std.uni : toUpper;
+
+        string[string] env;
+        foreach (name, value; environment.toAA)
+            if (!name.toUpper.startsWith("HARNESS_") && !name.toUpper.startsWith("HEADCOUNT_")) env[name] = value;
+        if (!account.isNull && noRuntimeReason(account.get) is null) backendOf(account.get).environment(account.get, env);
+        // A key kept for an account that runs no sessions is the host's alone: no agent's processes are given it.
+        foreach (other; all)
+            if (other.kind == AccountKind.apiKey && other.value.length && noRuntimeReason(other) !is null)
+                foreach (name; env.keys)
+                {
+                    version (Windows) const same = name.toUpper == other.value.toUpper;
+                    else const same = name == other.value;
+                    if (same) env.remove(name);
+                }
+        return env;
     }
 
     Account get(string name)
@@ -508,16 +535,16 @@ final class Accounts
     }
 
     /// The holds on an account that have not passed yet.
-    QuotaHold[] holds(const Account a)
+    QuotaHold[] holds(const Account a, SysTime at = Clock.currTime(UTC()))
     {
         auto reading = a.usage;
-        return reading.isNull ? null : reading.get.holds;
+        return reading.isNull ? null : reading.get.holds(at);
     }
 
     /// The hold that keeps a model waiting on an account; null when it is free to run. Without a model, any hold may apply.
-    Nullable!QuotaHold pause(const Account a, string model = null)
+    Nullable!QuotaHold pause(const Account a, string model = null, SysTime at = Clock.currTime(UTC()))
     {
-        return backendOf(a).applicable(holds(a), model);
+        return backendOf(a).applicable(holds(a, at), model);
     }
 
     /// Replace the holds on an account. They are kept with its reading, so the UI can show them.

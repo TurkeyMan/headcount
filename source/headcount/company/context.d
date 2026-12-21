@@ -144,20 +144,38 @@ private void assertFixtureHome(string home)
     if (!insideTemp(home)) throw refuse(home, "it resolves outside the temp directory");
 }
 
+// The id a company's own record holds; null when there is no company in this database yet.
+private string recordedId(string dbPath)
+{
+    import d2sqlite3 : Database, SQLITE_OPEN_READWRITE;
+
+    if (!exists(dbPath)) return null;
+    auto db = Database(dbPath, SQLITE_OPEN_READWRITE);
+    scope (exit) db.close();
+    db.run("PRAGMA busy_timeout=5000");
+    if (db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='company'").empty) return null;
+    auto row = db.execute("SELECT id FROM company WHERE singleton=1");
+    return row.empty ? null : row.front.peek!string(0);
+}
+
 /// One company's identity and file roots.
 final class CompanyContext
 {
-    immutable string id, home, dbPath, homesDir, logsDir, attachmentsDir, vaultDir, recordsDir, accountsDir,
+    immutable string home, dbPath, homesDir, logsDir, attachmentsDir, vaultDir, recordsDir, accountsDir,
         configPath, hostAlivePath, hostRestartPath;
 
+    private string id_;
+
+    /// The company in a home: known by the id given, else the one its record holds, else one made from the folder.
     this(string home, string id = null)
     {
         this.home = resolvePath(home);
         assertFixtureHome(this.home);
-        this.id = id !is null ? id
-            : "home-" ~ toHexString!(LetterCase.lower)(sha256Of(companyRootKey(this.home)))[0 .. 24].idup;
-        enforce(this.id.strip.length, "Company identity must not be empty.");
         dbPath = buildPath(this.home, "harness.db");
+        if (id is null) id = recordedId(dbPath);
+        id_ = id !is null ? id
+            : "home-" ~ toHexString!(LetterCase.lower)(sha256Of(companyRootKey(this.home)))[0 .. 24].idup;
+        enforce(id_.strip.length, "Company identity must not be empty.");
         homesDir = buildPath(this.home, "homes");
         logsDir = buildPath(this.home, "logs");
         attachmentsDir = buildPath(this.home, "attachments");
@@ -167,6 +185,14 @@ final class CompanyContext
         configPath = buildPath(this.home, "config.json");
         hostAlivePath = buildPath(this.home, "host.alive");
         hostRestartPath = buildPath(this.home, "host.restart");
+    }
+
+    string id() const => id_;
+
+    /// Take the id the company was founded with. Done once, before anything is kept under the one it had.
+    package void settle(string id)
+    {
+        id_ = id;
     }
 
     /// Override inherited company selection in a child's environment.
@@ -179,15 +205,18 @@ final class CompanyContext
     }
 }
 
-/// The company selected by `HARNESS_HOME`, or `data` beside the executable.
+/// The company selected by `HARNESS_HOME`, else the one inside the server's home, else `data` beside the executable.
 CompanyContext defaultCompany()
 {
     import std.file : thisExePath;
 
     static CompanyContext cached;
     if (cached is null)
-        cached = new CompanyContext(environment.get("HARNESS_HOME", buildPath(dirName(thisExePath()), "data")),
+    {
+        const serveHome = environment.get("HARNESS_SERVE_HOME", null);
+        cached = new CompanyContext(environment.get("HARNESS_HOME", serveHome.length ? buildPath(serveHome, "company") : buildPath(dirName(thisExePath()), "data")),
             environment.get("HARNESS_COMPANY", null));
+    }
     return cached;
 }
 

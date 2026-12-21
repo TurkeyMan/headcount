@@ -245,8 +245,8 @@ final class Org
 
     /**
      * Pause or resume an agent. While paused nothing of theirs runs: no session starts, and word for them
-     * waits. A turn in progress finishes first unless `stopNow` asks for it to be cut short. Returns what
-     * happened, in words.
+     * waits. An agent in the middle of a turn is asked to end it there, and is told to carry on when resumed;
+     * with `stopNow` the turn is cut short if it does not end soon. Returns what happened, in words.
      */
     string setPaused(StaffId by, string handle, bool paused, bool stopNow = false)
     {
@@ -266,18 +266,20 @@ final class Org
                 const already = who.status == StaffStatus.paused;
                 if (!already) db.run("UPDATE staff SET status='paused' WHERE id=?", who.id);
                 const stopping = stopNow && running;
-                if (stopping) db.run("UPDATE sessions SET pause_now=1 WHERE id=?", live.get.id);
+                // Every pause is said to the agent, so that it stops where it is and knows to carry on from there.
+                if (running && (stopping || !already)) db.run("UPDATE sessions SET pause_now=? WHERE id=?", cast(long) (stopping ? PauseAsk.stop : PauseAsk.ask), live.get.id);
                 if (already && !stopping) return at ~ " is already paused.";
                 if (!already)
                     company.events.emit(Emit(type: "staff.paused", entity: company.refer(who.id), actor: by, notify: managers,
                         summary: "@" ~ me.handle ~ " paused " ~ at ~ (session.length ? " (" ~ session ~ ")" : "") ~ ". Nothing of theirs runs until they are resumed; notices to them wait."));
-                return "Paused " ~ at ~ ". " ~ (stopping ? session ~ " is being stopped now and will carry on from there when resumed."
-                    : running ? session ~ " finishes the turn in progress, then waits." : "No session of theirs will start until they are resumed.");
+                return "Paused " ~ at ~ ". " ~ (stopping ? session ~ " is asked to pause, is stopped if it does not within half a minute, and carries on from there when resumed."
+                    : running ? session ~ " is asked to pause where it is, and carries on from there when resumed." : "No session of theirs will start until they are resumed.");
             }
             if (who.status != StaffStatus.paused) return at ~ " is not paused.";
             db.run("UPDATE staff SET status='active' WHERE id=?", who.id);
             // A stop that was asked for and not yet carried out is dropped.
             if (!live.isNull) db.run("UPDATE sessions SET pause_now=0 WHERE id=?", live.get.id);
+            company.sessions.pauseOver(who.id);
             company.events.emit(Emit(type: "staff.resumed", entity: company.refer(who.id), actor: by, notify: managers,
                 summary: "@" ~ me.handle ~ " resumed " ~ at ~ (session.length ? " (" ~ session ~ ")" : "") ~ "."));
             return "Resumed " ~ at ~ "." ~ (live.isNull ? "" : " " ~ session ~ " carries on" ~ (live.get.status == SessionStatus.queued ? " with what was waiting for it" : "") ~ ".");

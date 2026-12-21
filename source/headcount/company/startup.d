@@ -273,6 +273,51 @@ final class Startup
         d.hasPersonalNotes = personal.length > 0;
         return Nullable!Documents(d);
     }
+    /// What became of one home when the instruction files were backfilled.
+    static struct HomeOutcome
+    {
+        string session; /// the latest session to use the home
+        string outcome;
+    }
+
+    /**
+     * Go through the homes the company's sessions have used and give each that has no instruction files the
+     * pair its latest session would be started with. With `apply` false nothing is written. A home in use
+     * by a running session is passed over, as is one that is missing; nothing is started or restarted.
+     */
+    HomeOutcome[] backfillHomes(bool apply)
+    {
+        import headcount.company.homes : backfill;
+        import headcount.db : found;
+
+        auto db = company.db;
+        if (company.kb.startupGuidance().isNull) fail("Configure company startup guidance before backfilling homes");
+        if (db.context is null) fail("Backfill requires a file-backed company database");
+        HomeOutcome[] results;
+        foreach (home; db.all("SELECT home_dir, MAX(id) AS id FROM sessions WHERE home_dir IS NOT NULL GROUP BY home_dir ORDER BY id"))
+        {
+            const dir = home["home_dir"].get!string;
+            const name = "S-" ~ home["id"].get!long.to!string;
+            try
+            {
+                results ~= db.tx({
+                    if (db.get("SELECT 1 FROM sessions WHERE home_dir=? AND status='running'", dir).found) return HomeOutcome(name, "running session");
+                    const session = company.sessions.get(SessionId(home["id"].get!long));
+                    const staff = company.org.staff(session.staff_id);
+                    Nullable!Position role;
+                    if (!session.position_id.isNull) role = company.org.position(session.position_id.get);
+                    else
+                    {
+                        auto seats = company.org.seatsOf(staff.id);
+                        if (seats.length) role = seats[0];
+                    }
+                    return HomeOutcome(name, backfill(db.context.homesDir, dir, documents(session, staff, role).get.homeText, apply));
+                });
+            }
+            catch (Exception e) results ~= HomeOutcome(name, e.msg);
+        }
+        return results;
+    }
 }
 
 unittest
@@ -332,4 +377,46 @@ private string replicate(string s, size_t n)
     import std.array : rep = replicate;
 
     return rep(s, n);
+}
+
+unittest
+{
+    import std.exception : collectExceptionMsg;
+    import std.file : exists, mkdirRecurse, readText, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+
+    import headcount.company : testCompany;
+    import headcount.company.context : CompanyContext;
+    import headcount.company.org : Hire;
+    import headcount.db : now;
+
+    auto company = testCompany();
+    scope (exit) company.close();
+    const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id;
+    const ada = company.org.hire(Hire(handle: "ada", kind: StaffKind.agent, manager: "manu")).id;
+    assert(collectExceptionMsg(company.startup.backfillHomes(false)) == "Configure company startup guidance before backfilling homes");
+    company.db.run("INSERT INTO startup_guidance (singleton, company_name, company_text) VALUES (1,'Acme','Be brief.')");
+    assert(collectExceptionMsg(company.startup.backfillHomes(false)) == "Backfill requires a file-backed company database");
+    const root = buildPath(tempDir, "headcount-backfill-test");
+    if (exists(root)) rmdirRecurse(root);
+    scope (exit) if (exists(root)) rmdirRecurse(root);
+    company.db.context = new CompanyContext(root, "main");
+
+    // Each home is judged by its latest session: one in use or gone is passed over, a blank one is filled when told to.
+    string home(string name, string status)
+    {
+        const dir = buildPath(company.db.context.homesDir, name);
+        company.db.run("INSERT INTO sessions (staff_id,status,home_dir,created_at,updated_at) VALUES (?,?,?,?,?)", ada, status, dir, now(), now());
+        return dir;
+    }
+
+    const blank = home("S-1-ada", "idle"), busy = home("S-2-ada", "running");
+    home("S-3-ada", "done");
+    mkdirRecurse(blank);
+    mkdirRecurse(busy);
+    auto preview = company.startup.backfillHomes(false);
+    assert(preview == [Startup.HomeOutcome("S-1", "ready"), Startup.HomeOutcome("S-2", "running session"), Startup.HomeOutcome("S-3", "missing or unsafe home")]);
+    assert(!exists(buildPath(blank, "AGENTS.md")));
+    assert(company.startup.backfillHomes(true)[0] == Startup.HomeOutcome("S-1", "created") && readText(buildPath(blank, "AGENTS.md")).canFind("Be brief."));
+    assert(company.startup.backfillHomes(true)[0].outcome == "instruction file already exists" && !exists(buildPath(busy, "AGENTS.md")));
 }

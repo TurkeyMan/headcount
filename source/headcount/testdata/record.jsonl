@@ -1,0 +1,37 @@
+{"seq":1,"at":"2026-12-21T10:00:00.000Z","src":"harness","e":{"type":"segment","runtime":"claude"}}
+{"seq":2,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"user","uuid":"u0","message":{"role":"user","content":"Before compaction"}}}
+{"seq":3,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"system","subtype":"compact_boundary","uuid":"u1"}}
+{"seq":4,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"user","uuid":"u2","isMeta":true,"message":{"role":"user","content":"meta"}}}
+{"seq":5,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"user","uuid":"u3","message":{"role":"user","content":"Write the store\n"}}}
+{"seq":6,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"user","uuid":"u3b","message":{"role":"user","content":"   "}}}
+{"seq":7,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"assistant","uuid":"u4","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":"On it — é😀"},{"type":"text","text":"  "},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls -la","z":[1,{"a":null}]}}]}}}
+{"seq":8,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"user","uuid":"u5","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a.d"},{"type":"image","source":{}},"plain"],"is_error":true},{"type":"text","text":"and this"},{"type":"image"}]}}}
+{"seq":9,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"user","uuid":"u6","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","content":"gone"},{"type":"tool_result","tool_use_id":"t1","content":{"odd":1}},{"type":"tool_result","tool_use_id":"t1"}]}}}
+{"seq":10,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"assistant","uuid":"u7","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"sidechain"}]}}}
+{"seq":11,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","sub":"subagents/a1","e":{"type":"assistant","uuid":"s1","message":{"role":"assistant","content":[{"type":"text","text":"subagent"}]}}}
+{"seq":12,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"summary","summary":"x"}}
+{"seq":13,"at":"2026-12-21T10:00:00.000Z","src":"harness","e":{"type":"switch","to":"codex"}}
+{"seq":14,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"session_meta","payload":{"id":"x-1"}}}
+{"seq":15,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"dropped by compaction"}]}}}
+{"seq":16,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"compacted","payload":{"replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Summary so far"}]}]}}}
+{"seq":17,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>cwd</environment_context>"}]}}}
+{"seq":18,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"dev"}]}}}
+{"seq":19,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"reasoning","encrypted_content":"zzz"}}}
+{"seq":20,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reading"},{"type":"output_text","text":"now"}]}}}
+{"seq":21,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"function_call","call_id":"k1","name":"shell","namespace":"functions","arguments":"{\"cmd\":\"dir\"}"}}}
+{"seq":22,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"function_call_output","call_id":"k1","output":{"content":"listing"}}}}
+{"seq":23,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"k2","name":"apply_patch","input":"*** patch"}}}
+{"seq":24,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"k2","output":"ok"}}}
+{"seq":25,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"local_shell_call","call_id":"k3","action":{"command":["ls"]}}}}
+{"seq":26,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"local_shell_call_output","call_id":"k3","output":[{"type":"input_text","text":"out"}]}}}
+{"seq":27,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"response_item","payload":{"type":"web_search_call","action":{"query":"zstd"}}}}
+{"seq":28,"at":"2026-12-21T10:00:00.000Z","src":"codex","nid":"x-1","e":{"type":"event_msg","payload":{"type":"token_count"}}}
+{"seq":29,"at":"2026-12-21T10:00:00.000Z","src":"gemini","nid":"g-1","e":{"role":"user","kind":"text","text":"seeded history","seeded":true}}
+{"seq":30,"at":"2026-12-21T10:00:00.000Z","src":"gemini","nid":"g-1","e":{"role":"user","kind":"text","text":"Carry on"}}
+{"seq":31,"at":"2026-12-21T10:00:00.000Z","src":"gemini","nid":"g-1","e":{"role":"assistant","kind":"call","id":"q1","name":"read_file","input":"{\"path\":\"a.d\"}"}}
+{"seq":32,"at":"2026-12-21T10:00:00.000Z","src":"gemini","nid":"g-1","e":{"role":"tool","kind":"result","id":"q1","name":"read_file","output":"module a;"}}
+{"seq":33,"at":"2026-12-21T10:00:00.000Z","src":"gemini","nid":"g-1","e":{"role":"assistant","kind":"text","text":"Done. xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"seq":34,"at":"2026-12-21T10:00:00.000Z","src":"gemini","nid":"g-1","e":{"role":"assistant","kind":"call"}}
+{"seq":35,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"assistant","uuid":"u8","message":{"role":"assistant","content":[{"type":"text","text":"Back on Claude"}]}}}
+{"seq":999,"torn
+{"seq":4,"at":"2026-12-21T10:00:00.000Z","src":"claude","nid":"c-1","e":{"type":"user","uuid":"u2","isMeta":true,"message":{"role":"user","content":"meta"}}}

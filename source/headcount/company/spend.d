@@ -11,6 +11,7 @@ import std.typecons : Nullable;
 
 import vibe.data.serialization : embedNullable, name, optional;
 
+import headcount.agent : TurnCache, TurnSpend, WakeCause;
 import headcount.agent.codex : ApiEstimate, apiEstimate, TurnGroup;
 import headcount.company : Company;
 import headcount.company.types;
@@ -35,6 +36,37 @@ final class Spend
     this(Company company)
     {
         db = company.db;
+    }
+
+    /**
+     * One row for a finished turn. The session's ticket at this moment is the one charged, and each of the
+     * chats whose notices the turn handled gets a share. Returns the row.
+     */
+    long record(const Session s, TurnSpend spent, const ConversationId[] chats, string startedAt, const WakeCause[] wake, TurnCache cache = TurnCache.init)
+    {
+        import std.algorithm : canFind, max;
+        import std.math : lround;
+        import vibe.data.json : Json;
+
+        import headcount.agent : mergeWake;
+        import headcount.db : now, parseTime;
+
+        Json[] ids;
+        foreach (c; chats)
+            if (!ids.canFind(Json(c.value))) ids ~= Json(c.value);
+        // How long the session had sat since its last turn, which says how cold its cache was.
+        Nullable!long gap;
+        auto previous = db.get("SELECT at FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1", s.id);
+        if (previous.type != Json.Type.undefined)
+        {
+            const before = parseTime(previous["at"].get!string), started = parseTime(startedAt);
+            if (!before.isNull && !started.isNull) gap = max(0L, lround((started.get - before.get).total!"msecs" / 1000.0));
+        }
+        return db.insert("INSERT INTO ledger (session_id,staff_id,ticket_id,conversation_ids,runtime,model,account_id,cost_usd,tokens_in,tokens_out,cache_read,cache_write,at,"
+            ~ "started_at,idle_gap_s,wake,cache_write_5m,cache_write_1h,first_cache_read,first_cache_write,context_tokens,last_call_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            s.id, s.staff_id, s.ticket_id, Json(ids).toString, s.runtime.get("claude"), s.model, s.account_id, spent.cost_usd, spent.tokens_in, spent.tokens_out, spent.cache_read,
+            spent.cache_write, now(), startedAt, gap, mergeWake(wake), cache.cache_write_5m, cache.cache_write_1h, cache.first_cache_read, cache.first_cache_write,
+            cache.context_tokens, cache.last_call_at);
     }
 
     /// What a session, a ticket or a conversation has cost so far.

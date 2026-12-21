@@ -8,12 +8,15 @@ module headcount.agent.antigravity;
 
 import std.algorithm : any, canFind, filter, map;
 import std.array : array;
+import std.conv : to;
 import std.regex : ctRegex, matchFirst, replaceFirst;
+import std.datetime.systime : SysTime;
 import std.typecons : Nullable;
 
 import vibe.data.json : Json, parseJsonString;
 
 import headcount.agent;
+import headcount.rawjson : Raw;
 import headcount.db : DB, found, now;
 import headcount.company.types : AccountId, fail;
 
@@ -37,6 +40,21 @@ final class Antigravity : AgentBackend
     override string label() const
     {
         return "Gemini";
+    }
+
+    override Warmth cacheWarmth(const Turn[] calls, AccountKind kind, SysTime now) const
+    {
+        return observed(calls, "Gemini (Antigravity): cache retention is unpublished; no warmth is estimated.");
+    }
+
+    /// agy can search the web by itself, and a full-access shell uses the host's network: nothing is enforced.
+    override NetworkAccess network(Nullable!bool role, Shell shell) const
+    {
+        import headcount.company.types : CodexSandbox;
+
+        return NetworkAccess(role, role.get(true), Enforcement.none, !shell.role.isNull && shell.role.get == CodexSandbox.full
+                ? "Gemini Full access: shell uses the host network; agy may auto-approve web searches"
+                : "Gemini Confined: native tool requests denied; agy may auto-approve web searches");
     }
 
     override AccountKind defaultKind() const
@@ -171,14 +189,103 @@ final class Antigravity : AgentBackend
         return !splitsQuota(a.kind) || modelBucket(model, usage) == bucketOf(a);
     }
 
+    // Its entries carry no id of the host's: the text is the first thing the user said after the record's end when it was sent.
+    override string placed(const Sending sent, string mark, bool told) const
+    {
+        import std.uuid : randomUUID;
+
+        return `{"runtime":"gemini","seq":` ~ sent.seq.to!string ~ `,"d":"` ~ randomUUID().toString ~ `"}`;
+    }
+
+    override bool landable(const RecordLine l, ref long[string] counted, out Landable found) const
+    {
+        if (l.src != "gemini" || !l.e.isObject || l.e["role"].str != "user" || l.e["kind"].str != "text" || l.e["seeded"].truthy) return false;
+        found = Landable("gemini", "g:" ~ l.seq.to!string, l.nid, null, l.seq);
+        return true;
+    }
+
+    override string landingOf(const Landable[] among, const Raw place, const bool[string] taken) const
+    {
+        const after = place["seq"].text.to!long;
+        foreach (c; among)
+            if (c.src == "gemini" && c.at > after && c.origin !in taken) return c.origin;
+        return null;
+    }
+
+    // The host writes these entries itself as each turn runs, already in the shape of the history.
+    override Turnlet[] visible(const RecordLine[] lines, bool seeded = true, bool whole = false) const
+    {
+        Turnlet[] seen;
+        foreach (l; lines)
+        {
+            if (!l.e.isObject || (!seeded && l.e["seeded"].truthy)) continue;
+            const kind = l.e["kind"].str, role = l.e["role"].str;
+            if (kind == "text" && (role == "user" || role == "assistant")) seen ~= Turnlet.said(role, l.e["text"].str("")).from("g:" ~ l.seq.to!string);
+            else if (kind == "call") seen ~= Turnlet.call(l.e["id"].str(""), l.e["name"].str("tool"), l.e["input"].str(""));
+            else if (kind == "result") seen ~= Turnlet.result(l.e["id"].str(""), l.e["name"].str("tool"), l.e["output"].str(""));
+        }
+        return seen;
+    }
+
     override bool historyInPrompt() const
     {
         return true;
     }
 
+    override LiveTurn turn(TurnSpec spec, TurnSink sink) const
+    {
+        import headcount.agent.antigravityturn : AntigravityRun;
+
+        return new AntigravityRun(spec, sink);
+    }
+
+    // The runtime answers a spent quota with a reply of its own, ending in a line such as "⚠️ Individual quota reached. Resets in 2h13m5s."
+    override Nullable!QuotaRefusal quotaRefusal(string reply, SysTime at) const
+    {
+        import core.time : seconds;
+        import std.algorithm : skipOver, startsWith;
+        import std.ascii : isAlphaNum;
+        import std.conv : to;
+        import std.string : lastIndexOf, strip;
+        import headcount.db : timestamp;
+
+        enum SAID = "Individual quota reached";
+        const text = reply.strip;
+        auto line = text[text.lastIndexOf('\n') + 1 .. $].strip;
+        if (!line.skipOver("⚠")) return Nullable!QuotaRefusal.init;
+        line.skipOver("\uFE0F");
+        line = line.strip;
+        if (!line.startsWith(SAID) || (line.length > SAID.length && (isAlphaNum(line[SAID.length]) || line[SAID.length] == '_'))) return Nullable!QuotaRefusal.init;
+        auto refusal = QuotaRefusal(SAID);
+        auto left = line.matchFirst(ctRegex!`Resets in (?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?`);
+        if (!left.empty)
+        {
+            long n(size_t i) => left[i].length ? left[i].to!long : 0;
+            const total = ((n(1) * 24 + n(2)) * 60 + n(3)) * 60 + n(4);
+            if (total > 0) refusal.until = timestamp(at + total.seconds);
+        }
+        return Nullable!QuotaRefusal(refusal);
+    }
+
     override string sharedSignIn(const Account a) const
     {
         return signInKey(a);
+    }
+
+    override UsageReading ownPart(const Account a, UsageReading whole) const
+    {
+        return splitsQuota(a.kind) ? share(whole, bucketOf(a)) : whole;
+    }
+
+    override UsageReading reading(const Account a, string[string] env, string cwd) const
+    {
+        import std.process : environment;
+        import headcount.agent.readings : noReading, readAntigravity, readGeminiKey;
+
+        if (a.kind != AccountKind.apiKey) return readAntigravity(env, cwd, a.kind == AccountKind.profile ? profileDir(a) : null);
+        // The key is the host's alone, so it is not in what a client is run with.
+        const key = environment.get(a.value, "");
+        return key.length ? readGeminiKey(key) : noReading(`account "` ~ a.name ~ `" expects the environment variable ` ~ a.value ~ ", which is not set where the host runs");
     }
 
     override void checkRegistration(DB db, string name, AccountKind kind) const
@@ -234,6 +341,11 @@ final class Antigravity : AgentBackend
     override PlanSetting checkPlan(AccountKind kind, string plan, Nullable!double usdMonth) const
     {
         return splitsQuota(kind) ? .checkPlan(plan, usdMonth) : super.checkPlan(kind, plan, usdMonth);
+    }
+
+    override bool planned(AccountKind kind) const
+    {
+        return splitsQuota(kind);
     }
 
     override Nullable!Plan plan(const Account a) const
@@ -367,9 +479,21 @@ UsageReading share(UsageReading usage, Bucket bucket)
  */
 private Account withoutForeignUsage(Account a)
 {
+    import std.algorithm : startsWith;
+
     auto stored = a.usage;
     if (stored.isNull || !stored.get.ok) return a;
     auto usage = stored.get;
+    // A reading of another vendor's account, which one version stored here by mistake: only a hold is this record's own.
+    if (usage.windows.any!(w => agentBackends.any!(b => b.id != a.provider && w.key.get("").startsWith(b.id ~ ":"))))
+    {
+        UsageReading held;
+        held.setHolds(usage.holds);
+        a.usage_at.nullify();
+        if (usage.holds.length) a.usage_json = held.toJson;
+        else a.usage_json.nullify();
+        return a;
+    }
     const own = bucketOf(a), other = own == Bucket.google ? Bucket.thirdParty : Bucket.google;
     if (!usage.windows.any!(w => keyBucket(w.key.get("")) == other) && !usage.quota_groups.any!(g => keyBucket(g.key) == other)
         && !usage.models.any!(m => modelBucket(m.id, stored) == other)) return a;
@@ -662,6 +786,18 @@ unittest
     key.usage_json = usage.toJson;
     assert(backend.sanitized(key).usage_json == key.usage_json); // an API key has one quota
 
+    // Another vendor's reading, stored here by mistake, is dropped whole; a hold stays.
+    auto foreign = parseJsonString(`{"ok":true,"models":[{"id":"claude-x"}],"windows":[{"key":"claude:five_hour","used_pct":0}]}`);
+    Account wrong = companion;
+    wrong.usage_json = foreign.toString;
+    assert(backend.sanitized(wrong).usage.isNull && backend.sanitized(wrong).usage_at.isNull);
+    foreign["paused_until"] = "2999-01-01T00:00:00.000Z";
+    wrong.usage_json = foreign.toString;
+    assert(!backend.sanitized(wrong).usage.get.ok && backend.sanitized(wrong).usage.get.holds.length == 1 && !backend.sanitized(wrong).usage.get.models.length);
+
+    // Each record of a sign-in is given its own part of the one reading.
+    assert(backend.ownPart(companion, usage).models.length == 2 && backend.ownPart(primary, usage).models.length == 1 && backend.ownPart(key, usage).models.length == 3);
+
     // A model is offered only on the record whose quota it draws on.
     assert(backend.offers(primary, "gemini-4", read) && !backend.offers(primary, "claude-x", read) && backend.offers(companion, "claude-x", read));
     assert(!backend.offers(companion, "claude-y", read) && backend.offers(companion, "claude-y", Nullable!UsageReading.init)); // no reading to say otherwise
@@ -726,4 +862,17 @@ unittest
     backend.registered(db, db.one!Account("SELECT * FROM accounts WHERE id=?", second).get);
     auto workCompanion = db.one!Account("SELECT * FROM accounts WHERE name='work-3p'").get;
     assert(workCompanion.parent_account_id.get == second && workCompanion.kind == AccountKind.profile && workCompanion.value == "profiles/work");
+}
+
+unittest
+{
+    import std.datetime.date : DateTime;
+    import std.datetime.timezone : UTC;
+
+    // Only the runtime's own closing notice counts as a refusal, and it may say when the quota returns.
+    const at = SysTime(DateTime(2026, 1, 1, 0, 0, 0), UTC());
+    auto agy = new Antigravity;
+    assert(agy.quotaRefusal("Working on it.\n\n⚠️ Individual quota reached. Resets in 1d2h3m4s.\n", at).get == QuotaRefusal("Individual quota reached", "2026-01-02T02:03:04.000Z"));
+    assert(agy.quotaRefusal("⚠ Individual quota reached", at).get == QuotaRefusal("Individual quota reached"));
+    assert(agy.quotaRefusal("Individual quota reached. Resets in 5m.", at).isNull && agy.quotaRefusal("⚠️ Individual quota reached.\nCarrying on.", at).isNull && agy.quotaRefusal("", at).isNull);
 }
