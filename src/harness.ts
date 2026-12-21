@@ -1504,11 +1504,16 @@ export class Harness {
   /** Who this person answers to: an explicit manager, else whoever sits in the positions above theirs. */
   managersOf(s: Pick<Staff, 'id' | 'manager_id'>): Staff[] {
     if (s.manager_id) return [this.staff(s.manager_id)];
+    return this.managersAbove(s.id, this.seatsOf(s.id));
+  }
+
+  /** Occupants of the nearest filled positions above these seats; seats may be historical, as for a retired worker. */
+  private managersAbove(staffId: number, seats: Position[]): Staff[] {
     const out = new Map<number, Staff>();
-    for (const seat of this.seatsOf(s.id)) {
+    for (const seat of seats) {
       let pos: Position | undefined = seat;
       for (let hops = 0; pos?.reports_to && hops < MANAGEMENT_ROLE_HOPS; hops++) {   // walk past vacant positions
-        const above = this.occupants(pos.reports_to).filter(o => o.id !== s.id);
+        const above = this.occupants(pos.reports_to).filter(o => o.id !== staffId);
         if (above.length) { for (const o of above) out.set(o.id, o); break; }
         pos = this.position(pos.reports_to);
       }
@@ -3464,6 +3469,35 @@ export class Harness {
   }
 
   /**
+   * Restore a retired temporary worker to its last pool from the team menu: the explicit undo of either retirement. Same staff,
+   * handle and history; no turn is dispatched. A session still eligible for warm revival reopens idle; otherwise the next message
+   * or assignment starts one. What retirement removed stays removed (subscriptions, withdrawn requests). Retirement stays in
+   * force unless every check passes. Retirement closes seats, so the pool and pool-based management come from the former seat.
+   */
+  restoreWorker(by: number, handle: string): { restored: string; position: string; continued_session: string | null } {
+    return this.db.tx(() => {
+      const me = this.staff(by), ref = handle.replace(/^@/, '').toLowerCase();
+      if (this.db.get('SELECT 1 FROM reserved_handles WHERE handle=?', ref)) fail(`@${ref} was deleted and cannot be restored.`);
+      const who = this.staff(ref);
+      if (who.kind !== 'agent') fail(`@${who.handle} is a human; only agents can be restored.`);
+      if (who.status !== 'retired') fail(`@${who.handle} is not retired.`);
+      const role = this.lastWorkerPosition(who.id);
+      const managers = who.manager_id ? [this.staff(who.manager_id)] : role ? this.managersAbove(who.id, [role]) : [];
+      if (me.kind !== 'human' && !managers.some(m => m.id === me.id)) fail(`Only a human or @${who.handle}'s manager can restore them.`);
+      if (!role) fail(`@${who.handle} never held a worker pool seat, so there is no pool to restore them to.`);
+      if (role!.deleted_at) fail(`@${who.handle}'s pool ${role!.slug} was deleted, so they cannot be restored.`);
+      const handover = this.db.get<{ to: number | null }>(`SELECT json_extract(switch_json,'$.live_handover.to') "to" FROM sessions
+        WHERE staff_id=? AND json_extract(switch_json,'$.live_handover.completed_at') IS NOT NULL ORDER BY id DESC LIMIT 1`, who.id);
+      if (handover) fail(`@${who.handle} handed their work over${handover.to ? ` to @${this.staff(handover.to).handle}` : ''} and cannot be restored.`);
+
+      this.db.run('UPDATE staff SET admin_retired_at=NULL WHERE id=?', who.id);
+      const warm = this.reviveWorker(this.staff(who.id), `restore by @${me.handle}`, undefined, [], false, undefined, by);
+      if (this.staff(who.id).status !== 'active') fail(`@${who.handle} could not be restored.`);
+      return { restored: '@' + who.handle, position: role!.slug, continued_session: warm ? `S-${warm.id}` : null };
+    });
+  }
+
+  /**
    * The body of retireWorker after its authorization: every guard, then the retirement. Must run inside a transaction.
    * T-275: Delete calls this too, so deleting a worker who is not yet retired is one step with the same guards; act names
    * the action in each refusal.
@@ -5114,7 +5148,8 @@ export class Harness {
 
   /** Retirement keeps identity and history; an intentional contact starts a fresh session, never an old native session. */
   /** post (T-314): the C-n:m that woke them, so the prompt names the post rather than a whole conversation. */
-  private reviveWorker(s: Staff, reason: string, ticketId?: number, conversations: number[] = [], queue = true, post?: string) {
+  /** Returns the session it continued, if any. */
+  private reviveWorker(s: Staff, reason: string, ticketId?: number, conversations: number[] = [], queue = true, post?: string, actor?: number): Session | undefined {
     if (s.status !== 'retired' || s.kind !== 'agent' || s.admin_retired_at) return;
     const role = this.lastWorkerPosition(s.id);
     if (!role || role.deleted_at) return;
@@ -5138,8 +5173,9 @@ export class Harness {
       }) : `You have been revived for ${reason}. Your role is ${role.title}. ${earlier}${followup}`;
       this.queuePrompt(s.id, prompt, { ticket_id: ticketId, position: role.slug, conversations, wake: ['revival'] });
     }
-    this.emit({ type: 'staff.revived', entity: ['staff', s.id], payload: warm ? { continued: `S-${warm.id}` } : undefined,
+    this.emit({ type: 'staff.revived', entity: ['staff', s.id], actor, payload: warm ? { continued: `S-${warm.id}` } : undefined,
       summary: `@${s.handle} is back for ${reason}${warm ? `, continuing S-${warm.id}` : ''}` });
+    return warm;
   }
 
   /**

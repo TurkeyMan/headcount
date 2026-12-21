@@ -226,7 +226,7 @@ export const SECONDARY_TOOLS: Readonly<Record<string, Rule>> = Object.freeze({
   position_clone: 'record',
   position_delete: { class: 'record' as const, allow: a => !a?.expected_occupants?.length, note: 'vacant roles only; retiring occupants can close a session (T-183), so it is refused' },
   staff_hire: { class: 'record' as const, allow: a => a?.kind === 'human', note: 'humans only; agents are runtime staff' },
-  // Not listed, so refused: anything that queues or closes a session (staff_pause/retire/delete/handover, worker_spawn,
+  // Not listed, so refused: anything that queues, reopens or closes a session (staff_pause/retire/restore/delete/handover, worker_spawn,
   // session_*, handover_give, review_request), reads or acts on GitHub (review_rebase, pr_policy_set, forge_*), restarts or
   // lands (host_restart, land_*), provider configuration (account_define/delete), files outside the company DB
   // (startup_homes_backfill, record_command, vault_store, vault_fetch) and finalisation_* (unclassified).

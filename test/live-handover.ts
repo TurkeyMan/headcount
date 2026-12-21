@@ -144,6 +144,9 @@ try {
   h.post(dm, boss.id, 'Are you there?');
   host.tick();
   assert.equal(h.activeSession(src.id), undefined);
+  // nor can Restore bring it back: its work now belongs to the target
+  assert.throws(() => call(boss.id, 'staff_restore', { handle: 'src' }), /@src handed their work over to @tgt and cannot be restored/);
+  assert.ok(h.staff(src.id).admin_retired_at);
   assert.deepEqual(h.db.all('PRAGMA foreign_key_check'), []);
   ok('brief reaches the idle target, then tickets move (owner only where owned), source closes keep_home and is admin-retired, no leaks');
 

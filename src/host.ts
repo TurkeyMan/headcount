@@ -267,6 +267,8 @@ const AWARENESS_TYPES = [...QUIET_TYPES, ...LAZY_TYPES, BROADCAST_TYPE];
 export const PAUSE_RESUME = 'You were paused mid-turn and have now been resumed. Your last turn was stopped part-way, possibly in the middle of a tool call: check the state of anything you were changing, then carry on.';
 /** T-221: at most this many notices not addressed to a reviving worker go in its first prompt; older ones wait unread in its inbox. */
 export const REVIVAL_TAIL = 20;
+/** Ticket notices that start an agent with no session when the open, unblocked ticket is assigned to it. */
+const TICKET_STARTS = new Set(['ticket.unblocked', 'ticket.assigned', 'ticket.created']);
 /** D-4: temporary workers and reviewers idle this long are ended by the host (T-36). */
 export const IDLE_SWEEP_MS = 24 * 3_600_000;
 
@@ -325,9 +327,10 @@ export class Host {
   private parked = new Map<number, number>();
   /** A notice someone aimed at this agent (T-221): a post in a two-person chat it is in, an @mention by a human or
    *  manager (as Harness.post revives retired workers: a plain agent's mention must not start a paid session), a decision
-   *  it is asked to make, the answer to a request it asked, or a ticket it can now resume. */
+   *  it is asked to make, the answer to a request it asked, or a ticket it can now resume or was just given (a restored
+   *  worker with no session starts on its next assignment). */
   private addressed(staffId: number, n: { type: string; entity_type: string; entity_id: number; body: string; actor_id: number | null }) {
-    if (n.type === 'ticket.unblocked' && n.entity_type === 'ticket') {
+    if (TICKET_STARTS.has(n.type) && n.entity_type === 'ticket') {
       const t = this.h.ticket(n.entity_id);
       return t.assignee_id === staffId && t.status !== 'done' && t.status !== 'cancelled' && !this.h.ticketBlocking(t).blocked;
     }
@@ -616,8 +619,8 @@ export class Host {
         continue;
       }
       // T-221: a direct message, an @mention or a decision starts any agent, worker-pool agents and agents whose last
-      // session failed included. Other notices (ticket and group traffic) do not revive a worker with no session; they
-      // stay pending, unacknowledged, and go out with its next start. Decided before anything is taken.
+      // session failed included, as does an open ticket assigned to it. Other ticket and group traffic does not; it
+      // stays pending, unacknowledged, and goes out with its next start. Decided before anything is taken.
       const reviving = !live && !this.h.seatsOf(p.staff_id).some(x => x.kind === 'standing');
       if (reviving) {
         if (this.parked.get(p.staff_id) === p.last) continue;
@@ -642,7 +645,7 @@ export class Host {
             }
           }
           const text = deliveryText(notices, false, live?.id);
-          const resumed = !live ? notices.findLast(n => n.type === 'ticket.unblocked' && this.addressed(p.staff_id, n)) : undefined;
+          const resumed = !live ? notices.findLast(n => TICKET_STARTS.has(n.type) && this.addressed(p.staff_id, n)) : undefined;
           if (text) this.h.queuePrompt(p.staff_id, text + more + this.unreadLine(p.staff_id), { ticket_id: resumed?.entity_id ?? undefined, conversations: convsOf(notices),
             wake: noticeWake(notices, live?.id, n => this.addressed(p.staff_id, n)) });
         });
