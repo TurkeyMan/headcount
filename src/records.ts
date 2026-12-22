@@ -29,6 +29,7 @@ import { constants as zlib, createZstdDecompress, zstdCompressSync, zstdDecompre
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { CompanyContext, DEFAULT_COMPANY } from './company.ts';
 
 
@@ -565,17 +566,22 @@ function codexItems(sessionId: number, nid: string, opts: { reasoning?: boolean;
   return items;
 }
 
-function codexSegmentItems(current: RecordLine[], nid: string, ancestors?: boolean): any[] {
+function codexSegmentItems(current: RecordLine[], nid: string, ancestors?: boolean, nested = false): any[] {
   let items: any[] = [];
   if (ancestors) {
     const marker = current.find(l => l.src === 'harness' && l.e.type === 'codex_import_ancestors' && l.e.nid === nid);
     for (const earlier of marker?.e.sessions ?? [])
-      items = codexRecordItems(readRecord(earlier.id).filter(l => l.nid === earlier.nid), items);
+      items = codexRecordItems(readRecord(earlier.id).filter(l => l.nid === earlier.nid), items, nested);
   }
-  return codexRecordItems(current.filter(l => l.nid === nid), items);
+  return codexRecordItems(current.filter(l => l.nid === nid), items, nested);
 }
 
-function codexRecordItems(lines: RecordLine[], items: any[] = []): any[] {
+/**
+ * `nested`: also the actions Codex took inside another tool call, such as the tools, commands and patches run by an `exec`
+ * script, as items of type `nested_call` where they finished. They are for projection only; they are not Responses API items and
+ * are never handed back to Codex.
+ */
+function codexRecordItems(lines: RecordLine[], items: any[] = [], nested = false): any[] {
   const lineOf = new Map<string, number>();
   for (const l of lines) {
     if (l.src !== 'codex') continue;
@@ -587,6 +593,7 @@ function codexRecordItems(lines: RecordLine[], items: any[] = []): any[] {
       if (line !== undefined && l.e.payload && typeof l.e.payload === 'object') itemOrigin.set(l.e.payload, `${l.nid}:${line}`);
       items.push(l.e.payload);
     }
+    else if (nested && isNestedAction(l.e)) items.push({ type: 'nested_call', item: l.e.payload.item });
   }
   return items;
 }
@@ -664,6 +671,104 @@ function rolloutLine(sessionId: number, nid: string): number {
 
 /** The record's last seq: Gemini entries a turn writes come after it. */
 function recordSeq(sessionId: number): number { return state(sessionId).seq; }
+
+/** Finished items that repeat what the rollout already holds as response items. */
+const MIRRORED_ITEMS = new Set(['UserMessage', 'AgentMessage', 'Reasoning', 'ContextCompaction']);
+
+/** A rollout event recording an action that finished, which may have run inside another tool call. */
+const isNestedAction = (e: any): boolean => e?.type === 'event_msg' && e.payload?.type === 'item_completed'
+  && typeof e.payload.item?.type === 'string' && !MIRRORED_ITEMS.has(e.payload.item.type);
+
+/** A shell command as one string: the script a shell was asked to run, or the words of the command. */
+function commandText(command: unknown): string {
+  if (typeof command === 'string') return command;
+  if (!Array.isArray(command)) return '';
+  const words = command.map(String), flag = words.findIndex((w, i) => i > 0 && /^(-c|-lc|-Command|\/c)$/i.test(w));
+  return flag > 0 && flag === words.length - 2 ? words[flag + 1] : words.join(' ');
+}
+
+/** A file change as the patch `apply_patch` would have been given for it. */
+function patchText(changes: unknown): string {
+  const out = ['*** Begin Patch'];
+  for (const [path, c] of Object.entries((changes ?? {}) as Record<string, any>)) {
+    if (c?.type === 'add') out.push(`*** Add File: ${path}`, ...String(c.content ?? '').replace(/\n$/, '').split('\n').map(l => `+${l}`));
+    else if (c?.type === 'delete') out.push(`*** Delete File: ${path}`);
+    else out.push(`*** Update File: ${path}`, ...(c?.move_path ? [`*** Move to: ${c.move_path}`] : []), String(c?.unified_diff ?? '').replace(/\n$/, ''));
+  }
+  out.push('*** End Patch');
+  return out.join('\n');
+}
+
+/**
+ * A finished nested action as a matched call and result, named as Codex names the tool when it is called directly: `server.tool`
+ * for MCP, `exec_command`, `apply_patch`, `web_search`, or the extension's own name. The result ends in `[error]` when it failed.
+ */
+function nestedTurnlets(item: any): Turnlet[] {
+  const id = String(item?.id ?? ''), json = (v: unknown) => typeof v === 'string' ? v : JSON.stringify(v ?? {});
+  let name: string, input: string, output: string, failed = item?.status === 'failed' || item?.error != null;
+  const rest = () => Object.fromEntries(Object.entries(item ?? {}).filter(([k]) => !['type', 'id', 'kind', 'status', 'result', 'results', 'error'].includes(k)));
+  switch (item?.type) {
+    case 'McpToolCall': {
+      const r = item.result;
+      name = `${item.server ?? 'mcp'}.${item.tool ?? 'tool'}`;
+      input = json(item.arguments);
+      output = r != null ? asText(r.content ?? r) : '';
+      failed ||= item.status !== 'completed' || !!r?.isError || !!r?.is_error;
+      break;
+    }
+    case 'CommandExecution': {
+      const cwd = typeof item.cwd === 'string' && item.cwd.startsWith('file:') ? (() => { try { return fileURLToPath(item.cwd); } catch { return item.cwd; } })() : item.cwd;
+      name = 'exec_command';
+      input = JSON.stringify({ cmd: commandText(item.command), ...(cwd ? { workdir: cwd } : {}) });
+      const text = item.aggregated_output ?? [item.stdout, item.stderr].filter(Boolean).join('\n');
+      output = `${item.exit_code != null ? `Process exited with code ${item.exit_code}\n` : ''}Output:\n${text ?? ''}`;
+      failed ||= item.status !== 'completed' || (item.exit_code != null && item.exit_code !== 0);
+      break;
+    }
+    case 'FileChange':
+      name = 'apply_patch';
+      input = patchText(item.changes);
+      output = [item.stdout, item.stderr].filter(Boolean).join('\n') || (item.status === 'completed' ? 'Done.' : '');
+      failed ||= item.status != null && item.status !== 'completed';
+      break;
+    case 'WebSearch':
+    case 'Extension':
+      if (item.type === 'WebSearch' || item.kind === 'web.search') {
+        name = 'web_search';
+        input = json(item.action ?? { type: 'search', query: item.query });
+        output = (Array.isArray(item.results) ? item.results : []).map((r: any) => [r?.title, r?.url, r?.snippet].filter(Boolean).join('\n')).join('\n\n');
+        break;
+      }
+      name = String(item.kind ?? 'extension');
+      input = JSON.stringify(rest());
+      output = item.results != null || item.result != null ? json(item.results ?? item.result) : '';
+      break;
+    default:
+      name = `codex.${item?.type}`;
+      input = JSON.stringify(rest());
+      output = item?.result != null ? json(item.result) : '';
+  }
+  if (failed && item?.error != null && !output) output = typeof item.error === 'string' ? item.error : item.error.message ?? JSON.stringify(item.error);
+  return [{ role: 'assistant', kind: 'call', id, name, input },
+    { role: 'tool', kind: 'result', id, name, output: failed ? `${output}${output ? '\n' : ''}[error]` : output }];
+}
+
+/**
+ * Projects nested actions once each. An action whose id is a call already shown is that call made directly (a direct call can
+ * also be recorded as a finished item), so it is not shown again.
+ */
+function nestedFilter() {
+  const shown = new Set<string>();
+  return {
+    called(id: unknown) { shown.add(String(id ?? '')); },
+    take(item: any): Turnlet[] {
+      const id = String(item?.id ?? '');
+      if (!id || shown.has(id)) return [];
+      shown.add(id);
+      return nestedTurnlets(item);
+    },
+  };
+}
 
 // ─────────────────────────────── Gemini ───────────────────────────────
 
@@ -754,27 +859,45 @@ function readMarker(sessionId: number): LiveMarker | undefined {
  * newest LIVE_ENTRIES visible items, projected and capped. `visible`: the rollout line of every visible item, ascending, so the
  * entries the record lacks can be counted once the record is read.
  */
-type LiveItem = { line: number; entry: LiveEntry; id?: string };
-type LiveScan = { marker: string; pos: number; line: number; rest: Buffer[]; held: number; skipping?: Buffer; items: LiveItem[]; visible: number[]; calls: Map<string, string> };
+type LiveItem = { line: number; entry: LiveEntry; id?: string; nested?: true };
+type LiveScan = { marker: string; pos: number; line: number; rest: Buffer[]; held: number; skipping?: Buffer; items: LiveItem[]; visible: number[];
+  calls: Map<string, string>; nested: ReturnType<typeof nestedFilter> };
 const scans = new Map<number, LiveScan>();
 /** Scans kept at once; the least recently started is dropped first and rebuilt if read again. */
 const LIVE_SCANS = 32;
+/** Bytes kept of the start of a line too long to hold, enough to tell what kind of line it was. */
+const LIVE_HEAD = 512;
 
-/** One whole rollout line: a projected entry if it is a visible item. `head`: the start of a line too long to hold. */
-function liveItem(nid: string, line: number, raw: Buffer, head?: Buffer): LiveItem | undefined {
-  if (head) return head.includes('"response_item"')
-    ? { line, entry: { key: `${nid}:${line}`, kind: 'result', role: 'tool', name: 'tool', text: '[Too large to show until the turn is saved]', truncated: true } }
-    : undefined;
-  // Most lines are events; parse only the items the record's projection reads.
-  if (!raw.includes('"response_item"')) return;
-  let e: any;
-  try { e = JSON.parse(raw.toString('utf8')); } catch { return; }
-  if (e?.type !== 'response_item') return;
-  const [t] = projectSegment([{ seq: 0, at: '', src: 'codex', nid, e }], {});
-  if (!t) return;
+const liveEntry = (nid: string, line: number, t: Turnlet, part = 0): LiveItem => {
   const text = t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output;
-  return { line, ...(t.kind === 'text' ? {} : { id: t.id }), entry: { key: `${nid}:${line}`, kind: t.kind, role: t.role,
+  return { line, ...(t.kind === 'text' ? {} : { id: t.id }), entry: { key: `${nid}:${line}${part ? `.${part}` : ''}`, kind: t.kind, role: t.role,
     name: t.kind === 'text' ? null : t.name, text: text.length > LIVE_TEXT ? text.slice(0, LIVE_TEXT) : text, ...(text.length > LIVE_TEXT ? { truncated: true as const } : {}) } };
+};
+
+/**
+ * One whole rollout line as projected entries: one for a visible item, a call and its result for a nested action, none otherwise.
+ * The result of a nested action is keyed `<thread>:<line>.1`. `head`: the start of a line too long to hold.
+ */
+function liveItems(scan: LiveScan, nid: string, line: number, raw: Buffer, head?: Buffer): LiveItem[] {
+  const tooLarge = (): LiveItem[] => [{ line, entry: { key: `${nid}:${line}`, kind: 'result', role: 'tool', name: 'tool', text: '[Too large to show until the turn is saved]', truncated: true } }];
+  if (head) {
+    if (head.includes('"response_item"')) return tooLarge();
+    const kind = /"item_completed".*?"item":\{"type":"(\w+)"/.exec(head.toString('latin1'))?.[1];
+    return kind && !MIRRORED_ITEMS.has(kind) ? tooLarge() : [];
+  }
+  // Most lines are events; parse only the items the record's projection reads.
+  const response = raw.includes('"response_item"');
+  if (!response && !raw.includes('"item_completed"')) return [];
+  let e: any;
+  try { e = JSON.parse(raw.toString('utf8')); } catch { return []; }
+  if (e?.type === 'response_item') {
+    const [t] = projectSegment([{ seq: 0, at: '', src: 'codex', nid, e }], {});
+    if (!t) return [];
+    if (t.kind === 'call') scan.nested.called(t.id);
+    return [liveEntry(nid, line, t)];
+  }
+  if (!isNestedAction(e)) return [];
+  return scan.nested.take(e.payload.item).map((t, i) => ({ ...liveEntry(nid, line, t, i), nested: true as const }));
 }
 
 /** Bring a session's scan up to the rollout's end. Whole lines only; a partial line waits for the next read. */
@@ -783,8 +906,10 @@ function advanceLive(sessionId: number, m: LiveMarker): LiveScan {
   let scan = scans.get(sessionId);
   if (scan?.marker !== key) {
     scans.delete(sessionId);
-    scans.set(sessionId, scan = { marker: key, pos: m.offset, line: m.line, rest: [], held: 0, items: [], visible: [], calls: new Map() });
+    scans.set(sessionId, scan = { marker: key, pos: m.offset, line: m.line, rest: [], held: 0, items: [], visible: [], calls: new Map(), nested: nestedFilter() });
     if (scans.size > LIVE_SCANS) scans.delete(scans.keys().next().value!);
+    // Calls the record already shows, from earlier turns, so a repeat of one is never shown or counted in the tail.
+    for (const t of recordView(sessionId)) if (t.kind === 'call') scan.nested.called(t.id);
   }
   let fd: number;
   try { fd = openSync(m.path, 'r'); }
@@ -803,17 +928,21 @@ function advanceLive(sessionId: number, m: LiveMarker): LiveScan {
         const head = scan.skipping;
         scan.rest = []; scan.held = 0; scan.skipping = undefined;
         if (!head && !raw.toString('latin1').trim()) continue;
-        const item = liveItem(m.nid, scan.line++, raw, head);
-        if (!item) continue;
-        if (item.entry.kind === 'call' && item.id) scan.calls.set(item.id, item.entry.name!);
-        scan.visible.push(item.line);
-        scan.items.push(item);
-        if (scan.items.length > LIVE_ENTRIES) scan.items.shift();
+        for (const item of liveItems(scan, m.nid, scan.line++, raw, head)) {
+          if (item.entry.kind === 'call' && item.id) scan.calls.set(item.id, item.entry.name!);
+          scan.visible.push(item.line);
+          scan.items.push(item);
+          // A nested call and its result leave together.
+          while (scan.items.length > LIVE_ENTRIES) {
+            const gone = scan.items.shift()!;
+            if (gone.nested && scan.items[0]?.nested && scan.items[0].line === gone.line) scan.items.shift();
+          }
+        }
       }
       if (start === n || scan.skipping) continue;
       scan.rest.push(Buffer.from(chunk.subarray(start)));
       scan.held += n - start;
-      if (scan.held > LIVE_LINE) { scan.skipping = Buffer.from(Buffer.concat(scan.rest).subarray(0, 256)); scan.rest = []; scan.held = 0; }
+      if (scan.held > LIVE_LINE) { scan.skipping = Buffer.from(Buffer.concat(scan.rest).subarray(0, LIVE_HEAD)); scan.rest = []; scan.held = 0; }
     }
   } finally { closeSync(fd); }
   return scan;
@@ -844,11 +973,11 @@ function recordWithLive(sessionId: number, running: boolean, beforeRecord?: () =
   // The record holds a prefix of the rollout, so the entries it lacks are the newest ones.
   let lacking = scan.visible.length;
   while (lacking > 0 && scan.visible[scan.visible.length - lacking] < have) lacking--;
-  const fresh = scan.items.filter(x => x.line >= have);
   // A result is labelled by its call, which may be in the tail or already saved.
   let saved: Map<string, string> | undefined;
   const callName = (id: string) => scan.calls.get(id)
     ?? (saved ??= new Map(entries.flatMap(t => t.kind === 'call' ? [[t.id, t.name] as const] : []))).get(id);
+  const fresh = scan.items.filter(x => x.line >= have);
   let updated = m.started_at;
   try { updated = statSync(m.path).mtime.toISOString(); } catch { /* not written yet */ }
   return { entries, lines, live: { turn: m.turn, thread: m.nid, started_at: m.started_at, updated_at: updated, omitted: lacking - fresh.length,
@@ -893,11 +1022,11 @@ function segments(sessionId: number): { src: 'claude' | 'codex' | 'gemini'; nid:
  */
 function history(sessionId: number, nid: string, opts: { seeded?: boolean; ancestors?: boolean } = {}): Turnlet[] {
   const current = readRecord(sessionId);
-  const restoreItems = opts.ancestors ? () => codexSegmentItems(current, nid, true) : undefined;
+  const restoreItems = opts.ancestors ? () => codexSegmentItems(current, nid, true, true) : undefined;
   return projectSegment(current.filter(l => l.nid === nid), opts, restoreItems);
 }
 
-function projectSegment(segment: RecordLine[], opts: { seeded?: boolean }, loadCodex = () => codexRecordItems(segment)): Turnlet[] {
+function projectSegment(segment: RecordLine[], opts: { seeded?: boolean }, loadCodex = () => codexRecordItems(segment, [], true)): Turnlet[] {
   const lines = segment.filter(l => !l.sub && l.src !== 'harness');
   if (!lines.length) return [];
   const out: Turnlet[] = [], names = new Map<string, string>();
@@ -931,6 +1060,7 @@ function projectSegment(segment: RecordLine[], opts: { seeded?: boolean }, loadC
       }
     }
   } else {
+    const nested = nestedFilter();
     for (const i of loadCodex()) {
       if (i?.type === 'message') {
         const text = codexMessageText(i);
@@ -938,7 +1068,10 @@ function projectSegment(segment: RecordLine[], opts: { seeded?: boolean }, loadC
       } else if (i?.type === 'function_call' || i?.type === 'custom_tool_call' || i?.type === 'local_shell_call') {
         const name = i.namespace ? `${i.namespace}.${i.name}` : i.name ?? 'shell';
         names.set(i.call_id, name);
+        nested.called(i.call_id);
         out.push({ role: 'assistant', kind: 'call', id: i.call_id, name, input: i.arguments ?? i.input ?? JSON.stringify(i.action ?? {}) });
+      } else if (i?.type === 'nested_call') {
+        out.push(...nested.take(i.item));
       } else if (i?.type === 'function_call_output' || i?.type === 'custom_tool_call_output' || i?.type === 'local_shell_call_output') {
         out.push({ role: 'tool', kind: 'result', id: i.call_id, name: names.get(i.call_id) ?? 'tool', output: asText(i.output?.content ?? i.output) });
       } else if (i?.type === 'web_search_call') out.push({ role: 'assistant', kind: 'call', id: i.id ?? '', name: 'web_search', input: JSON.stringify(i.action ?? {}) });
