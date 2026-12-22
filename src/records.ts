@@ -580,22 +580,43 @@ function codexSegmentItems(current: RecordLine[], nid: string, ancestors?: boole
  * `nested`: also the actions Codex took inside another tool call, such as the tools, commands and patches run by an `exec`
  * script, as items of type `nested_call` where they finished. They are for projection only; they are not Responses API items and
  * are never handed back to Codex.
+ *
+ * `keep`: the saved record's view. A compaction replaces the model's history, but the view keeps everything before it and adds
+ * only the replacement items it does not already show, such as Codex's summary.
  */
-function codexRecordItems(lines: RecordLine[], items: any[] = [], nested = false): any[] {
+function codexRecordItems(lines: RecordLine[], items: any[] = [], nested = false, keep = false): any[] {
   const lineOf = new Map<string, number>();
   for (const l of lines) {
     if (l.src !== 'codex') continue;
     // Rollout line number, as captureCodex and the live tail count them; inherited lines belong to an earlier rollout.
     const line = l.inherited || !l.nid ? undefined : lineOf.get(l.nid) ?? 0;
     if (line !== undefined) lineOf.set(l.nid!, line + 1);
-    if (l.e.type === 'compacted' && Array.isArray(l.e.payload?.replacement_history)) items = [...l.e.payload.replacement_history];
-    else if (l.e.type === 'response_item') {
+    if (l.e.type === 'compacted' && Array.isArray(l.e.payload?.replacement_history)) {
+      if (keep) items.push(...unshown(items, l.e.payload.replacement_history));
+      else items = [...l.e.payload.replacement_history];
+    } else if (l.e.type === 'response_item') {
       if (line !== undefined && l.e.payload && typeof l.e.payload === 'object') itemOrigin.set(l.e.payload, `${l.nid}:${line}`);
       items.push(l.e.payload);
     }
     else if (nested && isNestedAction(l.e)) items.push({ type: 'nested_call', item: l.e.payload.item });
   }
   return items;
+}
+
+/**
+ * The items of a replacement history that `shown` does not already hold. Codex copies retained items into it, so each copy is
+ * matched to one earlier item: a message by role and text, a call or output by its call id, anything else by its JSON.
+ */
+function unshown(shown: any[], replacement: any[]): any[] {
+  const key = (i: any) => i?.type === 'message' ? `message\0${i.role}\0${asText(i.content)}`
+    : i?.call_id != null ? `${i.type}\0${i.call_id}` : JSON.stringify(i);
+  const count = new Map<string, number>();
+  for (const i of shown) { const k = key(i); count.set(k, (count.get(k) ?? 0) + 1); }
+  return replacement.filter(i => {
+    const k = key(i), n = count.get(k) ?? 0;
+    if (n) count.set(k, n - 1);
+    return !n;
+  });
 }
 
 /** Projected entries' sources, for placing a notice: `c:<uuid>` (Claude), `<thread>:<rollout line>` (Codex), `g:<seq>` (Gemini). */
@@ -1090,7 +1111,7 @@ function fullHistory(sessionId: number, lines = readRecord(sessionId)): Turnlet[
     if (group) group.push(line);
     else grouped.set(line.nid, [line]);
   }
-  return [...order].flatMap(nid => projectSegment(grouped.get(nid)!, { seeded: false }));
+  return [...order].flatMap(nid => { const lines = grouped.get(nid)!; return projectSegment(lines, { seeded: false }, () => codexRecordItems(lines, [], true, true)); });
 }
 
 /** Hide broadcast arguments already recorded by the runtime before the tool handler can mark its session private. */

@@ -159,8 +159,17 @@ function fixture(runtime: 'claude' | 'codex' | 'gemini', backends: any = {}) {
   const record = recordsFor(f.h.context).recordView(f.sid);
   assert.ok(saved.entry && (record[saved.entry - 1] as any).text.includes('refused-steer'), 'the /record entry of the turn that carried it');
   assert.ok(!(record[saved.entry - 1] as any).text.includes('initial work'), 'not the first turn\'s prompt');
+  // A compaction that copies the message keeps the notice at its original entry, shown once.
+  const kept = (record[saved.entry - 1] as any).text;
+  appendFileSync(rollout, JSON.stringify({ type: 'compacted', payload: { message: '', replacement_history: [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: kept }] },
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'summary' }] }] } }) + '\n');
+  f.records.captureCodex(f.sid, 'fixture-thread', rollout);
+  const compacted = f.one('refused-steer');
+  assert.deepEqual([compacted.entry, compacted.live_key, compacted.compacted], [saved.entry, null, undefined], 'still placed at its entry after a compaction');
+  assert.equal(f.records.recordView(f.sid).filter((t: any) => t.text === kept).length, 1, 'the replacement copy is not shown again');
   await f.host.stop(); f.h.db.raw.close();
-  ok('Codex: a refused steer waits for the next turn; received at its start, in the live tail and then the saved record');
+  ok('Codex: a refused steer waits for the next turn; received at its start, in the live tail and then the saved record, also after a compaction');
 }
 
 // ── Visibility, session targeting, ended sessions and the change token ──
