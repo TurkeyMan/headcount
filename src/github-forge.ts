@@ -493,7 +493,7 @@ export class GithubForge implements ForgeService {
     try { return await this.installationToken(row.installation_id, repoId, AbortSignal.timeout(7500), appPermissions); }
     catch {
       throw new HarnessError('GitHub did not issue a repository read token. The GitHub App needs ' +
-        (appPermissions.pull_requests ? 'Contents and Pull requests: Read' : 'Contents: Read') + ' on this repository.');
+        (appPermissions.actions ? 'Actions: Read' : appPermissions.pull_requests ? 'Contents and Pull requests: Read' : 'Contents: Read') + ' on this repository.');
     }
   }
 
@@ -508,8 +508,9 @@ export class GithubForge implements ForgeService {
    * The repository's current path and a token for REST reads of its pull requests and commits, through any connected
    * account: a token account's stored token, or an App installation token scoped to this repository with read access only.
    */
-  async readable(h: Harness, accountId: number, repoId: string, stop?: AbortSignal): Promise<WriteRepo> {
-    const token = await this.accountToken(h, accountId, repoId, false, { contents: 'read', metadata: 'read', pull_requests: 'read' });
+  async readable(h: Harness, accountId: number, repoId: string, stop?: AbortSignal,
+    permissions: Record<string, 'read'> = { contents: 'read', metadata: 'read', pull_requests: 'read' }): Promise<WriteRepo> {
+    const token = await this.accountToken(h, accountId, repoId, false, permissions);
     return this.resolved(token, repoId, stop);
   }
 

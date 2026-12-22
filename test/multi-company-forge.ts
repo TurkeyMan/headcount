@@ -16,6 +16,8 @@ import { ServeAuth } from '../src/serve-auth.ts';
 import { GithubTokenStore } from '../src/github-token-store.ts';
 import { openGithubForges } from '../src/github-forge.ts';
 import { callTool } from '../src/tools.ts';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const fixture = await inServeForgeFixture(false, { peer: true });
 let passed = 0;
@@ -72,7 +74,22 @@ try {
     const home = join(company.context.homesDir, `S-${id}-coder`);
     mkdirSync(home, { recursive: true });
     const session = company.db.insert("INSERT INTO sessions (staff_id,status,home_dir,created_at,updated_at) VALUES (?,'idle',?,datetime('now'),datetime('now'))", id, home);
-    return (name: string, args: unknown) => JSON.parse(callTool({ h: company, staffId: id, sessionId: session }, name, args));
+    return Object.assign((name: string, args: unknown) => JSON.parse(callTool({ h: company, staffId: id, sessionId: session }, name, args)), { session });
+  };
+  /** A tool call through the stdio MCP server that Codex and Gemini sessions use, as the worker's session. */
+  const overMcp = async (company: typeof h, call: ReturnType<typeof worker>, name: string, args: Record<string, unknown>) => {
+    const token = randomUUID();
+    company.db.run('UPDATE sessions SET token=? WHERE id=?', token, call.session);
+    const client = new Client({ name: 'forge-artifacts-fixture', version: '1' });
+    await client.connect(new StdioClientTransport({ command: process.execPath, stderr: 'pipe',
+      args: ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, '../src/cli.ts'), 'mcp'],
+      env: company.context.childEnv({ ...process.env, HARNESS_SESSION: String(call.session), HARNESS_TOKEN: token }) as Record<string, string> }));
+    try {
+      const result = await client.callTool({ name, arguments: args });
+      const text = (result.content as { type: string; text?: string }[]).map(part => part.text ?? '').join('\n');
+      assert.ok(!result.isError, text);
+      return JSON.parse(text);
+    } finally { await client.close(); }
   };
 
   await runForgeServe(fixture, false, async ({ origin, until }) => {
@@ -142,6 +159,18 @@ try {
     assert.equal(mirrorHead(h), base);
     pass('a peer company\'s managed worktree is fetched through its own forge account and token');
 
+    // Each company's own Host runs a CI run read queued through the real MCP entry point, and the call returns its answer.
+    for (const [company, call, token] of [[peer.h, peerWorker, 'GITHUB_PAT'], [h, homeWorker, 'CLASSIC_PAT']] as const) {
+      const start: number = fixture.calls.length;
+      const runs: { status: string; repository: string; runs: { run_id: number; head_sha: string }[] } = await overMcp(company, call, 'forge_ci_runs', { sha: HEAD });
+      assert.equal(runs.status, 'ready', JSON.stringify(runs));
+      assert.equal(runs.repository, 'example/repository');
+      assert.deepEqual(runs.runs.map(run => [run.run_id, run.head_sha]), [[51, HEAD]]);
+      const runReads: { path: string; token?: string }[] = fixture.calls.slice(start).filter((c: { path: string }) => c.path === '/repos/example/repository/actions/runs');
+      assert.deepEqual(runReads.map(c => c.token), [token], 'read with that company\'s own token');
+    }
+    pass('each company\'s Host completes artifact reads queued through the stdio MCP server, with its own account');
+
     // The peer's own Host observes the merge, completes only the peer's ticket and advances only the peer's mirror.
     const next = pushCommit('Merged change');
     peerTicket = signedOff(peer.h, peer.operator, 'Peer ticket');
@@ -171,7 +200,7 @@ try {
 
     // The peer pushes its worktree through its own Host, and its own writer creates the pull request, both with the peer's
     // write-enabled token.
-    const done = async (call: typeof homeWorker, operation: number, label: string) => {
+    const done = async (call: (name: string, args: unknown) => any, operation: number, label: string) => {
       let status: { status: string; error?: string; [key: string]: unknown } = { status: 'pending' };
       await until(label, () => (status = call('forge_op_status', { operation })).status !== 'pending');
       assert.equal(status.status, 'ready', JSON.stringify(status));
