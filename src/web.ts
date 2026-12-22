@@ -168,7 +168,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
     forgeBrowser: ForgeBrowser | undefined, stillAuthorized: () => boolean, tokenAuthorized: () => boolean, githubForge: GithubForge | undefined) => {
   const forgeConnect = runtime ? forgeConnectOf(githubForge) : undefined;
   const workerControls = runtime;
-  const { recordView, recordSize } = recordsFor(h.context);
+  const { recordSize, recordWithLive, recordVersion } = recordsFor(h.context);
   const prStatuses = runtime ? opts.prStatuses : undefined, hostSettings = runtime ? opts.hostSettings : undefined;
   const sharedWorkdirs = workerWorkdirsFromEnv();
   const codexMode = codexSandbox(hostSettings?.().sandbox ?? process.env.HARNESS_CODEX_SANDBOX);
@@ -571,12 +571,16 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       return { ...row, home, progress: sessionProgress(session) };
     }],
     ['GET /api/session/:id/log', /^\/api\/session\/S?-?(\d+)\/log$/, (m, _b, url) => sessionLog(Number(m[1]), Number(url.searchParams.get('tail') ?? 300))],
-    // T-7: the full record, as one history across runtimes: [{n, kind, role, name, text}], newest last
+    // T-7: the full record, as one history across runtimes: [{n, kind, role, name, text}], newest last.
+    // `live`: a running Codex turn's entries not yet captured, after the saved ones. `since`: the version a caller already has.
     ['GET /api/session/:id/record', /^\/api\/session\/S?-?(\d+)\/record$/, (m, _b, url) => {
-      const session = h.session(Number(m[1]));
-      const all = recordView(session.id), tail = Number(url.searchParams.get('tail') ?? 400);
-      return { total: all.length, entries: all.slice(-tail).map((t, i) => ({ n: all.length - Math.min(tail, all.length) + i + 1, kind: t.kind, role: t.role,
-        name: t.kind === 'text' ? null : t.name, text: t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output })) };
+      const session = h.session(Number(m[1])), running = session.status === 'running';
+      const version = recordVersion(session.id, running);
+      if (url.searchParams.get('since') === version) return { unchanged: true, version };
+      const { entries: all, live } = recordWithLive(session.id, running), tail = Number(url.searchParams.get('tail') ?? 400);
+      return { total: all.length, version, entries: all.slice(-tail).map((t, i) => ({ n: all.length - Math.min(tail, all.length) + i + 1, kind: t.kind, role: t.role,
+        name: t.kind === 'text' ? null : t.name, text: t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output })),
+        live: live && { session: `S-${session.id}`, ...live } };
     }],
     ['GET /api/conversation-page', /^\/api\/conversation-page$/, (_m, _b, url) => h.conversationPage({
       member: meId, mode: url.searchParams.get('mode') ?? 'mine', query: url.searchParams.get('query') ?? '',

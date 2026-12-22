@@ -45,6 +45,9 @@ export type Turnlet =
   | { role: 'user' | 'assistant'; kind: 'text'; text: string }
   | { role: 'assistant'; kind: 'call'; id: string; name: string; input: string }
   | { role: 'tool'; kind: 'result'; id: string; name: string; output: string };
+/** An entry of a running Codex turn not yet in the record. `key`: thread and rollout line, stable while the turn runs. */
+export type LiveEntry = { key: string; kind: Turnlet['kind']; role: Turnlet['role']; name: string | null; text: string; truncated?: true };
+export type LiveTail = { turn: number; thread: string; started_at: string; updated_at: string; omitted: number; entries: LiveEntry[] };
 
 
 const stores = new WeakMap<CompanyContext, RecordStore>();
@@ -599,6 +602,166 @@ function captureSession(s: { id: number; runtime: string | null; sdk_session_id:
   return { added: captureCodex(s.id, nid, file, profileDir), file };
 }
 
+// ─────────────────────────── live tail of a running Codex turn ───────────────────────────
+
+/**
+ * Codex writes its rollout as a turn runs, but the record copies it only when the turn ends. While a turn runs, the host keeps a
+ * marker beside the record naming the rollout and where its uncaptured lines begin. Readers project those lines as a provisional
+ * tail. A line belongs to the tail only while the record lacks it, so the saved record replaces the tail line for line.
+ */
+type LiveMarker = { nid: string; path: string; line: number; offset: number; turn: number; started_at: string };
+const livePath = (sessionId: number) => join(RECORDS_DIR, `S-${sessionId}.live.json`);
+/** Live entries returned at most; older ones are counted as omitted. */
+const LIVE_ENTRIES = 100;
+/** Characters of one live entry's text. */
+const LIVE_TEXT = 8_000;
+/** Bytes of one rollout line held while it is incomplete. A longer line is skipped and stands in the tail as a placeholder. */
+const LIVE_LINE = 4 << 20;
+/** Byte offset just past the first `lines` non-blank lines of a file, counted as captureCodex counts them. */
+function lineOffset(path: string, lines: number): number {
+  if (!lines || !existsSync(path)) return 0;
+  const fd = openSync(path, 'r'), buf = Buffer.allocUnsafe(1 << 16);
+  let pos = 0, seen = 0, blank = true;
+  try {
+    for (let n; (n = readSync(fd, buf, 0, buf.length, pos)) > 0; pos += n)
+      for (let i = 0; i < n; i++) {
+        const b = buf[i];
+        if (b === 10) { if (!blank && ++seen === lines) return pos + i + 1; blank = true; }
+        else if (b !== 32 && b !== 9 && b !== 13) blank = false;
+      }
+  } finally { closeSync(fd); }
+  throw new Error(`The rollout has fewer than the ${lines} lines the record holds`);
+}
+
+/** Mark a Codex turn as running on `file`. Lines after those the record holds are its live tail. */
+function beginLive(sessionId: number, live: { nid: string; file: string; turn: number }) {
+  const line = state(sessionId).codex.get(live.nid) ?? 0;
+  const marker: LiveMarker = { nid: live.nid, path: live.file, line, offset: lineOffset(live.file, line), turn: live.turn, started_at: new Date().toISOString() };
+  mkdirSync(RECORDS_DIR, { recursive: true });
+  writeFileSync(`${livePath(sessionId)}.tmp`, JSON.stringify(marker));
+  renameSync(`${livePath(sessionId)}.tmp`, livePath(sessionId));
+}
+
+/** The turn is over and captured, or never ran: drop its marker. */
+function endLive(sessionId: number) { rmSync(livePath(sessionId), { force: true }); }
+
+/** Drop every marker. No turn survives a host restart, so any marker left is stale. */
+function clearLive() {
+  if (!existsSync(RECORDS_DIR)) return;
+  for (const f of readdirSync(RECORDS_DIR)) if (/^S-\d+\.live\.json(\.tmp)?$/.test(f)) rmSync(join(RECORDS_DIR, f), { force: true });
+}
+
+function readMarker(sessionId: number): LiveMarker | undefined {
+  try { return JSON.parse(readFileSync(livePath(sessionId), 'utf8')); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT' || error instanceof SyntaxError) return; throw error; }
+}
+
+/**
+ * What a reader has scanned of a turn's rollout, kept between reads so each read parses only what was written since. `items`: the
+ * newest LIVE_ENTRIES visible items, projected and capped. `visible`: the rollout line of every visible item, ascending, so the
+ * entries the record lacks can be counted once the record is read.
+ */
+type LiveItem = { line: number; entry: LiveEntry; id?: string };
+type LiveScan = { marker: string; pos: number; line: number; rest: Buffer[]; held: number; skipping?: Buffer; items: LiveItem[]; visible: number[]; calls: Map<string, string> };
+const scans = new Map<number, LiveScan>();
+/** Scans kept at once; the least recently started is dropped first and rebuilt if read again. */
+const LIVE_SCANS = 32;
+
+/** One whole rollout line: a projected entry if it is a visible item. `head`: the start of a line too long to hold. */
+function liveItem(nid: string, line: number, raw: Buffer, head?: Buffer): LiveItem | undefined {
+  if (head) return head.includes('"response_item"')
+    ? { line, entry: { key: `${nid}:${line}`, kind: 'result', role: 'tool', name: 'tool', text: '[Too large to show until the turn is saved]', truncated: true } }
+    : undefined;
+  // Most lines are events; parse only the items the record's projection reads.
+  if (!raw.includes('"response_item"')) return;
+  let e: any;
+  try { e = JSON.parse(raw.toString('utf8')); } catch { return; }
+  if (e?.type !== 'response_item') return;
+  const [t] = projectSegment([{ seq: 0, at: '', src: 'codex', nid, e }], {});
+  if (!t) return;
+  const text = t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output;
+  return { line, ...(t.kind === 'text' ? {} : { id: t.id }), entry: { key: `${nid}:${line}`, kind: t.kind, role: t.role,
+    name: t.kind === 'text' ? null : t.name, text: text.length > LIVE_TEXT ? text.slice(0, LIVE_TEXT) : text, ...(text.length > LIVE_TEXT ? { truncated: true as const } : {}) } };
+}
+
+/** Bring a session's scan up to the rollout's end. Whole lines only; a partial line waits for the next read. */
+function advanceLive(sessionId: number, m: LiveMarker): LiveScan {
+  const key = JSON.stringify(m);
+  let scan = scans.get(sessionId);
+  if (scan?.marker !== key) {
+    scans.delete(sessionId);
+    scans.set(sessionId, scan = { marker: key, pos: m.offset, line: m.line, rest: [], held: 0, items: [], visible: [], calls: new Map() });
+    if (scans.size > LIVE_SCANS) scans.delete(scans.keys().next().value!);
+  }
+  let fd: number;
+  try { fd = openSync(m.path, 'r'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return scan; throw error; }
+  try {
+    const size = fstatSync(fd).size, buf = Buffer.allocUnsafe(1 << 16);
+    while (scan.pos < size) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, size - scan.pos), scan.pos);
+      if (!n) break;
+      scan.pos += n;
+      const chunk = buf.subarray(0, n);
+      let start = 0;
+      for (let nl; (nl = chunk.indexOf(10, start)) >= 0; start = nl + 1) {
+        // The first line of a chunk may have begun in earlier reads.
+        const raw = start === 0 && scan.rest.length ? Buffer.concat([...scan.rest, chunk.subarray(0, nl)]) : chunk.subarray(start, nl);
+        const head = scan.skipping;
+        scan.rest = []; scan.held = 0; scan.skipping = undefined;
+        if (!head && !raw.toString('latin1').trim()) continue;
+        const item = liveItem(m.nid, scan.line++, raw, head);
+        if (!item) continue;
+        if (item.entry.kind === 'call' && item.id) scan.calls.set(item.id, item.entry.name!);
+        scan.visible.push(item.line);
+        scan.items.push(item);
+        if (scan.items.length > LIVE_ENTRIES) scan.items.shift();
+      }
+      if (start === n || scan.skipping) continue;
+      scan.rest.push(Buffer.from(chunk.subarray(start)));
+      scan.held += n - start;
+      if (scan.held > LIVE_LINE) { scan.skipping = Buffer.from(Buffer.concat(scan.rest).subarray(0, 256)); scan.rest = []; scan.held = 0; }
+    }
+  } finally { closeSync(fd); }
+  return scan;
+}
+
+/** A change token for a record and its live tail: the bytes of each, which only grow while a turn runs. */
+function recordVersion(sessionId: number, running: boolean): string {
+  const m = running ? readMarker(sessionId) : undefined;
+  let live = 0;
+  if (m) try { live = Math.max(0, statSync(m.path).size - m.offset); } catch { /* not written yet */ }
+  return `${recordSize(sessionId)}.${m ? `${m.turn}.${live}` : '0'}`;
+}
+
+/**
+ * The record's visible history and, for a running Codex turn, the live tail after it, as one consistent snapshot. The tail is
+ * read before the record: a capture landing between the two reads makes the record hold those lines, and they leave the tail.
+ * `running`: the session is mid-turn by the database; a marker without that is stale and ignored. `beforeRecord` runs between
+ * the two reads, so a test can land a capture there.
+ */
+function recordWithLive(sessionId: number, running: boolean, beforeRecord?: () => void): { entries: Turnlet[]; live: LiveTail | null } {
+  const m = running ? readMarker(sessionId) : undefined;
+  if (!m) scans.delete(sessionId);
+  const scan = m && advanceLive(sessionId, m);
+  beforeRecord?.();
+  const lines = readRecord(sessionId), entries = recordView(sessionId, lines);
+  if (!m || !scan) return { entries, live: null };
+  const have = lines.filter(l => l.src === 'codex' && l.nid === m.nid && !l.inherited).length;
+  // The record holds a prefix of the rollout, so the entries it lacks are the newest ones.
+  let lacking = scan.visible.length;
+  while (lacking > 0 && scan.visible[scan.visible.length - lacking] < have) lacking--;
+  const fresh = scan.items.filter(x => x.line >= have);
+  // A result is labelled by its call, which may be in the tail or already saved.
+  let saved: Map<string, string> | undefined;
+  const callName = (id: string) => scan.calls.get(id)
+    ?? (saved ??= new Map(entries.flatMap(t => t.kind === 'call' ? [[t.id, t.name] as const] : []))).get(id);
+  let updated = m.started_at;
+  try { updated = statSync(m.path).mtime.toISOString(); } catch { /* not written yet */ }
+  return { entries, live: { turn: m.turn, thread: m.nid, started_at: m.started_at, updated_at: updated, omitted: lacking - fresh.length,
+    entries: fresh.map(x => ({ ...x.entry, ...(x.entry.kind === 'result' && x.entry.name === 'tool' && x.id ? { name: callName(x.id) ?? 'tool' } : {}) })) } };
+}
+
 // ─────────────────────────── one history, either runtime ───────────────────────────
 
 /** A runtime-neutral view of a segment's visible history: what was said, what tools were called and what they returned. */
@@ -703,8 +866,8 @@ function fullHistory(sessionId: number, lines = readRecord(sessionId)): Turnlet[
 }
 
 /** Hide broadcast arguments already recorded by the runtime before the tool handler can mark its session private. */
-function recordView(sessionId: number): Turnlet[] {
-  return fullHistory(sessionId);
+function recordView(sessionId: number, lines = readRecord(sessionId)): Turnlet[] {
+  return fullHistory(sessionId, lines);
 }
 
 /** Charge stored archive bytes, decoded archive bytes and plain bytes before projecting a record. */
@@ -844,7 +1007,7 @@ function recordSize(sessionId: number): number {
   return [recordPath(sessionId), compressedPath(sessionId)].reduce((n, p) => n + (existsSync(p) ? statSync(p).size : 0), 0);
 }
 
-return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, beginImport, finishImport, recoverImports, discardInterruptedImport, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, codexForkImport, writeCodexImport, captureCodex, codexItems, appendGemini, hasSegment, captureSession, segments, history, fullHistory, recordView, queryRecord, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
+return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, beginImport, finishImport, recoverImports, discardInterruptedImport, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, codexForkImport, writeCodexImport, captureCodex, codexItems, appendGemini, hasSegment, captureSession, beginLive, endLive, clearLive, livePath, recordWithLive, recordVersion, segments, history, fullHistory, recordView, queryRecord, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
 }
 
 // Legacy single-home API uses the same explicit default context.

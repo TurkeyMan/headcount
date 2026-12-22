@@ -3676,7 +3676,7 @@ export class Harness {
     const attempt = (what: string, fn: () => boolean | void) => { try { if (fn() !== false) files++; } catch (e) { failed.push(`${what}: ${(e as Error).message}`); } };
     for (const s of plan.sessions) {
       records.forgetRecord(s.id);
-      for (const f of [records.recordPath(s.id), records.compressedPath(s.id), join(this.context.logsDir, `S-${s.id}.log`)])
+      for (const f of [records.recordPath(s.id), records.compressedPath(s.id), records.livePath(s.id), join(this.context.logsDir, `S-${s.id}.log`)])
         if (existsSync(f)) attempt(f, () => rmSync(f, { force: true }));
       const home = s.home_dir;
       if (home) attempt(home, () => {

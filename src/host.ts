@@ -447,6 +447,8 @@ export class Host {
     }
     this.warnHomesInCheckout();
     this.sweepHomes(true);
+    // No turn survives a restart: any live transcript marker left is stale.
+    try { this.records.clearLive(); } catch (e) { this.opts.log(`[host] stale live transcripts could not be cleared: ${(e as Error).message}`); }
     try { this.quota.recover(); } catch (e) { this.opts.log(`[host] quota clusters could not be recovered: ${(e as Error).message}`); }
     let clean = false;
     try { clean = JSON.parse(readFileSync(this.h.context.hostAlivePath, 'utf8')).clean === true; } catch { /* first or unclean start */ }
@@ -1938,6 +1940,10 @@ export class Host {
       if (thread?.path) this.codexPaths.set(threadId, thread.path);
       const extra = cwd === home ? workspace.additionalDirectories : [...workspace.additionalDirectories, home];
       if (aborted) throw new Error('aborted by host');
+      // The rollout grows as the turn runs; mark where its uncaptured lines begin so readers can show them before capture.
+      const rollout = this.codexPaths.get(threadId);
+      if (rollout) try { this.records.beginLive(sessionId, { nid: threadId, file: rollout, turn: s.turns + 1 }); }
+      catch (e) { this.opts.log(`${tag} live transcript unavailable: ${(e as Error).message}`); }
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }], effort: nativeEffort ?? null,
         sandboxPolicy: sandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, network.on) })).turn.id;
       await done;
@@ -1949,6 +1955,8 @@ export class Host {
       await Promise.race([srv.exited.then(() => { appServerExited = true; }), new Promise(r => setTimeout(r, 5000).unref())]);   // let it release the home directory before anything cleans up
       await Promise.all(pending);   // an acceptance racing completion/abort must be accounted for before returning
       if (threadId) this.captureRecord(h.session(sessionId));   // T-7: the turn's rollout lines into the record
+      // Only after the capture: until then the live tail is the only copy readers have of this turn's lines.
+      try { this.records.endLive(sessionId); } catch (e) { this.opts.log(`${tag} could not clear the live transcript: ${(e as Error).message}`); }
     }
     if (aborted) { error = 'aborted by host'; limited = undefined; transient = false; }   // a late failed completion must not replace the host stop
     else if (!archiveRecoveryFailed && !turnId && isLimitError(error)) limited = { reason: error!.slice(0, 160), initialUnanswered: true };
