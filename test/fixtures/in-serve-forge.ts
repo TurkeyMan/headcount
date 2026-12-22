@@ -79,7 +79,8 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
     const bearer = headers.get('authorization');
     calls.push({ path, method, etag: headers.get('if-none-match') ?? undefined,
       ...(bearer === 'Bearer ' + GITHUB_PAT ? { token: 'GITHUB_PAT' as const } : bearer === 'Bearer ' + CLASSIC_PAT ? { token: 'CLASSIC_PAT' as const } : {}) });
-    assert.equal(options?.redirect, 'error');
+    // Artifact reads resolve redirects themselves and refuse them otherwise; every other read treats a redirect as an error.
+    assert.equal(options?.redirect, path.includes('/actions/') ? 'manual' : 'error');
     assert.ok(options?.signal);
     const json = (data: unknown) => Response.json(data);
     if (url.origin === 'https://github.com') {
@@ -150,6 +151,12 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
     if (path === '/repos/example/repository/pulls/9') return json(pull(9, behindPull));
     if (/^\/repos\/example\/repository\/(issues|pulls)\/9\/(comments|reviews)$/.test(path)) return json([]);
     if (path === '/repos/example/repository/compare/main...' + HEAD) return json({ behind_by: 9, ahead_by: 1, files: [] });
+    if (path === '/repos/example/repository/actions/runs') {
+      assert.equal(url.searchParams.get('head_sha'), HEAD);
+      return json({ total_count: 1, workflow_runs: [{ id: 51, name: 'Build', path: '.github/workflows/build.yml', event: 'push', status: 'completed',
+        conclusion: 'success', head_sha: HEAD, head_branch: 'main', run_attempt: 1, html_url: 'https://github.com/example/repository/actions/runs/51',
+        repository: { id: 42 } }] });
+    }
     if (path === '/repos/example/repository/commits/' + HEAD + '/check-runs') return json({ total_count: 1, check_runs: [{
       id: 50, head_sha: HEAD, name: 'Build', app: { slug: 'github-actions' }, status: conclusion === null ? 'in_progress' : 'completed', conclusion,
       html_url: 'https://github.com/example/repository/actions/runs/50',

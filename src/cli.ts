@@ -424,6 +424,8 @@ async function main() {
         // draft transitions, worktree requests for its own projects, observation through its own forge accounts, and
         // Serve-managed mirrors and worktrees that read through that same forge and advance on its verified merges.
         const { ForgeWriter } = await import('./forge-writes.ts');
+        const { ForgeArtifacts } = await import('./forge-artifacts.ts');
+        const { GithubArtifacts } = await import('./github-artifacts.ts');
         const companyDuties = (ch: import("./harness.ts").Harness, githubForge?: import('./github-forge.ts').GithubForge) => {
           // The lifecycle reads and writes GitHub through this company's own forge accounts; without a forge it does not run.
           const lifecycle = !githubForge || process.env.HARNESS_PR_LIFECYCLE === 'off' ? undefined
@@ -435,6 +437,7 @@ async function main() {
           }
           const forge = githubForge && new ForgeScheduler(ch, forgeServiceTransport(ch, githubForge));
           const writer = forge ? forge.writer = new ForgeWriter(ch, githubForge!) : undefined;
+          const forgeArtifacts = githubForge && new ForgeArtifacts(ch, new GithubArtifacts(githubForge));
           let managedWorktrees: import('./managed-worktrees.ts').ManagedWorktrees | undefined;
           if (cmd === 'serve' && githubForge) {
             try { managedWorktrees = new ManagedWorktrees(ch, { credentials: (company, account, repo, write) => githubForge.gitToken(company, account, repo, write) }); }
@@ -446,7 +449,7 @@ async function main() {
             // A merge Serve makes advances this company's mirror at once, before the merge poller observes it.
             writer!.onMerged = (account, repo) => mirrors.advance(account, repo);
           }
-          return { lifecycle, worktreeQueue, forge, managedWorktrees };
+          return { lifecycle, worktreeQueue, forge, managedWorktrees, forgeArtifacts };
         };
         // Serve schedules every registered company on one cap. An enabled one-turn pilot, or one still in custody, keeps its company off it.
         let scheduled = cmd === 'serve' ? companies?.list.filter(c => !c.primary) ?? [] : [];
@@ -469,7 +472,7 @@ async function main() {
           extraLoad: () => pilot?.load() ?? 0, stopping: () => stopping || preparingLandingRestart,
           serveHold: () => stopping || preparingLandingRestart || !!serveState?.hold() }) : undefined;
         if (!registryCompanies) {
-          const { lifecycle, worktreeQueue, forge, managedWorktrees } = companyDuties(h, githubForge);
+          const { lifecycle, worktreeQueue, forge, managedWorktrees, forgeArtifacts } = companyDuties(h, githubForge);
           prLifecycle = lifecycle;
           const build = (shared: import('./host.ts').HostOptions = {}) => new Host(h, { ...shared,
             ...(maxFlag === undefined ? {} : { maxConcurrent }),
@@ -482,7 +485,7 @@ async function main() {
             ...(legacyPreflight ? { onRestart: () => void replaceConfiguredServe!().catch(error => console.error('[host] restart handoff failed:', error)) } : {}),
             serveHold: shared.serveHold ?? (() => stopping || preparingLandingRestart || !!serveState?.hold()),
             serveCompany: cmd === 'serve' ? 'Serve' : undefined,
-            restartAllowed: () => !preparingLandingRestart, worktreeQueue, managedWorktrees, forge,
+            restartAllowed: () => !preparingLandingRestart, worktreeQueue, managedWorktrees, forge, forgeArtifacts,
             otherLoad: shared.otherLoad ?? (() => pilot?.load() ?? 0),
             landingTick: () => { if (!stopping && !preparingLandingRestart) void prLifecycle?.tick(); } });
           host = group ? group.primary(h, build) : build();
@@ -495,6 +498,7 @@ async function main() {
               const companyForge = githubForges?.open(ch);
               const d = companyDuties(ch, companyForge);
               const companyHost = new Host(ch, { ...shared, worktreeQueue: d.worktreeQueue, forge: d.forge, managedWorktrees: d.managedWorktrees,
+                forgeArtifacts: d.forgeArtifacts,
                 landingTick: () => { if (!stopping && !preparingLandingRestart) void d.lifecycle?.tick(); } });
               if (companyForge) companyForges.set(ch.context.id, companyForge);
               if (d.lifecycle) companyLifecycles.push(d.lifecycle);

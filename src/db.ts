@@ -278,6 +278,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS managed_worktrees_live ON managed_worktrees(pa
 -- Agents' writes through a write-enabled forge account: pushes of their managed worktrees and PR changes. Tools queue them;
 -- the Host, which alone holds credentials, runs them. args is the validated request; result is what forge_op_status returns.
 ${FORGE_WRITE_SCHEMA}
+-- Agents' reads of CI runs, artifacts and releases, and their downloads, through a linked repository's forge account. Tools
+-- queue them for the Host, which alone holds credentials; result is what forge_artifact_status returns to the requester.
+CREATE TABLE IF NOT EXISTS forge_artifact_ops (
+  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('runs','artifacts','releases','download')),
+  staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER, project_id INTEGER NOT NULL REFERENCES projects(id),
+  account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, args TEXT NOT NULL DEFAULT '{}',
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','ready','failed')),
+  result TEXT, error TEXT, created_at TEXT NOT NULL, finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS forge_artifact_ops_pending ON forge_artifact_ops(op, id) WHERE state='pending';
 -- Signed-off PR heads Serve has made ready (or decided not to) through a write-enabled forge account.
 CREATE TABLE IF NOT EXISTS forge_pr_ready (
   ticket_id INTEGER NOT NULL REFERENCES tickets(id), pr TEXT NOT NULL, head TEXT NOT NULL,

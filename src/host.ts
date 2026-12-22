@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { heldForRevival, HOME_SWEEP_BUDGET_MS, HOME_SWEEP_MS, sweepHomes, tearDownHome, type Teardown, type TeardownOptions } from './home-cleanup.ts';
 import { createSdkMcpServer, query, tool as sdkTool } from '@anthropic-ai/claude-agent-sdk';
 import type { ForgeScheduler } from './forge-host.ts';
+import type { ForgeArtifacts } from './forge-artifacts.ts';
 import type { CanUseTool, HookInput, HookJSONOutput, SDKRateLimitInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { now } from './db.ts';
 import { BROADCAST_TYPE, Harness, HarnessError, LIMIT_RESUME, RoleAccountUnavailableError, NUDGE_IDLE_MS, SWEEP_SUMMARY } from './harness.ts';
@@ -113,6 +114,8 @@ export type HostOptions = {
   managedWorktrees?: ManagedWorktrees;
   /** Forge merge and CI observation. Present for each company Serve runs; absent elsewhere. */
   forge?: ForgeScheduler;
+  /** Agents' queued reads of CI runs, artifacts and releases, and their downloads, for this company. */
+  forgeArtifacts?: ForgeArtifacts;
   /** Turns another host in this process holds against the same maxConcurrent (one Serve-wide cap). */
   otherLoad?: () => number;
   /** false: this host never probes accounts. */
@@ -135,7 +138,7 @@ export type HostOptions = {
   syncShared?: () => void;
 };
 
-type OptionalHostOption = 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'managedWorktrees' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs' | 'claudeInterruptGraceMs'
+type OptionalHostOption = 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'managedWorktrees' | 'forge' | 'forgeArtifacts' | 'agySettleMs' | 'agyProbeBudgetMs' | 'claudeInterruptGraceMs'
   | 'serveHold' | 'othersInFlight' | 'onAccountLimited' | 'refreshUsage' | 'readSlots' | 'slotQueue' | 'serveCompany' | 'syncShared';
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
@@ -399,6 +402,7 @@ export class Host {
     if (opts.coordinated && opts.forge) throw new HarnessError('Forge observation requires Serve');
     if (opts.forge && opts.forge.h !== h) throw new HarnessError('Forge observation must use the host company');
     if (opts.managedWorktrees && opts.managedWorktrees.h !== h) throw new HarnessError('Managed worktrees must use the host company');
+    if (opts.forgeArtifacts && opts.forgeArtifacts.h !== h) throw new HarnessError('Forge artifact reads must use the host company');
     this.h = h;
     if (opts.coordinated) installProviderEntry(h, opts.coordinated);
     else if (hasProviderEntry(h) || isProviderHome(h)) throw Error('Bound Harness requires its coordinated Host; no legacy fallback');
@@ -509,6 +513,7 @@ export class Host {
     this.timer = undefined;
     if (this.opts.forge) this.track(this.opts.forge.stop());
     if (this.opts.managedWorktrees) this.track(this.opts.managedWorktrees.stop());
+    if (this.opts.forgeArtifacts) this.track(this.opts.forgeArtifacts.stop());
     this.stopTask = (async () => {
       const wait = async (ms: number) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -586,6 +591,11 @@ export class Host {
       const work = this.archiver.tick();
       if (work) this.track(work);
     } catch (error) { this.opts.log('[host] thread archive failed: ' + (error as Error).message); }
+    // Forge artifact reads and downloads, each kind in its own bounded slots and apart from the forge cycle; stop() aborts them.
+    try {
+      const work = this.opts.forgeArtifacts?.tick();
+      if (work) this.track(work);
+    } catch (error) { this.opts.log('[host] forge artifact work failed: ' + (error as Error).message); }
     // At most one forge cycle runs at a time; stop() drains it.
     try {
       const cycle = this.opts.forge?.tick();
