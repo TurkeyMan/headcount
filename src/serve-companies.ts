@@ -8,6 +8,7 @@ import { agyBucket, agyBucketReading } from './agy-accounts.ts';
 import { isAgySignIn } from './model-options.ts';
 import { ReadSlots } from './agy-quota.ts';
 import { companyRootKey } from './company.ts';
+import { processPeerRequests } from './peer-chat-requests.ts';
 import { DB } from './db.ts';
 import { Harness, type Account } from './harness.ts';
 import type { Host, HostOptions } from './host.ts';
@@ -144,11 +145,13 @@ export class ServeCompanies {
 
   close() {
     const errors: unknown[] = [];
+    for (const m of this.members) m.h.peerChats.route = undefined;
     for (const m of this.members) if (m.owned) { try { m.h.db.raw.close(); } catch (error) { errors.push(error); } }
     if (errors.length) throw new AggregateError(errors, 'Company DB cleanup failed');
   }
 
   private shared(m: Member): HostOptions {
+    m.h.peerChats.route = id => this.members.find(other => other !== m && other.host && other.id === id)?.h;
     return {
       serveHold: this.opts.serveHold,
       otherLoad: () => this.load() - (m.host?.busy ?? 0),
@@ -166,7 +169,13 @@ export class ServeCompanies {
         },
       },
       onAccountLimited: a => this.sync(quotaKey(a), a.disabled_at ? m.h.accountHolds(m.h.account(a.id)) : []),
-      syncShared: () => this.sync(),
+      syncShared: () => {
+        try {
+          processPeerRequests(m.h);
+          m.h.peerChats.drain();
+        } catch { this.log(`[host] ${m.id} could not process peer chat delivery`); }
+        this.sync();
+      },
       refreshUsage: a => this.refresh(m, a),
       readSlots: a => { const key = signInOf(a); let s = this.slots.get(key); if (!s) this.slots.set(key, s = new ReadSlots(3)); return s; },
     };

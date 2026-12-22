@@ -4,6 +4,7 @@ import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
 import { HarnessError } from './harness.ts';
 import type { Harness } from './harness.ts';
+import { visibleConversation } from './peer-chat.ts';
 import { ftsQuery } from './db.ts';
 
 export const KNOWLEDGE_TYPES = ['articles', 'conversations', 'tickets'] as const;
@@ -36,10 +37,7 @@ const specs = {
   tickets: { table: 'tickets', entity: 'ticket', fts: '', projection: "'T-'||id AS ref, title, updated_at, substr(brief,1,160) AS snippet, status", live: '1=1' },
 };
 
-/** Caller and DB come ONLY from the authorized tool context. On the pinned ordinary
- * baseline all three entity read APIs allow organization-wide reads, including conv_read
- * for nonmembers. A future company adapter must bind its principal/Harness first and
- * apply any new read rules before candidates, rows, counts and facets. No result cache.
+/** Caller and DB come from the authorized tool context. Filter peer chats before scanning candidates or computing counts.
  * Bounded continuation visits every ID eventually: 50 candidates/type, soft 100ms/request.
  * The deadline is cooperative; a single indexed entity lookup cannot be interrupted.
  */
@@ -52,6 +50,9 @@ export function queryKnowledge(h: Harness, callerId: number, input: KnowledgeOpt
   if (!contexts.has(h)) contexts.set(h, randomUUID());
   const key = createHash('sha256').update(JSON.stringify([contexts.get(h), callerId, types, tags.slice().sort(), query])).digest('hex');
   const revision = revisionOf(h);
+  const candidatesFor = (kind: Kind) => kind === 'conversations'
+    ? { from: `conversations c WHERE ${visibleConversation}`, args: [callerId] }
+    : { from: `${specs[kind].table} WHERE 1=1`, args: [] };
   const before = { articles: 0, conversations: 0, tickets: 0 };
   if (opts.continuation) {
     let cursor;
@@ -65,7 +66,10 @@ export function queryKnowledge(h: Harness, callerId: number, input: KnowledgeOpt
     if (cursor.revision !== revision) throw new HarnessError('Knowledge changed during this search. Start a new search.');
     Object.assign(before, cursor.before);
   } else {
-    for (const kind of types) before[kind] = h.db.get<{ n: number }>(`SELECT COALESCE(MAX(id),0)+1 AS n FROM ${specs[kind].table}`)!.n;
+    for (const kind of types) {
+      const { from, args } = candidatesFor(kind);
+      before[kind] = h.db.get<{ n: number }>(`SELECT COALESCE(MAX(id),0)+1 AS n FROM ${from}`, ...args)!.n;
+    }
   }
   const rows: Record<Kind, KnowledgeRow[]> = { articles: [], conversations: [], tickets: [] };
   const counts: Record<Kind, number> = { articles: 0, conversations: 0, tickets: 0 };
@@ -75,7 +79,8 @@ export function queryKnowledge(h: Harness, callerId: number, input: KnowledgeOpt
   for (const kind of types) {
     const spec = specs[kind];
     if (!before[kind]) continue;
-    const candidates = h.db.all<{ id: number }>(`SELECT id FROM ${spec.table} WHERE id<? ORDER BY id DESC LIMIT 50`, before[kind]);
+    const { from, args } = candidatesFor(kind);
+    const candidates = h.db.all<{ id: number }>(`SELECT id FROM ${from} AND id<? ORDER BY id DESC LIMIT 50`, ...args, before[kind]);
     for (const { id } of candidates) {
       if (scanned && performance.now() >= deadline) break;
       before[kind] = id;
@@ -94,7 +99,7 @@ export function queryKnowledge(h: Harness, callerId: number, input: KnowledgeOpt
       counts[kind]++;
       for (const tag of entityTags) facets.set(tag, (facets.get(tag) ?? 0) + 1);
     }
-    if (!h.db.get(`SELECT id FROM ${spec.table} WHERE id<? LIMIT 1`, before[kind])) before[kind] = 0;
+    if (!h.db.get(`SELECT id FROM ${from} AND id<? LIMIT 1`, ...args, before[kind])) before[kind] = 0;
   }
   const complete = types.every(t => before[t] === 0);
   if (revisionOf(h) !== revision)

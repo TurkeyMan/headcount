@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { isPeerSend, requestPeerSend } from './peer-chat-requests.ts';
 import { now } from './db.ts';
 import { companyRootKey } from './company.ts';
 import { Harness, HarnessError } from './harness.ts';
@@ -44,7 +45,9 @@ export async function serveStdio(ctx: Ctx) {
   for (const [name, definition] of tools) {
     server.registerTool(name, definition, async (args: unknown) => {
       try {
-        const content = callToolContent(ctx, name, args);   // attachment_view returns an image block (T-22)
+        const content = ctx.sessionId && isPeerSend(ctx.h, name, args)
+          ? [{ type: 'text' as const, text: await requestPeerSend(ctx.h, ctx.sessionId, process.env.HARNESS_TOKEN!, name, args) }]
+          : callToolContent(ctx, name, args);
         record(toolLog(name, args));
         return { content };
       } catch (e) {

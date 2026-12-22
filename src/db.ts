@@ -36,6 +36,14 @@ CREATE TABLE IF NOT EXISTS forge_write_ops (
 CREATE INDEX IF NOT EXISTS forge_write_ops_pending ON forge_write_ops(op, id) WHERE state='pending';
 `;
 
+const MESSAGES_SCHEMA = `CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+  author_id INTEGER REFERENCES staff(id), remote_author TEXT, remote_kind TEXT,
+  body TEXT NOT NULL, created_at TEXT NOT NULL,
+  CHECK ((author_id IS NOT NULL AND remote_author IS NULL AND remote_kind IS NULL)
+      OR (author_id IS NULL AND remote_author IS NOT NULL AND remote_kind IS NOT NULL AND remote_kind IN ('agent','human')))
+);`;
+
 const SCHEMA = `
 -- Empty until explicitly registered after the local owner exists. Not launch configuration or grants.
 CREATE TABLE IF NOT EXISTS company (
@@ -123,10 +131,7 @@ CREATE TABLE IF NOT EXISTS conversation_members (
   conversation_id INTEGER NOT NULL REFERENCES conversations(id), staff_id INTEGER NOT NULL REFERENCES staff(id),
   joined_at TEXT NOT NULL, last_read_id INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (conversation_id, staff_id)
 );
-CREATE TABLE IF NOT EXISTS messages (
-  id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES conversations(id),
-  author_id INTEGER NOT NULL REFERENCES staff(id), body TEXT NOT NULL, created_at TEXT NOT NULL
-);
+${MESSAGES_SCHEMA}
 CREATE INDEX IF NOT EXISTS messages_conv ON messages(conversation_id, id);
 CREATE INDEX IF NOT EXISTS messages_author ON messages(author_id, id);   -- T-49: each agent's latest message, for the web UI's waiting-on
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body);
@@ -138,6 +143,27 @@ CREATE TABLE IF NOT EXISTS attachments (
   mime TEXT NOT NULL, bytes INTEGER NOT NULL, created_by INTEGER NOT NULL REFERENCES staff(id), created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id);
+-- One local member per linked transcript. Peer IDs never reference local staff or messages.
+CREATE TABLE IF NOT EXISTS peer_chats (
+  conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id), link TEXT NOT NULL UNIQUE,
+  local_staff INTEGER NOT NULL REFERENCES staff(id),
+  peer_company TEXT NOT NULL, peer_staff INTEGER NOT NULL, peer_handle TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS peer_chat_outbox (
+  id INTEGER PRIMARY KEY, delivery TEXT NOT NULL UNIQUE,
+  conversation_id INTEGER NOT NULL REFERENCES peer_chats(conversation_id),
+  message_id INTEGER UNIQUE REFERENCES messages(id), opening INTEGER NOT NULL, urgent INTEGER NOT NULL,
+  retry_at TEXT
+);
+CREATE INDEX IF NOT EXISTS peer_chat_order ON peer_chat_outbox(conversation_id,id);
+CREATE TABLE IF NOT EXISTS peer_chat_received (
+  delivery TEXT PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES peer_chats(conversation_id)
+);
+-- A hosted stdio tool can ask Serve to resolve an address without opening another company's DB.
+CREATE TABLE IF NOT EXISTS peer_chat_requests (
+  id TEXT PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  intent TEXT NOT NULL, expires_at TEXT NOT NULL, proof TEXT NOT NULL, result TEXT, error TEXT
+);
 -- ── knowledge base ──
 CREATE TABLE IF NOT EXISTS kb_articles (
   id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
@@ -568,6 +594,7 @@ export class DB {
         return validateMetadataHash(kind, json);
       });
       this.dropPositionSlugConstraint();
+      this.migrateMessageAuthors();
       // Take the write lock before any schema inspection: a waiting opener must
       // observe the previous initializer's committed migrations, not stale columns.
       this.tx(() => {
@@ -633,6 +660,7 @@ export class DB {
         this.ensureColumn('positions', 'network', 'INTEGER'); // T-8: NULL inherits (on), 0 off, 1 on; HARNESS_CODEX_NETWORK=off still wins
         this.ensureColumn('positions', 'project_id', 'INTEGER REFERENCES projects(id)'); // T-2: the role's project; NULL = company-wide
         this.ensureColumn('positions', 'codex_sandbox', 'TEXT'); // NULL inherits the Serve default
+        this.ensureColumn('positions', 'cross_company_send', 'INTEGER NOT NULL DEFAULT 0 CHECK (cross_company_send IN (0,1))');
         this.ensureColumn('positions', 'exhaustion_migration', 'TEXT'); // NULL/off: wait on an exhausted account; 'swap' or 'handover' moves queued work
         this.ensureColumn('staff', 'model', 'TEXT');
         this.ensureColumn('staff', 'effort', 'TEXT');
@@ -832,6 +860,29 @@ export class DB {
         this.ensureActivePositionSlugs();
         const broken = this.all<{ table: string; parent: string }>('PRAGMA foreign_key_check').filter(row => row.parent === 'positions' || row.table === 'positions');
         if (broken.length) throw new Error(`Rebuilding positions would break ${broken.length} reference(s) from ${[...new Set(broken.map(row => row.table))].join(', ')}.`);
+      });
+    } finally {
+      this.raw.exec('PRAGMA foreign_keys = ON');
+    }
+  }
+
+  // A peer author has no local staff row. Keep IDs intact for attachments, read cursors and FTS.
+  private migrateMessageAuthors() {
+    const legacy = () => this.all<{ name: string; notnull: number }>('PRAGMA table_info(messages)')
+      .some(column => column.name === 'author_id' && column.notnull === 1);
+    if (!legacy()) return;
+    this.raw.exec('PRAGMA foreign_keys = OFF');
+    try {
+      this.tx(() => {
+        if (!legacy()) return;
+        this.raw.exec(MESSAGES_SCHEMA.replace('IF NOT EXISTS messages', 'messages_rebuild'));
+        this.raw.exec(`INSERT INTO messages_rebuild (id,conversation_id,author_id,body,created_at)
+          SELECT id,conversation_id,author_id,body,created_at FROM messages;
+          DROP TABLE messages;
+          ALTER TABLE messages_rebuild RENAME TO messages;`);
+        if (this.all<{ parent: string; table: string }>('PRAGMA foreign_key_check')
+          .some(row => row.parent === 'messages' || row.table === 'messages'))
+          throw new Error('Rebuilding messages would break existing references.');
       });
     } finally {
       this.raw.exec('PRAGMA foreign_keys = ON');
