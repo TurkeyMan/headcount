@@ -11,8 +11,8 @@ import { ForgeIssuePoller, type ReadIssues } from './forge-issues.ts';
 export interface ForgeTransport {
   /** One authenticated GET of a pull request, conditional when etag is given. */
   pull: ReadPull;
-  /** Normalized check results for the target's head. Throw ForgeTransportError for provider refusals. */
-  checks(target: ForgeTarget, credentialRef: string): Promise<CheckObservation | undefined>;
+  /** Normalized check results for the target's head; with `rollup`, also its unfinished check suites. Throw ForgeTransportError for provider refusals. */
+  checks(target: ForgeTarget, credentialRef: string, rollup: boolean): Promise<CheckObservation | undefined>;
   /** Conditional reads of a linked PR's comments, reviews and inline review comments. Without it, feedback is not observed. */
   feedback?: ReadFeedback;
   /** Conditional reads of a watched repository's issues and issue comments. Without it, issues are not observed. */
@@ -115,10 +115,10 @@ export class ForgeScheduler {
     // due PRs per cycle and spaces each PR's reads by the poll interval, so a multi-PR ticket completes across cycles.
     await this.merge.poll(this.h.forgeLandingTickets());
     const ci: CiTransport = {
-      checks: async (target, credentialRef) => {
+      checks: async (target, credentialRef, rollup) => {
         try {
           if (!this.canRead(target.key)) return;
-          const observation = await this.transport.checks(target, credentialRef);
+          const observation = await this.transport.checks(target, credentialRef, rollup);
           this.health(target.key, 200);
           return observation;
         } catch (error) {

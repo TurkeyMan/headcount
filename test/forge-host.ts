@@ -102,7 +102,7 @@ try {
     checks: [{ name: 'Tests', publisher: 'actions', attempt: 1, state: 'running', url: link }] });
   const transport: Transport = {
     pull: request => { reads.push(`pull:${request.key.company}`); assert.equal(request.credentialRef, 'broker:example'); return pull(request); },
-    checks: (target, ref) => { reads.push(`checks:${target.key.company}`); return checks(target, ref); },
+    checks: (target, ref, rollup) => { reads.push(`checks:${target.key.company}`); return checks(target, ref, rollup); },
   };
   assert.throws(() => new Host(active, { maxConcurrent: 0, accountProbes: false, log: () => {}, forge: new ForgeScheduler(staged, transport) }), /host company/);
   const scheduler = new ForgeScheduler(active, transport, () => clock);

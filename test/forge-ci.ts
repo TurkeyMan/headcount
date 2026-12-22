@@ -51,9 +51,11 @@ try {
   const requirements = new Map([['42', [{ name: 'Tests', publisher: 'trusted' }]]]);
   const policy = () => ({ connection, requirements });
   let pullHead = head;
+  const rollups: boolean[] = [];
   const observations = (checks: Check[] | ((change: string) => Check[]), overrides: Partial<CiReply> = {}): CiRead => ({
-    async checks(target, credential) {
+    async checks(target, credential, rollup) {
       assert.equal(credential, 'fake');
+      rollups.push(rollup);
       return { key: target.key, testedSha: target.head, base: target.base,
         checks: typeof checks === 'function' ? checks(target.key.change) : checks, ...overrides };
     },
@@ -115,9 +117,9 @@ try {
   liveHead = head;
   const stalePolicy = newTicket([5], false);
   const fixture = observations([check('success')]);
-  await pollForgeCi(h, stalePolicy, policy, { ...fixture, async checks(target, credential) {
+  await pollForgeCi(h, stalePolicy, policy, { ...fixture, async checks(target, credential, rollup) {
     connection.generation++;
-    return fixture.checks(target, credential);
+    return fixture.checks(target, credential, rollup);
   } });
   assert.equal(h.ticket(stalePolicy).status, 'in_progress');
 
@@ -135,6 +137,59 @@ try {
   await pollForgeCi(h, moved, policy, observations([check('success')]));
   assert.equal(h.ticket(moved).status, 'signed_off', 'the reviewed new head promotes once its checks pass');
   liveHead = pullHead = head;
+
+  // With no named checks, GitHub's check-run rollup on each exact head decides.
+  const rollupPolicy = () => ({ connection, requirements: new Map([['42', []]]) });
+  const run = (name: string, state: Check['state'], attempt = 1, suite = 1): Check =>
+    ({ name, publisher: 'github-actions', suite, attempt, state, url: link });
+  /** The suites these runs come from, as GitHub lists them: one latest run per name, completed unless listed as running. */
+  const suitesOf = (checks: Check[], running: number[] = []) => [...new Set(checks.map(check => check.suite!))].map(id =>
+    ({ id, app: 'github-actions', completed: !running.includes(id), runs: new Set(checks.filter(check => check.suite === id).map(check => check.name)).size }));
+  const rolled = (checks: Check[], running: number[] = []) => observations(checks, { suites: suitesOf(checks, running) });
+  const green = [run('build', 'success'), run('docs', 'neutral')];
+
+  // A candidate recorded while unnamed repositories were skipped resumes on the same review once its rollup is green.
+  const carried = newTicket([7], true);
+  const carriedRound = h.getReview(carried).round;
+  rollups.length = 0;
+  await pollForgeCi(h, carried, rollupPolicy, rolled([]));
+  await pollForgeCi(h, carried, rollupPolicy, observations(green));
+  await pollForgeCi(h, carried, rollupPolicy, rolled(green, [1]));
+  await pollForgeCi(h, carried, rollupPolicy, rolled([...green, run('lint', 'running')]));
+  await pollForgeCi(h, carried, rollupPolicy, rolled([...green, run('lint', 'other')]));
+  await pollForgeCi(h, carried, rollupPolicy, rolled([...green, run('lint', 'success'), run('lint', 'failure')]));
+  await pollForgeCi(h, carried, rollupPolicy, { ...rolled(green), checks: async () => { throw new Error('denied'); } });
+  await pollForgeCi(h, carried, rollupPolicy, rolled([...green, { ...run('lint', 'success'), url: 'https://example.com/run' }]));
+  await pollForgeCi(h, carried, rollupPolicy, observations(green, { suites: [{ id: 1, app: 'github-actions', completed: true, runs: 3 }] }));
+  await pollForgeCi(h, carried, rollupPolicy, observations([...green, run('lint', 'success', 1, 2)], { suites: suitesOf(green) }));
+  await pollForgeCi(h, carried, rollupPolicy, observations(green.map(({ suite: _, ...check }) => check), { suites: suitesOf(green) }));
+  assert.deepEqual(new Set(rollups), new Set([true]), 'an unnamed repository asks for the rollup');
+  assert.equal(h.ticket(carried).status, 'review', 'no runs, unread or running suites, pending, stale, ambiguous, unreadable, unverifiable '
+    + 'or unreconciled runs never pass');
+  assert.equal(failNotices(carried).length, 0);
+  pullHead = 'e'.repeat(40);
+  await pollForgeCi(h, carried, rollupPolicy, rolled(green));
+  assert.equal(h.ticket(carried).status, 'review', 'a green rollup on a superseded head does not promote');
+  pullHead = head;
+  await pollForgeCi(h, carried, policy, rolled(green));
+  assert.equal(h.ticket(carried).status, 'review', 'named checks replace the rollup');
+  assert.equal(rollups.at(-1), false);
+  await pollForgeCi(h, carried, rollupPolicy, rolled([run('build', 'failure'), run('build', 'success', 2), run('docs', 'neutral')]));
+  assert.equal(h.ticket(carried).status, 'signed_off', 'a green rollup on the pinned head signs off, counting only the retry of a check');
+  assert.equal(h.getReview(carried).round, carriedRound, 'without another review round');
+
+  // Same-named jobs in different suites are different checks: a green one never hides a red one. A failure fails the rollup
+  // even while another suite runs, and only a newer attempt of that check after resubmission passes.
+  const red = newTicket([8], false);
+  const twins = [...green, run('test', 'success', 5, 1), run('test', 'failure', 1, 2)];
+  await pollForgeCi(h, red, rollupPolicy, rolled([...twins, run('lint', 'running', 1, 3)], [3]));
+  assert.equal(failNotices(red).length, 1);
+  assert.equal(h.resubmitForgeSignoff(red, author), true);
+  await pollForgeCi(h, red, rollupPolicy, rolled(twins));
+  assert.equal(h.ticket(red).status, 'in_progress', 'the failed attempt cannot pass after resubmission');
+  await pollForgeCi(h, red, rollupPolicy, rolled([...green, run('test', 'success', 5, 1), run('test', 'failure', 1, 2), run('test', 'success', 6, 2)]));
+  assert.equal(h.ticket(red).status, 'signed_off');
+
   const noPr = newTicket([], false);
   assert.equal(h.ticket(noPr).status, 'signed_off');
   console.log('Forge CI fixtures passed');

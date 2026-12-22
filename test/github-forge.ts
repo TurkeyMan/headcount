@@ -113,6 +113,20 @@ try {
     assert.equal(h.db.get<{ state: string }>(`SELECT json_extract(payload,'$.ci.state') AS state FROM events
       WHERE entity_type='ticket' AND entity_id=? AND type='ticket.signed_off'`, gated)?.state, 'pass');
     console.log('PASS ordinary Serve leaves saved gates dormant and enforces a manager-confirmed gate on the exact PR head');
+
+    const unnamed = await fetch(origin + path + '/tool/forge_ci_policy_set', {
+      method: 'POST', headers: { cookie: childCookie, origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ account_id: account.id, repository: 'example/repository', checks: [] }),
+    });
+    assert.equal(unnamed.status, 200);
+    fixture.checksPending();
+    const rollup = candidate('repo', 'https://github.com/example/repository/pull/9', 'in_progress');
+    const suitesRead = () => calls.filter(c => c.path.endsWith('/commits/' + HEAD + '/check-suites')).length;
+    await until('ordinary Host polling the check-run rollup', () => suitesRead() >= 2);
+    assert.equal(h.ticket(rollup).status, 'in_progress', 'a running workflow holds sign-off without named checks');
+    fixture.checksEnd('success');
+    await until('rollup sign-off after the workflow passes', () => h.ticket(rollup).status === 'signed_off');
+    console.log('PASS ordinary Serve signs off on a green check-run rollup when no checks are named');
   });
 
   const freshProvider = new GithubForge(h, config, fixture.mock);
@@ -120,6 +134,10 @@ try {
   const checks = await freshProvider.readChecks({ company: h.context.id, installationRef: ref, generation, repositoryId: '42', head: HEAD, base: 'main' });
   assert.equal(checks.testedSha, HEAD);
   assert.equal(checks.checks[0].state, 'success');
+  assert.equal(checks.suites, undefined, 'named checks read no suites');
+  const rolled = await freshProvider.readChecks({ company: h.context.id, installationRef: ref, generation, repositoryId: '42', head: HEAD, base: 'main', rollup: true });
+  assert.deepEqual(rolled.suites, [{ id: 60, app: 'github-actions', completed: true, runs: 1 }, { id: 61, app: 'idle-app', completed: false, runs: 0 }]);
+  assert.equal(rolled.checks[0].suite, 60, 'each run carries its suite');
   await assert.rejects(forge!.readChecks({ company: h.context.id, installationRef: ref, generation, repositoryId: '99', head: HEAD, base: 'main' }), /403/);
 } finally { await fixture.close(); }
 

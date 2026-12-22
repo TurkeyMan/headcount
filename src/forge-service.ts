@@ -22,7 +22,7 @@ export interface ForgeService {
   connectionStatus(request: CompanyRequest & { attempt: string }): Promise<ForgeConnectStatus>;
   listRepositories(request: InstallationRequest): Promise<RepositoryInput[]>;
   readPull(request: ObservationRequest & { pullNumber: string; etag?: string }): Promise<PullResponse>;
-  readChecks(request: ObservationRequest & { head: string; base: string }): Promise<Omit<CheckObservation, 'key'> | undefined>;
+  readChecks(request: ObservationRequest & { head: string; base: string; rollup?: boolean }): Promise<Omit<CheckObservation, 'key'> | undefined>;
   readFeedback?(request: ObservationRequest & { pullNumber: string; cursors: FeedbackCursors; threads: boolean }): Promise<FeedbackRead>;
   readIssues?(request: ObservationRequest & { cursors: IssueCursors; linkedSince?: string }): Promise<IssuesRead>;
 }
@@ -156,9 +156,9 @@ export function forgeServiceTransport(h: Harness, service: ForgeService): ForgeT
         throw error;
       }
     },
-    async checks(target, credentialRef) {
+    async checks(target, credentialRef, rollup) {
       const observation = await service.readChecks({
-        ...request(target.key, credentialRef), head: target.head, base: target.base,
+        ...request(target.key, credentialRef), head: target.head, base: target.base, rollup,
       });
       if (observation) return { ...observation, key: target.key };
     },
