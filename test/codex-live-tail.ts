@@ -5,6 +5,7 @@ import { seedModelCatalog } from './fixtures/model-catalog.ts';
 import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { CodexServer } from '../src/accounts.ts';
 const home = disposableHome('codex-live-tail-');
 process.env.HARNESS_HOME = home;
@@ -13,6 +14,7 @@ const { Harness } = await import('../src/harness.ts');
 const { Host } = await import('../src/host.ts');
 const { recordsFor } = await import('../src/records.ts');
 const { startWeb } = await import('./fixtures/web-authenticated.ts');
+const { callTool } = await import('../src/tools.ts');
 
 const h = new Harness();
 const records = recordsFor(h.context);
@@ -30,6 +32,11 @@ const event = (type: string) => JSON.stringify({ timestamp: new Date().toISOStri
 const say = (text: string) => item({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
 const call = (id: string, command: string) => item({ type: 'function_call', name: 'shell', arguments: JSON.stringify({ command }), call_id: id });
 const result = (id: string, output: string) => item({ type: 'function_call_output', call_id: id, output });
+const finished = (it: object) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'item_completed', item: it } }) + '\n';
+const exec = (id: string, code: string) => item({ type: 'custom_tool_call', name: 'exec', call_id: id, input: code });
+const execDone = (id: string, text: string) => item({ type: 'custom_tool_call_output', call_id: id, output: [{ type: 'input_text', text }] });
+const mcp = (id: string, tool: string, args: object, text: string, ok = true) => finished({ type: 'McpToolCall', id, server: 'harness', tool, arguments: args,
+  status: ok ? 'completed' : 'failed', result: { content: [{ type: 'text', text }], ...(ok ? {} : { isError: true }) } });
 
 /** A fixture app-server whose turn runs until the test ends it. Its rollout is a file the test appends to. */
 type Turn = { rollout: string; thread: string; started: Promise<void>; end: (status?: 'completed' | 'failed') => void };
@@ -204,10 +211,104 @@ try {
     assert.equal(live.entries[2].text, 'after the big output');
     const keys = live.entries.map(e => Number(e.key.split(':').pop()));
     assert.deepEqual(keys, [keys[0], keys[0] + 1, keys[0] + 2]);
+    // A nested action's event too long to hold also stands as a placeholder; a long mirrored event does not.
+    appendFileSync(t.rollout, mcp('exec-big', 'kb_read', { slug: 'kb:big' }, 'z'.repeat(5 << 20))
+      + finished({ type: 'AgentMessage', id: 'msg-big', content: [{ type: 'Text', text: 'z'.repeat(5 << 20) }] }) + say('after the big event'));
+    assert.deepEqual((await record(sid)).live!.entries.slice(3).map(e => [e.kind, e.truncated ?? false, e.text.slice(0, 19)]),
+      [['result', true, '[Too large to show '], ['text', false, 'after the big event']]);
     t.end();
     await done;
     const saved = (await record(sid)).entries.filter(e => e.kind === 'result' && e.name === 'shell');
     assert.equal(saved.at(-1)!.text.length, 5 << 20, 'the saved record keeps the whole output');
+  });
+
+  await test('actions nested in an exec stand as matched calls and results, live and saved alike, once each and in order', async () => {
+    const turns: Turn[] = [], host = new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex(turns) } });
+    const w = worker(), sid = queueTurn(w.id);
+    const done = host.runTurn(sid);
+    await waitFor(turns, 1);
+    const t = turns[0];
+    const cwd = pathToFileURL(join(home, 'work')).href;
+    appendFileSync(t.rollout, exec('x1', 'await tools.conv_post(...)')
+      + mcp('exec-m1', 'conv_post', { conversation: 'C-1', message: 'hi' }, 'Posted')
+      + mcp('exec-m2', 'ticket_update', { ticket: 'T-1', status: 'done' }, 'open items', false)
+      + finished({ type: 'CommandExecution', id: 'exec-c1', command: ['pwsh.exe', '-Command', 'npm test'], cwd, status: 'failed', aggregated_output: '1 failing', exit_code: 1 })
+      + finished({ type: 'FileChange', id: 'exec-f1', changes: { 'notes.md': { type: 'add', content: 'hello\n' } }, status: 'completed' })
+      + finished({ type: 'WebSearch', id: 'exec-w1', query: 'codex', action: { type: 'search', query: 'codex' }, results: [{ title: 'Codex', url: 'https://example.com', snippet: 'about' }] })
+      + finished({ type: 'AgentMessage', id: 'msg-1', content: [{ type: 'Text', text: 'mirrored' }] })
+      + mcp('exec-m1', 'conv_post', { conversation: 'C-1', message: 'hi' }, 'Posted')
+      + execDone('x1', 'Script completed')
+      + item({ type: 'function_call', namespace: 'clock', name: 'sleep', arguments: '{"duration_ms":10}', call_id: 'c-sleep' })
+      + finished({ type: 'Extension', kind: 'clock.sleep', id: 'c-sleep', durationMs: 10 })
+      + result('c-sleep', 'slept'));
+    const first = [
+      ['call', 'exec', 'await tools.conv_post(...)'],
+      ['call', 'harness.conv_post', '{"conversation":"C-1","message":"hi"}'], ['result', 'harness.conv_post', 'Posted'],
+      ['call', 'harness.ticket_update', '{"ticket":"T-1","status":"done"}'], ['result', 'harness.ticket_update', 'open items\n[error]'],
+      ['call', 'exec_command', JSON.stringify({ cmd: 'npm test', workdir: join(home, 'work') })], ['result', 'exec_command', 'Process exited with code 1\nOutput:\n1 failing\n[error]'],
+      ['call', 'apply_patch', '*** Begin Patch\n*** Add File: notes.md\n+hello\n*** End Patch'], ['result', 'apply_patch', 'Done.'],
+      ['call', 'web_search', '{"type":"search","query":"codex"}'], ['result', 'web_search', 'Codex\nhttps://example.com\nabout'],
+      ['result', 'exec', 'Script completed'],
+      ['call', 'clock.sleep', '{"duration_ms":10}'], ['result', 'clock.sleep', 'slept'],
+    ];
+    const live = (await record(sid)).live!;
+    assert.deepEqual(live.entries.map(e => [e.kind, e.name, e.text]), first);
+    assert.equal(live.omitted, 0);
+    const keys = live.entries.map(e => Number(e.key.split(':').pop()));
+    assert.deepEqual(keys, [...keys].sort((a, b) => a - b));
+    assert.equal(new Set(live.entries.map(e => e.key)).size, keys.length);
+    assert.equal(live.entries[2].key, `${live.entries[1].key}.1`, 'a nested result is keyed beside its call');
+
+    // A capture mid-turn, then the runtime repeats a finished event and runs a second script.
+    records.captureCodex(sid, t.thread, t.rollout);
+    appendFileSync(t.rollout, mcp('exec-m1', 'conv_post', { conversation: 'C-1', message: 'hi' }, 'Posted')
+      + exec('x2', 'await tools.rest_note(...)') + mcp('exec-m3', 'rest_note', { category: 'done' }, 'Noted') + execDone('x2', 'Script completed'));
+    const second = [['call', 'exec', 'await tools.rest_note(...)'], ['call', 'harness.rest_note', '{"category":"done"}'], ['result', 'harness.rest_note', 'Noted'], ['result', 'exec', 'Script completed']];
+    const after = await record(sid);
+    assert.deepEqual(after.live!.entries.map(e => [e.kind, e.name, e.text]), second);
+    assert.equal(after.live!.omitted, 0, 'a repeated event is neither shown nor counted as omitted');
+    const savedNow = after.entries.map(e => [e.kind, e.name, e.text]);
+    assert.deepEqual(savedNow.slice(savedNow.findIndex(e => e[1] === 'exec')), first, 'the saved projection matches what was live');
+
+    t.end();
+    await done;
+    const saved = (await record(sid)).entries.map(e => [e.kind, e.name, e.text]);
+    assert.deepEqual(saved.slice(saved.findIndex(e => e[1] === 'exec')), [...first, ...second], 'each action once, saved as it was live');
+
+    // record_read shows the nested calls through its existing access check.
+    assert.match(callTool({ h, staffId: h.staff('lead').id }, 'record_read', { session: `S-${sid}`, find: 'conv_post' }), /call harness\.conv_post \{"conversation":"C-1","message":"hi"\}/);
+    assert.throws(() => callTool({ h, staffId: worker().id }, 'record_read', { session: `S-${sid}` }), /can read/);
+  });
+
+  await test('the entry bound drops a nested call and its result together, and repeats of saved actions never take its room', async () => {
+    const turns: Turn[] = [], host = new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex(turns) } });
+    const w = worker(), sid = queueTurn(w.id);
+    let done = host.runTurn(sid);
+    await waitFor(turns, 1);
+    let lines = mcp('exec-edge', 'status_update', { text: 'edge' }, 'Recorded');
+    for (let i = 0; i < 99; i++) lines += say(`after ${i}`);
+    appendFileSync(turns[0].rollout, lines);
+    let live = (await record(sid)).live!;
+    assert.equal(live.entries.length, 99);
+    assert.equal(live.omitted, 2, 'the pair is omitted whole');
+    assert.equal(live.entries[0].text, 'after 0', 'no result is left without its call');
+
+    // Many distinct actions saved in this turn; the next turn on the resumed thread repeats them all, then runs one new action.
+    let saved = '';
+    for (let i = 0; i < 120; i++) saved += mcp(`exec-saved-${i}`, 'ticket_get', { ticket: `T-${i}` }, `ticket ${i}`);
+    appendFileSync(turns[0].rollout, saved);
+    turns[0].end(); await done;
+    h.queuePrompt(w.id, 'Next turn', { position: 'coder' });
+    done = host.runTurn(sid);
+    await waitFor(turns, 2);
+    appendFileSync(turns[1].rollout, saved + mcp('exec-new', 'conv_post', { conversation: 'C-2', message: 'new' }, 'Posted'));
+    live = (await record(sid)).live!;
+    assert.deepEqual(live.entries.map(e => [e.kind, e.name, e.text]),
+      [['call', 'harness.conv_post', '{"conversation":"C-2","message":"new"}'], ['result', 'harness.conv_post', 'Posted']]);
+    assert.equal(live.omitted, 0);
+    turns[1].end(); await done;
+    const all = (await record(sid)).entries.filter(e => e.kind === 'call' && e.name === 'harness.ticket_get');
+    assert.equal(all.length, 120, 'each saved action stays shown once');
   });
 
   await test('a second turn on a resumed thread shows only its own lines', async () => {
