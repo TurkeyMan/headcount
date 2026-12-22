@@ -687,6 +687,13 @@ export class DB {
         this.ensureColumn('managed_worktrees', 'pushed_head', 'TEXT');
         this.ensureColumn('notices', 'claimed_session', 'INTEGER');   // delivery ownership, not the addressee (D-1)
         this.ensureColumn('notices', 'broadcast_pending', 'INTEGER NOT NULL DEFAULT 0');
+        // Runtime delivery, apart from host bookkeeping: the session whose prompt carries the text, and when a runtime took it in.
+        this.ensureColumn('notices', 'carried_session', 'INTEGER');
+        this.ensureColumn('notices', 'received_session', 'INTEGER');
+        this.ensureColumn('notices', 'received_at', 'TEXT');
+        this.ensureColumn('notices', 'received_ref', 'TEXT');   // JSON: where the accepted text lands in the session record
+        this.raw.exec('CREATE INDEX IF NOT EXISTS notices_carried ON notices(carried_session) WHERE carried_session IS NOT NULL AND received_at IS NULL');
+        this.raw.exec('CREATE INDEX IF NOT EXISTS notices_received ON notices(received_session) WHERE received_session IS NOT NULL');
         this.raw.exec('CREATE INDEX IF NOT EXISTS notices_broadcast_pending ON notices(staff_id) WHERE broadcast_pending=1');
         this.ensureColumn('items', 'reviewer_id', 'INTEGER REFERENCES staff(id)');   // T-36 / D-4: set on a ticket's review check: who reviews it (review_request routes rounds back to them)
         this.ensureColumn('items', 'landing_approval_id', 'INTEGER REFERENCES events(id)');

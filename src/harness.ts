@@ -36,7 +36,7 @@ import { CodexForkHistoryError, recordsFor } from './records.ts';
 import { cancelThreadArchive, queueThreadArchive, recordNativeThread } from './thread-archive.ts';
 import { nativeSegments, nativeTranscriptTargets, removeNativeTargets } from './worker-delete.ts';
 import { heldForRevival, removeHomeTree, trustedRepoRoots } from './home-cleanup.ts';
-import type { CodexForkSplit, RecordLine } from './records.ts';
+import type { CodexForkSplit, NoticeRef, RecordLine } from './records.ts';
 import type { NativeTarget } from './worker-delete.ts';
 import { mergeWake, idleGapSeconds, estimateWarmth, NO_TURN_CACHE } from './cache-warmth.ts';
 import type { WakeCause, TurnCache, Warmth, WarmthRow } from './cache-warmth.ts';
@@ -1779,6 +1779,86 @@ export class Harness {
       else this.db.run(`UPDATE notices AS n SET delivered_at=?, read_at=? WHERE ${pending} AND ${ordinary}`, now(), now(), staffId, BROADCAST_TYPE);
       return rows;
     });
+  }
+
+  /** Host side: these notices' text now waits in `sessionId`'s queued prompt. They stay waiting until a runtime takes it in. */
+  carryNotices(ids: number[], sessionId: number) {
+    for (const id of ids) this.db.run('UPDATE notices SET carried_session=? WHERE id=? AND received_at IS NULL', sessionId, id);
+  }
+
+  /** Host side: move what one session's prompt carried, and has not been received, to the session that now holds that prompt. */
+  moveCarriedNotices(from: number, to: number) {
+    if (from !== to) this.db.run('UPDATE notices SET carried_session=? WHERE carried_session=? AND received_at IS NULL', to, from);
+  }
+
+  /** Host side: a runtime accepted these notices' text. `ref` says where it lands in the session record; the first acceptance stands. */
+  receiveNotices(ids: number[], sessionId: number, ref: NoticeRef | null) {
+    const at = now(), json = ref ? JSON.stringify(ref) : null;
+    for (const id of ids)
+      this.db.run('UPDATE notices SET received_at=?, received_session=?, received_ref=? WHERE id=? AND received_at IS NULL', at, sessionId, json, id);
+  }
+
+  /**
+   * May `viewerId` see this notice's text? Checked per notice, apart from record access: the viewer must be the addressee, a human or
+   * the addressee's manager, and may read the notice's subject by the rule its own read applies.
+   */
+  mayReadNotice(viewerId: number, n: { staff_id: number; entity_type: string; entity_id: number }): boolean {
+    const viewer = this.staff(viewerId), addressee = this.staff(n.staff_id);
+    if (viewer.id !== addressee.id && viewer.kind !== 'human' && !this.managersOf(addressee).some(m => m.id === viewer.id)) return false;
+    switch (n.entity_type) {
+      case 'request': {   // getDecision: the asker, the one asked, or anyone who can manage
+        const r = this.db.get<{ asker_id: number; to_id: number }>('SELECT asker_id, to_id FROM requests WHERE id=?', n.entity_id);
+        return !!r && (r.asker_id === viewer.id || r.to_id === viewer.id || this.canManage(viewer));
+      }
+      case 'session': {   // typed input and session events: whoever may read that session's record
+        const s = this.db.get<Session>('SELECT * FROM sessions WHERE id=?', n.entity_id);
+        return !!s && this.mayReadRecord(viewer.id, s);
+      }
+      // Conversations (conv_read), tickets (ticket_get), articles and the rest are open to every member of the company.
+      default: return true;
+    }
+  }
+
+  /**
+   * The notices of one session, as its viewer may see them: those a runtime received in it and, on the agent's current session,
+   * those still waiting for it. Typed input shows only on the session it was typed into. Broadcasts never ride a prompt and
+   * are left out. Newest `limit` visible ones, oldest first. `entry`/`live_key` locate a received notice in the record.
+   */
+  sessionNotices(viewerId: number, sessionId: number, opts: { limit?: number; state?: 'waiting' | 'received'; since?: string } = {}) {
+    const s = this.session(sessionId), limit = Harness.pageCount(opts.limit, 'limit', 50, 200);
+    if (opts.state !== undefined && opts.state !== 'waiting' && opts.state !== 'received') fail('state must be waiting or received.');
+    const current = this.activeSession(s.staff_id)?.id === s.id;
+    const waiting = `n.received_at IS NULL AND (n.claimed_session=? OR n.carried_session=? OR (n.delivered_at IS NULL AND n.claimed_session IS NULL))`;
+    // Only the agent's current session has anything waiting: an ended one lists only what it received.
+    const [which, args] = opts.state === 'waiting' ? (current ? [waiting, [s.id, s.id]] : ['0', []])
+      : opts.state === 'received' || !current ? ['n.received_session=?', [s.id]] : [`(n.received_session=? OR ${waiting})`, [s.id, s.id, s.id]];
+    type Row = { id: number; staff_id: number; urgent: number; body: string; created_at: string; received_at: string | null; received_ref: string | null;
+      type: string; entity_type: string; entity_id: number; actor_id: number | null };
+    const visible: Row[] = [];
+    // Scan newest first in pages until `limit` visible rows and one more are found: omitted rows are not counted.
+    for (let before = Number.MAX_SAFE_INTEGER; visible.length <= limit;) {
+      const page = this.db.all<Row>(`SELECT n.id, n.staff_id, n.urgent, n.body, n.created_at, n.received_at, n.received_ref, e.type, e.entity_type, e.entity_id, e.actor_id
+        FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? AND e.type<>? AND n.id<? AND ${which}
+          AND (e.type<>'session.input' OR e.entity_id=?) ORDER BY n.id DESC LIMIT 200`, s.staff_id, BROADCAST_TYPE, before, ...args, s.id);
+      for (const r of page) if (this.mayReadNotice(viewerId, r) && visible.push(r) > limit) break;
+      if (page.length < 200) break;
+      before = page[page.length - 1].id;
+    }
+    const more = visible.length > limit, rows = visible.slice(0, limit).reverse();
+    const landings = recordsFor(this.context).noticeLandings(s.id, s.status === 'running',
+      rows.flatMap(r => r.received_ref ? [{ id: r.id, ref: JSON.parse(r.received_ref) as NoticeRef }] : []));
+    const notices = rows.map(r => {
+      const typed = r.type === 'session.input';
+      const place = landings.get(r.id);
+      return { id: r.id, at: r.created_at, urgent: !!r.urgent, kind: typed ? 'typed' as const : 'notice' as const,
+        from: r.actor_id ? '@' + this.staff(r.actor_id).handle : null, text: r.body,
+        state: r.received_at ? 'received' as const : 'waiting' as const, received_at: r.received_at,
+        entry: place?.entry ?? null, live_key: place?.live_key ?? null, ...(place?.compacted ? { compacted: true as const } : {}) };
+    });
+    // Over exactly what this viewer is shown, so a change in visibility or delivery changes it too.
+    const version = createHash('sha256').update(JSON.stringify([s.id, more, notices])).digest('base64url').slice(0, 22);
+    if (opts.since === version) return { session: s.id, unchanged: true as const, version };
+    return { session: s.id, version, more, notices };
   }
 
   recentEvents(limit = 30, type?: string) {
