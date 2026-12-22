@@ -31,15 +31,17 @@ import { recordFinalisationArtifact, recordFinalisationPlan, recordFinalisationO
 
 /** shellAccess: false when the calling surface may not set Shell access, as for a secondary company in Serve. */
 export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string; shellAccess?: false };
-export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean; strict?: boolean };
+/** wait: for a tool that queues work, the finished result of the operation it returned, or undefined while it is pending. */
+export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean; strict?: boolean;
+  wait?: (ctx: Ctx, operation: number) => unknown };
 
 const id = (what: string) => z.union([z.string(), z.number()]).describe(what);
 const modelEffort = z.string().min(1).max(40).nullable().describe('A reasoning effort reported for the chosen account/model, or null to inherit effort.');
 const tags = z.array(z.string()).optional().describe('Relevance tags, lowercase (shared vocabulary across KB, conversations, tickets; see tags_list)');
 const handles = (what: string) => z.array(z.string()).describe(what);
 const defs: ToolDef[] = [];
-const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (ctx: Ctx, a: z.infer<z.ZodObject<S>>) => unknown, strict = false) =>
-  defs.push({ name, description, shape, run: run as ToolDef['run'], strict });
+const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (ctx: Ctx, a: z.infer<z.ZodObject<S>>) => unknown, strict = false,
+  wait?: ToolDef['wait']) => defs.push({ name, description, shape, run: run as ToolDef['run'], strict, ...(wait ? { wait } : {}) });
 const requireManager = (c: Ctx) => { if (!c.h.canManage(c.h.staff(c.staffId))) throw new HarnessError('Your position does not carry management rights for this. Ask your manager.'); };
 tool('finalisation_artifact_record', 'Append a D-103 artifact metadata declaration/version. Operator attestation requires management. No ownership verification, grant or filesystem action.', {
   ticket: id('T-12'), input: artifactInputSchema,
@@ -879,7 +881,28 @@ export function callTool(ctx: Ctx, name: string, args: unknown): string {
 export type ToolContent = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
 /** Run a tool for a model: as callTool, but an image comes back as MCP image content (T-22). */
 export function callToolContent(ctx: Ctx, name: string, args: unknown): ToolContent[] {
-  const out = runTool(ctx, name, args);
+  return toolContent(runTool(ctx, name, args));
+}
+
+/**
+ * As callToolContent, for MCP callers: a tool that queued an operation for the Host is waited on, outside any
+ * transaction and yielding between checks, until it finishes or the wait runs out. Then the caller gets the same
+ * operation to read later, so nobody resubmits it.
+ */
+export async function callToolContentWaiting(ctx: Ctx, name: string, args: unknown, waitMs = 12_000, everyMs = 250): Promise<ToolContent[]> {
+  const out = runTool(ctx, name, args), wait = TOOLS.find(t => t.name === name)?.wait;
+  const operation = (out as { operation?: unknown; status?: unknown } | null)?.operation;
+  if (wait && typeof operation === 'number' && (out as { status?: unknown }).status === 'pending') {
+    for (const deadline = Date.now() + waitMs; Date.now() < deadline;) {
+      await new Promise(resolve => setTimeout(resolve, everyMs));
+      const done = wait(ctx, operation);
+      if (done !== undefined) return toolContent(done);
+    }
+  }
+  return toolContent(out);
+}
+
+function toolContent(out: unknown): ToolContent[] {
   if (out instanceof ToolImage) return [{ type: 'text', text: out.text }, { type: 'image', data: out.data.toString('base64'), mimeType: out.mime }];
   return [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 1) }];
 }

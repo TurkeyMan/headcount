@@ -27,7 +27,7 @@ import { forkClaudeSession } from './external-session-import.ts';
 import { geminiNativeTools, geminiRuntimeLimits, runAcpTurn, spawnAgyAcp } from './gemini-runtime.ts';
 import type { AcpProcess, AcpTurnResult } from './gemini-runtime.ts';
 import { TOOL_SCHEMA_LOOKUP } from './mcp.ts';
-import { callToolContent, toolLog, toolsFor } from './tools.ts';
+import { callToolContentWaiting, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { enclosingCheckout, prepareSessionHome, workerEnv } from './home-bootstrap.ts';
 import { startupDocuments, StartupGuidanceError } from './startup-documents.ts';
@@ -1648,7 +1648,7 @@ export class Host {
       name: 'harness',
       tools: toolsFor(h, me.id).map(t => sdkTool(t.name, t.description, t.shape, async args => {
         try {
-          const content = callToolContent(ctx, t.name, args);   // attachment_view returns an image block (T-22)
+          const content = await callToolContentWaiting(ctx, t.name, args);   // attachment_view returns an image block
           this.transcript(sessionId, toolLog(t.name, args));
           return { content };
         } catch (e) {
