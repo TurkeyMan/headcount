@@ -33,6 +33,18 @@ import { CompanyContext, DEFAULT_COMPANY } from './company.ts';
 
 
 export type RecordLine = { seq: number; at: string; src: 'claude' | 'codex' | 'gemini' | 'harness'; nid?: string; sub?: string; inherited?: true; e: any };
+/**
+ * Where text a runtime accepted lands in the record, noted when it was accepted. Claude keeps the uuid the host gives a streamed
+ * message as its entry's id. Codex and Gemini entries carry no id of the host's: the text is the first matching user message after
+ * the rollout line (Codex) or record seq (Gemini) reached when it was sent. `d` tells one delivery from another with equal text,
+ * `sha`/`head` hash the whole text and its first LIVE_TEXT characters (a live entry may be cut there).
+ */
+export type NoticeRef = { runtime: 'claude'; uuid: string } | { runtime: 'codex'; nid: string; line: number; sha: string; head: string; d: string }
+  | { runtime: 'gemini'; seq: number; d: string };
+export type NoticeLanding = { entry: number | null; live_key: string | null; compacted?: true };
+const textSha = (text: string) => createHash('sha256').update(text).digest('base64url');
+/** The hashes a Codex NoticeRef holds for text sent to a turn. */
+export const codexTextRef = (text: string) => ({ sha: textSha(text), head: textSha(text.slice(0, 8_000)) });
 export class CodexForkHistoryError extends Error {}
 /** A saved prefix of one rollout file. `ordinal`: the boundary's exclusive end ordinal, when the prefix is a history link. */
 type RolloutPart = { path: string; end: number; ordinal?: number };
@@ -564,13 +576,94 @@ function codexSegmentItems(current: RecordLine[], nid: string, ancestors?: boole
 }
 
 function codexRecordItems(lines: RecordLine[], items: any[] = []): any[] {
+  const lineOf = new Map<string, number>();
   for (const l of lines) {
     if (l.src !== 'codex') continue;
+    // Rollout line number, as captureCodex and the live tail count them; inherited lines belong to an earlier rollout.
+    const line = l.inherited || !l.nid ? undefined : lineOf.get(l.nid) ?? 0;
+    if (line !== undefined) lineOf.set(l.nid!, line + 1);
     if (l.e.type === 'compacted' && Array.isArray(l.e.payload?.replacement_history)) items = [...l.e.payload.replacement_history];
-    else if (l.e.type === 'response_item') items.push(l.e.payload);
+    else if (l.e.type === 'response_item') {
+      if (line !== undefined && l.e.payload && typeof l.e.payload === 'object') itemOrigin.set(l.e.payload, `${l.nid}:${line}`);
+      items.push(l.e.payload);
+    }
   }
   return items;
 }
+
+/** Projected entries' sources, for placing a notice: `c:<uuid>` (Claude), `<thread>:<rollout line>` (Codex), `g:<seq>` (Gemini). */
+const origin = new WeakMap<Turnlet, string>(), itemOrigin = new WeakMap<object, string>();
+
+/** The first user message of `lines` after a delivery's watermark that matches it and no earlier delivery took. */
+function codexLanding(lines: RecordLine[], ref: Extract<NoticeRef, { runtime: 'codex' }>, used: Set<string>): string | undefined {
+  let line = 0;
+  for (const l of lines) {
+    if (l.src !== 'codex' || l.nid !== ref.nid || l.inherited) continue;
+    const at = line++;
+    if (at < ref.line || l.e.type !== 'response_item' || l.e.payload?.type !== 'message' || l.e.payload.role !== 'user') continue;
+    const text = codexMessageText(l.e.payload), key = `${ref.nid}:${at}`;
+    if (text !== null && !used.has(key) && textSha(text) === ref.sha) return key;
+  }
+}
+
+/**
+ * Where each received notice's text stands in the record view `GET /record` serves, as a 1-based entry number, or in a running
+ * Codex turn's live tail. A delivery whose entry is in the record but before a compaction the view starts after is `compacted`.
+ * Neither: the runtime took it but its entry is not saved yet. Deliveries resolve in order, so equal texts pair off one to one.
+ */
+function noticeLandings(sessionId: number, running: boolean, refs: { id: number; ref: NoticeRef }[], afterRead?: () => void): Map<number, NoticeLanding> {
+  const out = new Map<number, NoticeLanding>();
+  if (!refs.length) return out;
+  // One saved-record read for both the projection and the raw origins: a capture landing after it is not half seen.
+  const { entries, live, lines } = recordWithLive(sessionId, running);
+  afterRead?.();
+  const at = new Map<string, number>();
+  entries.forEach((t, i) => { const k = origin.get(t); if (k && !at.has(k)) at.set(k, i + 1); });
+  const used = new Set<string>(), done = new Map<string, NoticeLanding>();
+  // Codex deliveries pair off with entries in the order they were sent.
+  refs = [...refs].sort((a, b) => (a.ref.runtime === 'codex' ? a.ref.line : 0) - (b.ref.runtime === 'codex' ? b.ref.line : 0) || a.id - b.id);
+  const place = (key: string | undefined, inRecord: boolean): NoticeLanding =>
+    !key ? { entry: null, live_key: null } : at.has(key) ? { entry: at.get(key)!, live_key: null }
+      : inRecord ? { entry: null, live_key: null, compacted: true } : { entry: null, live_key: key };
+  for (const { id, ref } of refs) {
+    const delivery = ref.runtime === 'claude' ? `c:${ref.uuid}` : `${ref.runtime}:${ref.d}`;
+    let landing = done.get(delivery);
+    if (!landing) {
+      if (ref.runtime === 'claude') {
+        const key = `c:${ref.uuid}`;
+        landing = place(key, true);
+        if (landing.compacted && !lines.some(l => l.src === 'claude' && l.e?.uuid === ref.uuid)) landing = { entry: null, live_key: null };
+      } else if (ref.runtime === 'codex') {
+        let key = codexLanding(lines, ref, used);
+        if (key) landing = place(key, true);
+        else {
+          // Not saved yet: the running turn's live tail, where a long text is cut to its head.
+          const tail = live?.thread === ref.nid ? live.entries.find(x => x.role === 'user' && x.kind === 'text' && !used.has(x.key)
+            && Number(x.key.slice(x.key.lastIndexOf(':') + 1)) >= ref.line && textSha(x.text) === (x.truncated ? ref.head : ref.sha)) : undefined;
+          key = tail?.key;
+          landing = tail ? { entry: null, live_key: tail.key } : { entry: null, live_key: null };
+        }
+        if (key) used.add(key);
+      } else {
+        const line = lines.find(l => l.src === 'gemini' && l.seq > ref.seq && l.e?.role === 'user' && l.e?.kind === 'text' && !l.e.seeded && !used.has(`g:${l.seq}`));
+        if (line) used.add(`g:${line.seq}`);
+        landing = place(line && `g:${line.seq}`, true);
+      }
+      done.set(delivery, landing);
+    }
+    out.set(id, landing);
+  }
+  return out;
+}
+
+/** Codex: the rollout lines a running turn has written so far (the record's count when no turn is live). */
+function rolloutLine(sessionId: number, nid: string): number {
+  const m = readMarker(sessionId);
+  return m?.nid === nid ? advanceLive(sessionId, m).line : state(sessionId).codex.get(nid) ?? 0;
+}
+
+/** The record's last seq: Gemini entries a turn writes come after it. */
+function recordSeq(sessionId: number): number { return state(sessionId).seq; }
 
 // ─────────────────────────────── Gemini ───────────────────────────────
 
@@ -740,13 +833,13 @@ function recordVersion(sessionId: number, running: boolean): string {
  * `running`: the session is mid-turn by the database; a marker without that is stale and ignored. `beforeRecord` runs between
  * the two reads, so a test can land a capture there.
  */
-function recordWithLive(sessionId: number, running: boolean, beforeRecord?: () => void): { entries: Turnlet[]; live: LiveTail | null } {
+function recordWithLive(sessionId: number, running: boolean, beforeRecord?: () => void): { entries: Turnlet[]; live: LiveTail | null; lines: RecordLine[] } {
   const m = running ? readMarker(sessionId) : undefined;
   if (!m) scans.delete(sessionId);
   const scan = m && advanceLive(sessionId, m);
   beforeRecord?.();
   const lines = readRecord(sessionId), entries = recordView(sessionId, lines);
-  if (!m || !scan) return { entries, live: null };
+  if (!m || !scan) return { entries, live: null, lines };
   const have = lines.filter(l => l.src === 'codex' && l.nid === m.nid && !l.inherited).length;
   // The record holds a prefix of the rollout, so the entries it lacks are the newest ones.
   let lacking = scan.visible.length;
@@ -758,7 +851,7 @@ function recordWithLive(sessionId: number, running: boolean, beforeRecord?: () =
     ?? (saved ??= new Map(entries.flatMap(t => t.kind === 'call' ? [[t.id, t.name] as const] : []))).get(id);
   let updated = m.started_at;
   try { updated = statSync(m.path).mtime.toISOString(); } catch { /* not written yet */ }
-  return { entries, live: { turn: m.turn, thread: m.nid, started_at: m.started_at, updated_at: updated, omitted: lacking - fresh.length,
+  return { entries, lines, live: { turn: m.turn, thread: m.nid, started_at: m.started_at, updated_at: updated, omitted: lacking - fresh.length,
     entries: fresh.map(x => ({ ...x.entry, ...(x.entry.kind === 'result' && x.entry.name === 'tool' && x.id ? { name: callName(x.id) ?? 'tool' } : {}) })) } };
 }
 
@@ -808,10 +901,11 @@ function projectSegment(segment: RecordLine[], opts: { seeded?: boolean }, loadC
   const lines = segment.filter(l => !l.sub && l.src !== 'harness');
   if (!lines.length) return [];
   const out: Turnlet[] = [], names = new Map<string, string>();
+  const from = (key: string | undefined, t: Turnlet) => { if (key) origin.set(t, key); out.push(t); };
   if (lines[0].src === 'gemini') {
-    for (const { e } of lines) {
+    for (const { e, seq } of lines) {
       if (!e || (opts.seeded === false && e.seeded)) continue;
-      if (e.kind === 'text' && (e.role === 'user' || e.role === 'assistant')) out.push({ role: e.role, kind: 'text', text: String(e.text ?? '') });
+      if (e.kind === 'text' && (e.role === 'user' || e.role === 'assistant')) from(`g:${seq}`, { role: e.role, kind: 'text', text: String(e.text ?? '') });
       else if (e.kind === 'call') out.push({ role: 'assistant', kind: 'call', id: String(e.id ?? ''), name: String(e.name ?? 'tool'), input: String(e.input ?? '') });
       else if (e.kind === 'result') out.push({ role: 'tool', kind: 'result', id: String(e.id ?? ''), name: String(e.name ?? 'tool'), output: String(e.output ?? '') });
     }
@@ -823,10 +917,11 @@ function projectSegment(segment: RecordLine[], opts: { seeded?: boolean }, loadC
       if (e.isMeta) continue;
       const content = e.message?.content;
       if (e.type === 'user') {
-        if (typeof content === 'string') { if (content.trim()) out.push({ role: 'user', kind: 'text', text: content }); continue; }
+        const key = e.uuid ? `c:${e.uuid}` : undefined;
+        if (typeof content === 'string') { if (content.trim()) from(key, { role: 'user', kind: 'text', text: content }); continue; }
         for (const b of content ?? []) {
           if (b.type === 'tool_result') out.push({ role: 'tool', kind: 'result', id: b.tool_use_id, name: names.get(b.tool_use_id) ?? 'tool', output: asText(b.content) + (b.is_error ? '\n[error]' : '') });
-          else { const t = asText([b]); if (t.trim()) out.push({ role: 'user', kind: 'text', text: t }); }
+          else { const t = asText([b]); if (t.trim()) from(key, { role: 'user', kind: 'text', text: t }); }
         }
       } else {
         for (const b of content ?? []) {
@@ -839,7 +934,7 @@ function projectSegment(segment: RecordLine[], opts: { seeded?: boolean }, loadC
     for (const i of loadCodex()) {
       if (i?.type === 'message') {
         const text = codexMessageText(i);
-        if (text !== null) out.push({ role: i.role, kind: 'text', text });
+        if (text !== null) from(itemOrigin.get(i), { role: i.role, kind: 'text', text });
       } else if (i?.type === 'function_call' || i?.type === 'custom_tool_call' || i?.type === 'local_shell_call') {
         const name = i.namespace ? `${i.namespace}.${i.name}` : i.name ?? 'shell';
         names.set(i.call_id, name);
@@ -1007,7 +1102,7 @@ function recordSize(sessionId: number): number {
   return [recordPath(sessionId), compressedPath(sessionId)].reduce((n, p) => n + (existsSync(p) ? statSync(p).size : 0), 0);
 }
 
-return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, recordPath, forgetRecord, compressedPath, beginImport, finishImport, recoverImports, discardInterruptedImport, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, codexForkImport, writeCodexImport, captureCodex, codexItems, appendGemini, hasSegment, captureSession, beginLive, endLive, clearLive, livePath, recordWithLive, recordVersion, segments, history, fullHistory, recordView, queryRecord, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
+return Object.freeze({ RECORDS_DIR, RECORD_DORMANT_MS, noticeLandings, rolloutLine, recordSeq, recordPath, forgetRecord, compressedPath, beginImport, finishImport, recoverImports, discardInterruptedImport, readRecord, compressRecord, dormantRecords, recordMark, appendClaude, claudeEntries, claudeStore, claudeProjectDir, claudeNativeFile, importClaude, codexRolloutFile, codexForkImport, writeCodexImport, captureCodex, codexItems, appendGemini, hasSegment, captureSession, beginLive, endLive, clearLive, livePath, recordWithLive, recordVersion, segments, history, fullHistory, recordView, queryRecord, asDialogue, seedText, toCodexItems, toClaudeEntries, renderHistory, recordSize });
 }
 
 // Legacy single-home API uses the same explicit default context.

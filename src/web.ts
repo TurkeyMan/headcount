@@ -582,6 +582,13 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         name: t.kind === 'text' ? null : t.name, text: t.kind === 'text' ? t.text : t.kind === 'call' ? t.input : t.output })),
         live: live && { session: `S-${session.id}`, ...live } };
     }],
+    // The session's notices as this viewer may see them: waiting ones and those its runtime received, each placed in the record
+    // (`entry`, the `n` of /record) or its live tail (`live_key`) once there. `since`: the version a caller already has.
+    ['GET /api/session/:id/notices', /^\/api\/session\/S?-?(\d+)\/notices$/, (m, _b, url) => {
+      const p = url.searchParams, limit = p.get('limit'), state = p.get('state');
+      return h.sessionNotices(meId, Number(m[1]), { limit: limit === null ? undefined : Number(limit),
+        state: state === null ? undefined : state as 'waiting', since: p.get('since') ?? undefined });
+    }],
     ['GET /api/conversation-page', /^\/api\/conversation-page$/, (_m, _b, url) => h.conversationPage({
       member: meId, mode: url.searchParams.get('mode') ?? 'mine', query: url.searchParams.get('query') ?? '',
       status: url.searchParams.get('status') || undefined, cursor: url.searchParams.get('cursor') || undefined,

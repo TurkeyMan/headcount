@@ -14,7 +14,8 @@ import { clockScan, CLOCK_SCAN_MS } from './clock.ts';
 import { freshReading, knownExhaustion } from './worker-selection.ts';
 import { applicableQuotaHold, exhaustedQuotaKeys, quotaReply } from './quota-hold.ts';
 import type { Account, MigrationOutcome, Position, Session, Spend, Staff, SwitchState } from './harness.ts';
-import { RECORD_DORMANT_MS, recordsFor } from './records.ts';
+import { RECORD_DORMANT_MS, codexTextRef, recordsFor } from './records.ts';
+import type { NoticeRef } from './records.ts';
 import { ThreadArchiver, recordNativeThread, setClaudeArchived } from './thread-archive.ts';
 import { nativeSessionProfile } from './native-session-profile.ts';
 import { awarenessNoticeSql, batchedNoticeSql, LAZY_TYPES, QUIET_TYPES } from './notices.ts';
@@ -136,12 +137,15 @@ type OptionalHostOption = 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQ
   | 'serveHold' | 'othersInFlight' | 'onAccountLimited' | 'refreshUsage' | 'readSlots' | 'slotQueue' | 'serveCompany' | 'syncShared';
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
-type Live = { interruptedBy?: string; abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[]): Promise<boolean> };
+/** Called once when the runtime itself has taken text in, with where it lands in the record (null: not known). */
+type Received = (ref: NoticeRef | null) => void;
+type Live = { interruptedBy?: string; abort(): void; steer?(text: string, urgent: boolean, asPrompt: string, convs: number[], received?: Received): Promise<boolean> };
 function executionRole(h: Harness, s: Session) {
   return s.position_id ? h.position(s.position_id) : h.seatsOf(s.staff_id)[0];
 }
 
-type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; cwd?: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox; workspace?: ReturnType<Host['workspace']> };
+/** `received`: the runtime took the turn's prompt in. */
+type Turn = { s: Session; me: Staff; prompt: string; home: string; account: Account | null; tag: string; cwd?: string; network?: NetworkAccess; effort?: string; sandbox?: CodexSandbox; workspace?: ReturnType<Host['workspace']>; received?: Received };
 /** unanswered: steered messages the runtime took but no turn ever answered, in the form they take as a next-turn prompt. */
 /** totals: Claude's running totals for the session at the turn's last result. spend: the turn's own figures, when the runtime gives them directly (Codex). */
 // A null window records a structured rejection whose quota window the adapter could not identify.
@@ -215,6 +219,10 @@ export const deliveryText = (notices: Pending[], midTurn: boolean, sessionId: nu
   const rest = notices.filter(n => n.type !== 'session.input');
   return [...typed.map(n => n.body), ...(rest.length ? [noticeText(rest, midTurn)] : [])].join('\n\n');
 };
+
+/** The notices of a batch whose text deliveryText puts in the session's prompt: typed input for another session is dropped. */
+const carriedBy = (notices: (Pending & { id: number })[], sessionId: number | undefined) =>
+  notices.filter(n => n.type !== 'session.input' || n.entity_id === sessionId).map(n => n.id);
 
 /** T-281: why a batch of notices wakes a session. `addressed` is decided by Host.addressed (1:1 chat, manager @mention, decision). */
 export const noticeWake = <N extends Pending>(notices: N[], sessionId: number | undefined, addressed: (n: N) => boolean): WakeCause[] => {
@@ -356,6 +364,12 @@ export class Host {
   private track(p: Promise<unknown>) {
     this.background.add(p);
     void p.finally(() => this.background.delete(p)).catch(() => {});
+  }
+
+  /** Where text about to be sent to a Codex thread will land: its first matching user message after the rollout's current end. */
+  private codexRef(sessionId: number, nid: string, text: string): NoticeRef | null {
+    try { return { runtime: 'codex', nid, line: this.records.rolloutLine(sessionId, nid), ...codexTextRef(text), d: randomUUID() }; }
+    catch (e) { this.opts.log(`[S-${sessionId}] notice placement unavailable: ${(e as Error).message}`); return null; }
   }
 
   private acknowledge(ids: number[]) {
@@ -610,9 +624,18 @@ export class Host {
         if (!text) { this.acknowledge(ids); continue; }
         this.transcript(live.id, `STEER ${text}`);
         const asPrompt = deliveryText(notices, false, live.id), convs = convsOf(notices);
-        const delivery = steer(text, !!p.urgent, asPrompt, convs).catch(() => false).then(ok => {
+        // Claimed is not received: the notices wait until the runtime takes the steer in, or ride the next turn if it refuses.
+        const carried = carriedBy(notices, live.id), received: Received = ref => {
+          try { this.h.receiveNotices(carried, live.id, ref); }
+          catch (e) { this.opts.log(`[S-${live.id}] could not record notice delivery: ${(e as Error).message}`); }   // bookkeeping only
+        };
+        const delivery = steer(text, !!p.urgent, asPrompt, convs, received).catch(() => false).then(ok => {
           if (ok) for (const c of convs) this.turnConvs.get(live.id)?.add(c);   // the turn in progress handles them: it is charged to them too
-          else this.h.db.tx(() => { this.h.queuePrompt(p.staff_id, asPrompt, { conversations: convs, wake: noticeWake(notices, live.id, n => this.addressed(p.staff_id, n)) }); this.acknowledge(ids); });     // the turn ended first: it becomes the next turn
+          else this.h.db.tx(() => {     // the turn ended first: it becomes the next turn
+            const next = this.h.queuePrompt(p.staff_id, asPrompt, { conversations: convs, wake: noticeWake(notices, live.id, n => this.addressed(p.staff_id, n)) });
+            this.h.carryNotices(carried, next);
+            this.acknowledge(ids);
+          });
         });
         const pending = this.deliveries.get(live.id) ?? new Set<Promise<void>>();
         pending.add(delivery); this.deliveries.set(live.id, pending);
@@ -648,8 +671,11 @@ export class Host {
           }
           const text = deliveryText(notices, false, live?.id);
           const resumed = !live ? notices.findLast(n => TICKET_STARTS.has(n.type) && this.addressed(p.staff_id, n)) : undefined;
-          if (text) this.h.queuePrompt(p.staff_id, text + more + this.unreadLine(p.staff_id), { ticket_id: resumed?.entity_id ?? undefined, conversations: convsOf(notices),
-            wake: noticeWake(notices, live?.id, n => this.addressed(p.staff_id, n)) });
+          if (text) {
+            const queued = this.h.queuePrompt(p.staff_id, text + more + this.unreadLine(p.staff_id), { ticket_id: resumed?.entity_id ?? undefined, conversations: convsOf(notices),
+              wake: noticeWake(notices, live?.id, n => this.addressed(p.staff_id, n)) });
+            this.h.carryNotices(carriedBy(notices, live?.id), queued);
+          }
         });
         this.startFailures.delete(p.staff_id);
       } catch (error) {
@@ -1184,7 +1210,10 @@ export class Host {
     if (!startWake.length) startWake.push('other');
     const startedAt = now();
     h.db.run(`UPDATE sessions SET status='running', active_prompt=?, prompt=NULL, prompt_convs='[]', prompt_wake='[]', first_prompt_state=?, pause_now=0, interrupt_by=NULL, home_dir=?, updated_at=? WHERE id=?`, JSON.stringify({ text: dispatch, convs: startConvs, wake: startWake }), firstPromptState, home, startedAt, s.id);
-    return { home, prompt, dispatch, firstPromptState, firstRun, startConvs, startWake, startedAt };
+    // Every notice this prompt carries, queued earlier or joining now: received once the runtime takes the prompt in.
+    h.carryNotices(carriedBy(notices, s.id), s.id);
+    const startNotices = h.db.all<{ id: number }>('SELECT id FROM notices WHERE carried_session=? AND received_at IS NULL', s.id).map(n => n.id);
+    return { home, prompt, dispatch, firstPromptState, firstRun, startConvs, startWake, startedAt, startNotices };
   }
 
   private async doRunTurn(sessionId: number, onCompleted?: () => void): Promise<void> {
@@ -1237,7 +1266,16 @@ export class Host {
     if (refusal) this.reportStartFailure(me.id, `S-${sessionId} is waiting: ${refusal}`);
     else if (prepared) this.startFailures.delete(me.id);
     if (!prepared) { this.running.delete(sessionId); this.entryAttempts.delete(sessionId); return; }
-    const { home, dispatch, firstPromptState, firstRun, startConvs, startedAt } = prepared;
+    const { home, dispatch, firstPromptState, firstRun, startConvs, startedAt, startNotices } = prepared;
+    // The runtime's acceptance of this turn's prompt delivers what it carries; a runtime that cannot say when (Gemini, a
+    // coordinated entry) is taken to have it once the turn ends without handing the prompt back.
+    let startReceived = false, startRef: NoticeRef | null = null;
+    const receivedStart: Received = ref => {
+      if (startReceived) return;
+      startReceived = true;
+      try { h.receiveNotices(startNotices, sessionId, ref); }
+      catch (e) { this.opts.log(`${tag} could not record notice delivery: ${(e as Error).message}`); }   // bookkeeping only
+    };
     let { prompt } = prepared;
     const startWake: WakeCause[] = [...prepared.startWake];
     this.turnConvs.set(sessionId, new Set(startConvs));
@@ -1336,7 +1374,8 @@ export class Host {
         this.reportedEffortFallback.set(s.id, unsupported);
         this.opts.log(`${tag} effort "${unsupported}" unavailable for ${s.model ?? 'the active model'}; using runtime default`);
       } else if (!unsupported) this.reportedEffortFallback.delete(s.id);
-      const turn: Turn = { s, me, prompt: providerPrompt, home, cwd: h.importedSessionCwd(s) ?? home, account, tag, network, sandbox, effort: value ?? undefined, workspace };
+      const turn: Turn = { s, me, prompt: providerPrompt, home, cwd: h.importedSessionCwd(s) ?? home, account, tag, network, sandbox, effort: value ?? undefined, workspace, received: receivedStart };
+      if (s.runtime === 'gemini' && !coordinated) startRef = { runtime: 'gemini', seq: this.records.recordSeq(sessionId), d: randomUUID() };
       // Where this turn's native session lives, so a revival reopens the session only while its account still points there.
       if (account) h.db.run('UPDATE sessions SET native_profile=? WHERE id=?', nativeSessionProfile(account), sessionId);
       // Publish the effort sent to the runtime with the active prompt. Later configuration edits apply to the next turn.
@@ -1358,8 +1397,9 @@ export class Host {
             throw Error('Invalid coordinated runtime control');
           if (entryAbort.signal.aborted || this.entryAttempts.get(sessionId) !== entryAttempt) { live.abort(); return; }
           this.running.set(sessionId, { abort: () => { aborted = true; entryAbort.abort(); live.abort(); },
-            steer: live.steer ? (...args) => this.entryAttempts.get(sessionId) === entryAttempt && !entryAbort.signal.aborted
-              ? live.steer!(...args) : Promise.resolve(false) : undefined });
+            // The coordinated contract reports acceptance only as the steer's result, with no record placement.
+            steer: live.steer ? (text, urgent, asPrompt, convs, took) => this.entryAttempts.get(sessionId) === entryAttempt && !entryAbort.signal.aborted
+              ? live.steer!(text, urgent, asPrompt, convs).then(ok => { if (ok) took?.(null); return ok; }) : Promise.resolve(false) : undefined });
         } });
         if (result.kind !== 'completed') {
           await Promise.all(this.deliveries.get(sessionId) ?? []);
@@ -1501,11 +1541,20 @@ export class Host {
     // T-281: causes travel the same way: those of prompts queued meanwhile, plus why the host carried anything of this turn over
     const wakeFor = (d: Decision, row: Session) => !d.prompt ? '[]' : mergeWake(row.prompt ? row.prompt_wake : null,
       d.prompt !== row.prompt ? [out.paused ? 'pause_resume' : 'requeue', ...(initialCarried && d.kind !== 'interrupted' ? startWake : [])] : []);
+    // Notice delivery follows the text. A prompt not handed back was taken, unless a stop discarded it (those notices leave the
+    // session's list). Claimed steers the runtime never took in ride in the decision's prompt, so they wait on it.
+    const settleNotices = (d: Decision) => {
+      if (d.kind === 'interrupted' && !startReceived)
+        h.db.run(`UPDATE notices SET carried_session=NULL WHERE id IN (${startNotices.map(() => '?').join(',') || 'NULL'}) AND received_at IS NULL`, ...startNotices);
+      else if (!initialCarried) receivedStart(startRef);
+      if (d.prompt) h.db.run('UPDATE notices SET carried_session=? WHERE claimed_session=? AND received_at IS NULL', sessionId, sessionId);
+    };
     const carryToStandingSuccessor = (d: Decision, row: Session, conversations: number[]) => {
       if (d.kind !== 'fail' || !d.prompt || !h.seatsOf(me.id).some(x => x.kind === 'standing')) return;
       try {
         // The same transaction retires the old row and preserves the prepared input on its successor.
         const successor = h.queuePrompt(me.id, d.prompt, { conversations, wake: [...parseWake(wakeFor(d, row)), 'requeue'] });
+        h.moveCarriedNotices(sessionId, successor);   // what the prompt carries waits on the session that now holds it
         if (nextFirstPromptState === 1) h.db.run('UPDATE sessions SET first_prompt_state=1 WHERE id=?', successor);
       } catch (error) {
         // Account selection fails before inserting a successor. The failed row retains its prepared input.
@@ -1523,6 +1572,7 @@ export class Host {
         const nextConvs = convsFor(d, s);
         h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, prompt_wake=?, first_prompt_state=?, error=?, pause_now=0, interrupt_by=NULL, turns=turns+1, updated_at=?, ended_at=CASE WHEN ?='failed' THEN ? ELSE ended_at END WHERE id=?`,
           d.kind === 'finish' ? 'running' : d.status, d.prompt, JSON.stringify(nextConvs), wakeFor(d, s), d.kind === 'interrupted' ? 2 : nextFirstPromptState, d.error, now(), d.status, now(), sessionId);   // finish() itself closes the session
+        settleNotices(d);
         this.h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
         carryToStandingSuccessor(d, s, nextConvs);
         recordRetry(d, s);
@@ -1569,6 +1619,7 @@ export class Host {
           h.db.tx(() => {
             h.db.run(`UPDATE sessions SET active_prompt=NULL, status=?, prompt=?, prompt_convs=?, prompt_wake=?, first_prompt_state=?, error=?, interrupt_by=NULL, ended_at=CASE WHEN ? IN ('failed','done') THEN ? ELSE ended_at END WHERE id=?`,
               d.status, d.prompt, JSON.stringify(nextConvs), wakeFor(d, cur), d.kind === 'interrupted' ? 2 : nextFirstPromptState, d.error, d.status, now(), sessionId);
+            settleNotices(d);
             h.db.run('UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?', now(), now(), sessionId);
             carryToStandingSuccessor(d, cur, nextConvs);
             recordRetry(d, cur);
@@ -1579,7 +1630,7 @@ export class Host {
   }
 
   /** A turn in Claude Code, through the Agent SDK. The harness tools are served in-process. */
-  private async runClaude({ s, me, prompt, home, cwd = home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
+  private async runClaude({ s, me, prompt, home, cwd = home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox), received }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, ac = new AbortController();
     const ctx: Ctx = { h, staffId: me.id, sessionId, home };
     const server = createSdkMcpServer({
@@ -1604,11 +1655,11 @@ export class Host {
     const queue: SDKUserMessage[] = [];
     let wake: (() => void) | undefined, closed = false, unread = 0;
     let rejected: SDKRateLimitInfo | undefined;   // a usage limit the runtime reported refusing this turn
-    const sent = new Map<string, { urgent: boolean; asPrompt?: string; convs?: number[] }>(), replayed = new Set<string>(), answered = new Set<string>();
-    const push = (text: string, priority?: 'now' | 'next', asPrompt?: string, convs?: number[]) => {
+    const sent = new Map<string, { urgent: boolean; asPrompt?: string; convs?: number[]; received?: Received }>(), replayed = new Set<string>(), answered = new Set<string>();
+    const push = (text: string, priority?: 'now' | 'next', asPrompt?: string, convs?: number[], received?: Received) => {
       unread++;
       const uuid = randomUUID();
-      sent.set(uuid, { urgent: priority === 'now', asPrompt, convs });
+      sent.set(uuid, { urgent: priority === 'now', asPrompt, convs, received });
       queue.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, ...(priority ? { priority } : {}) } as SDKUserMessage);
       wake?.();
       return uuid;
@@ -1644,10 +1695,10 @@ export class Host {
       }
     }
     // settingSources stays empty (D-71): standing guidance arrives in the system prompt (buildSystemPrompt), not from home files.
-    const initial = push(prompt);
+    const initial = push(prompt, undefined, undefined, undefined, received);
     this.running.set(sessionId, {
       abort: () => { ac.abort(); close(); },
-      steer: async (text, urgent, asPrompt, convs) => { if (closed) return false; push(text, urgent ? 'now' : 'next', asPrompt, convs); return true; },
+      steer: async (text, urgent, asPrompt, convs, took) => { if (closed) return false; push(text, urgent ? 'now' : 'next', asPrompt, convs, took); return true; },
     });
 
     const accountEnvironment = accountProcessEnv(this.h, account);   // T-311: Gemini key variables withheld
@@ -1702,7 +1753,12 @@ export class Host {
             recordNativeThread(h, { runtime: 'claude', thread: m.session_id, session: sessionId, staff: s.staff_id, account });
           if (m.session_id !== s.sdk_session_id) try { this.records.recordMark(sessionId, { type: 'segment', runtime: 'claude', nid: m.session_id, model: m.model ?? s.model }); } catch { /* bookkeeping */ }
         }
-        else if (m.type === 'user' && 'isReplay' in m && m.isReplay) { if (typeof m.message.content === 'string') { unread = Math.max(0, unread - 1); replayed.add(m.uuid); } }
+        else if (m.type === 'user' && 'isReplay' in m && m.isReplay) {
+          if (typeof m.message.content === 'string') { unread = Math.max(0, unread - 1); replayed.add(m.uuid); }
+          // Claude Code echoes a message when it takes it in, and keeps the uuid it was given as the record entry's id.
+          const x = sent.get(m.uuid);
+          if (x?.received) { const took = x.received; x.received = undefined; took({ runtime: 'claude', uuid: m.uuid }); }
+        }
         else if (m.type === 'rate_limit_event') {
           if (m.rate_limit_info.status === 'rejected') rejected = m.rate_limit_info;
           else rejected = undefined;
@@ -1759,7 +1815,7 @@ export class Host {
   }
 
   /** A turn in Codex, through its app-server. The harness tools are served by a child process that proves which session it is. */
-  private async runCodex({ s, me, prompt, home, cwd = home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox) }: Turn): Promise<Outcome> {
+  private async runCodex({ s, me, prompt, home, cwd = home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox), received }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, toml = (v: unknown) => JSON.stringify(v);
     const token = h.db.get<{ token: string }>('SELECT token FROM sessions WHERE id=?', sessionId)!.token;
     // Only the four variables the harness MCP child needs (env_vars below); its shells get none of them (T-303).
@@ -1823,8 +1879,9 @@ export class Host {
     void srv.exited.then(() => { if (!error && !stopped) error = `Codex exited unexpectedly: ${srv.stderr.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').pop()?.slice(0, 300) ?? ''}`; ended(); });
     this.running.set(sessionId, {
       abort: () => { aborted = true; stopped = true; error = 'aborted by host'; if (threadId && turnId) void srv.request('turn/interrupt', { threadId, turnId }).catch(() => {}); setTimeout(() => { srv.kill(); ended(); }, 1500); },
-      steer: async (text, _urgent, asPrompt, convs) => {
+      steer: async (text, _urgent, asPrompt, convs, took) => {
         if (!threadId || !turnId || stopped) return false;
+        const lands = this.codexRef(sessionId, threadId, text);
         // T-266: the hold is checked and the request written to Codex's stdin (synchronously, in srv.request) inside one BEGIN IMMEDIATE
         // transaction, so host_pause cannot commit between them: a steer is either written before the pause commits or not at all.
         // Refused, it returns false and the caller requeues the text as the next turn, which waits for the resume.
@@ -1833,7 +1890,7 @@ export class Host {
           return false;
         const entry = { asPrompt, convs, accepted: false }; steers.push(entry);
         const request = (async () => {
-          try { await sent; entry.accepted = true; return true; } catch { return false; }
+          try { await sent; entry.accepted = true; took?.(lands); return true; } catch { return false; }
         })();
         pending.add(request);
         try { return await request; } finally { pending.delete(request); }
@@ -1944,8 +2001,10 @@ export class Host {
       const rollout = this.codexPaths.get(threadId);
       if (rollout) try { this.records.beginLive(sessionId, { nid: threadId, file: rollout, turn: s.turns + 1 }); }
       catch (e) { this.opts.log(`${tag} live transcript unavailable: ${(e as Error).message}`); }
+      const lands = this.codexRef(sessionId, threadId, prompt);
       turnId = (await srv.request('turn/start', { threadId, input: [{ type: 'text', text: prompt }], effort: nativeEffort ?? null,
         sandboxPolicy: sandbox === 'full' ? { type: 'dangerFullAccess' } : codexWorkspacePolicy(extra, network.on) })).turn.id;
+      received?.(lands);
       await done;
     } catch (e) {
       error ??= (e as Error).message;
