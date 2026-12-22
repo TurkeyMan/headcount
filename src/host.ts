@@ -103,6 +103,8 @@ export type HostOptions = {
   agySettleMs?: number;
   /** How long one quota probe waits for its reads (default 15 s; tests shorten it). */
   agyProbeBudgetMs?: number;
+  /** How long a host stop waits for an interrupted Claude turn to end before aborting it (default 5 s; tests shorten it). */
+  claudeInterruptGraceMs?: number;
   maxConcurrent?: number; pollMs?: number; debounceMs?: number; batchMs?: number; usageEveryMs?: number;
   idleSweepMs?: number; nudgeIdleMs?: number; nudgeEveryMs?: number; log?: (line: string) => void;
   onRestart?: () => void; restartAllowed?: () => boolean; landingTick?: () => void; coordinated?: CoordinatedProviderEntry;
@@ -133,7 +135,7 @@ export type HostOptions = {
   syncShared?: () => void;
 };
 
-type OptionalHostOption = 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'managedWorktrees' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs'
+type OptionalHostOption = 'onRestart' | 'coordinated' | 'otherLoad' | 'worktreeQueue' | 'managedWorktrees' | 'forge' | 'agySettleMs' | 'agyProbeBudgetMs' | 'claudeInterruptGraceMs'
   | 'serveHold' | 'othersInFlight' | 'onAccountLimited' | 'refreshUsage' | 'readSlots' | 'slotQueue' | 'serveCompany' | 'syncShared';
 
 /** A session that is mid-turn: it can be stopped, and it can be handed a message without waiting for the turn to end. */
@@ -254,7 +256,7 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
     return { kind: 'interrupted', status: 'idle', error: null, prompt: prompt ? [INTERRUPT_RESUME, prompt].join('\n\n') : null };
   if (error === 'aborted by host')
     return { kind: 'requeue', status: 'queued', error: s.error,
-      prompt: out.paused || out.restarting ? [out.paused ? PAUSE_RESUME : RESTART_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') : prompt ?? 'Your last turn was interrupted when the host stopped. Check where things stand, then carry on.' };
+      prompt: [out.paused ? PAUSE_RESUME : out.restarting ? RESTART_RESUME : HOST_STOP_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
   // A usage limit is the account's state, not the session's: the session waits in the queue until the account's reset, then carries on.
   if (out.limited)
     return { kind: 'limited', status: 'queued', error: null, prompt: [LIMIT_RESUME, ...(prompt ? [prompt] : [])].join('\n\n') };
@@ -271,8 +273,11 @@ export function afterTurn(out: Outcome, s: Pick<Session, 'prompt' | 'error' | 's
 
 const AWARENESS_TYPES = [...QUIET_TYPES, ...LAZY_TYPES, BROADCAST_TYPE];
 
+/** Claude Code can word a tool call cancelled by a host stop as a person's refusal. The host cannot tell which results that was, so
+ *  the note leaves the agent to judge, and keeps every genuine refusal standing. */
+const HOST_STOP_NOTE = 'When the host stops a turn, Claude Code can report a tool call it cancelled as "The user doesn\'t want to take this action right now" or as interrupted by the user. Such a result just before the stop may be that cancellation, not a refusal: check whether the call took effect before relying on it or running it again. A genuine refusal still stands wherever it appears in the turn, as does anything people have told you.';
 /** The prompt a session resumes on after a "Pause now" stopped it mid-turn (T-43, C-26). */
-export const PAUSE_RESUME = 'You were paused mid-turn and have now been resumed. Your last turn was stopped part-way, possibly in the middle of a tool call: check the state of anything you were changing, then carry on.';
+export const PAUSE_RESUME = `You were paused mid-turn and have now been resumed. Your last turn was stopped part-way, possibly in the middle of a tool call. ${HOST_STOP_NOTE} Check the state of anything you were changing, then carry on.`;
 /** T-221: at most this many notices not addressed to a reviving worker go in its first prompt; older ones wait unread in its inbox. */
 export const REVIVAL_TAIL = 20;
 /** Ticket notices that start an agent with no session when the open, unblocked ticket is assigned to it. */
@@ -288,7 +293,12 @@ export { LIMIT_RESUME };
 /** Does this runtime error mean the account is out of usage, rather than something wrong with the session? */
 export const isLimitError = (error: string | undefined) => !!error && /hit your .{0,40}limit|usage limit|rate[ _-]?limit|limit reached|quota reached|out of (extra )?usage|usageLimitExceeded|too many requests|\b429\b/i.test(error);
 
-export const RESTART_RESUME = 'The host restarted while you were mid-turn. Check where your ticket and conversations stand, then carry on.';
+export const HOST_STOP_RESUME = `Your last turn was interrupted when the host stopped. ${HOST_STOP_NOTE} Check where things stand, then carry on.`;
+
+export const RESTART_RESUME = `The host restarted while you were mid-turn. ${HOST_STOP_NOTE} Check where your ticket and conversations stand, then carry on.`;
+
+/** How long a host stop waits for Claude Code to end an interrupted turn before aborting its process. */
+export const CLAUDE_INTERRUPT_GRACE_MS = 5_000;
 
 /** Outages are separate from limits and tool-lifecycle errors (notably T-23's Stream closed). */
 export const isTransientError = (error: string | undefined) => !!error && !isLimitError(error)
@@ -1674,6 +1684,7 @@ export class Host {
     const withheld = new Set<string>();
     let completedNormally = false;
     let settled = false;   // a successful result arrived while messages were still unread
+    let stopping = false;  // the host is stopping this turn: nothing more is handed to the runtime
     const held = () => this.held();
     const handoffs = this.handoffs, mine = new Set<object>();
     async function* input(): AsyncGenerator<SDKUserMessage> {
@@ -1681,7 +1692,7 @@ export class Host {
         while (queue.length) {
           const next = queue.shift()!;
           if (!sent.get(next.uuid!)?.asPrompt) { yield next; continue; }
-          if (held()) {
+          if (held() || stopping) {
             withheld.add(next.uuid!); unread = Math.max(0, unread - 1);
             if (settled && unread === 0) close();   // the turn was only waiting for this message
             continue;
@@ -1696,9 +1707,23 @@ export class Host {
     }
     // settingSources stays empty (D-71): standing guidance arrives in the system prompt (buildSystemPrompt), not from home files.
     const initial = push(prompt, undefined, undefined, undefined, received);
+    // A host stop (restart, Pause now, Stop turn) first asks Claude Code to interrupt the turn. Aborting at once ends its stdin, but
+    // on Windows the SDK kills the process only seconds later; meanwhile the model keeps calling tools, and every permission check
+    // that can no longer be answered comes back as "The user doesn't want to take this action right now. STOP...", which the
+    // resumed agent reads as a person's refusal. The abort still follows if the interrupt fails or the turn does not end in time.
+    let run: ReturnType<typeof query> | undefined, stopTimer: ReturnType<typeof setTimeout> | undefined;
+    const hardStop = () => { ac.abort(); close(); };
     this.running.set(sessionId, {
-      abort: () => { ac.abort(); close(); },
-      steer: async (text, urgent, asPrompt, convs, took) => { if (closed) return false; push(text, urgent ? 'now' : 'next', asPrompt, convs, took); return true; },
+      abort: () => {
+        if (stopping) return;
+        stopping = true;
+        if (typeof run?.interrupt !== 'function') return hardStop();
+        stopTimer = setTimeout(hardStop, this.opts.claudeInterruptGraceMs ?? CLAUDE_INTERRUPT_GRACE_MS);
+        // cancelQueued (accepted by the installed SDK, not yet in its types): messages Claude Code has read but not started must not
+        // start a turn once input closes. They are unanswered, so the host requeues them.
+        (run.interrupt as (o?: { cancelQueued?: boolean }) => Promise<unknown>).call(run, { cancelQueued: true }).catch(hardStop);
+      },
+      steer: async (text, urgent, asPrompt, convs, took) => { if (closed || stopping) return false; push(text, urgent ? 'now' : 'next', asPrompt, convs, took); return true; },
     });
 
     const accountEnvironment = accountProcessEnv(this.h, account);   // T-311: Gemini key variables withheld
@@ -1719,7 +1744,7 @@ export class Host {
         s = h.session(sessionId);
       }
       this.captureRecord(s);   // T-7: import missing native entries before resuming from the record
-      const run = (this.backends.query ?? this.claudeQuery)({
+      run =(this.backends.query ?? this.claudeQuery)({
         prompt: input(),
         options: {
           cwd,
@@ -1782,7 +1807,7 @@ export class Host {
           // An urgent ('now') message interrupts the turn in progress. If it lands before the model has produced anything, Claude Code
           // reports the interrupted turn as error_during_execution "[ede_diagnostic] result_type=user ... stop_reason=null"
           // (terminal_reason aborted_streaming/aborted_tools), then runs the message as a new turn. That is a steer, not a failure (T-33).
-          const steeredOff = failed && m.subtype === 'error_during_execution' && !ac.signal.aborted
+          const steeredOff = failed && m.subtype === 'error_during_execution' && !ac.signal.aborted && !stopping
             && (m.terminal_reason === 'aborted_streaming' || m.terminal_reason === 'aborted_tools')
             && [...sent].some(([u, x]) => x.urgent && !answered.has(u) && !withheld.has(u));
           if (steeredOff) this.transcript(sessionId, `INTERRUPTED by an urgent message; the turn continues on it`);
@@ -1791,11 +1816,12 @@ export class Host {
           else settled = true;
         }
       }
-      if (ac.signal.aborted) error = 'aborted by host';   // whatever the stopped run reported last
+      if (ac.signal.aborted || stopping) error = 'aborted by host';   // whatever the stopped run reported last
     } catch (e) {
       // The CLI may emit a useful API result before throwing a generic nonzero-exit exception.
-      error = ac.signal.aborted ? 'aborted by host' : error ?? (e as Error).message;
+      error = ac.signal.aborted || stopping ? 'aborted by host' : error ?? (e as Error).message;
     } finally {
+      clearTimeout(stopTimer);
       close();
       for (const x of mine) handoffs.delete(x);   // the run is over: nothing of it is still on its way
     }

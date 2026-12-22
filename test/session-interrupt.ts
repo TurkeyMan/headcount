@@ -13,7 +13,7 @@ process.env.HARNESS_HOME = root;
 for (const k of ['HARNESS_COMPANY', 'HARNESS_SESSION', 'HARNESS_TOKEN']) delete process.env[k];
 const { DB } = await import('../src/db.ts');
 const { Harness } = await import('../src/harness.ts');
-const { Host, INTERRUPT_RESUME, afterTurn } = await import('../src/host.ts');
+const { Host, HOST_STOP_RESUME, INTERRUPT_RESUME, PAUSE_RESUME, RESTART_RESUME, afterTurn } = await import('../src/host.ts');
 const { callTool } = await import('../src/tools.ts');
 
 let checks = 0, n = 0;
@@ -25,7 +25,7 @@ async function until(cond: () => boolean, what: string) {
 }
 const others: InstanceType<typeof Harness>[] = [];
 
-function fixture(runtime: 'claude' | 'codex', backends: any = {}) {
+function fixture(runtime: 'claude' | 'codex', backends: any = {}, hostOpts: Record<string, unknown> = {}) {
   const path = join(root, `db-${++n}.db`);
   const h = new Harness(new DB(path));
   seedModelCatalog(h, runtime, runtime === 'codex' ? 'gpt-6.1-sol' : 'claude-opus-5-5');
@@ -42,7 +42,7 @@ function fixture(runtime: 'claude' | 'codex', backends: any = {}) {
   const home = join(root, `home-${n}`); mkdirSync(home);
   h.db.run("UPDATE sessions SET runtime=?, account_id=?, model=?, token='fixture-token', home_dir=? WHERE id=?",
     runtime, account.id, runtime === 'codex' ? 'gpt-6.1-sol' : 'claude-opus-5-5', home, sid);
-  const host = new Host(h, { maxConcurrent: 0, accountProbes: false, debounceMs: 0, log: () => {}, backends });
+  const host = new Host(h, { maxConcurrent: 0, accountProbes: false, debounceMs: 0, log: () => {}, backends, ...hostOpts });
   host['usageDue'] = Infinity; host['clockDue'] = Infinity;
   // The stop comes from another process (web or MCP): a separate connection to the same database.
   const web = new Harness(new DB(path)); others.push(web);
@@ -275,6 +275,121 @@ for (const tickFirst of [true, false]) {
   ok('authorization: humans, managers and the agent itself; others, and sessions not running, are refused');
 }
 
+/** A Claude turn whose query can be interrupted, as the SDK's can: the interrupt ends the turn with Claude Code's interrupted result. */
+function claudeInterruptible(seen: { started: boolean; aborted: boolean; interrupts: unknown[]; finish?: () => void }, rejects = false) {
+  return ((options: any) => {
+    const signal: AbortSignal = options.options.abortController.signal;
+    let end!: () => void;
+    const ended = new Promise<void>(r => { end = r; });
+    signal.addEventListener('abort', () => { seen.aborted = true; end(); }, { once: true });
+    const run = (async function* () {
+      const input = options.prompt[Symbol.asyncIterator]();
+      const original = (await input.next()).value;
+      yield { type: 'system', subtype: 'init', session_id: 'fixture-native' };
+      yield { ...original, isReplay: true };
+      seen.started = true;
+      await ended;
+      if (signal.aborted) throw new Error('Claude Code process aborted by user');
+      yield { type: 'result', subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_tools', user_message_uuids: [original.uuid] };
+    })();
+    return Object.assign(run, { interrupt: async (o: unknown) => { seen.interrupts.push(o); if (rejects) throw new Error('not ready'); if (seen.finish) seen.finish = end; else end(); } });
+  }) as any;
+}
+
+// ── Claude: a host restart interrupts the turn instead of closing the runtime's input under it ──
+{
+  // The interrupted result is held back until the test releases it, as Claude Code takes a moment to end the turn.
+  const seen = { started: false, aborted: false, interrupts: [] as unknown[], finish: () => {} };
+  const f = fixture('claude', { query: claudeInterruptible(seen) });
+  const turn = f.host.runTurn(f.sid);
+  await until(() => seen.started, 'the Claude turn to start');
+  const stopped = f.host.stop(0);
+  await until(() => seen.interrupts.length > 0, 'the interrupt');
+  assert.equal(await f.host['running'].get(f.sid)!.steer!('late', false, 'late', []), false, 'nothing more is handed over once stopping');
+  seen.finish();
+  await stopped; await turn;
+  assert.deepEqual(seen.interrupts, [{ cancelQueued: true }], 'interrupted once, cancelling messages read but not started');
+  assert.equal(seen.aborted, false, 'the process is not aborted while the interrupt ends the turn');
+  const s = f.h.session(f.sid);
+  assert.equal(s.status, 'queued');
+  assert.ok(s.prompt!.startsWith(RESTART_RESUME), 'resumes on the restart prompt');
+  f.h.db.raw.close();
+  ok('Claude: a restart interrupts the turn, refuses late steers and resumes on the restart prompt');
+}
+
+// ── Claude: an interrupt that is accepted but never ends the turn is cut off at the deadline ──
+{
+  const seen = { started: false, aborted: false, interrupts: [] as unknown[], finish: () => {} };
+  let inputClosed = false;
+  const query = claudeInterruptible(seen);
+  const f = fixture('claude', { query: (options: any) => {
+    // Watch the input the host gives the runtime, as the SDK reads it: after the first message, it ends only when the host closes it.
+    const it = options.prompt[Symbol.asyncIterator]();
+    let first = true;
+    const prompt = { [Symbol.asyncIterator]: () => ({ next: async () => {
+      const r = await it.next();
+      if (first) { first = false; void (async () => { while (!(await it.next()).done); inputClosed = true; })(); }
+      return r;
+    } }) };
+    return query({ ...options, prompt });
+  } }, { claudeInterruptGraceMs: 200 });
+  const turn = f.host.runTurn(f.sid);
+  await until(() => seen.started, 'the Claude turn to start');
+  const asked = Date.now();
+  f.h.db.run('UPDATE sessions SET pause_now=1 WHERE id=?', f.sid);
+  f.host.tick();
+  await until(() => seen.interrupts.length > 0, 'the interrupt');
+  await new Promise(r => setTimeout(r, 100));
+  assert.equal(seen.aborted, false, 'not aborted before the deadline');
+  assert.equal(inputClosed, false, 'input stays open before the deadline');
+  await turn;
+  assert.ok(Date.now() - asked >= 190, 'the abort waited for the deadline');
+  assert.equal(seen.aborted, true, 'aborted at the deadline');
+  assert.equal(inputClosed, true, 'input closed with the abort');
+  const s = f.h.session(f.sid);
+  assert.equal(s.status, 'queued');
+  assert.ok(s.prompt!.startsWith(PAUSE_RESUME));
+  await f.host.stop(); f.h.db.raw.close();
+  ok('Claude: an accepted interrupt that does not end the turn keeps input open until the deadline, then aborts and requeues');
+}
+
+// ── Claude: Pause now falls back to aborting when the interrupt fails ──
+{
+  const seen = { started: false, aborted: false, interrupts: [] as unknown[] };
+  const f = fixture('claude', { query: claudeInterruptible(seen, true) });
+  const turn = f.host.runTurn(f.sid);
+  await until(() => seen.started, 'the Claude turn to start');
+  f.h.db.run('UPDATE sessions SET pause_now=1 WHERE id=?', f.sid);
+  f.host.tick();
+  await turn;
+  assert.equal(seen.interrupts.length, 1);
+  assert.equal(seen.aborted, true, 'aborted when the interrupt is refused');
+  const s = f.h.session(f.sid);
+  assert.equal(s.status, 'queued');
+  assert.ok(s.prompt!.startsWith(PAUSE_RESUME));
+  await f.host.stop(); f.h.db.raw.close();
+  ok('Claude: Pause now aborts when the interrupt fails, and resumes on the pause prompt');
+}
+
+// ── Claude: a person's Stop turn also interrupts, and still lands idle as a real stop ──
+{
+  const seen = { started: false, aborted: false, interrupts: [] as unknown[] };
+  const f = fixture('claude', { query: claudeInterruptible(seen) });
+  const turn = f.host.runTurn(f.sid);
+  await until(() => seen.started, 'the Claude turn to start');
+  f.stop(); f.host.tick();
+  await turn;
+  assert.equal(seen.interrupts.length, 1);
+  assert.equal(seen.aborted, false);
+  const s = f.h.session(f.sid);
+  assert.equal(s.status, 'idle');
+  assert.equal(s.prompt, null);
+  assert.equal(s.error, null);
+  assert.doesNotMatch(INTERRUPT_RESUME, /host cancelled/, 'a requested stop is not explained away');
+  await f.host.stop(); f.h.db.raw.close();
+  ok('Claude: Stop turn interrupts and lands idle; its resume wording is unchanged');
+}
+
 // ── afterTurn: the decision itself ──
 {
   const base = { prompt: null, error: null, sdk_session_id: 'x', end_requested: 0 };
@@ -284,6 +399,15 @@ for (const tickFirst of [true, false]) {
   const held = afterTurn({ error: 'aborted by host', interrupted: true, unanswered: ['steer'] }, { ...base, prompt: 'later', error: 'earlier' });
   assert.deepEqual(held, { kind: 'interrupted', status: 'idle', error: null, prompt: `${INTERRUPT_RESUME}\n\nsteer\n\nlater` });
   ok('afterTurn: a stop asked for lands idle, holding unanswered and queued input; ordinary host aborts still requeue');
+  // Every host-stop requeue explains cancelled calls, whether or not input is waiting, and keeps genuine refusals standing.
+  for (const [out, lead] of [[{}, HOST_STOP_RESUME], [{ restarting: true }, RESTART_RESUME], [{ paused: true }, PAUSE_RESUME]] as const) {
+    assert.equal(afterTurn({ error: 'aborted by host', ...out }, base).prompt, lead);
+    assert.equal(afterTurn({ error: 'aborted by host', ...out, unanswered: ['steer'] }, { ...base, prompt: 'later' }).prompt, `${lead}\n\nsteer\n\nlater`);
+    assert.match(lead, /"The user doesn't want to take this action right now".*may be that cancellation, not a refusal/, 'a possible cancellation, not proof of one');
+    assert.doesNotMatch(lead, /the host cancelled (them|it|the call)\b|[Nn]obody refused/, 'never asserts that a refusal was the host');
+    assert.match(lead, /A genuine refusal still stands wherever it appears in the turn, as does anything people have told you/);
+  }
+  ok('afterTurn: host-stop requeues lead with the cancellation note, which leaves genuine refusals standing, with or without waiting input');
 }
 
 for (const o of others) { try { o.db.raw.close(); } catch { /* closed */ } }
