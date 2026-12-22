@@ -1,3 +1,4 @@
+import { PeerChats, visibleConversation } from './peer-chat.ts';
 import { IMPORT_PROFILE_CHANGED, nativeSessionProfile } from './native-session-profile.ts';
 import { commandResults } from './command-results.ts';
 // Domain core: org chart and seats, side-context, conversations, knowledge base, tickets/items,
@@ -45,6 +46,7 @@ export type Position = {
   id: number; slug: string; title: string; description: string; role_prompt: string; review_criteria: string;
   reports_to: number | null; kind: 'standing' | 'worker'; model: string | null; can_manage: number; account_id: number | null; worker_models: string | null; worker_model_pairs: string | null;
   deleted_at: string | null; project_id: number | null;
+  cross_company_send?: number;
   network?: number | null;   // T-8: NULL inherits (on), 0 off, 1 on
   codex_sandbox?: CodexSandbox | null;
   exhaustion_migration?: ExhaustionMigration | null;   // NULL is off
@@ -253,6 +255,7 @@ export class RoleAccountUnavailableError extends HarnessError {}
 
 export class Harness {
   db: DB;
+  readonly peerChats = new PeerChats(this);
   /** T-243: how a PR-link review packet learns each PR's head. Tests replace it; production asks gh as the operator. */
   prHeadReader: PrHeadReader = ghPrHead;
   /** Whether this instance applies the CI gate. Stored gate rows are staged policy only: normal Serve and MCP never pass
@@ -572,6 +575,7 @@ export class Harness {
     slug: string; title?: string; description?: string; role_prompt?: string; reports_to?: string;
     kind?: 'standing' | 'worker'; model?: string; can_manage?: boolean; account?: string; expertise?: string[]; worker_models?: string[];
     worker_model_pairs?: Omit<WorkerModelPair, 'account'>[];
+    cross_company_send?: boolean;
     network?: boolean | null;   // T-8: null returns the role to the default (on)
     codex_sandbox?: CodexSandbox | null;
   exhaustion_migration?: ExhaustionMigration | null;   // null returns the role to the default (off)
@@ -596,6 +600,8 @@ export class Harness {
     const storedModels = workerModels.length ? JSON.stringify(workerModels) : null;
     const storedPairs = p.worker_model_pairs === undefined ? existing?.worker_model_pairs ?? null : JSON.stringify(pairs);
     if (p.network !== undefined && p.network !== null && typeof p.network !== 'boolean') fail('network must be true, false or null');
+    if (p.cross_company_send !== undefined && typeof p.cross_company_send !== 'boolean') fail('cross_company_send must be true or false');
+    const crossCompany = p.cross_company_send === undefined ? existing?.cross_company_send ?? 0 : Number(p.cross_company_send);
     const network = p.network === undefined ? existing?.network ?? null : p.network === null ? null : p.network ? 1 : 0;
     if (p.exhaustion_migration != null && !EXHAUSTION_MIGRATIONS.includes(p.exhaustion_migration)) fail('exhaustion_migration must be off, swap, handover or null');
     if (p.codex_sandbox != null && p.codex_sandbox !== 'confined' && p.codex_sandbox !== 'full') fail('codex_sandbox must be confined, full or null');
@@ -604,14 +610,14 @@ export class Harness {
       : p.exhaustion_migration === null || p.exhaustion_migration === 'off' ? null : p.exhaustion_migration;
     if (!existing) {
       if (!p.title) fail('A new position needs a title');
-      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,codex_sandbox,exhaustion_migration,project_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, sandbox, migration, projectId, now());
+      this.db.run(`INSERT INTO positions (slug,title,description,role_prompt,reports_to,kind,model,can_manage,account_id,worker_models,worker_model_pairs,network,codex_sandbox,exhaustion_migration,cross_company_send,project_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        slugify(p.slug), p.title!, p.description ?? '', p.role_prompt ?? '', parent, p.kind ?? 'standing', p.model || null, p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, sandbox, migration, crossCompany, projectId, now());
       if (p.expertise) this.setTags('position', this.position(slugify(p.slug)).id, p.expertise);
       return this.position(slugify(p.slug));
     }
-    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=?, network=?, codex_sandbox=?, exhaustion_migration=?, project_id=? WHERE id=?',
+    this.db.run('UPDATE positions SET title=?, description=?, role_prompt=?, reports_to=?, kind=?, model=?, can_manage=?, account_id=?, worker_models=?, worker_model_pairs=?, network=?, codex_sandbox=?, exhaustion_migration=?, cross_company_send=?, project_id=? WHERE id=?',
       p.title ?? existing.title, p.description ?? existing.description, p.role_prompt ?? existing.role_prompt, parent, p.kind ?? existing.kind,
-      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, sandbox, migration, projectId, existing.id);
+      p.model === undefined ? existing.model : p.model || null, p.can_manage === undefined ? existing.can_manage : p.can_manage ? 1 : 0, accountId, storedModels, storedPairs, network, sandbox, migration, crossCompany, projectId, existing.id);
     if (p.expertise) this.setTags('position', existing.id, p.expertise);
     return this.position(existing.id);
   }
@@ -1737,14 +1743,18 @@ export class Harness {
   }
 
   inbox(staffId: number, opts: { include_read?: boolean; broadcasts_only?: boolean; collaborations_only?: boolean; limit?: number } = {}) {
-    return this.db.all<{ id: number; urgent: number; body: string; created_at: string; read: number; type: string; conversation_origin: number | null }>(
+    return this.db.all<{ id: number; urgent: number; body: string; created_at: string; read: number; type: string; conversation_origin: number | null; peer: number | null }>(
       `SELECT n.id, n.urgent, n.body, n.created_at, n.read_at IS NOT NULL AS read, e.type,
-       CASE WHEN e.type='collaboration.requested' AND e.entity_type='conversation' THEN e.entity_id END AS conversation_origin
-       FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=? ${opts.include_read ? '' : 'AND n.read_at IS NULL'}
+       CASE WHEN e.type='collaboration.requested' AND e.entity_type='conversation' THEN e.entity_id END AS conversation_origin,
+       pc.conversation_id AS peer
+       FROM notices n JOIN events e ON e.id=n.event_id
+       LEFT JOIN peer_chats pc ON e.entity_type='conversation' AND pc.conversation_id=e.entity_id
+       WHERE n.staff_id=? ${opts.include_read ? '' : 'AND n.read_at IS NULL'}
        ${opts.broadcasts_only ? 'AND e.type=?' : ''}
        ${opts.collaborations_only ? "AND e.type='collaboration.requested'" : ''} ORDER BY n.id DESC LIMIT ?`,
       staffId, ...(opts.broadcasts_only ? [BROADCAST_TYPE] : []), opts.limit ?? 50)
-      .map(({ conversation_origin, ...row }) => ({ ...row,
+      .map(({ conversation_origin, peer, ...row }) => ({ ...row,
+        ...(peer ? { cross_company: true, origin: { type: 'conversation' as const, id: peer } } : {}),
         ...(Number.isSafeInteger(conversation_origin) && conversation_origin! > 0 ? { origin: { type: 'conversation' as const, id: conversation_origin! } } : {}) }));
   }
 
@@ -1814,7 +1824,10 @@ export class Harness {
         const s = this.db.get<Session>('SELECT * FROM sessions WHERE id=?', n.entity_id);
         return !!s && this.mayReadRecord(viewer.id, s);
       }
-      // Conversations (conv_read), tickets (ticket_get), articles and the rest are open to every member of the company.
+      case 'conversation': {
+        const peer = this.peerChats.link(n.entity_id);
+        return !peer || peer.local_staff === viewerId;
+      }
       default: return true;
     }
   }
@@ -1862,7 +1875,9 @@ export class Harness {
   }
 
   recentEvents(limit = 30, type?: string) {
-    return this.db.all(`SELECT id, type, summary, created_at FROM events ${type ? 'WHERE type LIKE ?' : ''} ORDER BY id DESC LIMIT ${Math.min(Number(limit) || 30, 200)}`,
+    return this.db.all(`SELECT id, type, summary, created_at FROM events
+      WHERE (entity_type<>'conversation' OR entity_id NOT IN (SELECT conversation_id FROM peer_chats))
+      ${type ? 'AND type LIKE ?' : ''} ORDER BY id DESC LIMIT ${Math.min(Number(limit) || 30, 200)}`,
       ...(type ? [type.replace(/\*/g, '%')] : []));
   }
 
@@ -2003,8 +2018,8 @@ export class Harness {
 
   // ───────────────────────────── conversations ─────────────────────────────
 
-  conversation(id: number): Conversation {
-    return this.db.get<Conversation>('SELECT * FROM conversations WHERE id=?', id) ?? fail(`No such conversation: C-${id}`);
+  conversation(id: number, reader?: number): Conversation {
+    return this.db.get<Conversation>(`SELECT c.* FROM conversations c WHERE c.id=? AND ${visibleConversation}`, id, reader ?? null) ?? fail(`No such conversation: C-${id}`);
   }
 
   /**
@@ -2089,10 +2104,19 @@ export class Harness {
     this.db.run('INSERT INTO conv_fts (rowid,title,agenda,summary,tags) VALUES (?,?,?,?,?)', convId, c.title, c.agenda, c.summary ?? '', this.tagsOf('conversation', convId).join(' '));
   }
 
+  createChat(by: number, title: string, agenda: string, kind: string, members: number[], tags: string[] = []) {
+    const id = this.db.insert('INSERT INTO conversations (title,agenda,kind,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?)',
+      title, agenda, kind, by, now(), now());
+    for (const member of members) this.joinConv(id, member);
+    this.setTags('conversation', id, tags);
+    return id;
+  }
+
   openConversation(p: {
     by: number; title?: string; agenda?: string; kind?: 'chat' | 'escalation' | 'decision'; members: string[];
-    message?: string; tags?: string[]; about?: string[]; urgent?: boolean; images?: ImageFile[]; collaboration_id?: string;
+    message?: string; tags?: string[]; about?: string[]; urgent?: boolean; images?: ImageFile[]; collaboration_id?: string; sessionId?: number;
   }): number {
+    if (p.members.some(handle => handle.includes(':'))) return this.peerChats.open(p);
     if (p.images?.length) this.checkImages(p.images);   // refuse before anything is created
     return this.db.tx(() => {
       const others = [...new Set(p.members.map(h => this.staff(h).id))].filter(id => id !== p.by);
@@ -2122,11 +2146,7 @@ export class Harness {
       }
       // untitled chats are named after the people in them
       const title = p.title?.trim() || (others.length === 1 ? `@${this.staff(p.by).handle} ↔ @${this.staff(others[0]).handle}` : [p.by, ...others].map(id => '@' + this.staff(id).handle).join(', '));
-      const id = this.db.insert('INSERT INTO conversations (title,agenda,kind,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?)',
-        title, p.agenda ?? '', kind, p.by, now(), now());
-      for (const m of [p.by, ...others]) this.joinConv(id, m);
-      this.setTags('conversation', id, p.tags ?? []);
-      this.syncConvIndex(id);
+      const id = this.createChat(p.by, title, p.agenda ?? '', kind, [p.by, ...others], p.tags);
       for (const ref of p.about ?? []) this.addLink(`C-${id}`, ref, p.by);
       if (collaboration) this.emit({ type: 'collaboration.requested', entity: ['conversation', id], actor: p.by,
         notify: [collaboration.recipient], urgent: p.urgent, tags: p.tags,
@@ -2149,7 +2169,12 @@ export class Harness {
     });
   }
 
-  post(convId: number, authorId: number, body: string, urgent = false, images: ImageFile[] = [], excludeNoticeFor?: number): number {
+  post(convId: number, authorId: number, body: string, urgent = false, images: ImageFile[] = [], excludeNoticeFor?: number, sessionId?: number): number {
+    const link = this.peerChats.link(convId, authorId);
+    if (link) {
+      if (images.length) fail('Peer chats support text only.');
+      return this.peerChats.post(link, authorId, body, urgent, sessionId);
+    }
     // Files are not part of the transaction, so their moves are ordered around it: each image is written to a temporary name first,
     // then renamed to its final name inside the transaction, right after its row is inserted and before COMMIT (T-22 review).
     // If any rename or anything else fails, the transaction rolls back and every file of this post (temp or already renamed) is
@@ -2167,15 +2192,7 @@ export class Harness {
         summary: `@${author.handle} tried to post again in C-${convId} after answering its mention: ${excerpt(body, 200)}` });
       throw new HarnessError(`You are not in C-${convId}${answered ? ', and you have already answered the mention there' : ''}. To reach someone, open a chat with just the people you need (conv_open), or ask a member to invite you if you genuinely belong in this one.`);
     }
-    // Circuit breaker: agents answering each other wake each other every time. Past AGENT_BURST agent messages in a conversation within
-    // AGENT_BURST_MINUTES with no human message among them, agents are refused there until a human posts or the window passes.
-    if (author.kind === 'agent') {
-      const since = new Date(Date.now() - AGENT_BURST_MINUTES * 60_000).toISOString();
-      const lastHuman = this.db.get<{ id: number | null }>(`SELECT MAX(x.id) AS id FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND s.kind='human'`, convId)?.id ?? 0;
-      const burst = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM messages x JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND s.kind='agent' AND x.created_at>? AND x.id>?`, convId, since, lastHuman)!.n;
-      if (burst >= AGENT_BURST)
-        throw new HarnessError(`C-${convId} has had ${burst} agent messages in ${AGENT_BURST_MINUTES} minutes with no human in between, so agents are paused there. Put the outcome or the open question on the ticket, or ask a human (ask_decision) if you are stuck. Do not move the discussion to another chat.`);
-    }
+    this.checkChatBurst(convId, author);
     const types = this.checkImages(images);
     const dir = this.context.attachmentsDir;
     const staged: { tmp: string; final: string; placed: boolean }[] = [];
@@ -2196,6 +2213,24 @@ export class Harness {
     }
   }
 
+  checkChatBurst(convId: number, author: Staff) {
+    // Circuit breaker: agents answering each other wake each other every time. Past AGENT_BURST agent messages in a conversation within
+    // AGENT_BURST_MINUTES with no human message among them, agents are refused there until a human posts or the window passes.
+    if (author.kind === 'agent') {
+      const since = new Date(Date.now() - AGENT_BURST_MINUTES * 60_000).toISOString();
+      const lastHuman = this.db.get<{ id: number | null }>(`SELECT MAX(x.id) AS id FROM messages x LEFT JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND COALESCE(s.kind,x.remote_kind)='human'`, convId)?.id ?? 0;
+      const burst = this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM messages x LEFT JOIN staff s ON s.id=x.author_id WHERE x.conversation_id=? AND COALESCE(s.kind,x.remote_kind)='agent' AND x.created_at>? AND x.id>?`, convId, since, lastHuman)!.n;
+      if (burst >= AGENT_BURST)
+        throw new HarnessError(`C-${convId} has had ${burst} agent messages in ${AGENT_BURST_MINUTES} minutes with no human in between, so agents are paused there. Put the outcome or the open question on the ticket, or ask a human (ask_decision) if you are stuck. Do not move the discussion to another chat.`);
+    }
+  }
+
+  indexMessage(convId: number, id: number, authorId: number | null, body: string) {
+    this.db.run('INSERT INTO messages_fts (rowid, body) VALUES (?,?)', id, body);
+    this.db.run(`UPDATE conversations SET updated_at=?, status='open' WHERE id=?`, now(), convId);   // posting reopens a concluded conversation
+    if (authorId !== null) this.db.run('UPDATE conversation_members SET last_read_id=? WHERE conversation_id=? AND staff_id=?', id, convId, authorId);
+  }
+
   private postRows(convId: number, authorId: number, body: string, urgent: boolean,
     images: { mime: string; ext: string; name: string; bytes: number; place: (rel: string) => void }[], excludeNoticeFor?: number): number {
     return this.db.tx(() => {
@@ -2214,9 +2249,7 @@ export class Harness {
         body = [body.trimEnd(), ...markers].filter(Boolean).join('\n');
         this.db.run('UPDATE messages SET body=? WHERE id=?', body, id);
       }
-      this.db.run('INSERT INTO messages_fts (rowid, body) VALUES (?,?)', id, body);
-      this.db.run(`UPDATE conversations SET updated_at=?, status='open' WHERE id=?`, now(), convId);   // posting reopens a concluded conversation
-      this.db.run('UPDATE conversation_members SET last_read_id=? WHERE conversation_id=? AND staff_id=?', id, convId, authorId);
+      this.indexMessage(convId, id, authorId, body);
       const mentioned = [...new Set([...body.matchAll(/@([a-z0-9][a-z0-9_-]*)/g)].map(m => this.db.get<{ id: number }>('SELECT id FROM staff WHERE handle=? AND deleted_at IS NULL', m[1])?.id))]
         .filter((x): x is number => !!x && x !== authorId);
       const members = this.members(convId), dm = c.kind === 'chat' && members.length === 2;
@@ -2275,14 +2308,14 @@ export class Harness {
     const limit = Harness.pageCount(opts.limit, 'limit', 40, 200);
     for (const [name, v] of [['before_id', opts.before_id], ['after_id', opts.after_id]] as const)
       if (v !== undefined && (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1)) fail(`${name} must be a message ID (a positive whole number).`);
-    const c = this.conversation(convId);
+    const c = this.conversation(convId, readerId);
     // signal for branching (T-40 design): an outsider mentioned here found its context window too short
     const reader = this.staff(readerId);
     if (opts.trackRead !== false && reader.kind === 'agent' && !this.isMember(convId, readerId) && this.everMentioned(convId, reader))
       this.emit({ type: 'mention.paged', entity: ['conversation', convId], actor: readerId,
         summary: `@${reader.handle}, mentioned in C-${convId} from outside, read further back${opts.before_id ? ` (before ${opts.before_id})` : ''}` });
     let msgs = this.db.all<{ id: number; author: string; at: string; body: string }>(
-      `SELECT m.id, '@'||s.handle AS author, m.created_at AS at, m.body FROM messages m JOIN staff s ON s.id=m.author_id
+      `SELECT m.id, COALESCE(m.remote_author,'@'||s.handle) AS author, m.created_at AS at, m.body FROM messages m LEFT JOIN staff s ON s.id=m.author_id
        WHERE m.conversation_id=? AND m.id>? AND m.id<? ORDER BY m.id ${opts.after_id ? 'ASC' : 'DESC'} LIMIT ?`,
       convId, opts.after_id ?? 0, opts.before_id ?? Number.MAX_SAFE_INTEGER, limit);
     if (!opts.after_id) msgs = msgs.reverse();
@@ -2293,7 +2326,7 @@ export class Harness {
   private conversationHeader(c: { id: number; title: string; kind: string; status: string; agenda: string | null; summary: string | null }) {
     return {
       id: `C-${c.id}`, title: c.title, kind: c.kind, status: c.status, agenda: c.agenda || null, summary: c.summary,
-      tags: this.tagsOf('conversation', c.id), members: this.members(c.id).map(m => '@' + m.handle), about: this.linksOf('conversation', c.id),
+      tags: this.tagsOf('conversation', c.id), ...this.peerChats.metadata(c.id), about: this.linksOf('conversation', c.id),
       total_messages: this.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages WHERE conversation_id=?', c.id)!.n,
     };
   }
@@ -2306,7 +2339,7 @@ export class Harness {
       fail('around_id reads a window by itself; use before and after counts instead of before_id, after_id or limit.');
     if (!Number.isSafeInteger(aroundId) || aroundId < 1) fail('around_id must be a message ID (a positive whole number).');
     const before = Harness.pageCount(opts.before, 'before', AROUND_DEFAULT, AROUND_MAX), after = Harness.pageCount(opts.after, 'after', AROUND_DEFAULT, AROUND_MAX);
-    const c = this.conversation(convId);
+    const c = this.conversation(convId, readerId);
     if (!this.db.get('SELECT 1 FROM messages WHERE id=? AND conversation_id=?', aroundId, convId))
       fail(`Message ${aroundId} is not in C-${convId}. Check the conversation and message ID (conv_read returns "id"; search returns "message_id").`);
     const reader = this.staff(readerId);
@@ -2314,7 +2347,7 @@ export class Harness {
       this.emit({ type: 'mention.paged', entity: ['conversation', convId], actor: readerId,
         summary: `@${reader.handle}, mentioned in C-${convId} from outside, read around message ${aroundId}` });
     type Row = { id: number; author: string; at: string; body: string };
-    const select = `SELECT m.id, '@'||s.handle AS author, m.created_at AS at, m.body FROM messages m JOIN staff s ON s.id=m.author_id WHERE m.conversation_id=? AND `;
+    const select = `SELECT m.id, COALESCE(m.remote_author,'@'||s.handle) AS author, m.created_at AS at, m.body FROM messages m LEFT JOIN staff s ON s.id=m.author_id WHERE m.conversation_id=? AND `;
     // One extra row each side tells whether more exists, without counting the whole transcript.
     const older = this.db.all<Row>(select + 'm.id<? ORDER BY m.id DESC LIMIT ?', convId, aroundId, before + 1);
     const rest = this.db.all<Row>(select + 'm.id>=? ORDER BY m.id ASC LIMIT ?', convId, aroundId, after + 2);
@@ -2324,8 +2357,8 @@ export class Harness {
     return { ...this.conversationHeader(c), messages: msgs, window: { around_id: aroundId, before, after, more_before, more_after } };
   }
 
-  listConversations(opts: { member?: number; kind?: string; status?: string; tags?: string[]; limit?: number }) {
-    const where = ['1=1'], params: (string | number)[] = [];
+  listConversations(opts: { reader?: number; member?: number; kind?: string; status?: string; tags?: string[]; limit?: number }) {
+    const where = [visibleConversation], params: (string | number | null)[] = [opts.reader ?? opts.member ?? null];
     if (opts.member) { where.push('EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)'); params.push(opts.member); }
     if (opts.kind) { where.push('c.kind=?'); params.push(opts.kind); }
     if (opts.status) { where.push('c.status=?'); params.push(opts.status); }
@@ -2333,7 +2366,7 @@ export class Harness {
     return this.db.all<any>(
       `SELECT c.id, c.title, c.kind, c.status, c.updated_at, c.summary, (SELECT COUNT(*) FROM messages WHERE conversation_id=c.id) AS messages
        FROM conversations c WHERE ${where.join(' AND ')} ORDER BY c.updated_at DESC LIMIT ?`, ...params, opts.limit ?? 30)
-      .map(r => ({ ...r, id: `C-${r.id}`, tags: this.tagsOf('conversation', r.id), members: this.members(r.id).map(m => '@' + m.handle) }));
+      .map(r => ({ ...r, id: `C-${r.id}`, tags: this.tagsOf('conversation', r.id), ...this.peerChats.metadata(r.id) }));
   }
 
   /** Bounded UI index; current reads, not a snapshot across concurrent activity. */
@@ -2347,7 +2380,7 @@ export class Harness {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail('Page size must be 1–100');
     const q = ftsQuery(query);
     if (mode === 'discover' && !q) return { rows: [], nextCursor: null, hasMore: false, searchRequired: true };
-    const where = ['1=1'], params: (string | number)[] = [];
+    const where = [visibleConversation], params: (string | number | null)[] = [opts.member ?? null];
     if (mode === 'mine') {
       where.push('EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND staff_id=?)');
       params.push(opts.member!);
@@ -2375,7 +2408,7 @@ export class Harness {
       FROM conversations c WHERE ${where.join(' AND ')} ORDER BY c.updated_at DESC,c.id DESC LIMIT ?`, ...params, limit + 1);
     const hasMore = found.length > limit, page = found.slice(0, limit), last = page.at(-1);
     return {
-      rows: page.map(r => ({ ...r, id: `C-${r.id}`, tags: this.tagsOf('conversation', r.id), members: this.members(r.id).map(m => '@' + m.handle) })),
+      rows: page.map(r => ({ ...r, id: `C-${r.id}`, tags: this.tagsOf('conversation', r.id), ...this.peerChats.metadata(r.id) })),
       hasMore, searchRequired: false,
       nextCursor: hasMore ? Buffer.from(JSON.stringify({ scope, at: last.updated_at, id: last.id })).toString('base64url') : null,
     };
@@ -2531,7 +2564,7 @@ export class Harness {
   }
 
   /** One search over the knowledge base and conversation history, by text and/or shared tags. */
-  search(opts: { query?: string; tags?: string[]; in?: ('kb' | 'conversations')[]; limit?: number }) {
+  search(opts: { reader?: number; query?: string; tags?: string[]; in?: ('kb' | 'conversations')[]; limit?: number }) {
     const limit = opts.limit ?? 8, q = opts.query ? ftsQuery(opts.query) : '', tags = opts.tags?.length ? opts.tags : undefined;
     const scope = opts.in?.length ? opts.in : ['kb', 'conversations'];
     const out: { articles?: unknown[]; conversations?: unknown[]; messages?: unknown[] } = {};
@@ -2546,14 +2579,14 @@ export class Harness {
     if (scope.includes('conversations')) {
       const tagFilter = tags ? `AND c.id IN ${this.taggedIds('conversation', tags)}` : '';
       const convs = q
-        ? this.db.all<any>(`SELECT c.* FROM conv_fts JOIN conversations c ON c.id=conv_fts.rowid WHERE conv_fts MATCH ? ${tagFilter} ORDER BY rank LIMIT ?`, q, limit)
-        : this.db.all<any>(`SELECT c.* FROM conversations c WHERE 1=1 ${tagFilter} ORDER BY c.updated_at DESC LIMIT ?`, limit);
+        ? this.db.all<any>(`SELECT c.* FROM conv_fts JOIN conversations c ON c.id=conv_fts.rowid WHERE conv_fts MATCH ? AND ${visibleConversation} ${tagFilter} ORDER BY rank LIMIT ?`, q, opts.reader ?? null, limit)
+        : this.db.all<any>(`SELECT c.* FROM conversations c WHERE ${visibleConversation} ${tagFilter} ORDER BY c.updated_at DESC LIMIT ?`, opts.reader ?? null, limit);
       out.conversations = convs.map(c => ({ ref: `C-${c.id}`, title: c.title, kind: c.kind, status: c.status, tags: this.tagsOf('conversation', c.id),
-        members: this.members(c.id).map(m => '@' + m.handle), updated_at: day(c.updated_at), agenda: c.agenda || undefined, summary: c.summary ?? undefined }));
+        ...this.peerChats.metadata(c.id), updated_at: day(c.updated_at), agenda: c.agenda || undefined, summary: c.summary ?? undefined }));
       if (q) out.messages = this.db.all(
-        `SELECT 'C-'||c.id AS ref, c.title, m.id AS message_id, '@'||s.handle AS author, substr(m.created_at,1,10) AS at, snippet(messages_fts, 0, '«', '»', '…', 24) AS snippet
-         FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid JOIN conversations c ON c.id=m.conversation_id JOIN staff s ON s.id=m.author_id
-         WHERE messages_fts MATCH ? ${tagFilter} ORDER BY rank LIMIT ?`, q, limit);
+        `SELECT 'C-'||c.id AS ref, c.title, m.id AS message_id, COALESCE(m.remote_author,'@'||s.handle) AS author, substr(m.created_at,1,10) AS at, snippet(messages_fts, 0, '«', '»', '…', 24) AS snippet
+         FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid JOIN conversations c ON c.id=m.conversation_id LEFT JOIN staff s ON s.id=m.author_id
+         WHERE messages_fts MATCH ? AND ${visibleConversation} ${tagFilter} ORDER BY rank LIMIT ?`, q, opts.reader ?? null, limit);
     }
     return out;
   }
@@ -2589,7 +2622,7 @@ export class Harness {
     const tickets = like.length ? this.db.all<Ticket>(
       `SELECT * FROM tickets WHERE ${like.map(() => '(title LIKE ? OR brief LIKE ?)').join(' OR ')} ORDER BY updated_at DESC LIMIT 12`, ...like.flatMap(w => [`%${w}%`, `%${w}%`])) : [];
     for (const t of tickets) { add(t.assignee_id, 2, `worked T-${t.id} "${excerpt(t.title, 50)}"`); add(t.owner_id, 1, `owns T-${t.id}`); }
-    if (q) for (const c of this.db.all<{ id: number }>(`SELECT rowid AS id FROM conv_fts WHERE conv_fts MATCH ? ORDER BY rank LIMIT 6`, q))
+    if (q) for (const c of this.db.all<{ id: number }>(`SELECT rowid AS id FROM conv_fts WHERE conv_fts MATCH ? AND rowid NOT IN (SELECT conversation_id FROM peer_chats) ORDER BY rank LIMIT 6`, q))
       for (const m of this.members(c.id)) add(m.id, 1, `took part in C-${c.id}`);
     const people = [...score.entries()].map(([id, e]) => ({ s: this.staff(id), ...e })).filter(x => x.s.status !== 'retired')
       .sort((a, b) => b.n - a.n).slice(0, limit)

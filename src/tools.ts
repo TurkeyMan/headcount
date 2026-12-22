@@ -214,6 +214,7 @@ tool('position_define', 'Create or update a position (role). Requires management
   expertise: z.array(z.string()).optional().describe('Topics this role is the authority on (repos, subsystems, domains), so others can find its occupants with who_knows'),
   network: z.boolean().nullable().optional().describe('Network access for agents in this role: false removes it, true or null (the default) leaves it on. The operator setting HARNESS_CODEX_NETWORK=off still wins. Applies from each session\'s next turn, except in a company whose turns run through a coordinated provider, where it is stored but not applied.'),
   project: z.string().optional().describe('Slug of the project this role works in: its guidance is the default prompt context and the default project for tickets its agents file. "" makes the role company-wide.'),
+  cross_company_send: z.boolean().optional().describe('Allow agents working in this role to send and reply to same-Serve peer chats. Defaults to false, including on clones.'),
   codex_sandbox: z.enum(['confined', 'full']).nullable().optional().describe('Shell access for native Codex and Gemini. null inherits the Codex default. Gemini approves native tool requests only when set to full. Human managers only. Applies on the next turn.'),
   exhaustion_migration: z.enum(['off', 'swap', 'handover']).nullable().optional().describe('What happens to an agent\'s waiting work when its account runs out of quota. off or null (the default): it waits for the account. swap: the same session moves to another eligible account/model from this role, keeping its history. handover: a fresh session of the same agent starts there from a host-written brief. Agents whose own account is set, or whose account and model are pinned, always wait. Not applied in a company whose turns run through a coordinated provider.'),
 }, (c, a) => {
@@ -225,7 +226,7 @@ tool('position_define', 'Create or update a position (role). Requires management
     a.exhaustion_migration && a.exhaustion_migration !== 'off' && hasProviderEntry(c.h) ? `Exhaustion migration: ${MIGRATION_NOT_APPLIED}` : ''].filter(Boolean);
   return `Position ${p.slug} "${p.title}" saved${notes.map(n => `. ${n}`).join('')}`;
 });
-tool('position_clone', 'Create a role as a copy of another: same reporting line, kind, project, prompt, responsibilities, review criteria, management rights, account/model choices with effort, network, quota handling and expertise. Occupants and side-context are not copied. Shell access is copied only when you may set it, and extra folders only when a human clones. Requires management rights.', {
+tool('position_clone', 'Create a role as a copy of another: same reporting line, kind, project, prompt, responsibilities, review criteria, management rights, account/model choices with effort, network, quota handling and expertise. Occupants, side-context and cross-company sending permission are not copied. Shell access is copied only when you may set it, and extra folders only when a human clones. Requires management rights.', {
   source: z.string().describe('Slug of the role to copy'),
   slug: z.string().max(60).describe('Slug for the new role'),
   title: z.string().max(200).describe('Title for the new role'),
@@ -315,22 +316,34 @@ tool('context_delete', 'Remove a side-context memory that is no longer true or n
   (c, a) => { c.h.ctxDelete(c.h.staff(c.staffId), a.scope ?? 'me', a.key); return 'Deleted'; });
 
 // ── conversations ──
+function peerSendResult(h: Harness, id: number, action: string) {
+  h.peerChats.drain();
+  const state = h.peerChats.metadata(id).delivery;
+  return action + (state === 'failed' ? '. Delivery failed. Serve will retry.' : state === 'queued' ? '. Queued for delivery.' : '');
+}
+
 tool('conv_open', 'Open a recorded conversation with one or more staff (agents or humans). For several rounds of joint work, open a new purpose-named 1:1 chat: state the goal, why you need to work together and the first step; keep follow-up there. When human collaboration needs their attention, supply a stable collaboration_id for one alert; reuse it for unchanged retries. Ordinary chats omit it. A choice belongs on ask_decision; a one-off human action on ask_assistance. For an existing topic, prefer conv_post on the earlier conversation (find it with search or conv_list); open a new one for a new subject. Give group discussions a clear title, an agenda and tags.', {
-  members: handles('Handles of the other participants'), title: z.string().optional().describe('Optional; an untitled chat is named after the people in it'),
+  members: handles('Local handles, or one @company:handle on this Serve for a private text chat. Agents need role permission to open and reply. Omit images, tags, about and collaboration_id for peer chats.'), title: z.string().optional().describe('Optional; an untitled chat is named after the people in it'),
   collaboration_id: z.string().min(1).max(128).optional().describe('Explicitly request one human collaboration alert for a new purpose-named 1:1. Supply a stable retry key; identical retries return the original chat, changed intent is refused. Dedup lasts while its event exists. Requires an active agent, one active human, title and opening message.'),
   agenda: z.string().optional().describe('What this conversation is meant to settle'), message: z.string().optional().describe('Opening message'), images: imagesArg,
   tags, about: z.array(z.string()).optional().describe('References this concerns, e.g. ["T-12","kb:deploy-process"]'),
   urgent: z.boolean().optional(),
 }, (c, a) => {
-  const id = c.h.openConversation({ ...a, images: readImages(c, a.images), by: c.staffId });
+  const peer = a.members.some(handle => handle.includes(':'));
+  if (peer && a.images?.length) throw new HarnessError('Peer chats support text only.');
+  const id = c.h.openConversation({ ...a, images: readImages(c, a.images), by: c.staffId, sessionId: c.sessionId });
+  if (peer) return peerSendResult(c.h, id, `Opened C-${id}`);
   const warning = c.h.retiredMentionWarning(a.message ?? '');
   return `Opened C-${id}` + (warning ? `\n${warning}` : '');
 });
-tool('conv_post', 'Post a message to a conversation you are a member of, or answer once where you were @mentioned without being a member (you do not join). In a chat of two the other person is notified; in a group chat only the people you @mention and the author you are answering are woken (humans see everything). @handle mentions notify that person even if they are not a member. Posting to a concluded conversation reopens it.', {
+tool('conv_post', 'Post a message to a conversation you are a member of, or answer once where you were @mentioned without being a member (you do not join). In a chat of two the other person is notified; in a group chat only the people you @mention and the author you are answering are woken (humans see everything). @handle mentions notify that person even if they are not a member. Posting to a concluded conversation reopens it. Peer chats accept participant text only. Mentions and references in remote messages are literal.', {
   conversation: id('e.g. C-5'), message: z.string().describe('May be empty when images are given'), urgent: z.boolean().optional(), images: imagesArg,
 }, (c, a) => {
-  const images = readImages(c, a.images);
-  const mid = c.h.post(parseId(a.conversation), c.staffId, a.message, a.urgent, images);
+  const id = parseId(a.conversation);
+  const peer = c.h.peerChats.link(id, c.staffId);
+  if (peer && a.images?.length) throw new HarnessError('Peer chats support text only.');
+  const mid = c.h.post(id, c.staffId, a.message, a.urgent, readImages(c, a.images), undefined, c.sessionId);
+  if (peer) return peerSendResult(c.h, id, 'Posted');
   const ids = c.h.db.all<{ id: number }>('SELECT id FROM attachments WHERE message_id=? ORDER BY id', mid).map(x => `A-${x.id}`);
   const warning = c.h.retiredMentionWarning(a.message);
   return (ids.length ? `Posted with ${ids.join(', ')}` : 'Posted') + (warning ? `\n${warning}` : '');
@@ -341,7 +354,7 @@ tool('attachment_view', 'Look at an image someone posted in a conversation. Mess
   const x = c.h.attachment(parseId(a.attachment));
   return new ToolImage(`A-${x.id}: ${x.mime}, ${x.bytes < 1024 ? `${x.bytes} bytes` : `${Math.round(x.bytes / 1024)} KB`}, posted by ${x.author} in C-${x.conversation_id} at ${x.created_at}`, x.mime, readFileSync(x.file));
 });
-tool('conv_read', 'Read a conversation transcript (any conversation, including ones you were not part of). Say how much you need. "C-5:812" names one post (message 812) and returns just that post; add before/after to include that many older/newer messages around it (oldest first; the reply says whether more exists either side). Or give limit for the latest N messages of "C-5", paging back with before_id (or forward with after_id) and the same limit; limit 0 returns only the header. A message ID is "id" here, "message_id" in search, or the last number of a web link …/#/conversations/C-5/message/812.', {
+tool('conv_read', 'Read a conversation transcript (ordinary local conversations are open to all, cross-company chats only to participants). Say how much you need. "C-5:812" names one post (message 812) and returns just that post; add before/after to include that many older/newer messages around it (oldest first; the reply says whether more exists either side). Or give limit for the latest N messages of "C-5", paging back with before_id (or forward with after_id) and the same limit; limit 0 returns only the header. A message ID is "id" here, "message_id" in search, or the last number of a web link …/#/conversations/C-5/message/812.', {
   conversation: id('e.g. C-5, or C-5:812 for one post and its surroundings'),
   limit: z.number().optional().describe('How many messages, 0-200: the latest, or the next page from before_id/after_id. Agents must give this unless they name a post.'),
   before_id: z.number().optional(), after_id: z.number().optional(),
@@ -362,7 +375,7 @@ tool('conv_read', 'Read a conversation transcript (any conversation, including o
 tool('conv_list', 'List conversations, most recently active first. Defaults to the ones you are in.', {
   mine: z.boolean().optional().describe('Default true; false lists the whole organisation'), kind: z.enum(['chat', 'escalation', 'decision']).optional(),
   status: z.enum(['open', 'concluded']).optional(), tags, limit: z.number().optional(),
-}, (c, a) => c.h.listConversations({ ...a, member: a.mine === false ? undefined : c.staffId }));
+}, (c, a) => c.h.listConversations({ ...a, reader: c.staffId, member: a.mine === false ? undefined : c.staffId }));
 tool('conv_invite', 'Bring more staff (agents or humans) into a conversation.', { conversation: id('e.g. C-5'), members: handles('Handles to invite') },
   (c, a) => `Invited ${c.h.invite(parseId(a.conversation), c.staffId, a.members).join(', ') || 'nobody new'}`);
 tool('conv_edit', 'Retitle a conversation, revise its agenda, or set its tags so it can be found later.', {
@@ -381,7 +394,7 @@ tool('expertise_set', 'Declare the topics you now hold real working context on (
 }, (c, a) => { c.h.setStaff(c.h.staff(c.staffId).handle, { expertise: a.topics }); return `Expertise: ${a.topics.join(', ') || '(none)'}`; });
 tool('search', 'Search company knowledge: knowledge base articles and conversation history together, by text and/or tags (with neither, lists the most recent). Do this before starting work, before asking a colleague, and before writing a new article.', {
   query: z.string().optional(), tags, in: z.array(z.enum(['kb', 'conversations'])).optional().describe('Default both'), limit: z.number().optional(),
-}, (c, a) => c.h.search(a));
+}, (c, a) => c.h.search({ ...a, reader: c.staffId }));
 tool('kb_read', 'Read a knowledge base article.', { slug: z.string().describe('e.g. kb:deploy-process'), version: z.number().optional() }, (c, a) => c.h.kbRead(a.slug, a.version));
 tool('kb_write', 'Create or update a knowledge base article. The KB holds reusable knowledge: how something works, conventions and decisions others (or a future you) will need. It is not for work records: ticket progress, findings and evidence go on the ticket (ticket_note, items, result), review verdicts in review_submit, files in vault_store, handovers in handover_give. Keep each article short and about one thing; update the existing article rather than adding a near-duplicate. Pass slug to update; omit it to create.', {
   slug: z.string().optional(), title: z.string().optional(), body: z.string().optional().describe('Markdown. Short and factual.'), tags,

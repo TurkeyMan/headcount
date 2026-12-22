@@ -216,6 +216,31 @@ if (!isMainThread) {
     db.raw.close(); inspect(rebuildPath);
     console.log('ok - concurrent legacy archive rebuild preserves rows, backfill and nullable IDs');
 
+    // A pre-peer transcript can have attachments and FTS rows pointing to non-contiguous message IDs.
+    const messagesPath = join(root, 'legacy-messages.db');
+    db = new DB(messagesPath);
+    db.raw.exec(`PRAGMA foreign_keys=OFF;
+      ALTER TABLE positions DROP COLUMN cross_company_send;
+      INSERT INTO positions(slug,title,created_at) VALUES('helper','Helper','fixture');
+      INSERT INTO staff(id,handle,name,kind,created_at) VALUES(1,'local','Local','human','fixture');
+      INSERT INTO conversations(id,title,kind,created_by,created_at,updated_at) VALUES(4,'Local','chat',1,'fixture','fixture');
+      DROP TABLE messages;
+      CREATE TABLE messages (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+        author_id INTEGER NOT NULL REFERENCES staff(id), body TEXT NOT NULL, created_at TEXT NOT NULL);
+      INSERT INTO messages VALUES(7,4,1,'preserved','fixture');
+      INSERT INTO messages_fts(rowid,body) VALUES(7,'preserved');
+      INSERT INTO attachments(message_id,path,mime,bytes,created_by,created_at) VALUES(7,'test','image/png',12,1,'fixture');`);
+    db.raw.close();
+    await concurrent(Array(4).fill(messagesPath));
+    db = new DB(messagesPath);
+    assert.equal(db.get('SELECT cross_company_send FROM positions WHERE slug=?', 'helper')!.cross_company_send, 0);
+    assert.equal(db.get(`SELECT m.body FROM messages m JOIN attachments a ON a.message_id=m.id
+      JOIN messages_fts ON messages_fts.rowid=m.id WHERE m.author_id=1 AND m.id=7 AND messages_fts MATCH 'preserved'`)!.body, 'preserved');
+    assert.throws(() => db.run('DELETE FROM messages WHERE id=7'), /FOREIGN KEY/);
+    assert.throws(() => db.run("INSERT INTO messages(conversation_id,body,created_at) VALUES(4,'no author','fixture')"), /CHECK/);
+    db.raw.close(); inspect(messagesPath);
+    console.log('ok - concurrent message migration preserves attachments, search and local authors');
+
     // Older databases declared positions.slug UNIQUE, so a deleted role held its slug forever. Opening one rebuilds the
     // table so that only active roles reserve a slug, keeping every row, ID and reference.
     const legacySlugs = (path: string) => {

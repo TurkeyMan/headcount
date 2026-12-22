@@ -359,6 +359,7 @@ export class Host {
     }
     if (!['message.posted', 'message.mentioned', 'conversation.opened'].includes(n.type) || n.entity_type !== 'conversation') return false;
     const members = this.h.db.all<{ staff_id: number }>('SELECT staff_id FROM conversation_members WHERE conversation_id=?', n.entity_id);
+    if (this.h.peerChats.link(n.entity_id)?.local_staff === staffId) return true;
     if (n.type !== 'message.mentioned' && members.length === 2 && members.some(m => m.staff_id === staffId)) return true;
     const author = n.actor_id ? this.h.staff(n.actor_id) : undefined;
     if (!author || !this.h.canManage(author)) return false;

@@ -23,10 +23,12 @@ export function waitInputs(h: Harness) {
     requests.set(r.asker_id, [...requests.get(r.asker_id) ?? [], r]);
   const tickets = h.db.all<Ticket>(`SELECT * FROM tickets WHERE status NOT IN ('done','cancelled') ORDER BY id`);
   const openIds = new Set(tickets.map(t => t.id));
-  // each agent's latest message (index messages_author), kept only when it is in an open conversation and @mentions someone
+  // each agent's latest local message (index messages_author), kept only when it is in an open conversation and @mentions someone
   const last = new Map<number, Msg>();
   for (const m of h.db.all<Msg & { status: string }>(`SELECT m.id, m.author_id, m.conversation_id, m.body, c.title, c.status FROM messages m JOIN conversations c ON c.id=m.conversation_id
-      WHERE m.id IN (SELECT (SELECT MAX(id) FROM messages WHERE author_id=s.id) FROM staff s WHERE s.kind='agent' AND s.status<>'retired')`))
+      WHERE m.id IN (SELECT (SELECT MAX(id) FROM messages
+        WHERE author_id=s.id AND conversation_id NOT IN (SELECT conversation_id FROM peer_chats))
+        FROM staff s WHERE s.kind='agent' AND s.status<>'retired')`))
     if (m.status === 'open' && m.body.includes('@') && staff.get(m.author_id)?.kind === 'agent') last.set(m.author_id, m);
   // who has posted in those conversations, and their latest message there
   const latestIn = new Map<string, number>();
@@ -48,7 +50,7 @@ export type WaitInputs = ReturnType<typeof waitInputs>;
  *  decision / assistance: it has an open ask_decision or ask_assistance, waiting on whoever must answer.
  *  review / signoff: its ticket (assigned, or its session's) is in review, waiting on any reviewer-pool agent with a live session on it, then the owner.
  *  worker: it owns an open ticket whose assignee is mid-turn, waiting on that worker.
- *  question (weakest, C-14): its latest message @mentions someone who has not posted in that conversation since; any newer message of its own drops it.
+ *  question (weakest, C-14): its latest message @mentions someone who has not posted in that conversation since; any newer local message of its own drops it.
  *  Paused members (T-43) show as paused, not waiting. Only agents with a live session, not on a done or cancelled ticket, wait on anything but a request. */
 export function waitingOn(s: Staff, state: string, w: WaitInputs): Wait[] {
   if (s.kind !== 'agent' || !IDLE.has(state)) return [];

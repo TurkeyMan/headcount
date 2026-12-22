@@ -594,7 +594,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       status: url.searchParams.get('status') || undefined, cursor: url.searchParams.get('cursor') || undefined,
       limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 40,
     })],
-    ['GET /api/conversations', /^\/api\/conversations$/, (_m, _b, url) => h.listConversations({ member: url.searchParams.get('mine') === '1' ? meId : undefined, limit: 100 })],
+    ['GET /api/conversations', /^\/api\/conversations$/, (_m, _b, url) => h.listConversations({ reader: meId, member: url.searchParams.get('mine') === '1' ? meId : undefined, limit: 100 })],
     ['GET /api/conversation/:id', /^\/api\/conversation\/C?-?(\d+)$/, (m, _b, url) => {
       const raw = url.searchParams.get('before_id');
       if (raw !== null && (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw)))) throw new HarnessError('Invalid before_id');
@@ -609,11 +609,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
         if (!/^[1-9]\d*$/.test(around) || !Number.isSafeInteger(Number(around))) throw new HarnessError('Invalid around_id');
         if (raw !== null) throw new HarnessError('around_id cannot be combined with before_id');
         const c = webConversationAround(h, meId, Number(m[1]), Number(around), count('before'), count('after'), trackConversationRead);
-        return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
+        return { ...c, ticket_refs: chatTicketRefs(h, c.messages.filter(m => !m.author.includes(':'))) };
       }
       if (url.searchParams.has('before') || url.searchParams.has('after')) throw new HarnessError('before and after counts need around_id');
       const c = webConversation(h, meId, Number(m[1]), raw === null ? undefined : Number(raw), trackConversationRead);
-      return { ...c, ticket_refs: chatTicketRefs(h, c.messages) };
+      return { ...c, ticket_refs: chatTicketRefs(h, c.messages.filter(m => !m.author.includes(':'))) };
     }],
     ['GET /api/project/:slug/workdirs', /^\/api\/project\/([\w-]+)\/workdirs$/, m =>
       h.additionalWorkdirs(meId, 'project', m[1])],
@@ -634,7 +634,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       return key == null ? h.ctxScopeIndex(me, scope) : h.ctxGet(me, scope, key);
     }],
     ['GET /api/positions', /^\/api\/positions$/, () => h.positions().map(p => ({
-      id: p.id, slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage, network: p.network ?? null, network_applies: !hasProviderEntry(h), exhaustion_migration: p.exhaustion_migration ?? 'off',
+      id: p.id, slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind, worker_models: JSON.parse(p.worker_models ?? '[]'), model: p.model ?? '', can_manage: !!p.can_manage, cross_company_send: !!p.cross_company_send, network: p.network ?? null, network_applies: !hasProviderEntry(h), exhaustion_migration: p.exhaustion_migration ?? 'off',
       worker_model_pairs: h.workerModelPairs(p), role_model_choices: h.roleModelChoices(p),
       codex_sandbox: p.codex_sandbox ?? null, codex_sandbox_editable: canSetCodexSandbox, codex_sandbox_default: codexMode,
       workdirs: workdirs(h.positionWorkdirs(p.id), p.codex_sandbox),
