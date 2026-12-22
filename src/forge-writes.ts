@@ -13,6 +13,7 @@ import type { GithubForge, PullView, WriteRepo } from './github-forge.ts';
 import { issueWriteTarget, syncTicketIssues } from './ticket-forge-issues.ts';
 import { recordOwnIssueComment } from './forge-issues.ts';
 import { ForgeTransportError } from './forge-host.ts';
+import { ciVerdict } from './forge-ci.ts';
 
 type Op = {
   id: number; op: 'push' | 'pr_create' | 'pr_update' | 'pr_close' | 'pr_comment' | 'pr_resolve' | 'pr_merge' | 'issue_comment' | 'issue_close'; staff_id: number; session_id: number | null;
@@ -447,7 +448,7 @@ export class ForgeWriter {
     return { ...view(closed), state: closed.state, merged: closed.merged, changed };
   }
 
-  /** Mark a draft ready; under a CI gate only with green required checks on its head, and back to draft if the head moves. */
+  /** Mark a draft ready; under a CI gate only with green CI on its head, and back to draft if the head moves. */
   private async markReady(op: Pick<Op, 'account_id' | 'repo_id'>, repo: WriteRepo, pull: PullView): Promise<PullView> {
     const gate = gated(this.h, op.repo_id);
     if (gate) await this.requireGreen(op, repo, pull, 'is ready');
@@ -463,18 +464,16 @@ export class ForgeWriter {
     return ready;
   }
 
-  /** Every required check, by its latest attempt on exactly this head, passed. */
+  /** CI passed on exactly this head: every named check by its latest attempt or, with none named, GitHub's check-run rollup. */
   private async requireGreen(op: Pick<Op, 'account_id' | 'repo_id'>, repo: WriteRepo, pull: PullView, purpose: string) {
     const required = forgeCiRules(this.h, { connection: String(op.account_id), repository: op.repo_id } as PullKey);
-    if (!required.length) refuse('The CI gate is on, but this repository has no required checks. A manager sets them under Projects → Required CI.');
-    const observed = await this.api.headChecks(repo, pull.head, pull.base);
-    const missing: string[] = [];
-    for (const rule of required) {
-      const latest = observed.checks.filter(check => check.name === rule.name && check.publisher === rule.publisher)
-        .sort((a, b) => b.attempt - a.attempt)[0];
-      if (latest?.state !== 'success') missing.push(`${rule.name} (${latest?.state ?? 'not run'})`);
-    }
-    if (missing.length) refuse(`The CI gate needs every required check to pass on head ${short(pull.head)} before the PR ${purpose}: ${missing.join(', ')}.`);
+    const verdict = ciVerdict(required, await this.api.headChecks(repo, pull.head, pull.base, !required.length));
+    if (verdict.state === 'pass') return required.length ? 'every required check' : 'every GitHub check run';
+    const failing = verdict.checks.filter(check => check.state === 'failure').map(check => `${check.name} (failure)`);
+    const reasons = [...new Set([...failing, ...verdict.waiting])].join(', ');
+    refuse(required.length
+      ? `The CI gate needs every required check to pass on head ${short(pull.head)} before the PR ${purpose}: ${reasons}.`
+      : `The CI gate needs every GitHub check run to pass on head ${short(pull.head)} before the PR ${purpose}: ${reasons}.`);
   }
 
   /**
@@ -488,7 +487,7 @@ export class ForgeWriter {
     if (pull.draft) refuse('The pull request is a draft. Only a PR marked ready for review can be merged.');
     if (args.head && pull.head !== args.head) refuse(`The head is ${short(pull.head)}, not the expected ${short(args.head)}. Check the new head and merge again.`);
     const gate = gated(this.h, op.repo_id);
-    if (gate) await this.requireGreen(op, repo, pull, 'is merged');
+    const green = gate ? await this.requireGreen(op, repo, pull, 'is merged') : undefined;
     const commit = await this.api.merge(repo, number, { sha: pull.head, method: args.method });
     let branch: 'deleted' | 'kept' | undefined, branchNote: string | undefined;
     if (args.delete_branch) {
@@ -503,7 +502,7 @@ export class ForgeWriter {
     }
     try { this.onMerged?.(op.account_id, op.repo_id); } catch { /* the next fetch advances the mirror anyway */ }
     const summary = `@${this.h.staff(op.staff_id).handle} merged ${args.url} at head ${short(pull.head)} (${args.method}) through the company forge account` +
-      `${gate ? ', with every required check green on that head' : ''}. The base branch ${pull.base} is now ${short(commit)}.`;
+      `${green ? `, with ${green} green on that head` : ''}. The base branch ${pull.base} is now ${short(commit)}.`;
     const payload = { pr: args.url, head: pull.head, commit, method: args.method, base: pull.base, ci_gate: gate, ...(branch ? { branch } : {}) };
     if (op.ticket_id !== null) this.h.recordPrTransition(op.ticket_id, op.staff_id, 'pr.merged', summary, payload);
     else this.h.emit({ type: 'pr.merged', entity: ['project', op.project_id], actor: op.staff_id, project_id: op.project_id, summary, payload });

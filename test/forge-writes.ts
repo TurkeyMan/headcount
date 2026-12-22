@@ -60,6 +60,11 @@ class FakeGithub {
   labels = new Set<string>();
   comments: { kind: string; pr: number; raw: any }[] = [];
   checks = new Map<string, any[]>();
+  /** Check suites by head; by default one GitHub Actions suite holding that head's runs. */
+  suites = new Map<string, any[]>();
+  suiteReads = 0;
+  /** Runs after GitHub lists a head's check runs, before the second suite read: a workflow moving on meanwhile. */
+  afterRuns?: (head: string) => void;
   threads = new Map<string, { pr: number; resolved: boolean }>();
   writes: { method: string; path: string; body: any }[] = [];
   nextId = 500;
@@ -159,8 +164,18 @@ class FakeGithub {
     }
     m = /^\/repos\/acme\/app\/commits\/([a-f0-9]{40})\/check-runs$/.exec(p);
     if (m) {
-      const runs = (this.checks.get(m[1]) ?? []).map(run => ({ ...run, head_sha: m![1], html_url: 'https://github.com/acme/app/runs/' + run.id, app: { slug: 'github-actions' } }));
+      const runs = (this.checks.get(m[1]) ?? []).map(({ suite, ...run }) => ({ ...run, head_sha: m![1], html_url: 'https://github.com/acme/app/runs/' + run.id,
+        app: { slug: 'github-actions' }, check_suite: { id: suite ?? 70 } }));
+      this.afterRuns?.(m[1]);
       return this.json({ total_count: runs.length, check_runs: runs });
+    }
+    m = /^\/repos\/acme\/app\/commits\/([a-f0-9]{40})\/check-suites$/.exec(p);
+    if (m) {
+      this.suiteReads++;
+      const runs = this.checks.get(m[1]) ?? [];
+      const suites = this.suites.get(m[1]) ?? (runs.length ? [{ id: 70, status: runs.every(run => run.status === 'completed') ? 'completed' : 'in_progress',
+        latest_check_runs_count: new Set(runs.map(run => run.name)).size, app: { slug: 'github-actions' } }] : []);
+      return this.json({ total_count: suites.length, check_suites: suites.map(suite => ({ ...suite, head_sha: m![1] })) });
     }
     if (p === '/graphql') {
       const { query, variables } = body;
@@ -412,9 +427,43 @@ try {
   assert.equal(managerCall('forge_op_status', { operation: back.operation }).draft, true, 'a manager may return it to draft');
   ok('pr_update changes title, body and draft state for the author and refuses other agents and unlinked repositories');
 
-  // Under a CI gate, ready needs every required check passing on the exact current head.
-  setForgeCiPolicy(h, owner, { account_id: account.id, repository: 'acme/app', checks: [{ name: 'test', publisher: 'github-actions' }] });
+  // Under a CI gate with no named checks, GitHub's check-run rollup on the exact current head decides ready.
   setForgeCiPolicy(h, owner, { project: 'app', gate: true });
+  const rollupReady = async () => (await result(me, me.call('pr_update', { pr, draft: false })));
+  assert.match((await rollupReady()).error, /every GitHub check run to pass on head \w{12} before the PR is ready: any check run \(none reported\)/);
+  const build = { id: 1, name: 'build', status: 'completed', conclusion: 'success' };
+  github.checks.set(rewritten, [build, { id: 2, name: 'lint', status: 'in_progress', conclusion: null }]);
+  assert.match((await rollupReady()).error, /: lint \(running\), github-actions check suite \(running\)\.$/);
+  github.checks.set(rewritten, [build, { id: 2, name: 'lint', status: 'completed', conclusion: 'cancelled' }]);
+  assert.match((await rollupReady()).error, /: lint \(failure\)\.$/);
+  const suite = (status: string, runs: number, id = 70, slug = 'github-actions', updated_at = 't1') =>
+    ({ id, status, latest_check_runs_count: runs, app: { slug }, updated_at });
+  github.checks.set(rewritten, [build, { id: 2, name: 'lint', status: 'completed', conclusion: 'cancelled' }, { id: 3, name: 'lint', status: 'completed', conclusion: 'skipped' }]);
+  github.suites.set(rewritten, [suite('in_progress', 2)]);
+  assert.match((await rollupReady()).error, /: github-actions check suite \(running\)\.$/, 'green runs wait for their workflow to finish adding jobs');
+  github.suites.set(rewritten, [suite('completed', 3)]);
+  assert.match((await rollupReady()).error, /: check runs and suites \(inconsistent\)\.$/, 'a suite counting a run the list lacks is not green');
+  github.suites.set(rewritten, [suite('completed', 2)]);
+  github.afterRuns = head => github.suites.set(head, [suite('completed', 3, 70, 'github-actions', 't2')]);
+  assert.match((await rollupReady()).error, /: check suites \(unread or changing\)\.$/, 'a suite that moved on between reads is not green');
+  github.afterRuns = undefined;
+  github.checks.set(rewritten, [build, { id: 9, name: 'test', status: 'completed', conclusion: 'success' }, { id: 4, name: 'test', status: 'completed', conclusion: 'failure', suite: 71 }]);
+  github.suites.set(rewritten, [suite('completed', 2), suite('completed', 1, 71)]);
+  assert.match((await rollupReady()).error, /: test \(failure\)\.$/, 'a green job never hides a same-named red job in another suite');
+  assert.equal(github.pulls.get(1).draft, true);
+  github.checks.set(rewritten, [build, { id: 2, name: 'lint', status: 'completed', conclusion: 'cancelled' }, { id: 3, name: 'lint', status: 'completed', conclusion: 'skipped' }]);
+  github.suites.set(rewritten, [suite('completed', 2), suite('queued', 0, 72, 'idle-app')]);
+  const rolledUp = await rollupReady();
+  assert.equal(rolledUp.draft, false, rolledUp.error);
+  assert.equal(github.pulls.get(1).draft, false, 'a rerun that skips replaces the cancelled attempt, and a suite with no runs is ignored');
+  assert.equal((await result(me, me.call('pr_update', { pr, draft: true }))).draft, true);
+  github.checks.delete(rewritten);
+  github.suites.delete(rewritten);
+  ok('under the CI gate with no named checks, ready needs a completed, green check-run rollup on the current head');
+
+  // Named checks replace the rollup: ready needs every required check passing on the exact current head.
+  setForgeCiPolicy(h, owner, { account_id: account.id, repository: 'acme/app', checks: [{ name: 'test', publisher: 'github-actions' }] });
+  const suiteReads = github.suiteReads;
   assert.match((await result(me, me.call('pr_update', { pr, draft: false }))).error, /test \(not run\)/);
   github.checks.set(rewritten, [{ id: 1, name: 'test', status: 'completed', conclusion: 'failure' }]);
   assert.match((await result(me, me.call('pr_update', { pr, draft: false }))).error, /test \(failure\)/);
@@ -428,6 +477,7 @@ try {
   const gatedReady = await result(me, me.call('pr_update', { pr, draft: false }));
   assert.equal(gatedReady.draft, false, gatedReady.error);
   assert.equal(github.pulls.get(1).draft, false);
+  assert.equal(github.suiteReads, suiteReads, 'named checks never read check suites');
   ok('under the CI gate, ready needs green required checks on the current head and is undone if the head moves');
 
   // Under the gate a PR is never created ready: it starts as a draft and stays one until its checks pass.
@@ -833,6 +883,14 @@ try {
   setForgeCiPolicy(h, owner, { project: 'app', gate: true });
   github.checks.set(rewritten, [{ id: 3, name: 'test', status: 'completed', conclusion: 'failure' }]);
   assert.match((await merged(managerCall('pr_merge', { pr }))).error, /every required check to pass on head \w{12} before the PR is merged: test \(failure\)/);
+  setForgeCiPolicy(h, owner, { account_id: account.id, repository: 'acme/app', checks: [] });
+  assert.match((await merged(managerCall('pr_merge', { pr }))).error, /every GitHub check run to pass on head \w{12} before the PR is merged: test \(failure\)/);
+  github.checks.set(rewritten, [{ id: 3, name: 'test', status: 'completed', conclusion: 'failure' }, { id: 5, name: 'test', status: 'queued', conclusion: null }]);
+  assert.match((await merged(managerCall('pr_merge', { pr }))).error, /: test \(queued\), github-actions check suite \(running\)\.$/);
+  github.checks.set(rewritten, [{ id: 5, name: 'test', status: 'completed', conclusion: 'success' }, { id: 6, name: 'other', status: 'completed', conclusion: 'stale' }]);
+  assert.match((await merged(managerCall('pr_merge', { pr }))).error, /: other \(other\)\.$/, 'a stale run never passes the rollup');
+  assert.equal(github.pulls.get(1).state, 'open');
+  setForgeCiPolicy(h, owner, { account_id: account.id, repository: 'acme/app', checks: [{ name: 'test', publisher: 'github-actions' }] });
   github.checks.set(rewritten, [{ id: 4, name: 'test', status: 'completed', conclusion: 'success' }]);
   github.beforeMerge = row => { row.head = SHA('d'); };
   assert.match((await merged(managerCall('pr_merge', { pr }))).error, /head is no longer/);
@@ -848,7 +906,7 @@ try {
   assert.match((await merged(demoted)).error, /Only a manager/, 'authority is checked again when Serve runs the merge');
   h.db.run("UPDATE positions SET can_manage=1 WHERE slug='manager'");
   assert.equal(github.pulls.get(1).state, 'open');
-  ok('pr_merge refuses non-managers, drafts, red or missing CI on the head, a moved head, read-only accounts and revoked authority');
+  ok('pr_merge refuses non-managers, drafts, red, pending or missing CI on the head by named checks or the rollup, a moved head, read-only accounts and revoked authority');
 
   // A green, ready PR merges at exactly its head; the mirror advances at once and the ticket records who merged what.
   github.mergeCommit = (row, method) => {

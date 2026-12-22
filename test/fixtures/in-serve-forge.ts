@@ -151,9 +151,13 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
     if (/^\/repos\/example\/repository\/(issues|pulls)\/9\/(comments|reviews)$/.test(path)) return json([]);
     if (path === '/repos/example/repository/compare/main...' + HEAD) return json({ behind_by: 9, ahead_by: 1, files: [] });
     if (path === '/repos/example/repository/commits/' + HEAD + '/check-runs') return json({ total_count: 1, check_runs: [{
-      id: 50, head_sha: HEAD, name: 'Build', app: { slug: 'github-actions' }, status: conclusion === null ? 'in_progress' : 'completed', conclusion,
+      id: 50, head_sha: HEAD, name: 'Build', app: { slug: 'github-actions' }, check_suite: { id: 60 }, status: conclusion === null ? 'in_progress' : 'completed', conclusion,
       html_url: 'https://github.com/example/repository/actions/runs/50',
     }] });
+    if (path === '/repos/example/repository/commits/' + HEAD + '/check-suites') return json({ total_count: 2, check_suites: [
+      { id: 60, head_sha: HEAD, app: { slug: 'github-actions' }, status: conclusion === null ? 'in_progress' : 'completed', latest_check_runs_count: 1 },
+      { id: 61, head_sha: HEAD, app: { slug: 'idle-app' }, status: 'queued', latest_check_runs_count: 0 },
+    ] });
     throw new Error('Unexpected GitHub fixture call ' + method + ' ' + path);
   };
   const tokenPath = join(root, 'github-credentials');

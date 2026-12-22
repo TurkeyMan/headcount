@@ -631,7 +631,7 @@ tool('forge_project_repository_set', 'Managers: bind an approved repository and 
   base: z.string().nullable(),
   access: z.enum(['read_write', 'read_only']).optional(),
 }, (c, a) => setProjectForgeRepository(c.h, c.staffId, a));
-tool('forge_ci_policy_set', 'Managers: set the required CI checks for one approved repository (repository + checks; [] clears), and/or turn the CI sign-off gate on or off for one project (project + gate). Turning a gate off signs off any ticket that was only waiting on CI.', {
+tool('forge_ci_policy_set', 'Managers: set the required CI checks for one approved repository (repository + checks; [] clears, and the gate then requires every GitHub check run on the head to pass), and/or turn the CI sign-off gate on or off for one project (project + gate). Turning a gate off signs off any ticket that was only waiting on CI.', {
   account_id: forgeAccountId.optional(),
   repository: z.string().optional().describe('owner/repo on the selected account'),
   checks: z.array(z.object({ name: z.string().describe('Check name'), publisher: z.string().describe('Trusted publisher, e.g. the GitHub App slug') })).max(50).optional(),

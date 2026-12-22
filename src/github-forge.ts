@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { clearForgeConnection, GITHUB_API, GITHUB_PAT, setVerifiedGithubToken, type RepositoryInput } from './forge-config.ts';
 import { ForgeTransportError } from './forge-host.ts';
 import type { ForgeBrowser, ForgeConnectStatus, ForgeService } from './forge-service.ts';
-import type { CheckObservation } from './forge-ci.ts';
+import type { CheckObservation, CheckSuite } from './forge-ci.ts';
 import type { PullResponse } from './forge-merge.ts';
 import { BODY_LIMIT, FEEDBACK_KINDS, type FeedbackCursors, type FeedbackItem, type FeedbackKind, type FeedbackRead, type ReviewThread, type ThreadResume } from './forge-feedback.ts';
 import { TITLE_LIMIT, type IssueComment, type IssueCursors, type IssueItem, type IssueListCursor, type IssuesRead } from './forge-issues.ts';
@@ -664,9 +664,9 @@ export class GithubForge implements ForgeService {
     return thread.isResolved as boolean;
   }
 
-  /** Check runs on a head, for the CI gate on a ready flip. */
-  async headChecks(repo: WriteRepo, head: string, base: string) {
-    return this.checks(repo, head, base);
+  /** Check runs on a head, for the CI gate on a ready flip or merge; with `rollup`, also its unfinished check suites. */
+  async headChecks(repo: WriteRepo, head: string, base: string, rollup = false) {
+    return this.checks(repo, head, base, rollup);
   }
 
   /** GitHub gives issues and pull requests one number space. Check the resource before changing it. */
@@ -985,11 +985,27 @@ export class GithubForge implements ForgeService {
   }
 
   async readChecks(p: Parameters<ForgeService['readChecks']>[0]): Promise<Omit<CheckObservation, 'key'>> {
-    return this.checks(await this.repository(p), p.head, p.base);
+    return this.checks(await this.repository(p), p.head, p.base, p.rollup);
   }
 
-  private async checks(repo: { path: string; token: string; signal: AbortSignal }, sha: string, ref: string): Promise<Omit<CheckObservation, 'key'>> {
+  /**
+   * The latest check runs on a head. With `rollup`, also its check suites, read before and after the runs. A suite that
+   * changed between the two reads may have added or finished runs the run list missed, so the suites are then unknown.
+   */
+  private async checks(repo: { path: string; token: string; signal: AbortSignal }, sha: string, ref: string, rollup = false): Promise<Omit<CheckObservation, 'key'>> {
     const head = checked(sha, SHA), base = checked(ref, REF);
+    const suites = async () => {
+      const body = await this.body(repo.path + '/commits/' + head + '/check-suites?per_page=100', repo.token, { signal: repo.signal });
+      if (!Array.isArray(body.check_suites) || body.total_count > 100 || body.check_suites.length !== body.total_count)
+        throw new Error('Invalid GitHub check suite inventory');
+      return body.check_suites.map((suite: any) => {
+        if (suite.head_sha !== head || !Number.isSafeInteger(suite.latest_check_runs_count) || suite.latest_check_runs_count < 0)
+          throw new Error('Invalid GitHub check suite');
+        return { id: Number(checked(idOf(suite.id), ID)), app: checked(suite.app?.slug, /^[\w-]{1,100}$/), completed: suite.status === 'completed',
+          runs: suite.latest_check_runs_count, version: JSON.stringify([suite.status, suite.conclusion ?? null, suite.updated_at ?? null]) };
+      }) as (CheckSuite & { version: string })[];
+    };
+    const before = rollup ? await suites() : undefined;
     const body = await this.body(repo.path + '/commits/' + head + '/check-runs?filter=latest&per_page=100', repo.token, { signal: repo.signal });
     if (!Array.isArray(body.check_runs) || body.total_count > 100 || body.check_runs.length !== body.total_count)
       throw new Error('Invalid GitHub check inventory');
@@ -997,12 +1013,17 @@ export class GithubForge implements ForgeService {
       if (run.head_sha !== head) throw new Error('GitHub returned a check for a different commit');
       const link = new URL(run.html_url);
       if (link.origin !== WEB || link.username || link.password) throw new Error('Invalid GitHub check link');
+      const suite = run.check_suite?.id === undefined ? undefined : Number(checked(idOf(run.check_suite.id), ID));
       return { name: checked(run.name, /^[^\x00-\x1f]{1,200}$/), publisher: checked(run.app?.slug, /^[\w-]{1,100}$/),
-        attempt: Number(checked(idOf(run.id), ID)), url: link.href, state: run.status === 'completed'
-          ? run.conclusion === 'success' ? 'success' : ['failure', 'timed_out', 'cancelled', 'action_required'].includes(run.conclusion) ? 'failure' : 'other'
+        ...(suite === undefined ? {} : { suite }), attempt: Number(checked(idOf(run.id), ID)), url: link.href, state: run.status === 'completed'
+          ? run.conclusion === 'success' ? 'success' : ['neutral', 'skipped'].includes(run.conclusion) ? 'neutral'
+            : ['failure', 'timed_out', 'cancelled', 'action_required'].includes(run.conclusion) ? 'failure' : 'other'
           : run.status === 'in_progress' ? 'running' : 'queued' };
     });
-    return { testedSha: head, base, checks };
+    if (!before) return { testedSha: head, base, checks };
+    const after = await suites();
+    if (JSON.stringify(before) !== JSON.stringify(after)) return { testedSha: head, base, checks };
+    return { testedSha: head, base, checks, suites: after.map(({ version: _, ...suite }) => suite) };
   }
 }
 
