@@ -311,6 +311,49 @@ try {
     assert.equal(all.length, 120, 'each saved action stays shown once');
   });
 
+  await test('the saved record keeps what came before each compaction, once each, while the model resumes from the replacement', async () => {
+    const turns: Turn[] = [], host = new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex(turns) } });
+    const sid = queueTurn(worker().id);
+    const done = host.runTurn(sid);
+    await waitFor(turns, 1);
+    const t = turns[0];
+    const msg = (role: string, text: string) => ({ type: 'message', role, content: [{ type: role === 'assistant' ? 'output_text' : 'input_text', text }] });
+    const compacted = (replacement_history: object[]) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'compacted', payload: { message: '', replacement_history } }) + '\n';
+    const rules = msg('developer', 'rules'), ask = msg('user', 'first ask'), again = msg('user', 'go on'), next = msg('user', 'second ask');
+    const summary1 = msg('user', 'summary one'), summary2 = msg('user', 'summary two');
+    appendFileSync(t.rollout, item(rules) + item(ask) + item(again) + item(again)
+      + exec('x1', 'await tools.conv_post(...)') + mcp('pre-m1', 'conv_post', { conversation: 'C-1', message: 'early' }, 'Posted') + execDone('x1', 'Script completed')
+      + say('answer one')
+      + compacted([rules, ask, again, summary1])
+      + item(next) + exec('x2', 'await tools.rest_note(...)') + mcp('pre-m2', 'rest_note', { category: 'done' }, 'Noted') + execDone('x2', 'Script completed')
+      + mcp('pre-m1', 'conv_post', { conversation: 'C-1', message: 'early' }, 'Posted')
+      + say('answer two')
+      + compacted([rules, ask, again, summary1, next, summary2])
+      + say('answer three'));
+    t.end();
+    await done;
+    const saved = (await record(sid)).entries.map(e => [e.kind, e.name, e.text]);
+    assert.deepEqual(saved.slice(saved.findIndex(e => e[2] === 'first ask')), [
+      ['text', null, 'first ask'], ['text', null, 'go on'], ['text', null, 'go on'],
+      ['call', 'exec', 'await tools.conv_post(...)'],
+      ['call', 'harness.conv_post', '{"conversation":"C-1","message":"early"}'], ['result', 'harness.conv_post', 'Posted'],
+      ['result', 'exec', 'Script completed'],
+      ['text', null, 'answer one'], ['text', null, 'summary one'],
+      ['text', null, 'second ask'],
+      ['call', 'exec', 'await tools.rest_note(...)'], ['call', 'harness.rest_note', '{"category":"done"}'], ['result', 'harness.rest_note', 'Noted'],
+      ['result', 'exec', 'Script completed'],
+      ['text', null, 'answer two'], ['text', null, 'summary two'], ['text', null, 'answer three'],
+    ], 'earlier turns and their nested actions stay; replacement copies are not shown again');
+    assert.match(callTool({ h, staffId: h.staff('lead').id }, 'record_read', { session: `S-${sid}`, find: 'early' }), /call harness\.conv_post \{"conversation":"C-1","message":"early"\}/);
+
+    // The model's history is still the last replacement and what followed it, with no nested actions.
+    const model = records.codexItems(sid, t.thread) as any[];
+    assert.deepEqual(model.map(i => i.type === 'message' ? `${i.role}:${i.content[0].text}` : i.type),
+      ['developer:rules', 'user:first ask', 'user:go on', 'user:summary one', 'user:second ask', 'user:summary two', 'assistant:answer three']);
+    assert.deepEqual(records.history(sid, t.thread, { ancestors: true }).map(e => e.kind === 'text' ? e.text : e.kind),
+      ['first ask', 'go on', 'summary one', 'second ask', 'summary two', 'answer three'], 'a switch or restore translates the same history');
+  });
+
   await test('a second turn on a resumed thread shows only its own lines', async () => {
     const turns: Turn[] = [], host = new Host(h, { accountProbes: false, log: () => {}, backends: { codex: fakeCodex(turns) } });
     const w = worker(), sid = queueTurn(w.id);
