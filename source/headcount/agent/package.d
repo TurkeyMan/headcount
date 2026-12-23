@@ -222,6 +222,12 @@ abstract class AgentBackend
         return false;
     }
 
+    /// Whether its client keeps memories of its own for each project (`projectnotes`).
+    bool keepsProjectNotes() const
+    {
+        return false;
+    }
+
     /**
      * The sessions this backend's client holds for an account, newest first; with `only`, that one if it is
      * there. `env` is what the client is run with. Throws when they cannot be listed. Where the client must be

@@ -35,6 +35,29 @@ private Route writing(R)(R pattern, Json delegate(ref Call) run) => Route("POST"
 
 private Route filing(R)(R pattern, FileReply delegate(ref Call) file) => Route("GET", cast(Regex!char) pattern, null, 0, file);
 
+// A piece of text a request must give, of at most `max` characters.
+private string textIn(const Json body, string name, size_t max, string otherwise)
+{
+    import std.string : strip;
+
+    if (body.type != Json.Type.object || body[name].type != Json.Type.string) fail(otherwise);
+    const value = body[name].get!string.strip;
+    if (!value.length || value.length > max) fail(otherwise);
+    return value;
+}
+
+private string[] noteKeys(const Json keys, string otherwise)
+{
+    if (keys.type != Json.Type.array || keys.length > 500) fail(otherwise);
+    string[] list;
+    foreach (k; keys)
+    {
+        if (k.type != Json.Type.string || k.get!string.jsLength > 80) fail(otherwise);
+        list ~= k.get!string;
+    }
+    return list;
+}
+
 private void managersOnly(ref Call call, string what)
 {
     if (!call.company.org.canManage(call.company.org.staff(call.staff))) fail("Only a manager can " ~ what);
@@ -761,8 +784,34 @@ Route[] companyRoutes()
             const launch = field("launch", 8);
             if (launch != "original" && launch != "home") fail(INCOMPLETE);
             wanted.launch = cast(Launch) launch;
-            if (b["memories"].type != Json.Type.undefined) fail("Claude memories cannot be imported with a session yet.");
+            if (b["memories"].type != Json.Type.undefined)
+            {
+                import headcount.company.imports : NotesWanted;
+
+                const m = b["memories"];
+                if (m.type != Json.Type.object || m["scope"].type != Json.Type.string || !m["scope"].get!string.length || m["scope"].get!string.length > 120) fail(INCOMPLETE);
+                wanted.memories = NotesWanted(m["scope"].get!string, noteKeys(m["keys"], INCOMPLETE));
+            }
             return toWire(call.company.imports.take(call.staff, wanted));
+        }),
+        // The memories Claude Code keeps for a project: of a session about to be taken in, or by themselves from a project's settings.
+        writing(ctRegex!`^/api/session-import/memories$`, (ref Call call) {
+            enum WANTED = "Choose a Claude session first.";
+            const b = call.body;
+            return toWire(call.company.imports.sessionNotes(call.staff, textIn(b, "account", 80, WANTED), textIn(b, "cwd", 1024, WANTED), textIn(b, "position", 80, WANTED),
+                b["scope"].type == Json.Type.undefined ? null : textIn(b, "scope", 120, WANTED)));
+        }),
+        writing(ctRegex!`^/api/claude-memories/(folders|preview|import)$`, (ref Call call) {
+            enum WANTED = "Choose a Claude account and project folder.", ACCOUNT = "Choose a Claude account.";
+            const b = call.body;
+            auto imports = call.company.imports;
+            if (call.captures[0] == "folders") return Json(["folders": toWire(imports.noteFolders(call.staff, textIn(b, "account", 80, ACCOUNT), textIn(b, "project", 80, ACCOUNT)))]);
+            const account = textIn(b, "account", 80, WANTED), folder = textIn(b, "folder", 255, WANTED), into = textIn(b, "scope", 120, WANTED);
+            if (call.captures[0] == "preview") return toWire(imports.previewNotes(call.staff, account, folder, into));
+            if (b["keys"].type == Json.Type.undefined) fail("Preview the memories before importing them.");
+            auto done = toWire(imports.takeNotes(call.staff, account, folder, into, noteKeys(b["keys"], WANTED)));
+            done["folder"] = folder;
+            return done;
         }),
         reading(ctRegex!`^/api/forge/accounts$`, (ref Call call) {
             managersOnly(call, "administer forge accounts");

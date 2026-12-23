@@ -107,6 +107,11 @@ final class Claude : AgentBackend
         return w;
     }
 
+    override bool keepsProjectNotes() const
+    {
+        return true;
+    }
+
     override bool listsExternals() const
     {
         return true;
