@@ -874,6 +874,9 @@ try {
   assert.equal(event.actor_id, robot);
   assert.match(event.summary, /@robot merged .*pull\/1 at head \w{12} \(squash\).*every required check green/);
   assert.equal(JSON.parse(event.payload).commit, tip);
+  const mergeNotices = h.db.all<{ staff_id: number }>(`SELECT n.staff_id FROM notices n JOIN events e ON e.id=n.event_id
+    WHERE e.type='pr.merged' AND e.entity_id=?`, ticket).map(row => row.staff_id);
+  assert.deepEqual(mergeNotices.sort(), [owner, h.staff('coder').id].sort(), 'the ticket owner and assignee are told of the merge');
   assert.match((await merged(managerCall('pr_merge', { pr }))).error, /already merged/);
   ok('a manager merges a green ready PR at its pinned head, deletes its branch, advances the mirror and records the merge');
 

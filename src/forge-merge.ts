@@ -1,5 +1,6 @@
 import type { Harness } from './harness.ts';
 import type { PinnedHead } from './reviews.ts';
+import { recordPrMerge } from './forge-pr-merged.ts';
 
 export interface ForgeLandingSnapshot {
   company: string;
@@ -195,6 +196,10 @@ export class ForgeMergePoller {
         const merge = normalizeMerge(target, response.body, now);
         this.observations.set(key, { dueAt: next, merge, etag: response.etag });
         if (merge && previous?.merge?.mergeCommit !== merge.mergeCommit) {
+          // Announced before any completion below, while the signed-off ticket still links it.
+          recordPrMerge(this.h, { repoId: target.key.repository, number: Number(target.key.change), url: target.pr, head: merge.head,
+            commit: merge.mergeCommit, base: merge.base, mergedAt: merge.mergedAt },
+          { confirmed: true, tickets: candidates.filter(candidate => candidate.targets.some(other => this.key(other) === key)).map(candidate => candidate.snapshot.ticket) });
           try { this.onMerge?.(merge); } catch { /* observers never hold up completion */ }
         }
       } else if (response.status === 304 && previous?.etag) {
