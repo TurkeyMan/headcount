@@ -43,6 +43,7 @@ import headcount.company.forgeartifacts : ForgeArtifacts;
 import headcount.company.forgewatch : ForgeWatch;
 import headcount.company.issuewatch : IssueWatch;
 import headcount.company.pullmerges : PullMerges;
+import headcount.company.pullstates : PullStates;
 import headcount.company.ticketissues : TicketIssues;
 import headcount.company.pullactions : PullActions;
 import headcount.company.forgewrites : ForgeWrites;
@@ -91,6 +92,7 @@ final class Company
     ForgeWatch forgeWatch; /// what the host watches for there: merges that complete tickets, checks that sign-offs wait for
     ForgeArtifacts forgeArtifacts; /// what agents ask to read and fetch of a linked repository's builds, for the host to do
     PullMerges pullMerges; /// the pull requests seen merged, each told once
+    PullStates pullStates; /// how those of live tickets stand, to show beside their people
     PullActions pullActions; /// what reviews ask of pull requests, for the host to do
     TicketIssues ticketIssues; /// the issue on a forge that each ticket answers
     IssueWatch issueWatch; /// the issues of its repositories, watched for what is new
@@ -163,6 +165,7 @@ final class Company
         forgeWrites = new ForgeWrites(this);
         forgeWatch = new ForgeWatch(this);
         pullMerges = new PullMerges(this);
+        pullStates = new PullStates(this);
         ticketIssues = new TicketIssues(this);
         issueWatch = new IssueWatch(this);
         forgeArtifacts = new ForgeArtifacts(this);

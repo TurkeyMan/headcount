@@ -128,6 +128,12 @@ abstract class AgentBackend
         return NetworkAccess(role, role.get(true), Enforcement.none, role.get(true) ? "Network on" : "Network off (role), not enforced");
     }
 
+    /// What an agent is told of what its shell may do, as a section of its guidance; empty when there is nothing to tell.
+    string shellNotice(Shell shell) const
+    {
+        return null;
+    }
+
     // ── quota ──
 
     /**

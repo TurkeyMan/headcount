@@ -188,51 +188,13 @@ final class Turns
     /// Whether a session's turn is in progress here.
     bool running(SessionId id) const => (id in live) !is null;
 
-    private Nullable!Position roleOf(const Session s, const Staff me)
-    {
-        if (!s.position_id.isNull) return Nullable!Position(company.org.position(s.position_id.get));
-        auto seats = company.org.seatsOf(me.id);
-        return seats.length ? Nullable!Position(seats[0]) : Nullable!Position.init;
-    }
-
-    /**
-     * A session's standing guidance, given to its backend as system text: what its startup documents say, who
-     * the agent is, and what the host lets it do. Rendered for every turn, so it is current when a session
-     * is resumed.
-     */
-    private string guidance(const Session s, const Staff me, const Workspace w)
-    {
-
-        import headcount.company.reviews : REVIEW_POOL;
-
-        string[] parts;
-        auto role = roleOf(s, me);
-        auto documents = company.startup.documents(s, me, role);
-        if (!documents.isNull && documents.get.homeText.strip.length) parts ~= documents.get.homeText.strip;
-        if (me.persona.get("").length) parts ~= "## You, specifically\n" ~ me.persona.get;
-        const reviewer = company.org.seatsOf(me.id).any!(p => p.slug == REVIEW_POOL) || db.get("SELECT 1 FROM items WHERE reviewer_id=? LIMIT 1", me.id).found;
-        if (!s.ticket_id.isNull && !reviewer && !role.isNull && role.get.kind == PositionKind.worker)
-            parts ~= "You may commit and push your ticket branch and open or update its pull request (fixes, rebases) without asking: use `git push` and `gh pr create --draft`. "
-                ~ "Open it as a draft as soon as the branch is pushed; the host marks it ready when its review passes. Record the PR URL in the ticket result. Never push master.";
-        const everyone = company.workdirs.shared_;
-        if (everyone.length)
-            parts ~= "## Shared work directories\nThe operator grants all roles in this host these additional write directories: " ~ serializeToJsonString(everyone)
-                ~ ". Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.";
-        if (w.roleWorkdirs.length)
-            parts ~= "## Role work directories\nThe operator assigned these additional directories to your session's role: " ~ serializeToJsonString(w.roleWorkdirs)
-                ~ ". Runtime and tool permissions still apply.";
-        if (w.additionalWorkdirs.length)
-            parts ~= "## Project, worker and session work directories\n" ~ serializeToJsonString(w.additionalWorkdirs) ~ ". Runtime and tool permissions still apply.";
-        return parts.join("\n\n");
-    }
-
     /// The network a session gets on its next turn: what its role asks for, as far as its backend and the operator allow.
     NetworkAccess network(const Session s, const Staff me)
     {
         import std.process : environment;
         import headcount.company.roles : hostCodexSandbox;
 
-        auto role = roleOf(s, me);
+        auto role = company.startup.roleOf(s, me);
         const known = agentBackend(s.runtime.get("claude"));
         const backend = known is null ? agentBackend("claude") : known;
         const setting = role.isNull || role.get.network.isNull ? Nullable!bool.init : Nullable!bool(role.get.network.get != 0);
@@ -420,7 +382,7 @@ final class Turns
             // A session taken in from outside carries on where it was run, while that folder is its worker's.
             spec.cwd = company.workdirs.launchDir(s, c.home);
             spec.additionalDirs = w.additionalDirectories.dup;
-            spec.guidance = guidance(s, me, w);
+            spec.guidance = company.startup.guidance(s, me, w);
             auto backend = agentBackend(s.runtime.get("claude"));
             const state = switchState(s);
             // With no model of its own a session takes the host's, unless it was moved to its account's own default.
@@ -460,7 +422,7 @@ final class Turns
                 import std.file : thisExePath;
                 import headcount.company.roles : hostCodexSandbox;
 
-                auto role = roleOf(s, me);
+                auto role = company.startup.roleOf(s, me);
                 spec.confined = !Shell(role.isNull ? Nullable!CodexSandbox.init : role.get.codex_sandbox, hostCodexSandbox()).fullAccess;
                 // A client that starts its own tool server is given this program, and what names the session to it.
                 auto context = db.context;
@@ -1093,7 +1055,7 @@ unittest
     serve();
     auto s = row(first);
     assert(turns.busy == 0 && over == [first] && s.status == SessionStatus.idle && s.sdk_session_id.get == "native-1" && s.model.get == "opus" && s.turns == 1 && s.cost_usd == 0.25);
-    assert(last.spec.prompt.startsWith("Count the rows.") && last.spec.home == s.home_dir.get && last.spec.guidance.canFind("## You, specifically\nCareful.") && !last.spec.resume.length
+    assert(last.spec.prompt.startsWith("Count the rows.") && last.spec.home == s.home_dir.get && last.spec.guidance.canFind("## You, specifically\nCareful.") && !last.spec.guidance.canFind("## Shell access") && !last.spec.resume.length
         && "GIT_CEILING_DIRECTORIES" in last.spec.env && !last.spec.env.byKey.any!(k => k.startsWith("HARNESS_")));
     assert(whoami.canFind("ada") && denied.canFind("is outside your workspace") && !allowed.length);
     assert(notes.canFind("THINKS Counting.") && notes.any!(n => n.startsWith("PROMPT Count the rows.")) && notes.any!(n => n.startsWith("TOOL whoami")));

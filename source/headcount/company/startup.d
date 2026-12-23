@@ -19,6 +19,8 @@ import headcount.company : Company;
 import headcount.company.kb : StartupArticle;
 import headcount.company.memories : bounded, MEMORY_FETCH_HINT;
 import headcount.company.types;
+import headcount.company.workdirs : Workspace;
+import headcount.db : found;
 
 /// The first words of a session, by how it came to start.
 enum Entry : string
@@ -273,6 +275,60 @@ final class Startup
         d.hasPersonalNotes = personal.length > 0;
         return Nullable!Documents(d);
     }
+
+    /// The role a session acts in: its own, else its agent's first.
+    Nullable!Position roleOf(const Session s, const Staff me)
+    {
+        if (!s.position_id.isNull) return Nullable!Position(company.org.position(s.position_id.get));
+        auto seats = company.org.seatsOf(me.id);
+        return seats.length ? Nullable!Position(seats[0]) : Nullable!Position.init;
+    }
+
+    /**
+     * A session's standing guidance, given to its backend as system text: what its startup documents say, who
+     * the agent is, and what the host lets it do. Rendered for every turn, so it is current when a session
+     * is resumed.
+     */
+    string guidance(const Session s, const Staff me, const Workspace w)
+    {
+        import vibe.data.json : serializeToJsonString;
+
+        import headcount.agent : agentBackend, Shell;
+        import headcount.company.reviews : REVIEW_POOL;
+        import headcount.company.roles : hostCodexSandbox;
+
+        string[] parts;
+        auto role = roleOf(s, me);
+        auto written = documents(s, me, role);
+        if (!written.isNull && written.get.homeText.strip.length) parts ~= written.get.homeText.strip;
+        else if (s.import_source.get("").length)
+        {
+            // A session begun elsewhere has not heard of Headcount from anyone.
+            parts ~= "You are working in Headcount. Use its MCP tools to identify your role, record progress and communicate with people.";
+            if (!role.isNull && role.get.role_prompt.length) parts ~= role.get.role_prompt;
+        }
+        if (me.persona.get("").length) parts ~= "## You, specifically\n" ~ me.persona.get;
+        const reviewer = company.org.seatsOf(me.id).any!(p => p.slug == REVIEW_POOL) || company.db.get("SELECT 1 FROM items WHERE reviewer_id=? LIMIT 1", me.id).found;
+        if (!s.ticket_id.isNull && !reviewer && !role.isNull && role.get.kind == PositionKind.worker)
+            parts ~= "You may commit and push your ticket branch and open or update its pull request (fixes, rebases) without asking: use `git push` and `gh pr create --draft`. "
+                ~ "Open it as a draft as soon as the branch is pushed; the host marks it ready when its review passes. Record the PR URL in the ticket result. Never push master.";
+        if (auto backend = agentBackend(s.runtime.get("claude")))
+        {
+            const limits = backend.shellNotice(Shell(role.isNull ? Nullable!CodexSandbox.init : role.get.codex_sandbox, hostCodexSandbox()));
+            if (limits.length) parts ~= limits;
+        }
+        const everyone = company.workdirs.shared_;
+        if (everyone.length)
+            parts ~= "## Shared work directories\nThe operator grants all roles in this host these additional write directories: " ~ serializeToJsonString(everyone)
+                ~ ". Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.";
+        if (w.roleWorkdirs.length)
+            parts ~= "## Role work directories\nThe operator assigned these additional directories to your session's role: " ~ serializeToJsonString(w.roleWorkdirs)
+                ~ ". Runtime and tool permissions still apply.";
+        if (w.additionalWorkdirs.length)
+            parts ~= "## Project, worker and session work directories\n" ~ serializeToJsonString(w.additionalWorkdirs) ~ ". Runtime and tool permissions still apply.";
+        return parts.join("\n\n");
+    }
+
     /// What became of one home when the instruction files were backfilled.
     static struct HomeOutcome
     {
@@ -365,6 +421,21 @@ unittest
     assert(d.homeText.canFind(fill("testing/ticket")) && d.homeText.canFind("<!-- Startup KB revisions: kb:style v1 -->") && !d.homeText.canFind("{{"));
     assert(d.taskPrompt.canFind("Start on T-1.") && d.taskPrompt.canFind("- build: Use dub.") && d.taskPrompt.canFind("Nothing yet.") && d.hasPersonalNotes && !d.diagnostics.length);
     assert(company.startup.documents(session, ada, role).get.taskPrompt.length == 0);
+
+    // The whole of what a session is told: those documents, who it is, and what its backend lets its shell do.
+    {
+        import headcount.company.workdirs : Workspace;
+
+        Workspace w = {roleWorkdirs: ["D:/shared"]};
+        Session run = session;
+        run.runtime = "codex";
+        const told = company.startup.guidance(run, ada, w);
+        assert(told.startsWith(d.homeText.strip) && told.canFind("## Shell access\nCodex sandbox: ") && told.canFind(`to your session's role: ["D:/shared"]`), told);
+        run.runtime = "claude";
+        assert(!company.startup.guidance(run, ada, w).canFind("## Shell access"));
+        run.runtime = "gemini";
+        assert(company.startup.guidance(run, ada, w).canFind("## Tools\nGemini (agy) Confined denies"));
+    }
 
     // Guidance too large for anyone to read is refused.
     company.db.run("UPDATE positions SET role_prompt=? WHERE slug='coder'", "x".replicate(MAX_FRAGMENT + 1));

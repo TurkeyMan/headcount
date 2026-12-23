@@ -180,6 +180,22 @@ final class Evidence
         return row.get;
     }
 
+    /// What is on record against a ticket, the latest first.
+    CommandResult[] of(TicketId ticket)
+    {
+        return db.list!CommandResult("SELECT * FROM command_results WHERE ticket_id=? ORDER BY id DESC", ticket);
+    }
+
+    /// The end of what was kept of a command's output, begun at a whole character.
+    string tail(long id, size_t most = 4000)
+    {
+        const text = output(id);
+        if (text.length <= most) return text;
+        size_t at = text.length - most;
+        while (at < text.length && (text[at] & 0xC0) == 0x80) at++;
+        return text[at .. $];
+    }
+
     // Where a result's files lie. The vault's record of it must name the place this module puts them, and nothing else.
     private string folder(const CommandResult r)
     {
@@ -246,6 +262,7 @@ unittest
     Command run = {by: ada, ticket: ticket, command: "dub test", cwd: "/work", exitCode: 1, startedAt: "2026-12-01T10:00:00Z", endedAt: "2026-12-01T10:00:05+00:00", note: "Before the fix",
         output: "1 module FAILED\n"};
     const result = company.evidence.record(run);
+    assert(company.evidence.of(ticket) == [result] && !company.evidence.of(other).length && company.evidence.tail(1) == "1 module FAILED\n" && company.evidence.tail(1, 7) == "FAILED\n");
     assert(result.id == 1 && result.exit_code == 1 && result.started_at == "2026-12-01T10:00:00.000Z" && result.ended_at == "2026-12-01T10:00:05.000Z" && result.original_bytes == 16
         && result.retained_bytes == 16 && result.screenshot_mime.isNull && result.item_id.isNull && result.note == "Before the fix");
     assert(company.evidence.output(1) == "1 module FAILED\n" && company.vault.path(result.vault_id) == buildPath(home, "vault", result.vault_id.to!string, "command-result"));

@@ -57,6 +57,15 @@ final class Antigravity : AgentBackend
                 : "Gemini Confined: native tool requests denied; agy may auto-approve web searches");
     }
 
+    override string shellNotice(Shell shell) const
+    {
+        import headcount.company.types : CodexSandbox;
+
+        return "## Tools\n" ~ (!shell.role.isNull && shell.role.get == CodexSandbox.full
+                ? "Gemini (agy) Full access approves native shell and file requests. Commands start in the session home and inherit the host account’s filesystem and network access."
+                : "Gemini (agy) Confined denies native tool permission requests.") ~ " Antigravity may auto-approve workspace reads and web searches without asking Headcount.";
+    }
+
     override AccountKind defaultKind() const
     {
         return AccountKind.apiKey;

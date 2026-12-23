@@ -11,6 +11,7 @@ import std.algorithm : any, canFind, filter, map, min;
 import std.array : array;
 import std.conv : to;
 import std.regex : ctRegex, matchFirst, Regex;
+import std.string : toLower;
 import std.typecons : Nullable;
 
 import vibe.data.json : Json, parseJsonString;
@@ -243,7 +244,7 @@ Json personPage(Company company, StaffId viewer, string handle)
     auto sessions = company.sessions.recent(s.id);
     auto active = company.sessions.active(s.id);
     auto page = toWire(company.presence.of(s));
-    page["pr_links"] = Json.emptyArray; // pull request status is not shown beside people yet
+    page["pr_links"] = pullLinks(company, page);
     page["persona"] = toWire(s.persona);
 
     // The chat of just the two of them, the most recently used.
@@ -307,8 +308,16 @@ Json personPage(Company company, StaffId viewer, string handle)
     context["positions"] = Json(memory.roles.map!(r => Json(["slug": Json(r.slug), "title": Json(r.title), "notes": toWire(r.entries)])).array);
     context["projects"] = Json(memory.projects.map!(p => Json(["slug": Json(p.slug), "name": Json(p.name), "notes": toWire(p.entries)])).array);
     page["context"] = context;
-    // The prompt builder is not written yet; the page says so where the prompt would be.
-    page["system_prompt"] = s.kind == StaffKind.agent ? Json("(The system prompt cannot be rendered: this server does not build prompts yet)") : Json(null);
+    page["system_prompt"] = null;
+    if (s.kind == StaffKind.agent)
+    {
+        // What the session in progress is told, else the last one, else what a first one would be.
+        Session next = {staff_id: s.id};
+        if (!active.isNull) next = active.get;
+        else if (sessions.length) next = sessions[0];
+        try page["system_prompt"] = company.startup.guidance(next, s, company.workdirs.workspace(next));
+        catch (Exception e) page["system_prompt"] = "(The system prompt cannot be rendered: " ~ e.msg ~ ")";
+    }
     page["sessions"] = Json(sessions.map!(x => toWire(company.sessions.view(x))).array);
     page["tickets"] = toWire(summariesOf(company, company.tickets.lookup(TicketQuery(assignee: s.handle, open_only: true))));
     page["owned"] = toWire(summariesOf(company, company.tickets.lookup(TicketQuery(owner: s.handle, open_only: true))));
@@ -385,12 +394,23 @@ TicketSummary[] summariesOf(Company company, const Ticket[] tickets)
     return summaries;
 }
 
+// The pull requests of the ticket a person is on, from their row; none for a person who has left.
+private Json pullLinks(Company company, const Json row)
+{
+    const ticket = row["ticket"];
+    if (row["kind"] != Json("agent") || row["status"] == Json("retired") || ticket.type != Json.Type.string) return Json.emptyArray;
+    return toWire(company.pullStates.of(TicketId(ticket.get!string[2 .. $].to!long), nowMs()));
+}
+
+private long nowMs()
+{
+    import std.datetime.systime : Clock;
+
+    return Clock.currStdTime / 10_000 - 62_135_596_800_000;
+}
+
 /**
  * A ticket as its page shows it: the summary, then everything attached to the ticket.
- *
- * Not served yet, because the forge and command records are not written: `command_results` is empty,
- * `pr_repo` and `forge_issue` are null, and a reference's `pr_label` does not shorten to the project's
- * repository.
  */
 Json ticketPage(Company company, StaffId reader, TicketId id, long logLines)
 {
@@ -421,20 +441,29 @@ Json ticketPage(Company company, StaffId reader, TicketId id, long logLines)
         return item;
     }).array);
     page["depends_on"] = toWire(summariesOf(company, company.tickets.dependencies(id)));
-    page["command_results"] = Json.emptyArray;
+    page["command_results"] = Json(company.evidence.of(id).map!((r) {
+        auto row = toWire(r);
+        row["by"] = company.org.handleOf(Nullable!StaffId(r.staff_id));
+        try row["tail"] = company.evidence.tail(r.id);
+        catch (Exception e) row["tail"] = "(The output cannot be read: " ~ e.msg ~ ")";
+        return row;
+    }).array);
     page["workdirs"] = t.workdirs.length ? parseJsonString(t.workdirs) : Json.emptyArray;
-    page["pr_repo"] = null;
+    page["pr_repo"] = t.project_id.isNull ? Json(null) : toWire(company.pullStates.soleRepository(t.project_id.get));
+    const pulls = company.pullStates.of(id, nowMs());
     page["code_refs"] = Json(company.codeRefs.of(id).map!((r) {
         auto row = toWire(r);
         auto target = r.target;
         row["label"] = target.label;
         target.branch.nullify();
-        row["pr_label"] = target.label[1 .. $ - 1];
+        auto shown = pulls.filter!(p => p.url.toLower == r.pr_url.get("").toLower);
+        row["pr_label"] = shown.empty ? target.label[1 .. $ - 1] : shown.front.label;
         row["branch_url"] = toWire(r.target.branchUrl);
         return row;
     }).array);
     page["can_edit_code_refs"] = company.codeRefs.mayEdit(id, reader);
-    page["forge_issue"] = null;
+    const issue = company.ticketIssues.of(id);
+    page["forge_issue"] = issue.isNull ? Json(null) : Json(["repo_id": Json(issue.get.repository), "issue_number": Json(issue.get.number), "issue_url": Json(issue.get.url)]);
     page["links"] = Json(company.db.all("SELECT to_type AS t, to_id AS i, note FROM links WHERE from_type='ticket' AND from_id=?
         UNION SELECT from_type, from_id, note FROM links WHERE to_type='ticket' AND to_id=?", id, id).map!((l) {
         const linked = company.refer(enumOf!Entity(l["t"].get!string), l["i"].get!long);
@@ -566,7 +595,7 @@ Route[] companyRoutes()
             auto company = call.company;
             const me = company.org.staff(call.staff);
             auto state = Json.emptyObject;
-            state["can_import_session"] = false; // sessions begun outside the company are not taken in by this server
+            state["can_import_session"] = company.workdirs.mayManage(call.staff);
             state["host"] = company.presence.hostAlive();
             // Workers can be spawned only where something runs them.
             state["worker_controls"] = state["host"];
@@ -599,7 +628,7 @@ Route[] companyRoutes()
             }).array);
             state["staff"] = Json(company.presence.everyone.map!((person) {
                 auto row = toWire(person);
-                row["pr_links"] = Json.emptyArray; // pull request status is not shown beside people yet
+                row["pr_links"] = pullLinks(company, row);
                 return row;
             }).array);
             state["pr_repos"] = Json(company.db.all(`SELECT DISTINCT r.name FROM forge_project_repositories p
@@ -1316,8 +1345,24 @@ unittest
     auto whole = ask("GET", "/api/ticket/T-1", manu);
     assert(whole["ref"] == "T-1" && whole["brief"].type == Json.Type.string && whole["spend"]["turns"] == 0 && whole["blocked"] == false && whole["review"].type == Json.Type.null_
         && whole["sign_off"].type == Json.Type.null_ && whole["project"].type == Json.Type.null_ && whole["parent"].type == Json.Type.null_ && whole["workdirs"].type == Json.Type.array);
-    assert(whole["code_refs"][0]["label"] == "[edge - #7]" && whole["code_refs"][0]["pr_label"] == "#7" && whole["code_refs"][0]["version"] == 1
+    assert(whole["code_refs"][0]["label"] == "[edge - #7]" && whole["code_refs"][0]["pr_label"] == "app#7" && whole["code_refs"][0]["version"] == 1
         && whole["code_refs"][0]["branch_url"] == "https://github.com/acme/app/tree/edge" && whole["can_edit_code_refs"] == true);
+    assert(whole["pr_repo"].type == Json.Type.null_ && whole["forge_issue"].type == Json.Type.null_ && whole["command_results"].length == 0);
+    // Beside the person on it, its pull request is shown as it was last read.
+    {
+        import headcount.company.forgewatch : Target;
+        import headcount.forge.repository : Feedback;
+
+        company.db.run("UPDATE sessions SET ticket_id=1 WHERE id=?", run);
+        scope (exit) company.db.run("UPDATE sessions SET ticket_id=NULL WHERE id=?", run);
+        Target target = {account: 1, repository: "501", name: "acme/app", number: 7, pr: "https://github.com/acme/app/pull/7"};
+        Feedback read = {open: true, head: "aaa"};
+        company.pullStates.read(target, read, nowMs());
+        foreach (links; [ask("GET", "/api/staff/ada", manu)["pr_links"], ask("GET", "/api/state", manu)["staff"][].filter!(p => p["handle"] == "ada").front["pr_links"]])
+            assert(links.length == 1 && links[0]["url"] == target.pr && links[0]["number"] == 7 && links[0]["state"] == "open" && links[0]["stale"] == false
+                && links[0]["label"] == "app#7" && links[0]["age_seconds"].get!long < 60, links.toString);
+        assert(ask("GET", "/api/ticket/T-1", manu)["code_refs"][0]["pr_label"] == "app#7");
+    }
     assert(whole["log"]["total"].get!long >= 2 && whole["log"]["entries"][whole["log"]["entries"].length - 1]["by"] == "@ada");
     auto waits = ask("GET", "/api/ticket/" ~ sub.to!string, ada);
     assert(waits["blocked"] == true && waits["blockers"][0]["kind"] == "dependency" && waits["blockers"][0]["ref"] == "T-1" && waits["depends_on"][0]["ref"] == "T-1"

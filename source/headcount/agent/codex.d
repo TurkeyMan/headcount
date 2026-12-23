@@ -55,6 +55,14 @@ final class Codex : AgentBackend
         return role.get(true) ? NetworkAccess(role, true, Enforcement.sandbox, "Network on") : NetworkAccess(role, false, Enforcement.sandbox, "Network off (role)");
     }
 
+    override string shellNotice(Shell shell) const
+    {
+        return "## Shell access\n" ~ (shell.fullAccess
+                ? "Codex sandbox: full (danger-full-access). Shells use the host process identity and its ordinary OS access, including files and credentials outside workdirs. "
+                    ~ "Harness tool authorization remains separate. Managed policy can still restrict access."
+                : "Codex sandbox: confined (workspace-write). Shell writes are restricted by the configured backend policy and workdirs.");
+    }
+
     /// A Codex account is always a sign-in; a profile may itself be signed in with an API key.
     override void checkKind(AccountKind kind) const
     {
