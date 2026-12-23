@@ -3016,6 +3016,16 @@ export class Harness {
       const latest = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', ticketId);
       if (latest && (!latest.superseded_at || (latest.result_json && JSON.parse(latest.result_json).verdict === 'changes_requested')))
         fail('An active review or unresolved review findings require a review verdict.');
+      // Checked before reading PR heads or recording a CI candidate: the gate never signs off a ticket with open items.
+      const open = this.itemsOf('ticket', ticketId).filter(item => item.state === 'open');
+      if (open.length) {
+        const reviews = open.filter(item => item.reviewer_id), others = open.filter(item => !item.reviewer_id);
+        fail([`Sign-off refused: T-${ticketId} has open items ${open.map(item => '#' + item.id).join(', ')}. Nothing was recorded.`,
+          others.length ? `Mark ${others.map(item => '#' + item.id).join(', ')} done with its outcome, or strike it with the reason.` : '',
+          reviews.length ? `${reviews.map(item => '#' + item.id).join(', ')} is a review check reopened when an earlier round was superseded. `
+            + 'Call review_request for a fresh round, or, if author sign-off is explicitly approved, ask the ticket owner or a manager to strike it with a reason.' : '',
+        ].filter(Boolean).join(' '));
+      }
       const recorded = [...this.codeRefs(ticketId).map(r => r.pr_url).filter((url): url is string => !!url),
         ...(t.result?.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/g) ?? [])];
       return [...new Set([...prs, ...recorded])].sort();

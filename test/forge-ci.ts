@@ -297,6 +297,50 @@ try {
   await pollForgeCi(h, red, rollupPolicy, rolled([...green, run('test', 'success', 5, 1), run('test', 'failure', 1, 2), run('test', 'success', 6, 2)]));
   assert.equal(h.ticket(red).status, 'signed_off');
 
+  // Author sign-off with open items is refused before any PR read or CI candidate; once eligible it reaches the exact-head gate.
+  const candidates = (ticket: number) => h.db.get<{ n: number }>(`SELECT count(*) n FROM events
+    WHERE entity_type='ticket' AND entity_id=? AND type='ticket.ci_pending'`, ticket)!.n;
+  let headReads = 0;
+  h.prHeadReader = () => { headReads++; return { head, state: 'OPEN' }; };
+  const refused = (ticket: number, numbers: number[], pattern: RegExp, existing = 0) => {
+    const before = { reads: headReads, events: h.db.get<{ n: number }>('SELECT max(id) n FROM events')!.n, ticket: h.ticket(ticket) };
+    assert.throws(() => call(author, 'ticket_sign_off', { ticket, reason: 'Small change', prs: numbers.map(pr) }), pattern);
+    assert.equal(candidates(ticket), existing, 'no CI candidate is created');
+    assert.equal(headReads, before.reads, 'no PR head is read');
+    assert.equal(h.db.get<{ n: number }>('SELECT max(id) n FROM events')!.n, before.events, 'nothing is recorded');
+    assert.deepEqual(h.ticket(ticket), before.ticket);
+  };
+  const ordinary = h.createTicket({ by: owner, owner: 'owner', assignee: 'author', title: 'Open check', project: 'gated' });
+  h.updateTicket(ordinary, author, { status: 'in_progress' });
+  const openCheck = h.addItem({ on: `T-${ordinary}`, by: owner, kind: 'check', text: 'Run the focused tests', reason: 'Needs proof' });
+  refused(ordinary, [20], new RegExp(`open items #${openCheck}\\. .*Mark #${openCheck} done with its outcome, or strike it`));
+  call(author, 'item_set', { item: openCheck, state: 'done', outcome: 'Focused tests pass' });
+  call(author, 'ticket_sign_off', { ticket: ordinary, reason: 'Small change', prs: [pr(20)] });
+  assert.equal(candidates(ordinary), 1);
+  assert.deepEqual(h.pendingForgeSignoff(ordinary)?.candidate.signoff.heads, [{ pr: pr(20), head }]);
+  await pollForgeCi(h, ordinary, policy, { ...observations([check('success')]), pull: async target => ({ key: target.key, base: target.base, head: 'f'.repeat(40) }) });
+  assert.equal(h.ticket(ordinary).status, 'in_progress', 'the eligible candidate still needs green CI on its exact head');
+  await pollForgeCi(h, ordinary, policy, observations([check('success')]));
+  assert.equal(h.ticket(ordinary).status, 'signed_off');
+
+  const reopened = newTicket([21], true), passed = h.getReview(reopened);
+  h.updateTicket(reopened, author, { status: 'in_progress' });
+  const reviewCheck = h.itemsOf('ticket', reopened).find(item => item.reviewer_id)!;
+  assert.equal(reviewCheck.state, 'open', 'returning to in_progress reopens the review check');
+  // The reviewed round already left one candidate on this ticket, so the refusal is checked against that count.
+  const pendingBefore = candidates(reopened);
+  refused(reopened, [21], new RegExp(`open items #${reviewCheck.id}\\. Nothing was recorded\\. `
+    + `#${reviewCheck.id} is a review check reopened.*review_request.*owner or a manager to strike it`), pendingBefore);
+  assert.ok(!h.pendingForgeSignoff(reopened));
+  assert.deepEqual(h.getReview(reopened).result, passed.result, 'the historical verdict is kept');
+  call(owner, 'item_set', { item: reviewCheck.id, state: 'struck', outcome: 'Superseded round', reason: 'Author sign-off approved for the follow-up' });
+  call(author, 'ticket_sign_off', { ticket: reopened, reason: 'Small change', prs: [pr(21)] });
+  assert.equal(candidates(reopened), pendingBefore + 1);
+  await pollForgeCi(h, reopened, policy, observations([check('success')]));
+  assert.equal(h.ticket(reopened).status, 'signed_off');
+  assert.equal(h.ticketSignOff(reopened)?.mode, 'author');
+  assert.deepEqual(h.getReview(reopened).result, passed.result);
+
   const noPr = newTicket([], false);
   assert.equal(h.ticket(noPr).status, 'signed_off');
   console.log('Forge CI fixtures passed');
