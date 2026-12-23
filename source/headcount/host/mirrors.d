@@ -17,7 +17,6 @@
  */
 module headcount.host.mirrors;
 
-import core.thread : Thread;
 import core.time : minutes, MonoTime;
 import std.algorithm : canFind, endsWith, filter, map, startsWith;
 import std.array : array, split;
@@ -29,6 +28,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json, parseJsonString;
 
+import headcount.background : background;
 import headcount.company : Company;
 import headcount.company.events : Emit;
 import headcount.company.types;
@@ -169,7 +169,7 @@ final class Mirrors
     {
         if (busy_ || git.isStopped || !due()) return;
         busy_ = true;
-        auto thread = new Thread({
+        background({
             try cycle();
             catch (Throwable t)
             {
@@ -177,8 +177,6 @@ final class Mirrors
             }
             mail.send({ busy_ = false; });
         });
-        thread.isDaemon = true;
-        thread.start();
     }
 
     // Whether there is anything for a cycle to do: asked first, so that an idle company starts no thread.

@@ -21,6 +21,7 @@ import std.typecons : Nullable;
 import vibe.data.json : Json, parseJsonString, serializeToJsonString;
 
 import headcount.agent.record : Turnlet;
+import headcount.background : background;
 import headcount.agent : Account, AccountKind, AgentBackend, agentBackend, LiveTurn, nativeProfile, NetworkAccess, Sending, Shell, WakeCause, profileDir, TurnResult, TurnSink, TurnSpec, Unanswered;
 import core.time : Duration, MonoTime, seconds;
 import headcount.company : Company;
@@ -104,7 +105,6 @@ final class Turns
     private static final class Live
     {
         LiveTurn turn;
-        Thread thread;
         StaffId staff;
         Claim claim;
         ConversationId[] chats; // those the turn is charged with so far
@@ -125,6 +125,7 @@ final class Turns
         bool promptReceived; // the backend said it took the prompt in
         MonoTime followDue; // when its transcript is next looked at
         ulong followed; // the size the transcript had when it was last taken into the record
+        bool following; // it is being taken now, on another thread
     }
 
     // A text on its way to a backend: the notices it carries, and what the record held when it went.
@@ -475,13 +476,24 @@ final class Turns
             return finished(id, failed);
         }
         auto turn = l.turn;
-        l.thread = new Thread({
+        background({
             TurnResult result;
             try result = turn.run();
             catch (Throwable t) result.error = t.msg;
+            // What its client wrote last is taken in here, so that the host has nothing long to read when it settles the turn.
+            try
+            {
+                Session s;
+                string file;
+                mail.ask({
+                    s = company.sessions.get(id);
+                    file = transcriptOf(s);
+                });
+                if (file.length) company.records.capture(id.value, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file);
+            }
+            catch (Exception) {} // `finished` takes it, or says why it cannot
             mail.send({ finished(id, result); });
         });
-        l.thread.start();
     }
 
     private static string firstLine(string text)
@@ -737,15 +749,12 @@ final class Turns
         return files.length ? files[0] : null;
     }
 
-    // How far each transcript has been taken into its record. It outlasts a turn: a long one is read whole once.
-    private AgentBackend.Mark[string] taken;
-
     // What the backend's client wrote of the session goes into the record, which is the copy that lasts.
     private void capture(const Session s)
     {
         const file = transcriptOf(s);
         if (!file.length) return;
-        company.records.capture(s.id.value, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file, &taken);
+        company.records.capture(s.id.value, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file);
         transcripts[s.sdk_session_id.get] = file;
     }
 
@@ -758,7 +767,7 @@ final class Turns
         const at = MonoTime.currTime;
         foreach (id, l; live)
         {
-            if (at < l.followDue) continue;
+            if (l.following || at < l.followDue) continue;
             l.followDue = at + FOLLOW_EVERY;
             try
             {
@@ -768,11 +777,22 @@ final class Turns
                 const size = getSize(file);
                 if (size == l.followed) continue;
                 l.followed = size;
-                company.records.capture(s.id.value, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file, &taken);
                 transcripts[s.sdk_session_id.get] = file;
+                take(l, s.id, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file);
             }
             catch (Exception) {} // it is taken whole when the turn ends
         }
+    }
+
+    // On another thread: the first time, all of a long transcript is read. A function of its own, for each round of a loop its own delegate.
+    private void take(Live l, SessionId id, const AgentBackend backend, string native, string file)
+    {
+        l.following = true;
+        background({
+            try company.records.capture(id.value, backend, native, file);
+            catch (Exception) {} // it is taken whole when the turn ends
+            mail.send({ l.following = false; });
+        });
     }
 
     // A session is resumed from what its client wrote. Where that file is not there, on another account's profile or
@@ -812,7 +832,6 @@ final class Turns
         if (found is null) return;
         auto l = *found;
         live.remove(id);
-        if (l.thread !is null) l.thread.join(false);
         const name = "S-" ~ id.to!string;
         try
         {
@@ -909,7 +928,7 @@ final class Turns
             // A long record is read here, before the host is asked for a page of it.
             if (const id = recordAsked(message))
             {
-                try turns.company.records.warm(id);
+                try turns.company.records.history(id);
                 catch (Exception) {}
             }
             // Work a tool queued for the host is waited for here, on the turn's thread: the host goes on meanwhile.

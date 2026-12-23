@@ -7,13 +7,13 @@
  */
 module headcount.host.usage;
 
-import core.thread : Thread;
 import core.time : Duration, minutes;
 import std.algorithm : any;
 import std.datetime.systime : Clock, SysTime;
 import std.datetime.timezone : UTC;
 import std.typecons : Nullable;
 
+import headcount.background : background;
 import headcount.agent : Account, backendOf, UsageReading;
 import headcount.agent.readings : noReading;
 import headcount.company : Company;
@@ -109,7 +109,7 @@ final class UsageWatch
     private void begin(const Account[] all, string[string] env, string cwd, string refused)
     {
         auto reader = read;
-        auto thread = new Thread({
+        background({
             UsageReading reading;
             try reading = refused.length ? noReading(refused) : reader(all[0], env, cwd);
             catch (Throwable t) reading = noReading(t.msg);
@@ -117,8 +117,6 @@ final class UsageWatch
                 foreach (a; all) took(a.id, backendOf(a).ownPart(a, reading));
             });
         });
-        thread.isDaemon = true;
-        thread.start();
     }
 
     private void took(AccountId id, UsageReading reading)

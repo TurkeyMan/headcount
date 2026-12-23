@@ -338,7 +338,15 @@ final class Web
     private Json body(Request req, size_t limit)
     {
         if (req.read is null) throw new BadRequest;
-        const raw = req.read(limit);
+        return parsed(req.read(limit));
+    }
+
+    private static Json parsed(string raw)
+    {
+        import headcount.rawjson : nestedWithin;
+
+        enum DEEPEST = 200; // far more than any request means
+        if (!nestedWithin(raw, DEEPEST)) throw new BadRequest;
         try return parseJsonString(raw);
         catch (Exception) throw new BadRequest;
     }
@@ -566,11 +574,7 @@ final class Web
             if (method == "POST")
             {
                 const raw = req.read is null ? "" : req.read(route.limit);
-                if (raw.length)
-                {
-                    try call.body = parseJsonString(raw);
-                    catch (Exception) throw new BadRequest;
-                }
+                if (raw.length) call.body = parsed(raw);
                 // A grant or the person behind it may have changed while the body was being sent.
                 auto current = caller(req);
                 if (current.isNull) return json(401, refusal("Sign in required"));
@@ -1288,20 +1292,20 @@ private string repeat(string s, size_t n)
 }
 
 // A long record, read on a worker thread while the request that asked waits without holding the server's.
-private bool warmOnWorker(shared(Records) records, long session) @trusted nothrow
+private bool warmOnWorker(shared(Records) records, long session, size_t entries) @trusted nothrow
 {
-    try (cast() records).warm(session);
+    try (cast() records).warm(session, entries);
     catch (Exception) {}
     return true;
 }
 
-private void readElsewhere(Records records, long session)
+private void readElsewhere(Records records, long session, size_t entries)
 {
     import core.time : MonoTime;
     import vibe.core.concurrency : async;
 
     const began = MonoTime.currTime;
-    async(&warmOnWorker, cast(shared) records, session).getResult();
+    async(&warmOnWorker, cast(shared) records, session, entries).getResult();
     away = away + (MonoTime.currTime - began).total!"usecs";
 }
 

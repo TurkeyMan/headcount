@@ -758,14 +758,14 @@ Route[] companyRoutes()
             long tail = 400;
             try tail = call.query.get("tail", "400").to!long;
             catch (Exception) {}
-            call.company.records.ahead(session.id.value);
-            const all = call.company.records.history(session.id.value);
-            const shown = all[$ - min(cast(size_t)(tail < 0 ? 0 : tail), $) .. $];
+            const most = cast(size_t)(tail < 0 ? 0 : tail);
+            call.company.records.ahead(session.id.value, most);
+            const shown = call.company.records.recent(session.id.value, most);
             auto entries = Json.emptyArray;
-            foreach (i, t; shown)
-                entries ~= Json(["n": Json(all.length - shown.length + i + 1), "kind": Json(t.kind.to!string), "role": Json(t.role),
+            foreach (i, t; shown.entries)
+                entries ~= Json(["n": Json(shown.total - shown.entries.length + i + 1), "kind": Json(t.kind.to!string), "role": Json(t.role),
                     "name": t.kind == Turnlet.Kind.text ? Json(null) : Json(t.name), "text": Json(t.content)]);
-            return Json(["total": Json(all.length), "version": Json(version_), "entries": entries, "live": Json(null)]);
+            return Json(["total": Json(shown.total), "version": Json(version_), "entries": entries, "live": Json(null)]);
         }),
         // A session's notices as the asker may see them: those waiting, and those its backend received, each placed in the record once it is there.
         reading(ctRegex!`^/api/session/S?-?(\d+)/notices$`, (ref Call call) {

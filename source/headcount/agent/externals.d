@@ -16,7 +16,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json;
 
-import headcount.rawjson : Raw;
+import headcount.rawjson : jsonLines, Raw;
 
 /// A session held by a client.
 struct External
@@ -103,7 +103,7 @@ private void ends(string path, out string[] head, out string[] tail)
 {
     import std.algorithm : min;
     import std.stdio : File;
-    import std.string : indexOf, lastIndexOf, lineSplitter;
+    import std.string : indexOf, lastIndexOf;
 
     auto f = File(path, "rb");
     const size = f.size;
@@ -112,14 +112,14 @@ private void ends(string path, out string[] head, out string[] tail)
     auto text = cast(string) first;
     // A line cut short by the glance is not a line.
     if (size > GLANCE) text = text[0 .. text.lastIndexOf('\n') + 1];
-    head = text.lineSplitter.map!(l => l.idup).array;
+    head = text.jsonLines.map!(l => l.idup).array;
     if (size <= GLANCE) return;
     f.seek(size - GLANCE);
     auto last = new ubyte[GLANCE];
     last = f.rawRead(last);
     text = cast(string) last;
     text = text[text.indexOf('\n') + 1 .. $];
-    tail = text.lineSplitter.map!(l => l.idup).array;
+    tail = text.jsonLines.map!(l => l.idup).array;
 }
 
 /**

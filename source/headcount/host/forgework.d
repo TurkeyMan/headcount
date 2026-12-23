@@ -10,7 +10,6 @@
 module headcount.host.forgework;
 
 import core.atomic : atomicLoad, atomicStore;
-import core.thread : Thread;
 import core.time : Duration, minutes, MonoTime, seconds;
 
 import std.algorithm : all, any, canFind, filter, map, maxElement, sort;
@@ -20,6 +19,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json;
 
+import headcount.background : background;
 import headcount.company : Company;
 import headcount.company.forgeaccounts : RequiredCheck;
 import headcount.company.forgewatch : Landing, Merged, Target, Waiting;
@@ -145,7 +145,7 @@ final class ForgeWork
                 && !company.ticketIssues.stale(nowMs(), 1).length) return;
         }
         busy_ = true;
-        auto thread = new Thread({
+        background({
             try cycle();
             catch (Throwable t)
             {
@@ -157,8 +157,6 @@ final class ForgeWork
             }
             mail.send({ busy_ = false; });
         });
-        thread.isDaemon = true;
-        thread.start();
     }
 
     // ── on the working thread: the company is reached only through `on` ──

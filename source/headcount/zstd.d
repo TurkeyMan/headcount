@@ -78,30 +78,32 @@ ubyte[] decompress(const(ubyte)[] packed, size_t limit = size_t.max)
 {
     import std.array : appender;
 
+    auto data = appender!(ubyte[]);
+    unpack(packed, (const(ubyte)[] part) {
+        data ~= part;
+        if (data[].length > limit) throw new TooLarge;
+    });
+    return data[];
+}
+
+/// The same a part at a time, for data too long to hold all at once. A part is overwritten by the next.
+void unpack(const(ubyte)[] packed, scope void delegate(const(ubyte)[] part) take)
+{
     auto context = ZSTD_createDCtx();
     enforce(context !is null, "zstd: out of memory");
     scope (exit) ZSTD_freeDCtx(context);
-    auto data = appender!(ubyte[]);
     auto chunk = new ubyte[ZSTD_DStreamOutSize()];
     auto input = ZSTD_inBuffer(packed.ptr, packed.length, 0);
     size_t left;
-    while (input.pos < input.size)
+    // A full chunk may leave more to flush with no input left to read.
+    for (bool full; input.pos < input.size || full;)
     {
         auto output = ZSTD_outBuffer(chunk.ptr, chunk.length, 0);
         left = checked(ZSTD_decompressStream(context, &output, &input), "decompressing");
-        data ~= chunk[0 .. output.pos];
-        if (data[].length > limit) throw new TooLarge;
-        // A full chunk may leave more to flush with no input left to read.
-        while (output.pos == output.size)
-        {
-            output.pos = 0;
-            left = checked(ZSTD_decompressStream(context, &output, &input), "decompressing");
-            data ~= chunk[0 .. output.pos];
-            if (data[].length > limit) throw new TooLarge;
-        }
+        full = output.pos == output.size;
+        if (output.pos) take(chunk[0 .. output.pos]);
     }
     enforce(left == 0, "zstd: the data ends inside a frame");
-    return data[];
 }
 
 unittest

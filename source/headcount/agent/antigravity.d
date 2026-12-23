@@ -222,18 +222,29 @@ final class Antigravity : AgentBackend
     }
 
     // The host writes these entries itself as each turn runs, already in the shape of the history.
-    override Turnlet[] visible(const RecordLine[] lines, bool seeded = true, bool whole = false) const
+    private static final class Lines : Reader
     {
-        Turnlet[] seen;
-        foreach (l; lines)
+        private immutable bool seeded;
+
+        this(bool seeded)
         {
-            if (!l.e.isObject || (!seeded && l.e["seeded"].truthy)) continue;
+            this.seeded = seeded;
+        }
+
+        bool read(const RecordLine l, ref Turnlet[] seen)
+        {
+            if (!l.e.isObject || (!seeded && l.e["seeded"].truthy)) return false;
             const kind = l.e["kind"].str, role = l.e["role"].str;
             if (kind == "text" && (role == "user" || role == "assistant")) seen ~= Turnlet.said(role, l.e["text"].str("")).from("g:" ~ l.seq.to!string);
             else if (kind == "call") seen ~= Turnlet.call(l.e["id"].str(""), l.e["name"].str("tool"), l.e["input"].str(""));
             else if (kind == "result") seen ~= Turnlet.result(l.e["id"].str(""), l.e["name"].str("tool"), l.e["output"].str(""));
+            return false;
         }
-        return seen;
+    }
+
+    override Reader reader(bool seeded, bool whole) const
+    {
+        return new Lines(seeded);
     }
 
     override bool historyInPrompt() const

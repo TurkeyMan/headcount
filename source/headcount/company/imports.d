@@ -21,6 +21,7 @@ import std.typecons : Nullable;
 import vibe.data.json : deserializeJson, Json;
 import vibe.data.serialization : embedNullable;
 
+import headcount.background : background;
 import headcount.agent : Account, AccountKind, AgentBackend, agentBackend, backendOf, External, nativeProfile, noRuntimeReason;
 import headcount.db : now;
 import headcount.records : Segment;
@@ -492,7 +493,7 @@ final class Imports
                 {
                     if (told !is null) told(line);
                 }
-                auto thread = new Thread({
+                background({
                     External[] listed;
                     string error;
                     // A failure the server did not report itself, such as a client slow to start, is tried once more
@@ -535,8 +536,6 @@ final class Imports
                         snapshot.refreshing = false;
                     }
                 });
-                thread.isDaemon = true;
-                thread.start();
             }
             rows = snapshot.rows;
             answer.refreshing = snapshot.refreshing;

@@ -17,7 +17,7 @@ import std.path : absolutePath, baseName, buildNormalizedPath, buildPath, dirSep
 import std.regex : ctRegex, matchFirst;
 import std.string : indexOf, lineSplitter, strip;
 
-import headcount.rawjson : Raw;
+import headcount.rawjson : jsonLines, Raw;
 
 /// Why a fork's history could not be read. What it says is fit to show whoever asked for the session.
 final class ForkHistoryError : Exception
@@ -79,7 +79,7 @@ private Raw entry(string line)
 
 private Raw header(string text)
 {
-    foreach (line; text.lineSplitter)
+    foreach (line; text.jsonLines)
         if (line.strip.length) return entry(line);
     return Raw.init;
 }
@@ -168,7 +168,7 @@ Earlier[] codexAncestors(string profile, string file, string nid)
         if (prefix[$ - 1] != '\n') throw new ForkHistoryError("Codex fork history ends inside a rollout entry.");
         string[] entries;
         Raw last;
-        foreach (line; prefix.lineSplitter)
+        foreach (line; prefix.jsonLines)
         {
             if (!line.strip.length) continue;
             last = entry(line);
