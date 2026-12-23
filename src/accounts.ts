@@ -7,7 +7,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { query } from '@anthropic-ai/claude-agent-sdk';
-import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { ModelInfo, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { now } from './db.ts';
 import type { Account, Harness } from './harness.ts';
 import { hasProviderEntry, isProviderHome, enterProviderProbe } from './provider-entry.ts';
@@ -322,11 +322,18 @@ async function probeClaude(h: Harness, a: Account): Promise<AccountUsage> {
       if (rl.extra_usage?.is_enabled) add('Extra usage', rl.extra_usage, 'extra_usage');
     }
     return { ok: true, checked_at, identity: info?.email ?? info?.organization ?? undefined, plan: u.subscription_type ?? info?.subscriptionType ?? (info?.apiKeySource ? 'API key' : undefined), windows,
-      models: (models ?? []).filter(m => m.value !== 'default').map(m => ({ id: m.resolvedModel || m.value, name: m.displayName,
-        effort_levels: m.supportsEffort === false ? undefined : m.supportedEffortLevels })).filter((m, i, all) => all.findIndex(x => x.id === m.id) === i),
-      default_model: (d => d?.resolvedModel || d?.description?.replace(/\s*[·•|].*$/, '').trim() || undefined)((models ?? []).find(m => m.value === 'default')),
+      ...claudeCatalogue(models ?? []),
       note: u.rate_limits_available ? undefined : 'Plan limits do not apply to this account (API key or third-party provider)' };
   } finally { release(); ac.abort(); }
+}
+
+/** The picker catalogue from Claude's `supportedModels()`: one entry per resolved model ID, with the effort levels it reports. */
+export function claudeCatalogue(models: ModelInfo[]): Pick<AccountUsage, 'models' | 'default_model'> {
+  return {
+    models: models.filter(m => m.value !== 'default').map(m => ({ id: m.resolvedModel || m.value, name: m.displayName,
+      effort_levels: m.supportsEffort === false ? undefined : m.supportedEffortLevels })).filter((m, i, all) => all.findIndex(x => x.id === m.id) === i),
+    default_model: (d => d?.resolvedModel || d?.description?.replace(/\s*[·•|].*$/, '').trim() || undefined)(models.find(m => m.value === 'default')),
+  };
 }
 
 // ── Gemini (T-311): catalogue and usage only ──
