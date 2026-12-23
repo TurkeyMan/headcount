@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { mock } from 'node:test';
 import { runForgeServe } from './fixtures/run-forge-serve.ts';
 import { fixtureSession } from './fixtures/auth-client.ts';
 import { postWhileUploading } from './fixtures/paused-json-request.ts';
@@ -138,6 +139,33 @@ try {
   const rolled = await freshProvider.readChecks({ company: h.context.id, installationRef: ref, generation, repositoryId: '42', head: HEAD, base: 'main', rollup: true });
   assert.deepEqual(rolled.suites, [{ id: 60, app: 'github-actions', completed: true, runs: 1 }, { id: 61, app: 'idle-app', completed: false, runs: 0 }]);
   assert.equal(rolled.checks[0].suite, 60, 'each run carries its suite');
+  const commitPath = '/repos/example/repository/commits/' + HEAD;
+  for (const rollup of [false, true]) {
+    const paths = ['/app/installations/40/access_tokens', '/repositories/42', ...(rollup
+      ? [commitPath + '/check-suites', commitPath + '/check-runs', commitPath + '/check-suites']
+      : [commitPath + '/check-runs'])];
+    for (const expires of [false, true]) {
+      const deadline = new AbortController();
+      const timeout = mock.method(AbortSignal, 'timeout', () => deadline.signal);
+      const seen: string[] = [];
+      const provider = new GithubForge(h, config, async (input, options) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        seen.push(url.pathname);
+        assert.equal(options?.signal, deadline.signal, 'all requests share the read deadline');
+        if (expires && seen.length === paths.length) deadline.abort(new DOMException('Timed out', 'TimeoutError'));
+        options.signal.throwIfAborted();
+        return fixture.mock(input, options);
+      });
+      try {
+        const result = provider.readChecks({ company: h.context.id, installationRef: ref, generation,
+          repositoryId: '42', head: HEAD, base: 'main', rollup });
+        if (expires) await assert.rejects(result, { name: 'TimeoutError' });
+        else assert.deepEqual(await result, rollup ? rolled : checks);
+        assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[30_000]], 'one budget for the entire read');
+        assert.deepEqual(seen, paths);
+      } finally { timeout.mock.restore(); }
+    }
+  }
   await assert.rejects(forge!.readChecks({ company: h.context.id, installationRef: ref, generation, repositoryId: '99', head: HEAD, base: 'main' }), /403/);
 } finally { await fixture.close(); }
 

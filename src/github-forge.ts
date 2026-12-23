@@ -989,7 +989,7 @@ export class GithubForge implements ForgeService {
   }
 
   async readChecks(p: Parameters<ForgeService['readChecks']>[0]): Promise<Omit<CheckObservation, 'key'>> {
-    return this.checks(await this.repository(p), p.head, p.base, p.rollup);
+    return this.checks(await this.repository(p, 30_000), p.head, p.base, p.rollup);
   }
 
   /**
