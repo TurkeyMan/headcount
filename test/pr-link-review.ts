@@ -103,14 +103,53 @@ try {
   assert.throws(() => call(coder, 'review_rebase', { ticket: ref, note: 'clean' }), /no PASS/);
   ok('non-trivial rebase is a new round with the same reviewer; old rebases do not leak into it');
 
+  // A packet mixing PR links with an exact source would be reviewed as a commit with no pinned head; refuse it up front.
+  const m = make('mixed packet'), mref = `T-${m}`;
+  const commit = '9'.repeat(40), artifact = 'V-1', sha = 'a'.repeat(64);
+  const writes = () => h.db.get<{ n: number }>('SELECT total_changes() n')!.n;
+  const mixedBefore = writes(), mixedReads = reads;
+  for (const extra of [
+    { commit }, { commit, branch: 'ticket/x' }, { branch: 'ticket/x' },
+    { artifact, artifact_sha256: sha }, { artifact }, { artifact_sha256: sha },
+  ]) {
+    const packet = { prs: [PR], ...extra };
+    assert.throws(() => call(coder, 'review_request', { ticket: mref, packet }), /send only packet\.prs/);
+    assert.throws(() => h.reviewRequest(coder, m, undefined, packet), /send only packet\.prs/);
+    assert.equal(writes(), mixedBefore);
+    assert.equal(reads, mixedReads);
+  }
+  ok('PR links mixed with commit, branch or artifact refuse before gh or any write, naming the PR-only form');
+
+  call(coder, 'review_request', { ticket: mref, packet: { prs: [PR] } });
+  assert.deepEqual(h.getReview(m).current_heads, [{ pr: PR, head: 'e'.repeat(40) }]);
+  ok('the same ticket then accepts a PR-only packet and pins its head');
+
   const c = make('commit only'), cref = `T-${c}`, readsBefore = reads;
-  call(coder, 'review_request', { ticket: cref, packet: { commit: '9'.repeat(40), prs: [PR], brief: 'no gh needed' } });
+  call(coder, 'review_request', { ticket: cref, packet: { commit: '9'.repeat(40), branch: 'ticket/x', brief: 'no gh needed' } });
   assert.equal(reads, readsBefore);
   const rc = h.getReview(c);
   assert.equal(rc.current_heads, undefined);
   call(h.staff(rc.reviewer.slice(1)).id, 'review_submit', { ticket: cref, round: 1, source_id: rc.source_id, verdict: 'pass', summary: 'ok', findings: [], report: 'ok' });
   assert.throws(() => call(coder, 'review_rebase', { ticket: cref, note: 'clean' }), /not requested by PR link/);
   ok('explicit commit packets are not resolved through gh and cannot be carried by review_rebase');
+
+  // A mixed round stored before the refusal stays readable, keeps its verdict and gains no pinned heads.
+  const s = make('stored mixed'), sref = `T-${s}`;
+  call(coder, 'review_request', { ticket: sref, packet: { commit: '7'.repeat(40) } });
+  const stored = packetIdentity({ commit: '7'.repeat(40), prs: [PR], brief: 'old mixed packet' });
+  h.db.run('UPDATE review_rounds SET packet_json=?, source_id=? WHERE ticket_id=?', stored.json, stored.id, s);
+  const rs = h.getReview(s);
+  assert.deepEqual(rs.packet, { commit: '7'.repeat(40), prs: [PR], brief: 'old mixed packet' });
+  assert.equal(rs.source_id, stored.id); assert.equal(rs.heads, undefined); assert.equal(rs.current_heads, undefined);
+  call(h.staff(rs.reviewer.slice(1)).id, 'review_submit', { ticket: sref, round: 1, source_id: stored.id, verdict: 'pass', summary: 'ok', findings: [], report: 'ok' });
+  const passed = JSON.parse(call(coder, 'review_get', { ticket: sref }));
+  assert.throws(() => call(coder, 'review_request', { ticket: sref, packet: rs.packet }), /send only packet\.prs/);
+  assert.deepEqual(JSON.parse(call(coder, 'review_get', { ticket: sref })), passed);
+  assert.equal(passed.result.verdict, 'pass'); assert.equal(h.ticket(s).status, 'signed_off');
+  assert.match(call(coder, 'ticket_get', { ticket: sref }), /PASS/);
+  assert.equal(h.getReview(s).current_heads, undefined);
+  assert.throws(() => call(coder, 'review_rebase', { ticket: sref, note: 'clean' }), /not requested by PR link/);
+  ok('a stored mixed round stays readable, keeps its PASS, and is never given synthesized heads');
 } finally {
   h.db.raw.close(); rmSync(dir, { recursive: true, force: true });
 }

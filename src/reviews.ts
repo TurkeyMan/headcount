@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 const line = z.string().trim().min(1).max(160).refine(s => !/[\r\n]/.test(s), 'Use one line');
-export const reviewPacketSchema = z.object({
+const storedPacketSchema = z.object({
   commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).optional(),
   branch: line.optional(),
   artifact: z.string().regex(/^V-[1-9]\d*$/).optional(),
@@ -12,6 +12,12 @@ export const reviewPacketSchema = z.object({
   brief: z.string().trim().max(8000).optional(),
 }).strict().refine(p => !!p.commit || !!(p.artifact && p.artifact_sha256) || p.prs.length > 0, 'Provide PR link(s), or for work with no PR an exact commit or artifact ID plus SHA-256')
   .refine(p => !!p.artifact === !!p.artifact_sha256, 'Artifact ID and SHA-256 must be supplied together');
+
+// Keep historical mixed packets valid for source identity. Only new PR requests must use links alone.
+export const reviewPacketSchema = storedPacketSchema.refine(
+  p => !p.prs.length || !(p.commit || p.branch || p.artifact || p.artifact_sha256),
+  'For PR review, send only packet.prs. The harness pins each head. Omit commit, branch, artifact and artifact_sha256.',
+);
 /** T-243: the head each PR had when the harness read it at request time. Never supplied by the author. */
 export type PinnedHead = { pr: string; head: string };
 export const reviewFindingSchema = z.object({
@@ -75,7 +81,7 @@ export function criteriaChecklist(snapshot: RoundCriterion[]): string {
 export function packetIdentity(packet: ReviewPacket, heads?: PinnedHead[]) {
   // Explicit field order makes object-key ordering irrelevant to retry identity. Absent fields drop out of the JSON,
   // so packets written before T-243 keep their source IDs.
-  const p = reviewPacketSchema.parse(packet);
+  const p = storedPacketSchema.parse(packet);
   const canonical = { commit: p.commit, branch: p.branch, artifact: p.artifact, artifact_sha256: p.artifact_sha256, prs: p.prs,
     heads: heads?.length ? heads.map(h => ({ pr: h.pr, head: h.head })) : undefined, brief: p.brief || undefined };
   return { json: JSON.stringify(canonical), id: createHash('sha256').update(JSON.stringify(canonical)).digest('hex') };
