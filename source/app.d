@@ -7,7 +7,7 @@ import std.typecons : Nullable;
 
 import headcount.company : Company;
 import headcount.company.context : defaultCompany;
-import headcount.company.types : HeadcountError, StaffId, StaffKind, StaffStatus;
+import headcount.company.types : CannotServe, HeadcountError, StaffId, StaffKind, StaffStatus;
 import headcount.db : DB, found;
 
 enum USAGE = "usage: headcount <command>
@@ -24,7 +24,8 @@ enum USAGE = "usage: headcount <command>
                             from headcount.conf beside the program, or the file named, and a flag wins over the file;
                             with --port 0 a free port is taken, and said once it answers; with --attached the server
                             belongs to the program that started it: it stops when it reads a line saying stop on standard
-                            input or that input ends, and exits with 42 when it is to be started again
+                            input or that input ends, and exits with 42 when it is to be started again; it exits with
+                            43 when its port is taken, and with 44 when another server is running its company
   stop [--config <file>] [--within 60]
                             ask the server running here to stop, ending its turns so that the next one resumes them,
                             and wait for it to go
@@ -135,7 +136,8 @@ int main(string[] args)
     catch (HeadcountError e)
     {
         stderr.writeln(e.msg);
-        code = 1;
+        auto refused = cast(CannotServe) e;
+        code = refused is null ? 1 : refused.why;
     }
     if (args.length > 1 && args[1] == "serve")
     {
@@ -291,7 +293,8 @@ private int run(string[] args)
                 import core.thread : Thread;
                 import core.time : msecs;
 
-                if (tries == 40) throw new HeadcountError("Port " ~ web.port.to!string ~ " could not be listened on: another server is probably answering there. Stop it, or give another with --port.");
+                // The program that started an attached one can choose another port, and is not kept waiting.
+                if (tries == (attached ? 4 : 40)) throw new CannotServe(CannotServe.Because.portTaken, "Port " ~ web.port.to!string ~ " could not be listened on: another server is probably answering there. Stop it, or give another with --port.");
                 Thread.sleep(500.msecs);
             }
         }
@@ -386,7 +389,7 @@ private int run(string[] args)
                 try drive(host, &say);
                 catch (Exception e)
                 {
-                    if (c.company is company) throw new HeadcountError(e.msg);
+                    if (c.company is company) throw cast(HeadcountError) e is null ? new HeadcountError(e.msg) : e;
                     say("[host] " ~ c.company.db.context.id ~ " is not scheduled: " ~ e.msg);
                     continue;
                 }

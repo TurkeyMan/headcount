@@ -194,7 +194,7 @@ final class HostLoop : Host
         // Two hosts on one company would each take the other's turns for ones cut short, and run them again.
         auto other = company.host.elsewhere();
         if (!other.isNull)
-            throw new Exception("Another host is running this company (process " ~ other.get.pid.to!string ~ ", last heard " ~ other.get.at ~ "). Stop it first.");
+            throw new CannotServe(CannotServe.Because.companyRunning, "Another host is running this company (process " ~ other.get.pid.to!string ~ ", last heard " ~ other.get.at ~ "). Stop it first.");
         warnHomesInCheckout();
         sweepHomes(Clock.currTime(UTC()), true);
         log("[host] previous exit: " ~ (leftClean() ? "clean" : "unclean or first start"));

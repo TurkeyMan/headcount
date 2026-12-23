@@ -28,6 +28,24 @@ class HeadcountError : Exception
     }
 }
 
+/// Why a server could not start, for a program that starts one and acts on the exit code.
+class CannotServe : HeadcountError
+{
+    enum Because
+    {
+        portTaken = 43,
+        companyRunning = 44, /// another host is running the company
+    }
+
+    immutable Because why;
+
+    this(Because why, string msg)
+    {
+        super(msg);
+        this.why = why;
+    }
+}
+
 noreturn fail(string msg, string file = __FILE__, size_t line = __LINE__)
 {
     throw new HeadcountError(msg, file, line);
