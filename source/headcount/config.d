@@ -125,6 +125,20 @@ bool truthy(string value, string key)
     }
 }
 
+/// The whole number a setting's value is, within bounds.
+long wholeNumber(string value, string key, long least, long most)
+{
+    import std.conv : ConvException, to;
+
+    long number;
+    bool read = true;
+    try number = value.to!long;
+    catch (ConvException) read = false;
+    if (!read || number < least || number > most)
+        throw new ConfigError("\"" ~ key ~ "\" must be a whole number from " ~ least.to!string ~ " to " ~ most.to!string ~ ", not \"" ~ value ~ "\".");
+    return number;
+}
+
 unittest
 {
     import std.exception : collectExceptionMsg;
@@ -137,6 +151,9 @@ unittest
     assert(collectExceptionMsg(parseConfig("port=1\nport=2", "x.conf")) == `x.conf line 2: "port" is set twice`);
     assert(truthy("Yes", "paused") && !truthy("", "paused") && !truthy("off", "paused"));
     assert(collectExceptionMsg(truthy("maybe", "paused")) == `"paused" must be true or false, not "maybe".`);
+    assert(wholeNumber("8", "max_agents", 1, 64) == 8);
+    foreach (wrong; ["none", "0", "65", "", "4.5", "99999999999999999999"])
+        assert(collectExceptionMsg(wholeNumber(wrong, "max_agents", 1, 64)) == `"max_agents" must be a whole number from 1 to 64, not "` ~ wrong ~ `".`);
     // No key is listed twice, and none shares a variable with another.
     bool[string] keys, variables;
     foreach (s; SETTINGS)

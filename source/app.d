@@ -225,7 +225,7 @@ private int run(string[] args)
         import std.stdio : stdout;
         import headcount.host : HostLoop, HostOptions;
 
-        import headcount.config : ConfigError, loadConfig, truthy;
+        import headcount.config : ConfigError, loadConfig, truthy, wholeNumber;
 
         // A task's stack is taken from the system whole, and there is one for every request and event stream under way and
         // for every thread that wakes this one: the library's 16 MB each came to gigabytes. Nothing here goes deep, and what
@@ -241,8 +241,18 @@ private int run(string[] args)
         const port = either(flag(args, "port"), "port"), authDb = flag(args, "auth-db"), max = either(flag(args, "max"), "max_agents");
         const noHost = toggle(args, "no-host"), attached = toggle(args, "attached");
         bool paused = toggle(args, "paused");
-        try paused = paused || truthy(settings.get("paused", ""), "paused");
-        catch (ConfigError e) throw new HeadcountError(settingsFile ~ ": " ~ e.msg);
+        ushort listenOn;
+        size_t most = HostOptions.init.maxConcurrent;
+        long slowSql;
+        // All are looked at before anything is started or changed, wherever they were set.
+        try
+        {
+            paused = paused || truthy(settings.get("paused", ""), "paused");
+            listenOn = cast(ushort) wholeNumber(port.length ? port : environment.get("PORT", "4780"), "port", 0, ushort.max);
+            if (max.length) most = cast(size_t) wholeNumber(max, "max_agents", 1, 1000);
+            if (auto slow = environment.get("HEADCOUNT_SLOW_SQL_MS", null)) slowSql = wholeNumber(slow, "slow_sql_ms", 1, int.max);
+        }
+        catch (ConfigError e) throw new HeadcountError((settingsFile.length ? settingsFile ~ ": " : "") ~ e.msg);
         auto webDir = flag(args, "web-dir");
         if (args.length) throw new HeadcountError(USAGE);
         if (settingsFile.length) writeln("Settings read from ", settingsFile);
@@ -265,12 +275,12 @@ private int run(string[] args)
         scope (exit) store.close();
         Mount[] mounts;
         foreach (c; companies) mounts ~= Mount(c.company.db.context.id, c.name, c.company);
-        auto web = new Web(store, mounts, new WebFiles(webDir), (port.length ? port : environment.get("PORT", "4780")).to!ushort);
+        auto web = new Web(store, mounts, new WebFiles(webDir), listenOn);
         web.routes = companyRoutes();
         web.remember = rememberLifetime(environment.get("HARNESS_REMEMBER_DAYS", "30"));
         // Diagnostics: HEADCOUNT_LOG_REQUESTS=1 reports each request's cost, HEADCOUNT_SLOW_SQL_MS=n each statement of n ms or more.
         web.logRequests = environment.get("HEADCOUNT_LOG_REQUESTS", "") == "1";
-        if (auto slow = environment.get("HEADCOUNT_SLOW_SQL_MS", null)) DB.slowMs = slow.to!long;
+        if (slowSql) DB.slowMs = slowSql;
         if (auto origin = environment.get("HARNESS_PUBLIC_ORIGIN", null)) web.publicOrigin = exactOrigin(origin, "HARNESS_PUBLIC_ORIGIN");
         if (auto origins = environment.get("HARNESS_ALLOWED_ORIGINS", null))
         {
@@ -354,7 +364,7 @@ private int run(string[] args)
                 keepHiddenConsole();
             }
             // All the companies' turns run in one room, so that --max is the most the machine runs.
-            auto room = new Room(max.length ? max.to!size_t : HostOptions.init.maxConcurrent);
+            auto room = new Room(most);
             // Companies that run on the same sign-in share what each learns of its usage and its limits.
             auto signIns = companies.length > 1 ? new SignIns((string line) => say(line)) : null;
             Company[string] running;
@@ -425,7 +435,7 @@ private int run(string[] args)
 
             whenLetGo(() nothrow { exitEventLoop(); });
         }
-        web.settings = [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", (max.length ? max.to!size_t : HostOptions.init.maxConcurrent).to!string],
+        web.settings = [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", most.to!string],
             ["Settings file", settingsFile.length ? settingsFile : "none"], ["Web client", webDir.length ? webDir : "none"]];
         writeln("Headcount is answering at http://127.0.0.1:", web.port, webDir is null ? " (API only: no web client directory given)" : "");
         stdout.flush();
