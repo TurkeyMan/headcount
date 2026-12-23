@@ -1775,6 +1775,9 @@ export class Host {
           resume: s.sdk_session_id ?? undefined,
           // T-7: the harness's record is the transcript's durable copy: every entry is mirrored into it, and a resume is served from it
           sessionStore: this.records.claudeStore(sessionId) as never,
+          // The SDK otherwise batches mirror frames until a result or size threshold. Store-backed resumes write
+          // their native transcript under a temporary config directory, outside our configured-profile fallback.
+          sessionStoreFlush: 'eager',
           abortController: ac,
           extraArgs: { 'replay-user-messages': null },
         },
