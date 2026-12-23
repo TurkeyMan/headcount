@@ -45,8 +45,30 @@ struct Account
     Nullable!UsageReading usage() const
     {
         if (usage_json.get("").length == 0) return Nullable!UsageReading.init;
-        return Nullable!UsageReading(deserializeJson!UsageReading(parseJsonString(usage_json.get)));
+        return Nullable!UsageReading(parsed(usage_json.get));
     }
+}
+
+// The reading a text holds. An account is looked up far more often than it is read anew, so the last texts are kept parsed.
+private UsageReading parsed(string text)
+{
+    enum KEPT = 64;
+    static UsageReading[string] kept;
+    if (auto known = text in kept) return copyOf(*known);
+    auto reading = deserializeJson!UsageReading(parseJsonString(text));
+    if (kept.length >= KEPT) kept = null;
+    kept[text] = reading;
+    return copyOf(reading);
+}
+
+// A reading whose lists are its own, for a caller that changes it.
+private UsageReading copyOf(UsageReading r)
+{
+    import std.traits : isAssociativeArray, isDynamicArray, isSomeString;
+
+    static foreach (i, F; typeof(UsageReading.tupleof))
+        static if ((isDynamicArray!F && !isSomeString!F) || isAssociativeArray!F) r.tupleof[i] = r.tupleof[i].dup;
+    return r;
 }
 
 /// A subscription plan an account names, which prices its usage.
@@ -310,6 +332,14 @@ unittest
     {
         return deserializeJson!UsageReading(parseJsonString(json));
     }
+
+    // What a caller does to an account's reading stays with that caller.
+    Account read;
+    read.usage_json = `{"ok":true,"windows":[{"label":"Week","used_pct":10}],"model_first_seen":{"a":null}}`;
+    auto mine = read.usage.get;
+    mine.windows[0].label = "Changed";
+    mine.model_first_seen["b"] = "now";
+    assert(read.usage.get.windows[0].label == "Week" && read.usage.get.model_first_seen.length == 1);
 
     // A reading round-trips, absent parts stay absent, and fields this version does not know are ignored.
     auto stored = parse(`{"ok":true,"checked_at":"` ~ past ~ `","future_field":1,"default_model":"b",

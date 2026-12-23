@@ -404,7 +404,7 @@ final class Presence
         foreach (x; db.list!Session(only ? "SELECT * FROM sessions WHERE staff_id" ~ whose ~ " ORDER BY id DESC LIMIT 1"
             : "SELECT * FROM sessions WHERE id IN (SELECT MAX(id) FROM sessions GROUP BY staff_id)")) s.last[x.staff_id] = x;
         foreach (p; db.list!Position("SELECT * FROM positions")) s.positions[p.id] = p;
-        foreach (row; db.all("SELECT staff_id, position_id FROM seats WHERE until IS NULL OR until>? ORDER BY id", s.at.timestamp))
+        foreach (row; db.all("SELECT staff_id, position_id FROM seats WHERE until IS NULL OR until>? ORDER BY id", company.org.seatMoment))
             s.seats[StaffId(row["staff_id"].get!long)] ~= PositionId(row["position_id"].get!long);
         foreach (staffId, held; s.seats)
             if (held.any!(id => s.positions[id].kind == PositionKind.worker && s.positions[id].slug.canFind("review"))) s.reviewers[staffId] = true;
@@ -461,11 +461,21 @@ final class Presence
             Nullable!long tokens_in, tokens_out, cache_read, cache_write, cache_write_5m, cache_write_1h, context_tokens;
         }
 
-        foreach (session; sessions)
+        Turn[] read(SessionId session)
+        {
+            Turn[] turns;
             foreach (r; db.list!Row("SELECT session_id, runtime, at, started_at, last_call_at, tokens_in, tokens_out, cache_read, cache_write, cache_write_5m, cache_write_1h,
                 context_tokens FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 20", session))
-                s.turns[r.session_id] ~= Turn(r.runtime, r.at, r.started_at, r.last_call_at, r.tokens_in, r.tokens_out, r.cache_read, r.cache_write, r.cache_write_5m, r.cache_write_1h,
-                r.context_tokens);
+                turns ~= Turn(r.runtime, r.at, r.started_at, r.last_call_at, r.tokens_in, r.tokens_out, r.cache_read, r.cache_write, r.cache_write_5m, r.cache_write_1h,
+                    r.context_tokens);
+            return turns;
+        }
+
+        foreach (session; sessions)
+        {
+            auto turns = db.derive("recent turns", () => read(session), session);
+            if (turns.length) s.turns[session] = turns;
+        }
     }
 
     private Nullable!Warmth warmthOf(Survey s, const Session x)

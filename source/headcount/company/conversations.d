@@ -1032,6 +1032,8 @@ unittest
     assert(collectExceptionMsg(company.conversations.page(ConversationPage())) == "Mine requires a bound caller");
     assert(collectExceptionMsg(company.conversations.page(ConversationPage(member: ada, limit: 101))) == "Page size must be 1–100");
     assert(company.conversations.page(ConversationPage(mode: IndexMode.discover)).searchRequired);
+    // The latest first. The rest are given times of their own, for they were all made within a millisecond or so.
+    company.db.run("UPDATE conversations SET updated_at='2026-01-01T00:00:0' || id || '.000Z' WHERE id<>?", group);
     auto p1 = company.conversations.page(ConversationPage(member: ada, limit: 2));
     assert(p1.rows.length == 2 && p1.hasMore && p1.rows[0].id == "C-2" && p1.rows[1].id == "C-4");
     auto p2 = company.conversations.page(ConversationPage(member: ada, limit: 2, cursor: p1.nextCursor.get));
