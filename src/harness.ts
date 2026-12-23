@@ -3074,33 +3074,87 @@ export class Harness {
     return afterFailure ? latest?.type !== 'ticket.status' || latest.failedCandidate !== candidateId : !!latest;
   }
 
-  private currentCiSignoff(ticketId: number, candidate: SignoffCandidate, gated = true) {
+  private resolveCiSignoff(ticketId: number, pending: PendingForgeSignoff, gated: boolean, carry = false): SignoffCandidate | undefined {
+    const { candidate } = pending;
     const ticket = this.ticket(ticketId), signoff = candidate.signoff;
     if ((gated && !this.ticketCiEnabled(ticket)) || this.ciSignoffBinding(ticket) !== candidate.binding
-      || this.staff(candidate.by).status !== 'active' || this.itemsOf('ticket', ticketId).some(item => item.state === 'open')) return false;
+      || this.itemsOf('ticket', ticketId).some(item => item.state === 'open')) return;
     const declared = [...this.codeRefs(ticketId).map(ref => ref.pr_url).filter(Boolean),
       ...(ticket.result?.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/g) ?? [])];
-    if (declared.some(pr => !signoff.heads?.some(head => head.pr === pr))) return false;
+    if (declared.some(pr => !signoff.heads?.some(head => head.pr === pr))) return;
     const round = this.db.get<ReviewRound>('SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1', ticketId);
-    if (signoff.mode === 'author') return ticket.assignee_id === candidate.by
-      && (!round || (!!round.superseded_at && (!round.result_json || JSON.parse(round.result_json).verdict !== 'changes_requested')));
+    const actor = this.staff(candidate.by);
+    if (signoff.mode === 'author') {
+      if (actor.status === 'active' && ticket.assignee_id === actor.id
+        && (!round || (!!round.superseded_at && (!round.result_json || JSON.parse(round.result_json).verdict !== 'changes_requested')))) return candidate;
+      return;
+    }
     if (signoff.mode !== 'review' || !round || round.superseded_at || round.result_event_id !== signoff.review_event_id
-      || !round.result_json || JSON.parse(round.result_json).verdict !== 'pass') return false;
-    return JSON.stringify(this.roundHeads(round).current_heads) === JSON.stringify(signoff.heads);
+      || !round.result_json || JSON.parse(round.result_json).verdict !== 'pass') return;
+    const latest = this.db.get<{ id: number }>(`SELECT id FROM events WHERE type='review.requested' AND entity_type='ticket'
+      AND entity_id=? ORDER BY id DESC LIMIT 1`, ticketId);
+    const item = this.db.get<Item>('SELECT * FROM items WHERE id=?', round.item_id);
+    // The immutable PASS was submitted by an active reviewer. Finalizing it does not assign them new work.
+    if (latest?.id !== round.request_event_id || item?.state !== 'done' || item.reviewer_id !== round.reviewer_id
+      || actor.id !== round.reviewer_id || actor.id === ticket.owner_id || actor.id === ticket.assignee_id
+      || actor.deleted_at || (actor.status !== 'active' && actor.status !== 'retired')) return;
+    const heads = this.roundHeads(round);
+    if (JSON.stringify(heads.current_heads) === JSON.stringify(signoff.heads)) return candidate;
+    if (carry && heads.heads && heads.current_heads && signoff.heads?.length
+      && this.ciRebaseChainMatches(round, pending, heads.heads, heads.rebases)) {
+      return { ...candidate, signoff: { ...signoff, heads: heads.current_heads } };
+    }
+  }
+
+  private ciRebaseChainMatches(round: ReviewRound, pending: PendingForgeSignoff, pinned: PinnedHead[],
+    rebases: NonNullable<ReturnType<Harness['roundHeads']>['rebases']>): boolean {
+    const current = new Map(pinned.map(head => [head.pr, head.head]));
+    if (current.size !== pinned.length || !round.result_event_id || pending.id <= round.result_event_id) return false;
+    const matches = () => JSON.stringify([...current].map(([pr, head]) => ({ pr, head }))) === JSON.stringify(pending.candidate.signoff.heads);
+    let checked = false;
+    for (const { event, moved } of rebases) {
+      if (event > pending.id && !checked) {
+        if (!matches()) return false;
+        checked = true;
+      }
+      if (event <= round.result_event_id || !Array.isArray(moved) || !moved.length
+        || new Set(moved.map(move => move.pr)).size !== moved.length) return false;
+      for (const { pr, from, to } of moved) {
+        if (!current.has(pr) || current.get(pr) !== from || from === to || !/^[a-f0-9]{40}$/i.test(to)) return false;
+        current.set(pr, to);
+      }
+    }
+    return checked;
   }
 
   pendingForgeSignoff(ticketId: number, gated = true): PendingForgeSignoff | undefined {
     const pending = this.latestForgeSignoff(ticketId);
-    if (!pending || this.ciSignoffStatusChanged(ticketId, pending.id) || !this.currentCiSignoff(ticketId, pending.candidate, gated)) return;
+    return pending && this.waitingForgeSignoff(ticketId, pending) && this.resolveCiSignoff(ticketId, pending, gated) ? pending : undefined;
+  }
+
+  private waitingForgeSignoff(ticketId: number, pending: PendingForgeSignoff) {
     const status = this.ticket(ticketId).status;
-    if (status === 'in_progress' || (status === 'review' && pending.candidate.signoff.mode === 'review')) return pending;
+    return (status === 'in_progress' || (status === 'review' && pending.candidate.signoff.mode === 'review'))
+      && !this.ciSignoffStatusChanged(ticketId, pending.id);
+  }
+
+  /** Renew a waiting candidate transactionally, including candidates stranded by an earlier Serve build. */
+  private refreshPendingForgeSignoff(ticketId: number): boolean {
+    return this.db.tx(() => {
+      const pending = this.latestForgeSignoff(ticketId);
+      if (!pending || !this.waitingForgeSignoff(ticketId, pending)) return false;
+      const candidate = this.resolveCiSignoff(ticketId, pending, true, true);
+      if (!candidate) return false;
+      if (candidate !== pending.candidate) this.recordPendingForgeSignoff(ticketId, candidate);
+      return true;
+    });
   }
 
   /** Tickets waiting on CI, oldest candidate first, for the host poller. */
   pendingForgeSignoffTickets(): number[] {
     return this.db.all<{ id: number }>(`SELECT t.id FROM tickets t JOIN forge_ci_projects g ON g.project_id=t.project_id
       WHERE g.enforced=1 AND t.status IN ('in_progress','review') AND EXISTS (SELECT 1 FROM events e WHERE e.entity_type='ticket' AND e.entity_id=t.id
-        AND e.type='ticket.ci_pending') ORDER BY t.id`).map(row => row.id).filter(id => this.pendingForgeSignoff(id));
+        AND e.type='ticket.ci_pending') ORDER BY t.id`).map(row => row.id).filter(id => this.refreshPendingForgeSignoff(id));
   }
 
   /** Signed-off tickets the merge poller may complete. Independent of the CI gate. */
@@ -3120,22 +3174,23 @@ export class Harness {
     return released;
   }
 
-  /** A failed candidate cannot promote until the assignee explicitly retries with the same exact evidence. */
+  /** A failed candidate requires an explicit retry on its recorded heads or their valid carried heads. */
   resubmitForgeSignoff(ticketId: number, by: number): boolean {
     const retry = () => {
       const pending = this.latestForgeSignoff(ticketId), ticket = this.ticket(ticketId);
       if (!pending || ticket.status !== 'in_progress' || ticket.assignee_id !== by || this.staff(by).status !== 'active'
-        || this.ciSignoffStatusChanged(ticketId, pending.id, true) || !this.recordedCiFailure(ticketId, pending.id)
-        || !this.currentCiSignoff(ticketId, pending.candidate)) return;
-      return pending;
+        || this.ciSignoffStatusChanged(ticketId, pending.id, true) || !this.recordedCiFailure(ticketId, pending.id)) return;
+      const candidate = this.resolveCiSignoff(ticketId, pending, true, true);
+      if (candidate) return { id: pending.id, candidate };
     };
     const pending = retry(), heads = pending?.candidate.signoff.heads;
     if (!pending || !heads?.length) return false;
     const liveHeads = this.readPrHeads(heads.map(head => head.pr), 'sign-off');
     if (JSON.stringify(liveHeads) !== JSON.stringify(heads)) return false;
     return this.db.tx(() => {
-      if (retry()?.id !== pending.id) return false;
-      this.recordPendingForgeSignoff(ticketId, { ...pending.candidate, retryAfter: this.recordedCiFailure(ticketId, pending.id) });
+      const current = retry();
+      if (current?.id !== pending.id || JSON.stringify(current.candidate.signoff.heads) !== JSON.stringify(heads)) return false;
+      this.recordPendingForgeSignoff(ticketId, { ...current.candidate, retryAfter: this.recordedCiFailure(ticketId, current.id) });
       return true;
     });
   }
@@ -5052,6 +5107,7 @@ export class Harness {
         summary: `T-${t.id}: the author recorded a trivial rebase; your round ${r.round} PASS stands. ${lines}. Note: ${text}. No action needed.`,
         payload: { request_event_id: r.request_event_id, round: r.round, moved, note: text } });
       this.logTicket(t.id, by, 'note', `Trivial rebase, round ${r.round} PASS kept: ${lines} (${text})`);
+      this.refreshPendingForgeSignoff(t.id);
       // T-247: the PASS now covers the new head, so a PR the host could not mark ready (its head had moved) can be marked now.
       this.queuePrActions(t.id, r.request_event_id, 'ready', moved.map(m => m.pr), by);
       return { recorded: event, round: r.round, moved, note: text,
