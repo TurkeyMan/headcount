@@ -178,7 +178,8 @@ export async function pollForgeCi(h: Harness, ticket: number, policy: () => CiPo
   }
   if (!complete) return;
   for (const failed of pending.candidate.retryAfter ?? []) {
-    const retest = checks.find(check => check.key.forge === failed.key.forge && check.key.authority === failed.key.authority
+    const retest = checks.find(check => check.head === failed.head
+      && check.key.forge === failed.key.forge && check.key.authority === failed.key.authority
       && check.key.connection === failed.key.connection && check.key.repository === failed.key.repository && check.key.change === failed.key.change
       && check.suite === failed.suite && check.name === failed.name && check.publisher === failed.publisher);
     if (retest && retest.attempt <= failed.attempt) return;
