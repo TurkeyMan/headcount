@@ -1,0 +1,466 @@
+/// Command-line entry point.
+module app;
+
+import std.conv : to;
+import std.stdio : stderr, stdin, writeln;
+import std.typecons : Nullable;
+
+import headcount.company : Company;
+import headcount.company.context : defaultCompany;
+import headcount.company.types : HeadcountError, StaffId, StaffKind, StaffStatus;
+import headcount.db : DB, found;
+
+enum USAGE = "usage: headcount <command>
+
+  init                      create or migrate the company database (HARNESS_HOME)
+  auth-bootstrap --username <name> [--email <address>] [--name <display>] (--as <handle> | --grant <company>:<handle>...)
+                            create the server's first administrator, acting as that person in every company or as the
+                            one named in each; the password is read from standard input
+  serve [--config <file>] [--port 4780] [--web-dir <directory>] [--auth-db <file>] [--max 4] [--no-host] [--paused]
+        [--attached]
+                            run the company's agents, at most --max turns at once, and answer the web API, and the web
+                            client when a directory is given; with --no-host it only answers, and with --paused all
+                            agents are paused before any is started, until someone resumes them; settings are read
+                            from headcount.conf beside the program, or the file named, and a flag wins over the file;
+                            with --port 0 a free port is taken, and said once it answers; with --attached the server
+                            belongs to the program that started it: it stops when it reads a line saying stop on standard
+                            input or that input ends, and exits with 42 when it is to be started again
+  stop [--config <file>] [--within 60]
+                            ask the server running here to stop, ending its turns so that the next one resumes them,
+                            and wait for it to go
+  mcp [--as <handle>]       serve the tools on standard input and output: as the session named by HARNESS_SESSION and
+                            HARNESS_TOKEN, else as that person";
+
+// The value of `--name value` in the arguments, removing both; null when absent.
+private string flag(ref string[] args, string name)
+{
+    import std.algorithm : countUntil, remove;
+
+    const at = args.countUntil("--" ~ name);
+    if (at < 0) return null;
+    if (at + 1 >= args.length) throw new HeadcountError("--" ~ name ~ " needs a value.");
+    const value = args[at + 1];
+    args = args.remove(at, at + 1);
+    return value;
+}
+
+// Whether `--name` is among the arguments, removing it.
+private bool toggle(ref string[] args, string name)
+{
+    import std.algorithm : countUntil, remove;
+
+    const at = args.countUntil("--" ~ name);
+    if (at < 0) return false;
+    args = args.remove(at);
+    return true;
+}
+
+private string authPath(string home, string explicit)
+{
+    import std.path : absolutePath, buildPath;
+    import std.process : environment;
+
+    return absolutePath(explicit.length ? explicit : environment.get("HARNESS_AUTH_DB", buildPath(home, "auth.db")));
+}
+
+/**
+ * The companies a server answers for, opened: those `companies.json` in its home lists, or else the one
+ * `HARNESS_HOME` names, or else the one inside its home, which is made when the home is new. `home` is where the server keeps what is its own, `HARNESS_SERVE_HOME` when that is set.
+ */
+private auto served(out string home)
+{
+    import std.file : exists;
+    import std.path : buildPath;
+    import std.process : environment;
+    import std.string : strip;
+    import headcount.company.context : resolvePath;
+    import headcount.company.registry : holdHome, openAll, Opened, readRegistry;
+
+    const explicit = environment.get("HARNESS_SERVE_HOME", null);
+    if (explicit !is null && !explicit.strip.length) throw new HeadcountError("Serve home must be a nonempty path.");
+    home = explicit is null ? defaultCompany().home : resolvePath(explicit);
+    holdHome(home);
+    const list = buildPath(home, "companies.json");
+    if (exists(list)) return openAll(readRegistry(list));
+    // A home that has users had companies too: without its list this is a mistake, not a new home.
+    if (explicit !is null && environment.get("HARNESS_HOME", null) is null && exists(buildPath(home, "auth.db")) && !exists(defaultCompany().dbPath))
+        throw new HeadcountError("Provide a companies.json registry in the Serve home, or set HARNESS_HOME for single-company operation.");
+    auto company = new Company(new DB(defaultCompany()));
+    return [Opened(company, nameOf(company))];
+}
+
+// Ask the server of this home to stop and wait for it to go. Its companies are not opened: this may be another version's program.
+private int stopServer(long seconds)
+{
+    import core.thread : Thread;
+    import core.time : MonoTime, msecs, dur;
+    import std.file : exists;
+    import std.path : buildPath;
+    import std.process : environment;
+    import headcount.company.context : CompanyContext, resolvePath;
+    import headcount.company.host : askToStop, hostIn, processRuns;
+    import headcount.company.registry : readRegistry;
+
+    const home = environment.get("HARNESS_SERVE_HOME", null), list = home.length ? buildPath(resolvePath(home), "companies.json") : null;
+    // The server listens to the first of its companies.
+    const CompanyContext context = list.length && exists(list) ? new CompanyContext(readRegistry(list).companies[0].home) : defaultCompany();
+    const pid = hostIn(context);
+    if (!pid)
+    {
+        writeln("No server is running here.");
+        return 0;
+    }
+    askToStop(context, pid);
+    const until = MonoTime.currTime + dur!"seconds"(seconds);
+    while (processRuns(pid))
+    {
+        if (MonoTime.currTime >= until) throw new HeadcountError("The server (process " ~ pid.to!string ~ ") has not stopped within " ~ seconds.to!string ~ " seconds.");
+        Thread.sleep(100.msecs);
+    }
+    writeln("The server (process ", pid, ") has stopped.");
+    return 0;
+}
+
+// The name a company goes by: its registered one, else the product's.
+private string nameOf(Company company)
+{
+    auto record = company.db.get("SELECT name FROM company WHERE singleton=1");
+    return record.found ? record["name"].get!string : "Headcount";
+}
+
+int main(string[] args)
+{
+    int code;
+    try code = run(args[1 .. $]);
+    catch (HeadcountError e)
+    {
+        stderr.writeln(e.msg);
+        code = 1;
+    }
+    if (args.length > 1 && args[1] == "serve")
+    {
+        import core.stdc.stdlib : _Exit;
+        import std.stdio : stdout;
+
+        // All a server holds has been put away by now, but threads may still wait on a vendor's client. The runtime
+        // would free the memory they use while they run, so the process ends here, and they with it.
+        try
+        {
+            stdout.flush();
+            stderr.flush();
+        }
+        catch (Exception) {}
+        _Exit(code);
+    }
+    return code;
+}
+
+private int run(string[] args)
+{
+    import headcount.web.signin : Grant, Registration, SignIn, SignInError;
+
+    const command = args.length ? args[0] : "help";
+    if (args.length) args = args[1 .. $];
+    switch (command)
+    {
+    case "init":
+        auto context = defaultCompany();
+        auto db = new DB(context);
+        db.close();
+        writeln("Database ready at ", context.dbPath);
+        return 0;
+    case "auth-bootstrap":
+        import std.string : chomp;
+
+        import std.algorithm : canFind, countUntil, map;
+        import std.array : array, split;
+
+        const username = flag(args, "username"), email = flag(args, "email"), display = flag(args, "name"), handle = flag(args, "as"), authDb = flag(args, "auth-db");
+        string[] named;
+        while (args.canFind("--grant")) named ~= flag(args, "grant");
+        if (!username.length || (!handle.length && !named.length) || args.length) throw new HeadcountError(USAGE);
+        string serveHome;
+        auto companies = served(serveHome);
+        scope (exit) foreach (c; companies) c.company.close();
+        Grant[] grants;
+        string name;
+        void grant(Company company, string who)
+        {
+            auto row = company.db.get("SELECT id,name FROM staff WHERE handle=? AND kind='human' AND status='active'", who);
+            if (!row.found) throw new HeadcountError("Company " ~ company.db.context.id ~ " has no active local human @" ~ who ~ ".");
+            grants ~= Grant(0, company.db.context.id, row["id"].get!long);
+            if (!name.length) name = row["name"].get!string;
+        }
+
+        if (handle.length)
+            foreach (c; companies) grant(c.company, handle);
+        foreach (pair; named)
+        {
+            const parts = pair.split(":");
+            const at = parts.length == 2 && parts[1].length ? companies.map!(c => c.company.db.context.id).array.countUntil(parts[0]) : -1;
+            if (at < 0) throw new HeadcountError("Each grant must name a mounted company and an active local human.");
+            grant(companies[at].company, parts[1]);
+        }
+        auto store = new SignIn(authPath(serveHome, authDb));
+        scope (exit) store.close();
+        if (store.hasUsers) throw new HeadcountError("The first Serve user already exists.");
+        const password = stdin.readln().chomp;
+        if (!password.length) throw new HeadcountError("A password must be supplied on standard input.");
+        try store.createUser(Registration(username, email.length ? Nullable!string(email) : Nullable!string.init, display.length ? display : name, password),
+            Nullable!(Grant[])(grants));
+        catch (SignInError e) throw new HeadcountError(e.msg);
+        writeln("Administrator created. Sign in at /login.");
+        return 0;
+    case "serve":
+        import std.conv : to;
+        import std.process : environment;
+        import vibe.core.core : exitEventLoop, runEventLoop;
+        import headcount.web.api : companyRoutes, hostSharedFolders;
+        import headcount.web.files : WebFiles;
+        import headcount.web.server : exactOrigin, listen, Mount, Web;
+        import headcount.web.signin : rememberLifetime;
+
+        import std.stdio : stdout;
+        import headcount.host : HostLoop, HostOptions;
+
+        import headcount.config : ConfigError, loadConfig, truthy;
+
+        const asGiven = args.dup;
+        // The settings file first: what it sets is in place before anything reads a setting, and a flag given here wins over it.
+        string[string] settings;
+        string settingsFile;
+        try settings = loadConfig(flag(args, "config"), settingsFile);
+        catch (ConfigError e) throw new HeadcountError(e.msg);
+        string either(string given, string key) => given.length ? given : settings.get(key, null);
+        const port = either(flag(args, "port"), "port"), authDb = flag(args, "auth-db"), max = either(flag(args, "max"), "max_agents");
+        const noHost = toggle(args, "no-host"), attached = toggle(args, "attached");
+        bool paused = toggle(args, "paused");
+        try paused = paused || truthy(settings.get("paused", ""), "paused");
+        catch (ConfigError e) throw new HeadcountError(settingsFile ~ ": " ~ e.msg);
+        auto webDir = flag(args, "web-dir");
+        if (args.length) throw new HeadcountError(USAGE);
+        if (settingsFile.length) writeln("Settings read from ", settingsFile);
+        if (webDir is null) webDir = environment.get("HARNESS_WEB_DIR", null);
+        // Asked to start again, the program starts itself anew once everything here has been put away.
+        bool again;
+        scope (exit) if (again && !attached)
+        {
+            import std.file : thisExePath;
+            import headcount.process : Console, Piped, Proc, Start;
+
+            Proc.start([thisExePath(), "serve"] ~ asGiven, Piped.none, Start(console: Console.detached));
+        }
+        string serveHome;
+        auto companies = served(serveHome);
+        scope (exit) foreach (c; companies) c.company.close();
+        // The first is the server's own: it alone restarts the program, and a pause of all its agents holds the others' too.
+        auto company = companies[0].company;
+        auto store = new SignIn(authPath(serveHome, authDb));
+        scope (exit) store.close();
+        Mount[] mounts;
+        foreach (c; companies) mounts ~= Mount(c.company.db.context.id, c.name, c.company);
+        auto web = new Web(store, mounts, new WebFiles(webDir), (port.length ? port : environment.get("PORT", "4780")).to!ushort);
+        web.routes = companyRoutes();
+        web.remember = rememberLifetime(environment.get("HARNESS_REMEMBER_DAYS", "30"));
+        // Diagnostics: HEADCOUNT_LOG_REQUESTS=1 reports each request's cost, HEADCOUNT_SLOW_SQL_MS=n each statement of n ms or more.
+        web.logRequests = environment.get("HEADCOUNT_LOG_REQUESTS", "") == "1";
+        if (auto slow = environment.get("HEADCOUNT_SLOW_SQL_MS", null)) DB.slowMs = slow.to!long;
+        if (auto origin = environment.get("HARNESS_PUBLIC_ORIGIN", null)) web.publicOrigin = exactOrigin(origin, "HARNESS_PUBLIC_ORIGIN");
+        if (auto origins = environment.get("HARNESS_ALLOWED_ORIGINS", null))
+        {
+            import std.algorithm : map;
+            import std.array : array, split;
+            import std.string : strip;
+
+            web.allowedOrigins = origins.split(",").map!(o => exactOrigin(o.strip, "HARNESS_ALLOWED_ORIGINS")).array;
+        }
+        // The port is taken before anything is changed or any agent is run: a server that cannot answer must not act on the
+        // companies either. One started to take over from another that is stopping finds the port still held for a moment.
+        typeof(listen(web)) listener;
+        // Closed before the program starts itself anew, or the new one would be handed the old socket and could never bind its own.
+        scope (exit) listener.stopListening();
+        for (auto tries = 0;; tries++)
+        {
+            try
+            {
+                listener = listen(web);
+                break;
+            }
+            catch (Exception e)
+            {
+                import core.thread : Thread;
+                import core.time : msecs;
+
+                if (tries == 40) throw new HeadcountError("Port " ~ web.port.to!string ~ " could not be listened on: another server is probably answering there. Stop it, or give another with --port.");
+                Thread.sleep(500.msecs);
+            }
+        }
+        // Given no port of its own it was handed a free one, by which it knows a request is meant for it.
+        if (!web.port) web.port = listener.bindAddresses[0].port;
+        if (paused && company.sessions.hold().isNull)
+            company.sessions.holdAll(StaffId(company.db.get("SELECT owner_id FROM company")["owner_id"].get!long), true);
+        // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
+        company.workdirs.shared_ = hostSharedFolders();
+        {
+            // Forge tokens are kept beside the sign-in database, never in a company's own.
+            import headcount.forge.tokens : TokenStore;
+            import std.path : buildPath, dirName;
+
+            auto tokens = new TokenStore(environment.get("HARNESS_FORGE_TOKEN_STORE", buildPath(dirName(authPath(serveHome, authDb)), "github-credentials")));
+            foreach (c; companies)
+            {
+                // A listing of a client's sessions that fails says where it stopped.
+                c.company.imports.log = (string line) {
+                    try stderr.writeln(line);
+                    catch (Exception) {}
+                };
+                c.company.forgeAccounts.tokens = tokens;
+                bool[string] live;
+                foreach (row; c.company.db.all("SELECT credential_ref FROM forge_accounts WHERE credential_ref IS NOT NULL")) live[row["credential_ref"].get!string] = true;
+                tokens.reconcile(c.company.db.context.id, live);
+            }
+        }
+        // A host runs a company's agents. Without them the server only answers.
+        HostLoop[] hosts;
+        if (!noHost)
+        {
+            import headcount.host.dispatch : Room;
+            import headcount.host.drive : drive;
+            import headcount.host.signins : SignIns;
+            import headcount.tools : allTools;
+            import headcount.tools.mcp : McpServer;
+
+            void say(string line) nothrow
+            {
+                try
+                {
+                    writeln(line);
+                    stdout.flush();
+                }
+                catch (Exception) {}
+            }
+
+            // A client that runs console programs of its own is given this console, so that none of them opens a window.
+            {
+                import headcount.agent.client : keepHiddenConsole;
+
+                keepHiddenConsole();
+            }
+            // All the companies' turns run in one room, so that --max is the most the machine runs.
+            auto room = new Room(max.length ? max.to!size_t : HostOptions.init.maxConcurrent);
+            // Companies that run on the same sign-in share what each learns of its usage and its limits.
+            auto signIns = companies.length > 1 ? new SignIns((string line) => say(line)) : null;
+            Company[string] running;
+            // Each call has its own `one`, which what it makes goes on using.
+            HostLoop hostOf(Company one)
+            {
+                const id = one.db.context.id;
+                HostOptions options = {tools: new McpServer(allTools()), room: room, signIns: signIns};
+                if (one is company)
+                {
+                    options.log = (string line) => say(line);
+                    options.restart = {
+                        again = true;
+                        exitEventLoop();
+                    };
+                    options.halt = () => exitEventLoop();
+                }
+                else
+                {
+                    options.log = (string line) => say("[" ~ id ~ "] " ~ line);
+                    options.serveCompany = company.db.context.id;
+                    options.held = () => !company.sessions.hold().isNull;
+                }
+                // Chats between companies are carried only to one whose agents run here.
+                one.peerChats.route = (string there) {
+                    auto peer = there in running;
+                    return peer is null || *peer is one ? null : *peer;
+                };
+                return new HostLoop(one, options);
+            }
+
+            foreach (c; companies)
+            {
+                auto host = hostOf(c.company);
+                // A company that cannot start is left unscheduled; the server and the others carry on.
+                try drive(host, &say);
+                catch (Exception e)
+                {
+                    if (c.company is company) throw new HeadcountError(e.msg);
+                    say("[host] " ~ c.company.db.context.id ~ " is not scheduled: " ~ e.msg);
+                    continue;
+                }
+                hosts ~= host;
+                running[c.company.db.context.id] = c.company;
+            }
+            // A request that waits for the host sleeps as a task, and the host goes on.
+            import core.time : Duration;
+
+            web.pause = (Duration d) {
+                import vibe.core.core : sleep;
+
+                sleep(d);
+            };
+        }
+        scope (exit)
+        {
+            import core.time : MonoTime, seconds;
+            import std.algorithm : max;
+
+            // Agents are asked to pause first, and most do at once; what still runs after that is stopped.
+            HostLoop.quiet(hosts, 20.seconds);
+            const until = MonoTime.currTime + 30.seconds;
+            foreach (host; hosts) host.stop(max(1.seconds, until - MonoTime.currTime));
+        }
+        if (attached)
+        {
+            import headcount.host.attached : whenLetGo;
+
+            whenLetGo(() nothrow { exitEventLoop(); });
+        }
+        writeln("Headcount is answering at http://127.0.0.1:", web.port, webDir is null ? " (API only: no web client directory given)" : "");
+        stdout.flush();
+        {
+            import headcount.host.attached : START_AGAIN;
+
+            const left = runEventLoop();
+            return again && attached ? START_AGAIN : left;
+        }
+    case "stop":
+        import std.conv : to;
+        import headcount.config : ConfigError, loadConfig;
+
+        string settingsFile;
+        try loadConfig(flag(args, "config"), settingsFile);
+        catch (ConfigError e) throw new HeadcountError(e.msg);
+        const within = flag(args, "within");
+        if (args.length) throw new HeadcountError(USAGE);
+        return stopServer(within.length ? within.to!long : 60);
+    case "mcp":
+        import std.process : environment;
+        import headcount.tools : allTools;
+        import headcount.tools.mcp : McpServer;
+        import headcount.tools.stdio : identify, serveStdio;
+
+        // Standard output is the protocol's here: nothing else may be written to it.
+        const handle = flag(args, "as");
+        if (args.length) throw new HeadcountError(USAGE);
+        auto company = new Company(new DB(defaultCompany()));
+        scope (exit) company.db.close();
+        Nullable!StaffId person;
+        if (handle.length)
+        {
+            const named = company.org.staff(handle);
+            if (named.kind != StaffKind.human || named.status != StaffStatus.active) throw new HeadcountError("There is no active human @" ~ handle ~ " in this company.");
+            person = named.id;
+        }
+        serveStdio(new McpServer(allTools()), identify(company, environment.toAA, person));
+        return 0;
+    case "help", "--help", "-h":
+        writeln(USAGE);
+        return 0;
+    default:
+        stderr.writeln("Unknown command: ", command);
+        return 2;
+    }
+}

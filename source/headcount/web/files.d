@@ -1,0 +1,149 @@
+/**
+ * The web client's files. The server carries no client of its own: it serves the files of a directory it is
+ * pointed at, and without one every page and asset is absent.
+ */
+module headcount.web.files;
+
+import std.algorithm : all, canFind, map;
+import std.array : array, join, split;
+import std.regex : ctRegex, matchFirst;
+import std.string : endsWith, startsWith, toLower;
+import std.typecons : Nullable;
+
+private immutable string[string] MIME;
+
+shared static this()
+{
+    MIME = [
+        ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".map": "application/json; charset=utf-8",
+        ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+        ".webp": "image/webp", ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2", ".wasm": "application/wasm",
+    ];
+}
+
+// One path component that names an ordinary file or folder on every platform: no hidden names, no trailing dot
+// or space, no reserved characters, no Windows device names or alternate streams.
+private bool safeSegment(string segment)
+{
+    return segment.length && !segment.startsWith(".") && !segment.endsWith(".") && !segment.endsWith(" ")
+        && segment.matchFirst(ctRegex!`[<>:"/\\|?*%\x00-\x1f\x7f]`).empty
+        && segment.matchFirst(ctRegex!(`^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)`, "i")).empty;
+}
+
+/**
+ * The file path a request target names, from the target exactly as it was sent: before anything can
+ * normalise dot segments or backslashes away. Empty for the root; null when it is not a plain path.
+ */
+Nullable!string staticPath(string target)
+{
+    import std.string : indexOf;
+    import std.uri : decodeComponent;
+
+    const query = target.indexOf('?');
+    auto raw = (query < 0 ? target : target[0 .. query])[1 .. $];
+    if (raw.canFind('#')) return Nullable!string.init;
+    if (!raw.length) return Nullable!string("");
+    if (raw.endsWith("/")) raw = raw[0 .. $ - 1];
+    string[] parts;
+    foreach (part; raw.split("/"))
+    {
+        try parts ~= decodeComponent(part);
+        catch (Exception) return Nullable!string.init;
+    }
+    return parts.all!safeSegment ? Nullable!string(parts.join("/")) : Nullable!string.init;
+}
+
+struct WebFile
+{
+    immutable(ubyte)[] content;
+    string type;
+}
+
+final class WebFiles
+{
+    immutable string directory; /// null when no client is served
+
+    this(string configured = null)
+    {
+        import std.path : absolutePath, buildNormalizedPath;
+        import std.string : strip;
+
+        if (configured is null) return;
+        if (!configured.strip.length) throw new Exception("Use a nonempty directory for --web-dir or HARNESS_WEB_DIR.");
+        directory = buildNormalizedPath(absolutePath(configured));
+        if (file("index.html").isNull) throw new Exception("Web directory must contain a readable index.html: " ~ directory);
+    }
+
+    // A file under the root, resolved through links, that is still inside it. `missing` tells an absent file
+    // from one that exists but may not be served.
+    private static Nullable!string find(string root, string name, out bool missing)
+    {
+        import std.file : exists, isFile;
+        import std.path : buildPath, dirSeparator, isAbsolute, relativePath;
+        import headcount.company.context : realPath;
+
+        const path = buildPath(root, name);
+        if (!path.exists)
+        {
+            missing = true;
+            return Nullable!string.init;
+        }
+        try
+        {
+            const actual = realPath(path), within = relativePath(actual, root);
+            if (!within.length || within.isAbsolute || !within.split(dirSeparator).all!safeSegment || !actual.isFile) return Nullable!string.init;
+            return Nullable!string(actual);
+        }
+        catch (Exception) return Nullable!string.init;
+    }
+
+    /// A file of the client by its path below the directory; null when absent, of an unknown type, or outside it.
+    Nullable!WebFile file(string name)
+    {
+        import std.file : read;
+        import std.path : extension;
+        import headcount.company.context : realPath;
+
+        const type = extension(name).toLower in MIME;
+        if (directory is null || type is null || !name.split("/").all!safeSegment) return Nullable!WebFile.init;
+        try
+        {
+            const root = realPath(directory);
+            bool missing;
+            auto found = find(root, name, missing);
+            // A build may put assets beside the pages; only look there when the nested file is absent.
+            if (missing && name.startsWith("assets/")) found = find(root, name["assets/".length .. $], missing);
+            return found.isNull ? Nullable!WebFile.init : Nullable!WebFile(WebFile(cast(immutable(ubyte)[]) read(found.get), *type));
+        }
+        catch (Exception) return Nullable!WebFile.init;
+    }
+}
+
+unittest
+{
+    import std.exception : collectExceptionMsg;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+
+    assert(staticPath("/").get == "" && staticPath("/c/main/").get == "c/main" && staticPath("/assets/app.js?v=1").get == "assets/app.js");
+    assert(staticPath("/a%20b/c.css").get == "a b/c.css");
+    foreach (bad; ["/../x", "/a/./b", "/.env", "/a%2Fb", "/a\\b", "/con.html", "/NUL", "/a.html.", "/a:b", "/a#b", "/%zz", "/a//b", "/lpt1 .txt"])
+        assert(staticPath(bad).isNull, bad);
+
+    assert(new WebFiles().file("index.html").isNull);
+    const dir = buildPath(tempDir, "headcount-webfiles-test");
+    mkdirRecurse(buildPath(dir, "assets"));
+    scope (exit) rmdirRecurse(dir);
+    assert(collectExceptionMsg(new WebFiles(" ")) == "Use a nonempty directory for --web-dir or HARNESS_WEB_DIR.");
+    assert(collectExceptionMsg(new WebFiles(dir)) == "Web directory must contain a readable index.html: " ~ dir);
+    write(buildPath(dir, "index.html"), "<p>hi");
+    write(buildPath(dir, "assets", "app.js"), "1");
+    write(buildPath(dir, "flat.css"), "b{}");
+    write(buildPath(dir, "notes.txt"), "x");
+    auto files = new WebFiles(dir);
+    assert(files.file("index.html").get == WebFile(cast(immutable(ubyte)[]) "<p>hi", "text/html; charset=utf-8"));
+    assert(files.file("assets/app.js").get.type == "text/javascript; charset=utf-8");
+    assert(files.file("assets/flat.css").get.content == "b{}"); // found beside the pages
+    assert(files.file("notes.txt").isNull && files.file("missing.html").isNull && files.file("../index.html").isNull && files.file("assets/../index.html").isNull);
+}

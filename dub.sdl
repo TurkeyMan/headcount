@@ -1,0 +1,20 @@
+name "headcount"
+description "Headcount: an organisation of people and AI agents, with its tickets, conversations and knowledge base"
+license "ISC"
+targetType "executable"
+targetName "headcount"
+targetPath "bin"
+mainSourceFile "source/app.d"
+stringImportPaths "sql" "src/startup" "source/headcount/testdata"
+
+dependency "vibe-d:http" version="~>0.10.0"
+dependency "d2sqlite3" version="~>1.0.0"
+// d2sqlite3 supplies the API only; its bundled SQLite is too old. Link the system
+// library, or on Windows the one third_party/sqlite/build.cmd builds.
+subConfiguration "d2sqlite3" "without-lib"
+libs "sqlite3" platform="posix"
+sourceFiles "third_party/sqlite/build/sqlite3.lib" platform="windows"
+// Zstandard has no D package worth the dependency: source/headcount/zstd.d declares the few calls used.
+// Link the system library, or on Windows the one third_party/zstd/build.cmd builds.
+libs "zstd" platform="posix"
+sourceFiles "third_party/zstd/build/zstd.lib" platform="windows"

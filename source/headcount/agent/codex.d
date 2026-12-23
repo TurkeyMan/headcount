@@ -1,0 +1,619 @@
+/// Codex as an agent backend.
+module headcount.agent.codex;
+
+import std.algorithm : any, map;
+import std.datetime.systime : SysTime;
+import std.regex : ctRegex, matchFirst;
+import std.typecons : Nullable;
+
+import headcount.rawjson : Kind, Raw;
+import headcount.agent : Account, AccountKind, AgentBackend, agentBackends, External, LiveTurn, RecordLine, Sending, Turnlet, TurnSink, TurnSpec, Enforcement, NetworkAccess, Shell, Turn, UsageReading, UsageWindow, Warmth, WarmthState, WeeklyLimits;
+
+final class Codex : AgentBackend
+{
+    override string id() const
+    {
+        return "codex";
+    }
+
+    override string label() const
+    {
+        return "Codex";
+    }
+
+    override string defaultProfileDir() const
+    {
+        import std.path : buildPath;
+        import std.process : environment;
+        import headcount.agent.profile : userHome;
+
+        const named = environment.get("CODEX_HOME", "");
+        return named.length ? named : buildPath(userHome, ".codex");
+    }
+
+    /// Codex publishes no retention. A turn that read cache makes the next few minutes a fair guess, never a countdown.
+    override Warmth cacheWarmth(const Turn[] calls, AccountKind kind, SysTime now) const
+    {
+        import core.time : seconds;
+        import headcount.agent.session : timeOf;
+
+        enum LIKELY_WARM = 600.seconds;
+        auto w = observed(calls, `Codex: retention is unpublished; "likely warm" is a guess for a few minutes after a turn that read cache.`);
+        if (calls[0].cache_read.get(0) > 0 && now - timeOf(calls[0].anchor) < LIKELY_WARM) w.state = WarmthState.likelyWarm;
+        return w;
+    }
+
+    /**
+     * The confined sandbox enforces the network: the operator can turn it off for everyone, else the role
+     * decides. With full access nothing is enforced, whatever the role says.
+     */
+    override NetworkAccess network(Nullable!bool role, Shell shell) const
+    {
+        if (shell.fullAccess)
+            return NetworkAccess(role, true, Enforcement.none, role.get(true) ? "Network on (full access)" : "Network on: full access, role setting not enforced");
+        if (!shell.networkAllowed) return NetworkAccess(role, false, Enforcement.sandbox, "Network off (operator setting)");
+        return role.get(true) ? NetworkAccess(role, true, Enforcement.sandbox, "Network on") : NetworkAccess(role, false, Enforcement.sandbox, "Network off (role)");
+    }
+
+    /// A Codex account is always a sign-in; a profile may itself be signed in with an API key.
+    override void checkKind(AccountKind kind) const
+    {
+        import headcount.company.types : fail;
+
+        if (kind == AccountKind.apiKey)
+            fail(`Codex accounts are a sign-in: use kind "default" or "config_dir". To use an API key, sign that profile in with it using the Codex CLI.`);
+    }
+
+    // Codex names a rollout rollout-<time>-<thread>.jsonl in dated folders, live or archived: the thread's ID is matched whole.
+    override Transcripts transcripts(string session, string home, string profile) const
+    {
+        import std.algorithm : endsWith;
+        import std.file : dirEntries, exists, SpanMode;
+        import std.path : baseName, buildPath;
+
+        Transcripts found;
+        foreach (sub; ["sessions", "archived_sessions"])
+        {
+            const dir = buildPath(profile, sub);
+            if (!exists(dir)) continue;
+            foreach (entry; dirEntries(dir, SpanMode.depth, false))
+            {
+                const name = baseName(entry.name);
+                if (entry.isFile && (name.endsWith("-" ~ session ~ ".jsonl") || name == session ~ ".jsonl")) found.files ~= entry.name;
+            }
+        }
+        return found;
+    }
+
+    override bool claims(string model) const
+    {
+        return !model.matchFirst(ctRegex!(`^(gpt|o\d|codex)`, "i")).empty;
+    }
+
+    /// Codex serves models under many names, so anything no other vendor claims is taken to be its own.
+    override bool fits(string model, const string[] catalogue = null) const
+    {
+        return !model.length || !agentBackends.any!(b => b !is this && b.claims(model));
+    }
+
+    /// The one weekly limit of a Codex account counts every model.
+    override WeeklyLimits weeklyLimits(const UsageReading u, string model) const
+    {
+        import std.algorithm : filter;
+        import std.array : array;
+        import std.regex : ctRegex, matchFirst;
+
+        auto weekly = u.windows.filter!(w => w.weekly).map!(w => cast(UsageWindow) w).array;
+        if (weekly.length == 1 && !weekly[0].key.get("").matchFirst(ctRegex!`^codex:codex:(primary|secondary):10080$`).empty) return WeeklyLimits(weekly);
+        return weekly.length ? WeeklyLimits(null, "weekly model applicability is ambiguous") : WeeklyLimits.init;
+    }
+
+    /// The items the model of a thread saw, from the thread's lines of a record. A compaction replaces everything before it.
+    static Raw[] items(const RecordLine[] lines, Raw[] before = null)
+    {
+        Raw[] all = before;
+        foreach (l; lines)
+        {
+            if (l.src != "codex") continue;
+            const type = l.e["type"].str;
+            if (type == "compacted" && l.e["payload"]["replacement_history"].isArray) all = l.e["payload"]["replacement_history"].array;
+            else if (type == "response_item") all ~= l.e["payload"];
+        }
+        return all;
+    }
+
+    /// The text of a message item; null for one a new thread writes for itself: its instructions and its environment.
+    static string messageText(Raw item)
+    {
+        import std.string : strip;
+        import headcount.agent.record : asText;
+
+        const role = item["role"].str;
+        if (role != "user" && role != "assistant") return null;
+        const text = asText(item["content"]);
+        if (!text.strip.length) return null;
+        if (role == "user" && !text.matchFirst(ctRegex!`^\s*(<environment_context>|<user_instructions>|# AGENTS\.md|<permissions instructions>)`).empty) return null;
+        return text;
+    }
+
+    // One thing a record shows of a thread: an item of the model's history, or an action that finished inside another tool call.
+    private static struct Shown
+    {
+        Raw item;
+        bool nested;
+        string origin; // of an item read from a line of the thread's own: the thread and the line's number in it
+    }
+
+    /**
+     * What a record shows of a thread, from the thread's lines: the model's items, and where each finished, the
+     * actions taken inside another tool call. A compaction replaces the model's history; `whole` keeps what came
+     * before it and adds only what the replacement holds that is not already shown, such as Codex's summary.
+     */
+    private static Shown[] shown(const RecordLine[] lines, bool whole)
+    {
+        import headcount.agent.codexactions : isNestedAction;
+
+        import std.conv : to;
+
+        Shown[] all;
+        long[string] count; // each thread's own lines so far, numbered as its client wrote them
+        foreach (l; lines)
+        {
+            if (l.src != "codex") continue;
+            // History a forked thread brought with it was another thread's lines.
+            string origin;
+            if (!l.inherited && l.nid.length) origin = l.nid ~ ":" ~ (count[l.nid] = count.get(l.nid, -1) + 1).to!string;
+            const type = l.e["type"].str;
+            if (type == "compacted" && l.e["payload"]["replacement_history"].isArray)
+            {
+                auto replacement = l.e["payload"]["replacement_history"].array;
+                if (whole) foreach (i; unshown(all, replacement)) all ~= Shown(i);
+                else
+                {
+                    all = null;
+                    foreach (i; replacement) all ~= Shown(i);
+                }
+            }
+            else if (type == "response_item") all ~= Shown(l.e["payload"], false, origin);
+            else if (isNestedAction(l.e)) all ~= Shown(l.e["payload"]["item"], true);
+        }
+        return all;
+    }
+
+    // The items of a replacement history not already shown. Codex copies the items it keeps into the replacement, so each
+    // copy is matched to one earlier item: a message by its role and text, a call or its output by the call, anything else by its JSON.
+    private static Raw[] unshown(const Shown[] before, Raw[] replacement)
+    {
+        import headcount.agent.record : asText;
+
+        static string key(Raw i)
+        {
+            if (i["type"].str == "message") return "message\0" ~ i["role"].str ~ "\0" ~ asText(i["content"]);
+            const call = i["call_id"];
+            return call.kind != Kind.none && call.kind != Kind.null_ ? i["type"].str ~ "\0" ~ (call.isString ? call.str : call.text) : i.text;
+        }
+
+        size_t[string] copies;
+        foreach (s; before)
+            if (!s.nested) copies[key(s.item)]++;
+        Raw[] added;
+        foreach (i; replacement)
+        {
+            if (auto left = key(i) in copies)
+                if (*left)
+                {
+                    --*left;
+                    continue;
+                }
+            added ~= i;
+        }
+        return added;
+    }
+
+    override Turnlet[] visible(const RecordLine[] lines, bool seeded = true, bool whole = false) const
+    {
+        import headcount.agent.codexactions : nestedTurnlets;
+
+        Turnlet[] seen;
+        Raw[] run; // the items since the last action
+        string[] origins; // and where each was read from
+        bool[string] called;
+        string[string] names; // a result may follow its call across an action
+        void flush()
+        {
+            foreach (t; visibleItems(run, names, origins))
+            {
+                if (t.kind == Turnlet.Kind.call) called[t.id] = true;
+                seen ~= t;
+            }
+            run = null;
+            origins = null;
+        }
+
+        foreach (s; shown(lines, whole))
+        {
+            if (!s.nested)
+            {
+                run ~= s.item;
+                origins ~= s.origin;
+                continue;
+            }
+            // Each action is shown once. One whose id is a call already shown is that call made directly.
+            const id = s.item["id"].isString ? s.item["id"].str : s.item["id"].kind == Kind.none || s.item["id"].kind == Kind.null_ ? "" : s.item["id"].text;
+            flush();
+            if (!id.length || id in called) continue;
+            called[id] = true;
+            seen ~= nestedTurnlets(s.item);
+        }
+        flush();
+        return seen;
+    }
+
+    override bool archives() const
+    {
+        return true;
+    }
+
+    override Archived archive(const Account a, string[string] env, string cwd, string session, scope bool delegate() ready) const
+    {
+        import core.time : seconds;
+        import vibe.data.json : Json;
+        import headcount.agent : profileDir;
+        import headcount.agent.externals : codexArchived;
+        import headcount.agent.readings : CodexAsking;
+
+        const profile = a.kind == AccountKind.profile ? profileDir(a) : null;
+        auto asking = CodexAsking(env, cwd, profile, null, 15.seconds);
+        scope (exit) asking.close();
+        if (!ready()) return Archived.unconfirmed;
+        try asking.ask("thread/archive", Json(["threadId": Json(session)]));
+        catch (CodexAsking.Refused e)
+        {
+            // Codex answers the same for a thread already put away and for one it never had: its archive folder tells them apart.
+            if (e.msg.matchFirst(ctRegex!(`no rollout found`, "i")).empty) throw e;
+            return codexArchived(profileDir(a), session) ? Archived.archived : Archived.missing;
+        }
+        return Archived.archived;
+    }
+
+    // A forked thread's file names its history in the files of the threads before it.
+    override Earlier[] earlier(string file, string profile, string nid) const
+    {
+        import headcount.agent.codexforks : codexAncestors;
+
+        Earlier[] all;
+        foreach (e; codexAncestors(profile.length ? profile : defaultProfileDir(), file, nid)) all ~= Earlier(e.nid, e.at, e.entries);
+        return all;
+    }
+
+    // Its entries carry no id of the host's: the text is the first matching thing the user said after the thread's end when it was sent.
+    override string placed(const Sending sent, string mark, bool told) const
+    {
+        import std.conv : to;
+        import std.uuid : randomUUID;
+        import headcount.agent.record : textSha;
+        import headcount.company.types : jsSlice;
+        import headcount.rawjson : quoted;
+
+        if (!told || !sent.nid.length) return null;
+        // The second hash is of the text's start, as far as a reader of a turn in progress is shown it.
+        return `{"runtime":"codex","nid":` ~ quoted(sent.nid) ~ `,"line":` ~ sent.held.to!string ~ `,"sha":"` ~ textSha(sent.text)
+            ~ `","head":"` ~ textSha(jsSlice(sent.text, 8_000)) ~ `","d":"` ~ randomUUID().toString ~ `"}`;
+    }
+
+    override bool landable(const RecordLine l, ref long[string] counted, out Landable found) const
+    {
+        import std.conv : to;
+        import headcount.agent.record : textSha;
+
+        if (l.src != "codex" || l.inherited) return false;
+        const at = counted.get(l.nid, 0);
+        counted[l.nid] = at + 1;
+        if (l.e["type"].str != "response_item" || l.e["payload"]["type"].str != "message" || l.e["payload"]["role"].str != "user") return false;
+        const text = messageText(l.e["payload"]);
+        if (text is null) return false;
+        found = Landable("codex", l.nid ~ ":" ~ at.to!string, l.nid, textSha(text), at);
+        return true;
+    }
+
+    override string landingOf(const Landable[] among, const Raw place, const bool[string] taken) const
+    {
+        import std.conv : to;
+
+        const nid = place["nid"].str, from = place["line"].text.to!long, sha = place["sha"].str;
+        foreach (c; among)
+            if (c.src == "codex" && c.nid == nid && c.at >= from && c.sha == sha && c.origin !in taken) return c.origin;
+        return null;
+    }
+
+    /// What can be seen of a thread's items.
+    static Turnlet[] visibleItems(const Raw[] items)
+    {
+        string[string] names;
+        return visibleItems(items, names);
+    }
+
+    /// The same, when the items are a stretch of a longer run: `names` carries the names of the calls seen so far.
+    static Turnlet[] visibleItems(const Raw[] items, ref string[string] names, const string[] origins = null)
+    {
+        import headcount.agent.record : asText;
+
+        Turnlet[] seen;
+        foreach (n, i; items)
+        {
+            const type = i["type"].str;
+            switch (type)
+            {
+            case "message":
+                if (auto text = messageText(i)) seen ~= Turnlet.said(i["role"].str, text).from(n < origins.length ? origins[n] : null);
+                break;
+            case "function_call", "custom_tool_call", "local_shell_call":
+                const name = i["namespace"].truthy ? i["namespace"].str ~ "." ~ i["name"].str : i["name"].str("shell");
+                const id = i["call_id"].str;
+                names[id] = name;
+                seen ~= Turnlet.call(id, name, i["arguments"].isString ? i["arguments"].str : i["input"].isString ? i["input"].str : i["action"].exists ? i["action"].text : "{}");
+                break;
+            case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
+                const id = i["call_id"].str;
+                const output = i["output"];
+                seen ~= Turnlet.result(id, names.get(id, "tool"), asText(output.isObject && output["content"].exists && output["content"].kind != Kind.null_ ? output["content"] : output));
+                break;
+            case "web_search_call":
+                seen ~= Turnlet.call(i["id"].str(""), "web_search", i["action"].exists ? i["action"].text : "{}");
+                break;
+            default:
+            }
+        }
+        return seen;
+    }
+
+    override bool listsExternals() const
+    {
+        return true;
+    }
+
+    override External[] externals(const Account a, string[string] env, string cwd, string only = null) const
+    {
+        import headcount.agent : profileDir;
+        import headcount.agent.externals : codexExternals;
+
+        return codexExternals(env, cwd, a.kind == AccountKind.profile ? profileDir(a) : null, only);
+    }
+
+    override UsageReading reading(const Account a, string[string] env, string cwd) const
+    {
+        import headcount.agent : profileDir;
+        import headcount.agent.readings : readCodex;
+
+        return readCodex(env, cwd, a.kind == AccountKind.profile ? profileDir(a) : null);
+    }
+
+    override LiveTurn turn(TurnSpec spec, TurnSink sink) const
+    {
+        import headcount.agent.codexturn : CodexRun;
+
+        return new CodexRun(spec, sink);
+    }
+
+    // A new thread writes its own instructions and environment, so the old thread's copies are left out.
+    override string[] carried(const RecordLine[] lines, bool reasoning = true) const
+    {
+        import headcount.agent.record : asText;
+
+        string[] kept;
+        foreach (i; items(lines))
+        {
+            const type = i["type"].str;
+            if (type == "reasoning" && !reasoning) continue;
+            if (type == "message")
+            {
+                const role = i["role"].str;
+                if (role == "developer" || role == "system" || (role == "user" && messageText(i) is null && asText(i["content"]).length)) continue;
+            }
+            kept ~= i.text;
+        }
+        return kept;
+    }
+
+    override string[] retold(const Turnlet[] history) const
+    {
+        import vibe.data.json : Json;
+        import headcount.agent.record : asDialogue, fitted;
+
+        string[] items;
+        foreach (said; fitted(asDialogue(history)))
+            items ~= Json(["type": Json("message"), "role": Json(said.role),
+                "content": Json([Json(["type": Json(said.role == "user" ? "input_text" : "output_text"), "text": Json(said.text)])])]).toString;
+        return items;
+    }
+
+    override bool hostDefault() const
+    {
+        return true;
+    }
+
+    override bool sessionTiedToAccount() const
+    {
+        return true;
+    }
+
+    override string hostModelVariable() const
+    {
+        return "HARNESS_CODEX_MODEL";
+    }
+
+    override string signIn(const Account a) const
+    {
+        final switch (a.kind)
+        {
+        case AccountKind.machine: return "codex login";
+        case AccountKind.profile: return "$env:CODEX_HOME='" ~ a.value ~ "'; codex login";
+        case AccountKind.apiKey: return "set " ~ a.value ~ " where the host runs";
+        }
+    }
+}
+
+/// Turns of one model that carry the same share of their cost, summed.
+struct TurnGroup
+{
+    Nullable!string model;
+    long turns;
+    double weight; /// the share of each turn that counts here
+    Nullable!long tokens_in, tokens_out, cache_read, cache_write;
+}
+
+struct ApiRates
+{
+    double input, cached_input, output; /// USD per million tokens
+}
+
+struct ModelEstimate
+{
+    Nullable!string model;
+    long turns;
+    Nullable!double usd; /// null when the model has no known rate or its turns reported no tokens
+    Nullable!ApiRates rates;
+    Nullable!string source; /// where the rates are published
+}
+
+/**
+ * What Codex turns would have cost at API rates. Codex on a subscription reports tokens, not dollars, so
+ * this is a repricing for comparison: never a bill, and never what the subscription charged.
+ */
+struct ApiEstimate
+{
+    import vibe.data.serialization : embedNullable;
+
+    Nullable!double usd; /// null when nothing could be priced
+    bool partial = true;
+    long turns, covered_turns, unsupported_turns, missing_token_turns;
+    double omitted_write_tokens = 0;
+    ModelEstimate[] models;
+    string rate_version = API_RATE_VERSION;
+    string assumptions = "Hypothetical repricing at 2026-12-12 Standard short-context API rates. Uncached input + cache reads + output only. Cache writes excluded: duration unknown; Codex zero writes may mean unreported. Request context size and processing tier unavailable; long-context/tier adjustments, regional premiums and tools excluded. Historical rates unverified. Not a bill, subscription charge, quota conversion or guaranteed lower bound.";
+    string subscription_source = "https://learn.chatgpt.com/docs/pricing";
+    @embedNullable Nullable!string scope_; /// what was priced, when the caller names it
+}
+
+enum API_RATE_VERSION = "2026-12-12-v1";
+
+/// Standard rates for requests of up to 272K input tokens. Exact model IDs only: an alias is not guessed at.
+private immutable ApiRates[string] API_RATES;
+
+shared static this()
+{
+    API_RATES = [
+        "gpt-6-astra": ApiRates(10, 1, 50),
+        "gpt-6.1-sol": ApiRates(2, 0.1, 10),
+        "gpt-6-sol": ApiRates(2, 0.2, 10),
+        "gpt-6.1-terra": ApiRates(1, 0.05, 5),
+        "gpt-6-luna": ApiRates(0.1, 0.01, 0.5),
+    ];
+}
+
+ApiEstimate apiEstimate(const TurnGroup[] groups)
+{
+    ApiEstimate e;
+    double amount = 0;
+    size_t priced;
+    foreach (g; groups)
+    {
+        ModelEstimate m = {model: g.model, turns: g.turns};
+        e.turns += g.turns;
+        if (auto rates = g.model.get("") in API_RATES)
+        {
+            double subtotal = 0;
+            size_t known;
+            foreach (i, count; [g.tokens_in, g.cache_read, g.tokens_out])
+                if (!count.isNull && count.get >= 0)
+                {
+                    subtotal += count.get * [rates.input, rates.cached_input, rates.output][i] * g.weight / 1e6;
+                    known++;
+                }
+            if (known) e.covered_turns += g.turns;
+            if (known < 3) e.missing_token_turns += g.turns;
+            if (known) m.usd = subtotal;
+            priced += known;
+            amount += subtotal;
+            m.rates = *rates;
+            m.source = "https://developers.openai.com/api/docs/models/" ~ g.model.get;
+        }
+        else e.unsupported_turns += g.turns;
+        if (g.cache_write.get(0) > 0) e.omitted_write_tokens += g.cache_write.get * g.weight;
+        e.models ~= m;
+    }
+    if (priced) e.usd = amount;
+    return e;
+}
+
+unittest
+{
+    import headcount.agent : agentBackend;
+    import headcount.records : parseRecord;
+
+    // A thread's items for a new thread: its instructions and environment are left out, and reasoning when another account is to read it.
+    auto lines = parseRecord(`{"seq":1,"at":"t","src":"codex","nid":"a","e":{"type":"response_item","payload":{"type":"message","role":"developer","content":"Rules."}}}
+{"seq":2,"at":"t","src":"codex","nid":"a","e":{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x"}]}}}
+{"seq":3,"at":"t","src":"codex","nid":"a","e":{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello."}]}}}
+{"seq":4,"at":"t","src":"codex","nid":"a","e":{"type":"response_item","payload":{"type":"reasoning","encrypted_content":"zz"}}}
+{"seq":5,"at":"t","src":"codex","nid":"a","e":{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi."}]}}}
+`);
+    auto codex = agentBackend("codex");
+    auto all = codex.carried(lines), shared_ = codex.carried(lines, false);
+    assert(all.length == 3 && shared_.length == 2 && Raw(all[0])["content"].array[0]["text"].str == "Hello." && Raw(all[1])["type"].str == "reasoning" && Raw(shared_[1])["role"].str == "assistant");
+    // Another backend's history is retold as plain messages.
+    auto told = codex.retold([Turnlet.said("user", "Do it."), Turnlet.call("1", "shell", "ls"), Turnlet.said("assistant", "Done.")]);
+    assert(told.length == 2 && Raw(told[0])["content"].array[0]["type"].str == "input_text" && Raw(told[1])["role"].str == "assistant" && Raw(told[1])["content"].array[0]["type"].str == "output_text");
+    assert(agentBackend("claude").carried(lines) is null);
+}
+
+unittest
+{
+    import std.algorithm : canFind;
+    import std.array : join;
+    import std.conv : to;
+
+    import headcount.records : parseRecord;
+
+    static string line(int seq, string e) => `{"seq":` ~ seq.to!string ~ `,"at":"2026-12-22T10:00:00.000Z","src":"codex","nid":"x-1","e":` ~ e ~ "}";
+    static string done(string item) => `{"type":"event_msg","payload":{"type":"item_completed","item":` ~ item ~ `}}`;
+    const lines = parseRecord([
+        line(1, `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Post it"}]}}`),
+        line(2, `{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"e1","name":"exec","input":"post()"}}`),
+        // What the script ran, as each finished; the exec call itself is also reported as finished, and one action twice.
+        line(3, done(`{"type":"McpToolCall","id":"n1","server":"harness","tool":"conv_post","status":"completed","arguments":{"conversation":"C-1"},"result":{"content":[{"type":"text","text":"Posted"}]}}`)),
+        line(4, done(`{"type":"McpToolCall","id":"n1","server":"harness","tool":"conv_post","status":"completed","arguments":{},"result":{}}`)),
+        line(5, done(`{"type":"Extension","id":"e1","kind":"exec","status":"completed"}`)),
+        line(6, done(`{"type":"AgentMessage","id":"m1","text":"Done"}`)),
+        line(7, `{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"e1","output":"ok"}}`),
+        line(8, `{"type":"compacted","payload":{"replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Post it"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Summary"}]}]}}`),
+        line(9, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Posted."}]}}`),
+    ].join("\n"));
+    auto codex = new Codex;
+
+    // The saved record shows everything: the action after its exec, once, and what a compaction replaced, with only what it added.
+    assert(codex.visible(lines, true, true) == [Turnlet.said("user", "Post it"), Turnlet.call("e1", "exec", "post()"),
+        Turnlet.call("n1", "harness.conv_post", `{"conversation":"C-1"}`), Turnlet.result("n1", "harness.conv_post", "Posted"),
+        Turnlet.result("e1", "exec", "ok"), Turnlet.said("user", "Summary"), Turnlet.said("assistant", "Posted.")]);
+    // What the model still holds starts at the compaction.
+    assert(codex.visible(lines) == [Turnlet.said("user", "Post it"), Turnlet.said("user", "Summary"), Turnlet.said("assistant", "Posted.")]);
+    // A thread carried on elsewhere is given the model's items alone, never an action.
+    assert(codex.carried(lines).length == 3 && !codex.carried(lines).any!(i => i.canFind("McpToolCall")));
+
+    // A text given to the thread stands at the first matching thing the user said, at or after the line the thread had reached when it was sent.
+    import headcount.rawjson : Raw;
+
+    const whole = codex.visible(lines, true, true);
+    assert(whole[0].origin == "x-1:0" && !whole[1].origin.length && whole[6].origin == "x-1:8");
+    bool[string] taken;
+    auto place = Raw.parse(codex.placed(Sending("x-1", 0, 0, "Post it"), null, true));
+    assert(place["runtime"].str == "codex" && place["nid"].str == "x-1" && place["line"].text == "0" && place["d"].str.length == 36 && place["sha"].str == place["head"].str);
+    assert(codex.landing(lines, place, taken) == "x-1:0");
+    // One delivery takes one entry; a text sent after the entry was written, or to another thread, is not there yet.
+    taken["x-1:0"] = true;
+    assert(codex.landing(lines, place, taken) is null);
+    assert(codex.landing(lines, Raw.parse(codex.placed(Sending("x-1", 1, 0, "Post it"), null, true)), null) is null);
+    assert(codex.landing(lines, Raw.parse(codex.placed(Sending("x-2", 0, 0, "Post it"), null, true)), null) is null);
+    // The turn ending without a word from the client says nothing of where the text went.
+    assert(codex.placed(Sending("x-1", 0, 0, "Post it"), null, false) is null && codex.placed(Sending("", 0, 0, "Post it"), null, true) is null);
+}
