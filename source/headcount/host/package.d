@@ -144,11 +144,9 @@ final class HostLoop : Host
     /// Do what turns in progress have asked for.
     void attend()
     {
-        import core.time : MonoTime;
-
-        const began = MonoTime.currTime;
+        const work = Work.begin;
         if (turns !is null) turns.mail.drain();
-        slow("what turns asked", began);
+        slow("what turns asked", work);
     }
 
     private void log(string line)
@@ -417,23 +415,22 @@ final class HostLoop : Host
     }
 
     // One duty of a pass, which may fail without stopping the others.
-    private void duty(string what, scope void delegate() work)
+    private void duty(string what, scope void delegate() perform)
     {
-        import core.time : MonoTime;
-
-        const began = MonoTime.currTime;
-        try work();
+        const work = Work.begin;
+        try perform();
         catch (Exception e) log("[host] " ~ what ~ " failed: " ~ e.msg);
-        slow(what, began);
+        slow(what, work);
     }
 
-    // The host works on the thread that answers requests: what keeps it long is said, so that it can be found.
-    private void slow(string what, MonoTime began)
-    {
-        import busy = headcount.busy;
+    import headcount.busy : Work;
 
-        const spent = MonoTime.currTime - began, took = spent.total!"msecs";
-        busy.note(what, spent);
+    // The host works on the thread that answers requests: what keeps it long is said, so that it can be found.
+    private void slow(string what, const Work work)
+    {
+        import headcount.busy : note;
+
+        const took = note(what, work).total!"msecs";
         if (took >= SLOW_MS) log("[slow] " ~ what ~ " took " ~ took.to!string ~ " ms");
     }
 

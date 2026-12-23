@@ -216,7 +216,7 @@ private int run(string[] args)
     case "serve":
         import std.conv : to;
         import std.process : environment;
-        import vibe.core.core : exitEventLoop, runEventLoop;
+        import vibe.core.core : exitEventLoop, runEventLoop, setTaskStackSize;
         import headcount.web.api : companyRoutes, hostSharedFolders;
         import headcount.web.files : WebFiles;
         import headcount.web.server : exactOrigin, listen, Mount, Web;
@@ -227,6 +227,10 @@ private int run(string[] args)
 
         import headcount.config : ConfigError, loadConfig, truthy;
 
+        // A task's stack is taken from the system whole, and there is one for every request and event stream under way and
+        // for every thread that wakes this one: the library's 16 MB each came to gigabytes. Nothing here goes deep, and what
+        // is read from outside is held to a depth (`nestedWithin`).
+        setTaskStackSize(2 << 20);
         const asGiven = args.dup;
         // The settings file first: what it sets is in place before anything reads a setting, and a flag given here wins over it.
         string[string] settings;

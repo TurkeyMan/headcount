@@ -597,16 +597,15 @@ final class Web
             if (!logRequests)
             {
                 // A request that keeps the server's thread long is always said.
-                import core.time : MonoTime, usecs;
+                import core.time : usecs;
                 import std.stdio : stdout;
                 import busy = headcount.busy;
 
                 away = 0;
-                const began = MonoTime.currTime;
+                const work = busy.Work.begin;
                 auto answer = route.run(call);
                 // What it waited for elsewhere kept nobody else waiting.
-                const spent = MonoTime.currTime - began - away.usecs, took = spent.total!"msecs";
-                busy.note(busy.kind(method, path), spent);
+                const took = busy.note(busy.kind(method, path), work, away.usecs).total!"msecs";
                 if (took >= 100)
                 {
                     try
@@ -944,7 +943,11 @@ final class Web
         case "/api/serve/status":
             long running;
             foreach (m; mounts) running += m.company.db.get("SELECT COUNT(*) AS n FROM sessions WHERE status='running'")["n"].get!long;
-            return json(200, Json(["running": Json(running), "paused": held(), "restart_requested": Json(restarting)]));
+            import headcount.busy : heap;
+
+            const h = heap();
+            auto memory = Json(["used": Json(h.used), "free": Json(h.free), "collections": Json(h.collections), "stopped_ms": Json(h.collecting.total!"msecs"), "longest_ms": Json(h.longest.total!"msecs")]);
+            return json(200, Json(["running": Json(running), "paused": held(), "restart_requested": Json(restarting), "heap": memory]));
         case "/api/serve/settings":
             Json[] rows;
             foreach (s; settings) rows ~= Json(["key": Json(s[0]), "observed": Json(s[1])]);

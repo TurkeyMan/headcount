@@ -10,6 +10,8 @@ import core.sync.condition : Condition;
 import core.sync.mutex : Mutex;
 import core.thread : Thread;
 
+import headcount.busy : noteBeside, Work;
+
 private __gshared Mutex lock;
 private __gshared Condition arrived;
 private __gshared void delegate()[] jobs;
@@ -51,8 +53,10 @@ private void work()
             job = jobs[0];
             jobs = jobs[1 .. $];
         }
+        const work = Work.begin;
         try job();
         catch (Throwable) {}
+        noteBeside(work);
     }
 }
 
