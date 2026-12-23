@@ -241,7 +241,7 @@ try {
   host.tick();
   const reviewBroadcast = broadcasts(reviewer.id)[0];
   h.retire(reviewer.id);
-  assert.match(h.reviewRequest(sender.id, reviewTicket), /revived reviewer of this ticket/);
+  assert.match(String(h.reviewRequest(sender.id, reviewTicket)), /revived reviewer of this ticket/);
   assert.notEqual(h.activeSession(reviewer.id)?.id, original.id);
   assert.equal(h.inbox(reviewer.id).find(n => n.id === reviewBroadcast.id)?.read, 0);
   assert.equal(h.db.get('SELECT delivered_at FROM notices WHERE id=?', reviewBroadcast.id)?.delivered_at, null);

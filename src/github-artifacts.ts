@@ -22,7 +22,11 @@ export interface ArtifactSource {
   artifacts(target: ArtifactTarget, query: ArtifactQuery): Promise<Record<string, unknown>>;
   releases(target: ArtifactTarget, query: ReleaseQuery): Promise<Record<string, unknown>>;
   download(target: ArtifactTarget, kind: DownloadKind, id: string): Promise<Download>;
+  head(target: ArtifactTarget, pr: number, name: string): Promise<PullHead>;
 }
+
+/** A pull request's current head commit and whether it is open, closed or merged. */
+export interface PullHead { number: number; head: string; state: 'OPEN' | 'CLOSED' | 'MERGED' }
 
 /**
  * Hosts GitHub redirects downloads to: release asset storage and Actions artifact storage. A redirect anywhere else is
@@ -47,6 +51,7 @@ const PERMISSION = { artifact: 'Actions: Read', asset: 'Contents: Read' } as con
 const SCOPES = {
   actions: { actions: 'read', metadata: 'read' },
   pulls: { actions: 'read', metadata: 'read', pull_requests: 'read' },
+  pull: { metadata: 'read', pull_requests: 'read' },
   contents: { contents: 'read', metadata: 'read' },
 } as const satisfies Record<string, Record<string, 'read'>>;
 
@@ -161,6 +166,15 @@ export class GithubArtifacts implements ArtifactSource {
     });
     return { ...(pr ? { pull_request: pr } : {}), ...(sha ? { resolved_sha: sha } : {}), total_count: count(body.total_count),
       page: query.page, next_page: next ? query.page + 1 : null, runs };
+  }
+
+  async head(target: ArtifactTarget, pr: number, name: string): Promise<PullHead> {
+    const repo = await this.repo(target, 'pull');
+    if (repo.name.toLowerCase() !== name) unreadable();
+    const { body } = await this.get(repo, '/pulls/' + pr, target.signal, 'pull');
+    if (idOf(body?.number) !== String(pr) || idOf(body?.base?.repo?.id) !== target.repoId || !SHA.test(body?.head?.sha ?? '')
+      || typeof body.head.sha !== 'string' || !['open', 'closed'].includes(body.state)) unreadable();
+    return { number: pr, head: body.head.sha, state: body.merged_at || body.merged ? 'MERGED' : body.state === 'open' ? 'OPEN' : 'CLOSED' };
   }
 
   async artifacts(target: ArtifactTarget, query: ArtifactQuery) {

@@ -34,6 +34,8 @@ function seed(company: Company) {
   company.hire({ handle: 'owner', kind: 'human', position: 'manager' });
   company.hire({ handle: 'author', kind: 'agent', position: 'coder', manager: 'owner' });
   company.prHeadReader = () => ({ head, state: 'OPEN' });
+  // These fixtures run no artifact runner; the head comes from the stub above, as for a repository with no forge link.
+  company.forgeHeadReader = () => undefined;
   const owner = company.staff('owner').id, author = company.staff('author').id;
   const call = (staffId: number, name: string, args: Record<string, unknown> = {}) =>
     callTool({ h: company, staffId, home: company.context.home }, name, args);

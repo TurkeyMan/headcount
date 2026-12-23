@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { DB } from './db.ts';
 import { Harness, HarnessError } from './harness.ts';
+import { forgePrHeads } from './forge-artifacts.ts';
 import { CompanyContext, companyRootKey } from './company.ts';
 import { CompanyRegistry } from './company-registry.ts';
 import { checkCompany, readCompany, type CompanyRecord } from './company-registration.ts';
@@ -69,6 +70,12 @@ export class FencedHarness extends Harness {
       throw error;
     } finally { this.placed = null; }
   }
+  // Only the Host of a company Serve runs reads PR heads through its forge account; nothing here would ever run the read.
+  override forgeHeadReader: Harness['forgeHeadReader'] = (...args) => {
+    const read = forgePrHeads(...args);
+    if (read) throw new HarnessError('Reading this PR head needs the company forge account, which only a Serve running this company can use.');
+    return read;
+  };
   override queuePrompt(): number { throw new HarnessError('Runtime work is unavailable for this company'); }
   override handOver(): { from: number; to: number } { throw new HarnessError('Runtime work is unavailable for this company'); }
   override requestLiveHandover(): string { throw new HarnessError('Runtime work is unavailable for this company'); }
