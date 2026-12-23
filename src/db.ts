@@ -426,6 +426,23 @@ CREATE TABLE IF NOT EXISTS forge_pr_feedback_prs (
   threads TEXT, threads_at INTEGER, threads_complete INTEGER, baselined_at TEXT, observed_at TEXT, due_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (repo_id, pr_number)
 );
+-- Each merged PR, recorded once whether Serve merged it or an observer saw it merged, so the merge makes one pr.merged
+-- event. event_id is null for a merge recorded quietly because it happened before the PR was linked.
+CREATE TABLE IF NOT EXISTS forge_pr_merges (
+  repo_id TEXT NOT NULL, pr_number INTEGER NOT NULL, url TEXT NOT NULL, head TEXT NOT NULL, merge_commit TEXT NOT NULL,
+  event_id INTEGER, recorded_at TEXT NOT NULL,
+  PRIMARY KEY (repo_id, pr_number)
+);
+-- When each PR URL entered a ticket's result text; removing it from the result forgets it.
+CREATE TABLE IF NOT EXISTS ticket_result_prs (
+  ticket_id INTEGER NOT NULL REFERENCES tickets(id), pr_url TEXT NOT NULL, linked_at TEXT NOT NULL,
+  PRIMARY KEY (ticket_id, pr_url)
+);
+-- When Serve began watching each linked PR, in its observer's clock (ms). An observed merge before it is historical.
+CREATE TABLE IF NOT EXISTS forge_pr_watched (
+  repo_id TEXT NOT NULL, pr_number INTEGER NOT NULL, since INTEGER NOT NULL,
+  PRIMARY KEY (repo_id, pr_number)
+);
 -- Every PR conversation comment, review and inline review comment seen, by its immutable GitHub ID. Text is external and untrusted.
 CREATE TABLE IF NOT EXISTS forge_pr_feedback (
   repo_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('issue_comment','review','review_comment')), item_id TEXT NOT NULL,

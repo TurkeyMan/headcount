@@ -8,6 +8,7 @@ import type { ForgeBrowser, ForgeConnectStatus, ForgeService } from './forge-ser
 import type { CheckObservation, CheckSuite } from './forge-ci.ts';
 import type { PullResponse } from './forge-merge.ts';
 import { BODY_LIMIT, FEEDBACK_KINDS, type FeedbackCursors, type FeedbackItem, type FeedbackKind, type FeedbackRead, type ReviewThread, type ThreadResume } from './forge-feedback.ts';
+import { verifiedMerge } from './forge-pr-merged.ts';
 import { TITLE_LIMIT, type IssueComment, type IssueCursors, type IssueItem, type IssueListCursor, type IssuesRead } from './forge-issues.ts';
 import { HarnessError, type Harness } from './harness.ts';
 import type { StartupConfig } from './startup-config.ts';
@@ -783,14 +784,16 @@ export class GithubForge implements ForgeService {
     const number = checked(p.pullNumber, ID), repo = await this.repository(p, 30_000);
     const cursors: FeedbackCursors = structuredClone(p.cursors);
     const pull = await this.conditional(repo.path + '/pulls/' + number, repo, cursors.pull);
+    let merge: FeedbackRead['merge'];
     if (pull.status === 200) {
       if (idOf(pull.body.number) !== number || idOf(pull.body.base?.repo?.id) !== p.repositoryId || !['open', 'closed'].includes(pull.body.state))
         throw new Error('GitHub returned a different pull request');
       cursors.open = pull.body.state === 'open';
       cursors.pull = pull.etag ?? undefined;
+      if (!cursors.open) merge = verifiedMerge(pull.body, { number: Number(number), repoId: p.repositoryId }, this.clock());
     }
     if (cursors.open === undefined) throw new Error('GitHub did not report the pull request state');
-    if (!cursors.open) return { open: false, cursors, items: [], complete: true };
+    if (!cursors.open) return { open: false, cursors, items: [], complete: true, ...(merge ? { merge } : {}) };
     const items: FeedbackItem[] = [];
     let complete = true, inlineChanged = false, reads = 0;
     const at = this.clock();

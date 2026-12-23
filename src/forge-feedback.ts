@@ -5,6 +5,7 @@ import { now } from './db.ts';
 import { HarnessError, type Harness } from './harness.ts';
 import { forgeConnectionForTarget, type ForgeConnection, type PullKey } from './forge-merge.ts';
 import { forgeProjectConnections } from './forge-config.ts';
+import { notePrWatched, recordPrMerge, type PrMerge } from './forge-pr-merged.ts';
 
 export const FEEDBACK_KINDS = ['issue_comment', 'review', 'review_comment'] as const;
 export type FeedbackKind = typeof FEEDBACK_KINDS[number];
@@ -64,6 +65,8 @@ export interface FeedbackRead {
   threads?: ReviewThread[];
   /** False when the thread inventory hit its read bound; the next read continues it from the saved position. */
   threadsComplete?: boolean;
+  /** The verified merge, when this read found the PR merged. */
+  merge?: Omit<PrMerge, 'repoId' | 'number' | 'url'>;
 }
 
 export interface FeedbackTarget {
@@ -77,7 +80,8 @@ export type ReadFeedback = (target: FeedbackTarget, credentialRef: string, curso
 
 const PULL = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[\w.-]+)\/pull\/([1-9]\d{0,9})$/;
 const PULL_ANYWHERE = /https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/g;
-const LIVE = ['open', 'in_progress', 'blocked', 'review', 'signed_off'];
+/** Ticket statuses whose linked PRs are observed. */
+export const LIVE = ['open', 'in_progress', 'blocked', 'review', 'signed_off'];
 /** Nominal spacing of reads of one open PR; GitHub does not count unchanged conditional reads against the rate limit. */
 export const FEEDBACK_INTERVAL = 30_000;
 /** A closed PR is checked rarely in case it is reopened. */
@@ -223,8 +227,10 @@ export class ForgeFeedbackPoller {
 
   private targets() {
     const at = this.clock();
-    if (!this.cached || at - this.cached.at >= TARGET_CACHE || at < this.cached.at)
+    if (!this.cached || at - this.cached.at >= TARGET_CACHE || at < this.cached.at) {
       this.cached = { at, targets: feedbackTargets(this.h, project => this.connections(project)) };
+      for (const { target } of this.cached.targets.values()) notePrWatched(this.h, target.key.repository, Number(target.key.change), at);
+    }
     return this.cached.targets;
   }
 
@@ -263,6 +269,7 @@ export class ForgeFeedbackPoller {
       const tickets = entry.tickets.filter(id => LIVE.includes(this.h.ticket(id).status) && linkedPullRequests(this.h, id).some(same));
       if (!tickets.length) return;
       const previous = prRow(this.h, key);
+      if (result.merge) recordPrMerge(this.h, { ...result.merge, repoId: key.repository, number: prNumber, url: target.pr }, { tickets });
       const baselining = !previous?.baselined_at;
       const fresh: FeedbackItem[] = [];
       for (const item of result.items) {

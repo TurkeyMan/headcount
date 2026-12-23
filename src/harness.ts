@@ -2734,7 +2734,7 @@ export class Harness {
       fail(`@${staff.handle} cannot take new work after retirement. Choose another ticket ${field}.`);
   }
 
-  private logTicket(id: number, by: number, kind: 'note' | 'change', body: string) {
+  logTicket(id: number, by: number, kind: 'note' | 'change', body: string) {
     this.db.run('INSERT INTO ticket_log (ticket_id,author_id,kind,body,created_at) VALUES (?,?,?,?,?)', id, by, kind, excerpt(body, LOG_LINE), now());
     this.db.run('UPDATE tickets SET updated_at=? WHERE id=?', now(), id);
   }
@@ -2880,7 +2880,13 @@ export class Harness {
       if (patch.workdirs) { set('workdirs', JSON.stringify(patch.workdirs)); changes.push('workdirs updated'); }
       if (patch.tags) { this.setTags('ticket', id, patch.tags); changes.push(`tags: ${patch.tags.join(', ')}`); }
       for (const d of patch.add_depends_on ?? []) { this.db.run('INSERT OR IGNORE INTO ticket_deps VALUES (?,?)', id, this.ticket(d).id); changes.push(`depends on T-${d}`); }
-      if (patch.result !== undefined && patch.result !== before.result) { set('result', patch.result); changes.push(`result: ${excerpt(patch.result, 200)}`); loud = true; type = 'ticket.updated'; }
+      if (patch.result !== undefined && patch.result !== before.result) {
+        set('result', patch.result); changes.push(`result: ${excerpt(patch.result, 200)}`); loud = true; type = 'ticket.updated';
+        // When each PR URL entered the result, so a later merge of it is told apart from one that preceded the link.
+        const urls = [...new Set((patch.result.match(/https:\/\/github\.com\/[A-Za-z0-9-]+\/[\w.-]+\/pull\/[1-9]\d*/g) ?? []).map(url => url.toLowerCase()))];
+        this.db.run(`DELETE FROM ticket_result_prs WHERE ticket_id=? AND pr_url NOT IN (${urls.map(() => '?').join(',')})`, id, ...urls);
+        for (const url of urls) this.db.run('INSERT OR IGNORE INTO ticket_result_prs (ticket_id,pr_url,linked_at) VALUES (?,?,?)', id, url, now());
+      }
       if (patch.owner) {
         const owner = this.staff(patch.owner);
         if (owner.id !== before.owner_id) {

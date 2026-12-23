@@ -12,6 +12,7 @@ import type { PullKey } from './forge-merge.ts';
 import type { GithubForge, PullView, WriteRepo } from './github-forge.ts';
 import { issueWriteTarget, syncTicketIssues } from './ticket-forge-issues.ts';
 import { recordOwnIssueComment } from './forge-issues.ts';
+import { recordPrMerge } from './forge-pr-merged.ts';
 import { ForgeTransportError } from './forge-host.ts';
 import { ciVerdict } from './forge-ci.ts';
 
@@ -504,8 +505,8 @@ export class ForgeWriter {
     const summary = `@${this.h.staff(op.staff_id).handle} merged ${args.url} at head ${short(pull.head)} (${args.method}) through the company forge account` +
       `${green ? `, with ${green} green on that head` : ''}. The base branch ${pull.base} is now ${short(commit)}.`;
     const payload = { pr: args.url, head: pull.head, commit, method: args.method, base: pull.base, ci_gate: gate, ...(branch ? { branch } : {}) };
-    if (op.ticket_id !== null) this.h.recordPrTransition(op.ticket_id, op.staff_id, 'pr.merged', summary, payload);
-    else this.h.emit({ type: 'pr.merged', entity: ['project', op.project_id], actor: op.staff_id, project_id: op.project_id, summary, payload });
+    recordPrMerge(this.h, { repoId: op.repo_id, number, url: args.url, head: pull.head, commit, base: pull.base },
+      { actor: op.staff_id, confirmed: true, tickets: op.ticket_id === null ? [] : [op.ticket_id], project: op.project_id, summary, payload });
     return { pr: args.url, merged: true, head: pull.head, commit, method: args.method, base: pull.base,
       ...(branch ? { branch: pull.head_ref, branch_deleted: branch === 'deleted', ...(branchNote ? { branch_note: branchNote } : {}) } : {}),
       next: 'Serve advances its mirror now; worktree_fetch shows origin/' + pull.base + ' at the merge.' };
