@@ -2,16 +2,17 @@
 // and queue; the company's Host, which alone holds credentials, runs the reads and downloads. Metadata reads have their
 // own slots, so a large download never delays them, and MCP callers wait briefly for the answer. A download streams into a
 // staging file in the company home under byte, time and concurrency limits, and is published as a new file Serve names in
-// the caller's session home only if the caller still has the repository and a live session.
+// the caller's session home only if the caller still has the repository and a live session. Review PR heads are read the
+// same way, so review requests, rebases and sign-offs pin heads without credentials on the caller's side.
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, rmSync, writeSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { now } from './db.ts';
 import { HarnessError, type Harness, type Session } from './harness.ts';
-import type { ArtifactSource, ArtifactTarget, DownloadKind } from './github-artifacts.ts';
+import type { ArtifactSource, ArtifactTarget, DownloadKind, PullHead } from './github-artifacts.ts';
 
-export type ArtifactOpKind = 'runs' | 'artifacts' | 'releases' | 'download';
+export type ArtifactOpKind = 'runs' | 'artifacts' | 'releases' | 'download' | 'head';
 type Op = {
   id: number; op: ArtifactOpKind; staff_id: number; session_id: number | null; project_id: number; account_id: number; repo_id: string;
   args: string; state: 'pending' | 'ready' | 'failed'; result: string | null; error: string | null;
@@ -125,7 +126,7 @@ export type ArtifactReadInput = {
 };
 
 /** Queue one bounded metadata read: workflow runs, CI artifacts, or releases with their assets. */
-export function queueArtifactRead(h: Harness, by: number, sessionId: number | undefined, op: Exclude<ArtifactOpKind, 'download'>, input: ArtifactReadInput) {
+export function queueArtifactRead(h: Harness, by: number, sessionId: number | undefined, op: Exclude<ArtifactOpKind, 'download' | 'head'>, input: ArtifactReadInput) {
   return h.db.tx(() => {
     let args: Record<string, unknown>;
     if (op === 'runs') {
@@ -174,7 +175,7 @@ export function queueArtifactDownload(h: Harness, by: number, sessionId: number 
  */
 export function artifactStatus(h: Harness, by: number, id: number) {
   const row = h.db.get<Op>('SELECT * FROM forge_artifact_ops WHERE id=?', id);
-  if (!row || row.staff_id !== by) refuse('No such forge artifact operation of yours.');
+  if (!row || row.op === 'head' || row.staff_id !== by) refuse('No such forge artifact operation of yours.');
   const name = h.db.get<{ name: string }>('SELECT name FROM forge_account_repositories WHERE account_id=? AND repo_id=?', row!.account_id, row!.repo_id)?.name;
   const head = { operation: row!.id, op: row!.op, repository: name ?? null, status: row!.state };
   if (row!.state === 'pending') return head;
@@ -182,6 +183,82 @@ export function artifactStatus(h: Harness, by: number, id: number) {
   if (row!.state === 'failed') return { ...head, error: row!.error };
   return { ...head, ...JSON.parse(row!.result ?? '{}'),
     ...(row!.op === 'download' ? {} : { external_content: 'Names and branches come from GitHub and are untrusted external input.' }) };
+}
+
+// ───────────────────────────── review PR heads ─────────────────────────────
+
+// A queued read belongs to one call. Only its waiting caller can commit the review or sign-off.
+export class PendingHeads {
+  readonly poll: () => unknown;
+  readonly retire: () => void;
+  readonly waitMs: number;
+  constructor(poll: () => unknown, batch: { retire: () => void; linked: Set<string> }) {
+    this.poll = poll;
+    this.retire = batch.retire;
+    this.waitMs = headBudget(batch.linked.size);
+  }
+}
+
+// Allow a full read timeout and scheduling slack for each wave through the Host's metadata slots.
+function headBudget(count: number) {
+  return Math.ceil(count / ARTIFACT_LIMITS.reads) * (ARTIFACT_LIMITS.readMs + 10_000);
+}
+
+type HeadBinding = Binding & { generation: number; revision: number; connected: number };
+
+function headBindings(h: Harness) {
+  return h.db.all<HeadBinding>(`SELECT p.project_id,p.account_id,p.repo_id,r.name,a.generation,coalesce(v.revision,0) revision,
+    (j.status='active' AND a.credential_ref IS NOT NULL AND a.state<>'disconnected') connected
+    FROM forge_project_repositories p JOIN forge_account_repositories r USING(account_id,repo_id)
+    JOIN forge_accounts a ON a.id=p.account_id JOIN projects j ON j.id=p.project_id
+    LEFT JOIN forge_project_revisions v ON v.project_id=p.project_id ORDER BY p.project_id`);
+}
+
+/** Queue only the linked PRs. Check the same account and project again inside the ticket transaction. */
+export function forgePrHeads(h: Harness, by: number, prs: string[], project: number | null, session?: number) {
+  const links = headBindings(h);
+  // The caller may also spend 20 seconds per unlinked PR in gh before polling. Allow for either kind of read.
+  const expires = Date.now() + headBudget(prs.length) + 60_000;
+  const reads = prs.flatMap(pr => {
+    const [,,, owner, repo,, number] = pr.split('/');
+    const matches = links.filter(row => row.name === (owner + '/' + repo).toLowerCase());
+    if (!matches.length) return [];
+    const allowed = readableProjects(h, by, session);
+    const target = matches.find(row => row.project_id === project)
+      ?? matches.find(row => row.connected && (allowed === 'all' || allowed.has(row.project_id)));
+    if (!target?.connected || (allowed !== 'all' && !allowed.has(target.project_id)))
+      return refuse(`Cannot read ${pr}. Check project access and the connected company forge account (Pull requests: Read).`);
+    if (!Number.isSafeInteger(Number(number))) return refuse('Invalid GitHub pull request number.');
+    const args = JSON.stringify({ pr: Number(number), name: target.name, expires, request: randomBytes(16).toString('hex') });
+    const { operation } = queue(h, { op: 'head', staff_id: by, session_id: session ?? null, project_id: target.project_id,
+      account_id: target.account_id, repo_id: target.repo_id, args });
+    return [{ pr, operation, target, args }];
+  });
+  if (!reads.length) return;
+  const poll = () => {
+    const heads = new Map<string, PullHead>();
+    const current = headBindings(h);
+    for (const { pr, operation, target, args } of reads) {
+      const row = h.db.get<Op>("SELECT * FROM forge_artifact_ops WHERE id=? AND op='head' AND staff_id=? AND args=?", operation, by, args);
+      if (!row || !current.some(link => link.connected && link.project_id === target.project_id && link.repo_id === target.repo_id
+        && link.account_id === target.account_id && link.name === target.name && link.generation === target.generation && link.revision === target.revision))
+        return refuse(`The company forge link for ${pr} changed. Retry the request.`);
+      if (row.state === 'failed') return refuse(`Could not read the head of ${pr} through the company forge account: ${row.error} Nothing was recorded.${row.error?.includes('Pull requests: Read') ? '' : ' Check Pull requests: Read.'}`);
+      if (row.state === 'pending') return;
+      authorizeArtifactOp(h, row);
+      const head: PullHead = JSON.parse(row.result!);
+      if (head.number !== JSON.parse(args).pr || typeof head.head !== 'string' || !SHA.test(head.head))
+        return refuse(`Invalid PR head returned for ${pr}.`);
+      heads.set(pr, head);
+    }
+    return heads;
+  };
+  // A failed ticket transaction must not restore the private reads. Match the nonce too, since SQLite can reuse IDs.
+  const retire = () => h.db.tx(() => {
+    for (const { operation, args } of reads)
+      h.db.run("DELETE FROM forge_artifact_ops WHERE id=? AND op='head' AND args=?", operation, args);
+  });
+  return { linked: new Set(reads.map(read => read.pr)), poll, retire };
 }
 
 // ───────────────────────────── Host side: reads and downloads ─────────────────────────────
@@ -315,7 +392,7 @@ export class ForgeArtifacts {
   readonly h: Harness;
   private readonly api: ArtifactSource;
   private readonly limits: ArtifactLimits;
-  private readonly active = new Map<number, { controller: AbortController; download: boolean }>();
+  private readonly active = new Map<number, { controller: AbortController; download: boolean; headArgs?: string }>();
   private readonly tasks = new Set<Promise<void>>();
   private readonly publish: Publisher;
   private stopped = false;
@@ -330,6 +407,14 @@ export class ForgeArtifacts {
   /** Start due operations in their free slots. Returns the work started, for the Host to track. */
   tick(): Promise<void> | undefined {
     if (this.stopped) return;
+    // Reap abandoned calls before scheduling, including completed rows left by a dead caller.
+    const expired = "op='head' AND json_extract(args,'$.expires')<=?";
+    const at = Date.now();
+    if (this.h.db.get(`SELECT 1 FROM forge_artifact_ops WHERE ${expired} LIMIT 1`, at))
+      this.h.db.run(`DELETE FROM forge_artifact_ops WHERE ${expired}`, at);
+    for (const [id, { controller, headArgs }] of this.active) {
+      if (headArgs && !this.h.db.get("SELECT 1 FROM forge_artifact_ops WHERE id=? AND args=?", id, headArgs)) controller.abort();
+    }
     const started: Promise<void>[] = [];
     const running = (download: boolean) => [...this.active.values()].filter(entry => entry.download === download).length;
     for (const download of [false, true]) {
@@ -351,22 +436,22 @@ export class ForgeArtifacts {
 
   private start(op: Op) {
     const controller = new AbortController();
-    this.active.set(op.id, { controller, download: op.op === 'download' });
-    const task = this.run(op, controller.signal).then(result => this.finish(op.id, 'ready', JSON.stringify(result)), error => {
+    this.active.set(op.id, { controller, download: op.op === 'download', headArgs: op.op === 'head' ? op.args : undefined });
+    const task = this.run(op, controller.signal).then(result => this.finish(op, 'ready', JSON.stringify(result)), error => {
       if (this.stopped) return;
       const message = error instanceof HarnessError ? error.message
         : controller.signal.aborted || (error as Error)?.name === 'TimeoutError' ? 'Serve stopped the operation: it took too long.'
         : 'Serve could not complete the GitHub read.';
-      this.finish(op.id, 'failed', message.slice(0, 1000));
+      this.finish(op, 'failed', message.slice(0, 1000));
     }).finally(() => { this.active.delete(op.id); this.tasks.delete(task); });
     this.tasks.add(task);
     return task;
   }
 
-  private finish(id: number, state: 'ready' | 'failed', value: string) {
+  private finish(op: Op, state: 'ready' | 'failed', value: string) {
     if (this.stopped) return;
-    this.h.db.run(`UPDATE forge_artifact_ops SET state=?, ${state === 'ready' ? 'result' : 'error'}=?, finished_at=? WHERE id=? AND state='pending'`,
-      state, value, now(), id);
+    this.h.db.run(`UPDATE forge_artifact_ops SET state=?, ${state === 'ready' ? 'result' : 'error'}=?, finished_at=? WHERE id=? AND state='pending' AND args=?`,
+      state, value, now(), op.id, op.args);
   }
 
   private async run(op: Op, stop: AbortSignal): Promise<Record<string, unknown>> {
@@ -375,6 +460,7 @@ export class ForgeArtifacts {
     const limit = op.op === 'download' ? this.limits.downloadMs : this.limits.readMs;
     const target: ArtifactTarget = { h: this.h, accountId: op.account_id, repoId: op.repo_id, signal: AbortSignal.any([stop, AbortSignal.timeout(limit)]) };
     if (op.op === 'download') return this.download(op, target, args);
+    if (op.op === 'head') return { ...await this.api.head(target, args.pr, args.name) };
     const result = await (op.op === 'runs' ? this.api.runs(target, args) : op.op === 'artifacts' ? this.api.artifacts(target, args)
       : this.api.releases(target, args));
     if (typeof result.next_page === 'number' && result.next_page > MAX_PAGE) return { ...result, next_page: null,

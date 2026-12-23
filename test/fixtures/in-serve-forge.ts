@@ -27,6 +27,7 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
     registerCompany(ch.db, { name, owner: 'operator' });
     ch.setStartupGuidance(person.id, { company: { name, text: '' } });
     ch.defineProject({ by: person.id, slug: 'repo', name: 'Repository project' });
+    ch.forgeHeadReader = () => undefined; // Direct fixture setup has no Host. The Serve child uses the real queue.
     ch.prHeadReader = () => ({ head: HEAD, state: 'OPEN' });
     return { ch, person };
   };
@@ -79,8 +80,10 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
     const bearer = headers.get('authorization');
     calls.push({ path, method, etag: headers.get('if-none-match') ?? undefined,
       ...(bearer === 'Bearer ' + GITHUB_PAT ? { token: 'GITHUB_PAT' as const } : bearer === 'Bearer ' + CLASSIC_PAT ? { token: 'CLASSIC_PAT' as const } : {}) });
-    // Artifact reads resolve redirects themselves and refuse them otherwise; every other read treats a redirect as an error.
-    assert.equal(options?.redirect, path.includes('/actions/') ? 'manual' : 'error');
+    // Artifact and review head reads resolve redirects themselves and refuse them otherwise; every other read treats a
+    // redirect as an error.
+    if (method === 'GET' && /^\/repos\/example\/repository\/pulls\/\d+$/.test(path)) assert.ok(['manual', 'error'].includes(String(options?.redirect)));
+    else assert.equal(options?.redirect, path.includes('/actions/') ? 'manual' : 'error');
     assert.ok(options?.signal);
     const json = (data: unknown) => Response.json(data);
     if (url.origin === 'https://github.com') {
@@ -144,10 +147,11 @@ export async function inServeForgeFixture(configured = true, { peer: withPeer = 
       const merged = mergedAt !== undefined;
       const etag = merged ? '"fixture-merged"' : '"fixture"';
       if (headers.get('if-none-match') === etag) return new Response(null, { status: 304, headers: { etag } });
-      return Response.json({ number: 7, merged, merged_at: mergedAt ?? null, merge_commit_sha: merged ? 'b'.repeat(40) : null,
+      return Response.json({ number: 7, ...(options?.redirect === 'manual' && { state: merged ? 'closed' : 'open' }), merged, merged_at: mergedAt ?? null, merge_commit_sha: merged ? 'b'.repeat(40) : null,
         head: { sha: HEAD }, base: { ref: 'main', repo: { id: 42 } } }, { headers: { etag } });
     }
     if (path === '/repos/example/repository/pulls/8' && created) return json(pull(8, created));
+    if (path === '/repos/example/repository/pulls/404') return Response.json({ message: 'Not Found' }, { status: 404 });
     if (path === '/repos/example/repository/pulls/9') return json(pull(9, behindPull));
     if (/^\/repos\/example\/repository\/(issues|pulls)\/9\/(comments|reviews)$/.test(path)) return json([]);
     if (path === '/repos/example/repository/compare/main...' + HEAD) return json({ behind_by: 9, ahead_by: 1, files: [] });

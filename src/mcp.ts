@@ -8,7 +8,7 @@ import { isPeerSend, requestPeerSend } from './peer-chat-requests.ts';
 import { now } from './db.ts';
 import { companyRootKey } from './company.ts';
 import { Harness, HarnessError } from './harness.ts';
-import { callToolContentWaiting, toolLog, toolsFor } from './tools.ts';
+import { McpHeadCalls, callToolContentWaiting, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { z } from 'zod';
 
@@ -34,6 +34,8 @@ export function identify(h: Harness, env: NodeJS.ProcessEnv, fallbackStaffId?: (
 
 export async function serveStdio(ctx: Ctx) {
   const server = new McpServer({ name: 'harness', version: '1.0.0' });
+  const heads = new McpHeadCalls();
+  server.server.onclose = () => heads.close();
   const record = (line: string) => {
     if (!ctx.sessionId) return;
     mkdirSync(ctx.h.context.logsDir, { recursive: true });
@@ -43,11 +45,11 @@ export async function serveStdio(ctx: Ctx) {
     description: t.description, inputSchema: t.strict ? z.strictObject(t.shape) : z.object(t.shape),
   }]));
   for (const [name, definition] of tools) {
-    server.registerTool(name, definition, async (args: unknown) => {
+    server.registerTool(name, definition, async (args: unknown, extra) => {
       try {
         const content = ctx.sessionId && isPeerSend(ctx.h, name, args)
           ? [{ type: 'text' as const, text: await requestPeerSend(ctx.h, ctx.sessionId, process.env.HARNESS_TOKEN!, name, args) }]
-          : await callToolContentWaiting(ctx, name, args);   // attachment_view returns an image block
+          : await callToolContentWaiting({ ...ctx, heads, signal: extra.signal }, name, args);   // attachment_view returns an image block
         record(toolLog(name, args));
         return { content };
       } catch (e) {

@@ -494,7 +494,7 @@ export class GithubForge implements ForgeService {
     try { return await this.installationToken(row.installation_id, repoId, AbortSignal.timeout(7500), appPermissions); }
     catch {
       throw new HarnessError('GitHub did not issue a repository read token. The GitHub App needs ' +
-        (appPermissions.actions ? 'Actions: Read' : appPermissions.pull_requests ? 'Contents and Pull requests: Read' : 'Contents: Read') + ' on this repository.');
+        (appPermissions.actions ? 'Actions: Read' : appPermissions.pull_requests ? (appPermissions.contents ? 'Contents and Pull requests: Read' : 'Pull requests: Read') : 'Contents: Read') + ' on this repository.');
     }
   }
 

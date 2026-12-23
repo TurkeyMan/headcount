@@ -36,6 +36,17 @@ CREATE TABLE IF NOT EXISTS forge_write_ops (
 CREATE INDEX IF NOT EXISTS forge_write_ops_pending ON forge_write_ops(op, id) WHERE state='pending';
 `;
 
+const FORGE_ARTIFACT_SCHEMA = `
+CREATE TABLE IF NOT EXISTS forge_artifact_ops (
+  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('runs','artifacts','releases','download','head')),
+  staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER, project_id INTEGER NOT NULL REFERENCES projects(id),
+  account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, args TEXT NOT NULL DEFAULT '{}',
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','ready','failed')),
+  result TEXT, error TEXT, created_at TEXT NOT NULL, finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS forge_artifact_ops_pending ON forge_artifact_ops(op, id) WHERE state='pending';
+`;
+
 const MESSAGES_SCHEMA = `CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES conversations(id),
   author_id INTEGER REFERENCES staff(id), remote_author TEXT, remote_kind TEXT,
@@ -278,16 +289,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS managed_worktrees_live ON managed_worktrees(pa
 -- Agents' writes through a write-enabled forge account: pushes of their managed worktrees and PR changes. Tools queue them;
 -- the Host, which alone holds credentials, runs them. args is the validated request; result is what forge_op_status returns.
 ${FORGE_WRITE_SCHEMA}
--- Agents' reads of CI runs, artifacts and releases, and their downloads, through a linked repository's forge account. Tools
--- queue them for the Host, which alone holds credentials; result is what forge_artifact_status returns to the requester.
-CREATE TABLE IF NOT EXISTS forge_artifact_ops (
-  id INTEGER PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('runs','artifacts','releases','download')),
-  staff_id INTEGER NOT NULL REFERENCES staff(id), session_id INTEGER, project_id INTEGER NOT NULL REFERENCES projects(id),
-  account_id INTEGER NOT NULL, repo_id TEXT NOT NULL, args TEXT NOT NULL DEFAULT '{}',
-  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','ready','failed')),
-  result TEXT, error TEXT, created_at TEXT NOT NULL, finished_at TEXT
-);
-CREATE INDEX IF NOT EXISTS forge_artifact_ops_pending ON forge_artifact_ops(op, id) WHERE state='pending';
+-- Agents' reads of CI runs, artifacts, releases and review PR heads, and their downloads, through a linked repository's forge
+-- account. Tools queue them for the Host, which alone holds credentials; result is what forge_artifact_status returns.
+${FORGE_ARTIFACT_SCHEMA}
 -- Signed-off PR heads Serve has made ready (or decided not to) through a write-enabled forge account.
 CREATE TABLE IF NOT EXISTS forge_pr_ready (
   ticket_id INTEGER NOT NULL REFERENCES tickets(id), pr TEXT NOT NULL, head TEXT NOT NULL,
@@ -639,6 +643,13 @@ export class DB {
           this.raw.exec(FORGE_WRITE_SCHEMA);
           this.raw.exec('INSERT INTO forge_write_ops SELECT * FROM forge_write_ops_legacy; DROP TABLE forge_write_ops_legacy;');
         }
+        const artifactOps = this.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name='forge_artifact_ops'")!;
+        if (!artifactOps.sql.includes("'head'")) {
+          this.raw.exec('DROP INDEX forge_artifact_ops_pending; ALTER TABLE forge_artifact_ops RENAME TO forge_artifact_ops_legacy;');
+          this.raw.exec(FORGE_ARTIFACT_SCHEMA);
+          this.raw.exec('INSERT INTO forge_artifact_ops SELECT * FROM forge_artifact_ops_legacy; DROP TABLE forge_artifact_ops_legacy;');
+        }
+        this.raw.exec("CREATE INDEX IF NOT EXISTS forge_head_expiry ON forge_artifact_ops(json_extract(args,'$.expires')) WHERE op='head'");
         this.ensureColumn('forge_issue_comments', 'self_authored', 'INTEGER NOT NULL DEFAULT 0');
         this.ensureColumn('forge_issues', 'repo_seen', 'INTEGER NOT NULL DEFAULT 1');
         this.ensureColumn('forge_issue_comments', 'repo_seen', 'INTEGER NOT NULL DEFAULT 1');

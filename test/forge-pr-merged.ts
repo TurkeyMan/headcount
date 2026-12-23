@@ -92,6 +92,8 @@ try {
   const run = async () => { await scheduler.tick(); await scheduler.settled(); };
   const later = async (ms = 31_000) => { clock += ms; await run(); };
   // Sign-off pins whatever head GitHub reports now.
+  // Ticket setup uses the simulated heads directly. This fixture runs the merge scheduler without the read queue.
+  h.forgeHeadReader = () => undefined;
   h.prHeadReader = pr => ({ head: github.pulls.get(Number(pr.split('/').pop()))!.head, state: 'OPEN' });
   const call = (staffId: number, name: string, args: Record<string, unknown>) => callTool({ h, staffId, home: h.context.home }, name, args);
 

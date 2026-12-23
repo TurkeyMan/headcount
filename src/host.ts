@@ -28,7 +28,7 @@ import { forkClaudeSession } from './external-session-import.ts';
 import { geminiNativeTools, geminiRuntimeLimits, runAcpTurn, spawnAgyAcp } from './gemini-runtime.ts';
 import type { AcpProcess, AcpTurnResult } from './gemini-runtime.ts';
 import { TOOL_SCHEMA_LOOKUP } from './mcp.ts';
-import { callToolContentWaiting, toolLog, toolsFor } from './tools.ts';
+import { McpHeadCalls, callToolContentWaiting, toolLog, toolsFor } from './tools.ts';
 import type { Ctx } from './tools.ts';
 import { enclosingCheckout, prepareSessionHome, workerEnv } from './home-bootstrap.ts';
 import { startupDocuments, StartupGuidanceError } from './startup-documents.ts';
@@ -1653,12 +1653,15 @@ export class Host {
   /** A turn in Claude Code, through the Agent SDK. The harness tools are served in-process. */
   private async runClaude({ s, me, prompt, home, cwd = home, account, tag, effort, workspace = this.workspace(s), sandbox = this.sessionSandbox(s), network = this.network(s, sandbox), received }: Turn): Promise<Outcome> {
     const h = this.h, sessionId = s.id, ac = new AbortController();
-    const ctx: Ctx = { h, staffId: me.id, sessionId, home };
+    const heads = new McpHeadCalls(), toolStop = new AbortController();
+    const ctx: Ctx = { h, staffId: me.id, sessionId, home, heads };
     const server = createSdkMcpServer({
       name: 'harness',
-      tools: toolsFor(h, me.id).map(t => sdkTool(t.name, t.description, t.shape, async args => {
+      tools: toolsFor(h, me.id).map(t => sdkTool(t.name, t.description, t.shape, async (args, extra) => {
         try {
-          const content = await callToolContentWaiting(ctx, t.name, args);   // attachment_view returns an image block
+          const request = (extra as { signal?: AbortSignal } | undefined)?.signal;
+          const signal = request ? AbortSignal.any([toolStop.signal, request]) : toolStop.signal;
+          const content = await callToolContentWaiting({ ...ctx, signal }, t.name, args);   // attachment_view returns an image block
           this.transcript(sessionId, toolLog(t.name, args));
           return { content };
         } catch (e) {
@@ -1728,6 +1731,7 @@ export class Host {
       abort: () => {
         if (stopping) return;
         stopping = true;
+        toolStop.abort();
         if (typeof run?.interrupt !== 'function') return hardStop();
         stopTimer = setTimeout(hardStop, this.opts.claudeInterruptGraceMs ?? CLAUDE_INTERRUPT_GRACE_MS);
         // cancelQueued (accepted by the installed SDK, not yet in its types): messages Claude Code has read but not started must not
@@ -1836,6 +1840,8 @@ export class Host {
       error = ac.signal.aborted || stopping ? 'aborted by host' : error ?? (e as Error).message;
     } finally {
       clearTimeout(stopTimer);
+      toolStop.abort();
+      heads.close();
       close();
       for (const x of mine) handoffs.delete(x);   // the run is over: nothing of it is still on its way
     }

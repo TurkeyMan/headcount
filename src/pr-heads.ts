@@ -1,5 +1,5 @@
 // T-243: pin a review round to the PR's current head without the author typing hashes.
-// Tools are synchronous, so this is a bounded synchronous read through the operator's gh identity.
+// Only repositories without a company forge link use this bounded local gh read.
 import { spawnSync } from 'node:child_process';
 
 export type PrHead = { head: string; state: 'OPEN' | 'CLOSED' | 'MERGED' };

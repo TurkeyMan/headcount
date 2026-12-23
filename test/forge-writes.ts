@@ -650,6 +650,8 @@ try {
   setForgeCiPolicy(h, owner, { project: 'app', gate: false });
   github.pulls.get(1).draft = true;
   h.prHeadReader = () => ({ head: rewritten, state: 'OPEN' });
+  // No artifact runner here; the head comes from the stub above, as for a repository with no forge link.
+  h.forgeHeadReader = () => undefined;
   h.signOffTicket(coder, ticket, 'Verified', [pr]);
   assert.equal(h.ticket(ticket).status, 'signed_off');
   await cycle();

@@ -15,7 +15,7 @@ import { BROADCAST_TYPE, Harness, HarnessError, shortLabel, restCategory } from 
 import type { EntityRef, Session, Staff, Ticket } from './harness.ts';
 import { hostState } from './host-control.ts';
 import { buildSystemPrompt } from './host.ts';
-import { callTool } from './tools.ts';
+import { callTool, callToolWaiting, PR_HEAD_TOOLS } from './tools.ts';
 import { refreshAccounts } from './accounts.ts';
 import { recordsFor } from './records.ts';
 import { restOf, waitInputs, waitingOn } from './waiting.ts';
@@ -165,7 +165,7 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
   /** T-219: the same routes for every company, bound to that company's Harness and the request's local human.
    *  runtime: this Serve runs the company, so its worker controls, host settings and remote PR status are available. */
   const companyApp = (h: Harness, meId: number, runtime: boolean, serverAdmin: boolean, trackConversationRead: boolean,
-    forgeBrowser: ForgeBrowser | undefined, stillAuthorized: () => boolean, tokenAuthorized: () => boolean, githubForge: GithubForge | undefined) => {
+    forgeBrowser: ForgeBrowser | undefined, stillAuthorized: () => boolean, tokenAuthorized: () => boolean, githubForge: GithubForge | undefined, checkAccess: () => void) => {
   const forgeConnect = runtime ? forgeConnectOf(githubForge) : undefined;
   const workerControls = runtime;
   const { recordSize, recordWithLive, recordVersion } = recordsFor(h.context);
@@ -680,12 +680,14 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       else h.markRead(meId);
       return { ok: true };
     }],
-    ['POST /api/tool/:name', /^\/api\/tool\/(\w+)$/, (m, body) => {
+    ['POST /api/tool/:name', /^\/api\/tool\/(\w+)$/, async (m, body) => {
       // A secondary tool runs in one transaction: if any indirect path reaches the runtime fence, nothing of it commits.
       // SQLite rolls back; files are not transactional. runTool removes exactly the attachment files this call placed
-      // (the only files a classified tool writes), never another request's.
-      const run = () => callTool({ h, staffId: meId, ...(runtime ? {} : { shellAccess: false as const }) }, m[1], body ?? {});
-      const text = h instanceof FencedHarness ? h.runTool(run) : run();
+      // (the only files a classified tool writes), never another request's. Review requests, rebases and sign-offs wait
+      // briefly for the PR head read they queued for the Host, as MCP callers do.
+      const ctx = { h, staffId: meId, checkAccess, ...(runtime ? {} : { shellAccess: false as const }) };
+      const text = h instanceof FencedHarness ? h.runTool(() => callTool(ctx, m[1], body ?? {}))
+        : PR_HEAD_TOOLS.has(m[1]) ? await callToolWaiting(ctx, m[1], body ?? {}) : callTool(ctx, m[1], body ?? {});
       try { return { ok: true, result: JSON.parse(text) }; } catch { return { ok: true, result: text }; }
     }],
   ];
@@ -901,7 +903,11 @@ export function startWeb(primaryHarness: Harness, opts: { me: string; port?: num
       };
       const stillAuthorized = () => !!auth.principal(req)?.is_server_admin && tokenAuthorized();
       const routes = companyApp(runtime ?? company.h, staff.id, !!runtime, !!actor.is_server_admin,
-        pat?.scope !== 'read' && req.method !== 'HEAD', forgeBrowser, stillAuthorized, tokenAuthorized, githubForgeOf(company));
+        pat?.scope !== 'read' && req.method !== 'HEAD', forgeBrowser, stillAuthorized, tokenAuthorized, githubForgeOf(company), () => {
+          if (res.destroyed) throw new HarnessError('PR read cancelled.');
+          const current = auth.apiPrincipal(req);
+          if (!current || auth.staff(current, company)?.id !== staff.id) throw new HarnessError('Company access changed during the PR read.');
+        });
       for (const [key, pattern, handler] of routes) {
         const method = key.slice(0, key.indexOf(' '));
         const m = requestMethod === method ? pattern.exec(path) : null;

@@ -61,7 +61,7 @@ if (cmd === 'pilot-request') {
 }
 
 const { Harness, HarnessError, parseId } = await import('./harness.ts');
-const { TOOLS, callTool } = await import('./tools.ts');
+const { TOOLS, callTool, callToolWaiting, PR_HEAD_TOOLS } = await import('./tools.ts');
 const { recordsFor } = await import('./records.ts');
 const { companyName, registerCompany } = await import('./company-registration.ts');
 const { DEFAULT_COMPANY } = await import('./company.ts');
@@ -694,7 +694,8 @@ async function main() {
       break;
     }
     default:
-      if (TOOLS.some(t => t.name === cmd)) call(cmd, kv(rest));
+      if (PR_HEAD_TOOLS.has(cmd)) console.log(await callToolWaiting({ h, staffId: me() }, cmd, kv(rest)));
+      else if (TOOLS.some(t => t.name === cmd)) call(cmd, kv(rest));
       else throw new HarnessError(`Unknown command "${cmd}". Try \`harness help\`.`);
   }
 }

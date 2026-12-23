@@ -39,12 +39,6 @@ try {
   const tokenFiles = () => readdirSync(tokenPath).sort();
   const accountRows = (company: typeof h) => company.db.all<{ id: number; generation: number; credential_ref: string | null }>(
     'SELECT id,generation,credential_ref FROM forge_accounts ORDER BY id');
-  const signedOff = (company: typeof h, by: typeof operator, title: string) => {
-    const ticket = company.createTicket({ by: by.id, owner: by.handle, assignee: by.handle, title, project: 'repo' });
-    company.updateTicket(ticket, by.id, { status: 'in_progress' });
-    company.signOffTicket(by.id, ticket, 'Verified fixture', ['https://github.com/example/repository/pull/7']);
-    return ticket;
-  };
   let peerTicket = 0;
 
   // A local stand-in for github.com/example/repository that Serve's managed mirrors fetch.
@@ -77,20 +71,29 @@ try {
     return Object.assign((name: string, args: unknown) => JSON.parse(callTool({ h: company, staffId: id, sessionId: session }, name, args)), { session });
   };
   /** A tool call through the stdio MCP server that Codex and Gemini sessions use, as the worker's session. */
-  const overMcp = async (company: typeof h, call: ReturnType<typeof worker>, name: string, args: Record<string, unknown>) => {
+  // The stdio server runs with gh on PATH but signed in nowhere, as for the Claude workers that could not pin review heads.
+  const noGh = { GH_TOKEN: '', GITHUB_TOKEN: '', GH_ENTERPRISE_TOKEN: '', GH_CONFIG_DIR: join(fixture.root, 'no-gh-config') };
+  const withMcp = async <T>(company: typeof h, call: ReturnType<typeof worker>, run: (client: Client) => Promise<T>) => {
     const token = randomUUID();
     company.db.run('UPDATE sessions SET token=? WHERE id=?', token, call.session);
     const client = new Client({ name: 'forge-artifacts-fixture', version: '1' });
     await client.connect(new StdioClientTransport({ command: process.execPath, stderr: 'pipe',
       args: ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, '../src/cli.ts'), 'mcp'],
-      env: company.context.childEnv({ ...process.env, HARNESS_SESSION: String(call.session), HARNESS_TOKEN: token }) as Record<string, string> }));
-    try {
+      env: company.context.childEnv({ ...process.env, ...noGh, HARNESS_SESSION: String(call.session), HARNESS_TOKEN: token }) as Record<string, string> }));
+    try { return await run(client); } finally { await client.close(); }
+  };
+  const overMcp = (company: typeof h, call: ReturnType<typeof worker>, name: string, args: Record<string, unknown>, refused?: RegExp) =>
+    withMcp(company, call, async client => {
       const result = await client.callTool({ name, arguments: args });
       const text = (result.content as { type: string; text?: string }[]).map(part => part.text ?? '').join('\n');
+      if (refused) {
+        assert.ok(result.isError, text);
+        assert.match(text, refused);
+        return text;
+      }
       assert.ok(!result.isError, text);
-      return JSON.parse(text);
-    } finally { await client.close(); }
-  };
+      try { return JSON.parse(text); } catch { return text; }
+    });
 
   await runForgeServe(fixture, false, async ({ origin, until }) => {
     const cookie = await fixtureSession(origin, credentials);
@@ -171,9 +174,98 @@ try {
     }
     pass('each company\'s Host completes artifact reads queued through the stdio MCP server, with its own account');
 
+    // Review heads: a worker signs off through the stdio MCP server, and a person through the browser, with no gh credentials.
+    // Each company's Host reads the PR head with that company's own token; a refused read changes nothing.
+    const signoffs: [typeof h, number][] = [];
+    for (const [company, call, token] of [[peer.h, peerWorker, 'GITHUB_PAT'], [h, homeWorker, 'CLASSIC_PAT']] as const) {
+      const coder = company.staff('coder');
+      const assigned = (title: string) => {
+        const id = company.createTicket({ by: company.staff('operator').id, owner: 'operator', assignee: 'coder', title, project: 'repo' });
+        company.updateTicket(id, coder.id, { status: 'in_progress' });
+        signoffs.push([company, id]);
+        return id;
+      };
+      if (company === h) await withMcp(company, call, async client => {
+        // Hold the first wave past the server's response window. A cancelled call must retire its reads
+        // while the client remains connected, and the next batch must resume without requeueing.
+        const original = fixture.mock;
+        const seen: number[] = [];
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        fixture.mock = (async (input, init) => {
+          const match = /\/pulls\/(1[0-9][0-9])$/.exec(new URL(String(input)).pathname);
+          if (!match) return original(input, init);
+          const number = Number(match[1]);
+          if (init?.redirect === 'manual') {
+            seen.push(number);
+            if (number <= 101) await held;
+          }
+          return Response.json({ number, state: 'open', merged: false, head: { sha: HEAD }, base: { ref: 'main', repo: { id: 42 } } });
+        }) as typeof fetch;
+        try {
+          const url = (n: number) => 'https://github.com/example/repository/pull/' + n;
+          const cancelled = assigned('Cancelled review');
+          const rows = () => company.db.all("SELECT id FROM forge_artifact_ops WHERE op='head'").length;
+          const abort = new AbortController();
+          const cancelledCall = client.callTool({ name: 'review_request', arguments: {
+            ticket: cancelled, packet: { prs: [url(100)] } } }, undefined, { signal: abort.signal });
+          await until('the cancelled read reaches GitHub', () => seen.includes(100));
+          abort.abort();
+          await assert.rejects(cancelledCall);
+          await until('MCP cancellation retires the private read', () => rows() === 0);
+          const ticket = assigned('Long stdio batch');
+          const prs = Array.from({ length: 12 }, (_, i) => url(101 + i));
+          const request = { name: 'ticket_sign_off', arguments: { ticket, prs, reason: 'Checked' } };
+          const first = await client.callTool(request);
+          assert.ok(!first.isError);
+          assert.equal(JSON.parse((first.content as { text: string }[])[0].text).status, 'pending');
+          assert.equal(company.ticket(ticket).status, 'in_progress');
+          assert.equal(rows(), 12);
+          release();
+          const resumed = await client.callTool(request);
+          assert.ok(!resumed.isError, JSON.stringify(resumed.content));
+          assert.equal(company.ticket(ticket).status, 'signed_off');
+          assert.deepEqual(company.ticketSignOff(ticket)?.heads, prs.map(pr => ({ pr, head: HEAD })));
+          assert.deepEqual(seen.sort((a, b) => a - b), Array.from({ length: 13 }, (_, i) => 100 + i));
+          assert.equal(rows(), 0);
+          assert.equal(company.ticket(cancelled).status, 'in_progress');
+          assert.equal(company.db.get('SELECT 1 FROM review_rounds WHERE ticket_id=?', cancelled), undefined);
+          company.updateTicket(ticket, company.staff('operator').id, { status: 'cancelled' });
+        } finally { release(); fixture.mock = original; }
+        pass('a live stdio client cancels a review and resumes one multi-wave sign-off without duplicate reads');
+      });
+      const start: number = fixture.calls.length;
+      const ticket = assigned('Signed off over MCP');
+      await overMcp(company, call, 'ticket_sign_off', { ticket, reason: 'Small change', prs: ['https://github.com/example/repository/pull/7'] });
+      assert.equal(company.ticket(ticket).status, 'signed_off');
+      const headReads: { path: string; token?: string }[] = fixture.calls.slice(start).filter((c: { path: string }) => c.path === '/repos/example/repository/pulls/7');
+      // The peer's merge polling also reads this pull request, so look for this company's read among them.
+      assert.ok(headReads.some(c => c.token === token), 'read with that company\'s own token');
+      const refused = assigned('Unreadable PR');
+      const events = () => company.db.get<{ n: number }>("SELECT COUNT(*) n FROM events WHERE entity_type='ticket' AND entity_id=?", refused)!.n;
+      const before = events();
+      await overMcp(company, call, 'ticket_sign_off', { ticket: refused, reason: 'Small change', prs: ['https://github.com/example/repository/pull/404'] },
+        /Could not read the head of .*pull\/404 through the company forge account: GitHub reported the resource unavailable \(404\).*Pull requests: Read.*Nothing was recorded/);
+      assert.equal(company.ticket(refused).status, 'in_progress');
+      assert.equal(events(), before, 'a refused read records nothing');
+    }
+    const browserTicket = h.createTicket({ by: operator.id, owner: operator.handle, assignee: operator.handle, title: 'Signed off in the browser', project: 'repo' });
+    h.updateTicket(browserTicket, operator.id, { status: 'in_progress' });
+    const denied = await json(await api(home, '/tool/review_request', { ticket: browserTicket, packet: { prs: ['https://github.com/example/repository/pull/404'] } }), 400);
+    assert.match(denied.error, /Pull requests: Read/);
+    assert.equal(h.ticket(browserTicket).status, 'in_progress');
+    await json(await api(home, '/tool/ticket_sign_off', { ticket: browserTicket, reason: 'Small change', prs: ['https://github.com/example/repository/pull/7'] }));
+    assert.equal(h.ticket(browserTicket).status, 'signed_off', 'the browser call waits for the Host\'s read');
+    // Close these tickets so the merge of pull request 7 below completes only the peer ticket it is about.
+    for (const [company, id] of [...signoffs, [h, browserTicket] as [typeof h, number]])
+      company.updateTicket(id, company.staff('operator').id, { status: 'cancelled' });
+    pass('review heads are read by each company\'s Host for stdio MCP and browser calls, and a refused read records nothing');
+
     // The peer's own Host observes the merge, completes only the peer's ticket and advances only the peer's mirror.
     const next = pushCommit('Merged change');
-    peerTicket = signedOff(peer.h, peer.operator, 'Peer ticket');
+    peerTicket = peer.h.createTicket({ by: peer.operator.id, owner: 'operator', assignee: 'operator', title: 'Peer ticket', project: 'repo' });
+    peer.h.updateTicket(peerTicket, peer.operator.id, { status: 'in_progress' });
+    await json(await api(other, '/tool/ticket_sign_off', { ticket: peerTicket, reason: 'Verified fixture', prs: ['https://github.com/example/repository/pull/7'] }));
     await until('the peer Host reads its linked pull request', () => fixture.calls.some(c => c.path.endsWith('/pulls/7')));
     fixture.merged();
     await until('the peer merge completes its ticket', () => peer.h.ticket(peerTicket).status === 'done');

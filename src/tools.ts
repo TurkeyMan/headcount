@@ -2,6 +2,7 @@ import { commandFile, commandLogPath, commandOutput, commandResult, recordComman
 // The harness tool set. Each tool is bound to a caller identity (ctx), so an agent can only ever act as itself.
 // The same definitions serve agent sessions (as MCP tools) and humans (through the CLI).
 import { cpSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { BROADCAST_DELIVERIES, Harness, HarnessError, MIGRATION_NOT_APPLIED, IMAGE_MAX_BYTES, IMAGES_PER_MESSAGE, ITEM_KINDS, PRIORITIES, REST_CATEGORIES, TICKET_KINDS, TICKET_STATUSES, parseId, parseConversationRef, AROUND_DEFAULT, AROUND_MAX, CTX_MAX } from './harness.ts';
@@ -13,7 +14,7 @@ import { knowledgeShape, queryKnowledge } from './knowledge-query.ts';
 import { FEEDBACK_KINDS, prComments } from './forge-feedback.ts';
 import { forgeOpStatus, queueIssueWrite, queuePrClose, queuePrComment, queuePrCreate, queuePrMerge, queuePrUpdate, queueThreadResolve, queueWorktreePush } from './forge-writes.ts';
 import { forgeIssueGet, forgeIssues, subscribeForgeRepo } from './forge-issues.ts';
-import { artifactStatus, queueArtifactDownload, queueArtifactRead } from './forge-artifacts.ts';
+import { PendingHeads, artifactStatus, queueArtifactDownload, queueArtifactRead } from './forge-artifacts.ts';
 import { requestRestart } from './host-control.ts';
 import { requestWorktree, worktreeStatus } from './worktree-requests.ts';
 import { activeWorktrees, createManagedWorktree, fetchManagedWorktree, managedWorktreeStatus, removeManagedWorktree } from './managed-worktrees.ts';
@@ -31,7 +32,7 @@ import { artifactInputSchema, planInputSchema, stepInputSchema } from './finalis
 import { recordFinalisationArtifact, recordFinalisationPlan, recordFinalisationObservation, readFinalisationMetadata } from './finalisation-metadata.ts';
 
 /** shellAccess: false when the calling surface may not set Shell access, as for a secondary company in Serve. */
-export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string; shellAccess?: false };
+export type Ctx = { h: Harness; staffId: number; sessionId?: number; home?: string; shellAccess?: false; checkAccess?: () => void; heads?: McpHeadCalls; signal?: AbortSignal };
 /** wait: for a tool that queues work, the finished result of the operation it returned, or undefined while it is pending. */
 export type ToolDef = { name: string; description: string; shape: z.ZodRawShape; run: (ctx: Ctx, args: any) => unknown; humanOnly?: boolean; strict?: boolean;
   wait?: (ctx: Ctx, operation: number) => unknown };
@@ -43,6 +44,8 @@ const handles = (what: string) => z.array(z.string()).describe(what);
 const defs: ToolDef[] = [];
 const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (ctx: Ctx, a: z.infer<z.ZodObject<S>>) => unknown, strict = false,
   wait?: ToolDef['wait']) => defs.push({ name, description, shape, run: run as ToolDef['run'], strict, ...(wait ? { wait } : {}) });
+/** Tools that pin PR heads, which a linked repository's forge account reads through the Host. */
+export const PR_HEAD_TOOLS: ReadonlySet<string> = new Set(['review_request', 'review_rebase', 'ticket_sign_off']);
 const requireManager = (c: Ctx) => { if (!c.h.canManage(c.h.staff(c.staffId))) throw new HarnessError('Your position does not carry management rights for this. Ask your manager.'); };
 tool('finalisation_artifact_record', 'Append a D-103 artifact metadata declaration/version. Operator attestation requires management. No ownership verification, grant or filesystem action.', {
   ticket: id('T-12'), input: artifactInputSchema,
@@ -527,10 +530,10 @@ tool('item_set', 'Update an item. state "done": it has been addressed (checklist
 tool('review_request', 'Request independent review as assignee, owner or manager; automatic affinity chooses the reviewer. Every non-review item must be done or struck; status becomes review and the assignee stays. The packet is normally just the PR link(s): packet.prs=[url], with an optional one-line note. The harness reads each PR head itself and pins the round to it, so you type no hashes. Only for work with no PR, give an exact commit or a retained artifact plus SHA-256. The reviewer returns one verdict/report/result notice to the requester; use review_get to read it. Duplicate identical pending requests return the existing round. After corrections, enter rework and resubmit the packet for the same reviewer. Keep related follow-up patches on the same open PR and request a new round; stack PRs only when dependent changes deliberately need separate review and merge decisions. Unavailable assigned reviewers need owner action. Omit packet for compatible legacy chat/check reviews. For bounded preparation while implementation stays open, ticket_create a dedicated task with the same owner, yourself as assignee and depends_on pointing to implementation; complete only that deliverable and request its review.', {
   ticket: id('e.g. T-12'), note: z.string().optional().describe('What to look at this round. For a follow-up on a reviewed PR, cite the previous PASS round or head and describe the delta'),
   packet: reviewPacketSchema.optional().describe('For PR review, supply only packet.prs with the PR URLs. The harness pins each head. For work with no PR, supply an exact commit or a retained artifact plus SHA-256. Optional brief. Omit only for legacy chat reviews.'),
-}, (c, a) => c.h.reviewRequest(c.staffId, parseId(a.ticket), a.note, a.packet));
+}, (c, a) => c.h.reviewRequest(c.staffId, parseId(a.ticket), a.note, a.packet, c.sessionId));
 tool('review_rebase', 'Assignee only: after rebasing a PR whose latest review round PASSED (requested by PR link), record that the rebase is trivial so the PASS carries to the new head. The harness reads each PR head and records old → new with your note on the ticket. The reviewer gets a quiet notice. If the rebase resolved conflicts in changed files or changed behaviour, call review_request for a new (delta) round instead. Merging still needs green CI on the current head.', {
   ticket: id('T-n'), note: z.string().describe('One line on why it is trivial, e.g. "clean rebase, no conflicts in changed files"'),
-}, (c, a) => c.h.reviewRebase(c.staffId, parseId(a.ticket), a.note));
+}, (c, a) => c.h.reviewRebase(c.staffId, parseId(a.ticket), a.note, c.sessionId));
 tool('pr_policy_set', 'Managers: set how far behind its default branch an open ticket PR may fall before the host nudges its author to rebase (once per crossing). Omit project for the company value (default 5); give a project to override it there, or null to make the project inherit again. 0 turns the nudge off.', {
   behind_limit: z.number().int().min(0).max(1000).nullable().describe('Commits behind the default branch before the nudge; 0 = off; null clears (project: inherit company; company: back to 5)'),
   project: z.string().optional().describe('P:slug or slug; omit for the company value'),
@@ -683,7 +686,7 @@ tool('forge_ci_policy_set', 'Managers: set the required CI checks for one approv
 
 tool('ticket_sign_off', 'As the assignee, record why independent review is unnecessary and send the finished work to the owner for landing. Finish all checklist items first. Include PR links so the current heads are recorded. This creates no review verdict.', {
   ticket: id('T-n'), reason: z.string().trim().min(1), prs: z.array(z.string()).max(12).optional(),
-}, (c, a) => c.h.signOffTicket(c.staffId, parseId(a.ticket), a.reason, a.prs));
+}, (c, a) => c.h.signOffTicket(c.staffId, parseId(a.ticket), a.reason, a.prs, c.sessionId));
 
 tool('review_get', 'Read the immutable source packet and full structured review report for a ticket/round. Same all-staff read access as ticket_get. Legacy rounds remain in their linked chat. Reports remain available after sign-off; no automatic expiry.', {
   ticket: id('T-n'), round: z.number().int().positive().optional(),
@@ -913,7 +916,14 @@ export const toolsFor = (h: Harness, staffId: number): ToolDef[] =>
 
 /** Run a tool by name as a given caller; returns text suitable for a model or a terminal. */
 export function callTool(ctx: Ctx, name: string, args: unknown): string {
-  const out = runTool(ctx, name, args);
+  return toolText(runTool(ctx, name, args));
+}
+
+function toolText(out: unknown): string {
+  if (out instanceof PendingHeads) {
+    out.retire();
+    throw new HarnessError('Linked PRs require a running Serve. Use MCP or the web tool.');
+  }
   if (out instanceof ToolImage) return `${out.text}\n(An image: agents see it through attachment_view; the web UI shows it inline.)`;
   return typeof out === 'string' ? out : JSON.stringify(out, null, 1);
 }
@@ -924,27 +934,82 @@ export function callToolContent(ctx: Ctx, name: string, args: unknown): ToolCont
   return toolContent(runTool(ctx, name, args));
 }
 
-/**
- * As callToolContent, for MCP callers: a tool that queued an operation for the Host is waited on, outside any
- * transaction and yielding between checks, until it finishes or the wait runs out. Then the caller gets the same
- * operation to read later, so nobody resubmits it.
- */
-export async function callToolContentWaiting(ctx: Ctx, name: string, args: unknown, waitMs = 12_000, everyMs = 250): Promise<ToolContent[]> {
-  const out = runTool(ctx, name, args), wait = TOOLS.find(t => t.name === name)?.wait;
-  const operation = (out as { operation?: unknown; status?: unknown } | null)?.operation;
-  if (wait && typeof operation === 'number' && (out as { status?: unknown }).status === 'pending') {
-    for (const deadline = Date.now() + waitMs; Date.now() < deadline;) {
-      await new Promise(resolve => setTimeout(resolve, everyMs));
-      const done = wait(ctx, operation);
-      if (done !== undefined) return toolContent(done);
+// One per MCP server. A slow batch can span several short calls, but only a live request can commit it.
+// Keep the original closure so the ticket, round, bindings and absolute deadline cannot change on resume.
+type SavedHeads = { batch: PendingHeads; deadline: number; timer: NodeJS.Timeout };
+export class McpHeadCalls {
+  private readonly saved = new Map<string, SavedHeads>();
+
+  take(key: string) {
+    const saved = this.saved.get(key);
+    if (saved) {
+      clearTimeout(saved.timer);
+      this.saved.delete(key);
     }
+    return saved;
   }
-  return toolContent(out);
+
+  pause(key: string, batch: PendingHeads, deadline: number) {
+    this.take(key)?.batch.retire();
+    const timer = setTimeout(() => {
+      try { this.take(key)?.batch.retire(); } catch { /* Host expiry also cleans up after shutdown or a busy DB. */ }
+    }, Math.min(30_000, deadline - Date.now())).unref();
+    this.saved.set(key, { batch, deadline, timer });
+  }
+
+  close() {
+    for (const key of this.saved.keys()) this.take(key)?.batch.retire();
+  }
+}
+
+/** Wait briefly for queued MCP work. Long PR reads resume on the same server with the same tool and arguments. */
+export async function callToolContentWaiting(ctx: Ctx, name: string, args: unknown, waitMs?: number, everyMs = 250): Promise<ToolContent[]> {
+  return toolContent(await runToolWaiting(ctx, name, args, waitMs, everyMs));
+}
+
+/** As callTool, waiting like callToolContentWaiting: for browser and CLI calls of PR_HEAD_TOOLS. */
+export async function callToolWaiting(ctx: Ctx, name: string, args: unknown, waitMs?: number, everyMs = 250): Promise<string> {
+  return toolText(await runToolWaiting(ctx, name, args, waitMs, everyMs));
+}
+
+async function runToolWaiting(ctx: Ctx, name: string, args: unknown, waitMs: number | undefined, everyMs: number): Promise<unknown> {
+  const calls = PR_HEAD_TOOLS.has(name) ? ctx.heads : undefined;
+  const key = calls ? JSON.stringify([ctx.staffId, ctx.sessionId, name, args]) : '';
+  const saved = calls?.take(key);
+  const out = saved?.batch ?? runTool(ctx, name, args);
+  const wait = TOOLS.find(t => t.name === name)?.wait;
+  const operation = (out as { operation?: unknown } | null)?.operation;
+  const poll = out instanceof PendingHeads ? out.poll
+    : wait && typeof operation === 'number' && (out as { status?: unknown }).status === 'pending' ? () => wait(ctx, operation) : undefined;
+  if (!poll) return out;
+  const deadline = saved?.deadline ?? Date.now() + (waitMs ?? (out instanceof PendingHeads ? out.waitMs : 12_000));
+  // Stay below the SDK request timeout, even when several waves are needed. Never poll in the background.
+  const slice = calls ? Math.min(deadline, Date.now() + 12_000) : deadline;
+  let paused = false;
+  try {
+    while (Date.now() < slice) {
+      await delay(everyMs, undefined, { signal: ctx.signal });
+      ctx.checkAccess?.();
+      ctx.signal?.throwIfAborted();
+      if (Date.now() >= deadline) break;
+      const done = poll();
+      if (done !== undefined) return done;
+    }
+    if (out instanceof PendingHeads) {
+      if (!calls || Date.now() >= deadline) throw new HarnessError('Timed out waiting for Serve to read PR heads. Nothing was recorded. Retry shortly.');
+      calls.pause(key, out, deadline);
+      paused = true;
+      return { status: 'pending', next: `Serve is reading PR heads. Nothing was recorded. Repeat ${name} now with the same arguments to continue.` };
+    }
+    return out;
+  } finally {
+    if (!paused && out instanceof PendingHeads) out.retire();
+  }
 }
 
 function toolContent(out: unknown): ToolContent[] {
   if (out instanceof ToolImage) return [{ type: 'text', text: out.text }, { type: 'image', data: out.data.toString('base64'), mimeType: out.mime }];
-  return [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 1) }];
+  return [{ type: 'text', text: toolText(out) }];
 }
 
 /** Broadcast arguments and errors can include message text. Keep them out of the separate diagnostic log. */

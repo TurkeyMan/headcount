@@ -25,7 +25,8 @@ import type { PinnedHead, ReviewPacket, ReviewRound, ReviewVerdict, ReviewVerdic
 import type { ForgeLandingSnapshot, VerifiedMerge } from './forge-merge.ts';
 import type { CiOutcome, SignoffCandidate } from './forge-ci.ts';
 import { ghPrHead, githubPrUrl } from './pr-heads.ts';
-import type { PrHeadReader } from './pr-heads.ts';
+import type { PrHead, PrHeadReader } from './pr-heads.ts';
+import { forgePrHeads, PendingHeads } from './forge-artifacts.ts';
 import { renderEntry } from './startup-documents.ts';
 import type { CodexSandbox } from './codex-sandbox.ts';
 import { availableRoleWorkdirs, canonicalIfAvailable, containsPath, isProtectedWorkdir, sharedWorkerWorkdirs } from './worker-workdirs.ts';
@@ -256,8 +257,10 @@ export class RoleAccountUnavailableError extends HarnessError {}
 export class Harness {
   db: DB;
   readonly peerChats = new PeerChats(this);
-  /** T-243: how a PR-link review packet learns each PR's head. Tests replace it; production asks gh as the operator. */
+  /** Legacy reader for repositories without a forge link. */
   prHeadReader: PrHeadReader = ghPrHead;
+  /** PR heads in repositories linked through the company forge account, read by the Host with that account instead. */
+  forgeHeadReader: typeof forgePrHeads = forgePrHeads;
   /** Whether this instance applies the CI gate. Stored gate rows are staged policy only: normal Serve and MCP never pass
    *  activation, so they keep the ungated lifecycle until a trusted activation path exists. */
   private peerCompanyHomes: readonly string[] = [];
@@ -3004,7 +3007,7 @@ export class Harness {
   }
 
   /** Author sign-off is an attestation about the deliverable, never a review verdict. */
-  signOffTicket(by: number, ticketId: number, reason: string, prs: string[] = []) {
+  signOffTicket(by: number, ticketId: number, reason: string, prs: string[] = [], session?: number) {
     const why = terse(reason, LINE, 'Reason independent review is unnecessary');
     const eligible = () => {
       const t = this.ticket(ticketId);
@@ -3018,10 +3021,9 @@ export class Harness {
       return [...new Set([...prs, ...recorded])].sort();
     };
     const links = eligible();
-    const heads = links.length ? this.readPrHeads(links, 'sign-off') : undefined;
-    return this.db.tx(() => {
+    return this.withPrHeads(links, 'sign-off', by, ticketId, session, heads => {
       if (JSON.stringify(eligible()) !== JSON.stringify(links)) fail('The ticket PR links changed while being read. Retry sign-off.');
-      return this.offerTicketSignoff(ticketId, by, { mode: 'author', reason: why, heads });
+      return this.offerTicketSignoff(ticketId, by, { mode: 'author', reason: why, heads: heads.length ? heads : undefined });
     });
   }
 
@@ -3175,7 +3177,7 @@ export class Harness {
   }
 
   /** A failed candidate requires an explicit retry on its recorded heads or their valid carried heads. */
-  resubmitForgeSignoff(ticketId: number, by: number): boolean {
+  resubmitForgeSignoff(ticketId: number, by: number): boolean | PendingHeads {
     const retry = () => {
       const pending = this.latestForgeSignoff(ticketId), ticket = this.ticket(ticketId);
       if (!pending || ticket.status !== 'in_progress' || ticket.assignee_id !== by || this.staff(by).status !== 'active'
@@ -3185,9 +3187,8 @@ export class Harness {
     };
     const pending = retry(), heads = pending?.candidate.signoff.heads;
     if (!pending || !heads?.length) return false;
-    const liveHeads = this.readPrHeads(heads.map(head => head.pr), 'sign-off');
-    if (JSON.stringify(liveHeads) !== JSON.stringify(heads)) return false;
-    return this.db.tx(() => {
+    return this.withPrHeads(heads.map(head => head.pr), 'sign-off', by, ticketId, undefined, liveHeads => {
+      if (JSON.stringify(liveHeads) !== JSON.stringify(heads)) return false;
       const current = retry();
       if (current?.id !== pending.id || JSON.stringify(current.candidate.signoff.heads) !== JSON.stringify(heads)) return false;
       this.recordPendingForgeSignoff(ticketId, { ...current.candidate, retryAfter: this.recordedCiFailure(ticketId, current.id) });
@@ -4931,16 +4932,20 @@ export class Harness {
    * The assignee is not changed and the reviewer gets no write access (T-25). The ticket goes to "review" with the review check
    * (an item with reviewer_id) open; the reviewer ticks it with a one-line verdict. Findings go in one review chat per ticket.
    */
-  reviewRequest(by: number, ticketId: number, note?: string, packet?: ReviewPacket) {
+  reviewRequest(by: number, ticketId: number, note?: string, packet?: ReviewPacket, session?: number) {
     const parsed = packet ? reviewPacketSchema.parse({ ...packet, brief: [packet.brief?.trim(), note?.trim()].filter(Boolean).join('\n\n') || undefined }) : undefined;
-    // T-243: a packet of PR link(s) alone is pinned to each PR's head as read now, outside the transaction (gh is slow).
-    const heads = parsed && !parsed.commit && !parsed.artifact ? this.readPrHeads(parsed.prs, 'review') : undefined;
-    return this.db.tx(() => {
+    const prs = parsed && !parsed.commit && !parsed.artifact ? parsed.prs : [];
+    const checkRequester = (t: Ticket, me: Staff) => {
+      if (by !== t.assignee_id && by !== t.owner_id && !this.canManage(me)) fail(`Only the assignee or owner of T-${t.id} (or a manager) can ask for its review.`);
+    };
+    if (prs.length) checkRequester(this.ticket(ticketId), this.staff(by));
+    return this.withPrHeads(prs, 'review', by, ticketId, session, pinned => {
+      const heads = pinned.length ? pinned : undefined;
       const t = this.ticket(ticketId), me = this.staff(by);
       const source = parsed ? packetIdentity(parsed, heads) : undefined;
       if (packet?.artifact && !existsSync(this.vaultPath(parseId(packet.artifact)))) fail('Review artifact is not accessible in the vault.');
       if (closed(t.status)) fail(`T-${t.id} is ${t.status}; there is nothing to review. Ask the owner to reopen it.`);
-      if (by !== t.assignee_id && by !== t.owner_id && !this.canManage(me)) fail(`Only the assignee or owner of T-${t.id} (or a manager) can ask for its review.`);
+      checkRequester(t, me);
       const blocking = this.itemsOf('ticket', t.id).filter(i => i.state === 'open' && !i.reviewer_id);
       if (blocking.length) fail(`T-${t.id} has open items: ${blocking.map(i => `#${i.id} ${i.text}`).join('; ')}. Mark each done (with its outcome) or strike it (with the reason) before asking for review.`);
       let item = this.db.get<Item>(`SELECT * FROM items WHERE owner_type='ticket' AND owner_id=? AND reviewer_id IS NOT NULL AND state<>'struck' ORDER BY id DESC LIMIT 1`, t.id);
@@ -5044,18 +5049,34 @@ export class Harness {
     });
   }
 
-  /** Reads every PR's head; refuses non-GitHub links, closed PRs and unreadable ones with one clear message. */
-  private readPrHeads(prs: string[], purpose: 'review' | 'rebase' | 'sign-off'): PinnedHead[] {
-    if (!prs.length) fail('Give the PR link(s) to review, or for work with no PR an exact commit or artifact.');
+  /** Collect legacy reads outside the write lock. Resume only this call, with the original round and ticket links. */
+  private withPrHeads<T>(prs: string[], purpose: 'review' | 'rebase' | 'sign-off', by: number, ticketId: number,
+    session: number | undefined, commit: (heads: PinnedHead[]) => T): T | PendingHeads {
+    if (!prs.length) return this.db.tx(() => commit([]));
     const bad = prs.filter(u => !githubPrUrl(u));
     if (bad.length) fail(`Not a GitHub pull request URL: ${bad.join(', ')}. Use https://github.com/<owner>/<repo>/pull/<n>, or give an exact commit.`);
-    return [...new Set(prs)].map(pr => {
-      let read;
-      try { read = this.prHeadReader(pr); }
-      catch (e) { return fail(`Could not read the head of ${pr}: ${(e as Error).message}. ${purpose === 'review' ? 'Retry, or give the exact commit in the packet.' : 'Retry shortly.'}`); }
-      if (read.state !== 'OPEN') fail(`${pr} is ${read.state.toLowerCase()}; ${purpose} requires an open PR.`);
-      return { pr, head: read.head };
+    const unique = [...new Set(prs)], project = this.ticket(ticketId).project_id;
+    const legacy = new Map<string, PrHead>();
+    const read = this.db.tx(() => this.forgeHeadReader(this, by, unique, project, session));
+    for (const pr of unique) {
+      if (read?.linked.has(pr)) continue;
+      try { legacy.set(pr, this.prHeadReader(pr)); }
+      catch (e) {
+        read?.retire();
+        return fail(`Could not read the head of ${pr}: ${(e as Error).message}. ${purpose === 'review' ? 'Retry, or give the exact commit in the packet.' : 'Retry shortly.'}`);
+      }
+    }
+    const finish = () => this.db.tx(() => {
+      if (this.ticket(ticketId).project_id !== project) fail('Ticket project changed during the PR read. Retry.');
+      const managed = read?.poll();
+      if (read && !managed) return;
+      return commit(unique.map(pr => {
+        const head = managed?.get(pr) ?? legacy.get(pr)!;
+        if (head.state !== 'OPEN') fail(`${pr} is ${head.state.toLowerCase()}; ${purpose} requires an open PR.`);
+        return { pr, head: head.head };
+      }));
     });
+    return read ? new PendingHeads(finish, read) : finish()!;
   }
 
   /** The heads a round was pinned to, its trivial rebases (T-243), and the heads its PASS now covers. */
@@ -5077,7 +5098,7 @@ export class Harness {
    * T-243: the author rebased a PR whose PASS should stand (no conflicts in the changed files). Records old → new head with
    * the author's note, keeps the PASS, and tells the reviewer quietly. A non-trivial rebase is a new review_request round.
    */
-  reviewRebase(by: number, ticketId: number, note: string) {
+  reviewRebase(by: number, ticketId: number, note: string, session?: number) {
     const text = note?.trim() ?? '';
     if (!text || /[\r\n]/.test(text) || text.length > 240) fail('Give one line (max 240 chars) saying why the rebase is trivial, e.g. "no conflicts in changed files".');
     const t = this.ticket(ticketId);
@@ -5095,10 +5116,12 @@ export class Harness {
       return { r, current: now_.current_heads };
     };
     const before = round();
-    const fresh = this.readPrHeads(before.current.map(h => h.pr), 'rebase');
-    return this.db.tx(() => {
+    return this.withPrHeads(before.current.map(h => h.pr), 'rebase', by, ticketId, session, fresh => {
+      const live = this.ticket(ticketId);
       const { r, current } = round();
-      if (r.request_event_id !== before.r.request_event_id) fail('The review round changed while the PR was being read. Retry.');
+      if (closed(live.status) || by !== live.assignee_id || this.staff(by).status !== 'active'
+        || r.request_event_id !== before.r.request_event_id || JSON.stringify(current) !== JSON.stringify(before.current))
+        fail('The review round or ticket changed while the PR was being read. Retry.');
       const moved = fresh.map(f => ({ pr: f.pr, from: current.find(c => c.pr === f.pr)!.head, to: f.head })).filter(m => m.from !== m.to);
       if (!moved.length) fail('No PR head has moved since the reviewed (or last recorded) head; nothing to record.');
       const reviewer = this.staff(r.reviewer_id), lines = moved.map(m => `${m.pr} ${m.from.slice(0, 12)} → ${m.to.slice(0, 12)}`).join('; ');
