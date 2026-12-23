@@ -69,6 +69,10 @@ const webCommand = cmd === 'serve' || cmd === 'web' || cmd === 'auth-bootstrap';
 const webFiles = cmd === 'serve' || cmd === 'web'
   ? new (await import('./web-files.ts')).WebFiles(webDirFlag ?? process.env.HARNESS_WEB_DIR) : undefined;
 const layout = webCommand || cmd === 'restart' ? (await import('./serve-home.ts')).resolveServeHome(serveHomeFlag) : undefined;
+if (cmd === 'serve' || cmd === 'web') {
+  const gate = (await import('./serve-state.ts')).claimServeStart(layout!.home);
+  process.once('exit', () => gate.close());
+}
 if (landingSource && layout?.explicit && (landingBoot?.serveHome !== layout.home || !landingBoot.serveDbRecovered))
   throw new Error('An explicit Serve home requires the updated operator-pinned landing preflight.');
 if (cmd === 'restart' && layout?.explicit && process.env.HARNESS_HOME === undefined)
@@ -95,7 +99,7 @@ const h = registryCompanies?.list[0]?.h ?? new Harness();
 const { captureSession, compressRecord, compressedPath, recordPath } = recordsFor(h.context);
 const CONFIG = h.context.configPath;
 // D101 authorizes only this company. Copied config is not authority for another home.
-const PR_STATUS_COMPANY_ID = 'home-8953d1df920d527796acbbae';
+const PR_STATUS_COMPANY_ID = 'headcount';
 
 function me(): number {
   const handle = asFlag ?? process.env.HARNESS_USER ?? (existsSync(CONFIG) ? JSON.parse(readFileSync(CONFIG, 'utf8')).me : undefined);

@@ -43,6 +43,29 @@ export function legacyFollower(db: DatabaseSync) {
     !!db.prepare('SELECT 1 FROM github_follower WHERE singleton=1').get();
 }
 
+/** Present while a company ID rename or its rollback is unfinished. Its stores may disagree until it completes. */
+export const companyMigrationJournal = (home: string) => join(home, 'company-id-migration.json');
+export const serveStartGate = (home: string) => join(home, 'serve-start.lock');
+
+/** Serve and standalone web share a read lock until exit. A migration needs exclusive access to this
+ * separate rollback-mode SQLite file, so it cannot overlap either server or block their data writes. */
+export function claimServeStart(home: string) {
+  mkdirSync(home, { recursive: true });
+  const gate = new DatabaseSync(serveStartGate(home));
+  try {
+    // BEGIN alone is deferred. Read the schema to acquire the shared lock before checking the journal.
+    gate.exec('PRAGMA busy_timeout=5000; BEGIN; SELECT count(*) FROM sqlite_schema');
+  } catch (error) {
+    gate.close();
+    throw new Error('A company ID migration is running in ' + home + '. Start Serve once it finishes.', { cause: error });
+  }
+  if (existsSync(companyMigrationJournal(home))) {
+    gate.close();
+    throw new Error(`A company ID migration in ${home} is unfinished. Complete it or roll it back with tools/migrate-company-id.ts before starting Serve.`);
+  }
+  return gate;
+}
+
 export class ServeState implements DeploymentJournal {
   readonly raw: DatabaseSync;
 
