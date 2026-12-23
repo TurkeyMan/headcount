@@ -418,6 +418,8 @@ private int run(string[] args)
 
             whenLetGo(() nothrow { exitEventLoop(); });
         }
+        web.settings = [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", (max.length ? max.to!size_t : HostOptions.init.maxConcurrent).to!string],
+            ["Settings file", settingsFile.length ? settingsFile : "none"], ["Web client", webDir.length ? webDir : "none"]];
         writeln("Headcount is answering at http://127.0.0.1:", web.port, webDir is null ? " (API only: no web client directory given)" : "");
         stdout.flush();
         {
