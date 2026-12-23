@@ -52,14 +52,12 @@ final class Network : Wire
     {
         import std.string : toLower;
         import std.uni : toUpper;
-        import vibe.http.client : HTTPClientSettings, requestHTTP;
+        import vibe.http.client : requestHTTP;
         import vibe.http.common : httpMethodFromString;
         import vibe.stream.operations : readAll;
 
         Answer answer;
-        auto settings = new HTTPClientSettings;
-        settings.connectTimeout = ask.timeout;
-        settings.readTimeout = ask.timeout;
+        auto settings = settingsFor(ask);
         try
         {
             requestHTTP(ask.url, (scope req) {
@@ -84,12 +82,10 @@ final class Network : Wire
     {
         import std.string : toLower;
         import std.uni : toUpper;
-        import vibe.http.client : HTTPClientSettings, requestHTTP;
+        import vibe.http.client : requestHTTP;
         import vibe.http.common : httpMethodFromString;
 
-        auto settings = new HTTPClientSettings;
-        settings.connectTimeout = ask.timeout;
-        settings.readTimeout = ask.timeout;
+        auto settings = settingsFor(ask);
         // What the caller's own delegates throw is theirs, and is not put down to the network.
         Exception theirs;
         try
@@ -136,6 +132,18 @@ final class Network : Wire
     }
 }
 
+private auto settingsFor(const Ask ask)
+{
+    import vibe.http.client : HTTPClientSettings;
+    import headcount.forge.trust : checkPeers;
+
+    auto settings = new HTTPClientSettings;
+    settings.connectTimeout = ask.timeout;
+    settings.readTimeout = ask.timeout;
+    settings.tlsContextSetup = (context) @safe nothrow { checkPeers(context); };
+    return settings;
+}
+
 /// The host a link names, for saying where a request went without saying what it asked.
 string hostOf(string url)
 {
@@ -177,15 +185,77 @@ unittest
     auto wire = new TestWire;
     wire.answer = (Ask a) => Answer(200, ["etag": `"x"`], a.method ~ " " ~ a.url);
     assert(wire.send(Ask("GET", "https://forge.test/a")).body == "GET https://forge.test/a" && wire.asked.length == 1 && wire.send(Ask.init).header("etag") == `"x"`);
+}
 
-    // The network itself, when asked for: a public page that needs no sign-in.
-    import std.process : environment;
+// The network takes an answer from the host it asked, vouched for by an authority that is trusted, and from no other.
+unittest
+{
+    import core.time : msecs;
+    import std.algorithm : canFind, count;
+    import std.conv : to;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import std.uuid : randomUUID;
+    import vibe.core.core : sleep;
+    import vibe.core.log : deregisterLogger, Logger, LogLevel, registerLogger;
+    import vibe.core.net : resolveHost;
+    import vibe.http.server : HTTPServerRequest, HTTPServerResponse, HTTPServerSettings, listenHTTP;
+    import vibe.stream.tls : createTLSContext, TLSContextKind;
 
-    if (environment.get("HEADCOUNT_LIVE_FORGE", null).length)
+    import headcount.forge.trust : TestCertificate, trustOnly;
+
+    const dir = buildPath(tempDir, "headcount-trust-" ~ randomUUID().toString[0 .. 8]);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto known = TestCertificate.authority("Known"), unknown = TestCertificate.authority("Unknown");
+    auto good = known.vouch("localhost"), other = known.vouch("elsewhere.test"), forged = unknown.vouch("localhost");
+    scope (exit) foreach (c; [known, unknown, good, other, forged]) c.free();
+    auto distrust = trustOnly(known);
+    scope (exit) distrust();
+
+    // Why the client turned a server down is told to that server, which logs it.
+    static final class Overheard : Logger
     {
-        import std.stdio : writefln;
-
-        auto got = new Network().send(Ask("GET", "https://api.github.com/zen", ["User-Agent": "headcount", "Accept": "application/vnd.github+json"]));
-        writefln("network: status %s, %s bytes, server header: %s", got.status, got.body.length, got.header("server"));
+        string said;
+        override void put(scope const(char)[] text) @safe { said ~= text; }
     }
+    auto overheard = new Overheard;
+    overheard.minLevel = LogLevel.error;
+    auto listening = (() @trusted => cast(shared Logger) overheard)();
+    registerLogger(listening);
+    scope (exit) deregisterLogger(listening);
+
+    // Ask a server that shows a certificate, both ways. What each says, or why it was refused; `reached` counts the requests it got.
+    static size_t reached; // a variable of the function's own, kept by the server, has this compiler lose what `ask` returns
+    string[2] ask(TestCertificate shown)
+    {
+        shown.write(buildPath(dir, "certificate.pem"), buildPath(dir, "key.pem"));
+        auto settings = new HTTPServerSettings;
+        settings.port = 0;
+        settings.bindAddresses = [resolveHost("localhost").toAddressString]; // some systems say ::1
+        settings.tlsContext = createTLSContext(TLSContextKind.server);
+        settings.tlsContext.useCertificateChainFile(buildPath(dir, "certificate.pem"));
+        settings.tlsContext.usePrivateKeyFile(buildPath(dir, "key.pem"));
+        auto listener = listenHTTP(settings, (scope HTTPServerRequest req, scope HTTPServerResponse res) @safe {
+            reached++;
+            res.writeBody("token " ~ req.headers.get("Authorization", ""));
+        });
+        scope (exit) listener.stopListening();
+        scope (exit) sleep(20.msecs); // for the server to have heard the end of it
+        auto what = Ask("GET", "https://localhost:" ~ listener.bindAddresses[0].port.to!string ~ "/", ["Authorization": "secret"]);
+        string[2] said;
+        try said[0] = new Network().send(what).body;
+        catch (ForgeError e) said[0] = e.msg;
+        try new Network().stream(what, (head) => head.status == 200, (part) { said[1] ~= cast(const(char)[]) part; });
+        catch (ForgeError e) said[1] = e.msg;
+        return said;
+    }
+
+    foreach (said; ask(good)) assert(said == "token secret", said);
+    assert(reached == 2);
+    foreach (said; ask(other)) assert(said.canFind("Peer failed the certificate validation: 50"), said); // named another host
+    overheard.said = null;
+    foreach (said; ask(forged)) assert(said.canFind("Connecting TLS tunnel"), said);
+    assert(overheard.said.count("alert unknown ca") == 2, overheard.said);
+    assert(reached == 2); // a refused server is not sent the token
 }
