@@ -20,7 +20,7 @@ h.hire({ handle: 'coder', kind: 'agent', position: 'coder', manager: 'boss' });
 h.hire({ handle: 'watcher', kind: 'agent', position: 'coder', manager: 'boss' });
 const boss = h.staff('boss').id, coder = h.staff('coder').id;
 const call = (by: number, name: string, args: Record<string, unknown>) => callTool({ h, staffId: by, home: dir }, name, args);
-const packet = { commit: '1'.repeat(40), branch: 'ticket/T-141', prs: ['https://example.test/pull/1'], brief: 'Exact source and checks to inspect' };
+const packet = { commit: '1'.repeat(40), branch: 'ticket/T-141', brief: 'Exact source and checks to inspect' };
 const make = (title: string) => {
   call(boss, 'ticket_create', { title, assignee: 'coder', workdirs: ['D:/source'] });
   return h.db.get<{ id: number }>('SELECT id FROM tickets WHERE title=?', title)!.id;
