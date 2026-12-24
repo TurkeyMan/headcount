@@ -4,6 +4,7 @@ module headcount.tools.vault;
 import std.path : absolutePath, buildNormalizedPath, buildPath, isAbsolute;
 import std.typecons : Nullable;
 
+import headcount.beneath : NotBeneath;
 import headcount.company.types;
 import headcount.company.vault : Keep, Kept, VaultSearch, within;
 import headcount.tools : Caller, doc, optional, RefArg, tool;
@@ -32,9 +33,10 @@ string vaultStore(ref Caller c, VaultStore a)
     const home = homeOf(c);
     const source = (home.length && !a.path.isAbsolute ? buildPath(home, a.path) : a.path.absolutePath).buildNormalizedPath;
     if (home.length && !within(home, source)) fail("You can only store things from your own home directory.");
-    Keep keep = {by: c.staff, session: c.session, source: source, title: a.title, description: a.description.get(""), tags: a.tags};
+    Keep keep = {by: c.staff, session: c.session, source: source, beneath: home, title: a.title, description: a.description.get(""), tags: a.tags};
     if (!a.ticket.isNull) keep.ticket = TicketId(a.ticket.get.id);
-    return "Stored as V-" ~ c.company.vault.store(keep).to!string;
+    try return "Stored as V-" ~ c.company.vault.store(keep).to!string;
+    catch (NotBeneath) fail("You can only store things from your own home directory, and not through a link.");
 }
 
 struct VaultFind
@@ -62,7 +64,8 @@ string vaultFetch(ref Caller c, VaultFetch a)
 {
     const home = homeOf(c);
     const id = VaultId(a.item.id);
-    return home.length ? "Copied to " ~ c.company.vault.fetch(id, home) : c.company.vault.path(id);
+    try return home.length ? "Copied to " ~ c.company.vault.fetch(id, home) : c.company.vault.path(id);
+    catch (NotBeneath) fail("The vault folder in your home is a link. Remove it, and fetch again.");
 }
 
 unittest
@@ -101,4 +104,18 @@ unittest
     auto found = tools.call(asAda, "vault_search", Json(["query": Json("Notes")])).value;
     assert(found.length == 1 && found[0]["id"] == "V-1" && found[0]["file"] == "notes.md" && found[0]["bytes"] == 5 && found[0]["by"] == "@ada" && found[0]["ticket"].type == Json.Type.null_);
     assert(tools.call(asAda, "vault_fetch", Json(["item": Json("V-1")])).value == "Copied to " ~ buildPath("vault", "V-1", "notes.md") && exists(buildPath(home, "vault", "V-1", "notes.md")));
+
+    version (Posix)
+    {
+        import std.file : symlink;
+
+        // Nor does a link in the home lead the server out of it, either way.
+        symlink(root, buildPath(home, "out"));
+        assert(collectExceptionMsg(tools.call(asAda, "vault_store", Json(["path": Json("out/secret.txt"), "title": Json("x")])))
+            == "You can only store things from your own home directory, and not through a link.");
+        rmdirRecurse(buildPath(home, "vault"));
+        symlink(root, buildPath(home, "vault"));
+        assert(collectExceptionMsg(tools.call(asAda, "vault_fetch", Json(["item": Json("V-1")]))) == "The vault folder in your home is a link. Remove it, and fetch again."
+            && !exists(buildPath(root, "V-1")));
+    }
 }
