@@ -6,7 +6,7 @@ import std.regex : ctRegex, matchFirst;
 import std.typecons : Nullable;
 
 import headcount.rawjson : Raw;
-import headcount.agent : Account, AccountKind, AgentBackend, External, LiveTurn, RecordLine, Sending, TurnSink, TurnSpec, Turnlet, Enforcement, NetworkAccess, Shell, Turn, UsageReading, UsageWindow, Warmth, WarmthState, WEEK_MS, WeeklyLimits;
+import headcount.agent : Access, Account, AccountKind, AgentBackend, External, LiveTurn, RecordLine, Sending, TurnSink, TurnSpec, Turnlet, Enforcement, NetworkAccess, Turn, UsageReading, UsageWindow, Warmth, WarmthState, WEEK_MS, WeeklyLimits;
 
 final class Claude : AgentBackend
 {
@@ -498,10 +498,10 @@ final class Claude : AgentBackend
     }
 
     /// Claude has no shell sandbox on native Windows: a role that turns network off only loses Claude's own web tools.
-    override NetworkAccess network(Nullable!bool role, Shell shell) const
+    override NetworkAccess network(const Access may) const
     {
-        return role.get(true) ? NetworkAccess(role, true, Enforcement.webTools, "Network on")
-            : NetworkAccess(role, false, Enforcement.webTools, "Web tools off (role); shell network not enforced on Claude");
+        return may.network.get(true) ? NetworkAccess(may.network, true, Enforcement.webTools, "Network on")
+            : NetworkAccess(may.network, false, Enforcement.webTools, "Web tools off (" ~ may.whose ~ "); shell network not enforced on Claude");
     }
 }
 

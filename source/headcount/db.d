@@ -332,6 +332,8 @@ final class DB
         ensureColumn("positions", "exhaustion_migration", "TEXT"); // NULL/off: wait on an exhausted account; 'swap' or 'handover' moves queued work
         ensureColumn("staff", "model", "TEXT");
         ensureColumn("staff", "effort", "TEXT");
+        ensureColumn("staff", "network", "INTEGER"); // NULL takes the role's, 0 off, 1 on
+        ensureColumn("staff", "codex_sandbox", "TEXT"); // NULL takes the role's
         // Future explicit names bypass legacy worker-name shortening. Prior intent is unknown.
         ensureColumn("staff", "name_custom", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn("staff", "account_id", "INTEGER REFERENCES accounts(id)");

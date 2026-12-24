@@ -20,9 +20,9 @@ import std.typecons : Nullable;
 import vibe.data.json : Json, parseJsonString;
 import vibe.data.serialization : embedNullable;
 
-import headcount.agent : Account, agentBackend, backendOf, Shell, Turn, Warmth;
+import headcount.agent : Access, Account, agentBackend, backendOf, Turn, Warmth;
 import headcount.company : Company;
-import headcount.company.roles : hostCodexSandbox;
+import headcount.company.roles : accessOf;
 import headcount.company.runtimes : Effort, RuntimeExplanation;
 import headcount.company.types;
 import headcount.db : DB, found, parseTime, timestamp;
@@ -618,7 +618,7 @@ final class Presence
                 row.rest = Rest(restCategory(note.category), note.reason, note.on_ref, note.ticket_id.isNull ? Nullable!string.init : Nullable!string("T-" ~ note.ticket_id.get.to!string),
                     note.created_at);
         if (!p.start_error.isNull && p.start_error.get.length) row.start_error = StartError(p.start_error.get, p.start_error_at);
-        row.network = networkLabel(row.model.get.runtime, role);
+        row.network = networkLabel(row.model.get.runtime, accessOf(p, role));
         if (held !is null) row.warmth = warmthOf(s, *held);
         return row;
     }
@@ -666,15 +666,11 @@ final class Presence
         return company.runtimes.effort(p, role, account, x.model, x.runtime.get("claude"), x.effort, backendDefault);
     }
 
-    private static string networkLabel(Nullable!string runtime, Nullable!Position role)
+    private static string networkLabel(Nullable!string runtime, const Access may)
     {
-        import std.process : environment;
-
         const known = agentBackend(runtime.get("claude"));
         const backend = known is null ? agentBackend("claude") : known;
-        const setting = role.isNull || role.get.network.isNull ? Nullable!bool.init : Nullable!bool(role.get.network.get != 0);
-        return backend.network(setting, Shell(role.isNull ? Nullable!CodexSandbox.init : role.get.codex_sandbox, hostCodexSandbox(),
-            environment.get("HARNESS_CODEX_NETWORK", "") != "off")).label;
+        return backend.network(may).label;
     }
 
     private static bool idle(Doing state) => state == Doing.stopped || state == Doing.sleeping || state == Doing.needsInput;
@@ -1205,7 +1201,7 @@ unittest
 {
     import core.time : hours, seconds;
 
-    import headcount.agent : AccountKind, Enforcement, NetworkAccess, WarmthState;
+    import headcount.agent : AccountKind, Enforcement, NetworkAccess, Shell, WarmthState;
     import headcount.company.conversations : OpenConversation;
     import headcount.company : testCompany;
     import headcount.company.org : Hire;
@@ -1298,10 +1294,11 @@ unittest
 
     // Network, by backend.
     auto confined = Shell(Nullable!CodexSandbox.init, CodexSandbox.confined);
-    assert(agentBackend("codex").network(Nullable!bool(false), confined) == NetworkAccess(Nullable!bool(false), false, Enforcement.sandbox, "Network off (role)"));
-    assert(agentBackend("codex").network(Nullable!bool(false), Shell(Nullable!CodexSandbox(CodexSandbox.full), CodexSandbox.confined)).label == "Network on: full access, role setting not enforced");
-    assert(agentBackend("codex").network(Nullable!bool.init, Shell(Nullable!CodexSandbox.init, CodexSandbox.confined, false)).label == "Network off (operator setting)");
-    assert(agentBackend("gemini").network(Nullable!bool.init, confined).label == "Gemini Confined: native tool requests denied; agy may auto-approve web searches");
+    assert(agentBackend("codex").network(Access(Nullable!bool(false), false, confined)) == NetworkAccess(Nullable!bool(false), false, Enforcement.sandbox, "Network off (role)"));
+    assert(agentBackend("codex").network(Access(Nullable!bool(false), false, Shell(Nullable!CodexSandbox(CodexSandbox.full), CodexSandbox.confined))).label == "Network on: full access, role setting not enforced");
+    assert(agentBackend("codex").network(Access(Nullable!bool(true), true, Shell(Nullable!CodexSandbox.init, CodexSandbox.confined, false))).label == "Network off (operator setting)");
+    assert(agentBackend("codex").network(Access(Nullable!bool(false), true, confined)).label == "Network off (agent)");
+    assert(agentBackend("gemini").network(Access(Nullable!bool.init, false, confined)).label == "Gemini Confined: native tool requests denied; agy may auto-approve web searches");
 
     // Retired: the last session and when it finished.
     company.db.run("UPDATE sessions SET status='done', ended_at='2026-12-01T00:00:00.000Z'");

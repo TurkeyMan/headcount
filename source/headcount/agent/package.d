@@ -129,9 +129,10 @@ abstract class AgentBackend
     }
 
     /// The network a turn of a session in a role gets, and how far the host can enforce it.
-    NetworkAccess network(Nullable!bool role, Shell shell) const
+    NetworkAccess network(const Access may) const
     {
-        return NetworkAccess(role, role.get(true), Enforcement.none, role.get(true) ? "Network on" : "Network off (role), not enforced");
+        const on = may.network.get(true);
+        return NetworkAccess(may.network, on, Enforcement.none, on ? "Network on" : "Network off (" ~ may.whose ~ "), not enforced");
     }
 
     /// What an agent is told of what its shell may do, as a section of its guidance; empty when there is nothing to tell.

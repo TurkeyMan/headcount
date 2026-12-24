@@ -13,7 +13,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : serializeToJsonString;
 
-import headcount.agent : Account;
+import headcount.agent : Access, Account, Shell;
 import headcount.company : Company;
 import headcount.company.context : realPath;
 import headcount.company.events : Emit;
@@ -87,6 +87,20 @@ CodexSandbox hostCodexSandbox()
     if (!value.length || value == "confined") return CodexSandbox.confined;
     if (value == "full") return CodexSandbox.full;
     throw new Exception("HARNESS_CODEX_SANDBOX must be confined or full");
+}
+
+/// What a staff member's sessions may reach: each setting is their own, or their role's where they have none.
+Access accessOf(const Staff who, const Nullable!Position role)
+{
+    import std.process : environment;
+
+    Access may;
+    may.own = !who.network.isNull;
+    if (may.own) may.network = who.network.get != 0;
+    else if (!role.isNull && !role.get.network.isNull) may.network = role.get.network.get != 0;
+    may.shell = Shell(!who.codex_sandbox.isNull || role.isNull ? who.codex_sandbox : role.get.codex_sandbox, hostCodexSandbox(),
+        environment.get("HARNESS_CODEX_NETWORK", "") != "off");
+    return may;
 }
 
 /**

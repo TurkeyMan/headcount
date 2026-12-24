@@ -397,6 +397,8 @@ struct Staff
     Nullable!string persona, model;
     Nullable!AccountId account_id;
     Nullable!string effort;
+    Nullable!long network; /// NULL takes the role's; 0 off, 1 on
+    Nullable!CodexSandbox codex_sandbox; /// NULL takes the role's
     long broadcast_wake;
     Nullable!string admin_retired_at, deleted_at, start_error, start_error_at;
 }

@@ -22,7 +22,7 @@ import headcount.company.conversations : ConversationFilter, ConversationPage, I
 import headcount.company.events : InboxOptions;
 import headcount.company.memories : MemoryEntry;
 import headcount.company.presence : Person;
-import headcount.company.roles : hostCodexSandbox, ModelChoices, RoleFolder, Roles;
+import headcount.company.roles : accessOf, hostCodexSandbox, ModelChoices, RoleFolder, Roles;
 import headcount.company.workdirs : WorkdirList, WorkdirScope;
 import headcount.company.runtimes : RuntimeExplanation;
 import headcount.company.tickets : Blocker, TicketPage, TicketQuery;
@@ -248,7 +248,7 @@ Json personPage(Company company, StaffId viewer, string handle)
     import std.path : baseName;
     import std.string : replace;
 
-    import headcount.agent : backendOf;
+    import headcount.agent : agentBackend, backendOf;
     import headcount.company.requests : RequestFilter;
 
     const s = company.org.staff(handle);
@@ -326,6 +326,17 @@ Json personPage(Company company, StaffId viewer, string handle)
         Session next = {staff_id: s.id};
         if (!active.isNull) next = active.get;
         else if (sessions.length) next = sessions[0];
+        // Their own settings beside what their role gives and what comes of both. "network" is the line that says it in words.
+        auto role = company.startup.roleOf(next, s);
+        const may = accessOf(s, role), given = accessOf(Staff.init, role);
+        const by = agentBackend(next.runtime.isNull ? runtime.provider : next.runtime.get);
+        page["codex_sandbox"] = toWire(s.codex_sandbox);
+        page["codex_sandbox_default"] = toWire(given.shell.asked.get(given.shell.host));
+        page["codex_sandbox_effective"] = toWire(may.shell.asked.get(may.shell.host));
+        page["codex_sandbox_editable"] = company.org.canManageCodexSandbox(me);
+        page["network_own"] = may.own ? Json(may.network.get) : Json(null);
+        page["network_default"] = given.network.get(true);
+        page["network_effective"] = by is null ? may.network.get(true) : by.network(may).on;
         try page["system_prompt"] = company.startup.guidance(next, s, company.workdirs.workspace(next));
         catch (Exception e) page["system_prompt"] = "(The system prompt cannot be rendered: " ~ e.msg ~ ")";
     }
@@ -1349,6 +1360,15 @@ unittest
     assert(person["context"]["personal"].type == Json.Type.array && person["context"]["positions"].type == Json.Type.array && person["by_account"].type == Json.Type.object
         && person["resolved"].type == Json.Type.object && person["fallback"].type == Json.Type.object && person["system_prompt"].type == Json.Type.string
         && person["tickets"].type == Json.Type.array && person["asking"].type == Json.Type.array && person["expertise"].type == Json.Type.array);
+    assert(person["codex_sandbox"].type == Json.Type.null_ && person["codex_sandbox_default"] == "confined" && person["codex_sandbox_effective"] == "confined" && person["codex_sandbox_editable"] == false
+        && person["network_own"].type == Json.Type.null_ && person["network_default"] == true && person["network_effective"] == true && ask("GET", "/api/staff/ada", ada)["codex_sandbox_editable"] == false);
+    company.org.seat(manu, "lead");
+    company.db.run("UPDATE staff SET network=0, codex_sandbox='full' WHERE handle='ada'");
+    person = ask("GET", "/api/staff/ada", manu);
+    assert(person["codex_sandbox"] == "full" && person["codex_sandbox_default"] == "confined" && person["codex_sandbox_effective"] == "full" && person["codex_sandbox_editable"] == true && person["network_own"] == false && person["network_default"] == true
+        && person["network_effective"] == false && person["network"].get!string.canFind("Web tools off (agent)"), person["network"].toString);
+    company.db.run("UPDATE staff SET network=NULL, codex_sandbox=NULL WHERE handle='ada'");
+    assert(ask("GET", "/api/staff/manu", manu)["codex_sandbox_editable"].type == Json.Type.undefined);
     assert(ask("GET", "/api/staff/manu", manu)["system_prompt"].type == Json.Type.null_ && ask("GET", "/api/staff/manu", manu)["active"].type == Json.Type.null_);
 
     // What a member has been doing.
