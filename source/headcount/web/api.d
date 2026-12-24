@@ -758,7 +758,10 @@ Route[] companyRoutes()
             const session = company.sessions.get(SessionId(call.captures[0].to!long));
             auto page = toWire(company.sessions.view(session));
             // Where it runs is shown only to those who may read what it did, and only while the folder is still its own.
-            page["home"] = company.sessions.mayReadRecord(call.staff, session) && session.status != SessionStatus.done ? toWire(session.home_dir) : Json(null);
+            const lives = session.status != SessionStatus.done && session.home_dir.get("").length;
+            page["home"] = company.sessions.mayReadRecord(call.staff, session) && lives ? toWire(session.home_dir) : Json(null);
+            // Every folder it works in, its home first, for those who may read the lists these come from.
+            page["folders"] = company.workdirs.mayManage(call.staff) && lives ? toWire(company.workdirs.workspace(session).writable) : Json(null);
             page["progress"] = toWire(company.activity.progress(session));
             return page;
         }),
@@ -1396,6 +1399,30 @@ unittest
     assert(folders["configured"].length == 0 && folders["available"].length == 0 && folders["version"] == 0);
     assert(ask("POST", "/api/staff/ada/workdirs", manu, Json(["folders": Json.emptyArray, "version": Json(0)]))["version"] == 0);
     assert(ask("GET", "/api/session/S-" ~ run ~ "/workdirs", manu)["version"] == 0 && ask("GET", "/api/session/" ~ run ~ "/workdirs", manu)["configured"].type == Json.Type.array);
+    // Every folder a session works in, by whatever it was granted, is on its page for a manager.
+    {
+        import std.file : mkdirRecurse, rmdirRecurse, tempDir;
+        import std.path : buildPath;
+        import std.uuid : randomUUID;
+        import headcount.company.context : realPath;
+
+        const root = buildPath(realPath(tempDir), "headcount-session-folders-" ~ randomUUID().toString), home = buildPath(root, "home"), shared_ = buildPath(root, "shared"), own = buildPath(root, "own");
+        foreach (folder; [home, shared_, own]) mkdirRecurse(folder);
+        scope (exit) rmdirRecurse(root);
+        company.db.run("UPDATE sessions SET home_dir=? WHERE id=?", home, run.to!long);
+        company.workdirs.shared_ = [shared_];
+        scope (exit) company.workdirs.shared_ = null;
+        assert(ask("POST", "/api/staff/ada/workdirs", manu, Json(["folders": Json([Json(own)]), "version": Json(0)]))["version"] == 1);
+        assert(ask("GET", "/api/session/" ~ run, manu)["folders"] == Json([Json(home), Json(shared_), Json(own)]));
+        assert(ask("GET", "/api/session/" ~ run, ada)["home"] == home && ask("GET", "/api/session/" ~ run, ada)["folders"].type == Json.Type.null_);
+        // None once it has ended, or while it has no home yet.
+        company.db.run("UPDATE sessions SET status='done' WHERE id=?", run.to!long);
+        assert(ask("GET", "/api/session/" ~ run, manu)["folders"].type == Json.Type.null_);
+        company.db.run("UPDATE sessions SET status='idle', home_dir=NULL WHERE id=?", run.to!long);
+        assert(ask("GET", "/api/session/" ~ run, manu)["folders"].type == Json.Type.null_ && ask("GET", "/api/session/" ~ run, manu)["home"].type == Json.Type.null_);
+        ask("POST", "/api/staff/ada/workdirs", manu, Json(["folders": Json.emptyArray, "version": Json(1)]));
+        company.db.run("UPDATE sessions SET home_dir='/homes/ada' WHERE id=?", run.to!long);
+    }
 
     // A person's page.
     auto person = ask("GET", "/api/staff/ada", manu);
