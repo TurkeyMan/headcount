@@ -148,7 +148,7 @@ string[] codexArgs(const TurnSpec spec)
         config ~= server ~ `.default_tools_approval_mode="approve"`;
         config ~= server ~ ".startup_timeout_sec=60";
     }
-    config ~= `shell_environment_policy.exclude=["HARNESS_*"]`;
+    config ~= `shell_environment_policy.exclude=["HARNESS_*","HEADCOUNT_*"]`;
     // The guidance is given with the thread: the client is not to read a copy of it from the home as well.
     config ~= "project_doc_max_bytes=0";
     if (spec.confined)
@@ -634,7 +634,11 @@ final class CodexRun : LiveTurn
         import std.path : buildPath;
         import std.process : environment;
 
+        import headcount.agent.toolsocket : ToolSocket;
+
         Child child;
+        ToolSocket tools;
+        scope (exit) if (tools !is null) tools.close();
         auto turn = new CodexTurn(spec, sink, (line) { if (child !is null) child.write(line); }, (atMost) => inbox.take(atMost));
         // Whatever was put in and never reached the conversation is handed back with the rest.
         TurnResult end(string complaint)
@@ -653,6 +657,7 @@ final class CodexRun : LiveTurn
                 turn.failed(e.msg);
                 return end(null);
             }
+            tools = ToolSocket.serve(spec, sink);
             auto env = spec.env.length ? cast(string[string]) spec.env.dup : environment.toAA;
             foreach (name, value; client.env) env[name] = value;
             foreach (name, value; spec.toolEnv) env[name] = value;
@@ -989,7 +994,7 @@ unittest
     auto args = codexArgs(TurnSpec(toolServer: ["C:\\bin\\headcount.exe", "mcp"], toolEnv: ["HARNESS_TOKEN": "t", "HARNESS_HOME": "h"], network: false));
     assert(args[0] == "app-server" && args.canFind(`mcp_servers.harness.command="C:\\bin\\headcount.exe"`) && args.canFind(`mcp_servers.harness.args=["mcp"]`)
         && args.canFind(`mcp_servers.harness.env_vars=["HARNESS_HOME","HARNESS_TOKEN"]`) && args.canFind("project_doc_max_bytes=0")
-        && args.canFind("sandbox_workspace_write.network_access=false") && args.canFind(`shell_environment_policy.exclude=["HARNESS_*"]`));
+        && args.canFind("sandbox_workspace_write.network_access=false") && args.canFind(`shell_environment_policy.exclude=["HARNESS_*","HEADCOUNT_*"]`));
     assert(!codexArgs(TurnSpec(confined: false)).canFind!(a => a.startsWith("sandbox_workspace_write") || a.startsWith("mcp_servers") || a.startsWith("windows.")));
 
     // Where the client is: a path given, a package's launcher given, or the first on the path.
