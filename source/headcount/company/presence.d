@@ -725,9 +725,10 @@ final class Presence
         if (auto m = p.id in s.lastMessage)
         {
             string[] seen;
-            foreach (mention; m.body.matchAll(ctRegex!`(?<![\w.])@([a-z0-9][a-z0-9_-]*)`))
+            foreach (mention; m.body.matchAll(ctRegex!`@([a-z0-9][a-z0-9_-]*)`))
             {
-                if (seen.canFind(mention[1])) continue;
+                // Looked at here and not by the pattern: built with LDC, a ctRegex that looks behind or ahead never frees the memory it does so with.
+                if (partOfAddress(mention.pre) || seen.canFind(mention[1])) continue;
                 seen ~= mention[1];
                 auto other = mention[1] in s.byHandle;
                 if (other !is null && s.latestIn.get(m.conversation_id.to!string ~ ":" ~ other.id.to!string, MessageId.init) < m.id)
@@ -1182,6 +1183,22 @@ final class Presence
         readTurns(s, sessionsShown(s, [p]));
         return compose(s, p, badge);
     }
+}
+
+// Whether an `@` after this text is inside an address, as in `ada@example.com`, and names nobody.
+private bool partOfAddress(const(char)[] before)
+{
+    import std.range.primitives : back;
+    import std.uni : isAlphaNum;
+
+    if (!before.length) return false;
+    const last = before.back;
+    return isAlphaNum(last) || last == '_' || last == '.';
+}
+
+unittest
+{
+    assert(partOfAddress("ada") && partOfAddress("a.") && partOfAddress("é") && partOfAddress("x_") && !partOfAddress("") && !partOfAddress("ask ") && !partOfAddress("(") && !partOfAddress("— "));
 }
 
 unittest
