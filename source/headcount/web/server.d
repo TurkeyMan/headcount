@@ -258,18 +258,24 @@ final class Web
 
     private Reply considered(Request req)
     {
+        string[string] headers = ["X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"];
+        bool toldBefore;
+        auto reply = attempted(req, headers, toldBefore);
+        // Whoever goes on guessing after being told to wait is not told again.
+        if (toldBefore && publicly) return silence;
+        foreach (name, value; headers)
+            if (name !in reply.headers) reply.headers[name] = value;
+        return reply;
+    }
+
+    // `headers` gets what the reply is to carry besides its own, also when it is a refusal: a page elsewhere cannot read one without.
+    private Reply attempted(Request req, ref string[string] headers, out bool toldBefore)
+    {
         bool credentialExchange;
-        try
-        {
-            auto reply = route(req, credentialExchange);
-            foreach (name, value; ["X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"])
-                if (name !in reply.headers) reply.headers[name] = value;
-            return reply;
-        }
+        try return route(req, headers, credentialExchange);
         catch (SignInError e)
         {
-            // Whoever goes on guessing after being told to wait is not told again.
-            if (e.toldBefore && publicly) return silence;
+            toldBefore = e.toldBefore;
             auto reply = json(e.status, refusal(e.msg));
             if (e.retryAfter) reply.headers["Retry-After"] = e.retryAfter.to!string;
             return reply;
@@ -397,7 +403,7 @@ final class Web
         catch (Exception) throw new BadRequest;
     }
 
-    private Reply route(Request req, out bool credentialExchange)
+    private Reply route(Request req, ref string[string] headers, out bool credentialExchange)
     {
         const origin = originOf(req);
         if (origin is null || !req.target.startsWith("/") || req.target.startsWith("//")) return json(400, refusal("Invalid request origin"));
@@ -407,10 +413,9 @@ final class Web
         const webPath = isApi ? Nullable!string.init : staticPath(req.target);
         if (!isApi && webPath.isNull) return missingFile();
 
-        string[string] cors;
         if (isApi)
         {
-            cors["Vary"] = "Origin";
+            headers["Vary"] = "Origin";
             if (req.has("origin"))
             {
                 const source = req.header("origin");
@@ -418,15 +423,12 @@ final class Web
                 if (!req.once("origin") || (source != origin && !allowed)) return json(403, refusal("Cross-origin request refused"));
                 if (allowed)
                 {
-                    cors["Access-Control-Allow-Origin"] = source;
-                    cors["Access-Control-Expose-Headers"] = "Retry-After";
+                    headers["Access-Control-Allow-Origin"] = source;
+                    headers["Access-Control-Expose-Headers"] = "Retry-After";
                 }
             }
         }
-        auto reply = isApi && req.method == "OPTIONS" ? preflight(req) : answer(req, origin, pathname, isApi, webPath, credentialExchange);
-        foreach (name, value; cors)
-            if (name !in reply.headers) reply.headers[name] = value;
-        return reply;
+        return isApi && req.method == "OPTIONS" ? preflight(req) : answer(req, origin, pathname, isApi, webPath, credentialExchange);
     }
 
     private Reply preflight(const Request req)
@@ -435,13 +437,13 @@ final class Web
         const asked = req.header("access-control-request-headers").split(",").map!(h => h.strip.toLower).filter!(h => h.length).array;
         Reply reply;
         if (!req.has("origin") || !allowedOrigins.canFind(req.header("origin")) || !["GET", "HEAD", "POST"].canFind(method)
-            || asked.any!(h => !["authorization", "content-type", "x-headcount-user"].canFind(h)))
+            || asked.any!(h => !["authorization", "content-type", "x-headcount-user", "x-headcount-sha256"].canFind(h)))
             reply = json(403, refusal("Preflight refused"));
         else
         {
             reply = Reply(204);
             reply.headers["Access-Control-Allow-Methods"] = "GET, HEAD, POST";
-            reply.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Headcount-User";
+            reply.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Headcount-User, X-Headcount-SHA256";
         }
         reply.headers["Vary"] = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
         return reply;
@@ -1431,6 +1433,15 @@ unittest
         && web.serve(pre).headers["Access-Control-Allow-Origin"] == "https://app.example");
     pre.headers["origin"] = ["https://evil.example"];
     assert(web.serve(pre).status == 403);
+    // What it is refused it can read too, whether that was a reply or an error.
+    foreach (asked; [testRequest("POST", "/api/auth/login", null, `{"login":"manu","password":"wrong password!","mode":"token"}`),
+        testRequest("POST", "/api/auth/login", null, `{"login":1}`), testRequest("GET", "/api/whoami"), testRequest("GET", "/api/missing", cookie)])
+    {
+        asked.headers["origin"] = ["https://app.example"];
+        const refused = web.serve(asked);
+        assert(refused.status >= 400 && refused.headers["Access-Control-Allow-Origin"] == "https://app.example" && refused.headers["Vary"] == "Origin"
+            && refused.headers["X-Content-Type-Options"] == "nosniff", asked.target ~ " " ~ refused.status.to!string);
+    }
 }
 
 private string repeat(string s, size_t n)
