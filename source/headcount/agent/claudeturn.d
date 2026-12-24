@@ -507,6 +507,7 @@ unittest
         }
         string refusal(string path) => path.canFind("outside") || !path.length ? "No writing there." : null;
         bool held() => paused;
+        bool keepsBack() => false;
         void usageMoved() { moved = true; }
         long[] receipts;
         string[] marks;
@@ -780,6 +781,7 @@ unittest
         Nullable!Json tools(Json message) => Nullable!Json.init;
         string refusal(string path) => null;
         bool held() => false;
+        bool keepsBack() => false;
         void usageMoved() {}
             void wrote(string session, const string[] entries, bool seeded) {}
 
@@ -840,6 +842,7 @@ unittest
             }
             string refusal(string path) => null;
             bool held() => false;
+            bool keepsBack() => false;
             void usageMoved() {}
             void wrote(string session, const string[] entries, bool seeded) {}
 

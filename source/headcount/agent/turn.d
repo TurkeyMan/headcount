@@ -126,6 +126,12 @@ interface TurnSink
     /// Whether all agents are paused, so that nothing more is to be put into the turn.
     bool held();
 
+    /**
+     * Whether the prompt is to be kept back a little longer, because what the account has left is still being read:
+     * what this turn uses can only be told from readings taken before it uses any.
+     */
+    bool keepsBack();
+
     /// The account's usage has moved near or past a limit: a fresh reading is worth taking.
     void usageMoved();
 

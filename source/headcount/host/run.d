@@ -33,6 +33,7 @@ import headcount.company.workdirs : Workspace;
 import headcount.db : DB, found, now;
 import headcount.host.claim : Claim, claim;
 import headcount.host.mailbox : Mailbox;
+import headcount.host.planuse : PlanUse;
 import headcount.host.settle : Settle, Stopped;
 import headcount.host.turn : isTransientError, Outcome, PAUSE_ASK;
 import headcount.tools : Caller;
@@ -126,6 +127,7 @@ final class Turns
         MonoTime followDue; // when its transcript is next looked at
         ulong followed; // the size the transcript had when it was last taken into the record
         bool following; // it is being taken now, on another thread
+        long cluster; // the turns whose use of a plan is measured together with its own; 0 for none
     }
 
     // A text on its way to a backend: the notices it carries, and what the record held when it went.
@@ -157,6 +159,8 @@ final class Turns
     bool delegate(StaffId staff, const PendingNotice notice) addressed;
     /// Told why an agent's session could not start.
     void delegate(StaffId staff, string reason) startFailure;
+    /// Measures what turns draw from their sign-in's plan; null to measure nothing.
+    PlanUse plans;
     /// Told when a backend saw an account's usage move near a limit.
     void delegate() usageMoved;
     /// Makes a session's turn. The session's backend makes it unless something else is put here.
@@ -462,6 +466,10 @@ final class Turns
             restore(s, spec);
             l.awaited[0] = Awaited(c.notices, sending(s, spec.prompt));
             l.turn = make(s, spec, new Port(this, id, me.id));
+            // Only bookkeeping: a turn starts whatever becomes of it.
+            try
+                if (plans !is null && !account.isNull) l.cluster = plans.join(account.get);
+            catch (Exception e) log(tag ~ "what the turn uses of its plan is not measured: " ~ e.msg);
         }
         catch (Exception e)
         {
@@ -668,7 +676,11 @@ final class Turns
         if (waiting is null) return;
         const a = *waiting;
         l.awaited.remove(receipt);
-        if (receipt == 0) l.promptReceived = true;
+        if (receipt == 0)
+        {
+            l.promptReceived = true;
+            if (l.cluster) plans.prompted(l.cluster);
+        }
         if (!a.notices.length) return;
         try
         {
@@ -828,6 +840,7 @@ final class Turns
         auto l = *found;
         live.remove(id);
         const name = "S-" ~ id.to!string;
+        Nullable!long ledger;
         try
         {
             try capture(company.sessions.get(id));
@@ -868,6 +881,7 @@ final class Turns
                 if (l.network.length) db.run("UPDATE sessions SET network_told=? WHERE id=?", l.network, id);
             }
             auto settled = settle.settle(id, company.org.staff(l.staff), l.claim, o, stopped, l.chats);
+            ledger = settled.ledger;
             if (settled.home.length)
             {
                 try
@@ -879,6 +893,9 @@ final class Turns
             }
         }
         catch (Exception e) log("[" ~ name ~ "] could not settle its turn: " ~ e.msg);
+        try
+            if (l.cluster) plans.leave(l.cluster, ledger);
+        catch (Exception e) log("[" ~ name ~ "] what its turn used of its plan could not be recorded: " ~ e.msg);
         if (ended !is null) ended(id);
     }
 
@@ -946,6 +963,16 @@ final class Turns
         {
             bool yes;
             turns.mail.ask({ yes = !turns.company.sessions.hold().isNull; });
+            return yes;
+        }
+
+        bool keepsBack()
+        {
+            bool yes;
+            turns.mail.ask({
+                auto l = session in turns.live;
+                yes = l !is null && l.cluster && turns.plans.keepsBack(l.cluster);
+            });
             return yes;
         }
 

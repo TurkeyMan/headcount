@@ -10,6 +10,7 @@ import std.typecons : Nullable;
 
 public import headcount.agent.account;
 public import headcount.agent.externals : External;
+import headcount.agent.planuse : WeeklyRead;
 public import headcount.agent.profile : nativeProfile, profileDir;
 public import headcount.agent.record : RecordLine, Sending, Turnlet;
 public import headcount.agent.session;
@@ -634,6 +635,15 @@ abstract class AgentBackend
         import headcount.agent.readings : noReading;
 
         return noReading("No probe for provider " ~ id);
+    }
+
+    /**
+     * Ask this backend's client only how much is left of the weekly limits of an account that is on a plan (`planned`),
+     * to tell from the change what turns used. It waits for the client.
+     */
+    WeeklyRead weekly(const Account a, string[string] env, string cwd) const
+    {
+        return WeeklyRead(null, "No probe for provider " ~ id);
     }
 
     /// The environment variable this backend's client reads an API key from; null when it takes none that way.

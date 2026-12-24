@@ -17,6 +17,7 @@ import vibe.data.json : Json, parseJsonString;
 
 import headcount.agent;
 import headcount.rawjson : Raw;
+import headcount.agent.planuse : ALLOCATION_VERSION, WeeklyRead;
 import headcount.db : DB, found, now;
 import headcount.company.types : AccountId, fail;
 
@@ -306,6 +307,13 @@ final class Antigravity : AgentBackend
         // The key is the host's alone, so it is not in what a client is run with.
         const key = environment.get(a.value, "");
         return key.length ? readGeminiKey(key) : noReading(`account "` ~ a.name ~ `" expects the environment variable ` ~ a.value ~ ", which is not set where the host runs");
+    }
+
+    override WeeklyRead weekly(const Account a, string[string] env, string cwd) const
+    {
+        import headcount.agent.readings : readAntigravityWeekly;
+
+        return readAntigravityWeekly(env, cwd, a.kind == AccountKind.profile ? profileDir(a) : null);
     }
 
     override void checkRegistration(DB db, string name, AccountKind kind) const
@@ -649,9 +657,7 @@ enum PLAN_SOURCE = "https://gemini.google/us/subscriptions/", PLAN_CHECKED = "20
 /// A plan with a monthly price of its own.
 enum CUSTOM_PLAN = "custom";
 
-/// How a turn's share of a plan is worked out, by name and in words.
-enum ALLOCATION_VERSION = "agy-weekly-v1";
-/// ditto
+/// How a turn's share of a plan is worked out (`planuse`), in words.
 enum ALLOCATION_METHOD = "Estimated subscription allocation, not a bill. Weekly amount = monthly plan price × 12/52, split 50/50 between the Gemini and the Claude/GPT weekly limits (a Headcount assumption). "
     ~ "Each cluster of overlapping turns on one sign-in is charged the change in each weekly fraction between agreeing quota probes taken before its first turn and after its last, "
     ~ "shared between its turns by tokens (input + cache reads + output). Conflicting, failed or missing probe reads, resets, rising fractions, turns without token counts or records and abandoned clusters leave turns unestimated, never zero. "

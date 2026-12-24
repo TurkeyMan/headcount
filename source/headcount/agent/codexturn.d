@@ -748,6 +748,7 @@ unittest
         Nullable!Json tools(Json message) => Nullable!Json.init;
         string refusal(string path) => null;
         bool held() => hold;
+        bool keepsBack() => false;
         void usageMoved() { moved = true; }
         long[] receipts;
         string[] marks;

@@ -19,6 +19,7 @@ import vibe.data.json : Json, parseJsonString;
 
 import headcount.agent.account : Model, UsageReading, UsageWindow, WEEK_MS;
 import headcount.agent.client : Child, Heard, Inbox;
+import headcount.agent.planuse : WeeklyRead, weeklyRead;
 import headcount.db : now, timestamp;
 
 /// How long a client is given to answer everything a reading asks.
@@ -414,6 +415,56 @@ string agyQuota(string answer, ref UsageReading r)
     return null;
 }
 
+// A question to Antigravity's client: one run of it, which answers and ends.
+private struct Question
+{
+    Inbox inbox;
+    Child child;
+
+    this(string[] command, string[string] env, string cwd)
+    {
+        inbox = new Inbox;
+        child = new Child(command, env, cwd, inbox);
+    }
+
+    string answer(MonoTime until, out string error)
+    {
+        import std.algorithm : filter, startsWith;
+        import std.regex : ctRegex, matchFirst, replaceFirst;
+        import std.string : lineSplitter;
+
+        string said;
+        for (;;)
+        {
+            const left = until - MonoTime.currTime;
+            auto heard = left > Duration.zero ? inbox.take(left) : Heard(Heard.Kind.nothing);
+            if (heard.kind == Heard.Kind.line) said ~= heard.text ~ "\n";
+            else if (heard.kind == Heard.Kind.gone) break;
+            else
+            {
+                error = "agy did not answer in time";
+                return null;
+            }
+        }
+        const status = child.finish();
+        if (status == 0) return said;
+        const complaint = child.complaint;
+        foreach (line; (complaint.length ? complaint : said).lineSplitter.map!(l => l.strip.replaceFirst(ctRegex!(`^Error:\s*`, "i"), ""))
+                .filter!(l => l.length && !l.startsWith("Fetching"))) error = line;
+        if (!error.matchFirst(ctRegex!(`sign in`, "i")).empty) error = "Not signed in";
+        if (!error.length) error = "agy exited with " ~ status.to!string;
+        return null;
+    }
+
+    void close()
+    {
+        if (child is null) return;
+        inbox.close();
+        child.kill();
+        child.finish();
+    }
+}
+
 /// Ask Antigravity's client about the sign-in in `profile`, or this machine's own. It names no account and no plan.
 UsageReading readAntigravity(string[string] env, string cwd, string profile, string[] command = null)
 {
@@ -422,56 +473,6 @@ UsageReading readAntigravity(string[string] env, string cwd, string profile, str
 
     env = env.dup;
     if (profile.length) env["USERPROFILE"] = env["HOME"] = profile;
-
-    // One question is one run of the client, which answers and ends.
-    static struct Question
-    {
-        Inbox inbox;
-        Child child;
-
-        this(string[] command, string[string] env, string cwd)
-        {
-            inbox = new Inbox;
-            child = new Child(command, env, cwd, inbox);
-        }
-
-        string answer(MonoTime until, out string error)
-        {
-            import std.algorithm : filter, startsWith;
-            import std.regex : ctRegex, matchFirst, replaceFirst;
-            import std.string : lineSplitter;
-
-            string said;
-            for (;;)
-            {
-                const left = until - MonoTime.currTime;
-                auto heard = left > Duration.zero ? inbox.take(left) : Heard(Heard.Kind.nothing);
-                if (heard.kind == Heard.Kind.line) said ~= heard.text ~ "\n";
-                else if (heard.kind == Heard.Kind.gone) break;
-                else
-                {
-                    error = "agy did not answer in time";
-                    return null;
-                }
-            }
-            const status = child.finish();
-            if (status == 0) return said;
-            const complaint = child.complaint;
-            foreach (line; (complaint.length ? complaint : said).lineSplitter.map!(l => l.strip.replaceFirst(ctRegex!(`^Error:\s*`, "i"), ""))
-                    .filter!(l => l.length && !l.startsWith("Fetching"))) error = line;
-            if (!error.matchFirst(ctRegex!(`sign in`, "i")).empty) error = "Not signed in";
-            if (!error.length) error = "agy exited with " ~ status.to!string;
-            return null;
-        }
-
-        void close()
-        {
-            if (child is null) return;
-            inbox.close();
-            child.kill();
-            child.finish();
-        }
-    }
 
     Question models, usage;
     scope (exit)
@@ -502,6 +503,26 @@ UsageReading readAntigravity(string[string] env, string cwd, string profile, str
         return r;
     }
     catch (Exception e) return noReading("agy could not start: " ~ e.msg);
+}
+
+/// Ask Antigravity's client only how much is left of the weekly limits of the sign-in in `profile`, or of this machine's own.
+WeeklyRead readAntigravityWeekly(string[string] env, string cwd, string profile, string[] command = null)
+{
+    import headcount.agent.antigravityturn : agyCommand;
+
+    env = env.dup;
+    if (profile.length) env["USERPROFILE"] = env["HOME"] = profile;
+    Question usage;
+    scope (exit) usage.close();
+    try
+    {
+        if (!command.length) command = agyCommand(env);
+        usage = Question(command ~ ["usage", "--json"], env, cwd);
+        string error;
+        const said = usage.answer(MonoTime.currTime + 60.seconds, error);
+        return error.length ? WeeklyRead(null, error) : weeklyRead(said);
+    }
+    catch (Exception e) return WeeklyRead(null, "agy could not start: " ~ e.msg);
 }
 
 /// Ask Google which models an API key may use. A key's quota and balance are shown only in Google's own console.
@@ -595,6 +616,7 @@ unittest
     else string[] refuses = ["sh", "-c", "echo 'Error: Please sign in to continue' 1>&2; exit 1"];
     assert(readAntigravity(null, ".", null, refuses).error.get == "Not signed in");
     assert(readAntigravity(null, ".", null, ["no-such-client-here"]).error.get.canFind("agy could not start"));
+    assert(readAntigravityWeekly(null, ".", null, refuses).error == "Not signed in" && readAntigravityWeekly(null, ".", null, ["no-such-client-here"]).error.canFind("agy could not start"));
 
     // An API key's models are read page by page, and the key is in no address and no error.
     static final class Pages : Wire

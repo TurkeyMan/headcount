@@ -36,6 +36,7 @@ import headcount.host.forgework : ForgeWork;
 import headcount.host.mailbox : Mailbox;
 import headcount.host.mirrors : Mirrors;
 import headcount.host.archive : ThreadArchiver;
+import headcount.host.planuse : PlanUse;
 import headcount.host.usage : UsageWatch;
 import headcount.host.run : Turns;
 import headcount.host.settle : Settle;
@@ -103,6 +104,7 @@ final class HostLoop : Host
         auto settle = new Settle(company, &log, &transcript);
         turns = new Turns(company, settle, options.tools, &log, &transcript);
         usage = new UsageWatch(company, turns.mail, &log);
+        turns.plans = new PlanUse(company, turns.mail, &log);
         archiver = new ThreadArchiver(company, turns.mail, &log);
         if (options.readUsage !is null) usage.read = options.readUsage;
         // A limit that was reached or came near is read again shortly, to learn when it lifts.
@@ -199,6 +201,7 @@ final class HostLoop : Host
         sweepHomes(Clock.currTime(UTC()), true);
         log("[host] previous exit: " ~ (leftClean() ? "clean" : "unclean or first start"));
         recover();
+        if (turns !is null) turns.plans.recover();
         beat = Clock.currTime(UTC());
         say(false);
         company.host.running = this;

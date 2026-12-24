@@ -52,6 +52,7 @@ struct Settled
 {
     Decision decision;
     double cost = 0;
+    Nullable!long ledger; /// its row there; null when that could not be written
     string home; /// the home to remove, when the session ended and nothing holds it
 }
 
@@ -209,10 +210,12 @@ final class Settle
             auto mark = Totals.read(current.usage_mark.get(""));
             TurnSpend spent = o.totals.isNull ? o.spend : turnSpend(o.totals, mark, current.cost_usd);
             result.cost = spent.cost_usd.get(0);
+            long written;
             db.tx({
                 db.run("UPDATE sessions SET usage_mark=?, cost_usd=cost_usd+? WHERE id=?", mark.isNull ? Nullable!string.init : Nullable!string(mark.get.stored), result.cost, id);
-                company.spend.record(current, spent, charged, claim.startedAt, claim.wake, o.cache);
+                written = company.spend.record(current, spent, charged, claim.startedAt, claim.wake, o.cache);
             });
+            result.ledger = written;
         }
         catch (Exception e) log(tag ~ "could not record the turn's spend: " ~ e.msg);
 

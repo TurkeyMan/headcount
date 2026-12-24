@@ -27,6 +27,10 @@ import headcount.agent.turn;
 /// The client's own shell and file tools, which a role with full shell access may use.
 immutable string[] NATIVE_TOOLS = ["run_command", "read_file", "write_file", "edit_file"];
 
+/// How long a prompt is kept back at most for what the account has left to be read, and how often that is asked.
+private enum KEPT_BACK = 8.seconds;
+private enum ASKED_EVERY = 100.msecs; /// ditto
+
 /// How long a turn told to stop is given to say so before its client is killed.
 enum STOP_WITHIN = 1500.msecs;
 
@@ -404,10 +408,17 @@ final class AntigravityRun : LiveTurn
         if (stopping && !prompting) throw new Stopped;
         const id = ++asked;
         write(Json(["id": Json(id), "method": Json(method), "params": params]));
+        return hear(id, MonoTime.max, method);
+    }
+
+    // Do what the client asks and what the host says until the answer to a request has come, or until a time.
+    private Json hear(long id, MonoTime until, string method = null)
+    {
         for (;;)
         {
-            auto heard = inbox.take(stopping ? 100.msecs : Duration.max);
+            auto heard = inbox.take(stopping ? 100.msecs : until == MonoTime.max ? Duration.max : until - MonoTime.currTime);
             if (stopping && MonoTime.currTime >= stopAt) throw new Stopped;
+            if (heard.kind == Heard.Kind.nothing && MonoTime.currTime >= until) return Json.undefined;
             if (heard.kind == Heard.Kind.abort)
             {
                 if (stopping) continue;
@@ -589,6 +600,8 @@ final class AntigravityRun : LiveTurn
         }
         foreach (w; writes) request("session/set_config_option", Json(["sessionId": Json(session), "configId": Json(w.id), "value": Json(w.value)]));
 
+        for (const until = MonoTime.currTime + KEPT_BACK; MonoTime.currTime < until && sink.keepsBack();) hear(0, MonoTime.currTime + ASKED_EVERY);
+
         prompting = true;
         if (confirm is null) wrote([cast() entry]);
         sink.received(0, null);
@@ -695,6 +708,8 @@ unittest
         Nullable!Json tools(Json message) => Nullable!Json.init;
         string refusal(string path) => null;
         bool held() => false;
+        int back; // how many more times the prompt is kept back
+        bool keepsBack() => back > 0 && back--;
         void usageMoved() { events ~= "usage"; }
         void received(long receipt, string mark)
         {
@@ -790,6 +805,20 @@ JS");
     assert(stage.notes == ["THINKS Looking.", "DENIED staff_hire: outside this Gemini turn's permission policy", "USES staff_hire → failed", "USES run_command dir",
         "DENIED dir: outside this Gemini turn's permission policy", "USES dir → failed", "USES run_command sneak", "DENIED sneak: outside this Gemini turn's permission policy",
         "USES sneak → failed", "THINKS Done gemini-4-neon high -32601 true [Hello.]"], stage.notes.join("\n"));
+
+    // A prompt that is kept back is given once it need not be, and a turn told to stop meanwhile never gives it.
+    stage = new Stage;
+    stage.back = 3;
+    const began = MonoTime.currTime;
+    r = new AntigravityRun(spec, stage, command).run();
+    assert(r.completed && !stage.back && MonoTime.currTime - began >= 3 * ASKED_EVERY);
+    stage = new Stage;
+    stage.back = int.max;
+    auto kept = new AntigravityRun(spec, stage, command);
+    import headcount.background : background;
+    background({ import core.thread : Thread; Thread.sleep(500.msecs); kept.abort(); });
+    r = kept.run();
+    assert(r.error == "aborted by host" && !stage.events.canFind("received"));
 
     // A role with full shell access is given the client's shell, though never under a tool server's name.
     stage = new Stage;
