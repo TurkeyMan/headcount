@@ -46,6 +46,10 @@ sudo systemctl enable --now headcount
 journalctl -u headcount -f
 ```
 
+Up to 100 agents work at once, in all companies together. On a small machine, say in `headcount.conf` how many it can bear,
+such as `max_agents = 20`. The server takes up a change to that line within seconds, without a restart. Agents above the
+limit wait for a place.
+
 ## 3. Make the first sign-in, before the server is public
 
 A new server is set up only from the machine it runs on, and not at all once it has a public address. This founds the
