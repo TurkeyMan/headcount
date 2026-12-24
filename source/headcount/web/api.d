@@ -21,6 +21,7 @@ import headcount.company : Company;
 import headcount.company.conversations : ConversationFilter, ConversationPage, IndexMode, Message, ReadOptions;
 import headcount.company.events : InboxOptions;
 import headcount.company.memories : MemoryEntry;
+import headcount.company.presence : Person;
 import headcount.company.roles : hostCodexSandbox, ModelChoices, RoleFolder, Roles;
 import headcount.company.workdirs : WorkdirList, WorkdirScope;
 import headcount.company.runtimes : RuntimeExplanation;
@@ -33,6 +34,16 @@ import headcount.wire : toWire;
 
 private Route reading(R)(R pattern, Json delegate(ref Call) run) => Route("GET", cast(Regex!char) pattern, run);
 private Route writing(R)(R pattern, Json delegate(ref Call) run) => Route("POST", cast(Regex!char) pattern, run);
+
+// People as the client's lists show them, with the pull requests of each.
+private Json personRows(Company company, Person[] people)
+{
+    return Json(people.map!((person) {
+        auto row = toWire(person);
+        row["pr_links"] = pullLinks(company, row);
+        return row;
+    }).array);
+}
 
 private Route filing(R)(R pattern, FileReply delegate(ref Call) file) => Route("GET", cast(Regex!char) pattern, null, 0, file);
 
@@ -587,6 +598,8 @@ Route[] companyRoutes()
             managersOnly(call, "read review criteria settings");
             return toWire(call.company.kb.reviewCriteria());
         }),
+        // Those who have retired. There are ever more of them and a client seldom shows them, so `/api/state?retired=0` leaves them out.
+        reading(ctRegex!`^/api/retired$`, (ref Call call) => personRows(call.company, call.company.presence.everyone(true))),
         // Everything the client's frame shows: who is here, what each is doing, and what needs the caller.
         reading(ctRegex!`^/api/state$`, (ref Call call) {
             import headcount.company.events : BROADCAST_TYPE;
@@ -626,11 +639,7 @@ Route[] companyRoutes()
                 row["paused_reason"] = held.isNull || !held.get.reason.length ? Json(null) : Json(held.get.reason);
                 return row;
             }).array);
-            state["staff"] = Json(company.presence.everyone.map!((person) {
-                auto row = toWire(person);
-                row["pr_links"] = pullLinks(company, row);
-                return row;
-            }).array);
+            state["staff"] = personRows(company, call.query.get("retired", "1") == "0" ? company.presence.everyone(false) : company.presence.everyone);
             state["pr_repos"] = Json(company.db.all(`SELECT DISTINCT r.name FROM forge_project_repositories p
                 JOIN forge_account_repositories r USING (account_id,repo_id) ORDER BY r.name`).map!(r => r["name"]).array);
             auto roles = company.org.positions;
@@ -643,7 +652,7 @@ Route[] companyRoutes()
                 node["reports_to"] = above.empty ? Json(null) : Json(above.front.slug);
                 return node;
             }).array);
-            state["retired"] = company.db.get("SELECT COUNT(*) n FROM staff WHERE status='retired'")["n"];
+            state["retired"] = company.db.get("SELECT COUNT(*) n FROM staff WHERE status='retired' AND deleted_at IS NULL")["n"];
             state["stopped"] = company.presence.stopped();
             return state;
         }),
@@ -1171,6 +1180,16 @@ unittest
         && people[1]["model"]["name"] == "opus-5" && people[1]["pr_links"].length == 0 && people[0]["state"] == "human" && people[0]["model"].type == Json.Type.null_);
     assert(state["org"][].filter!(r => r["slug"] == "coder").front["reports_to"] == "lead" && state["accounts"][0]["windows"].type == Json.Type.array
         && state["decisions"].length == 0 && state["unread"] == 0);
+    // Those who have retired are among the staff unless they are left out, and can be asked for alone.
+    company.db.run("UPDATE staff SET status='retired' WHERE handle='ada'");
+    string[] handles(Json rows) => rows[].map!(p => p["handle"].get!string).array;
+    assert(handles(ask("GET", "/api/state", manu)["staff"]) == ["manu", "ada"] && handles(ask("GET", "/api/retired", manu)) == ["ada"]);
+    auto present = ask("GET", "/api/state", manu, Json.undefined, ["retired": "0"]);
+    assert(handles(present["staff"]) == ["manu"] && present["retired"] == 1 && present["staff"][0] == ask("GET", "/api/state", manu)["staff"][0]);
+    // One deleted since keeps the status, but is on no list and so not counted.
+    company.db.run("UPDATE staff SET deleted_at='2026-12-01T00:00:00.000Z' WHERE handle='ada'");
+    assert(ask("GET", "/api/state", manu)["retired"] == 0 && ask("GET", "/api/retired", manu).length == 0);
+    company.db.run("UPDATE staff SET status='active', deleted_at=NULL WHERE handle='ada'");
 
     // Tickets, memories, conversations, accounts and the inbox.
     company.tickets.create(CreateTicket(by: manu, title: "Port the edge", assignee: "ada"));

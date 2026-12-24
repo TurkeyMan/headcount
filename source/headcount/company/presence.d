@@ -1159,8 +1159,18 @@ final class Presence
     /// Everyone on staff, retired or not, as the team list shows them.
     Person[] everyone()
     {
+        return rows(company.org.staffList(true));
+    }
+
+    /// The same of only those who are here, or only those who have retired: in a company that has run for long, nearly everyone.
+    Person[] everyone(bool retired)
+    {
+        return rows(company.org.staffList(retired).filter!(p => (p.status == StaffStatus.retired) == retired).array);
+    }
+
+    private Person[] rows(Staff[] people)
+    {
         auto s = survey();
-        auto people = company.org.staffList(true);
         readTurns(s, sessionsShown(s, people));
         return people.map!(p => compose(s, p, true)).array;
     }
