@@ -26,6 +26,16 @@ enum USAGE = "usage: headcount <command>
                             belongs to the program that started it: it stops when it reads a line saying stop on standard
                             input or that input ends, and exits with 42 when it is to be started again; it exits with
                             43 when its port is taken, and with 44 when another server is running its company
+  service [--log <file>] [serve's flags...]
+                            keep the server of this installation running: start it again when it fails, and try an update
+                            that was put in place, going back to the version before when it does not work; it writes to
+                            headcount.log beside the program, or to standard output under systemd or with --log -
+  backup [--before <version>] [serve's flags...]
+                            copy the server's databases into a new folder in update-backups of its home, as they stand now
+  restore <folder>          put them back from such a folder, while the server is stopped; those they replace stay beside them
+  update <archive> [--sha256 <sum>]
+  update --back             put a version, or the one before, in place for the service of this installation; it is tried
+                            when the service is next started
   stop [--config <file>] [--within 60]
                             ask the server running here to stop, ending its turns so that the next one resumes them,
                             and wait for it to go
@@ -89,6 +99,28 @@ private auto served(out string home)
         throw new HeadcountError("Provide a companies.json registry in the Serve home, or set HARNESS_HOME for single-company operation.");
     auto company = new Company(new DB(defaultCompany()));
     return [Opened(company, nameOf(company))];
+}
+
+/**
+ * The databases of the server that would run with these settings, by the names they are copied under. They are not
+ * migrated; that of a server's only company is opened, to learn the company's name.
+ */
+private string[string] databasesOf(string authDb, out string home)
+{
+    import std.file : exists, readText;
+    import std.path : buildPath;
+    import std.process : environment;
+    import headcount.company.context : CompanyContext, resolvePath;
+    import headcount.company.registry : parseRegistry;
+
+    const explicit = environment.get("HARNESS_SERVE_HOME", null);
+    home = explicit.length ? resolvePath(explicit) : defaultCompany().home;
+    string[string] databases = ["auth.db": authPath(home, authDb)];
+    const list = buildPath(home, "companies.json");
+    if (exists(list))
+        foreach (c; parseRegistry(readText(list)).companies) databases[c.id ~ ".db"] = new CompanyContext(c.home, c.id).dbPath;
+    else databases[defaultCompany().id ~ ".db"] = defaultCompany().dbPath;
+    return databases;
 }
 
 // Ask the server of this home to stop and wait for it to go. Its companies are not opened: this may be another version's program.
@@ -338,6 +370,20 @@ private int run(string[] args)
                 tokens.reconcile(c.company.db.context.id, live);
             }
         }
+        if (attached)
+        {
+            import headcount.about : VERSION;
+            import headcount.forge.http : Network;
+            import headcount.service.supervisor : ROOT_VARIABLE;
+            import headcount.service.update : Updates;
+
+            // Run by the service of an installation, it can fetch the version that takes its place. What it starts has no part in that.
+            if (const root = environment.get(ROOT_VARIABLE, null))
+            {
+                environment.remove(ROOT_VARIABLE);
+                web.updates = new Updates(root, VERSION, new Network);
+            }
+        }
         // A host runs a company's agents. Without them the server only answers.
         HostLoop[] hosts;
         if (!noHost)
@@ -381,7 +427,12 @@ private int run(string[] args)
                         again = true;
                         exitEventLoop();
                     };
-                    options.halt = () => exitEventLoop();
+                    options.halt = {
+                        import headcount.service.supervisor : ASKED_TO_STOP;
+
+                        say(ASKED_TO_STOP);
+                        exitEventLoop();
+                    };
                 }
                 else
                 {
@@ -438,7 +489,9 @@ private int run(string[] args)
         }
         web.settings = [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", most.to!string],
             ["Settings file", settingsFile.length ? settingsFile : "none"], ["Web client", webDir.length ? webDir : "none"]];
-        writeln("Headcount is answering at http://127.0.0.1:", web.port, webDir is null ? " (API only: no web client directory given)" : "");
+        import headcount.service.supervisor : ANSWERING;
+
+        writeln(ANSWERING, "http://127.0.0.1:", web.port, webDir is null ? " (API only: no web client directory given)" : "");
         stdout.flush();
         {
             import headcount.host.attached : START_AGAIN;
@@ -446,6 +499,48 @@ private int run(string[] args)
             const left = runEventLoop();
             return again && attached ? START_AGAIN : left;
         }
+    case "service":
+        import headcount.service : runService;
+
+        const log = flag(args, "log");
+        return runService(args, log);
+    case "backup":
+        import std.file : exists;
+        import std.path : buildPath;
+        import headcount.config : ConfigError, loadConfig;
+        import headcount.service.update : COPIED, copyAside;
+
+        // What else a server is started with has no bearing on where its databases are.
+        string settingsFile, home;
+        try loadConfig(flag(args, "config"), settingsFile);
+        catch (ConfigError e) throw new HeadcountError(e.msg);
+        const before = flag(args, "before");
+        auto databases = databasesOf(flag(args, "auth-db"), home);
+        foreach (name; databases.keys)
+            if (!databases[name].exists) databases.remove(name);
+        writeln(COPIED, copyAside(databases, buildPath(home, "update-backups"), before.length ? before : "now"));
+        return 0;
+    case "restore":
+        import std.path : dirName;
+        import headcount.company.context : CompanyContext;
+        import headcount.company.host : hostIn;
+        import headcount.service.update : placesOf, putBack;
+
+        if (!args.length) throw new HeadcountError(USAGE);
+        const from = args[0];
+        // One made since then is not among them, and stays.
+        foreach (name, path; placesOf(from))
+            if (const pid = hostIn(new CompanyContext(path.dirName, name))) throw new HeadcountError("The server is running (process " ~ pid.to!string ~ "). Stop it first.");
+        putBack(from);
+        writeln("The databases are again as they were copied to ", from);
+        return 0;
+    case "update":
+        import headcount.service : updateHere;
+
+        const sum = flag(args, "sha256"), back = toggle(args, "back");
+        if (args.length != (back ? 0 : 1)) throw new HeadcountError(USAGE);
+        writeln("Version ", updateHere(back ? null : args[0], sum), " is in place. Restart the service to run it.");
+        return 0;
     case "stop":
         import std.conv : to;
         import headcount.config : ConfigError, loadConfig;

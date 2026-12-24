@@ -12,6 +12,7 @@ case "$(uname -s)" in
   Linux)
     archive="headcount-$version-linux-x64.tar.gz"
     strip -o "$folder/headcount" bin/headcount
+    cp packaging/headcount.service "$folder/"
     # Everything else is inside the program. What it still asks for must be on every system with this C library.
     needed="$(objdump -p bin/headcount | sed -n 's/^ *NEEDED *//p' | grep -vxE 'lib(c|m|dl|pthread|gcc_s)\.so\.[0-9]+|ld-linux-x86-64\.so\.2' || true)"
     if test -n "$needed"; then

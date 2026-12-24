@@ -24,6 +24,7 @@ import headcount.company.types : ChangedMeanwhile, HeadcountError, Staff, StaffI
 import records = headcount.records;
 import takingIn = headcount.company.imports;
 import headcount.records : Records;
+import headcount.service.update : Updates;
 import headcount.web.files : staticPath, WebFile, WebFiles;
 import headcount.web.signin;
 
@@ -109,6 +110,7 @@ struct Route
 private enum AUTH_PAGE_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
 private enum ALREADY_SET_UP = "This server is already set up. Sign in instead.";
 private enum MAX_STREAMS = 64, MAX_STREAMS_EACH = 4;
+private enum LONGEST_REQUEST = 31_000_000; // a message with images, or an archive with a new version of this server
 
 /// An origin a browser may call from: exactly `https://host[:port]`, or `http://` on this machine.
 string exactOrigin(string value, string setting)
@@ -190,6 +192,7 @@ final class Web
     bool logRequests; /// write what each company request cost to the error stream
     void delegate(Duration) pause; /// how a request waits for the host's part of it; null when no host runs
     Duration remember;
+    Updates updates; /// brings new versions of this server; null when no service runs it
     string[2][] settings; /// what the server runs with, for its administrators: each a name and a value
     private Stream[] streams;
     private bool restarting;
@@ -465,7 +468,9 @@ final class Web
         if ((!isApi || !hasAuthorization) && !credentialExchange && (serverApi || req.has("origin") || req.method == "POST")
             && (req.header("origin") != origin || !req.once("origin")))
             return json(403, refusal("Cross-origin request refused"));
-        if (req.method == "POST" && req.header("content-type").matchFirst(ctRegex!(`^application/json(?:\s*;|$)`, "i")).empty)
+        // An archive is sent as it is. The page that sends it has shown its origin above.
+        const isArchive = pathname == "/api/serve/update/upload" && req.header("content-type") == "application/octet-stream";
+        if (req.method == "POST" && !isArchive && req.header("content-type").matchFirst(ctRegex!(`^application/json(?:\s*;|$)`, "i")).empty)
             return json(415, refusal("JSON only"));
         if (!hasAuthorization && !credentialExchange && req.has("x-headcount-user") && (actor.isNull || req.header("x-headcount-user") != actor.get.id.to!string))
             return json(401, refusal("Browser account changed. Sign in again."));
@@ -955,7 +960,11 @@ final class Web
 
             const h = heap();
             auto memory = Json(["used": Json(h.used), "free": Json(h.free), "collections": Json(h.collections), "stopped_ms": Json(h.collecting.total!"msecs"), "longest_ms": Json(h.longest.total!"msecs")]);
-            return json(200, Json(["running": Json(running), "paused": held(), "restart_requested": Json(restarting), "heap": memory]));
+            import headcount.about : VERSION;
+
+            return json(200, Json(["version": Json(VERSION), "running": Json(running), "paused": held(), "restart_requested": Json(restarting), "heap": memory]));
+        case "/api/serve/update", "/api/serve/update/check", "/api/serve/update/install", "/api/serve/update/upload", "/api/serve/update/back":
+            return updateRoute(req, method, path["/api/serve/update".length .. $]);
         case "/api/serve/settings":
             Json[] rows;
             foreach (s; settings) rows ~= Json(["key": Json(s[0]), "observed": Json(s[1])]);
@@ -988,6 +997,41 @@ final class Web
             break;
         }
         return json(404, refusal("Not found"));
+    }
+
+    // New versions of the server. One that was put in place runs once the server is restarted.
+    private Reply updateRoute(Request req, string method, string what)
+    {
+        import headcount.about : VERSION;
+
+        if (updates is null)
+        {
+            if (what.length) return json(409, refusal("This server is not run by its service, so it cannot be updated from here."));
+            return json(200, Json(["version": Json(VERSION), "service": Json(false)]));
+        }
+        if (what.length)
+        {
+            if (method != "POST") return json(404, refusal("Not found"));
+            switch (what)
+            {
+            case "/check":
+                updates.check();
+                break;
+            case "/install":
+                updates.install(field!string(strict(body(req, 16_384), "version"), "version", null));
+                break;
+            case "/upload":
+                auto archive = req.read(LONGEST_REQUEST);
+                updates.take(archive, req.header("x-headcount-sha256"));
+                break;
+            default:
+                updates.goBack();
+                break;
+            }
+        }
+        auto state = updates.state();
+        state["service"] = true;
+        return json(200, state);
     }
 
     // ── the event stream ──
@@ -1278,6 +1322,44 @@ unittest
     assert(control("restart", `{"dry_run":false}`)["requested"] == true && host.asked && control("status")["restart_requested"] == true);
     assert(web.serve(testRequest("GET", "/", bobCookie)).status == 403 && web.serve(testRequest("GET", "/api/whoami", bobCookie)).status == 404);
 
+    // It is updated from here only when its service runs it, and only by them.
+    {
+        import std.file : write;
+        import std.path : buildPath;
+        import headcount.about : VERSION;
+        import headcount.service.slots : clear, PROGRAM, Slots, testFolder;
+
+        assert(control("status")["version"] == VERSION);
+        assert(control("update")["service"] == false && control("update/check")["error"] == "This server is not run by its service, so it cannot be updated from here.");
+        const root = testFolder("served");
+        scope (exit) clear(root);
+        write(buildPath(root, PROGRAM), "");
+        auto slots = new Slots(root);
+        slots.install([PROGRAM], VERSION);
+        web.updates = new Updates(root, VERSION, null);
+        scope (exit) web.updates = null;
+        assert(web.serve(testRequest("POST", "/api/serve/update/upload", bobCookie, "{}")).status == 403);
+        assert(control("update")["service"] == true && control("update")["staged"].type == Json.Type.null_);
+        assert(control("update/back")["error"] == "There is no earlier version to go back to.");
+        assert(control("update/install", `{"version":"../up"}`)["error"] == `There is no version "../up".` && control("update/elsewhere")["error"] == "Not found");
+        // An archive comes as it is, and what became of it is said once it was looked at.
+        auto handed = testRequest("POST", "/api/serve/update/upload", cookie, "not an archive");
+        handed.headers["x-headcount-sha256"] = ["00"];
+        handed.headers["content-type"] = ["application/octet-stream"];
+        for (auto state = reply(web.serve(handed));; state = control("update"))
+        {
+            import core.thread : Thread;
+            import core.time : msecs;
+
+            if (state["doing"].type == Json.Type.null_)
+            {
+                assert(state["error"].get!string.startsWith("The archive is not the one meant"), state.toString);
+                break;
+            }
+            Thread.sleep(5.msecs);
+        }
+    }
+
     // The event stream ends when its session does; each credential may hold only a few.
     auto stream = web.serve(testRequest("GET", "/api/events", cookie));
     assert(stream.stream !is null && stream.type == "text/event-stream; charset=utf-8" && stream.stream.valid());
@@ -1371,7 +1453,7 @@ auto listen(Web web, string address = "127.0.0.1")
     auto settings = new HTTPServerSettings;
     settings.port = web.port;
     settings.bindAddresses = [address];
-    settings.maxRequestSize = 31_000_000; // a message with images; each route sets its own, smaller limit
+    settings.maxRequestSize = LONGEST_REQUEST; // each route sets its own limit
     settings.options = HTTPServerOption.none; // the server reads targets, cookies and bodies itself
     settings.serverString = "Headcount";
     return listenHTTP(settings, (scope HTTPServerRequest req, scope HTTPServerResponse res) @trusted {

@@ -143,11 +143,35 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # The Linux archive as a service: installed as the instructions say, and taken through updates that work and that fail.
+  service:
+    name: Service under systemd
+    needs: archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "* archive"
+          path: dist
+          merge-multiple: true
+      - name: Install it and take it through updates
+        shell: bash
+        run: sudo python3 packaging/try-service.py 2>&1 | tee rehearsal.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: Service rehearsal
+          path: rehearsal.txt
+
   # A version that has no release yet gets one when it reaches master.
   release:
     name: Release
     if: github.event_name == 'push'
-    needs: [test, archive]
+    needs: [test, archive, service]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency: release
@@ -159,6 +183,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: "* archive"
           path: dist
           merge-multiple: true
       - name: Publish the archives
