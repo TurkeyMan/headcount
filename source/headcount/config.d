@@ -22,6 +22,7 @@ immutable Setting[] SETTINGS = [
     Setting("max_agents", "", "the most agent turns run at once"),
     Setting("paused", "", "true starts with all agents paused until someone resumes them"),
     Setting("web_dir", "HARNESS_WEB_DIR", "the folder the web client is served from"),
+    Setting("web_port", "", "serve the web client on this port by itself, and no pages on the other"),
     Setting("allowed_origins", "HARNESS_ALLOWED_ORIGINS", "other origins whose pages may call the API, comma-separated and exact"),
     Setting("public_origin", "HARNESS_PUBLIC_ORIGIN", "the https origin people reach the server by from elsewhere; it then serves no pages and answers only who signs in, and the servers it is paired with"),
     Setting("server_name", "HARNESS_SERVER_NAME", "what people call this server, to tell it from others they use"),
