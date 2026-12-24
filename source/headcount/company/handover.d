@@ -839,6 +839,8 @@ unittest
     assert(waiting.prompt.get.indexOf("[Handover requested by @manu] Hand your work over to a fresh session of yourself on ") > 0 && waiting.prompt.get.indexOf("Note: Mind the migrations\n" ~ HANDOVER_ASK) > 0);
     assert(switchState(waiting)["handover"]["by"].get!long == manu.value && switchState(waiting)["handover"]["effort"].get!string == "low");
     assert(collectExceptionMsg(handovers.give(first, "Too short")) == TOO_SHORT);
+    // The account it is to go to is needed, before it hands over and until its successor has moved there.
+    assert(collectExceptionMsg(company.accounts.remove("spare")) == "Account spare is still used by session " ~ name ~ ". Switch it to another account or end it first.");
     const given = handovers.give(first, "  " ~ BRIEF ~ "\n");
     assert(given.from == first && given.to.value > first.value && !given.target.length);
     const old = company.sessions.get(first), next = company.sessions.get(given.to);
@@ -847,6 +849,7 @@ unittest
     // The successor is queued as the source ran, with the move to the target pending for its first turn.
     assert(next.status == SessionStatus.queued && next.staff_id == ada && company.accounts.get(next.account_id.get).name == "main" && next.model.get == "claude-opus-5-5" && next.effort.get == "low"
         && next.prompt_wake == `["start","handover"]` && switchState(next)["from_session"].get!long == first.value && switchState(next)["pending"]["account_id"].get!long == company.accounts.get("spare").id.value);
+    assert(collectExceptionMsg(company.accounts.remove("spare")) == "Account spare is still used by session S-" ~ given.to.to!string ~ ". Switch it to another account or end it first.");
     assert(next.prompt.get.startsWith(HANDOVER_INTRO.replace("S-0", name) ~ "\n\n" ~ BRIEF ~ "\n\n[Waiting for you when the handover happened]\nWrite the store"), next.prompt.get);
     assert(collectExceptionMsg(handovers.give(first, BRIEF)) == name ~ " already handed over to S-" ~ given.to.to!string ~ ".");
     assert(collectExceptionMsg(handovers.request(manu, name, Nullable!string.init, Nullable!string.init)) == name ~ " is done; only a live session can hand over.");

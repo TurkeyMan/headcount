@@ -4,7 +4,7 @@
  */
 module headcount.company.accounts;
 
-import std.algorithm : any, canFind, filter, map;
+import std.algorithm : any, canFind, filter, map, sort, uniq;
 import std.array : array, join;
 import std.datetime.systime : Clock, SysTime;
 import std.datetime.timezone : UTC;
@@ -448,13 +448,29 @@ final class Accounts
         });
     }
 
-    /// Remove an account and its companions. Usage history is kept under the account's name; people and roles that named it fall back to their defaults.
+    // The sessions not ended that run on an account, or that a switch or a handover will move to it.
+    private long[] needing(AccountId id)
+    {
+        return db.all(`SELECT id FROM sessions WHERE status IN ('queued','running','idle') AND (account_id=? OR CASE WHEN json_valid(switch_json)
+            THEN ? IN (json_extract(switch_json,'$.pending.account_id'), json_extract(switch_json,'$.handover.account_id')) END)`, id, id).map!(s => s["id"].get!long).array;
+    }
+
+    /**
+     * Remove an account and its companions. Usage history is kept under the account's name; people and roles that named
+     * it fall back to their defaults, and sessions that have ended are kept without it. Refused while a session that has
+     * not ended is on it or about to move to it, which would go on with another account unasked, or not at all.
+     */
     void remove(string name)
     {
         db.tx({
             const primary = get(name);
             if (!primary.parent_account_id.isNull) fail(backendOf(primary).removeWithPrimary(get(primary.parent_account_id.get).name));
-            foreach (a; db.list!Account("SELECT * FROM accounts WHERE parent_account_id=?", primary.id) ~ primary)
+            auto going = db.list!Account("SELECT * FROM accounts WHERE parent_account_id=?", primary.id) ~ primary;
+            const live = going.map!(a => needing(a.id)).join.sort.uniq.map!(id => "S-" ~ id.text).array;
+            if (live.length)
+                fail("Account " ~ primary.name ~ " is still used by " ~ (live.length > 1 ? "sessions " : "session ") ~ live.join(", ")
+                    ~ ". Switch " ~ (live.length > 1 ? "them" : "it") ~ " to another account or end " ~ (live.length > 1 ? "them" : "it") ~ " first.");
+            foreach (a; going)
             {
                 // History stays, detached, so that it is not taken for that of a later account of the same name.
                 db.run("UPDATE usage_samples SET account_id=NULL WHERE account_id=?", a.id);
@@ -467,6 +483,7 @@ final class Accounts
                         db.run("UPDATE positions SET worker_model_pairs=? WHERE id=?", serializeToJsonString(pairs), role.id);
                 }
                 db.run("UPDATE staff SET account_id=NULL WHERE account_id=?", a.id);
+                db.run("UPDATE sessions SET account_id=NULL WHERE account_id=?", a.id);
                 db.run("DELETE FROM accounts WHERE id=?", a.id);
             }
         });
@@ -905,10 +922,25 @@ unittest
     company.db.run("UPDATE staff SET account_id=? WHERE id=?", claude, ada);
     company.db.run("UPDATE positions SET account_id=?, model='opus-5', worker_model_pairs=? WHERE id=?", claude,
         serializeToJsonString([WorkerModelPair(claude, "claude", "opus-5"), WorkerModelPair(team.id, "team-b", "opus-5")]), coder);
+    // Not while a session is on it. One that has ended is kept without it.
+    company.db.run("INSERT INTO sessions (staff_id, status, account_id, created_at, updated_at) VALUES (?,'idle',?,?,?)", ada, claude, now(), now());
+    const session = company.db.get("SELECT MAX(id) n FROM sessions")["n"].get!long;
+    assert(collectExceptionMsg(accounts.remove("claude")) == "Account claude is still used by session S-" ~ session.text
+        ~ ". Switch it to another account or end it first.");
+    assert(company.org.position(coder).account_id.get == claude);
+    company.db.run("UPDATE sessions SET status='done' WHERE id=?", session);
     accounts.remove("claude");
+    assert(company.db.get("SELECT COUNT(*) n FROM sessions WHERE id=? AND account_id IS NULL", session)["n"].get!long == 1);
     auto role = company.org.position(coder);
     assert(role.account_id.isNull && role.model.isNull && role.workerPairs.map!(p => p.account).array == ["team-b"]);
     assert(company.org.staff(ada).account_id.isNull && company.db.get("SELECT COUNT(*) n FROM usage_samples WHERE account_id IS NULL AND account_name='claude'")["n"].get!long > 0);
+    // A companion goes with its primary, and what is on it counts for both.
+    company.db.run("UPDATE sessions SET status='queued', account_id=? WHERE id=?", accounts.get("gemini-3p").id, session);
+    assert(collectExceptionMsg(accounts.remove("gemini")).canFind("Account gemini is still used by session"));
+    // One session that is on the one and about to move to the other is named once.
+    company.db.run("UPDATE sessions SET switch_json=? WHERE id=?", Json(["pending": Json(["account_id": Json(accounts.get("gemini").id.value)])]).toString, session);
+    assert(collectExceptionMsg(accounts.remove("gemini")).canFind("by session S-" ~ session.text ~ ". Switch it"));
+    company.db.run("UPDATE sessions SET status='failed' WHERE id=?", session);
     accounts.remove("gemini");
     assert(accounts.all.map!(a => a.name).array == ["codex", "gkey", "team-b"] && accounts.fallback.isNull);
 }
