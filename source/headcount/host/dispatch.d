@@ -45,12 +45,12 @@ Duration outageDelay(SessionId session, long attempts)
 final class Room
 {
     /// How many turns may run at once.
-    size_t max = 4;
+    size_t max;
 
     private size_t taken;
     private Object[] waiting; // in the order they began to wait
 
-    this(size_t max = 4)
+    this(size_t max = 100)
     {
         this.max = max;
     }

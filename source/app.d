@@ -520,6 +520,11 @@ private int run(string[] args)
             }
             // All the companies' turns run in one room, so that --max is the most the machine runs.
             auto room = new Room(most);
+            {
+                import headcount.company.presence : Presence;
+
+                foreach (c; companies) c.company.presence.places = () => Presence.Places(room.busy, room.max);
+            }
             // Companies that run on the same sign-in share what each learns of its usage and its limits.
             auto signIns = companies.length > 1 ? new SignIns((string line) => say(line)) : null;
             // Each call has its own `one`, which what it makes goes on using.
