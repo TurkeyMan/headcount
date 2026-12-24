@@ -92,6 +92,12 @@ abstract class AgentBackend
         return false;
     }
 
+    /// Whether the client of a backend that is no such fallback is installed here: only then is this machine's own sign-in registered for it.
+    bool installed() const
+    {
+        return false;
+    }
+
     /// The environment variable that sets a model for every session of this backend on the host, or null.
     string hostModelVariable() const
     {

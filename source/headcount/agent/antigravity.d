@@ -380,6 +380,15 @@ final class Antigravity : AgentBackend
         if (parent.length) view.parent_account = parent;
     }
 
+    override bool installed() const
+    {
+        import std.process : environment;
+        import headcount.agent.antigravityturn : agyCommand;
+
+        try return agyCommand(environment.toAA).length > 0;
+        catch (Exception) return false;
+    }
+
     override string machineSignInNote() const
     {
         return "This machine's own Antigravity CLI (agy) sign-in";

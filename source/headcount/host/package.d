@@ -194,6 +194,7 @@ final class HostLoop : Host
         auto other = company.host.elsewhere();
         if (!other.isNull)
             throw new CannotServe(CannotServe.Because.companyRunning, "Another host is running this company (process " ~ other.get.pid.to!string ~ ", last heard " ~ other.get.at ~ "). Stop it first.");
+        registerSignIns();
         warnHomesInCheckout();
         sweepHomes(Clock.currTime(UTC()), true);
         log("[host] previous exit: " ~ (leftClean() ? "clean" : "unclean or first start"));
@@ -552,6 +553,23 @@ final class HostLoop : Host
 
     // ── ended homes ──
 
+    // Every installation starts with this machine's own sign-ins as accounts: without one no agent could run.
+    private void registerSignIns()
+    {
+        import headcount.agent : agentBackends;
+
+        company.accounts.registerMachineSignIns();
+        foreach (b; agentBackends)
+        {
+            if (b.hostDefault || options.tools is null || db.get("SELECT 1 FROM accounts WHERE provider=? AND kind='default'", b.id).found || !b.installed) continue;
+            const added = company.accounts.registerMachineSignIn(b);
+            if (added.length) log("[host] registered this machine's " ~ b.label ~ " sign-in as account " ~ added);
+        }
+        // Never a silent substitute for the account the host was told to use.
+        const warning = company.accounts.fallbackWarning;
+        if (warning.length) log("[host] WARNING: " ~ warning);
+    }
+
     // Each home's state is said once for each change, not on every sweep.
     private void note(string key, string line)
     {
@@ -666,6 +684,8 @@ unittest
     assert(company.host.running is null);
     host.start();
     assert(company.host.running is host && collectExceptionMsg(host.start()) == "Host already started");
+    // An agent of a new company has an account to run on.
+    assert(company.accounts.fallback.get.name == "claude" && company.accounts.all.map!(a => a.name).canFind("codex"));
 
     auto queued = company.db.get("SELECT status, prompt, prompt_convs, prompt_wake, active_prompt FROM sessions WHERE id=?", working);
     assert(queued["status"] == "queued" && queued["prompt"] == RESTART_RESUME ~ "\n\nCount the rows.\n\nA later message." && queued["prompt_convs"] == "[3,7]");

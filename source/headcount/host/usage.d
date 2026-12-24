@@ -27,6 +27,7 @@ final class UsageWatch
     private void delegate(string) log;
     private SysTime[AccountId] asking; // when each reading in progress was begun
     private string[AccountId] failed; // what each account's last reading failed with, said once
+    private bool[AccountId] met; // the accounts a reading was started for at least once
     private SysTime due;
 
     /// How often every account is read.
@@ -56,7 +57,7 @@ final class UsageWatch
     /// How many readings are being taken.
     size_t pending() const => asking.length;
 
-    /// Read every account when it is time to.
+    /// Read every account when it is time to, and at once one that is new or enabled again: no agent runs on it before that.
     void pass(SysTime at)
     {
         foreach (id, begun; asking.dup)
@@ -65,7 +66,15 @@ final class UsageWatch
                 asking.remove(id);
                 log("[host] a usage reading of account " ~ id.toString ~ " never came back; it will be read again");
             }
-        if (at < due) return;
+        if (at < due)
+        {
+            foreach (a; company.accounts.all)
+            {
+                if (!a.disabled_at.isNull) met.remove(a.id);
+                else if (a.id !in met) refresh(a.name);
+            }
+            return;
+        }
         const held = company.accounts.all.any!(a => a.disabled_at.isNull && company.accounts.holds(a, at).length);
         due = at + (held ? everyHeld : every);
         refresh();
@@ -85,7 +94,10 @@ final class UsageWatch
     {
         foreach (account; company.accounts.all)
         {
-            if (!account.disabled_at.isNull || (name.length && account.name != name) || account.id in asking) continue;
+            if (!account.disabled_at.isNull) met.remove(account.id);
+            if (!account.disabled_at.isNull || (name.length && account.name != name)) continue;
+            met[account.id] = true;
+            if (account.id in asking) continue;
             if (elsewhere !is null && elsewhere(account, asked)) continue;
             const cwd = company.db.context is null ? "." : company.db.context.home;
             string[string] env;
@@ -181,7 +193,6 @@ unittest
     // Each account is given its own reading, not another's.
     assert(asked == company.accounts.all.length - 1 && company.accounts.get("main").usage.get.plan.get == "max for main"
         && company.accounts.get("other").usage.get.plan.get == "max for other" && company.accounts.get("spare").usage.isNull);
-    // While a limit stands the accounts are read more often.
     void settle()
     {
         while (watch.pending)
@@ -190,6 +201,30 @@ unittest
             mail.drain();
         }
     }
+    // One enabled between two rounds does not wait for the next, and is read once.
+    company.db.run("UPDATE accounts SET disabled_at=NULL WHERE name='spare'");
+    foreach (i; 0 .. 2)
+    {
+        watch.pass(at + 2.minutes);
+        assert(watch.pending == (i ? 0 : 1));
+        settle();
+    }
+    assert(company.accounts.get("spare").usage.get.plan.get == "max for spare");
+    // One that was read before, then disabled and enabled again between two rounds, is read again too.
+    company.db.run("UPDATE accounts SET disabled_at='2026-01-01T00:00:00.000Z' WHERE name='main'");
+    watch.pass(at + 3.minutes);
+    assert(!watch.pending);
+    company.db.run("UPDATE accounts SET disabled_at=NULL WHERE name='main'");
+    const reads_ = asked;
+    foreach (i; 0 .. 2)
+    {
+        watch.pass(at + 4.minutes);
+        assert(watch.pending == (i ? 0 : 1));
+        settle();
+    }
+    assert(asked == reads_ + 1);
+    company.db.run("UPDATE accounts SET disabled_at='2026-01-01T00:00:00.000Z' WHERE name='spare'");
+    // While a limit stands the accounts are read more often.
     company.accounts.setHolds(company.accounts.get("main").id, [QuotaHold("2999-01-01T00:00:00.000Z", "usage limit reached")]);
     watch.pass(at + 20.minutes);
     settle();
