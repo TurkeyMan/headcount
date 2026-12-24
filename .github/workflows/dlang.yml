@@ -79,7 +79,14 @@ jobs:
       - name: Check the SQL schema matches the Node store
         run: node --disable-warning=ExperimentalWarning tools/extract-schema.mjs --check
       - name: Run the tests
-        run: dub test
+        shell: bash
+        run: dub test 2>&1 | tee tests.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: ${{ matrix.name }}
+          path: tests.txt
+          if-no-files-found: ignore
       - name: Build the server
         run: dub build
 
