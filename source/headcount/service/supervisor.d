@@ -305,10 +305,12 @@ final class Supervisor
         server.process.wait();
     }
 
-    // Whether the server answers a request at all: it takes in connections, has its sign-ins open, and its thread is not stuck.
+    // Whether the server answers a request at all: it takes in connections, looks a token up among its sign-ins, and its thread is not
+    // stuck. The token is nobody's, so the answer is 401, or the bare 404 of a server that is public.
     private bool answers(ushort port)
     {
         import std.algorithm : startsWith;
+        import std.array : replicate;
         import std.socket : InternetAddress, SocketOption, SocketOptionLevel, TcpSocket;
 
         try
@@ -318,10 +320,11 @@ final class Supervisor
             socket.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 10.seconds);
             socket.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, 10.seconds);
             socket.connect(new InternetAddress("127.0.0.1", port));
-            socket.send("GET /api/auth/status HTTP/1.1\r\nHost: 127.0.0.1:" ~ port.to!string ~ "\r\nConnection: close\r\n\r\n");
+            socket.send("GET /api/auth/me HTTP/1.1\r\nHost: 127.0.0.1:" ~ port.to!string ~ "\r\nAuthorization: Bearer hc_sess_" ~ replicate("0", 43)
+                ~ "\r\nConnection: close\r\n\r\n");
             char[64] head;
             const got = socket.receive(head[]);
-            return got > 0 && head[0 .. got].startsWith("HTTP/1.1 200");
+            return got > 0 && (head[0 .. got].startsWith("HTTP/1.1 401") || head[0 .. got].startsWith("HTTP/1.1 404"));
         }
         catch (Exception) return false;
     }
@@ -350,7 +353,7 @@ unittest
                 scope (exit) peer.close();
                 char[1024] room;
                 if (peer.receive(room[]) <= 0) return;
-                if (!atomicLoad(silent)) peer.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                if (!atomicLoad(silent)) peer.send("HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}");
                 peer.shutdown(SocketShutdown.BOTH);
             }
         catch (Exception) {}
