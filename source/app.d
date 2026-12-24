@@ -491,7 +491,8 @@ private int run(string[] args)
             ["Settings file", settingsFile.length ? settingsFile : "none"], ["Web client", webDir.length ? webDir : "none"]];
         import headcount.service.supervisor : ANSWERING;
 
-        writeln(ANSWERING, "http://127.0.0.1:", web.port, webDir is null ? " (API only: no web client directory given)" : "");
+        writeln(ANSWERING, "http://127.0.0.1:", web.port, web.publicly ? " (for " ~ web.publicOrigin ~ ", and only who signs in)"
+            : webDir is null ? " (API only: no web client directory given)" : "");
         stdout.flush();
         {
             import headcount.host.attached : START_AGAIN;
