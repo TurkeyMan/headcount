@@ -495,6 +495,10 @@ final class AntigravityRun : LiveTurn
         // A name no server of the person's own can share, and the same for every turn of the session.
         bridge = "harness_" ~ toHexString!(LetterCase.lower)(sha256Of(spec.toolEnv.get("HARNESS_TOKEN", "")))[0 .. 12].idup;
         live = Recorder(bridge);
+        import headcount.agent.toolsocket : ToolSocket;
+
+        auto tools = ToolSocket.serve(spec, sink);
+        scope (exit) if (tools !is null) tools.close();
         if (!command.length)
         {
             import std.process : environment;
