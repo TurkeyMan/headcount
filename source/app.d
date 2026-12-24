@@ -272,6 +272,7 @@ private int run(string[] args)
         catch (ConfigError e) throw new HeadcountError(e.msg);
         string either(string given, string key) => given.length ? given : settings.get(key, null);
         const port = either(flag(args, "port"), "port"), authDb = flag(args, "auth-db"), max = either(flag(args, "max"), "max_agents");
+        const maxGiven = settings.get("max_agents", null) != max;
         const noHost = toggle(args, "no-host"), attached = toggle(args, "attached");
         bool paused = toggle(args, "paused");
         ushort listenOn, pagesOn;
@@ -429,6 +430,41 @@ private int run(string[] args)
             }
             // All the companies' turns run in one room, so that --max is the most the machine runs.
             auto room = new Room(most);
+            {
+                import headcount.company.presence : Presence;
+
+                foreach (c; companies) c.company.presence.places = () => Presence.Places(room.busy, room.max);
+            }
+            // How many that is can be changed in the settings file while the server runs. One given on the command line stays.
+            if (settingsFile.length && !maxGiven)
+            {
+                import core.time : seconds;
+                import std.datetime.systime : SysTime;
+                import std.file : readText, timeLastModified;
+                import vibe.core.core : setTimer;
+                import headcount.config : parseConfig;
+
+                auto seen = timeLastModified(settingsFile, SysTime.init);
+                setTimer(3.seconds, () nothrow {
+                    try
+                    {
+                        const changed = timeLastModified(settingsFile, SysTime.init);
+                        if (changed == seen) return;
+                        seen = changed;
+                        const asked = parseConfig(readText(settingsFile), settingsFile).get("max_agents", null);
+                        const now = asked.length ? cast(size_t) wholeNumber(asked, "max_agents", 1, 1000) : HostOptions.init.maxConcurrent;
+                        if (now == room.max) return;
+                        room.max = now;
+                        say("[host] up to " ~ now.to!string ~ " agents may now work at once");
+                    }
+                    catch (Exception e)
+                    {
+                        // Being written, or written wrong: what was read before stays.
+                        try say("[host] the settings file could not be read again: " ~ e.msg);
+                        catch (Exception) {}
+                    }
+                }, true);
+            }
             // Companies that run on the same sign-in share what each learns of its usage and its limits.
             auto signIns = companies.length > 1 ? new SignIns((string line) => say(line)) : null;
             Company[string] running;

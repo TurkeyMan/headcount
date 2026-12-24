@@ -631,6 +631,8 @@ Route[] companyRoutes()
             state["waiting_on_host"] = company.db.get(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id
                 WHERE n.delivered_at IS NULL AND e.type<>? AND n.staff_id IN (SELECT id FROM staff WHERE kind='agent' AND status='active'))
                 + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)["n"];
+            // A queued agent waits for a place when none is free, and otherwise is about to start.
+            state["places"] = company.presence.places is null ? Json(null) : toWire(company.presence.places());
             state["me"] = me.handle;
             state["server_admin"] = call.principal.is_server_admin;
             state["unread"] = company.events.inbox(call.staff).length;
