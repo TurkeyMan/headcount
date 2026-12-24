@@ -23,7 +23,7 @@ immutable Setting[] SETTINGS = [
     Setting("paused", "", "true starts with all agents paused until someone resumes them"),
     Setting("web_dir", "HARNESS_WEB_DIR", "the folder the web client is served from"),
     Setting("allowed_origins", "HARNESS_ALLOWED_ORIGINS", "other origins whose pages may call the API, comma-separated and exact"),
-    Setting("public_origin", "HARNESS_PUBLIC_ORIGIN", "the origin people reach the server by, when it is not the one it listens on"),
+    Setting("public_origin", "HARNESS_PUBLIC_ORIGIN", "the https origin people reach the server by from elsewhere; it then serves no pages and answers only who signs in"),
     Setting("remember_days", "HARNESS_REMEMBER_DAYS", "how long a remembered sign-in lasts (30)"),
     Setting("auth_db", "HARNESS_AUTH_DB", "the sign-in database, when not auth.db in the serve home"),
     Setting("forge_token_store", "HARNESS_FORGE_TOKEN_STORE", "where forge tokens are kept, when not beside the sign-in database"),

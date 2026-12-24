@@ -4,6 +4,10 @@
  *
  * A request passes these gates in order: a known origin, a credential, same-origin for anything a browser
  * could be tricked into sending, then the company it names and the person the user acts as there.
+ *
+ * A server that people reach at a public address (`Web.publicly`) stands behind one gate more. It has no pages and
+ * takes no cookies. It answers whoever shows a token it gave out, and a login that is properly put. To anything else it
+ * says nothing: not what it is, nor what is wrong.
  */
 module headcount.web.server;
 
@@ -223,7 +227,35 @@ final class Web
         return reply;
     }
 
+    /// Whether this server is reached from elsewhere: at an address of its own, which only HTTPS has.
+    bool publicly() const => publicOrigin.startsWith("https:");
+
+    // What a stranger is told: nothing. Of all replies only this one has no type, by which a proxy knows to drop the connection.
+    private static Reply silence() => Reply(404, null);
+
     private Reply answered(Request req)
+    {
+        if (!publicly) return considered(req);
+        const mark = req.target.indexOf('?');
+        const path = mark < 0 ? req.target : req.target[0 .. mark];
+        if (originOf(req) is null || !path.startsWith("/api/")) return silence;
+        req.headers.remove("cookie");
+        // Whoever holds a token that has ended learns so, or its client would not know to sign in again. One made up is met with silence.
+        if (req.has("authorization"))
+        {
+            const token = bearer(req.header("authorization"));
+            // What renews a sign-in is not itself one.
+            return req.once("authorization") && !token.startsWith("hc_ref_") && store.everIssued(token) ? considered(req) : silence;
+        }
+        const signsIn = req.method == "POST" && (path == "/api/auth/login" || path == "/api/auth/refresh");
+        const asksLeave = req.method == "OPTIONS" && allowedOrigins.canFind(req.header("origin"));
+        if (!signsIn && !asksLeave) return silence;
+        auto reply = considered(req);
+        // That a password was wrong, or that it is time to wait, is said. What makes no sense learns nothing.
+        return [200, 204, 401, 429].canFind(reply.status) ? reply : silence;
+    }
+
+    private Reply considered(Request req)
     {
         bool credentialExchange;
         try
@@ -235,6 +267,8 @@ final class Web
         }
         catch (SignInError e)
         {
+            // Whoever goes on guessing after being told to wait is not told again.
+            if (e.toldBefore && publicly) return silence;
             auto reply = json(e.status, refusal(e.msg));
             if (e.retryAfter) reply.headers["Retry-After"] = e.retryAfter.to!string;
             return reply;
@@ -674,8 +708,16 @@ final class Web
         return atThisMachine(req, origin) && mounts.length == 1 && !store.hasUsers && mounts[0].company.unfounded;
     }
 
-    private static bool atThisMachine(const Request req, string origin)
+    // Where a caller is. A public server is reached through a proxy on this machine, which adds to a list who it took the request from.
+    private string whence(const Request req)
     {
+        const forwarded = req.header("x-forwarded-for").split(",");
+        return publicly && forwarded.length && (req.address == "127.0.0.1" || req.address == "::1") ? forwarded[$ - 1].strip : req.address;
+    }
+
+    private bool atThisMachine(const Request req, string origin)
+    {
+        if (publicly) return false;
         const forwarded = req.has("forwarded") || req.has("x-forwarded-for");
         return !forwarded && (req.address == "127.0.0.1" || req.address == "::1") && (origin.startsWith("http://127.0.0.1") || origin.startsWith("http://localhost"));
     }
@@ -716,15 +758,15 @@ final class Web
             if (!login.length || login.length > 254 || !password.length || password.length > 256 || (mode != "cookie" && mode != "token")) throw new BadRequest;
             const credentials = Credentials(login, password, mode == "token" ? SignInMode.token : SignInMode.cookie, field!bool(input, "remember", false));
             if (hasAuthorization || (credentials.mode == SignInMode.token && req.has("cookie"))) throw new SignInError("Sign-in modes must be used separately", 403);
+            if (credentials.mode == SignInMode.cookie && publicly) throw new SignInError("Sign in with a token", 403);
             if (credentials.mode == SignInMode.cookie && req.header("origin") != origin) throw new SignInError("Cross-origin request refused", 403);
             if (setup)
             {
                 if (!atThisMachine(req, origin)) throw new SignInError("A new server is set up from the machine it runs on.", 403);
                 if (!canSetUp(req, origin)) throw new SignInError(ALREADY_SET_UP, 409);
-                if (credentials.remember && remember == Duration.zero) throw new SignInError("Remember me is disabled", 403);
                 setUp(field!string(input, "company"), Registration(login, Nullable!string.init, field!string(input, "name"), password));
             }
-            auto issued = store.signIn(credentials, req.header("user-agent"), req.address, remember);
+            auto issued = store.signIn(credentials, req.header("user-agent"), whence(req), remember);
             if (issued.isNull) throw new SignInError("Invalid sign-in", 401);
             if (credentials.mode == SignInMode.token) return json(200, issuedJson(issued.get));
             if (!actor.isNull)
@@ -738,9 +780,11 @@ final class Web
         {
             if (remember == Duration.zero) throw new SignInError("Remember me is disabled", 403);
             if (hasAuthorization || req.has("cookie")) throw new SignInError("Refresh requires only a refresh credential", 403);
-            auto issued = store.refresh(field!string(strict(body(req, 16_384), "refresh_token"), "refresh_token"));
+            const credential = field!string(strict(body(req, 16_384), "refresh_token"), "refresh_token");
+            const known = store.everIssued(credential);
+            auto issued = store.refresh(credential);
             sweep();
-            if (issued.isNull) throw new SignInError("Invalid refresh credential", 401);
+            if (issued.isNull) throw new SignInError("Invalid refresh credential", publicly && !known ? 403 : 401);
             return json(200, issuedJson(issued.get));
         }
         if (actor.isNull) throw new SignInError("Sign in required", 401);
@@ -1387,12 +1431,206 @@ private string repeat(string s, size_t n)
     return replicate(s, n);
 }
 
+// End an answer that has nothing in it, and say so: a proxy would otherwise wait for more until the connection ends.
+private void writeNothing(Response)(scope Response res) @safe
+{
+    if (res.statusCode == 204 || res.statusCode == 304) return res.writeVoidBody(); // these never have anything
+    res.headers["Content-Length"] = "0";
+    res.bodyWriter.flush();
+}
+
+unittest
+{
+    import vibe.http.server : createTestHTTPServerResponse;
+    import vibe.stream.memory : createMemoryOutputStream;
+
+    foreach (status, length; [404: true, 403: true, 204: false, 304: false])
+    {
+        auto sent = createMemoryOutputStream();
+        auto res = createTestHTTPServerResponse(sent);
+        res.statusCode = status;
+        writeNothing(res);
+        const text = (() @trusted => cast(string) sent.data.idup)();
+        assert(text.canFind("Content-Length: 0\r\n") == length && !text.canFind("Content-Type") && text.endsWith("\r\n\r\n"), text);
+    }
+}
+
 // A long record, read on a worker thread while the request that asked waits without holding the server's.
 private bool warmOnWorker(shared(Records) records, long session, size_t entries) @trusted nothrow
 {
     try (cast() records).warm(session, entries);
     catch (Exception) {}
     return true;
+}
+
+unittest
+{
+    import core.time : days;
+    import std.array : replicate;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+    import std.uuid : randomUUID;
+
+    import headcount.company : testCompany;
+    import headcount.company.org : Hire;
+
+    // Nobody who is not signed in reaches anything, whatever is asked for and however. One route takes every path there is and
+    // tells that it was reached, so that it does not matter which routes the server has.
+    const dir = buildPath(tempDir, "headcount-closed-test-" ~ randomUUID().toString);
+    mkdirRecurse(buildPath(dir, "assets"));
+    scope (exit) rmdirRecurse(dir);
+    foreach (name; ["index.html", "login.html", "serve-users.html", "assets/app.js"]) write(buildPath(dir, name), "SECRET " ~ name);
+    auto company = testCompany();
+    scope (exit) company.db.close();
+    const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id, bob = company.org.hire(Hire(handle: "bob", kind: StaffKind.human)).id;
+    auto store = new SignIn(buildPath(dir, "auth.db"));
+    scope (exit) store.close();
+    store.hasher = (string password, const ubyte[] salt) {
+        import std.digest.sha : sha256Of;
+
+        return sha256Of(cast(const(ubyte)[]) password ~ salt).dup;
+    };
+    auto web = new Web(store, [Mount("main", "Main", company)], new WebFiles(dir));
+    string reached;
+    foreach (method; ["GET", "POST"])
+        web.routes ~= Route(method, cast(Regex!char) ctRegex!`^(.*)$`, (ref Call call) {
+            reached = call.captures[0];
+            return Json("SECRET");
+        });
+
+    // Every kind of sign-in that is none.
+    enum PASSWORD = "correct horse battery";
+    store.createUser(Registration("manu", Nullable!string.init, "Manu", PASSWORD), Nullable!(Grant[])([Grant(0, "main", manu.value)]));
+    store.createUser(Registration("bob", Nullable!string.init, "Bob", PASSWORD));
+    store.setGrant(2, "main", Nullable!long(bob.value));
+    string session(string login, SignInMode mode) => store.signIn(Credentials(login, PASSWORD, mode, true), "", "", 30.days).get.token;
+    const good = session("manu", SignInMode.token), goodCookie = session("manu", SignInMode.cookie);
+    const ended = session("manu", SignInMode.token), endedCookie = session("manu", SignInMode.cookie);
+    foreach (token; [ended, endedCookie]) store.revoke(1, (token == ended ? store.client(token) : store.browser(token)).get.session_id);
+    long id;
+    const revoked = store.createToken(1, NewAccessToken("a", TokenScope.readWrite), id);
+    store.revokeTokens(1, 1);
+    const stopped = session("bob", SignInMode.token), stoppedCookie = session("bob", SignInMode.cookie), stoppedToken = store.createToken(2, NewAccessToken("b", TokenScope.readWrite), id);
+    store.setDisabled(2, true, 1);
+    const refresh = store.signIn(Credentials("manu", PASSWORD, SignInMode.token, true), "", "", 30.days).get.refresh_token.get;
+
+    static struct Shown
+    {
+        string authorization, cookie;
+        bool ours; // a token this server gave out, and which has ended
+    }
+
+    const Shown[] none = [Shown(), Shown("Bearer"), Shown("Bearer null"), Shown("Basic bWFudTpjb3JyZWN0IGhvcnNlIGJhdHRlcnk="), Shown("Bearer " ~ goodCookie), Shown("Bearer " ~ refresh),
+        Shown("Bearer " ~ good ~ " "), Shown(good), Shown("Bearer hc_sess_" ~ "0".replicate(43)), Shown("Bearer hc_pat_" ~ "0".replicate(43)),
+        Shown("Bearer " ~ ended, null, true), Shown("Bearer " ~ revoked, null, true), Shown("Bearer " ~ stopped, null, true), Shown("Bearer " ~ stoppedToken, null, true),
+        Shown(null, endedCookie), Shown(null, stoppedCookie), Shown(null, good), Shown(null, "x")];
+    const paths = ["/", "/login", "/account", "/index.html", "/serve-users.html", "/assets/app.js", "/c/main", "/c/main/", "/c/main/assets/app.js", "/companies", "/favicon.ico", "/.env", "/wp-login.php",
+        "/api", "/api/", "/api/state", "/api/companies", "/api/company-registry", "/api/company/main/state", "/api/company/main/", "/api/company/none/state", "/api/company/main/tool/staff_hire", "/api/events",
+        "/api/company/main/events", "/api/attachment/A-1", "/api/serve", "/api/serve/admin", "/api/serve/admin/users", "/api/serve/admin/users/1/tokens", "/api/serve/status", "/api/serve/settings", "/api/serve/pause",
+        "/api/serve/restart", "/api/serve/update", "/api/serve/update/install", "/api/serve/update/upload", "/api/serve/update/back", "/api/auth/me", "/api/auth/sessions", "/api/auth/sessions/revoke",
+        "/api/auth/tokens", "/api/auth/tokens/revoke", "/api/auth/logout", "/api/auth/setup", "/api/auth/status/", "/api/auth/login/", "/api/AUTH/login", "/api//state", "/api/../api/state", "/api/%2e%2e/state",
+        "/api/state?token=" ~ good, "/api/state#x", "/api/state;x", "//api/state", "http://127.0.0.1:4780/api/state", "*", ""];
+    foreach (openly; [true, false])
+    {
+        if (!openly) web.publicOrigin = "https://hc.example.com";
+        const own = openly ? "127.0.0.1:4780" : "hc.example.com", origin = openly ? "http://127.0.0.1:4780" : web.publicOrigin;
+        foreach (who; none)
+            foreach (path; paths)
+                foreach (method; ["GET", "POST", "HEAD", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE"])
+                    foreach (host; [own, "127.0.0.1:4780", "elsewhere.example"])
+                    {
+                        auto req = testRequest(method, path, who.cookie, "{}");
+                        req.headers["host"] = [host];
+                        req.headers["origin"] = [origin];
+                        if (who.authorization.length) req.headers["authorization"] = [who.authorization];
+                        auto reply = web.serve(req);
+                        const what = method ~ " " ~ path ~ " to " ~ host ~ " by " ~ who.authorization ~ who.cookie ~ ": " ~ reply.status.to!string ~ " " ~ reply.text;
+                        assert(reached is null && !("Set-Cookie" in reply.headers) && reply.stream is null, what);
+                        // The sign-in page is all there is to see, and that only here.
+                        const signInPage = openly && method == "GET" && (path == "/login" || path == "/");
+                        assert(!reply.text.canFind("SECRET") || (signInPage && reply.text.startsWith("SECRET login.html")), what);
+                        assert(reply.status >= 400 || signInPage || (openly && reply.status == 303 && reply.headers["Location"].startsWith("/login")), what);
+                        if (openly) continue;
+                        // At a public address a stranger is told nothing at all; only who once was signed in learns that this has ended.
+                        const told = who.ours && host != "elsewhere.example" && path.startsWith("/api/");
+                        if (!told) assert(reply.status == 404 && reply.type is null && !reply.content.length && !reply.headers.length, what);
+                        else assert(reply.status == (method == "OPTIONS" || host != own ? 403 : 401), what);
+                    }
+    }
+
+    // A browser that is signed in here is nobody at a public address; and beside a bad token its cookie is not looked at.
+    Reply withCookie(string host, string authorization = null)
+    {
+        auto req = testRequest("GET", "/api/state", goodCookie);
+        req.headers["host"] = [host];
+        if (authorization.length) req.headers["authorization"] = [authorization];
+        return web.serve(req);
+    }
+
+    assert(withCookie("hc.example.com").type is null && withCookie("hc.example.com", "Bearer x").type is null);
+    web.publicOrigin = null;
+    assert(withCookie("127.0.0.1:4780", "Bearer x").status == 401 && reached is null);
+    assert(withCookie("127.0.0.1:4780").status == 200 && reached == "/api/state");
+    web.publicOrigin = "https://hc.example.com";
+
+    // The same server answers those who do sign in there, with a token and in no other way.
+    Request signIn(string mode, string password, string from = "9.9.9.9")
+    {
+        auto req = testRequest("POST", "/api/auth/login", null, `{"login":"manu","password":"` ~ password ~ `","mode":"` ~ mode ~ `","remember":true}`);
+        req.headers["host"] = ["hc.example.com"];
+        req.headers["x-forwarded-for"] = ["1.1.1.1, " ~ from];
+        req.headers.remove("origin");
+        return req;
+    }
+
+    const issued = parseJsonString(web.serve(signIn("token", PASSWORD)).text);
+    auto ask = testRequest("GET", "/api/state");
+    ask.headers["host"] = ["hc.example.com"];
+    ask.headers["authorization"] = ["Bearer " ~ issued["token"].get!string];
+    assert(web.serve(ask).status == 200 && reached == "/api/state");
+    ask.target = "/login";
+    assert(web.serve(ask).type is null);
+    assert(web.serve(signIn("cookie", PASSWORD)).type is null && web.serve(signIn("other", PASSWORD)).type is null);
+    // A wrong password is said to be wrong. Who guesses is told to wait, once, and then not heard: they alone, though all come through the same proxy.
+    foreach (i; 0 .. 5) assert(web.serve(signIn("token", "wrong password!")).status == 401);
+    auto held = web.serve(signIn("token", PASSWORD));
+    assert(held.status == 429 && held.headers["Retry-After"].length);
+    foreach (i; 0 .. 3) assert(web.serve(signIn("token", PASSWORD)).type is null);
+    assert(web.serve(signIn("token", PASSWORD, "8.8.8.8")).status == 200 && web.serve(ask).type is null);
+    ask.target = "/api/state";
+    assert(web.serve(ask).status == 200);
+    // A login that is not properly put is not answered, whatever is wrong with it.
+    foreach (wrong; ["", "{", "[]", `{"login":"manu"}`, `{"login":"manu","password":"x"}`, `{"login":"","password":"x","mode":"token"}`, `{"login":1,"password":"x","mode":"token"}`,
+            `{"login":"manu","password":"x","mode":"token","more":1}`, "login=manu&password=x"])
+        foreach (type; ["application/json", "application/x-www-form-urlencoded", "text/plain"])
+        {
+            auto odd = testRequest("POST", "/api/auth/login", null, wrong);
+            odd.headers["host"] = ["hc.example.com"];
+            odd.headers["content-type"] = [type];
+            odd.headers.remove("origin");
+            assert(web.serve(odd).type is null, wrong ~ " as " ~ type);
+        }
+    // Renewing works with what was given for it. A spent one is told so, and one made up is not.
+    Reply renew(string credential)
+    {
+        auto req = testRequest("POST", "/api/auth/refresh", null, `{"refresh_token":"` ~ credential ~ `"}`);
+        req.headers["host"] = ["hc.example.com"];
+        req.headers.remove("origin");
+        return web.serve(req);
+    }
+
+    const credential = issued["refresh_token"].get!string;
+    assert(renew("hc_ref_" ~ "0".replicate(43)).type is null && renew("x").type is null);
+    assert(renew(credential).status == 200 && web.serve(ask).status == 401 && renew(credential).status == 401);
+    // A page of a client hosted elsewhere may ask whether it may ask, when it is one of those allowed.
+    web.allowedOrigins = ["https://app.example"];
+    auto leave = testRequest("OPTIONS", "/api/state");
+    leave.headers["host"] = ["hc.example.com"];
+    leave.headers["origin"] = ["https://app.example"];
+    leave.headers["access-control-request-method"] = ["GET"];
+    assert(web.serve(leave).status == 204);
+    leave.headers["origin"] = ["https://other.example"];
+    assert(web.serve(leave).type is null);
 }
 
 private void readElsewhere(Records records, long session, size_t entries)
@@ -1444,7 +1682,7 @@ auto listen(Web web, string address = "127.0.0.1")
     import vibe.core.concurrency : async;
     import vibe.core.core : sleep;
     import vibe.http.common : httpMethodString;
-    import vibe.http.server : HTTPServerOption, HTTPServerRequest, HTTPServerResponse, HTTPServerSettings, listenHTTP;
+    import vibe.http.server : HTTPServerOption, HTTPServerErrorInfo, HTTPServerRequest, HTTPServerResponse, HTTPServerSettings, listenHTTP;
     import vibe.stream.operations : readAll;
 
     records.elsewhere = &readElsewhere;
@@ -1458,7 +1696,13 @@ auto listen(Web web, string address = "127.0.0.1")
     // POSIX keeps a port for a minute after its last connections, also from the server that takes over from this one.
     // On Windows the same option would let any program take a port that is in use.
     version (Posix) settings.options |= HTTPServerOption.reuseAddress;
-    settings.serverString = "Headcount";
+    settings.serverString = null; // a server does not say what it is
+    // What is not HTTP enough to be asked about here gets as little as anybody else who is not signed in.
+    if (web.publicly)
+        settings.errorPageHandler = (scope HTTPServerRequest, scope HTTPServerResponse res, scope HTTPServerErrorInfo) @safe {
+            res.statusCode = 404;
+            writeNothing(res);
+        };
     return listenHTTP(settings, (scope HTTPServerRequest req, scope HTTPServerResponse res) @trusted {
         auto request = Request(httpMethodString(req.method), req.requestURI);
         foreach (name, value; req.headers.byKeyValue) request.headers[name.toLower] ~= value;
@@ -1473,8 +1717,8 @@ auto listen(Web web, string address = "127.0.0.1")
         foreach (name, value; reply.headers) res.headers[name] = value;
         if (reply.stream is null)
         {
-            if (reply.content.length || reply.status == 200) res.writeBody(reply.content, reply.type);
-            else res.writeVoidBody();
+            if (reply.type !is null && (reply.content.length || reply.status == 200)) res.writeBody(reply.content, reply.type);
+            else writeNothing(res);
             return;
         }
         // An event stream: a heartbeat every three seconds for as long as the credential behind it holds.
