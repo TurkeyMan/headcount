@@ -51,7 +51,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: third_party/sqlite/build
-          key: sqlite-${{ runner.os }}-${{ hashFiles('third_party/sqlite/build.cmd', 'third_party/sqlite/flags.rsp') }}
+          key: sqlite-${{ runner.os }}-${{ hashFiles('third_party/sqlite/build.cmd', 'third_party/sqlite/flags.rsp', 'third_party/sqlite/pin.txt') }}
       - name: Download and build SQLite
         if: runner.os == 'Windows' && steps.sqlite.outputs.cache-hit != 'true'
         shell: cmd
@@ -62,7 +62,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: third_party/zstd/build
-          key: zstd-${{ runner.os }}-${{ hashFiles('third_party/zstd/build.cmd') }}
+          key: zstd-${{ runner.os }}-${{ hashFiles('third_party/zstd/build.cmd', 'third_party/zstd/pin.txt') }}
       - name: Download and build Zstandard
         if: runner.os == 'Windows' && steps.zstd.outputs.cache-hit != 'true'
         shell: cmd
@@ -76,3 +76,99 @@ jobs:
         run: dub test
       - name: Build the server
         run: dub build
+
+  archive:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    # A program runs where the C library is as new as the one it was linked with. This one is from early 2022.
+    container: ${{ matrix.container }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux archive
+            os: ubuntu-24.04
+            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+            dub-home: ~/.dub
+          - name: Windows archive
+            os: windows-2025
+            dub-home: ~\AppData\Local\dub
+    steps:
+      - name: Install what builds the libraries
+        if: runner.os == 'Linux'
+        run: apt-get update -q && apt-get install -qy --no-install-recommends build-essential ca-certificates curl git gnupg perl pkg-config unzip xz-utils
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@0a7469b93f791d83f30932c6fd105796c6966e20 # v2.0.0
+        with:
+          compiler: ldc-1.43.0
+      - name: Restore dub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.dub-home }}
+          key: dub-${{ runner.os }}-ldc-1.43.0-${{ hashFiles('dub.selections.json') }}
+      - name: Restore the libraries
+        id: libraries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/*/build
+          key: libraries-${{ matrix.os }}-${{ hashFiles('third_party/fetch.sh', 'third_party/*/build.*', 'third_party/*/flags.rsp', 'third_party/*/pin.txt') }}
+      - name: Download and build the libraries
+        if: runner.os == 'Linux' && steps.libraries.outputs.cache-hit != 'true'
+        run: for library in sqlite zstd zlib openssl; do bash "third_party/$library/build.sh"; done
+      - name: Download and build the libraries
+        if: runner.os == 'Windows' && steps.libraries.outputs.cache-hit != 'true'
+        shell: cmd
+        run: for %%l in (sqlite zstd openssl) do call third_party\%%l\build.cmd || exit /b 1
+      - name: Link the libraries just built
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          libraries="$PWD/third_party"
+          echo "LIBRARY_PATH=$libraries/sqlite/build/lib:$libraries/zstd/build/lib:$libraries/zlib/build/lib:$libraries/openssl/build/lib" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$libraries/openssl/build/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Build the server
+        run: dub build --build=release
+      - name: Pack it
+        shell: bash
+        run: packaging/pack.sh
+      - name: Run what was packed
+        shell: bash
+        run: packaging/try.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  # A version that has no release yet gets one when it reaches master.
+  release:
+    name: Release
+    if: github.event_name == 'push'
+    needs: [test, archive]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(cat packaging/version.txt)"
+          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -Fqx "$tag"; then
+            echo "$tag is already released."
+            exit 0
+          fi
+          (cd dist && sha256sum --check *.sha256)
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Headcount ${tag#v}" --generate-notes

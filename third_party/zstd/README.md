@@ -8,4 +8,4 @@ Windows has no system copy. Run `third_party\zstd\build.cmd` once before the fir
 `build\zstd.lib` with MSVC. The `build` folder is ignored by git, and the script does
 nothing once that version is built. CI runs it as its own cached step.
 
-To upgrade, change `VERSION` and `SHA256` in `build.cmd` and run it again.
+To upgrade, change the three lines of `pin.txt` and run it again.
