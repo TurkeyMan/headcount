@@ -250,7 +250,7 @@ private int run(string[] args)
         import std.conv : to;
         import std.process : environment;
         import vibe.core.core : exitEventLoop, runEventLoop, setTaskStackSize;
-        import headcount.web.api : companyRoutes, hostSharedFolders;
+        import headcount.web.api : agentReadable, agentsConfined, companyRoutes, hostSharedFolders;
         import headcount.web.files : WebFiles;
         import headcount.web.server : exactOrigin, listen, Mount, Web;
         import headcount.web.signin : rememberLifetime;
@@ -369,6 +369,26 @@ private int run(string[] args)
             company.sessions.holdAll(StaffId(company.db.get("SELECT owner_id FROM company")["owner_id"].get!long), true);
         // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
         company.workdirs.shared_ = hostSharedFolders();
+        if (agentsConfined())
+        {
+            import headcount.agent.sandbox : installFolder, sandboxTrouble;
+            import std.path : absolutePath, buildNormalizedPath;
+
+            const readable = agentReadable();
+            foreach (c; companies)
+            {
+                auto dirs = c.company.workdirs;
+                dirs.confined = true;
+                // Nor is any agent to be given the server's own folder, where its sign-ins are.
+                dirs.peerHomes ~= serveHome;
+                if (auto installed = installFolder()) dirs.peerHomes ~= installed;
+                if (settingsFile.length) dirs.settingsFile = buildNormalizedPath(absolutePath(settingsFile));
+                foreach (path; readable)
+                    if (dirs.refused(path)) throw new HeadcountError("agent_readable cannot name " ~ path ~ ": the server's or a company's own data is in it.");
+                dirs.readable = readable.dup;
+            }
+            if (auto why = sandboxTrouble()) stderr.writeln("[host] no agent can run: " ~ why);
+        }
         {
             // Forge tokens are kept beside the sign-in database, never in a company's own.
             import headcount.forge.tokens : TokenStore;

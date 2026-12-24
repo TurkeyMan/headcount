@@ -6,6 +6,7 @@ import std.datetime.systime : SysTime;
 import std.regex : ctRegex, matchFirst;
 import std.typecons : Nullable;
 
+import headcount.agent.sandbox : Sandbox;
 import headcount.rawjson : Kind, Raw;
 import headcount.agent : Access, Account, AccountKind, AgentBackend, agentBackends, External, LiveTurn, RecordLine, Sending, Turnlet, TurnSink, TurnSpec, Enforcement, NetworkAccess, Shell, Turn, UsageReading, UsageWindow, Warmth, WarmthState, WeeklyLimits;
 
@@ -398,6 +399,12 @@ final class Codex : AgentBackend
     {
         import headcount.agent.codexturn : CodexRun;
 
+        if (spec.sight.confined)
+        {
+            const of = spec;
+            const root = spec.profile.length ? spec.profile : defaultProfileDir;
+            spec.sight.needs = (ref box) { seesProfile(box, root, of.home, of.resume); };
+        }
         return new CodexRun(spec, sink);
     }
 
@@ -550,6 +557,45 @@ ApiEstimate apiEstimate(const TurnGroup[] groups)
     }
     if (priced) e.usd = amount;
     return e;
+}
+
+/// Where a confined session's transcripts are kept in a profile: a folder of its own among all the others'.
+private string ownSessions(string profile, string home)
+{
+    import std.ascii : isAlphaNum;
+    import std.path : buildPath;
+
+    auto name = home.dup;
+    foreach (ref c; name) if (!isAlphaNum(c)) c = '-';
+    return buildPath(profile, "sessions", name.idup);
+}
+
+/**
+ * What a confined client sees of the profile it signs in from: the sign-in, which it writes in place, and the
+ * settings. The rest of the folder is the session's own, for the client keeps databases there of every session
+ * it has run. Its transcripts go to a folder of their own in the profile, where the host finds them.
+ */
+private void seesProfile(ref Sandbox box, string root, string home, string resume)
+{
+    import std.algorithm : startsWith;
+    import std.file : exists, mkdirRecurse, rename;
+    import std.path : buildPath, dirName, relativePath;
+
+    const sessions = buildPath(root, "sessions"), own = ownSessions(root, home);
+    mkdirRecurse(own);
+    // A session begun before it was confined has its transcript among the others'.
+    if (resume.length)
+        foreach (file; (new Codex).transcripts(resume, home, root).files)
+            if (file.startsWith(sessions ~ "/") && !file.startsWith(own ~ "/"))
+            {
+                const moved = buildPath(own, relativePath(file, sessions));
+                mkdirRecurse(moved.dirName);
+                rename(file, moved);
+            }
+    box.owns(root, "codex");
+    if (buildPath(root, "auth.json").exists) box.opens(buildPath(root, "auth.json"));
+    box.shows(buildPath(root, "config.toml"));
+    box.opensAs(own, sessions);
 }
 
 unittest

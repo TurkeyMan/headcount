@@ -314,6 +314,7 @@ final class Tickets
             if (p.assignee.length) assignee = company.org.staff(p.assignee);
             if (!owner.isNull) checkTicketRecipient(owner.get, "owner");
             if (!assignee.isNull) checkTicketRecipient(assignee.get, "assignee");
+            if (!p.workdirs.isNull) company.workdirs.checkGrant(p.by, p.session, p.workdirs.get);
             const workdirs = !p.workdirs.isNull ? serializeToJsonString(p.workdirs.get) : !parent.isNull ? parent.get.workdirs : "[]";
             auto id = TicketId(db.insert(`INSERT INTO tickets (kind,project_id,milestone_id,parent_id,template_id,title,label,brief,status,priority,created_by,owner_id,assignee_id,
                 origin_ticket_id,origin_session_id,due_at,workdirs,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -471,6 +472,7 @@ final class Tickets
             }
             if (!patch.workdirs.isNull)
             {
+                company.workdirs.checkGrant(by, session, patch.workdirs.get, deserializeJson!(string[])(parseJsonString(before.workdirs)));
                 set("workdirs", serializeToJsonString(patch.workdirs.get));
                 changes ~= "workdirs updated";
             }

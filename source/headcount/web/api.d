@@ -160,6 +160,34 @@ string[] hostSharedFolders()
     return grantedFolders(paths);
 }
 
+/// Whether agents' processes are confined to their folders: on Linux, unless the operator turned it off.
+bool agentsConfined()
+{
+    import std.process : environment;
+
+    const asked = environment.get("HEADCOUNT_AGENT_ISOLATION", "");
+    if (asked.length && asked != "on" && asked != "off") throw new Exception("agent_isolation must be on or off.");
+    version (linux) return asked != "off";
+    else return false;
+}
+
+/// What confined agents may read besides the system.
+string[] agentReadable()
+{
+    import std.path : isAbsolute;
+    import std.process : environment;
+    import vibe.data.json : deserializeJson, parseJsonString;
+
+    const raw = environment.get("HEADCOUNT_AGENT_READABLE", "");
+    if (!raw.length) return null;
+    string[] paths;
+    try paths = deserializeJson!(string[])(parseJsonString(raw));
+    catch (Exception) throw new Exception("agent_readable must be a JSON list of absolute paths.");
+    foreach (path; paths)
+        if (!path.isAbsolute) throw new Exception("agent_readable must be a JSON list of absolute paths.");
+    return paths;
+}
+
 private FolderView folderView(RoleFolder[] granted, Nullable!CodexSandbox role)
 {
     import std.algorithm : uniq;

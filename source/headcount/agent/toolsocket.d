@@ -21,6 +21,9 @@ version (Posix)
 
     final class ToolSocket
     {
+        /// Where a confined client is to be shown the folder.
+        enum SHOWN = "/run/headcount";
+
         /// The folder the socket is in, which holds nothing else.
         string folder;
         private TurnSink sink;
@@ -34,7 +37,7 @@ version (Posix)
         {
             if (!spec.toolServer.length) return null;
             auto s = new ToolSocket(sink);
-            spec.toolEnv = [TOOL_SOCKET: s.path];
+            spec.toolEnv = [TOOL_SOCKET: (spec.sight.confined ? SHOWN : s.folder) ~ "/tools"];
             return s;
         }
 
@@ -193,6 +196,9 @@ else
     // On Windows an agent has the server's own access, and its tool server opens the database itself.
     final class ToolSocket
     {
+        enum SHOWN = "";
+        string folder;
+
         static ToolSocket serve(ref TurnSpec spec, TurnSink sink) => null;
 
         void close() {}

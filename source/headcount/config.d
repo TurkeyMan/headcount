@@ -38,6 +38,8 @@ immutable Setting[] SETTINGS = [
     Setting("codex_sandbox", "HARNESS_CODEX_SANDBOX", "the sandbox Codex agents run in"),
     Setting("codex_windows_sandbox", "HARNESS_CODEX_WINDOWS_SANDBOX", "elevated or unelevated"),
     Setting("codex_network", "HARNESS_CODEX_NETWORK", "off removes network access from Codex agents"),
+    Setting("agent_isolation", "HEADCOUNT_AGENT_ISOLATION", "off lets agents on Linux see all the server's user can, not only their own folders"),
+    Setting("agent_readable", "HEADCOUNT_AGENT_READABLE", "files and folders every agent on Linux may read besides the system's, a JSON list of absolute paths"),
     Setting("log_requests", "HEADCOUNT_LOG_REQUESTS", "1 reports what each request cost"),
     Setting("slow_sql_ms", "HEADCOUNT_SLOW_SQL_MS", "report each statement that takes this many milliseconds or more"),
 ];

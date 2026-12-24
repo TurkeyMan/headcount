@@ -20,6 +20,7 @@ import std.typecons : Nullable;
 import vibe.data.json : Json, parseJsonString;
 
 import headcount.agent.client : Child, Heard, Inbox;
+import headcount.agent.sandbox : confined;
 import headcount.agent.session : TurnCache, TurnSpend;
 import headcount.agent.turn;
 import headcount.company.types : jsLength, jsSlice;
@@ -235,10 +236,12 @@ final class CodexTurn
             write(`{"method":"initialized"}`);
             if (aborted) throw new Exception(ABORTED);
             const transcript = open();
-            sink.started(thread, model, transcript);
+            // A confined client names the file as it sees it; the host finds it by the session instead.
+            sink.started(thread, model, spec.sight.confined ? null : transcript);
             if (aborted) throw new Exception(ABORTED);
             const others = !spec.cwd.length || spec.cwd == spec.home ? spec.additionalDirs : spec.additionalDirs ~ spec.home;
-            auto policy = spec.confined ? Json(["type": Json("workspaceWrite"), "writableRoots": Json(others.map!(d => Json(d)).array), "networkAccess": Json(spec.network)])
+            // Confined by the host already, the client needs a sandbox of its own only to take the network away.
+            auto policy = spec.confined && !(spec.sight.confined && spec.network) ? Json(["type": Json("workspaceWrite"), "writableRoots": Json(others.map!(d => Json(d)).array), "networkAccess": Json(spec.network)])
                 : Json(["type": Json("dangerFullAccess")]);
             const began = call("turn/start", Json(["threadId": Json(thread), "input": Json([Json(["type": Json("text"), "text": Json(spec.prompt)])]),
                 "effort": spec.effort.length ? Json(spec.effort) : Json(null), "sandboxPolicy": policy]));
@@ -664,7 +667,10 @@ final class CodexRun : LiveTurn
             if (spec.profile.length) env["CODEX_HOME"] = spec.profile;
             // A confined shell cannot write the user's package cache: it is given one in the session's home.
             if ("npm_config_cache" !in env) env["npm_config_cache"] = buildPath(spec.home, ".npm-cache");
-            child = new Child([client.exe] ~ (command.length ? command[1 .. $] : null) ~ codexArgs(spec), env, spec.cwd.length ? spec.cwd : spec.home, inbox);
+            const cwd = spec.cwd.length ? spec.cwd : spec.home;
+            child = new Child(confined(spec.sight, spec.home, cwd, env, [client.exe] ~ (command.length ? command[1 .. $] : null) ~ codexArgs(spec), (ref box) {
+                if (tools !is null) box.opensAs(tools.folder, tools.SHOWN);
+            }), env, cwd, inbox);
         }
         catch (Exception e)
         {
