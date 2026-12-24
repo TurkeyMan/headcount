@@ -578,6 +578,17 @@ private int run(string[] args)
         // Standard output is the protocol's here: nothing else may be written to it.
         const handle = flag(args, "as");
         if (args.length) throw new HeadcountError(USAGE);
+        version (Posix)
+        {
+            import headcount.agent.toolsocket : carryTools, TOOL_SOCKET;
+
+            // Started by an agent's client: the server answers, over the socket it made for the turn.
+            if (const socket = environment.get(TOOL_SOCKET, null))
+            {
+                carryTools(socket);
+                return 0;
+            }
+        }
         auto company = new Company(new DB(defaultCompany()));
         scope (exit) company.db.close();
         Nullable!StaffId person;
