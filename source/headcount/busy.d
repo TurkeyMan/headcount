@@ -63,6 +63,7 @@ string spent(string what, Duration time, ulong bytes = 0, MonoTime now = MonoTim
     }
     else tally[what] = Spent(time, 1, bytes);
     if (now - since < 1.minutes) return null;
+    giveBack();
     const line = summary(now - since) ~ noise() ~ memory();
     tally = null;
     since = now;
@@ -123,6 +124,15 @@ Heap heap()
 
     const now = GC.stats, all = GC.profileStats;
     return Heap(now.usedSize, now.freeSize, all.numCollections, all.totalPauseTime, all.maxPauseTime);
+}
+
+// What the last collections emptied is the system's again: the collector would keep it, and a server that once read
+// something long would stay that large until it ends.
+private void giveBack()
+{
+    import core.memory : GC;
+
+    GC.minimize();
 }
 
 private string memory()

@@ -13,8 +13,9 @@
 module headcount.records;
 
 import core.sync.mutex : Mutex;
+import core.sync.rwmutex : ReadWriteMutex;
 import core.time : Duration, minutes, MonoTime;
-import std.algorithm : canFind, filter, map, min, startsWith;
+import std.algorithm : canFind, filter, map, max, min, startsWith;
 import std.array : array, join;
 import std.conv : to;
 import std.file : append, exists, getSize, mkdirRecurse, read, readText, remove, rename, write;
@@ -22,7 +23,7 @@ import std.path : buildPath;
 
 import headcount.agent : AgentBackend, agentBackend, agentBackends, RecordLine, Turnlet;
 import headcount.rawjson : quoted, Raw;
-import headcount.zstd : compress, decompress, unpack;
+import headcount.zstd : decompress, pack, unpackFile;
 import std.typecons : Nullable;
 
 /// A record untouched this long is compressed by the host's sweep.
@@ -396,6 +397,9 @@ final class Records
     private Whole whole;
     private MonoTime tidied;
     private Mutex lock; // held only to look at the two above
+    // A record's archive and its plain part are read as one: the sweep puts the one in the other's place in between.
+    private ReadWriteMutex swapping;
+    version (unittest) private void delegate() betweenParts; // called by a reader that has read the first and not the second
     /// How many lines have been read from the files, over all records: what tells a record read again from one read on.
     shared ulong parsed;
 
@@ -403,6 +407,7 @@ final class Records
     {
         this.dir = dir;
         lock = new Mutex;
+        swapping = new ReadWriteMutex;
     }
 
     string path(long session) const => buildPath(dir, "S-" ~ session.to!string ~ ".jsonl");
@@ -414,13 +419,33 @@ final class Records
         string all;
         void add(string part)
         {
-            all ~= part;
+            all = all.length ? all ~ part : part;
             if (part.length && part[$ - 1] != '\n') all ~= '\n';
         }
 
-        if (compressedPath(session).exists) add(cast(string) decompress(cast(const(ubyte)[]) read(compressedPath(session))));
-        if (path(session).exists) add(cast(string) read(path(session)));
+        const files = both(session);
+        if (files.packed.length) add(cast(string) decompress(files.packed));
+        if (files.plain.length) add(files.plain);
         return all;
+    }
+
+    // Both files of a record as they stood at one moment.
+    private static struct Both
+    {
+        const(ubyte)[] packed;
+        string plain;
+    }
+
+    private Both both(long session) const
+    {
+        Both files;
+        synchronized ((cast(ReadWriteMutex) swapping).reader)
+        {
+            if (compressedPath(session).exists) files.packed = cast(const(ubyte)[]) read(compressedPath(session));
+            version (unittest) if (betweenParts !is null) betweenParts();
+            if (path(session).exists) files.plain = cast(string) read(path(session));
+        }
+        return files;
     }
 
     /// Every line of a record, read from disk.
@@ -501,7 +526,7 @@ final class Records
                     lines += d.read(text);
                 }
 
-                unpack(cast(const(ubyte)[]) read(compressedPath(session)), (const(ubyte)[] part) {
+                unpackFile(compressedPath(session), (const(ubyte)[] part) {
                     buffer.put(cast(const(char)[]) part);
                     buffer.handOn(&take);
                 });
@@ -571,8 +596,8 @@ final class Records
     {
         import headcount.zstd : TooLarge;
 
-        const packed = compressedPath(session).exists ? cast(const(ubyte)[]) read(compressedPath(session)) : null;
-        const plain = path(session).exists ? cast(string) read(path(session)) : null;
+        if (size(session) > budget) return Nullable!Read.init;
+        const files = both(session), packed = files.packed, plain = files.plain;
         if (packed.length + plain.length > budget) return Nullable!Read.init;
         const room = budget - packed.length - plain.length;
         if (packed.length && !room) return Nullable!Read.init;
@@ -586,8 +611,9 @@ final class Records
     ulong size(long session) const
     {
         ulong bytes;
-        foreach (p; [path(session), compressedPath(session)])
-            if (p.exists) bytes += p.getSize;
+        synchronized ((cast(ReadWriteMutex) swapping).reader)
+            foreach (p; [path(session), compressedPath(session)])
+                if (p.exists) bytes += p.getSize;
         return bytes;
     }
 
@@ -871,27 +897,102 @@ final class Records
 
     /**
      * Compress a record: all of it so far becomes one zstd frame, written beside and renamed into place, and
-     * the plain part is removed. Lines added later start a new plain part, folded in by the next sweep. A
-     * reader between the rename and the removal sees some lines twice and drops them by number. Returns the
-     * bytes before and after; nothing when there is no plain part.
+     * the plain part is removed, which no reader sees half done. Lines added later start a new plain part, folded
+     * in by the next sweep. Where a crash left both, the lines in both are told by their number. Returns the
+     * bytes before and after; nothing when there is no plain part, or when lines were added meanwhile.
+     *
+     * This takes seconds for a long record, so it runs beside the server's thread and holds nothing while it does.
      */
-    bool compressRecord(long session, out ulong before, out ulong after)
+    bool compressRecord(long session, out ulong before, out ulong after, scope void delegate() beforeSwap = null)
     {
+        import std.stdio : File;
+
         const plain = path(session), packed = compressedPath(session);
         if (!plain.exists) return false;
+        scope (failure) if (exists(packed ~ ".tmp")) remove(packed ~ ".tmp");
         auto d = digest(session);
+        ulong[2] parts() => [plain.exists ? plain.getSize : 0, packed.exists ? packed.getSize : 0];
+        ulong[2] stood;
+        synchronized (d.lock) stood = parts();
+        // The lines as stored, first counted and then compressed: a record is too long to hold it whole for this.
+        ulong length;
+        eachPart(session, (part) { length += part.length; });
+        {
+            auto frame = File(packed ~ ".tmp", "wb");
+            pack(length, (scope put) { eachPart(session, (part) { put(cast(const(ubyte)[]) part); }); }, (part) { frame.rawWrite(part); });
+        }
+        if (beforeSwap !is null) beforeSwap();
         synchronized (d.lock)
         {
-            before = size(session);
-            // The lines as stored, not written out again.
-            const frame = compress(cast(const(ubyte)[])(lines(session).map!(l => l.raw).join("\n") ~ "\n"));
-            write(packed ~ ".tmp", frame);
-            rename(packed ~ ".tmp", packed);
-            remove(plain);
-            after = frame.length;
+            if (parts() != stood)
+            {
+                remove(packed ~ ".tmp");
+                return false; // the next sweep takes what was added too
+            }
+            synchronized (swapping.writer)
+            {
+                rename(packed ~ ".tmp", packed);
+                remove(plain);
+            }
             d.clear(); // it is read again if somebody asks for it, which nobody has in hours
+            after = packed.getSize;
         }
+        before = stood[0] + stood[1];
         return true;
+    }
+
+    // A record's text a part at a time, each line of it once. A part is overwritten by the next.
+    private void eachPart(long session, scope void delegate(const(char)[] part) take) const
+    {
+        import std.stdio : File;
+        import std.string : indexOf;
+
+        long last; // the number of the last line compressed before
+        if (compressedPath(session).exists)
+        {
+            char[] line; // the start of the present line, as far as its number needs
+            char ending = '\n';
+            unpackFile(compressedPath(session), (const(ubyte)[] bytes) {
+                auto part = cast(const(char)[]) bytes;
+                take(part);
+                ending = part[$ - 1];
+                for (;;)
+                {
+                    const end = part.indexOf('\n');
+                    line ~= (end < 0 ? part : part[0 .. end])[0 .. min($, NUMBERED - min(line.length, NUMBERED))];
+                    if (end < 0) break;
+                    last = max(last, numberOf(line));
+                    line.length = 0;
+                    line.assumeSafeAppend();
+                    part = part[end + 1 .. $];
+                }
+            });
+            last = max(last, numberOf(line));
+            if (ending != '\n') take("\n");
+        }
+        if (!path(session).exists) return;
+        auto file = File(path(session), "rb");
+        char[] line;
+        while (file.readln(line))
+        {
+            // Lines of a sweep cut short are in both files.
+            const number = last ? numberOf(line) : 0;
+            if (number && number <= last) continue;
+            take(line);
+            if (line[$ - 1] != '\n') take("\n");
+        }
+    }
+
+    // The number a line starts with; 0 for one torn by a crash.
+    private enum NUMBERED = 32;
+    private static long numberOf(const(char)[] line)
+    {
+        import std.conv : parse;
+
+        enum START = `{"seq":`;
+        if (!line.startsWith(START)) return 0;
+        auto digits = line[START.length .. $];
+        return digits.length && digits[0] >= '0' && digits[0] <= '9' ? digits.parse!long : 0;
     }
 
     /// The records whose plain part has not been touched for a while: the sweep's candidates. One being imported is left alone.
@@ -1022,6 +1123,12 @@ unittest
     assert(records.history(1, "g-1") == [Turnlet.said("user", "old"), Turnlet.said("assistant", "Done")] && records.history(1, "g-1", false).length == 1);
 
     ulong before, after;
+    // A line added while it is being compressed is kept, and the record stays as it was.
+    const crossed = records.size(1);
+    assert(!records.compressRecord(1, before, after, { records.mark(1, `{"type":"late"}`); }) && records.size(1) > crossed && !records.compressedPath(1).exists
+        && !exists(records.compressedPath(1) ~ ".tmp") && records.lines(1).length == 7);
+    write(records.path(1), cast(ubyte[]) read(records.path(1))[0 .. cast(size_t) crossed]);
+    records.forget();
     assert(records.compressRecord(1, before, after) && !records.path(1).exists && records.compressedPath(1).exists && after == records.size(1) && before > 0);
     // A reading within a budget counts the archive, what it unpacks to and the plain part; one that would exceed it is not made.
     const whole = records.within(1, size_t.max).get;
@@ -1033,9 +1140,33 @@ unittest
     records.addGemini(1, "g-1", [Turnlet.call("q", "read", "{}")]);
     stored = records.lines(1);
     assert(stored.length == 7 && stored[6].seq == 7 && records.path(1).exists);
-    // A sweep cut short after writing the archive leaves the plain part too: its lines are read once.
+    // A reader that has the archive in hand gets the plain part that went with it: the sweep waits for it.
+    {
+        import core.sync.semaphore : Semaphore;
+        import core.thread : Thread;
+        import core.time : msecs;
+
+        auto made = new Semaphore, swapped = new Semaphore;
+        auto sweep = new Thread({
+            ulong was, became;
+            records.compressRecord(1, was, became, { made.notify(); });
+            swapped.notify();
+        });
+        records.betweenParts = {
+            records.betweenParts = null;
+            sweep.start();
+            made.wait();
+            assert(!swapped.wait(200.msecs));
+        };
+        assert(records.lines(1).map!(l => l.raw).array == stored.map!(l => l.raw).array);
+        sweep.join();
+        assert(!records.path(1).exists && records.lines(1).map!(l => l.raw).array == stored.map!(l => l.raw).array);
+    }
+    // A sweep cut short after writing the archive leaves the plain part too: its lines are read once, and compressed once.
     append(records.path(1), stored[2].raw ~ "\n");
     assert(records.lines(1).length == 7);
+    assert(records.compressRecord(1, before, after) && cast(string) decompress(cast(ubyte[]) read(records.compressedPath(1))) == stored.map!(l => l.raw ~ "\n").join);
+    write(records.path(1), stored[6].raw ~ "\n");
     assert(!records.dormant().length && records.dormant(Duration.zero - 1.hours) == [1]);
 
     // An import cut short leaves no record behind; one that was committed keeps it.

@@ -27,7 +27,7 @@ import headcount.company.homecleanup : HOME_SWEEP_BUDGET, HOME_SWEEP_EVERY, Home
 import headcount.company.homes : enclosingCheckout;
 import headcount.company.host : Host, HostState;
 import headcount.company.types;
-import headcount.db : DB, now, timestamp;
+import headcount.db : DB, found, now, timestamp;
 import headcount.host.delivery : Delivery, Timing;
 import headcount.host.dispatch : Dispatch, Room;
 import headcount.host.signins : SignIns;
@@ -77,6 +77,7 @@ final class HostLoop : Host
     private HostOptions options;
     private bool started, stopping, restartAsked, wasHeld;
     private SysTime beat, saidAt, homesDue, compressDue, sweepDue, nudgeDue, remindDue;
+    private bool compressing;
     private string[string] homeNotes;
     private Delivery delivery;
     private Turns turns;
@@ -588,30 +589,48 @@ final class HostLoop : Host
 
     // ── records ──
 
-    // A record nobody has touched for some hours is compressed, an hour apart at most.
+    // A record nobody has touched for some hours is compressed, an hour apart at most, on a thread of its own.
     private void compressRecords(SysTime at)
     {
         import std.format : format;
+        import headcount.background : background;
 
-        if (at < compressDue || db.context is null) return;
+        if (at < compressDue || compressing || db.context is null) return;
         compressDue = at + 1.hours;
         auto records = company.records;
-        size_t count;
-        ulong before, after;
-        foreach (id; records.dormant)
+        auto due = records.dormant.filter!(id => !db.get("SELECT 1 FROM sessions WHERE id=? AND status='running'", id).found).array;
+        if (!due.length) return;
+        auto done = mail;
+        void compressAll()
         {
-            if (db.get("SELECT 1 FROM sessions WHERE id=? AND status='running'", id).type != Json.Type.undefined) continue;
-            try
+            string[] said;
+            size_t count;
+            ulong before, after;
+            foreach (id; due)
             {
-                ulong was, became;
-                if (!records.compressRecord(id, was, became)) continue;
-                ++count;
-                before += was;
-                after += became;
+                try
+                {
+                    ulong was, became;
+                    if (!records.compressRecord(id, was, became)) continue;
+                    ++count;
+                    before += was;
+                    after += became;
+                }
+                catch (Exception e) said ~= "[S-" ~ id.to!string ~ "] could not compress its record: " ~ e.msg;
             }
-            catch (Exception e) log("[S-" ~ id.to!string ~ "] could not compress its record: " ~ e.msg);
+            if (count) said ~= format("[host] compressed %s dormant session record(s): %.1f MB → %.1f MB", count, before / 1e6, after / 1e6);
+            void tell()
+            {
+                compressing = false;
+                foreach (line; said) log(line);
+            }
+            if (done is null) tell();
+            else done.send(&tell);
         }
-        if (count) log(format("[host] compressed %s dormant session record(s): %.1f MB → %.1f MB", count, before / 1e6, after / 1e6));
+
+        compressing = true;
+        if (done is null) compressAll();
+        else background(&compressAll);
     }
 }
 
