@@ -197,6 +197,7 @@ final class Web
     void delegate(Duration) pause; /// how a request waits for the host's part of it; null when no host runs
     Duration remember;
     Updates updates; /// brings new versions of this server; null when no service runs it
+    bool startsPaused; /// a company founded here has all its agents paused until someone resumes them
     string[2][] settings; /// what the server runs with, for its administrators: each a name and a value
     private Stream[] streams;
     private bool restarting;
@@ -738,6 +739,7 @@ final class Web
         store.createUser(founder, Nullable!(Grant[])(grants), {
             if (store.hasUsers) throw new SignInError(ALREADY_SET_UP, 409);
             const person = mounts[0].company.establish(Founding(company, founder.username, founder.display_name));
+            if (startsPaused) mounts[0].company.sessions.holdAll(person, true);
             mounts[0] = Mount(mounts[0].company.context.id, company.strip, mounts[0].company);
             grants[0] = Grant(0, mounts[0].id, person.value);
         });
@@ -1198,13 +1200,14 @@ unittest
     foreach (bad; [ask("short"), ask("correct horse battery", "ada.l"), ask("correct horse battery", "ada", `,"admin":true`)]) assert(web.serve(bad).status == 400);
     assert(status["setup"] == true && !store.hasUsers && company.org.directors.length == 0);
 
+    web.startsPaused = true;
     const answer = reply(web.serve(ask("correct horse battery", "ada", `,"mode":"token","remember":true`)));
     assert(answer["token"].get!string.startsWith("hc_sess_") && answer["refresh_token"].type == Json.Type.string);
     auto mine = testRequest("GET", "/api/companies");
     mine.headers["authorization"] = ["Bearer " ~ answer["token"].get!string];
     const list = reply(web.serve(mine))["companies"];
     assert(list.length == 1 && list[0]["id"] == "acme-ltd" && list[0]["name"] == "Acme Ltd");
-    assert(store.users.length == 1 && store.users[0].is_server_admin);
+    assert(store.users.length == 1 && store.users[0].is_server_admin && !company.sessions.hold().isNull);
     assert(status["setup"] == false && status["bootstrapped"] == true && web.serve(ask()).status == 409);
 }
 

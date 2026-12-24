@@ -362,7 +362,9 @@ private int run(string[] args)
             try pagesListener = listenForPages(pages, web.publicOrigin.length ? web.publicOrigin : "http://127.0.0.1:" ~ web.port.to!string, pagesOn);
             catch (Exception) throw new CannotServe(CannotServe.Because.portTaken, "Port " ~ pagesOn.to!string ~ " could not be listened on for the web client. Set web_port to another.");
         }
-        if (paused && company.sessions.hold().isNull)
+        web.startsPaused = paused;
+        import headcount.company.founding : unfounded;
+        if (paused && !company.unfounded && company.sessions.hold().isNull)
             company.sessions.holdAll(StaffId(company.db.get("SELECT owner_id FROM company")["owner_id"].get!long), true);
         // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
         company.workdirs.shared_ = hostSharedFolders();
