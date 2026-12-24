@@ -2,10 +2,11 @@
 module headcount.company.vault;
 
 import std.conv : to;
-import std.file : copy, dirEntries, exists, getSize, isDir, isSymlink, mkdirRecurse, SpanMode;
+import std.file : exists, mkdirRecurse;
 import std.path : absolutePath, baseName, buildNormalizedPath, buildPath, dirName, dirSeparator, filenameCmp, isAbsolute, relativePath;
 import std.typecons : Nullable;
 
+import headcount.beneath : copyBeneath;
 import headcount.db : DB, found, now;
 import headcount.company : Company;
 import headcount.company.events : Emit;
@@ -17,6 +18,7 @@ struct Keep
     StaffId by;
     SessionId session; /// the session keeping it, zero for none
     string source; /// the file or folder, as a full path
+    string beneath; /// the folder it must lie in, no link leading out of it; empty for anywhere
     string title, description;
     string[] tags;
     Nullable!TicketId ticket;
@@ -50,23 +52,10 @@ bool within(string folder, string path)
     return target.length > root.length + 1 && !filenameCmp(target[0 .. root.length], root) && (target[root.length] == '/' || target[root.length] == '\\');
 }
 
-/**
- * Copy a file or a folder with all it holds, and return the bytes copied. Links are left out: a link need not
- * stay within what was asked for, and what it points to is not the caller's to copy by naming the link.
- */
-long copyTree(string from, string to)
+private string made(string folder)
 {
-    if (from.isSymlink) return 0;
-    if (!from.isDir)
-    {
-        mkdirRecurse(to.dirName);
-        copy(from, to);
-        return getSize(to);
-    }
-    mkdirRecurse(to);
-    long bytes;
-    foreach (entry; dirEntries(from, SpanMode.shallow, false)) bytes += copyTree(entry.name, buildPath(to, entry.name.baseName));
-    return bytes;
+    mkdirRecurse(folder);
+    return folder;
 }
 
 final class Vault
@@ -90,7 +79,8 @@ final class Vault
         const name = "V-" ~ id.to!string;
         // The stored path is written with the host's separator, as it always has been.
         const rel = id.to!string ~ dirSeparator ~ k.source.buildNormalizedPath.baseName;
-        const bytes = copyTree(k.source, buildPath(company.context.vaultDir, rel));
+        const from = k.beneath.length ? k.beneath : k.source.buildNormalizedPath.dirName;
+        const bytes = copyBeneath(from, relativePath(k.source.absolutePath.buildNormalizedPath, from.absolutePath.buildNormalizedPath), made(company.context.vaultDir), rel);
         db.run("UPDATE vault SET rel_path=?, bytes=? WHERE id=?", rel, bytes, id);
         if (k.tags.length) company.tags.set(company.refer(id), k.tags);
         if (!k.ticket.isNull) company.links.link("T-" ~ k.ticket.get.to!string, name, k.by);
@@ -153,7 +143,7 @@ final class Vault
     {
         const from = path(id);
         const dest = buildPath(home, "vault", "V-" ~ id.to!string, fileName(from));
-        copyTree(from, dest);
+        copyBeneath(from.dirName, from.baseName, made(home), relativePath(dest, home));
         return relativePath(dest, home);
     }
 
@@ -207,10 +197,49 @@ unittest
     // Fetched, it lands under vault/V-n of the folder asked for.
     const other = buildPath(company.context.home, "later");
     assert(company.vault.fetch(single, other) == buildPath("vault", "V-2", "summary.md") && readText(buildPath(other, "vault", "V-2", "summary.md")) == "Fast.");
-    assert(company.vault.fetch(id, other) == buildPath("vault", "V-1", "report") && exists(buildPath(other, "vault", "V-1", "report", "data", "runs.csv")));
+    const fetched = buildPath(other, "vault", "V-1", "report", "data");
+    assert(company.vault.fetch(id, other) == buildPath("vault", "V-1", "report") && exists(buildPath(fetched, "runs.csv")));
+    // Fetched again, it takes the earlier copy's place, but goes through no link that was put there.
+    write(buildPath(fetched, "runs.csv"), "changed");
+    company.vault.fetch(id, other);
+    assert(readText(buildPath(fetched, "runs.csv")) == "1,2,3\n");
+    {
+        import std.file : dirEntries, remove, rmdir, SpanMode;
+        import headcount.beneath : NotBeneath;
+
+        // Below the copy a link leads out of the home; on the way to it, to another folder of the same home.
+        const item = buildPath(other, "vault", "V-1"), away = buildPath(root, "away"), own = buildPath(other, "mine");
+        mkdirRecurse(away);
+        mkdirRecurse(buildPath(own, "report", "data"));
+        write(buildPath(own, "report", "data", "runs.csv"), "mine");
+        foreach (link, target; [fetched: away, item: own])
+        {
+            rmdirRecurse(link);
+            version (Windows)
+            {
+                import std.process : execute;
+
+                assert(!execute(["cmd", "/c", "mklink", "/J", link, target]).status);
+            }
+            else
+            {
+                import std.file : symlink;
+
+                symlink(target, link);
+            }
+            assert(cast(NotBeneath) collectException(company.vault.fetch(id, other)) !is null, link);
+            version (Windows) rmdir(link);
+            else remove(link);
+            company.vault.fetch(id, other);
+        }
+        assert(dirEntries(away, SpanMode.shallow).empty && readText(buildPath(own, "report", "data", "runs.csv")) == "mine" && !exists(buildPath(own, "report", "summary.md")));
+    }
     assert(collectExceptionMsg(company.vault.path(VaultId(9))) == "No such vault item: V-9");
 
-    // A store that fails leaves neither an item nor files behind, with part of it copied or with all of it copied and the item not yet named.
+    // A copy that fails leaves neither an item nor files behind; one left by an earlier version is not listed, and holds nothing.
+    assert(collectException(company.vault.store(Keep(by: ada, source: buildPath(home, "report", "data"), beneath: buildPath(home, "report", "summary.md"), title: "Out of place"))) !is null);
+    assert(company.vault.search(VaultSearch()).length == 2 && !exists(buildPath(company.context.vaultDir, "3")) && collectExceptionMsg(company.vault.path(VaultId(3))) == "No such vault item: V-3");
+    // Nor does one that fails with part of it copied, or with all of it copied and the item not yet named.
     const partly = buildPath(company.context.vaultDir, "3");
     mkdirRecurse(buildPath(partly, "report", "summary.md", "in the way"));
     assert(collectException(company.vault.store(Keep(by: ada, source: buildPath(home, "report"), title: "Partly"))) !is null);
@@ -219,7 +248,6 @@ unittest
     assert(collectException(company.vault.store(Keep(by: ada, source: buildPath(home, "report"), title: "Whole"))) !is null);
     company.db.run("DROP TRIGGER unnamed");
     assert(!exists(partly) && !company.db.get("SELECT 1 FROM vault WHERE title='Whole'").found);
-    // An item left by an earlier version is not listed, and holds nothing.
     company.db.run("INSERT INTO vault (id,title,description,rel_path,staff_id,created_at) VALUES (7,'Half','','',?,?)", ada, now());
     assert(company.vault.search(VaultSearch()).length == 2 && collectExceptionMsg(company.vault.fetch(VaultId(7), other)).startsWith("V-7 holds nothing"));
 }
