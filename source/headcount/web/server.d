@@ -1455,6 +1455,9 @@ auto listen(Web web, string address = "127.0.0.1")
     settings.bindAddresses = [address];
     settings.maxRequestSize = LONGEST_REQUEST; // each route sets its own limit
     settings.options = HTTPServerOption.none; // the server reads targets, cookies and bodies itself
+    // POSIX keeps a port for a minute after its last connections, also from the server that takes over from this one.
+    // On Windows the same option would let any program take a port that is in use.
+    version (Posix) settings.options |= HTTPServerOption.reuseAddress;
     settings.serverString = "Headcount";
     return listenHTTP(settings, (scope HTTPServerRequest req, scope HTTPServerResponse res) @trusted {
         auto request = Request(httpMethodString(req.method), req.requestURI);
