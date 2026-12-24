@@ -535,6 +535,32 @@ private int run(string[] args)
                 hosts ~= host;
                 running[c.company.db.context.id] = c.company;
             }
+            // New versions are looked for, and restarted into, as the administrators chose.
+            if (web.updates !is null)
+            {
+                import core.time : minutes;
+                import std.datetime.systime : Clock;
+                import std.datetime.timezone : UTC;
+                import vibe.core.core : setTimer;
+
+                string wrong;
+                setTimer(1.minutes, () nothrow {
+                    try
+                    {
+                        const next = web.updates.pass(Clock.currTime(UTC()), room.busy != 0);
+                        wrong = null;
+                        if (!next.length || again) return;
+                        say("[update] restarting into version " ~ next);
+                        again = true;
+                        exitEventLoop();
+                    }
+                    catch (Exception e)
+                    {
+                        if (e.msg != wrong) say("[update] " ~ e.msg);
+                        wrong = e.msg;
+                    }
+                }, true);
+            }
             // A request that waits for the host sleeps as a task, and the host goes on.
             import core.time : Duration;
 

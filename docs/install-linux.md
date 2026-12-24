@@ -179,6 +179,11 @@ sudo -u headcount /opt/headcount/headcount update headcount-<version>-linux-x64.
 sudo systemctl restart headcount
 ```
 
+The server looks for a new release every six hours and tells the administrators. They can have it installed without
+being asked, or have the server not look at all. When it installs one, it restarts as soon as no agent is working, and after
+four hours in any case. Agents that were working carry on afterwards. A version that failed, or that somebody went back
+from, is not installed by itself again.
+
 Either way the databases are copied to `update-backups` in the serve home just before the new version first runs, and it
 is then on trial for a minute. When it does not work, the version before it is started again, on the data as it is by then.
 If that does not run on it, the copies are put back, and what they replace stays beside them, with `.replaced-` in its name. The server stays down until
