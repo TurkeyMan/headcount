@@ -10,7 +10,7 @@ module headcount.company.imports;
 
 import core.sync.mutex : Mutex;
 import core.thread : Thread;
-import core.time : msecs;
+import core.time : msecs, seconds;
 import std.algorithm : all, any, canFind, filter, map;
 import std.array : array;
 import std.conv : to;
@@ -42,6 +42,8 @@ private enum OFFERED = 160;
 
 /// What is said when an account's sign-in changed between a listing and what was done with it.
 enum IMPORT_PROFILE_CHANGED = "The native account profile changed. Reload the external session list and reimport the session.";
+
+private enum SOURCE_CHANGED = "The source session or working folder changed. Reload the list before importing.";
 
 private enum NO_SCOPE = "Choose where to put the memories.";
 private enum LIST_FAILED = "Could not list sessions from the selected account. Check the runtime installation and sign-in.";
@@ -136,6 +138,25 @@ struct ProjectNotes
     string folder;
     long count;
     Nullable!string path, why;
+}
+
+/**
+ * Runs a job on another thread while the one who asked for it waits without holding theirs. A client can take
+ * seconds to answer, and a transcript can be long. Unset, a job runs where it was asked for.
+ */
+__gshared void function(void delegate() job) aside;
+
+private T apart(T)(T delegate() work)
+{
+    if (aside is null) return work();
+    T got;
+    Throwable wrong;
+    aside({
+        try got = work();
+        catch (Throwable t) wrong = t;
+    });
+    if (wrong !is null) throw wrong;
+    return got;
 }
 
 /// What an account's client was last found to hold, for a listing that answers at once.
@@ -445,7 +466,7 @@ final class Imports
     {
         External[] rows;
         auto env = environmentOf(account);
-        try rows = lister(account, env, only);
+        try rows = apart(() => lister(account, env, only));
         catch (HeadcountError e) throw e;
         catch (Exception) fail(LIST_FAILED);
         // What was read from a sign-in that changed meanwhile belongs to neither.
@@ -586,7 +607,7 @@ final class Imports
 
         const rows = listNow(account, p.id);
         auto offered = eligible(account, rows, p.id);
-        if (!offered.length || offered[0].cwd != p.cwd || offered[0].launch != p.launch) fail("The source session or working folder changed. Reload the list before importing.");
+        if (!offered.length || offered[0].cwd != p.cwd || offered[0].launch != p.launch) fail(SOURCE_CHANGED);
         auto row = offered[0];
         auto backend = backendOf(account);
         // Read before anything is made, so that what cannot be taken in stops the import.
@@ -605,7 +626,7 @@ final class Imports
         if (backend.tellsSessions)
         {
             auto env = environmentOf(account);
-            try told = teller(account, env, p.id);
+            try told = apart(() => teller(account, env, p.id));
             catch (HeadcountError e) throw e;
             catch (Exception) fail("Could not read the selected " ~ backend.label ~ " session. Check the runtime installation and source session.");
             if (row.model.isNull && told.model.length) row.model = told.model;
@@ -619,7 +640,7 @@ final class Imports
             auto kept = backend.transcripts(p.id, row.cwd, account.kind == AccountKind.profile ? profileDir(account) : backend.defaultProfileDir());
             if (kept.files.length) file = kept.files[0];
         }
-        auto parts = file.length ? backend.captured(file) : null;
+        auto parts = file.length ? apart(() => backend.captured(file)) : null;
         const(string)[] entries = parts.length ? parts[0].entries : told.entries;
         // A session that was itself forked holds only what came after: its history is in the sessions before it.
         AgentBackend.Earlier[] earlier;
@@ -627,7 +648,7 @@ final class Imports
         {
             import headcount.agent : profileDir;
 
-            try earlier = backend.earlier(file, profileDir(account), p.id);
+            try earlier = apart(() => backend.earlier(file, profileDir(account), p.id));
             catch (HeadcountError e) throw e;
             catch (Exception e) fail(e.msg);
         }
@@ -646,7 +667,17 @@ final class Imports
             marked[session] = as;
         }
 
+        // What was waited for may have taken long enough for any of this to have changed.
+        void unchanged()
+        {
+            const now = chosen(by, p.account);
+            if (now.id != account.id || nativeProfile(now) != p.profile) fail(IMPORT_PROFILE_CHANGED);
+            auto still = eligible(now, rows, p.id);
+            if (!still.length || still[0].cwd != p.cwd || still[0].launch != p.launch) fail(SOURCE_CHANGED);
+        }
+
         auto taken = company.db.tx({
+            unchanged();
             const manager = company.org.staff(by), pos = company.org.position(p.position);
             // Pool workers report to whoever brought them in; someone in a standing role reports to the roles above it.
             const pool = pos.kind == PositionKind.worker;
@@ -890,6 +921,14 @@ unittest
         const had = company.db.get("SELECT COUNT(*) AS n FROM sessions")["n"].get!long;
         assert(collectExceptionMsg(imports.take(manu, fork)) == "Codex fork source rollout is unavailable." && company.db.get("SELECT COUNT(*) AS n FROM sessions")["n"].get!long == had);
     }
+    // What waits for a client is handed to another thread, and what went wrong there is told here.
+    {
+        static size_t handed;
+        aside = (job) { handed++; job(); };
+        scope (exit) aside = null;
+        imports.lister = delegate External[](const Account a, string[string] env, string only) { throw new Exception("secret"); };
+        assert(collectExceptionMsg(imports.list(manu, "codex-main")) == LIST_FAILED && handed == 1);
+    }
     // A client that keeps no transcript is asked for the history.
     {
         AccountSpec spec = {name: "gemini-main", provider: "gemini", kind: AccountKind.machine};
@@ -908,6 +947,57 @@ unittest
             assert(g.launch_cwd.get("") == (i ? "" : rows[0].cwd));
         }
         assert(!imports.list(manu, "gemini-main").length);
+        // The client is waited for on another thread, which is given all it needs, while others use the database here. What
+        // has changed by then stops the import, and nothing of it is left.
+        {
+            import core.sync.semaphore : Semaphore;
+            import std.file : rename;
+
+            static void delegate() meanwhile;
+            static size_t waits;
+            aside = (job) {
+                auto done = new Semaphore;
+                background({ scope (exit) done.notify(); job(); });
+                if (++waits == 2) meanwhile();
+                assert(done.wait(20.seconds));
+            };
+            scope (exit) aside = null;
+            const here = Thread.getThis.id;
+            auto told = imports.teller;
+            scope (exit) imports.teller = told;
+            auto changed = new Semaphore;
+            imports.lister = (const Account a, string[string] env, string only) => [External("g-4", "Fourth", work, null, null, 2, null)];
+            imports.teller = (const Account a, string[string] env, string id) {
+                assert(Thread.getThis.id != here && env.length && changed.wait(20.seconds));
+                return told(a, env, id);
+            };
+            const row = imports.list(manu, "gemini-main")[0];
+            string taking(string handle, void delegate() change)
+            {
+                waits = 0;
+                meanwhile = { change(); changed.notify(); };
+                return collectExceptionMsg(imports.take(manu, wants(row, handle)));
+            }
+
+            long all() => company.db.get("SELECT (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM staff) AS n")["n"].get!long;
+            const had = all;
+            assert(taking("ivy", { company.db.run("UPDATE staff SET status='retired' WHERE id=?", manu); }) == "Only a human manager can import external sessions.");
+            company.db.run("UPDATE staff SET status='active' WHERE id=?", manu);
+            assert(taking("ivy", { company.db.run("UPDATE accounts SET disabled_at=? WHERE name='gemini-main'", now()); }) == "Choose a runnable account with a session profile.");
+            company.db.run("UPDATE accounts SET disabled_at=NULL WHERE name='gemini-main'");
+            assert(taking("ivy", { rename(work, work ~ "-moved"); }) == SOURCE_CHANGED);
+            rename(work ~ "-moved", work);
+            assert(taking("cy", {}) == "Handle @cy is taken" && all == had);
+            // Other changes to the accounts meanwhile do no harm.
+            assert(taking("ivy", {
+                foreach (i; 0 .. 20)
+                {
+                    AccountSpec more = {name: "more-" ~ i.to!string, provider: "claude", kind: AccountKind.profile, value: buildPath(root, "profiles", "more")};
+                    company.accounts.define(more);
+                    assert(company.accounts.all.length > i);
+                }
+            }) is null && all == had + 2);
+        }
         // What the client said when it could not is not shown.
         imports.lister = (const Account a, string[string] env, string only) => [External("g-3", "Third", work, null, null, 2, null)];
         imports.teller = delegate AgentBackend.Told(const Account a, string[string] env, string id) { throw new Exception("secret"); };

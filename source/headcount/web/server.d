@@ -22,6 +22,7 @@ import headcount.company : Company;
 import headcount.company.founding : establish, Founding, unfounded;
 import headcount.company.types : HeadcountError, Staff, StaffId, StaffKind, StaffStatus;
 import records = headcount.records;
+import takingIn = headcount.company.imports;
 import headcount.records : Records;
 import headcount.web.files : staticPath, WebFile, WebFiles;
 import headcount.web.signin;
@@ -1312,6 +1313,24 @@ private void readElsewhere(Records records, long session, size_t entries)
     away = away + (MonoTime.currTime - began).total!"usecs";
 }
 
+// A job run on another thread while the request that asked for it waits without holding the server's.
+private void waitAside(void delegate() job)
+{
+    import core.time : MonoTime;
+    import vibe.core.sync : createSharedManualEvent;
+    import headcount.background : background;
+
+    const began = MonoTime.currTime;
+    auto done = createSharedManualEvent();
+    const before = done.emitCount;
+    background({
+        scope (exit) done.emit();
+        job();
+    });
+    done.waitUninterruptible(before);
+    away = away + (MonoTime.currTime - began).total!"usecs";
+}
+
 // How long the request being answered has waited without holding the server's thread, in microseconds.
 private TaskLocal!long away;
 
@@ -1337,6 +1356,7 @@ auto listen(Web web, string address = "127.0.0.1")
     import vibe.stream.operations : readAll;
 
     records.elsewhere = &readElsewhere;
+    takingIn.aside = &waitAside;
     web.store.hasher = (string password, const ubyte[] salt) => async(&hashOnWorker, password, salt.idup).getResult().dup;
     auto settings = new HTTPServerSettings;
     settings.port = web.port;
