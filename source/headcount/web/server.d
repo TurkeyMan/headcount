@@ -1017,7 +1017,7 @@ final class Web
             import headcount.about : VERSION;
 
             return json(200, Json(["version": Json(VERSION), "running": Json(running), "paused": held(), "restart_requested": Json(restarting), "heap": memory]));
-        case "/api/serve/update", "/api/serve/update/check", "/api/serve/update/install", "/api/serve/update/upload", "/api/serve/update/back":
+        case "/api/serve/update", "/api/serve/update/check", "/api/serve/update/install", "/api/serve/update/upload", "/api/serve/update/back", "/api/serve/update/automatic":
             return updateRoute(req, method, path["/api/serve/update".length .. $]);
         case "/api/serve/settings":
             Json[] rows;
@@ -1077,6 +1077,9 @@ final class Web
             case "/upload":
                 auto archive = req.read(LONGEST_REQUEST);
                 updates.take(archive, req.header("x-headcount-sha256"));
+                break;
+            case "/automatic":
+                updates.automatic(field!string(strict(body(req, 16_384), "mode"), "mode"));
                 break;
             default:
                 updates.goBack();
@@ -1396,6 +1399,8 @@ unittest
         assert(web.serve(testRequest("POST", "/api/serve/update/upload", bobCookie, "{}")).status == 403);
         assert(control("update")["service"] == true && control("update")["staged"].type == Json.Type.null_);
         assert(control("update/back")["error"] == "There is no earlier version to go back to.");
+        assert(control("update")["automatic"] == "tell" && control("update/automatic", `{"mode":"install"}`)["automatic"] == "install"
+            && control("update/automatic", `{"mode":"now"}`)["error"] == "Choose install, tell or off.");
         assert(control("update/install", `{"version":"../up"}`)["error"] == `There is no version "../up".` && control("update/elsewhere")["error"] == "Not found");
         // An archive comes as it is, and what became of it is said once it was looked at.
         auto handed = testRequest("POST", "/api/serve/update/upload", cookie, "not an archive");
@@ -1575,7 +1580,7 @@ unittest
     const paths = ["/", "/login", "/account", "/index.html", "/serve-users.html", "/assets/app.js", "/c/main", "/c/main/", "/c/main/assets/app.js", "/companies", "/favicon.ico", "/.env", "/wp-login.php",
         "/api", "/api/", "/api/state", "/api/companies", "/api/company-registry", "/api/company/main/state", "/api/company/main/", "/api/company/none/state", "/api/company/main/tool/staff_hire", "/api/events",
         "/api/company/main/events", "/api/attachment/A-1", "/api/serve", "/api/serve/admin", "/api/serve/admin/users", "/api/serve/admin/users/1/tokens", "/api/serve/status", "/api/serve/settings", "/api/serve/pause",
-        "/api/serve/restart", "/api/serve/update", "/api/serve/update/install", "/api/serve/update/upload", "/api/serve/update/back", "/api/auth/me", "/api/auth/sessions", "/api/auth/sessions/revoke",
+        "/api/serve/restart", "/api/serve/update", "/api/serve/update/install", "/api/serve/update/upload", "/api/serve/update/back", "/api/serve/update/automatic", "/api/auth/me", "/api/auth/sessions", "/api/auth/sessions/revoke",
         "/api/auth/tokens", "/api/auth/tokens/revoke", "/api/auth/logout", "/api/auth/setup", "/api/auth/status/", "/api/auth/login/", "/api/AUTH/login", "/api//state", "/api/../api/state", "/api/%2e%2e/state",
         "/api/state?token=" ~ good, "/api/state#x", "/api/state;x", "//api/state", "http://127.0.0.1:4780/api/state", "*", ""];
     foreach (openly; [true, false])
