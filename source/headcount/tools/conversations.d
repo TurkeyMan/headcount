@@ -30,10 +30,11 @@ struct ImageArg
 package ImageFile[] read(ref Caller c, const ImageArg[] images)
 {
     import std.base64 : Base64, Base64Exception;
-    import std.file : exists, getSize, isFile, readFile = read;
+    import std.file : exists, isFile;
     import std.format : format;
     import std.path : baseName;
     import std.regex : ctRegex, matchFirst, replaceAll, replaceFirst;
+    import headcount.beneath : openReal;
 
     if (images.length > IMAGES_PER_MESSAGE) fail("At most " ~ IMAGES_PER_MESSAGE.to!string ~ " images per message (got " ~ images.length.to!string ~ ").");
     ImageFile[] files;
@@ -49,8 +50,10 @@ package ImageFile[] read(ref Caller c, const ImageArg[] images)
             if (!file.length) fail(label ~ ": you can only attach files from your home or a work directory your tickets grant.");
             if (!file.exists) fail(label ~ ": no such file.");
             if (!file.isFile) fail(label ~ ": not a file.");
-            if (file.getSize > IMAGE_MAX_BYTES) fail(format("%s is %.1f MB; the limit is 5 MB per image.", label, file.getSize / 1_048_576.0));
-            files ~= ImageFile(x.name.isNull ? file.baseName : x.name.get, cast(immutable(ubyte)[]) readFile(file));
+            auto opened = openReal(file);
+            const size = opened.size;
+            if (size > IMAGE_MAX_BYTES) fail(format("%s is %.1f MB; the limit is 5 MB per image.", label, size / 1_048_576.0));
+            files ~= ImageFile(x.name.isNull ? file.baseName : x.name.get, size ? opened.rawRead(new ubyte[cast(size_t) size]).idup : null);
             continue;
         }
         const encoded = data.replaceFirst(ctRegex!`^data:[^,]*,`, "").replaceAll(ctRegex!`\s+`, "");
