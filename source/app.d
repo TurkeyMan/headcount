@@ -39,6 +39,8 @@ enum USAGE = "usage: headcount <command>
   stop [--config <file>] [--within 60]
                             ask the server running here to stop, ending its turns so that the next one resumes them,
                             and wait for it to go
+  settle [--config <file>]  make the companies of a server's home that was copied from another machine live in it: run it
+                            once after the copy, before the server is first started
   mcp [--as <handle>]       serve the tools on standard input and output: as the session named by HARNESS_SESSION and
                             HARNESS_TOKEN, else as that person
   version                   say which version this is, and which libraries it runs with";
@@ -640,6 +642,28 @@ private int run(string[] args)
         const sum = flag(args, "sha256"), back = toggle(args, "back");
         if (args.length != (back ? 0 : 1)) throw new HeadcountError(USAGE);
         writeln("Version ", updateHere(back ? null : args[0], sum), " is in place. Restart the service to run it.");
+        return 0;
+    case "settle":
+        import std.process : environment;
+        import headcount.company.context : resolvePath;
+        import headcount.company.moving : settleAll;
+        import headcount.config : ConfigError, loadConfig;
+
+        string settingsFile;
+        try loadConfig(flag(args, "config"), settingsFile);
+        catch (ConfigError e) throw new HeadcountError(e.msg);
+        const serveHome = environment.get("HARNESS_SERVE_HOME", null);
+        if (args.length || !serveHome.length) throw new HeadcountError(args.length ? USAGE : "Set serve_home to the folder that was copied here.");
+        foreach (m; settleAll(resolvePath(serveHome)))
+        {
+            if (!m.from.length)
+            {
+                writeln(m.id, " lives here already.");
+                continue;
+            }
+            writeln(m.id, " now lives in ", m.to, ", and no longer in ", m.from, ". Sessions: ", m.sessions, ". Worktrees: ", m.worktrees, ".");
+            foreach (folder; m.dropped) writeln("  no longer granted, as it is not here: ", folder);
+        }
         return 0;
     case "stop":
         import std.conv : to;

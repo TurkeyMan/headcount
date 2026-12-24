@@ -202,3 +202,24 @@ other data.
 The program in `/opt/headcount` itself only keeps the server running. Updates go into `versions` below it and leave it as
 it is, so that a failed one cannot keep the service from starting. To renew it as well, stop the service, unpack a newer
 archive over the folder as in step 1, and start the service.
+
+## Move companies here from another machine
+
+Companies that a server on another machine has, on Windows for instance, can be moved here whole:
+
+1. Stop the server there, and leave it stopped: the two must never run the same companies.
+2. Copy its serve home, with everything in it, to where `serve_home` points here, and give it to the server's user:
+   `sudo chown -R headcount: /home/headcount/companies`.
+3. With the service here still stopped, have the companies live in their new place, and then start it:
+
+```sh
+sudo -u headcount /opt/headcount/headcount settle
+sudo systemctl start headcount
+```
+
+It says what it did, and which granted folders were taken off their lists because they are not on this machine. Grant
+others where they are needed. It needs `git` for the agents' worktrees, and names those that git cannot work with: repair
+or remove them and run it again. It can also be run again when it was cut short.
+
+The agents' sign-ins do not come along: sign in to them as in step 1. The machine that was left keeps
+all it had, so going back is stopping this server and starting that one, without what was done here since.
