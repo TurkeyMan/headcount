@@ -18,3 +18,8 @@ sourceFiles "third_party/sqlite/build/sqlite3.lib" platform="windows"
 // Link the system library, or on Windows the one third_party/zstd/build.cmd builds.
 libs "zstd" platform="posix"
 sourceFiles "third_party/zstd/build/zstd.lib" platform="windows"
+// What people run. An index out of range must stay an error there: the default would let it write over memory.
+buildType "release" {
+    buildOptions "releaseMode" "optimize" "inline"
+    dflags "-boundscheck=on"
+}
