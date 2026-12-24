@@ -106,6 +106,33 @@ final class Antigravity : AgentBackend
         }
     }
 
+    override bool listsExternals() const
+    {
+        return true;
+    }
+
+    /// Both records of a sign-in are asked the same client: a session belongs to the one whose quota its model draws on, and to either when the client does not say.
+    override External[] externals(const Account a, string[string] env, string cwd, string only = null) const
+    {
+        import headcount.agent.antigravitysessions : antigravityExternals;
+
+        return antigravityExternals(env, cwd, only).filter!(x => !x.model.length || modelBucket(x.model) == bucketOf(a)).array;
+    }
+
+    override bool tellsSessions() const
+    {
+        return true;
+    }
+
+    override Told told(const Account a, string[string] env, string id) const
+    {
+        import headcount.agent.antigravitysessions : antigravityHistory;
+
+        auto session = antigravityHistory(env, id);
+        if (modelBucket(session.model) != bucketOf(a)) session.model = null;
+        return session;
+    }
+
     /// Google's model families. An account's own catalogue decides what it offers, which can include other vendors' models.
     override bool claims(string model) const
     {

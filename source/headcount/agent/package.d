@@ -261,6 +261,29 @@ abstract class AgentBackend
         return Written.init;
     }
 
+    /// What a client tells of one of its sessions.
+    static struct Told
+    {
+        string[] entries; /// its history, as entries of a session's record
+        string model; /// what it last ran on, where the client says
+    }
+
+    /**
+     * Whether a session's history must be asked of its client (`told`), which keeps no transcript that can be read.
+     * The first turn of a session taken in then has the client copy the original (`TurnSpec.forks`): only what the
+     * company holds on to is ever made in the client.
+     */
+    bool tellsSessions() const
+    {
+        return false;
+    }
+
+    /// Ask the client for the history of the session `id`, which it leaves as it is. Waits for the client: for a thread of its own.
+    Told told(const Account a, string[string] env, string id) const
+    {
+        throw new Exception(label ~ " sessions cannot be read.");
+    }
+
     /// What became of a session that was to be put away in its client's archive.
     enum Archived
     {

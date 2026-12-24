@@ -451,6 +451,8 @@ final class Turns
                     auto earlier = company.records.history(id.value, from, true, true);
                     if (!earlier.length) throw new Exception("The record no longer holds the history for this " ~ backend.label ~ " switch.");
                     spec.history = inPrompt(earlier, id, "carried over from the previous runtime session");
+                    // The client that holds a session taken in can make a copy of it, while it is signed in as it was then.
+                    if (from == s.import_source.get("") && !account.isNull && nativeProfile(account.get) == s.import_profile.get("")) spec.forks = from;
                     l.seeded = earlier.length;
                 }
                 else

@@ -200,7 +200,7 @@ struct Recorder
         }
 
         const server = str(at(raw, "ServerName"));
-        const name = viaServer ? (server == bridge ? "harness" : server.length ? server : "mcp") ~ "." ~ str(at(raw, "ToolName")) : first("name", "kind", "title");
+        const name = viaServer ? (bridge.length && server == bridge ? "harness" : server.length ? server : "mcp") ~ "." ~ str(at(raw, "ToolName")) : first("name", "kind", "title");
         const input = viaServer ? (at(raw, "Arguments").type == Json.Type.undefined ? "{}" : at(raw, "Arguments").toString)
             : raw.type != Json.Type.undefined ? raw.toString : str(at(c, "title"));
         return Turnlet.call(id, name, input);
@@ -563,6 +563,29 @@ final class AntigravityRun : LiveTurn
             else carry(items, why ~ "; started a new one carrying the recorded history");
         }
 
+        // Carry on in a copy of a session taken in. Its history is in it already, and only the record is still to be given it.
+        bool copies()
+        {
+            try
+            {
+                opened = request("session/fork", opening(spec.forks));
+                const made = str(at(opened, "sessionId"));
+                if (!made.length || made == spec.forks) throw new Exception("it made no session of its own");
+                session = made;
+            }
+            catch (Stopped e) throw e;
+            catch (Exception e)
+            {
+                if (stopping || e.msg.startsWith("Antigravity exited")) throw e;
+                sink.note("Antigravity could not copy session " ~ spec.forks ~ ": " ~ e.msg);
+                return false;
+            }
+            sink.started(session, spec.model, null);
+            if (spec.history.length > 1) sink.wrote(session, spec.history[1 .. $], true);
+            sink.note("COPIED Antigravity session " ~ spec.forks ~ ", to carry on in the copy");
+            return true;
+        }
+
         static bool offered(const Json j) => j.type != Json.Type.undefined && j.type != Json.Type.null_ && !(j.type == Json.Type.bool_ && !j.get!bool);
         const resumes = offered(at(sessionCaps, "resume")), loads = offered(at(caps, "loadSession"));
         if (spec.resume.length && (resumes || loads))
@@ -584,6 +607,7 @@ final class AntigravityRun : LiveTurn
             }
         }
         else if (spec.resume.length) replace("Antigravity cannot resume sessions");
+        else if (spec.forks.length && offered(at(sessionCaps, "fork")) && copies()) {}
         else
         {
             fresh();
@@ -774,12 +798,15 @@ lines.on('line', line => {
     if (m.method === undefined) { const done = waiting.get(m.id); waiting.delete(m.id); return done(m); }
     switch (m.method) {
     case 'initialize':
-        return say({id: m.id, result: {protocolVersion: 1, agentCapabilities: process.argv[2] === 'old' ? {} : {loadSession: true, _meta: {antigravity: {systemPrompt: {append: true}}}}}});
+        return say({id: m.id, result: {protocolVersion: 1, agentCapabilities: process.argv[2] === 'old' ? {} : {loadSession: true, sessionCapabilities: {fork: {}}, _meta: {antigravity: {systemPrompt: {append: true}}}}}});
+    case 'session/fork':
+        if (p.sessionId === 'lost') return say({id: m.id, error: {code: -32002, message: 'Session not found: lost'}});
+        update(p.sessionId + '-copy', {sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'Told again.'}});
     case 'session/new': case 'session/load':
         if (m.method === 'session/load' && p.sessionId === 'lost') return say({id: m.id, error: {code: -32002, message: 'Session not found: lost'}});
         bridge = p.mcpServers[0].name;
         guided = p._meta.antigravity.systemPrompt.append;
-        return say({id: m.id, result: {sessionId: 's-1', configOptions: options()}});
+        return say({id: m.id, result: {sessionId: m.method === 'session/fork' ? p.sessionId + '-copy' : 's-1', configOptions: options()}});
     case 'session/set_config_option':
         if (p.configId === 'model') model = p.value; else level = p.value;
         return say({id: m.id, result: {configOptions: options()}});
@@ -845,6 +872,22 @@ JS");
     r = new AntigravityRun(spec, stage, command).run();
     assert(r.completed && stage.events[0 .. 3] == ["started s-1", "wrote s-1 " ~ said, "received"] && stage.notes[0] == "Antigravity no longer has session lost; starting a new one without recorded history");
     spec.resume = null;
+
+    // A session taken in is carried on in a copy, which holds its history: only the record is given that, and the prompt stands alone.
+    spec.history = ["Earlier:\nHi.\n\n", `{"role":"user","kind":"text","text":"Hi."}`];
+    spec.forks = "theirs";
+    stage = new Stage;
+    r = new AntigravityRun(spec, stage, command).run();
+    assert(r.completed && stage.events[0 .. 4] == ["started theirs-copy", `seeded theirs-copy {"role":"user","kind":"text","text":"Hi."}`, "wrote theirs-copy " ~ said, "received"], stage.events.join("\n"));
+    assert(stage.events[$ - 2].endsWith(`[Hello.]"}`) && stage.notes[0] == "COPIED Antigravity session theirs, to carry on in the copy");
+    // Where it cannot be copied, a new session is given the history.
+    spec.forks = "lost";
+    stage = new Stage;
+    r = new AntigravityRun(spec, stage, command).run();
+    assert(r.completed && stage.events[0 .. 3] == ["received", "started s-1", `seeded s-1 {"role":"user","kind":"text","text":"Hi."}`] && stage.events[$ - 2].endsWith(`[Earlier:\nHi.\n\nHello.]"}`));
+    assert(stage.notes[0] == "Antigravity could not copy session lost: Session not found: lost");
+    spec.forks = null;
+    spec.history = null;
 
     // A model the session does not offer ends the turn before anything is asked of it.
     spec.model = "gemini-5";

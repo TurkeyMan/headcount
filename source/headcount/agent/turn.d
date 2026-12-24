@@ -40,6 +40,7 @@ struct TurnSpec
      * are the history's entries, to be written to the new session's part of the record.
      */
     string[] history;
+    string forks; /// a session of the client's own to copy and carry on in, for one taken in from outside; without it, or when that fails, `history` is given
     string[] tools; /// the names of the tools the session's tool server serves it, for a client that asks leave for each call
 }
 
