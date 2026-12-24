@@ -317,6 +317,7 @@ abstract class AgentBackend
         string nid;
         string at; /// when it began, where that is known
         string[] entries;
+        string[] files; /// what they were read from
     }
 
     /**
@@ -351,13 +352,18 @@ abstract class AgentBackend
      */
     protected static void addedTo(string file, ref Mark[string] read, scope void delegate(const Part) take, string sub = null)
     {
-        import std.file : getSize;
         import std.stdio : File;
         import std.string : strip;
+        import headcount.agent.sandbox : openKept;
+        import headcount.realfile : NotBeneath;
         import headcount.linebuffer : eachStretch;
         import headcount.rawjson : jsonLines;
 
-        const size = getSize(file);
+        File open;
+        // Where the agent keeps its client's files itself, a link may stand in for one: what it leads to is not the client's.
+        try open = openKept(file);
+        catch (NotBeneath) return;
+        const size = open.size;
         auto from = read.get(file, Mark.init);
         if (size == from.bytes) return;
         if (size < from.bytes) from = Mark.init;
@@ -365,11 +371,10 @@ abstract class AgentBackend
         {
             // What was read ended with a line: where none ends now, the file was written anew.
             char[1] end;
-            auto f = File(file, "rb");
-            f.seek(from.bytes - 1);
-            if (f.rawRead(end[]).length != 1 || end[0] != '\n') from = Mark.init;
+            open.seek(from.bytes - 1);
+            if (open.rawRead(end[]).length != 1 || end[0] != '\n') from = Mark.init;
         }
-        eachStretch(file, from.bytes, size, (string lines) {
+        eachStretch(open, from.bytes, size, (string lines) {
             auto part = Part(sub, null, from.entries);
             auto bytes = from.bytes;
             bool cut;
@@ -475,6 +480,16 @@ abstract class AgentBackend
     Transcripts transcripts(string session, string home, string profile) const
     {
         return Transcripts(null, null, "unknown runtime " ~ id ~ "; native transcript left alone");
+    }
+
+    /**
+     * Copy what the client needs to resume a session from one profile to another, where that lacks it or has it only in
+     * part. Answers whether anything was copied. For a backend whose session is not put back from its record. Throws as
+     * `earlier` does, and `NotBeneath` when a link stands in the way; asked again, it goes on from there.
+     */
+    bool carry(string session, string from, string to) const
+    {
+        return false;
     }
 
     // ── models ──

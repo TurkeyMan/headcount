@@ -285,7 +285,8 @@ private int run(string[] args)
         import std.conv : to;
         import std.process : environment;
         import vibe.core.core : exitEventLoop, runEventLoop, setTaskStackSize;
-        import headcount.web.api : companyRoutes, hostSharedFolders;
+        import headcount.agent.sandbox : agentsConfined;
+        import headcount.web.api : agentReadable, companyRoutes, hostSharedFolders;
         import headcount.web.files : WebFiles;
         import headcount.company.peerchats : PeerLink;
         import headcount.pairs : Pairs, PairUser, Party;
@@ -510,12 +511,32 @@ private int run(string[] args)
         import std.path : buildPath, dirName;
 
         // Forge tokens are kept beside the sign-in database, never in a company's own.
-        auto tokens = new TokenStore(environment.get("HARNESS_FORGE_TOKEN_STORE", buildPath(dirName(authPath(serveHome, authDb)), "github-credentials")));
+        const authFile = authPath(serveHome, authDb), tokenStore = environment.get("HARNESS_FORGE_TOKEN_STORE", buildPath(dirName(authFile), "github-credentials"));
+        auto tokens = new TokenStore(tokenStore);
         // What the server gives each company it answers for.
         void furnish(Company one)
         {
             // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
             if (one is company) one.workdirs.shared_ = hostSharedFolders();
+            if (agentsConfined())
+            {
+                import headcount.agent.sandbox : installFolder;
+
+                auto dirs = one.workdirs;
+                dirs.confined = true;
+                // Nor is any agent to be given the server's own folder, where its sign-ins are.
+                dirs.peerHomes ~= serveHome;
+                if (auto installed = installFolder()) dirs.peerHomes ~= installed;
+                // Its settings, sign-ins, keys and credentials may be kept elsewhere, even where agents see the rest.
+                if (settingsFile.length) dirs.hide(settingsFile);
+                dirs.hide(tokenStore);
+                foreach (file; [authFile, buildPath(dirName(authFile), "pairs.db")])
+                    foreach (part; ["", "-wal", "-shm", "-journal"]) dirs.hide(file ~ part);
+                auto readable = agentReadable();
+                foreach (path; readable)
+                    if (dirs.refused(path)) throw new HeadcountError("agent_readable cannot name " ~ path ~ ": the server's or a company's own data is in it.");
+                dirs.readable = readable;
+            }
             // A listing of a client's sessions that fails says where it stopped.
             one.imports.log = (string line) {
                 try stderr.writeln(line);
@@ -529,6 +550,12 @@ private int run(string[] args)
         }
 
         foreach (c; companies) furnish(c.company);
+        if (agentsConfined())
+        {
+            import headcount.agent.sandbox : sandboxTrouble;
+
+            if (auto why = sandboxTrouble()) stderr.writeln("[host] no agent can run: " ~ why);
+        }
         if (attached)
         {
             import headcount.about : VERSION;

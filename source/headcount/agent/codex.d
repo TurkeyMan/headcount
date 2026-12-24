@@ -6,6 +6,7 @@ import std.datetime.systime : SysTime;
 import std.regex : ctRegex, matchFirst;
 import std.typecons : Nullable;
 
+import headcount.agent.sandbox : Sandbox, SHARED_FOLDER;
 import headcount.rawjson : Kind, Raw;
 import headcount.agent : Access, Account, AccountKind, AgentBackend, agentBackends, External, LiveTurn, RecordLine, Sending, Turnlet, TurnSink, TurnSpec, Enforcement, NetworkAccess, Shell, Turn, UsageReading, UsageWindow, Warmth, WarmthState, WeeklyLimits;
 
@@ -272,7 +273,8 @@ final class Codex : AgentBackend
         import headcount.agent.readings : CodexAsking;
 
         const profile = a.kind == AccountKind.profile ? profileDir(a) : null;
-        auto asking = CodexAsking(env, cwd, profile, null, 15.seconds);
+        auto command = ownCommand(profile, env);
+        auto asking = CodexAsking(env, cwd, profile, command, 15.seconds);
         scope (exit) asking.close();
         if (!ready()) return Archived.unconfirmed;
         try asking.ask("thread/archive", Json(["threadId": Json(session)]));
@@ -291,8 +293,15 @@ final class Codex : AgentBackend
         import headcount.agent.codexforks : codexAncestors;
 
         Earlier[] all;
-        foreach (e; codexAncestors(profile.length ? profile : defaultProfileDir(), file, nid)) all ~= Earlier(e.nid, e.at, e.entries);
+        foreach (e; codexAncestors(profile.length ? profile : defaultProfileDir(), file, nid)) all ~= Earlier(e.nid, e.at, e.entries, e.files);
         return all;
+    }
+
+    override bool carry(string session, string from, string to) const
+    {
+        import headcount.agent.codexforks : codexCarry;
+
+        return codexCarry(from, to, session);
     }
 
     // Its entries carry no id of the host's: the text is the first matching thing the user said after the thread's end when it was sent.
@@ -388,21 +397,60 @@ final class Codex : AgentBackend
         import headcount.agent : profileDir;
         import headcount.agent.externals : codexExternals;
 
-        return codexExternals(env, cwd, a.kind == AccountKind.profile ? profileDir(a) : null, only);
+        const profile = a.kind == AccountKind.profile ? profileDir(a) : null;
+        auto command = ownCommand(profile, env);
+        return codexExternals(env, cwd, profile, only, command);
     }
 
     override UsageReading reading(const Account a, string[string] env, string cwd) const
     {
         import headcount.agent : profileDir;
-        import headcount.agent.readings : readCodex;
+        import headcount.agent.readings : noReading, readCodex;
 
-        return readCodex(env, cwd, a.kind == AccountKind.profile ? profileDir(a) : null);
+        const profile = a.kind == AccountKind.profile ? profileDir(a) : null;
+        string[] command;
+        try command = ownCommand(profile, env);
+        catch (Exception e) return noReading(e.msg);
+        return readCodex(env, cwd, profile, command);
+    }
+
+    /**
+     * The command that runs Codex for the server itself, and `env` made ready for it; null for the client as it is. Where
+     * agents are confined they can write beside the sign-in they share. This client sees its profile and no other files
+     * of this user's, so that a link one of them put there leads it nowhere. Throws when that cannot be had: what agents
+     * shared may still be there from when it could.
+     */
+    private string[] ownCommand(string profile, ref string[string] env) const
+    {
+        version (linux)
+        {
+            import std.file : exists;
+            import std.process : environment;
+            import headcount.agent.codexturn : codexClient;
+            import headcount.agent.sandbox : agentsConfined, sandboxTrouble;
+            import headcount.company.types : fail;
+
+            const root = profile.length ? profile : defaultProfileDir();
+            if (!agentsConfined()) return null;
+            if (auto why = sandboxTrouble()) fail(why);
+            if (!root.exists) return null;
+            env = env.length ? env.dup : environment.toAA;
+            auto client = codexClient();
+            foreach (name, value; client.env) env[name] = value;
+            return commandApart(client.exe, root, env);
+        }
+        else return null;
     }
 
     override LiveTurn turn(TurnSpec spec, TurnSink sink) const
     {
         import headcount.agent.codexturn : CodexRun;
 
+        if (spec.sight.confined)
+        {
+            const root = spec.profile.length ? spec.profile : defaultProfileDir;
+            spec.sight.needs = (ref box) { seesProfile(box, root); };
+        }
         return new CodexRun(spec, sink);
     }
 
@@ -563,6 +611,203 @@ ApiEstimate apiEstimate(const TurnGroup[] groups)
     }
     if (priced) e.usd = amount;
     return e;
+}
+
+/**
+ * The file a profile's sign-in is kept in, in a folder that agents can share: it holds what Codex needs to renew the
+ * sign-in, and nothing else. Codex replaces the file when it does, which it cannot where it is shown the file alone.
+ * The first time, the file is moved there, and a link to it left in its place, which Codex follows. Null when nobody is signed in.
+ */
+private string sharedSignIn(string root)
+{
+    version (Posix)
+    {
+        import std.exception : errnoEnforce;
+        import std.file : exists, isFile, isSymlink, mkdirRecurse, readLink, remove, rename, symlink;
+        import std.path : baseName, buildPath, dirName;
+        import std.string : toStringz;
+        import core.sys.posix.unistd : link;
+        import headcount.agent.profile : canonical;
+
+        static void gone(string path)
+        {
+            try remove(path);
+            catch (Exception) {} // nothing is there
+        }
+
+        synchronized
+        {
+            string at = buildPath(root, "auth.json");
+            foreach (_; 0 .. 16)
+            {
+                bool leads;
+                try leads = at.isSymlink;
+                catch (Exception) return null; // nothing is there
+                const shared_ = buildPath(at.dirName, SHARED_FOLDER, at.baseName);
+                if (!leads)
+                {
+                    if (!at.isFile) return null;
+                    const fresh = shared_ ~ ".new", leading = at ~ ".new";
+                    mkdirRecurse(shared_.dirName);
+                    gone(fresh);
+                    gone(leading);
+                    // Never without a sign-in in between.
+                    errnoEnforce(!link(at.toStringz, fresh.toStringz), "Could not share the Codex sign-in " ~ at);
+                    rename(fresh, shared_);
+                    symlink(buildPath(SHARED_FOLDER, at.baseName), leading);
+                    rename(leading, at);
+                    return shared_;
+                }
+                const to = readLink(at);
+                if (to == buildPath(SHARED_FOLDER, at.baseName))
+                {
+                    // Agents write in the shared folder. A link there is none of Codex's, and goes: who signs in anew would write where it leads.
+                    try
+                        if (shared_.isSymlink) remove(shared_);
+                    catch (Exception) return null; // nothing is there
+                    return shared_.exists && shared_.isFile ? shared_ : null;
+                }
+                const next = buildPath(at.dirName, to);
+                at = buildPath(canonical(next.dirName), next.baseName);
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * What a confined client sees of the profile it signs in from: the sign-in and the settings. The rest is in a profile
+ * of its session's own, where the host finds its transcripts: the client keeps databases there of all it has run.
+ */
+private void seesProfile(ref Sandbox box, string root)
+{
+    import std.file : exists, write;
+    import std.path : baseName, buildPath, dirName;
+
+    const own = box.owns(root, "codex");
+    if (const signIn = sharedSignIn(root))
+    {
+        box.opensAs(signIn.dirName, buildPath(root, SHARED_FOLDER));
+        leads(own, "auth.json", buildPath(SHARED_FOLDER, signIn.baseName));
+        // Codex holds this one while it renews.
+        const lock = buildPath(root, "auth.lock");
+        if (!lock.exists) write(lock, "");
+        box.opens(lock);
+    }
+    box.shows(buildPath(root, "config.toml"));
+}
+
+// Codex on a profile, the whole of it, with nothing of the user's around it: `Codex.ownCommand`.
+version (linux) private string[] commandApart(string client, string root, const string[string] env)
+{
+    import std.path : dirName;
+    import headcount.agent.sandbox : apart;
+
+    // The sign-in may be one that the profile borrows from another.
+    const signIn = sharedSignIn(root);
+    return apart([client], signIn.length ? [root, signIn.dirName.dirName] : [root], null, root, env);
+}
+
+// Have a name in a session's own folder lead to another.
+private void leads(string folder, string name, string target)
+{
+    version (Posix)
+    {
+        import std.file : exists, FileException, isDir, isSymlink, readLink, remove, rmdirRecurse, symlink;
+        import std.path : buildPath;
+
+        const path = buildPath(folder, name);
+        try
+        {
+            if (path.isSymlink && readLink(path) == target) return;
+            if (!path.isSymlink && path.isDir) rmdirRecurse(path);
+            else remove(path);
+        }
+        catch (FileException) {} // nothing is there
+        symlink(target, path);
+    }
+}
+
+version (linux) unittest
+{
+    import std.algorithm : any;
+    import std.file : dirEntries, exists, isSymlink, mkdirRecurse, readText, remove, rmdirRecurse, SpanMode, symlink, write;
+    import std.path : baseName, buildPath;
+    import std.string : strip;
+
+    import headcount.agent.sandbox : confined, ownProfile, sandboxTrouble, Sight;
+    import headcount.process : run, Start;
+
+    if (sandboxTrouble().length) return;
+    const top = "/var/tmp/headcount-codex-profiles";
+    if (top.exists) rmdirRecurse(top);
+    scope (exit) rmdirRecurse(top);
+    const user = buildPath(top, "user"), root = buildPath(user, ".codex"), ada = buildPath(top, "S-1-ada"), bob = buildPath(top, "S-1_ada");
+    mkdirRecurse(buildPath(root, "sessions"));
+    write(buildPath(root, "config.toml"), "the user's");
+    write(buildPath(root, "sessions", "rollout-1-x.jsonl"), "another's");
+    string[string] env = ["HOME": user, "PATH": "/usr/bin:/bin"];
+    string does(string home, string script)
+    {
+        mkdirRecurse(home);
+        auto sight = Sight(true, [home]);
+        sight.needs = (ref box) { seesProfile(box, root); };
+        const got = run(confined(sight, home, home, env, ["sh", "-c", "cd ~/.codex && " ~ script]), Start(env: env, wholeEnv: true));
+        assert(!got.status, script ~ " said: " ~ got.output);
+        return got.output.strip;
+    }
+
+    // Nobody is signed in yet.
+    assert(!does(ada, "cat auth.json 2>/dev/null || true").length && !sharedSignIn(root).length);
+    write(buildPath(root, "auth.json"), "first");
+    // Two sessions whose homes differ in a sign only: neither finds the other's transcript, nor the user's. Both have the settings.
+    does(ada, "mkdir -p sessions/2027 && echo ada > sessions/2027/rollout-2-y.jsonl && test $(cat auth.json) = first");
+    assert(!does(bob, "ls -A sessions 2>/dev/null || true").length && does(bob, "cat config.toml; touch config.toml 2>/dev/null || echo refused") == "the user'srefused");
+    assert(readText(buildPath(ownProfile(ada, "codex"), "sessions", "2027", "rollout-2-y.jsonl")) == "ada\n");
+    // Codex renews as it does: it follows the link, and puts a new file in the old one's place. Everyone has it, whoever is not confined too.
+    enum RENEW = "f=$(readlink -f auth.json) && echo second > ${f%/*}/.auth-1 && mv ${f%/*}/.auth-1 $f";
+    does(ada, RENEW);
+    assert(does(bob, "cat auth.json") == "second" && readText(buildPath(root, "auth.json")) == "second\n" && buildPath(root, "auth.json").isSymlink);
+    // While one renews the others wait.
+    assert(does(bob, "flock -n auth.lock echo free") == "free");
+    // Somebody signs in anew, in a file of its own again.
+    remove(buildPath(root, "auth.json"));
+    write(buildPath(root, "auth.json"), "third");
+    assert(does(bob, "cat auth.json") == "third" && does(ada, "cat auth.json") == "third");
+    // What an agent puts in the shared folder leads the server nowhere else, and no other file there.
+    mkdirRecurse(buildPath(top, "private"));
+    write(buildPath(top, "private", "key"), "untouched");
+    does(ada, "rm headcount/auth.json && ln -s " ~ top ~ "/private/key headcount/auth.json");
+    string owns(string script)
+    {
+        const got = run(commandApart("/bin/sh", root, env) ~ ["-c", script], Start(env: env, wholeEnv: true));
+        assert(!got.status, script ~ " said: " ~ got.output);
+        return got.output.strip;
+    }
+
+    // Nor the server's own client, which has the profile and could not follow such a link even if it were put there only then.
+    assert(owns("ls -d sessions auth.json; cat auth.json 2>/dev/null; ln -s " ~ top ~ "/private/key headcount/auth.json; cat auth.json 2>/dev/null; ls " ~ top) == "auth.json\nsessions\nuser");
+    assert(buildPath(root, "headcount", "auth.json").isSymlink);
+    assert(!sharedSignIn(root).length && !buildPath(root, "headcount").dirEntries(SpanMode.shallow).any!(e => e.name.baseName == "auth.json") && !does(bob, "cat auth.json 2>/dev/null || true").length && readText(buildPath(top, "private", "key")) == "untouched" && !buildPath(top, "private", "headcount").exists);
+    // A profile may itself borrow another's sign-in by a link.
+    remove(buildPath(root, "auth.json"));
+    write(buildPath(top, "private", "lent.json"), "fourth");
+    symlink("../../private/lent.json", buildPath(root, "auth.json"));
+    assert(does(bob, "cat auth.json") == "fourth" && readText(buildPath(top, "private", "lent.json")) == "fourth" && !does(bob, "ls headcount | grep key || true").length);
+    assert(owns("cat auth.json") == "fourth");
+
+    // Where agents could be confined before, and after a start of the server cannot be, no client is run on what they shared.
+    import std.exception : collectExceptionMsg;
+    import headcount.agent : agentBackend;
+    import headcount.agent.sandbox : pretendedTrouble;
+
+    pretendedTrouble = "No sandbox today.";
+    scope (exit) pretendedTrouble = null;
+    auto codex = agentBackend("codex");
+    Account shared_ = {name: "x", provider: "codex", kind: AccountKind.profile, value: root};
+    assert(codex.reading(shared_, env, top).error.get == pretendedTrouble);
+    assert(collectExceptionMsg(codex.externals(shared_, env, top)) == pretendedTrouble);
+    assert(collectExceptionMsg(codex.archive(shared_, env, top, "t", () => true)) == pretendedTrouble);
 }
 
 unittest

@@ -5,6 +5,9 @@
  * it. So every call ignores the machine's and the user's settings, runs no hook and no helper, follows no
  * redirect, asks nobody for a password and may use only the protocols it is told. A credential is given for
  * one call, in that call's environment, and is taken out of whatever the call says afterwards.
+ *
+ * Where agents are confined, a call on a repository they can write is confined too, to the folders it needs:
+ * what they put there must not run or read anything that they could not themselves.
  */
 module headcount.host.git;
 
@@ -151,6 +154,8 @@ struct GitCall
     string cwd;
     string token; /// a forge credential for this call alone; empty for none
     const(string)[] protocols; /// what it may fetch or push over; none unless it has a token, then the runner's own
+    const(string)[] writes, reads; /// where given, the only folders the call can change and read
+    string into; /// a file for what it prints, which is then not in its answer
     bool push; /// whether a refusal is of a push, for what is said about it
     Duration timeout = LOCAL_TIMEOUT;
 }
@@ -223,6 +228,15 @@ final class Git
         return env;
     }
 
+    // What a confined call is told of that: where programs are, the language, and what steers Git. The rest may hold secrets of this server's.
+    private static string[string] plain(const string[string] env)
+    {
+        string[string] kept;
+        foreach (name, value; env)
+            if (["HOME", "LANG", "LANGUAGE", "PATH", "TZ"].canFind(name) || name.startsWith("GIT_") || name.startsWith("LC_")) kept[name] = value;
+        return kept;
+    }
+
     private static void discard(const string[] paths) nothrow
     {
         import std.file : exists, remove;
@@ -246,6 +260,7 @@ final class Git
     GitResult run(const string[] args, GitCall call = GitCall.init)
     {
         import std.file : readText, tempDir;
+        import headcount.agent.sandbox : apart;
         import headcount.process : Proc, Start;
         import std.stdio : File;
         import std.uuid : randomUUID;
@@ -256,14 +271,22 @@ final class Git
             // No call tidies the repository on the way. Git would do it again at every call where what has piled up is too new to remove.
             "-c", "gc.auto=0", "-c", "maintenance.auto=false"];
         const allowed = call.protocols.length ? call.protocols : call.token.length ? protocols : null;
+        auto env = environment(allowed, call.token);
+        const(string)[] command = fixed ~ args;
+        if (call.writes.length || call.reads.length)
+        {
+            assert(!call.token.length, "a credential never goes where agents can write");
+            env = plain(env);
+            command = apart(command, call.writes, call.reads ~ buildPath(env.get("HOME", "/root"), ".config", "git"), call.cwd.length ? call.cwd : (call.writes ~ call.reads)[0], env);
+        }
         // What it says goes to files of its own: nothing is left waiting on a pipe nobody reads.
         const stem = buildPath(tempDir, "headcount-git-" ~ randomUUID().toString);
         scope (exit) discard([stem ~ ".out", stem ~ ".err"]);
         int status;
         {
-            auto output = File(stem ~ ".out", "wb"), errors = File(stem ~ ".err", "wb");
+            auto output = File(call.into.length ? call.into : stem ~ ".out", "wb"), errors = File(stem ~ ".err", "wb");
             auto input = File(NULL_DEVICE, "rb");
-            auto pid = Proc.start(fixed ~ args, input, output, errors, Start(env: environment(allowed, call.token), wholeEnv: true, cwd: call.cwd, leads: true));
+            auto pid = Proc.start(command, input, output, errors, Start(env: env, wholeEnv: true, cwd: call.cwd, leads: true));
             atomicStore(running, pid.id);
             scope (exit) atomicStore(running, 0);
             const until = MonoTime.currTime + call.timeout;
@@ -284,7 +307,7 @@ final class Git
                 Thread.sleep(15.msecs);
             }
         }
-        return GitResult(status, readText(stem ~ ".out"), readText(stem ~ ".err"));
+        return GitResult(status, call.into.length ? null : readText(stem ~ ".out"), readText(stem ~ ".err"));
     }
 
     /// Make a call that must succeed, and answer with what it printed. A failure is refused in words a worker can act on.

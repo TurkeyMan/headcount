@@ -69,7 +69,13 @@ jobs:
         run: third_party\zstd\build.cmd
       - name: Install SQLite and Zstandard
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y --no-install-recommends libsqlite3-dev libzstd-dev
+        run: sudo apt-get install -y --no-install-recommends libsqlite3-dev libzstd-dev bubblewrap
+      # Ubuntu forbids it to ordinary users, and the tests of it are then left out.
+      - name: Let agents be confined
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-pid --unshare-ipc --ro-bind / / true
       - name: Check the SQL schema matches the Node store
         run: node --disable-warning=ExperimentalWarning tools/extract-schema.mjs --check
       - name: Run the tests

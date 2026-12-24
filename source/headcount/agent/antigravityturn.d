@@ -22,6 +22,7 @@ import vibe.data.json : Json, parseJsonString;
 
 import headcount.agent.client : Child, Heard, Inbox;
 import headcount.agent.record : Turnlet;
+import headcount.agent.sandbox : confined, Sandbox;
 import headcount.agent.turn;
 
 /// The client's own shell and file tools, which a role with full shell access may use.
@@ -36,6 +37,59 @@ enum STOP_WITHIN = 1500.msecs;
 
 private string str(const Json j) => j.type == Json.Type.string ? j.get!string : null;
 private Json at(const Json j, string key) => j.type == Json.Type.object ? cast() j[key] : Json.undefined;
+
+/**
+ * What a confined client sees of the `.gemini` folder of the home it signs in from: the sign-in and nothing else. Its
+ * sessions, memories and settings are in one of its session's own. The client cannot replace the sign-in there, and
+ * need not: it renews it for itself each time, from a part that stays the same.
+ */
+private void seesSignIn(ref Sandbox box, string home)
+{
+    import std.file : dirEntries, exists, isFile, SpanMode;
+    import std.path : buildPath;
+
+    const folder = buildPath(home, ".gemini"), client = buildPath(folder, "antigravity-cli");
+    box.owns(folder, "gemini");
+    if (client.exists)
+        foreach (entry; dirEntries(client, "antigravity-oauth-token*", SpanMode.shallow))
+            if (entry.isFile) box.opens(entry.name);
+}
+
+version (linux) unittest
+{
+    import std.file : exists, mkdirRecurse, readText, rmdirRecurse, write;
+    import std.path : buildPath;
+    import std.string : strip;
+
+    import headcount.agent.sandbox : ownProfile, sandboxTrouble, Sight;
+    import headcount.process : run, Start;
+
+    if (sandboxTrouble().length) return;
+    const top = "/var/tmp/headcount-gemini-profiles";
+    if (top.exists) rmdirRecurse(top);
+    scope (exit) rmdirRecurse(top);
+    const user = buildPath(top, "user"), client = buildPath(user, ".gemini", "antigravity-cli"), ada = buildPath(top, "S-1-ada"), bob = buildPath(top, "S-2-bob");
+    mkdirRecurse(buildPath(client, "conversations"));
+    write(buildPath(client, "antigravity-oauth-token"), "signed in");
+    write(buildPath(client, "conversations", "x"), "another's");
+    write(buildPath(client, "settings.json"), "the user's");
+    string[string] env = ["HOME": user, "PATH": "/usr/bin:/bin"];
+    string does(string home, string script)
+    {
+        mkdirRecurse(home);
+        auto sight = Sight(true, [home]);
+        sight.needs = (ref box) { seesSignIn(box, user); };
+        const got = run(confined(sight, home, home, env, ["sh", "-c", "cd ~/.gemini/antigravity-cli && " ~ script]), Start(env: env, wholeEnv: true));
+        assert(!got.status, script ~ " said: " ~ got.output);
+        return got.output.strip;
+    }
+
+    // Two sessions on one sign-in: neither finds the other's conversations or settings, nor the user's.
+    does(ada, "mkdir conversations && echo ada > conversations/a && echo ada > ../hooks.json");
+    const seen = does(bob, "cat antigravity-oauth-token; ls -A . ..");
+    assert(seen == "signed in.:\nantigravity-oauth-token\n\n..:\nantigravity-cli", seen);
+    assert(readText(buildPath(ownProfile(ada, "gemini"), "antigravity-cli", "conversations", "a")) == "ada\n" && !buildPath(user, ".gemini", "hooks.json").exists);
+}
 
 /// The client's command: `HARNESS_AGY_BIN` when set, else `agy` where it is installed.
 string[] agyCommand(const string[string] env)
@@ -506,7 +560,10 @@ final class AntigravityRun : LiveTurn
             command = agyCommand(spec.env.length ? spec.env : environment.toAA);
         }
         // Its shell tools run in whatever console it has: it is given this program's, so that none of them opens a window.
-        try child = new Child(command ~ ["acp", "--disable-telemetry"], spec.env, spec.cwd, inbox, true);
+        try child = new Child(confined(spec.sight, spec.home, spec.cwd, spec.env, command ~ ["acp", "--disable-telemetry"], (ref box) {
+            seesSignIn(box, spec.env["HOME"]);
+            box.opensAs(tools.folder, tools.SHOWN);
+        }), spec.env, spec.cwd, inbox, true);
         catch (Exception e) throw new Exception("Antigravity could not be started: " ~ e.msg);
 
         const init = request("initialize", Json(["protocolVersion": Json(1),

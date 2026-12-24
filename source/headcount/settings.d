@@ -402,7 +402,7 @@ unittest
     assert(collectExceptionMsg(live.change(["max_agents": "0", "port": "1"], "ada")).length && collectExceptionMsg(live.change(["prot": "1"], "ada")) == `There is no setting "prot".`);
     assert(collectExceptionMsg(live.change(["max_agents": "30", "web_port": "80"], "ada")) == "web_port needs web_dir.");
     assert(collectException!ConfigError(live.change(["allowed_origins": "nonsense"], "ada")).msg == "not an origin");
-    foreach (key; ["serve_home", "codex_bin", "codex_sandbox"]) // what would let agents out, or run something else here
+    foreach (key; ["serve_home", "codex_bin", "codex_sandbox", "agent_isolation"]) // what would let agents out, or run something else here
         assert(collectExceptionMsg(live.change([key: "full"], "ada")) == "\"" ~ key ~ "\" is changed in the settings file only.");
     assert(collectExceptionMsg(live.change(["paused": "false"], "ada")).length && row("paused")["editable"] == false);
     assert(most == 20 && readText(file) == before);

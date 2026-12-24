@@ -12,6 +12,9 @@
  * each such fetch, and which nobody else may reach. The mirror then fetches from staging with no credential,
  * borrowing its objects, and must end at the same base.
  *
+ * Where agents are confined, one sees its own worktrees and the mirrors they belong to, and can read the objects those
+ * borrow. The host's calls on a mirror or a worktree are confined as well.
+ *
  * One piece of work is done at a time, on a thread of its own. It reads and writes the company only through
  * the host's mailbox, and what was interrupted by a stop stays queued for the next start.
  *
@@ -31,6 +34,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json, parseJsonString;
 
+import headcount.agent.sandbox : Sight;
 import headcount.background : background;
 import headcount.company : Company;
 import headcount.company.events : Emit;
@@ -42,6 +46,9 @@ import headcount.host.mailbox : Mailbox;
 
 /// Staging's whole config, written before every fetch that carries a credential.
 private enum STAGING_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n[gc]\n\tauto = 0\n";
+
+/// Why a worktree is locked: a confined worker's Git sees only its own, and would forget the others when it prunes.
+private enum LOCKED = "kept by Headcount";
 
 private enum PRUNE_EVERY = 1.minutes, CLONE_RETRY = 5.minutes;
 /// How often the repositories are looked at for what has piled up, and how long one that was packed is left alone.
@@ -107,6 +114,7 @@ final class Mirrors
     private MonoTime[string] tidied; // when each repository was last packed; used on the tidying thread alone
     private size_t looseLimit = 6700;
     private string[] isolated;
+    private bool lockedAll; // whether the worktrees from before the workers were confined have been locked
 
     /// Where the mirrors are kept.
     immutable string root;
@@ -155,6 +163,18 @@ final class Mirrors
     string mirrorPath(string repository) => buildPath(root, folder(repository) ~ ".git");
     /// ditto
     string stagingPath(string repository) => buildPath(root, ".serve", folder(repository) ~ ".git");
+
+    /// Let a confined session see the mirrors its worktrees belong to, or may: Git in a worktree works in its mirror as well, and reads what that borrows.
+    void shows(const Session s, ref Sight sight)
+    {
+        foreach (id; company.worktrees.repositories(s))
+        {
+            const mirror = mirrorPath(id);
+            if (!mirror.exists) continue;
+            sight.writable ~= mirror;
+            sight.readable ~= buildPath(stagingPath(id), "objects");
+        }
+    }
 
     /// A merge was made or seen on a forge: this repository's mirror is fetched next, before other queued work.
     void advance(long account, string repository)
@@ -218,8 +238,8 @@ final class Mirrors
         background({
             foreach (pair; repositories)
             {
-                tidy(pair[0], () => checkMirror(pair[0], tidier));
-                tidy(pair[1], () => secured(pair[1]));
+                tidy(pair[0], () => checkMirror(pair[0], tidier), among(pair[0]));
+                tidy(pair[1], () => secured(pair[1]), GitCall.init);
             }
             mail.send({ tidying = false; });
         });
@@ -227,7 +247,7 @@ final class Mirrors
 
     // Pack one repository. What nothing reaches goes into a pack of its own, so that no pile of it is left to look at again.
     // The old packs go once the new ones stand, so calls of the queue and of workers can run meanwhile, and a stop loses nothing.
-    private void tidy(string repository, scope string delegate() checked)
+    private void tidy(string repository, scope string delegate() checked, GitCall call)
     {
         const last = tidied.get(repository, MonoTime.init);
         if (tidier.isStopped || (last != MonoTime.init && MonoTime.currTime - last < TIDY_AGAIN)) return;
@@ -236,8 +256,11 @@ final class Mirrors
             if (!repository.exists || !untidy(repository)) return;
             const began = tidied[repository] = MonoTime.currTime;
             const actual = checked();
-            discardUnfinished(buildPath(actual, "objects", "pack"));
-            tidier.must(["-c", "pack.threads=2", "--git-dir=" ~ actual, "repack", "-d", "-l", "--quiet", "--cruft"], GitCall(timeout: TIDY_TIMEOUT));
+            const packs = buildPath(actual, "objects", "pack");
+            if (call.writes.length) only(actual, ["find", packs, "-maxdepth", "1", "-type", "f", "(", "-name", "tmp_*", "-o", "-name", ".tmp-*", ")", "-mtime", "+0", "-delete"]);
+            else discardUnfinished(packs);
+            call.timeout = TIDY_TIMEOUT;
+            tidier.must(["-c", "pack.threads=2", "--git-dir=" ~ actual, "repack", "-d", "-l", "--quiet", "--cruft"], call);
             say("[worktrees] packed " ~ actual ~ " in " ~ (MonoTime.currTime - began).total!"seconds".to!string ~ " s");
         }
         catch (Exception e)
@@ -411,11 +434,16 @@ final class Mirrors
     // Worktrees whose directory is gone are no longer counted, and their mirrors are pruned.
     private void prune()
     {
+        string[2][] unlocked;
         auto mirrors = on(() {
             pruneAt = MonoTime.currTime + PRUNE_EVERY;
             foreach (row; company.db.list!ManagedWorktree("SELECT * FROM managed_worktrees WHERE removed_at IS NULL"))
             {
-                if (buildPath(row.path, ".git").exists) continue;
+                if (buildPath(row.path, ".git").exists)
+                {
+                    if (company.workdirs.confined && !lockedAll) unlocked ~= [mirrorPath(row.repo_id), row.path];
+                    continue;
+                }
                 company.db.run("UPDATE managed_worktrees SET removed_at=? WHERE id=? AND removed_at IS NULL", now(), row.id);
                 pruneDue[row.repo_id] = true;
             }
@@ -427,12 +455,53 @@ final class Mirrors
             }
             return due;
         });
+        foreach (pair; unlocked) git.run(["--git-dir=" ~ pair[0], "worktree", "lock", "--reason", LOCKED, pair[1]], among(pair[0]));
+        lockedAll = true;
         foreach (pair; mirrors)
         {
             if (!pair[1].exists) continue;
-            try git.must(["--git-dir=" ~ pair[1], "worktree", "prune"]);
+            try forget(pair[1]);
             catch (Exception e) say("[worktrees] prune of " ~ pair[0] ~ " failed: " ~ e.msg);
         }
+    }
+
+    // Drop what a mirror has of worktrees whose directory is gone. Where workers are confined Git is told which those are:
+    // confined as well it sees none of them, and if it were not, a link in the mirror could have it delete somewhere else.
+    private void forget(string mirror)
+    {
+        if (!company.workdirs.confined)
+        {
+            git.must(["--git-dir=" ~ mirror, "worktree", "prune"]);
+            return;
+        }
+        foreach (fields; worktreeList(mirror))
+        {
+            if (!fields[0].startsWith("worktree ") || fields.canFind("bare")) continue;
+            const path = fields[0]["worktree ".length .. $];
+            // Twice, for it is locked.
+            if (!buildPath(path, ".git").exists) git.must(["--git-dir=" ~ mirror, "worktree", "remove", "--force", "--force", path], among(mirror));
+        }
+    }
+
+    // Run one of the system's programs on a folder workers can write, with nothing else in its reach.
+    private static void only(string folder, const string[] command)
+    {
+        import std.process : environment;
+        import headcount.agent.sandbox : apart;
+        import headcount.process : program = run, Start;
+
+        auto env = ["HOME": environment.get("HOME", "/"), "PATH": environment.get("PATH", "/usr/bin:/bin")];
+        const ran = program(apart(command, [folder], null, folder, env), Start(env: env, wholeEnv: true));
+        if (ran.status) fail(command[0] ~ " in " ~ folder ~ " failed: " ~ short_(ran.output.strip));
+    }
+
+    // How a call on a mirror is made, and on a worktree of it in `home`. Workers can write in both: where they are confined, so is the call.
+    private GitCall among(string mirror, string home = null)
+    {
+        import std.path : relativePath;
+
+        if (!company.workdirs.confined) return GitCall.init;
+        return GitCall(writes: home.length ? [mirror, home] : [mirror], reads: [buildPath(root, ".serve", relativePath(mirror, root))]);
     }
 
     private static struct Repo
@@ -665,13 +734,13 @@ final class Mirrors
         foreach (extra; ["config.worktree", "commondir"])
             if (buildPath(actual, extra).exists) fail("The repository mirror has unexpected Git metadata: " ~ extra);
         // Each setting by its name, and after a line's end its value.
-        auto settings = (by is null ? git : by).must(["config", "--file", config, "--null", "--list"]).split("\0").filter!(s => s.length > 0).array;
+        auto settings = (by is null ? git : by).must(["config", "--file", config, "--null", "--list"], among(actual)).split("\0").filter!(s => s.length > 0).array;
         auto unsafe = settings.map!(s => s.split("\n")[0]).filter!(k => unsafeSetting(k)).array;
         if (unsafe.length)
             fail("The repository mirror config has settings Serve will not fetch through: " ~ unsafe.sort.uniq.join(", ") ~ ". A manager removes them from " ~ config ~ ".");
         // A worker's own commit does not stop to tidy it either.
         if (by is null && settings.filter!(s => s.split("\n")[0] == "maintenance.auto").array != ["maintenance.auto\nfalse"])
-            git.must(["config", "--file", config, "--replace-all", "maintenance.auto", "false"]);
+            git.must(["config", "--file", config, "--replace-all", "maintenance.auto", "false"], among(actual));
         return actual;
     }
 
@@ -717,9 +786,11 @@ final class Mirrors
         if (!repo.mirror.exists)
             initBare(repo.mirror, root, (partial) { write(buildPath(partial, "objects", "info", "alternates"), buildPath(trusted, "objects") ~ "\n"); });
         const actual = checkMirror(repo.mirror);
+        auto taking = among(actual);
+        taking.protocols = ["file"];
         git.must(["--git-dir=" ~ actual, "fetch", "--quiet", "--prune", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--end-of-options",
-            trusted, "+refs/remotes/origin/*:refs/remotes/origin/*"], GitCall(protocols: ["file"]));
-        const mirrored = git.must(["--git-dir=" ~ actual, "rev-parse", "--verify", "--end-of-options", "refs/remotes/origin/" ~ repo.base ~ "^{commit}"]).strip;
+            trusted, "+refs/remotes/origin/*:refs/remotes/origin/*"], taking);
+        const mirrored = git.must(["--git-dir=" ~ actual, "rev-parse", "--verify", "--end-of-options", "refs/remotes/origin/" ~ repo.base ~ "^{commit}"], among(actual)).strip;
         if (mirrored != base) fail("The repository mirror did not take the fetched base. A manager checks " ~ actual ~ ".");
         return Synced(cast() repo, actual, trusted, base);
     }
@@ -741,7 +812,7 @@ final class Mirrors
 
     private string[][] worktreeList(string mirror)
     {
-        return git.must(["--git-dir=" ~ mirror, "worktree", "list", "--porcelain", "-z"]).split("\0\0").map!(record => record.split("\0")).array;
+        return git.must(["--git-dir=" ~ mirror, "worktree", "list", "--porcelain", "-z"], among(mirror)).split("\0\0").filter!(record => record.length).map!(record => record.split("\0")).array;
     }
 
     private static string[] registered(string[][] list, string path)
@@ -787,12 +858,13 @@ final class Mirrors
         else
         {
             if (path.exists && !dirEntries(path, SpanMode.shallow).empty) fail("The destination " ~ path ~ " already exists and is not empty.");
-            const there = git.run(["--git-dir=" ~ synced.mirror, "rev-parse", "--verify", "--quiet", "refs/heads/" ~ branch]).status == 0;
-            git.must(["--git-dir=" ~ synced.mirror, "worktree", "add", "--quiet"] ~ (there ? null : ["--no-track", "-b", branch]) ~ ["--", path, there ? branch : synced.base]);
+            const there = git.run(["--git-dir=" ~ synced.mirror, "rev-parse", "--verify", "--quiet", "refs/heads/" ~ branch], among(synced.mirror)).status == 0;
+            git.must(["--git-dir=" ~ synced.mirror, "worktree", "add", "--quiet"] ~ (company.workdirs.confined ? ["--lock", "--reason", LOCKED] : null)
+                ~ (there ? null : ["--no-track", "-b", branch]) ~ ["--", path, there ? branch : synced.base], among(synced.mirror, home));
             reused = there;
         }
         checkGitLink(synced.mirror, plainDirectory(path));
-        const head = git.must(["-C", path, "rev-parse", "HEAD"]).strip;
+        const head = git.must(["-C", path, "rev-parse", "HEAD"], among(synced.mirror, home)).strip;
         on({
             company.db.tx({
                 auto live = company.db.get("SELECT id FROM managed_worktrees WHERE removed_at IS NULL AND path=?", path);
@@ -844,11 +916,24 @@ final class Mirrors
             if (company.db.get("SELECT 1 FROM managed_worktrees WHERE removed_at IS NULL AND repo_id=? AND branch=? AND staff_id<>?", row.repo_id, branch, staff).found)
                 fail("The branch " ~ branch ~ " belongs to another worker's worktree. Push your own topic branch.");
         });
-        const head = git.must(["--git-dir=" ~ synced.mirror, "rev-parse", "--verify", "--end-of-options", reference ~ "^{commit}"]).strip;
+        const head = git.must(["--git-dir=" ~ synced.mirror, "rev-parse", "--verify", "--end-of-options", reference ~ "^{commit}"], among(synced.mirror)).strip;
         if (!isObject(head)) fail("The branch " ~ branch ~ " has no commit.");
-        // The commits go into staging, from the mirror, with no credential.
-        git.must(["--git-dir=" ~ synced.staging, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--end-of-options",
-            synced.mirror, "+" ~ reference ~ ":refs/serve/push"], GitCall(protocols: ["file"]));
+        // The commits go into staging, with no credential, as one file of data that Git prints in the mirror. So no Git that
+        // reads what a worker may have put in the mirror can write to staging, nor does it see another repository to take commits from.
+        if (git.run(["--git-dir=" ~ synced.staging, "merge-base", "--is-ancestor", head, synced.base]).status == 0)
+            git.must(["--git-dir=" ~ synced.staging, "update-ref", "refs/serve/push", head]);
+        else
+        {
+            import std.file : remove;
+
+            const parcel = buildPath(root, ".serve", "push-" ~ id.to!string ~ ".bundle");
+            scope (exit) if (parcel.exists) remove(parcel);
+            GitCall telling = {into: parcel};
+            if (company.workdirs.confined) telling.reads = [synced.mirror, synced.staging];
+            git.must(["--git-dir=" ~ synced.mirror, "bundle", "create", "--quiet", "-", reference, "--not", synced.base], telling);
+            git.must(["--git-dir=" ~ synced.staging, "-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--end-of-options",
+                parcel, "+" ~ reference ~ ":refs/serve/push"], GitCall(protocols: ["file"]));
+        }
         if (git.must(["--git-dir=" ~ synced.staging, "rev-parse", "--verify", "--end-of-options", "refs/serve/push^{commit}"]).strip != head)
             fail("The branch moved while it was being pushed. Push again.");
         const remote = git.run(["--git-dir=" ~ synced.staging, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/" ~ branch]);
@@ -903,16 +988,20 @@ final class Mirrors
                 checkGitLink(checkMirror(mirror), actual);
                 if (!force || cleanup)
                 {
-                    if (git.must(["-C", actual, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules"]).strip.length)
+                    if (git.must(["-C", actual, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules"], among(mirror, home)).strip.length)
                         fail("The worktree has uncommitted or untracked changes. Commit or discard them, or remove with force=true.");
                 }
-                // Links first, and never followed: a link into another checkout keeps what it points at.
-                unlinkLinksWithin(actual);
-                removeTreeWithin(actual, home);
+                // Links first, and never followed: a link into another checkout keeps what it points at. A worker that is confined may put one in the way meanwhile.
+                if (company.workdirs.confined) only(home, ["rm", "-rf", "--", actual]);
+                else
+                {
+                    unlinkLinksWithin(actual);
+                    removeTreeWithin(actual, home);
+                }
             }
             on({ company.db.run("UPDATE managed_worktrees SET removed_at=? WHERE id=? AND removed_at IS NULL", now(), row.id); });
         }
-        if (mirror.exists) git.must(["--git-dir=" ~ mirror, "worktree", "prune"]);
+        if (mirror.exists) forget(mirror);
         bool branchDeleted;
         if (op["delete_branch"].get!long != 0 && mirror.exists)
         {
@@ -921,10 +1010,10 @@ final class Mirrors
             bool published = true;
             if (cleanup)
             {
-                const on_ = git.run(["--git-dir=" ~ mirror, "for-each-ref", "--count=1", "--contains", "refs/heads/" ~ row.branch, "refs/remotes/origin/"]);
+                const on_ = git.run(["--git-dir=" ~ mirror, "for-each-ref", "--count=1", "--contains", "refs/heads/" ~ row.branch, "refs/remotes/origin/"], among(mirror));
                 published = on_.status == 0 && on_.output.strip.length > 0;
             }
-            if (!used && published) branchDeleted = git.run(["--git-dir=" ~ mirror, "branch", "-D", "--", row.branch]).status == 0;
+            if (!used && published) branchDeleted = git.run(["--git-dir=" ~ mirror, "branch", "-D", "--", row.branch], among(mirror)).status == 0;
         }
         return Json(["name": op["name"], "path": Json(row.path), "removed": Json(true), "branch": Json(row.branch), "branch_deleted": Json(branchDeleted)]);
     }
@@ -1633,6 +1722,96 @@ unittest
     assert(!unfinished.canFind!(id => loose(staging, id)));
     foreach (id; unreached ~ unfinished ~ alone) tool.must(["--git-dir=" ~ mirror, "cat-file", "-e", id]);
     foreach (where; [mirror, staging]) tool.must(["--git-dir=" ~ where, "fsck", "--connectivity-only"]);
+
+    // Where agents are confined, each works in its own worktree, and the host does all it did before.
+    version (linux)
+    {
+        import headcount.agent.sandbox : Sandbox, sandboxTrouble;
+        import headcount.process : run;
+
+        if (!sandboxTrouble())
+        {
+            const before = company.worktrees.create(ada, session, WorktreeSource(), "site5", "ada/before")["operation"].get!long;
+            work();
+            const older = result("managed_worktree_ops", before)["path"].get!string;
+            company.workdirs.confined = true;
+            scope (exit) company.workdirs.confined = false;
+            mirrors.lockedAll = false;
+            mirrors.pruneAt = MonoTime.init;
+            work();
+            const apart = company.worktrees.create(ada, session, WorktreeSource(), "site4", "ada/apart")["operation"].get!long;
+            work();
+            const own = result("managed_worktree_ops", apart)["path"].get!string;
+            string does(string where, string script)
+            {
+                mkdirRecurse(where);
+                auto sight = Sight(true, [where], null, [root]);
+                mirrors.shows(company.sessions.get(session), sight);
+                const got = run(Sandbox(sight, where, buildPath(root, "user"), ["PATH": "/usr/bin:/bin"]).command(["sh", "-c", script], where));
+                assert(!got.status, script ~ " said: " ~ got.output);
+                return got.output.strip;
+            }
+
+            // Its Git commits, and finds what the mirror only borrows. Another's that prunes leaves this worktree known, and the one from before they were confined.
+            const mine = does(home, "cd site4 && echo four > d.txt && git add d.txt && git -c user.name=Test -c user.email=test@example.invalid commit --quiet -m Four && git log -p origin/master > ../log && git rev-parse HEAD");
+            does(buildPath(company.context.homesDir, "S-2-bob"), "git --git-dir=" ~ mirror ~ " worktree prune --expire=now");
+            assert(tool.must(["-C", own, "rev-parse", "HEAD"]).strip == mine && tool.must(["-C", older, "rev-parse", "HEAD"]).length);
+            const giving = company.forgeWrites.push(ada, session, "site4")["operation"].get!long;
+            work();
+            assert(result("forge_write_ops", giving)["head"] == mine && tool.must(["--git-dir=" ~ remote, "rev-parse", "refs/heads/ada/apart"]).strip == mine);
+            import std.datetime.systime : Clock;
+            import std.file : remove, rename, setTimes, symlink;
+
+            // What a worker puts in the mirror does not let it push what is another repository's, nor change the host's own copy.
+            const hidden = buildPath(root, "hidden.git"), borrowed = buildPath(mirror, "objects", "info", "alternates"), lent = readText(borrowed);
+            tool.must(["clone", "--quiet", "--bare", remote, hidden], GitCall(protocols: ["file"]));
+            const theirs = tool.must(["--git-dir=" ~ hidden, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", "-m", "Theirs", "-p", mine, mine ~ "^{tree}"]).strip;
+            string state() => readText(buildPath(staging, "config")) ~ tool.must(["--git-dir=" ~ staging, "for-each-ref"]);
+            const before_ = state();
+            does(home, "echo " ~ hidden ~ "/objects >> " ~ borrowed ~ " && echo " ~ theirs ~ " > " ~ mirror ~ "/refs/heads/ada/apart");
+            const taking = company.forgeWrites.push(ada, session, "site4")["operation"].get!long;
+            work();
+            assert(company.db.get("SELECT error FROM forge_write_ops WHERE id=?", taking)["error"].type == Json.Type.string && state() == before_);
+            assert(tool.must(["--git-dir=" ~ remote, "rev-parse", "refs/heads/ada/apart"]).strip == mine && tool.run(["--git-dir=" ~ staging, "cat-file", "-e", theirs]).status);
+            does(home, "echo " ~ mine ~ " > " ~ mirror ~ "/refs/heads/ada/apart");
+            write(borrowed, lent);
+            // Nor does a link there have the host delete anything elsewhere, as it forgets worktrees and clears packs that were left unfinished.
+            const outside = buildPath(root, "outside"), long_ago = Clock.currTime - 3.days;
+            mkdirRecurse(buildPath(outside, "theirs"));
+            write(buildPath(outside, "theirs", "gitdir"), "/nowhere/.git\n");
+            write(buildPath(outside, "tmp_pack_theirs"), "x");
+            setTimes(buildPath(outside, "tmp_pack_theirs"), long_ago, long_ago);
+            foreach (name; ["worktrees", buildPath("objects", "pack")])
+            {
+                rename(buildPath(mirror, name), buildPath(mirror, "aside"));
+                symlink(outside, buildPath(mirror, name));
+                if (name != "worktrees") piled(mirror, "aside");
+                mirrors.pruneAt = mirrors.tidyAt = MonoTime.init;
+                mirrors.tidied = null;
+                work();
+                remove(buildPath(mirror, name));
+                rename(buildPath(mirror, "aside"), buildPath(mirror, name));
+            }
+            assert(buildPath(outside, "theirs", "gitdir").exists && buildPath(outside, "tmp_pack_theirs").exists);
+            // The mirror is packed, and one left unfinished there goes.
+            write(buildPath(mirror, "objects", "pack", "tmp_pack_old"), "x");
+            setTimes(buildPath(mirror, "objects", "pack", "tmp_pack_old"), long_ago, long_ago);
+            auto heap = piled(mirror, "apart");
+            mirrors.tidied = null;
+            mirrors.tidyAt = MonoTime.init;
+            work();
+            assert(!heap.canFind!(id => loose(mirror, id)) && !buildPath(mirror, "objects", "pack", "tmp_pack_old").exists, said.to!string);
+            // Work that is not committed is seen, and a worktree that is removed is forgotten.
+            write(buildPath(own, "e.txt"), "five\n");
+            const held_ = company.worktrees.remove(ada, session, "site4")["operation"].get!long;
+            work();
+            assert(company.db.get("SELECT error FROM managed_worktree_ops WHERE id=?", held_)["error"].get!string.startsWith("The worktree has uncommitted or untracked changes."));
+            const gone = company.worktrees.remove(ada, session, "site4", true, true)["operation"].get!long;
+            work();
+            assert(result("managed_worktree_ops", gone)["branch_deleted"] == true && !own.exists);
+            assert(!tool.must(["--git-dir=" ~ mirror, "worktree", "list", "--porcelain"]).canFind("site4"));
+        }
+    }
 
     // A setting in the mirror that could send the host's fetch elsewhere stops the fetch, and says which.
     tool.must(["--git-dir=" ~ buildPath(root, "mirrors", "acme", "site.git"), "config", "url.https://evil.test/.insteadOf", "https://github.com/"]);
