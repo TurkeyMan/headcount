@@ -2,7 +2,7 @@
  * Taking in a session somebody ran by hand in a vendor's client, to be carried on by a new worker.
  *
  * The session's backend lists what its client holds (`AgentBackend.externals`) and reads the transcript
- * (`AgentBackend.captured`). What is read goes into the new session's record, and from there on the session
+ * (`AgentBackend.captured`), or asks the client for it where it keeps none (`AgentBackend.told`). What is read goes into the new session's record, and from there on the session
  * is like any other: its first turn is given its history from the record, as a session that moved to another
  * account is. The original is left as it was, in its client, for the person whose it is.
  */
@@ -10,7 +10,7 @@ module headcount.company.imports;
 
 import core.sync.mutex : Mutex;
 import core.thread : Thread;
-import core.time : msecs;
+import core.time : msecs, seconds;
 import std.algorithm : all, any, canFind, filter, map;
 import std.array : array;
 import std.conv : to;
@@ -42,6 +42,8 @@ private enum OFFERED = 160;
 
 /// What is said when an account's sign-in changed between a listing and what was done with it.
 enum IMPORT_PROFILE_CHANGED = "The native account profile changed. Reload the external session list and reimport the session.";
+
+private enum SOURCE_CHANGED = "The source session or working folder changed. Reload the list before importing.";
 
 private enum NO_SCOPE = "Choose where to put the memories.";
 private enum LIST_FAILED = "Could not list sessions from the selected account. Check the runtime installation and sign-in.";
@@ -138,6 +140,25 @@ struct ProjectNotes
     Nullable!string path, why;
 }
 
+/**
+ * Runs a job on another thread while the one who asked for it waits without holding theirs. A client can take
+ * seconds to answer, and a transcript can be long. Unset, a job runs where it was asked for.
+ */
+__gshared void function(void delegate() job) aside;
+
+private T apart(T)(T delegate() work)
+{
+    if (aside is null) return work();
+    T got;
+    Throwable wrong;
+    aside({
+        try got = work();
+        catch (Throwable t) wrong = t;
+    });
+    if (wrong !is null) throw wrong;
+    return got;
+}
+
 /// What an account's client was last found to hold, for a listing that answers at once.
 private final class Snapshot
 {
@@ -154,8 +175,11 @@ final class Imports
     private Snapshot[AccountId] snapshots;
     private bool[string] taking;
 
-    /// Lists what an account's client holds. The account's backend does unless something else is put here. Called on whatever thread asks.
-    External[] delegate(const Account a, string only) lister;
+    /// Lists what an account's client holds; `env` is what the client is run with. The account's backend does unless something else is put here. Called on whatever thread asks.
+    External[] delegate(const Account a, string[string] env, string only) lister;
+
+    /// Asks an account's client for a session's history. The account's backend does unless something else is put here. Called on whatever thread asks.
+    AgentBackend.Told delegate(const Account a, string[string] env, string id) teller;
 
     /// Told of each listing that failed and of one that then came good. Called on the thread that listed.
     void delegate(string line) log;
@@ -167,11 +191,12 @@ final class Imports
     {
         this.company = company;
         guard = new Mutex;
-        lister = (const Account a, string only) {
+        lister = (const Account a, string[string] env, string only) {
             import std.file : tempDir;
 
-            return backendOf(a).externals(a, company.accounts.environment(Nullable!Account(cast() a)), tempDir, only);
+            return backendOf(a).externals(a, env, tempDir, only);
         };
+        teller = (const Account a, string[string] env, string id) => backendOf(a).told(a, env, id);
     }
 
     private void humansOnly(StaffId by)
@@ -434,10 +459,14 @@ final class Imports
         return keep(by, scopeName, readNotes(profile, folder), keys);
     }
 
+    // What the client of an account is run with: read here, since the database is only for the thread that asks.
+    private string[string] environmentOf(const Account a) => company.accounts.environment(Nullable!Account(cast() a));
+
     private External[] listNow(const Account account, string only = null)
     {
         External[] rows;
-        try rows = lister(account, only);
+        auto env = environmentOf(account);
+        try rows = apart(() => lister(account, env, only));
         catch (HeadcountError e) throw e;
         catch (Exception) fail(LIST_FAILED);
         // What was read from a sign-in that changed meanwhile belongs to neither.
@@ -486,6 +515,7 @@ final class Imports
                 snapshot.refreshing = true;
                 snapshot.error = null;
                 auto ask = lister;
+                auto env = environmentOf(account);
                 const a = account;
                 const label = "[session-import] " ~ company.context.id ~ "/" ~ account.name;
                 auto told = log;
@@ -507,7 +537,7 @@ final class Imports
                         error = null;
                         try
                         {
-                            listed = ask(a, null);
+                            listed = ask(a, env, null);
                             if (attempt > 1) said(label ~ ": listing recovered on attempt " ~ attempt.to!string ~ " in " ~ took().to!string ~ " ms");
                             break;
                         }
@@ -577,8 +607,8 @@ final class Imports
 
         const rows = listNow(account, p.id);
         auto offered = eligible(account, rows, p.id);
-        if (!offered.length || offered[0].cwd != p.cwd || offered[0].launch != p.launch) fail("The source session or working folder changed. Reload the list before importing.");
-        const row = offered[0];
+        if (!offered.length || offered[0].cwd != p.cwd || offered[0].launch != p.launch) fail(SOURCE_CHANGED);
+        auto row = offered[0];
         auto backend = backendOf(account);
         // Read before anything is made, so that what cannot be taken in stops the import.
         Notes notes;
@@ -592,24 +622,33 @@ final class Imports
             if (!folder.length) fail("The session folder has no Claude memories any more. Reload the list before importing.");
             notes = readNotes(profileOf(account), folder);
         }
+        AgentBackend.Told told;
+        if (backend.tellsSessions)
+        {
+            auto env = environmentOf(account);
+            try told = apart(() => teller(account, env, p.id));
+            catch (HeadcountError e) throw e;
+            catch (Exception) fail("Could not read the selected " ~ backend.label ~ " session. Check the runtime installation and source session.");
+            if (row.model.isNull && told.model.length) row.model = told.model;
+        }
         // Its transcript: where the listing said, else where the backend keeps the sessions of that folder.
         string file = rows.filter!(x => x.id == p.id).front.file;
-        if (!file.length)
+        if (!file.length && !backend.tellsSessions)
         {
             import headcount.agent : profileDir;
 
             auto kept = backend.transcripts(p.id, row.cwd, account.kind == AccountKind.profile ? profileDir(account) : backend.defaultProfileDir());
             if (kept.files.length) file = kept.files[0];
         }
-        auto parts = file.length ? backend.captured(file) : null;
-        const(string)[] entries = parts.length ? parts[0].entries : null;
+        auto parts = file.length ? apart(() => backend.captured(file)) : null;
+        const(string)[] entries = parts.length ? parts[0].entries : told.entries;
         // A session that was itself forked holds only what came after: its history is in the sessions before it.
         AgentBackend.Earlier[] earlier;
         if (file.length)
         {
             import headcount.agent : profileDir;
 
-            try earlier = backend.earlier(file, profileDir(account), p.id);
+            try earlier = apart(() => backend.earlier(file, profileDir(account), p.id));
             catch (HeadcountError e) throw e;
             catch (Exception e) fail(e.msg);
         }
@@ -628,7 +667,17 @@ final class Imports
             marked[session] = as;
         }
 
+        // What was waited for may have taken long enough for any of this to have changed.
+        void unchanged()
+        {
+            const now = chosen(by, p.account);
+            if (now.id != account.id || nativeProfile(now) != p.profile) fail(IMPORT_PROFILE_CHANGED);
+            auto still = eligible(now, rows, p.id);
+            if (!still.length || still[0].cwd != p.cwd || still[0].launch != p.launch) fail(SOURCE_CHANGED);
+        }
+
         auto taken = company.db.tx({
+            unchanged();
             const manager = company.org.staff(by), pos = company.org.position(p.position);
             // Pool workers report to whoever brought them in; someone in a standing role reports to the roles above it.
             const pool = pos.kind == PositionKind.worker;
@@ -756,7 +805,7 @@ unittest
     External[] held = [External("abc", "Fix the login page", work, "claude-opus-5-5", null, 2000, transcript), External("old", "Fix the login page", gone, null, null, 1000, transcript),
         External("mine", "In a home", buildPath(company.context.homesDir, "S-1-ada"), null, null, 500, transcript), External("rel", "Relative", "work", null, null, 400, transcript)];
     size_t asked;
-    imports.lister = (const Account a, string only) {
+    imports.lister = (const Account a, string[string] env, string only) {
         asked++;
         return a.provider == "claude" ? held.dup : [External("019-t", "Port the store", gone, "gpt-6.3-astra", "high", 3000, rollout)];
     };
@@ -785,13 +834,13 @@ unittest
     imports.log = (string line) { synchronized (imports.guard) logged ~= line; };
     auto usual = imports.lister;
     size_t failures = 1;
-    imports.lister = (const Account a, string only) {
+    imports.lister = (const Account a, string[string] env, string only) {
         if (failures)
         {
             failures--;
             throw new ListingStopped("initialize", "deadline", 15_000, 0, 0);
         }
-        return usual(a, only);
+        return usual(a, env, only);
     };
     Imports.Cached again(size_t fail)
     {
@@ -856,7 +905,7 @@ unittest
         const forked = buildPath(day, "rollout-2026-12-20T01-00-00-019-f.jsonl");
         write(forked, `{"type":"session_meta","ordinal":0,"payload":{"id":"019-f","history_mode":"paginated","history_base":{"thread_id":"019-p","end_ordinal_exclusive":2,"end_byte_offset":`
             ~ kept.length.to!string ~ "}}}\n" ~ `{"type":"response_item","ordinal":1,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"After the fork"}]}}` ~ "\n");
-        imports.lister = (const Account a, string only) => [External("019-f", "Forked", gone, "gpt-6.3-astra", null, 1, forked)];
+        imports.lister = (const Account a, string[string] env, string only) => [External("019-f", "Forked", gone, "gpt-6.3-astra", null, 1, forked)];
         Taking fork = {position: "coder", name: "Di", handle: "di", account: "codex-main", id: "019-f", profile: nativeProfile(codex), cwd: gone, launch: Launch.home};
         const active = company.sessions.get(SessionId(imports.take(manu, fork).session[2 .. $].to!long));
         auto old = company.db.get("SELECT id, status, runtime, created_at, ended_at FROM sessions WHERE staff_id=? AND import_ancestor=1", active.staff_id);
@@ -872,9 +921,91 @@ unittest
         const had = company.db.get("SELECT COUNT(*) AS n FROM sessions")["n"].get!long;
         assert(collectExceptionMsg(imports.take(manu, fork)) == "Codex fork source rollout is unavailable." && company.db.get("SELECT COUNT(*) AS n FROM sessions")["n"].get!long == had);
     }
+    // What waits for a client is handed to another thread, and what went wrong there is told here.
+    {
+        static size_t handed;
+        aside = (job) { handed++; job(); };
+        scope (exit) aside = null;
+        imports.lister = delegate External[](const Account a, string[string] env, string only) { throw new Exception("secret"); };
+        assert(collectExceptionMsg(imports.list(manu, "codex-main")) == LIST_FAILED && handed == 1);
+    }
+    // A client that keeps no transcript is asked for the history.
+    {
+        AccountSpec spec = {name: "gemini-main", provider: "gemini", kind: AccountKind.machine};
+        company.accounts.define(spec);
+        imports.lister = (const Account a, string[string] env, string only) => [External("g-1", "Port it", work, null, null, 2, null), External("g-2", "Elsewhere", gone, null, null, 1, null)];
+        imports.teller = (const Account a, string[string] env, string id) => AgentBackend.Told([`{"role":"user","kind":"text","text":"Port it"}`, `{"role":"assistant","kind":"text","text":"Ported"}`], "gemini-4-neon-high");
+        const rows = imports.list(manu, "gemini-main");
+        assert(rows.length == 2 && rows[0].launch == Launch.original && rows[1].launch == Launch.home);
+        Taking wants(const Offered o, string handle) => Taking("coder", handle, handle, "gemini-main", o.id, o.profile, o.cwd, o.launch);
+        foreach (i, handle; ["fay", "gus"])
+        {
+            // Its first turn has the client copy the original, or is given the history.
+            const g = company.sessions.get(SessionId(imports.take(manu, wants(rows[i], handle)).session[2 .. $].to!long));
+            assert(g.runtime.get == "gemini" && g.sdk_session_id.isNull && g.import_fork.isNull && g.import_source.get == rows[i].id && g.import_profile.get == rows[i].profile && g.model.get == "gemini-4-neon-high");
+            assert(switchState(g)["seed"] == Json(["from_nid": Json(rows[i].id), "mode": Json("translated")]) && company.records.history(g.id.value, rows[i].id).map!(t => t.content).array == ["Port it", "Ported"]);
+            assert(g.launch_cwd.get("") == (i ? "" : rows[0].cwd));
+        }
+        assert(!imports.list(manu, "gemini-main").length);
+        // The client is waited for on another thread, which is given all it needs, while others use the database here. What
+        // has changed by then stops the import, and nothing of it is left.
+        {
+            import core.sync.semaphore : Semaphore;
+            import std.file : rename;
+
+            static void delegate() meanwhile;
+            static size_t waits;
+            aside = (job) {
+                auto done = new Semaphore;
+                background({ scope (exit) done.notify(); job(); });
+                if (++waits == 2) meanwhile();
+                assert(done.wait(20.seconds));
+            };
+            scope (exit) aside = null;
+            const here = Thread.getThis.id;
+            auto told = imports.teller;
+            scope (exit) imports.teller = told;
+            auto changed = new Semaphore;
+            imports.lister = (const Account a, string[string] env, string only) => [External("g-4", "Fourth", work, null, null, 2, null)];
+            imports.teller = (const Account a, string[string] env, string id) {
+                assert(Thread.getThis.id != here && env.length && changed.wait(20.seconds));
+                return told(a, env, id);
+            };
+            const row = imports.list(manu, "gemini-main")[0];
+            string taking(string handle, void delegate() change)
+            {
+                waits = 0;
+                meanwhile = { change(); changed.notify(); };
+                return collectExceptionMsg(imports.take(manu, wants(row, handle)));
+            }
+
+            long all() => company.db.get("SELECT (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM staff) AS n")["n"].get!long;
+            const had = all;
+            assert(taking("ivy", { company.db.run("UPDATE staff SET status='retired' WHERE id=?", manu); }) == "Only a human manager can import external sessions.");
+            company.db.run("UPDATE staff SET status='active' WHERE id=?", manu);
+            assert(taking("ivy", { company.db.run("UPDATE accounts SET disabled_at=? WHERE name='gemini-main'", now()); }) == "Choose a runnable account with a session profile.");
+            company.db.run("UPDATE accounts SET disabled_at=NULL WHERE name='gemini-main'");
+            assert(taking("ivy", { rename(work, work ~ "-moved"); }) == SOURCE_CHANGED);
+            rename(work ~ "-moved", work);
+            assert(taking("cy", {}) == "Handle @cy is taken" && all == had);
+            // Other changes to the accounts meanwhile do no harm.
+            assert(taking("ivy", {
+                foreach (i; 0 .. 20)
+                {
+                    AccountSpec more = {name: "more-" ~ i.to!string, provider: "claude", kind: AccountKind.profile, value: buildPath(root, "profiles", "more")};
+                    company.accounts.define(more);
+                    assert(company.accounts.all.length > i);
+                }
+            }) is null && all == had + 2);
+        }
+        // What the client said when it could not is not shown.
+        imports.lister = (const Account a, string[string] env, string only) => [External("g-3", "Third", work, null, null, 2, null)];
+        imports.teller = delegate AgentBackend.Told(const Account a, string[string] env, string id) { throw new Exception("secret"); };
+        assert(collectExceptionMsg(imports.take(manu, wants(imports.list(manu, "gemini-main")[0], "hal"))) == "Could not read the selected Gemini session. Check the runtime installation and source session.");
+    }
     // A handle that is taken leaves nothing behind.
     thread.id = "019-u";
-    imports.lister = (const Account a, string only) => [External("019-u", "Another", gone, null, null, 1, rollout)];
+    imports.lister = (const Account a, string[string] env, string only) => [External("019-u", "Another", gone, null, null, 1, rollout)];
     const sessions = company.db.get("SELECT COUNT(*) AS n FROM sessions")["n"].get!long;
     assert(collectExceptionMsg(imports.take(manu, thread)) == "Handle @cy is taken" && company.db.get("SELECT COUNT(*) AS n FROM sessions")["n"].get!long == sessions);
 }

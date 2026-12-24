@@ -10,6 +10,7 @@ import std.typecons : Nullable;
 
 public import headcount.agent.account;
 public import headcount.agent.externals : External;
+import headcount.agent.planuse : WeeklyRead;
 public import headcount.agent.profile : nativeProfile, profileDir;
 public import headcount.agent.record : RecordLine, Sending, Turnlet;
 public import headcount.agent.session;
@@ -258,6 +259,29 @@ abstract class AgentBackend
     Written branched(const string[] entries) const
     {
         return Written.init;
+    }
+
+    /// What a client tells of one of its sessions.
+    static struct Told
+    {
+        string[] entries; /// its history, as entries of a session's record
+        string model; /// what it last ran on, where the client says
+    }
+
+    /**
+     * Whether a session's history must be asked of its client (`told`), which keeps no transcript that can be read.
+     * The first turn of a session taken in then has the client copy the original (`TurnSpec.forks`): only what the
+     * company holds on to is ever made in the client.
+     */
+    bool tellsSessions() const
+    {
+        return false;
+    }
+
+    /// Ask the client for the history of the session `id`, which it leaves as it is. Waits for the client: for a thread of its own.
+    Told told(const Account a, string[string] env, string id) const
+    {
+        throw new Exception(label ~ " sessions cannot be read.");
     }
 
     /// What became of a session that was to be put away in its client's archive.
@@ -634,6 +658,15 @@ abstract class AgentBackend
         import headcount.agent.readings : noReading;
 
         return noReading("No probe for provider " ~ id);
+    }
+
+    /**
+     * Ask this backend's client only how much is left of the weekly limits of an account that is on a plan (`planned`),
+     * to tell from the change what turns used. It waits for the client.
+     */
+    WeeklyRead weekly(const Account a, string[string] env, string cwd) const
+    {
+        return WeeklyRead(null, "No probe for provider " ~ id);
     }
 
     /// The environment variable this backend's client reads an API key from; null when it takes none that way.
