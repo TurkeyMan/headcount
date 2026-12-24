@@ -29,7 +29,7 @@ import records = headcount.records;
 import takingIn = headcount.company.imports;
 import headcount.records : Records;
 import headcount.service.update : Updates;
-import headcount.web.files : staticPath, WebFile, WebFiles;
+import headcount.web.files : page, staticPath, WebFile, WebFiles;
 import headcount.web.signin;
 
 /// A request as the server sees it, independent of the HTTP library.
@@ -298,7 +298,7 @@ final class Web
         return Reply(status, "application/json; charset=utf-8", cast(const(ubyte)[]) body.toString);
     }
 
-    private static Reply page(int status, string body, string type = "text/html; charset=utf-8")
+    private static Reply html(int status, string body, string type = "text/html; charset=utf-8")
     {
         return Reply(status, type, cast(const(ubyte)[]) body);
     }
@@ -486,7 +486,7 @@ final class Web
             import std.array : replace;
 
             const first = store.hasUsers ? "" : "<p>Set up the first administrator from the Serve host with <code>headcount auth-bootstrap</code>.</p>";
-            auto reply = page(200, (cast(string) file.get.content).replace("<!--bootstrap-->", first));
+            auto reply = html(200, (cast(string) file.get.content).replace("<!--bootstrap-->", first));
             reply.headers["Content-Security-Policy"] = AUTH_PAGE_POLICY;
             return reply;
         }
@@ -581,12 +581,18 @@ final class Web
             auto file = files.file(name);
             return file.isNull ? missingFile() : webFile(file.get);
         }
+        // A folder with a page of its own opens that.
+        if (company is null && member && name.length)
+        {
+            auto own = files.file(name ~ "/index.html");
+            if (!own.isNull) return pathname.endsWith("/") ? webFile(own.get) : redirect(308, pathname ~ "/");
+        }
         if (company !is null && !beyondRoot) return redirect(308, "/c/" ~ company ~ "/");
         if (!member)
         {
             auto first = visible(who);
             if (first.length) return redirect(303, "/c/" ~ first[0].id ~ "/");
-            return page(403, `<!doctype html><meta charset="utf-8"><title>Company access</title><p>No company access. Ask a Serve administrator for a grant.</p><p><a href="/account">Account settings</a></p>`);
+            return html(403, `<!doctype html><meta charset="utf-8"><title>Company access</title><p>No company access. Ask a Serve administrator for a grant.</p><p><a href="/account">Account settings</a></p>`);
         }
         auto file = files.file("index.html");
         return file.isNull ? missingFile() : webFile(file.get);
@@ -1453,6 +1459,34 @@ unittest
         const text = (() @trusted => cast(string) sent.data.idup)();
         assert(text.canFind("Content-Length: 0\r\n") == length && !text.canFind("Content-Type") && text.endsWith("\r\n\r\n"), text);
     }
+}
+
+/// Serve a client's files at a port of their own, to whoever asks. Nothing else of this server can be reached there. The client is told to ask `server`.
+auto listenForPages(WebFiles files, string server, ushort port, string address = "127.0.0.1")
+{
+    import vibe.http.common : httpMethodString;
+    import vibe.http.server : HTTPServerOption, HTTPServerRequest, HTTPServerResponse, HTTPServerSettings, listenHTTP;
+
+    auto settings = new HTTPServerSettings;
+    settings.port = port;
+    settings.bindAddresses = [address];
+    settings.maxRequestSize = 1; // nothing is sent here
+    settings.options = HTTPServerOption.none;
+    version (Posix) settings.options |= HTTPServerOption.reuseAddress;
+    settings.serverString = null;
+    return listenHTTP(settings, (scope HTTPServerRequest req, scope HTTPServerResponse res) @trusted {
+        const found = files.page(server, httpMethodString(req.method), req.requestURI, req.headers.get("If-None-Match", null));
+        res.statusCode = found.status;
+        if (found.location.length) res.headers["Location"] = found.location;
+        foreach (name, value; ["X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"]) res.headers[name] = value;
+        if (found.tag.length)
+        {
+            res.headers["ETag"] = found.tag;
+            res.headers["Cache-Control"] = "no-cache"; // kept, but asked about each time: an update shows at once
+        }
+        if (found.status == 200) res.writeBody(found.file.content, found.file.type);
+        else writeNothing(res);
+    });
 }
 
 // A long record, read on a worker thread while the request that asked waits without holding the server's.
