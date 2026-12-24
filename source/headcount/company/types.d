@@ -28,6 +28,15 @@ class HeadcountError : Exception
     }
 }
 
+/// Nothing was saved, because what was to be replaced is no longer what the caller had read.
+class ChangedMeanwhile : HeadcountError
+{
+    this(string msg)
+    {
+        super(msg);
+    }
+}
+
 /// Why a server could not start, for a program that starts one and acts on the exit code.
 class CannotServe : HeadcountError
 {

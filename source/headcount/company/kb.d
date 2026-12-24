@@ -25,6 +25,7 @@ struct KbWrite
     Nullable!(string[]) tags;
     Nullable!string note; /// what this revision changed
     string[] about; /// references to link the article to
+    Nullable!long expected; /// the version the author had read, 0 for none: at any other nothing is saved
 }
 
 /// What a save produced.
@@ -245,9 +246,23 @@ final class Kb
             fail("Articles are short by design (max " ~ KB_MAX.to!string ~ " chars, got " ~ p.body.get.jsLength.to!string
                 ~ "). Split it into focused articles that reference each other.");
         return db.tx({
-            const wanted = bare(p.slug.get(""));
+            auto wanted = bare(p.slug.get(""));
             auto existing = db.one!KbArticle("SELECT * FROM kb_articles WHERE slug=?", wanted);
             KbArticle a;
+            if (!p.expected.isNull)
+            {
+                if (p.slug.isNull && p.expected.get) fail("Name the article by its slug to save over a version of it.");
+                // The article meant is the one a new article would be called, however its slug was written: no other may come beside it.
+                if (existing.isNull)
+                {
+                    wanted = slugify(p.slug.isNull ? p.title.get("") : wanted);
+                    existing = db.one!KbArticle("SELECT * FROM kb_articles WHERE slug=?", wanted);
+                }
+                const read = p.expected.get, there = existing.isNull ? 0 : existing.get.version_;
+                if (read != there)
+                    throw new ChangedMeanwhile(!there ? "There is no article kb:" ~ wanted ~ " any more." : !read ? "There is an article kb:" ~ wanted ~ " already."
+                        : "This article is at version " ~ there.to!string ~ " now, not " ~ read.to!string ~ ".");
+            }
             if (!existing.isNull)
             {
                 a = existing.get;
@@ -260,7 +275,8 @@ final class Kb
             else
             {
                 if (!p.title.get("").length || !p.body.get("").length) fail("A new article needs both title and body");
-                const base = slugify(p.slug.isNull ? p.title.get : wanted);
+                // With an expectation it is the slug just looked for, and nothing has it.
+                const base = !p.expected.isNull ? wanted : slugify(p.slug.isNull ? p.title.get : wanted);
                 a = KbArticle(ArticleId.init, base, p.title.get, p.body.get, 1);
                 for (auto n = 2; db.get("SELECT 1 FROM kb_articles WHERE slug=?", a.slug).found; n++) a.slug = base ~ "-" ~ n.to!string;
                 a.id = ArticleId(db.insert("INSERT INTO kb_articles (slug,title,body,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
@@ -309,12 +325,17 @@ final class Kb
             article(slug).id);
     }
 
+    /// Take an article out of use. That is a version of its own with the same text, so that nobody who read the one before revives it unawares.
     void archive(string slug, StaffId by)
     {
-        const a = article(slug);
-        db.run("UPDATE kb_articles SET archived=1, updated_at=? WHERE id=?", now(), a.id);
-        company.events.emit(Emit(type: "kb.archived", entity: company.refer(a.id), actor: by, tags: company.tags.of(company.refer(a.id)),
-            summary: "KB kb:" ~ a.slug ~ " archived by @" ~ company.org.staff(by).handle));
+        db.tx({
+            const a = article(slug);
+            if (a.archived) return;
+            db.run("UPDATE kb_articles SET archived=1, version=version+1, updated_at=? WHERE id=?", now(), a.id);
+            db.run("INSERT INTO kb_revisions (article_id,version,title,body,author_id,note,created_at) VALUES (?,?,?,?,?,'archived',?)", a.id, a.version_ + 1, a.title, a.body, by, now());
+            company.events.emit(Emit(type: "kb.archived", entity: company.refer(a.id), actor: by, tags: company.tags.of(company.refer(a.id)),
+                summary: "KB kb:" ~ a.slug ~ " archived by @" ~ company.org.staff(by).handle));
+        });
     }
 
     // ── what sessions are started with ──
@@ -526,7 +547,8 @@ final class Kb
 
 unittest
 {
-    import std.exception : collectExceptionMsg;
+    import std.array : replicate;
+    import std.exception : collectException, collectExceptionMsg;
     import std.string : startsWith;
     import std.typecons : Nullable;
 
@@ -557,16 +579,35 @@ unittest
     company.kb.archive("kb:sqlite-tips", manu);
     assert(company.kb.show("sqlite-tips").archived && company.kb.startupArticle("kb:sqlite-tips").isNull);
     auto revised = company.kb.save(KbWrite(by: bob, slug: S("KB:sqlite-tips"), body: S("Use WAL mode. Checkpoint with care."), about: ["kb:sqlite-tips-2"]));
-    assert(revised.version_ == 2 && revised.tags.length == 2);
+    assert(revised.version_ == 3 && revised.tags.length == 2);
     auto latest = company.kb.show("kb:sqlite-tips");
-    assert(latest.title == "SQLite Tips" && latest.version_ == 2 && latest.updated_by == "@bob" && !latest.archived);
+    assert(latest.title == "SQLite Tips" && latest.version_ == 3 && latest.updated_by == "@bob" && !latest.archived);
     assert(latest.related.length == 1 && latest.body == "Use WAL mode. Checkpoint with care.");
     auto original = company.kb.show("kb:sqlite-tips", 1);
-    assert(original.body == "Use WAL mode for concurrent readers." && original.version_ == 1 && original.latest_version == 2);
+    assert(original.body == "Use WAL mode for concurrent readers." && original.version_ == 1 && original.latest_version == 3);
     assert(collectExceptionMsg(company.kb.show("kb:sqlite-tips", 9)) == "kb:sqlite-tips has no version 9");
+    // Whoever says what they read replaces only that.
+    auto based(string slug, long read) => company.kb.save(KbWrite(by: ada, slug: S(slug), title: S("Based"), body: S("On what was read."), expected: Nullable!long(read)));
+    string outdated(string slug, long read) => collectException!ChangedMeanwhile(based(slug, read)).msg;
+    assert(outdated("kb:sqlite-tips", 1) == "This article is at version 3 now, not 1." && company.kb.show("kb:sqlite-tips").version_ == 3);
+    assert(outdated("kb:sqlite-tips", 0) == "There is an article kb:sqlite-tips already.");
+    assert(outdated("kb:gone", 3) == "There is no article kb:gone any more.");
+    assert(based("kb:based", 0).version_ == 1 && based("kb:based", 1).version_ == 2);
+    // However the slug is written, it is that article, and one found by its title is there already too.
+    assert(outdated("SQLite Tips", 0) == "There is an article kb:sqlite-tips already." && based("KB:Based!", 2).slug == "kb:based");
+    assert(collectException!ChangedMeanwhile(company.kb.save(KbWrite(by: ada, title: S("SQLite Tips"), body: S("Mine."), expected: Nullable!long(0)))).msg == "There is an article kb:sqlite-tips already.");
+    assert(collectExceptionMsg(company.kb.save(KbWrite(by: ada, title: S("SQLite Tips"), body: S("Mine."), expected: Nullable!long(3)))) == "Name the article by its slug to save over a version of it.");
+    // Also where the slug is cut short right after a dash, which a second cutting would take off.
+    const full = "a".replicate(59);
+    assert(based(full, 0).slug == "kb:" ~ full && based(full ~ "-bcd", 0).slug == "kb:" ~ full ~ "-" && outdated(full ~ "-bcd", 0).length);
+    // One archived since it was read stays so. Whoever has read it archived may bring it back.
+    company.kb.archive("kb:based", manu);
+    company.kb.archive("kb:based", manu); // it is already
+    assert(outdated("kb:based", 3) == "This article is at version 4 now, not 3." && company.kb.show("kb:based").archived);
+    assert(company.kb.history("based")[0].note.get == "archived" && based("kb:based", 4).version_ == 5 && !company.kb.show("kb:based").archived);
     auto history = company.kb.history("sqlite-tips");
-    assert(history.length == 2 && history[0].version_ == 2 && history[0].author == "@bob" && history[1].note.get == "first");
-    assert(company.kb.startupArticle("kb:sqlite-tips").get == StartupArticle("kb:sqlite-tips", 2, "Use WAL mode. Checkpoint with care."));
+    assert(history.length == 3 && history[0].version_ == 3 && history[0].author == "@bob" && history[1].note.get == "archived" && history[2].note.get == "first");
+    assert(company.kb.startupArticle("kb:sqlite-tips").get == StartupArticle("kb:sqlite-tips", 3, "Use WAL mode. Checkpoint with care."));
 
     // Guidance and criteria are empty until a manager saves them.
     assert(company.kb.startupGuidance().isNull && company.kb.reviewCriteria().company.length == 0 && company.kb.reviewCriteria().roles[0].slug == "dba");

@@ -1132,6 +1132,51 @@ unittest
     assert(unread(account(r, AFTER), ASKED) == "The usage of codex could not be read: Not signed in.");
 }
 
+// A save over what was changed since it was read, as a client sends it.
+unittest
+{
+    import std.digest.sha : sha256Of;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+    import std.uuid : randomUUID;
+
+    import headcount.company : testCompany;
+    import headcount.company.org : Hire;
+    import headcount.web.files : WebFiles;
+    import headcount.web.server : Mount, testRequest, Web;
+    import headcount.web.signin : Grant, Registration, SignIn;
+
+    const dir = buildPath(tempDir, "headcount-late-save-" ~ randomUUID().toString);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    write(buildPath(dir, "index.html"), "<p>app");
+    auto company = testCompany();
+    scope (exit) company.db.close();
+    const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id;
+    auto store = new SignIn(buildPath(dir, "auth.db"));
+    scope (exit) store.close();
+    store.hasher = (string password, const ubyte[] salt) => sha256Of(cast(const(ubyte)[]) password ~ salt).dup;
+    store.createUser(Registration("manu", Nullable!string.init, "Manu", "correct horse battery"), Nullable!(Grant[])([Grant(0, "main", manu.value)]));
+    auto web = new Web(store, [Mount("main", "Main", company)], new WebFiles(dir));
+    web.routes = companyRoutes();
+    const signedIn = web.serve(testRequest("POST", "/api/auth/login", null, `{"login":"manu","password":"correct horse battery"}`));
+    const cookie = signedIn.headers["Set-Cookie"].matchFirst(ctRegex!`=([^;]+)`)[1].idup;
+    Json use(string tool, string arguments, int status)
+    {
+        const got = web.serve(testRequest("POST", "/api/tool/" ~ tool, cookie, arguments));
+        assert(got.status == status, got.text);
+        return parseJsonString(got.text);
+    }
+
+    use("kb_write", `{"slug":"guide","title":"Guide","body":"One.","expected_version":0}`, 200);
+    use("kb_write", `{"slug":"guide","body":"Two.","expected_version":1}`, 200);
+    auto late = use("kb_write", `{"slug":"guide","body":"Mine.","expected_version":1}`, 409);
+    assert(late["code"] == "VERSION_CHANGED" && late["error"] == "This article is at version 2 now, not 1." && company.kb.show("guide").body == "Two.");
+    use("context_set", `{"key":"note","value":"One","expected_updated_at":""}`, 200);
+    late = use("context_set", `{"key":"note","value":"Mine","expected_updated_at":""}`, 409);
+    assert(late["code"] == "VERSION_CHANGED" && company.memories.get(company.org.staff(manu), "me", "note").value == "One");
+}
+
 unittest
 {
     import std.exception : collectExceptionMsg;
