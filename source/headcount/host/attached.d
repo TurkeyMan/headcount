@@ -10,6 +10,7 @@ module headcount.host.attached;
 import core.thread : Thread;
 
 import vibe.core.core : runTask;
+import vibe.core.log : LogLevel, setLogLevel;
 import vibe.core.sync : createSharedManualEvent, ManualEvent;
 
 /// What the server exits with when it is to be started again by its parent.
@@ -92,6 +93,8 @@ void whenLetGo(void delegate() nothrow then)
         for (;;)
         {
             const got = some(room[]);
+            // With the parent gone nobody reads what is written. vibe takes a line it cannot write for a fault in the program.
+            if (!got.length) setLogLevel(LogLevel.none);
             if (!got.length || commands.stops(got)) break;
         }
         leash.dropped.emit();
