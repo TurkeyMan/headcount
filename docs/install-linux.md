@@ -34,7 +34,7 @@ sudo chown -R headcount:headcount /opt/headcount
 
 The user owns the folder because the server puts its own updates there.
 
-Install `git` and the agents' own programs, such as Claude Code, and sign in to them as this user:
+Install `git`, `bubblewrap` and the agents' own programs, such as Claude Code, and sign in to them as this user:
 `sudo -iu headcount`, then `claude`.
 
 ## 2. Start it
@@ -45,6 +45,18 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now headcount
 journalctl -u headcount -f
 ```
+
+The server keeps each agent to its own folders with bubblewrap. An agent sees its home, the folders it was given, the
+system's programs and the sign-in of its own client. It does not see other agents' homes, the databases or
+`headcount.conf`. Two limits to that:
+
+- An agent on Gemini sees all of `~/.gemini`.
+- Agents have the machine's network, so they reach what listens on it.
+
+To let every agent read something more, such as a shared toolchain, name it: `agent_readable = ["/opt/toolchain"]`. When
+bubblewrap is missing or does not work, no agent runs and the journal says why. Ubuntu 24.04 forbids it to ordinary users
+until `kernel.apparmor_restrict_unprivileged_userns` is 0. `agent_isolation = off` runs them without
+it; they can then read and change everything this user can, the databases and all sign-ins included.
 
 Up to 100 agents work at once, in all companies together. On a small machine, say in `headcount.conf` how many it can bear,
 such as `max_agents = 20`. The server takes up a change to that line within seconds, without a restart. Agents above the

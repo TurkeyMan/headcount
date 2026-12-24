@@ -126,6 +126,7 @@ final class HostLoop : Host
         {
             mirrors = new Mirrors(company, turns.mail, &log, options.mirrorRoot);
             company.homeCleanup.releasing = &mirrors.releaseHome;
+            turns.mirrorsFor = &mirrors.mirrorsFor;
             forge = new ForgeWork(company, turns.mail, &log);
             forge.merged = &mirrors.advance;
             artifacts = new ArtifactWork(company, turns.mail, &log);

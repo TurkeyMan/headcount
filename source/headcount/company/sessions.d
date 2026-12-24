@@ -248,14 +248,12 @@ final class Sessions
     string[] writableDirs(SessionId id)
     {
         import std.algorithm : canFind;
-        import vibe.data.json : deserializeJson;
 
         const x = get(id);
         string[] dirs;
         if (x.home_dir.get("").length) dirs ~= x.home_dir.get;
-        foreach (row; db.all("SELECT workdirs FROM tickets WHERE assignee_id=? AND status NOT IN ('done','cancelled')", x.staff_id))
-            foreach (dir; deserializeJson!(string[])(row["workdirs"].get!string))
-                if (!dirs.canFind(dir)) dirs ~= dir;
+        foreach (dir; company.workdirs.ofTickets(x.staff_id))
+            if (!dirs.canFind(dir)) dirs ~= dir;
         return dirs;
     }
 

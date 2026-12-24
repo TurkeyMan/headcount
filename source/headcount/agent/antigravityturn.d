@@ -22,6 +22,7 @@ import vibe.data.json : Json, parseJsonString;
 
 import headcount.agent.client : Child, Heard, Inbox;
 import headcount.agent.record : Turnlet;
+import headcount.agent.sandbox : confined;
 import headcount.agent.turn;
 
 /// The client's own shell and file tools, which a role with full shell access may use.
@@ -506,7 +507,13 @@ final class AntigravityRun : LiveTurn
             command = agyCommand(spec.env.length ? spec.env : environment.toAA);
         }
         // Its shell tools run in whatever console it has: it is given this program's, so that none of them opens a window.
-        try child = new Child(command ~ ["acp", "--disable-telemetry"], spec.env, spec.cwd, inbox, true);
+        try child = new Child(confined(spec.sight, spec.home, spec.cwd, spec.env, command ~ ["acp", "--disable-telemetry"], (ref box) {
+            import std.path : buildPath;
+
+            // Its sign-in and its sessions lie together in one folder, which has not been taken apart: it sees all of it.
+            box.opens(buildPath(spec.env["HOME"], ".gemini"));
+            box.opensAs(tools.folder, tools.SHOWN);
+        }), spec.env, spec.cwd, inbox, true);
         catch (Exception e) throw new Exception("Antigravity could not be started: " ~ e.msg);
 
         const init = request("initialize", Json(["protocolVersion": Json(1),
