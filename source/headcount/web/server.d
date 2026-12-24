@@ -20,7 +20,7 @@ import vibe.data.json : Json, parseJsonString, serializeToJson;
 
 import headcount.company : Company;
 import headcount.company.founding : establish, Founding, unfounded;
-import headcount.company.types : HeadcountError, Staff, StaffId, StaffKind, StaffStatus;
+import headcount.company.types : ChangedMeanwhile, HeadcountError, Staff, StaffId, StaffKind, StaffStatus;
 import records = headcount.records;
 import takingIn = headcount.company.imports;
 import headcount.records : Records;
@@ -237,6 +237,13 @@ final class Web
             return reply;
         }
         catch (BadRequest e) return json(400, refusal("Invalid request"));
+        catch (ChangedMeanwhile e)
+        {
+            // Told apart from other refusals, so that a client can offer what is there now.
+            auto why = refusal(e.msg);
+            why["code"] = "VERSION_CHANGED";
+            return json(409, why);
+        }
         catch (HeadcountError e) return json(400, refusal(e.msg));
         catch (Exception e)
         {
@@ -1149,6 +1156,7 @@ unittest
         j["write"] = call.mayWrite;
         return j;
     }), Route("POST", cast(Regex!char) ctRegex!`^/api/echo/(\w+)$`, (ref Call call) {
+        if (call.captures[0] == "changed") throw new ChangedMeanwhile("It is another now.");
         auto j = Json.emptyObject;
         j["name"] = call.captures[0];
         j["body"] = call.body;
@@ -1202,6 +1210,8 @@ unittest
     auto echoed = reply(web.serve(testRequest("POST", "/api/echo/hello?x=1", cookie, `{"a":[1]}`)));
     assert(echoed["name"] == "hello" && echoed["body"]["a"][0] == 1);
     assert(web.serve(testRequest("POST", "/api/echo/hello", cookie, "{not json")).status == 400);
+    auto late = web.serve(testRequest("POST", "/api/echo/changed", cookie, "{}"));
+    assert(late.status == 409 && reply(late)["code"] == "VERSION_CHANGED" && reply(late)["error"] == "It is another now.");
 
     // A cookie alone is not enough to act: the request must come from our own pages, as the same user.
     auto forged = testRequest("POST", "/api/echo/x", cookie, "{}");

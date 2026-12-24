@@ -4,6 +4,7 @@
  */
 module headcount.company.memories;
 
+import core.time : msecs;
 import std.algorithm : any, canFind, filter, map, min;
 import std.array : array, join;
 import std.conv : to;
@@ -11,7 +12,7 @@ import std.regex : ctRegex, matchFirst, replaceAll;
 import std.string : startsWith, strip;
 import std.typecons : Nullable;
 
-import headcount.db : DB, found, now;
+import headcount.db : DB, found, now, parseTime, timestamp;
 import headcount.company : Company;
 import headcount.company.events : Emit;
 import headcount.company.types;
@@ -146,6 +147,7 @@ final class Memories
 {
     private Company company;
     private DB db;
+    private string latest; // when a memory was last saved here
 
     this(Company company)
     {
@@ -190,8 +192,11 @@ final class Memories
             || db.get("SELECT 1 FROM tickets WHERE assignee_id=? AND project_id=? AND status NOT IN ('done','cancelled')", staffId, projectId).found;
     }
 
-    /// Save a memory. A null summary keeps the stored one; an empty one clears it, and the index then shows the body's first line.
-    void set(const Staff by, string scopeName, string key, string value, Nullable!string summary = Nullable!string.init)
+    /**
+     * Save a memory. A null summary keeps the stored one; an empty one clears it, and the index then shows the body's first line.
+     * `expected` is when the memory was last changed as the caller had read it, empty when it was not there: with anything else there now, nothing is saved.
+     */
+    void set(const Staff by, string scopeName, string key, string value, Nullable!string summary = Nullable!string.init, Nullable!string expected = Nullable!string.init)
     {
         if (value.jsLength > CTX_MAX)
             fail("Memory bodies are capped at " ~ CTX_MAX.to!string ~ " characters. Split the memory, or put long work material on the ticket or in the vault (reusable knowledge in the knowledge base) and keep a pointer here.");
@@ -205,11 +210,23 @@ final class Memories
                 fail("A memory summary is one line for the index (max " ~ LINE.to!string ~ " chars, got " ~ summary.get.jsLength.to!string ~ ").");
         }
         db.tx({
-            auto previous = db.get("SELECT value, summary FROM context WHERE owner_type=? AND owner_id=? AND key=?", target.owner.kind, target.owner.row, key);
+            auto previous = db.get("SELECT value, summary, updated_at FROM context WHERE owner_type=? AND owner_id=? AND key=?", target.owner.kind, target.owner.row, key);
+            if (!expected.isNull)
+            {
+                const there = previous.found ? previous["updated_at"].get!string : "";
+                if (there != expected.get)
+                    throw new ChangedMeanwhile(!there.length ? `There is no memory "` ~ key ~ `" any more.` : !expected.get.length ? `There is a memory "` ~ key ~ `" already.`
+                        : `The memory "` ~ key ~ `" was changed at ` ~ there ~ `, after it was read.`);
+            }
             const line = !summary.isNull ? summary.get : previous.found ? previous["summary"].get!string : "";
+            // The time tells one state of a memory from another, so no two get the same, however soon they follow each other.
+            auto at = now();
+            foreach (before; [latest, previous.found ? previous["updated_at"].get!string : ""])
+                if (before >= at && !parseTime(before).isNull) at = timestamp(parseTime(before).get + 1.msecs);
+            latest = at;
             db.run(`INSERT INTO context (owner_type,owner_id,key,value,summary,updated_by,updated_at) VALUES (?,?,?,?,?,?,?)
                 ON CONFLICT (owner_type,owner_id,key) DO UPDATE SET value=excluded.value, summary=excluded.summary, updated_by=excluded.updated_by, updated_at=excluded.updated_at`,
-                target.owner.kind, target.owner.row, key, value, line, by.id, now());
+                target.owner.kind, target.owner.row, key, value, line, by.id, at);
             if (!previous.found || previous["value"].get!string != value || previous["summary"].get!string != line)
                 announce(by, target, key, previous.found ? "updated" : "added");
         });
@@ -319,7 +336,7 @@ final class Memories
 unittest
 {
     import std.array : replicate;
-    import std.exception : collectExceptionMsg;
+    import std.exception : collectException, collectExceptionMsg;
     import std.typecons : Nullable;
 
     import vibe.data.json : Json;
@@ -368,6 +385,28 @@ unittest
         == "Memory bodies are capped at 32768 characters. Split the memory, or put long work material on the ticket or in the vault (reusable knowledge in the knowledge base) and keep a pointer here.");
     assert(collectExceptionMsg(company.memories.set(ada, "me", "k", "v", Nullable!string("s".replicate(161))))
         == "A memory summary is one line for the index (max 160 chars, got 161).");
+    // Whoever says what they read replaces only that.
+    void based(string key, string read)
+    {
+        company.memories.set(ada, "me", key, "Based on it", Nullable!string.init, Nullable!string(read));
+    }
+
+    string outdated(string key, string read) => collectException!ChangedMeanwhile(based(key, read)).msg;
+    const last = company.memories.get(ada, "me", "build quirk").updated_at;
+    assert(outdated("build quirk", "2020-01-01T00:00:00.000Z") == `The memory "build quirk" was changed at ` ~ last ~ ", after it was read.");
+    assert(outdated("build quirk", "") == `There is a memory "build quirk" already.` && outdated("gone", last) == `There is no memory "gone" any more.`);
+    assert(company.memories.get(ada, "me", "build quirk").value == "First line of the body\nmore");
+    based("build quirk", last);
+    based("fresh", "");
+    // Saves that fall on one tick of the clock are still told apart, also when the memory was gone in between.
+    company.db.run("UPDATE context SET updated_at='2999-01-01T00:00:00.000Z' WHERE key='fresh'");
+    based("fresh", "2999-01-01T00:00:00.000Z");
+    assert(company.memories.get(ada, "me", "fresh").updated_at == "2999-01-01T00:00:00.001Z" && outdated("fresh", "2999-01-01T00:00:00.000Z").length);
+    company.memories.drop(ada, "me", "fresh");
+    based("fresh", "");
+    assert(company.memories.get(ada, "me", "fresh").updated_at == "2999-01-01T00:00:00.002Z" && outdated("fresh", "2999-01-01T00:00:00.001Z").length);
+    assert(company.memories.get(ada, "me", "build quirk").value == "Based on it");
+    company.memories.drop(ada, "me", "fresh");
     assert(collectExceptionMsg(company.memories.get(ada, "me", "nope")) == `No memory "nope" in me. Keys: build quirk`);
     assert(collectExceptionMsg(company.memories.get(bob, "me", "nope")) == `No memory "nope" in me. It has none.`);
 

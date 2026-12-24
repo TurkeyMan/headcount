@@ -49,12 +49,13 @@ struct ContextSet
     @doc("Markdown body") string value;
     @doc(SCOPE) Nullable!string scope_;
     @doc(`One line for the index (max 160 chars). Omit to keep the stored summary; "" uses the body's first line.`) Nullable!string summary;
+    @doc("The updated_at you read the memory with, or empty when it was not there: if it was changed since, nothing is saved") Nullable!string expected_updated_at;
 }
 
 @tool("context_set", "Save a memory in side-context: state that should outlive this session but is not company-wide knowledge (that belongs in the knowledge base). Sessions see only the index of key and summary at start and in whoami; the Markdown body is read on demand with context_get. Bodies up to 32768 characters. Keep memories current and delete stale ones.")
 string contextSet(ref Caller c, ContextSet a)
 {
-    c.company.memories.set(c.company.org.staff(c.staff), a.scope_.get("me"), a.key, a.value, a.summary);
+    c.company.memories.set(c.company.org.staff(c.staff), a.scope_.get("me"), a.key, a.value, a.summary, a.expected_updated_at);
     return "Saved " ~ a.scope_.get("me") ~ "/" ~ a.key;
 }
 
@@ -274,12 +275,13 @@ struct KbWriteArgs
     @doc(TAGS) Nullable!(string[]) tags;
     @doc("One line on what changed and why") Nullable!string note;
     @doc(`Related references, e.g. ["C-5","T-12"]`) @optional string[] about;
+    @doc("The version you read, or 0 when the article was not there: if it is at another by now, nothing is saved") Nullable!long expected_version;
 }
 
 @tool("kb_write", "Create or update a knowledge base article. The KB holds reusable knowledge: how something works, conventions and decisions others (or a future you) will need. It is not for work records: ticket progress, findings and evidence go on the ticket (ticket_note, items, result), review verdicts in review_submit, files in vault_store, handovers in handover_give. Keep each article short and about one thing; update the existing article rather than adding a near-duplicate. Pass slug to update; omit it to create.")
 SavedArticle kbWrite(ref Caller c, KbWriteArgs a)
 {
-    return c.company.kb.save(KbWrite(c.staff, a.slug, a.title, a.body, a.tags, a.note, a.about));
+    return c.company.kb.save(KbWrite(c.staff, a.slug, a.title, a.body, a.tags, a.note, a.about, a.expected_version));
 }
 
 struct Slug
