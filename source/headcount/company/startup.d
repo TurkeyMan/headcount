@@ -293,9 +293,9 @@ final class Startup
     {
         import vibe.data.json : serializeToJsonString;
 
-        import headcount.agent : agentBackend, Shell;
+        import headcount.agent : agentBackend;
         import headcount.company.reviews : REVIEW_POOL;
-        import headcount.company.roles : hostCodexSandbox;
+        import headcount.company.roles : accessOf;
 
         string[] parts;
         auto role = roleOf(s, me);
@@ -314,7 +314,7 @@ final class Startup
                 ~ "Open it as a draft as soon as the branch is pushed; the host marks it ready when its review passes. Record the PR URL in the ticket result. Never push master.";
         if (auto backend = agentBackend(s.runtime.get("claude")))
         {
-            const limits = backend.shellNotice(Shell(role.isNull ? Nullable!CodexSandbox.init : role.get.codex_sandbox, hostCodexSandbox()));
+            const limits = backend.shellNotice(accessOf(me, role).shell);
             if (limits.length) parts ~= limits;
         }
         const everyone = company.workdirs.shared_;

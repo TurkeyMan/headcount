@@ -48,11 +48,11 @@ final class Antigravity : AgentBackend
     }
 
     /// agy can search the web by itself, and a full-access shell uses the host's network: nothing is enforced.
-    override NetworkAccess network(Nullable!bool role, Shell shell) const
+    override NetworkAccess network(const Access may) const
     {
         import headcount.company.types : CodexSandbox;
 
-        return NetworkAccess(role, role.get(true), Enforcement.none, !shell.role.isNull && shell.role.get == CodexSandbox.full
+        return NetworkAccess(may.network, may.network.get(true), Enforcement.none, !may.shell.asked.isNull && may.shell.asked.get == CodexSandbox.full
                 ? "Gemini Full access: shell uses the host network; agy may auto-approve web searches"
                 : "Gemini Confined: native tool requests denied; agy may auto-approve web searches");
     }
@@ -61,7 +61,7 @@ final class Antigravity : AgentBackend
     {
         import headcount.company.types : CodexSandbox;
 
-        return "## Tools\n" ~ (!shell.role.isNull && shell.role.get == CodexSandbox.full
+        return "## Tools\n" ~ (!shell.asked.isNull && shell.asked.get == CodexSandbox.full
                 ? "Gemini (agy) Full access approves native shell and file requests. Commands start in the session home and inherit the host account’s filesystem and network access."
                 : "Gemini (agy) Confined denies native tool permission requests.") ~ " Antigravity may auto-approve workspace reads and web searches without asking Headcount.";
     }

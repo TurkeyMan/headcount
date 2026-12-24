@@ -38,6 +38,8 @@ struct StaffPatch
     Change!string effort; /// reset returns to the effort their role or model gives
     Nullable!string persona, name;
     Nullable!(string[]) expertise;
+    Change!bool network; /// reset takes the role's, as below
+    Change!CodexSandbox codex_sandbox;
 }
 
 /// A staff member as a colleague sees them: where they sit, what they run on, and what they are doing.
@@ -237,6 +239,10 @@ final class Org
                 const runtime = company.runtimes.resolve(next);
                 company.runtimes.checkEffort(runtime.account.isNull ? company.accounts.fallback : runtime.account, runtime.model, next.effort, runtime.provider);
             }
+            if ((patch.network.given || patch.codex_sandbox.given) && s.kind != StaffKind.agent) fail("@" ~ s.handle ~ " is a human; only agents have shell and network access.");
+            if (patch.network.given) next.network = patch.network.value.isNull ? Nullable!long.init : Nullable!long(patch.network.value.get ? 1 : 0);
+            if (patch.codex_sandbox.given) next.codex_sandbox = patch.codex_sandbox.value;
+            db.run("UPDATE staff SET network=?, codex_sandbox=? WHERE id=?", next.network, next.codex_sandbox, s.id);
             db.run("UPDATE staff SET model=?, account_id=?, effort=?, persona=?, name=?, name_custom=? WHERE id=?", next.model, next.account_id, next.effort,
                 patch.persona.isNull ? s.persona : patch.persona.get.length ? patch.persona : Nullable!string.init, name, patch.name.isNull ? s.name_custom : 1, s.id);
             return staff(s.id);

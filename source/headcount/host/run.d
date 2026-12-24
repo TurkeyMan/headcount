@@ -22,7 +22,7 @@ import vibe.data.json : Json, parseJsonString, serializeToJsonString;
 
 import headcount.agent.record : Turnlet;
 import headcount.background : background;
-import headcount.agent : Account, AccountKind, AgentBackend, agentBackend, LiveTurn, nativeProfile, NetworkAccess, Sending, Shell, WakeCause, profileDir, TurnResult, TurnSink, TurnSpec, Unanswered;
+import headcount.agent : Account, AccountKind, AgentBackend, agentBackend, LiveTurn, nativeProfile, NetworkAccess, Sending, WakeCause, profileDir, TurnResult, TurnSink, TurnSpec, Unanswered;
 import core.time : Duration, MonoTime, seconds;
 import headcount.company : Company;
 import headcount.company.events : BROADCAST_TYPE, Emit, PendingNotice;
@@ -189,18 +189,14 @@ final class Turns
     /// Whether a session's turn is in progress here.
     bool running(SessionId id) const => (id in live) !is null;
 
-    /// The network a session gets on its next turn: what its role asks for, as far as its backend and the operator allow.
+    /// The network a session gets on its next turn: what its agent's settings ask for, as far as its backend and the operator allow.
     NetworkAccess network(const Session s, const Staff me)
     {
-        import std.process : environment;
-        import headcount.company.roles : hostCodexSandbox;
+        import headcount.company.roles : accessOf;
 
-        auto role = company.startup.roleOf(s, me);
         const known = agentBackend(s.runtime.get("claude"));
         const backend = known is null ? agentBackend("claude") : known;
-        const setting = role.isNull || role.get.network.isNull ? Nullable!bool.init : Nullable!bool(role.get.network.get != 0);
-        return backend.network(setting, Shell(role.isNull ? Nullable!CodexSandbox.init : role.get.codex_sandbox, hostCodexSandbox(),
-            environment.get("HARNESS_CODEX_NETWORK", "") != "off"));
+        return backend.network(accessOf(me, company.startup.roleOf(s, me)));
     }
 
     // The environment a turn's processes get: its account's, and nothing of a Git checkout its home may lie in.
@@ -421,10 +417,9 @@ final class Turns
             spec.network = access.on;
             {
                 import std.file : thisExePath;
-                import headcount.company.roles : hostCodexSandbox;
+                import headcount.company.roles : accessOf;
 
-                auto role = company.startup.roleOf(s, me);
-                spec.confined = !Shell(role.isNull ? Nullable!CodexSandbox.init : role.get.codex_sandbox, hostCodexSandbox()).fullAccess;
+                spec.confined = !accessOf(me, company.startup.roleOf(s, me)).shell.fullAccess;
                 // A client that starts its own tool server is given this program, and what names the session to it.
                 auto context = db.context;
                 if (context !is null)
@@ -975,7 +970,9 @@ unittest
     import headcount.agent : Totals;
     import headcount.company : testCompany, testPosition;
     import headcount.company.context : CompanyContext;
-    import headcount.company.org : Hire;
+    import headcount.company.org : Hire, StaffPatch;
+    import headcount.company.roles : accessOf;
+    import headcount.company.types : Change;
     import headcount.tools : allTools;
 
     assert(secret(24).length == 48 && secret(24) != secret(24));
@@ -1112,6 +1109,26 @@ unittest
     assert(s.status == SessionStatus.queued && s.prompt.get == "As a prompt." && s.prompt_convs == "[7]" && s.turns == 2 && notes.canFind("STEER [notice]"));
     assert(company.events.carriedBy(first) == [left]);
     assert(s.network_told.get == "Web tools off (role); shell network not enforced on Claude");
+
+    // An agent's own settings go before the role's, which others in it keep. Cleared, the role's apply again. Each change is said.
+    const bee = company.org.hire(Hire(handle: "bee", kind: StaffKind.agent, position: "coder", manager: "manu")).id;
+    auto may(StaffId who)
+    {
+        auto turn = row(first);
+        turn.staff_id = who;
+        return turns.network(turn, company.org.staff(who));
+    }
+
+    company.org.set("ada", StaffPatch(network: Change!bool.set(true)));
+    assert(may(ada).on && !may(bee).on && may(ada).label == "Network on" && may(ada).label != s.network_told.get);
+    company.db.run("UPDATE positions SET network=1, codex_sandbox='full' WHERE slug='coder'");
+    company.org.set("ada", StaffPatch(network: Change!bool.set(false), codex_sandbox: Change!CodexSandbox.set(CodexSandbox.confined)));
+    assert(!may(ada).on && may(bee).on && may(ada).label == "Web tools off (agent); shell network not enforced on Claude");
+    auto coder = Nullable!Position(company.org.position("coder"));
+    assert(!accessOf(company.org.staff(ada), coder).shell.fullAccess && accessOf(company.org.staff(bee), coder).shell.fullAccess);
+    company.org.set("ada", StaffPatch(network: Change!bool.reset, codex_sandbox: Change!CodexSandbox.reset));
+    assert(may(ada).on && accessOf(company.org.staff(ada), coder).shell.fullAccess);
+    company.db.run("UPDATE positions SET network=0, codex_sandbox=NULL WHERE slug='coder'");
 
     // A turn someone asks to have stopped is told to stop, and the session goes idle whatever its backend then reports.
     company.db.run("UPDATE sessions SET prompt='Carry on.' WHERE id=?", first);

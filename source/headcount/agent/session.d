@@ -224,14 +224,25 @@ struct Warmth
     string note;
 }
 
-/// What the host and a role allow a session's shell.
+/// What the host and an agent's settings allow a session's shell.
 struct Shell
 {
-    Nullable!CodexSandbox role; /// the role's own setting, when it has one
+    Nullable!CodexSandbox asked; /// the agent's own setting, else their role's, when either has one
     CodexSandbox host; /// the host's default
     bool networkAllowed = true; /// false when the operator turned network off for every confined shell
 
-    bool fullAccess() const => role.get(host) == CodexSandbox.full;
+    bool fullAccess() const => asked.get(host) == CodexSandbox.full;
+}
+
+/// What an agent's settings let their sessions reach: their own, and their role's where they have none.
+struct Access
+{
+    Nullable!bool network; /// null inherits the default, which is on
+    bool own; /// the network setting is the agent's own
+    Shell shell;
+
+    /// Whose network setting it is, to be named to the agent.
+    string whose() const => own ? "agent" : "role";
 }
 
 /// How a turn's network is limited.
@@ -245,7 +256,7 @@ enum Enforcement : string
 /// The network a turn gets.
 struct NetworkAccess
 {
-    Nullable!bool role; /// the role's setting: null inherits the default, which is on
+    Nullable!bool asked; /// the setting: null inherits the default, which is on
     bool on;
     Enforcement enforced;
     string label; /// one line for the worker card and the agent's turn notice

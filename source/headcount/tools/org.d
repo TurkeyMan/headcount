@@ -220,15 +220,20 @@ struct StaffSet
     @doc("A reasoning effort reported for the chosen account/model, or null to inherit effort.") Change!string effort;
     Nullable!string persona, name;
     @doc("Topics this person holds context on") Nullable!(string[]) expertise;
+    @doc("Network access for this agent, whatever their role says: true or false; null takes the role's. The operator setting HARNESS_CODEX_NETWORK=off still wins. Nobody sets their own.") Change!bool network;
+    @doc("Shell access for this agent on native Codex and Gemini, whatever their role says: confined or full; null takes the role's. Human managers only.") Change!CodexSandbox codex_sandbox;
 }
 
-@tool("staff_set", `Change a staff member's own settings: model and account (overriding their position's defaults; "" clears the override), persona, or name. Model and account apply from the next session. Effort applies from the next turn when the live session inherits it. Explicit names are trimmed, must be 1–120 characters and contain no control characters; omit name to keep it. Handles never change. Requires management rights.`)
+@tool("staff_set", `Change a staff member's own settings: model and account (overriding their position's defaults; "" clears the override), shell and network access, persona, or name. Model and account apply from the next session. Effort applies from the next turn when the live session inherits it. Shell and network access apply from the next turn. Explicit names are trimmed, must be 1–120 characters and contain no control characters; omit name to keep it. Handles never change. Requires management rights.`)
 StaffCard staffSet(ref Caller c, StaffSet a)
 {
     requireManager(c);
     if (a.effort.given && !a.effort.value.isNull && (a.effort.value.get.length < 1 || a.effort.value.get.length > 40))
         fail("Bad arguments for staff_set: effort: String must contain " ~ (a.effort.value.get.length ? "at most 40" : "at least 1") ~ " character(s)");
-    return c.company.org.describe(c.company.org.set(a.handle, StaffPatch(a.model, a.account, a.effort, a.persona, a.name, a.expertise)));
+    if (a.codex_sandbox.given && !c.company.org.canManageCodexSandbox(c.company.org.staff(c.staff)))
+        fail("Shell access can only be set by a human manager.");
+    if (a.network.given && c.company.org.staff(a.handle).id == c.staff) fail("Your own network access is for your manager to set.");
+    return c.company.org.describe(c.company.org.set(a.handle, StaffPatch(a.model, a.account, a.effort, a.persona, a.name, a.expertise, a.network, a.codex_sandbox)));
 }
 
 struct WorkerSpawn
@@ -459,6 +464,21 @@ unittest
     auto renamed = tools.call(asManu, "staff_set", Json(["handle": Json("ada"), "name": Json(" Ada L. "), "expertise": Json([Json("sqlite")])])).value;
     assert(renamed["name"] == "Ada L." && renamed["expertise"].byValue.canFind!(t => t == "sqlite") && company.org.staff("ada").name_custom == 1);
     assert(collectExceptionMsg(text(asManu, "staff_set", Json(["handle": Json("ada"), "name": Json("  ")]))) == "Name must be 1–120 characters with no control characters.");
+    // What they may reach is a person's to say, their network a manager's, and never their own.
+    assert(collectExceptionMsg(text(asManu, "staff_set", Json(["handle": Json("ada"), "codex_sandbox": Json("full")]))) == "Shell access can only be set by a human manager.");
+    text(asManu, "position_define", Json(["slug": Json("lead"), "title": Json("Lead"), "can_manage": Json(true)]));
+    text(asManu, "seat_assign", Json(["handle": Json("manu"), "position": Json("lead")]));
+    text(asManu, "staff_set", Json(["handle": Json("ada"), "network": Json(false), "codex_sandbox": Json("full")]));
+    assert(company.org.staff("ada").network.get == 0 && company.org.staff("ada").codex_sandbox.get == CodexSandbox.full);
+    text(asManu, "staff_set", Json(["handle": Json("ada"), "name": Json("Ada L.")]));
+    assert(company.org.staff("ada").network.get == 0 && company.org.staff("ada").codex_sandbox.get == CodexSandbox.full);
+    text(asManu, "staff_set", Json(["handle": Json("ada"), "network": Json(null), "codex_sandbox": Json(null)]));
+    assert(company.org.staff("ada").network.isNull && company.org.staff("ada").codex_sandbox.isNull);
+    assert(collectExceptionMsg(text(asManu, "staff_set", Json(["handle": Json("manu"), "codex_sandbox": Json("full")]))) == "@manu is a human; only agents have shell and network access.");
+    company.db.run("UPDATE positions SET can_manage=1 WHERE slug='coder'");
+    assert(collectExceptionMsg(text(ada, "staff_set", Json(["handle": Json("ada"), "network": Json(true)]))) == "Your own network access is for your manager to set.");
+    assert(collectExceptionMsg(text(ada, "staff_set", Json(["handle": Json("ada"), "codex_sandbox": Json("full")]))) == "Shell access can only be set by a human manager.");
+    company.db.run("UPDATE positions SET can_manage=0 WHERE slug='coder'");
     assert(collectExceptionMsg(text(ada, "staff_set", Json(["handle": Json("ada"), "persona": Json("terse")]))) == "Your position does not carry management rights for this. Ask your manager.");
 
     // Spawning is for managers and epic leads, and needs something to do.

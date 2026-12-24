@@ -7,7 +7,7 @@ import std.regex : ctRegex, matchFirst;
 import std.typecons : Nullable;
 
 import headcount.rawjson : Kind, Raw;
-import headcount.agent : Account, AccountKind, AgentBackend, agentBackends, External, LiveTurn, RecordLine, Sending, Turnlet, TurnSink, TurnSpec, Enforcement, NetworkAccess, Shell, Turn, UsageReading, UsageWindow, Warmth, WarmthState, WeeklyLimits;
+import headcount.agent : Access, Account, AccountKind, AgentBackend, agentBackends, External, LiveTurn, RecordLine, Sending, Turnlet, TurnSink, TurnSpec, Enforcement, NetworkAccess, Shell, Turn, UsageReading, UsageWindow, Warmth, WarmthState, WeeklyLimits;
 
 final class Codex : AgentBackend
 {
@@ -47,12 +47,13 @@ final class Codex : AgentBackend
      * The confined sandbox enforces the network: the operator can turn it off for everyone, else the role
      * decides. With full access nothing is enforced, whatever the role says.
      */
-    override NetworkAccess network(Nullable!bool role, Shell shell) const
+    override NetworkAccess network(const Access may) const
     {
-        if (shell.fullAccess)
-            return NetworkAccess(role, true, Enforcement.none, role.get(true) ? "Network on (full access)" : "Network on: full access, role setting not enforced");
-        if (!shell.networkAllowed) return NetworkAccess(role, false, Enforcement.sandbox, "Network off (operator setting)");
-        return role.get(true) ? NetworkAccess(role, true, Enforcement.sandbox, "Network on") : NetworkAccess(role, false, Enforcement.sandbox, "Network off (role)");
+        const on = may.network.get(true);
+        if (may.shell.fullAccess)
+            return NetworkAccess(may.network, true, Enforcement.none, on ? "Network on (full access)" : "Network on: full access, " ~ may.whose ~ " setting not enforced");
+        if (!may.shell.networkAllowed) return NetworkAccess(may.network, false, Enforcement.sandbox, "Network off (operator setting)");
+        return NetworkAccess(may.network, on, Enforcement.sandbox, on ? "Network on" : "Network off (" ~ may.whose ~ ")");
     }
 
     override string shellNotice(Shell shell) const
