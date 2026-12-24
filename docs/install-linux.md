@@ -5,15 +5,17 @@ the HTTPS certificate. These are the ports:
 
 | Port | Open to | What is there |
 |---|---|---|
-| 443 | everyone | the certificate, which Caddy gets there |
-| 4780 | everyone | the server. It answers nobody who is not signed in |
+| 443 | everyone | the web client: pages only |
+| 4780 | everyone | the server, for the web client and the apps. It answers nobody who is not signed in |
 | 4781 | the machine itself | the server as Caddy reaches it |
+| 4782 | the machine itself | the web client as Caddy reaches it |
 
 **Never open 4781 to the network**, neither in the firewall nor through a tunnel or another proxy that skips the settings
 below.
 
 You need an x86-64 machine with systemd and glibc 2.35 or later (Debian 12, Ubuntu 22.04 or newer), and a name such
-as `headcount.example.com` that points to it. Open 443, 4780 and the port you administer the machine by.
+as `headcount.example.com` that points to it. Open 443, 4780 and the port you administer the machine by. Leave 443 open even
+without the web client: Caddy gets its certificate there.
 
 ## 1. Install the program
 
@@ -120,7 +122,37 @@ curl --max-time 5 http://headcount.example.com:4781/
 ## 5. Let people in
 
 The desktop and Android apps ask for the server's address, which is `https://headcount.example.com:4780`, and sign in to it.
-For a page in a browser, list its origin in `headcount.conf`, for example `allowed_origins = https://app.example.com`.
+
+For browsers, the server can also serve the web client, on a port of its own that has nothing else on it. Anyone can load
+its pages, and they show only a sign-in. The client is not part of the release and is updated by itself. Fetch it:
+
+```sh
+sudo git clone https://github.com/TurkeyMan/headcount-web /opt/headcount-web
+```
+
+say in `headcount.conf` where its pages are, and from which address a page may sign in, and restart the server:
+
+```
+web_dir = /opt/headcount-web/src/web
+web_port = 4782
+allowed_origins = https://headcount.example.com
+```
+
+and give Caddy one more site:
+
+```
+https://headcount.example.com {
+	reverse_proxy 127.0.0.1:4782
+}
+```
+
+People then open `https://headcount.example.com`, and the pages know by themselves where the server is.
+
+A web server you already have can serve the client instead, since it is only files. Leave out `web_dir` and `web_port`, serve
+`src/web` with `/` sent on to `/app/`, and put a file `app/server.json` there that says where the server is:
+`{ "address": "https://headcount.example.com:4780" }`. The site's address must be in `allowed_origins`.
+
+To update the client, run `sudo git -C /opt/headcount-web pull --ff-only`. The server does not need to be restarted.
 
 ## Update it
 

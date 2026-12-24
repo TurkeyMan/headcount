@@ -274,7 +274,7 @@ private int run(string[] args)
         const port = either(flag(args, "port"), "port"), authDb = flag(args, "auth-db"), max = either(flag(args, "max"), "max_agents");
         const noHost = toggle(args, "no-host"), attached = toggle(args, "attached");
         bool paused = toggle(args, "paused");
-        ushort listenOn;
+        ushort listenOn, pagesOn;
         size_t most = HostOptions.init.maxConcurrent;
         long slowSql;
         // All are looked at before anything is started or changed, wherever they were set.
@@ -282,6 +282,7 @@ private int run(string[] args)
         {
             paused = paused || truthy(settings.get("paused", ""), "paused");
             listenOn = cast(ushort) wholeNumber(port.length ? port : environment.get("PORT", "4780"), "port", 0, ushort.max);
+            if (auto pages = settings.get("web_port", null)) pagesOn = cast(ushort) wholeNumber(pages, "web_port", 1, ushort.max);
             if (max.length) most = cast(size_t) wholeNumber(max, "max_agents", 1, 1000);
             if (auto slow = environment.get("HEADCOUNT_SLOW_SQL_MS", null)) slowSql = wholeNumber(slow, "slow_sql_ms", 1, int.max);
         }
@@ -308,7 +309,10 @@ private int run(string[] args)
         scope (exit) store.close();
         Mount[] mounts;
         foreach (c; companies) mounts ~= Mount(c.company.db.context.id, c.name, c.company);
-        auto web = new Web(store, mounts, new WebFiles(webDir), listenOn);
+        auto pages = new WebFiles(webDir);
+        if (pagesOn && !webDir.length) throw new HeadcountError("web_port needs a web client: set web_dir to its folder.");
+        if (pagesOn && pagesOn == listenOn) throw new HeadcountError("web_port must be another port than the server's own.");
+        auto web = new Web(store, mounts, pagesOn ? new WebFiles : pages, listenOn);
         web.routes = companyRoutes();
         web.remember = rememberLifetime(environment.get("HARNESS_REMEMBER_DAYS", "30"));
         // Diagnostics: HEADCOUNT_LOG_REQUESTS=1 reports each request's cost, HEADCOUNT_SLOW_SQL_MS=n each statement of n ms or more.
@@ -323,6 +327,8 @@ private int run(string[] args)
 
             web.allowedOrigins = origins.split(",").map!(o => exactOrigin(o.strip, "HARNESS_ALLOWED_ORIGINS")).array;
         }
+        if (pagesOn)
+            foreach (name; ["127.0.0.1", "localhost"]) web.allowedOrigins ~= "http://" ~ name ~ ":" ~ pagesOn.to!string;
         // The port is taken before anything is changed or any agent is run: a server that cannot answer must not act on the
         // companies either. One started to take over from another that is stopping finds the port still held for a moment.
         typeof(listen(web)) listener;
@@ -347,6 +353,15 @@ private int run(string[] args)
         }
         // Given no port of its own it was handed a free one, by which it knows a request is meant for it.
         if (!web.port) web.port = listener.bindAddresses[0].port;
+        typeof(listen(web)) pagesListener;
+        scope (exit) pagesListener.stopListening();
+        if (pagesOn)
+        {
+            import headcount.web.server : listenForPages;
+
+            try pagesListener = listenForPages(pages, web.publicOrigin.length ? web.publicOrigin : "http://127.0.0.1:" ~ web.port.to!string, pagesOn);
+            catch (Exception) throw new CannotServe(CannotServe.Because.portTaken, "Port " ~ pagesOn.to!string ~ " could not be listened on for the web client. Set web_port to another.");
+        }
         if (paused && company.sessions.hold().isNull)
             company.sessions.holdAll(StaffId(company.db.get("SELECT owner_id FROM company")["owner_id"].get!long), true);
         // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
@@ -491,8 +506,8 @@ private int run(string[] args)
             ["Settings file", settingsFile.length ? settingsFile : "none"], ["Web client", webDir.length ? webDir : "none"]];
         import headcount.service.supervisor : ANSWERING;
 
-        writeln(ANSWERING, "http://127.0.0.1:", web.port, web.publicly ? " (for " ~ web.publicOrigin ~ ", and only who signs in)"
-            : webDir is null ? " (API only: no web client directory given)" : "");
+        writeln(ANSWERING, "http://127.0.0.1:", web.port, web.publicly || pagesOn ? (web.publicly ? " (for " ~ web.publicOrigin ~ ", and only who signs in" : " (without pages")
+            ~ (pagesOn ? "; the web client is at http://127.0.0.1:" ~ pagesOn.to!string : "") ~ ")" : webDir is null ? " (API only: no web client directory given)" : "");
         stdout.flush();
         {
             import headcount.host.attached : START_AGAIN;
