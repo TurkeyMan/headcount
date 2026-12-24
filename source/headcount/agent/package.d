@@ -92,6 +92,12 @@ abstract class AgentBackend
         return false;
     }
 
+    /// Whether the client of a backend that is no such fallback is installed here: only then is this machine's own sign-in registered for it.
+    bool installed() const
+    {
+        return false;
+    }
+
     /// The environment variable that sets a model for every session of this backend on the host, or null.
     string hostModelVariable() const
     {
@@ -126,6 +132,12 @@ abstract class AgentBackend
     NetworkAccess network(Nullable!bool role, Shell shell) const
     {
         return NetworkAccess(role, role.get(true), Enforcement.none, role.get(true) ? "Network on" : "Network off (role), not enforced");
+    }
+
+    /// What an agent is told of what its shell may do, as a section of its guidance; empty when there is nothing to tell.
+    string shellNotice(Shell shell) const
+    {
+        return null;
     }
 
     // ── quota ──
@@ -222,6 +234,12 @@ abstract class AgentBackend
         return false;
     }
 
+    /// Whether its client keeps memories of its own for each project (`projectnotes`).
+    bool keepsProjectNotes() const
+    {
+        return false;
+    }
+
     /**
      * The sessions this backend's client holds for an account, newest first; with `only`, that one if it is
      * there. `env` is what the client is run with. Throws when they cannot be listed. Where the client must be
@@ -299,46 +317,47 @@ abstract class AgentBackend
     }
 
     /**
-     * The entries added to a file since `read` last saw it, which is brought up to date. An entry still being
-     * written is left for the next time. A file that is not the one read before is read from its start.
+     * Give the entries added to a file since `read` last saw it, a stretch at a time. `read` is brought up to date with
+     * each stretch taken. An entry still being written is left for the next time. A file that is not the one read
+     * before is read from its start.
      */
-    protected static Part addedTo(string file, ref Mark[string] read, string sub = null)
+    protected static void addedTo(string file, ref Mark[string] read, scope void delegate(const Part) take, string sub = null)
     {
         import std.file : getSize;
         import std.stdio : File;
-        import std.string : indexOf, strip;
+        import std.string : strip;
+        import headcount.linebuffer : eachStretch;
+        import headcount.rawjson : jsonLines;
 
         const size = getSize(file);
         auto from = read.get(file, Mark.init);
-        if (size == from.bytes) return Part(sub, null, from.entries);
+        if (size == from.bytes) return;
         if (size < from.bytes) from = Mark.init;
-        auto f = File(file, "rb");
         if (from.bytes)
         {
             // What was read ended with a line: where none ends now, the file was written anew.
             char[1] end;
+            auto f = File(file, "rb");
             f.seek(from.bytes - 1);
             if (f.rawRead(end[]).length != 1 || end[0] != '\n') from = Mark.init;
         }
-        f.seek(from.bytes);
-        auto got = cast(string) f.rawRead(new char[cast(size_t)(size - from.bytes)]);
-        auto part = Part(sub, null, from.entries);
-        while (true)
-        {
-            const end = got.indexOf('\n');
-            if (end < 0) break;
-            const entry = got[0 .. end].strip;
-            if (entry.length)
+        eachStretch(file, from.bytes, size, (string lines) {
+            auto part = Part(sub, null, from.entries);
+            auto bytes = from.bytes;
+            bool cut;
+            foreach (line; lines.jsonLines)
             {
-                if (!whole(entry)) break;
-                part.entries ~= entry;
-                from.entries++;
+                const entry = line.strip;
+                cut = entry.length && !whole(entry);
+                if (cut) break;
+                if (entry.length) part.entries ~= entry;
+                bytes += line.length + 1;
             }
-            from.bytes += end + 1;
-            got = got[end + 1 .. $];
-        }
-        read[file] = from;
-        return part;
+            if (part.entries.length) take(part);
+            from = Mark(bytes, from.entries + part.entries.length);
+            read[file] = from;
+            return !cut;
+        });
     }
 
     // Whether a line that was ended is an entry. Only one still being written can be cut short, and that one has no end yet.
@@ -373,14 +392,15 @@ abstract class AgentBackend
     }
 
     /**
-     * What a client has written of a session since it was last asked, where that can be told without reading
-     * the whole of it again: `read` holds how far each file was read, and is brought up to date.
+     * Give what a client has written of a session since it was last asked, where that can be told without reading
+     * the whole of it again: `read` holds how far each file was read, and is brought up to date. A long transcript
+     * comes in several parts, each there only while `take` runs.
      */
-    Part[] capturedSince(string file, ref Mark[string] read) const
+    void capturedSince(string file, ref Mark[string] read, scope void delegate(const Part) take) const
     {
         import std.file : exists;
 
-        return file.length && file.exists ? [addedTo(file, read)] : null;
+        if (file.length && file.exists) addedTo(file, read, take);
     }
 
     /**
@@ -479,14 +499,42 @@ abstract class AgentBackend
     }
 
     /**
-     * What can be seen of one of this backend's sessions in a record. `lines` are that session's own, in order,
-     * without its subagents' transcripts. With `seeded` false, history that was copied into the session from an
-     * earlier one is left out. `whole` asks for the saved record's view: everything that happened, where a
-     * backend otherwise shows only what its model still holds.
+     * Reads one of this backend's sessions in a record, a line at a time and in order, without its subagents'
+     * transcripts. A reader keeps what it needs to go on, and nothing of the lines themselves: a record is as
+     * long as everything its session ever did.
      */
-    Turnlet[] visible(const RecordLine[] lines, bool seeded = true, bool whole = false) const
+    interface Reader
+    {
+        /**
+         * Read the next line. What can be seen of it is added to `seen`. True when nothing shown before this line is
+         * to be shown any more: `seen` then holds all there is.
+         */
+        bool read(const RecordLine line, ref Turnlet[] seen);
+    }
+
+    /**
+     * A reader for one session. With `seeded` false, history that was copied into the session from an earlier one
+     * is left out. `whole` asks for the saved record's view: everything that happened, where a backend otherwise
+     * shows only what its model still holds. Null when this backend's lines show nothing.
+     */
+    Reader reader(bool seeded, bool whole) const
     {
         return null;
+    }
+
+    /// What can be seen of one of this backend's sessions in a record, all at once.
+    final Turnlet[] visible(const RecordLine[] lines, bool seeded = true, bool whole = false) const
+    {
+        auto by = reader(seeded, whole);
+        Turnlet[] all;
+        if (by !is null)
+            foreach (l; lines)
+            {
+                Turnlet[] seen;
+                if (by.read(l, seen)) all = seen;
+                else all ~= seen;
+            }
+        return all;
     }
 
     /**
@@ -544,15 +592,6 @@ abstract class AgentBackend
     string lineOrigin(const RecordLine l) const
     {
         return null;
-    }
-
-    /**
-     * Whether what can be seen of a segment begins anew at this line, so that `visible` of the lines from it on
-     * is `visible` of them all. A long record is then read from its last such line, not from its start.
-     */
-    bool startsAnew(const RecordLine l) const
-    {
-        return false;
     }
 
     /// Whether this backend's places name their entries, so that `lineOrigin` and `landingAmong` are what finds them.

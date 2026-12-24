@@ -15,21 +15,27 @@ import std.algorithm : all, any, canFind, filter, map;
 import std.array : array;
 import std.conv : to;
 import std.path : baseName, isAbsolute;
+import std.string : strip, toLower;
 import std.typecons : Nullable;
 
-import vibe.data.json : Json;
+import vibe.data.json : deserializeJson, Json;
+import vibe.data.serialization : embedNullable;
 
+import headcount.background : background;
 import headcount.agent : Account, AccountKind, AgentBackend, agentBackend, backendOf, External, nativeProfile, noRuntimeReason;
 import headcount.db : now;
 import headcount.records : Segment;
 import headcount.agent.externals : ListingStopped;
 import headcount.agent.profile : canonical;
+import headcount.agent.projectnotes : folderName, noteFolderFor, noteFolders, Notes, readNotes;
 import headcount.company : Company;
+import headcount.company.memories : Memory;
 import headcount.company.org : Hire, StaffPatch;
 import headcount.company.sessions : Queue;
 import headcount.company.types;
 import headcount.company.vault : within;
 import headcount.company.workdirs : WorkdirScope;
+import headcount.wire : toWire;
 
 /// How many sessions a listing offers.
 private enum OFFERED = 160;
@@ -37,6 +43,7 @@ private enum OFFERED = 160;
 /// What is said when an account's sign-in changed between a listing and what was done with it.
 enum IMPORT_PROFILE_CHANGED = "The native account profile changed. Reload the external session list and reimport the session.";
 
+private enum NO_SCOPE = "Choose where to put the memories.";
 private enum LIST_FAILED = "Could not list sessions from the selected account. Check the runtime installation and sign-in.";
 
 /// Where a session taken in will be run.
@@ -62,6 +69,73 @@ struct Taking
     string position, name, handle, account;
     string id, profile, cwd;
     Launch launch;
+    Nullable!NotesWanted memories; /// the client's memories of the project, to be taken in with the session
+}
+
+/// Which of a client's memories to take in, and into what.
+struct NotesWanted
+{
+    string scope_; /// a memory scope, or `worker` for the worker being made
+    string[] keys;
+}
+
+/// What taking a memory in would do.
+enum NoteStatus : string
+{
+    new_ = "new",
+    update = "update",
+    same = "same",
+    skip = "skip",
+}
+
+/// One of a client's memories, compared with what a scope holds.
+struct NoteRow
+{
+    string file;
+    Nullable!string key;
+    string summary;
+    long chars;
+    Nullable!string type;
+    NoteStatus status;
+    @embedNullable Nullable!string reason; /// why it is left out
+}
+
+/// Where memories can go, as a person chooses it.
+struct NoteScope
+{
+    string scope_;
+    string label;
+}
+
+/// What a session's folder holds, and where it can go.
+struct SessionNotes
+{
+    Nullable!string folder; /// null when the client keeps none for it
+    string scope_;
+    NoteScope[] scopes;
+    NoteRow[] rows;
+}
+
+struct NotesPreview
+{
+    string folder;
+    string scope_;
+    NoteRow[] rows;
+}
+
+/// What taking memories in did, by key.
+struct NotesTaken
+{
+    string scope_;
+    string[] added, updated, unchanged;
+}
+
+/// A folder of memories, and why it is likely to be a project's.
+struct ProjectNotes
+{
+    string folder;
+    long count;
+    Nullable!string path, why;
 }
 
 /// What an account's client was last found to hold, for a listing that answers at once.
@@ -214,6 +288,152 @@ final class Imports
         return picked.length > OFFERED ? picked[0 .. OFFERED] : picked;
     }
 
+    // ── the memories a client keeps ──
+
+    private Account notesAccount(StaffId by, string name)
+    {
+        humansOnly(by);
+        foreach (a; company.accounts.all)
+            if (a.name == name && usable(a) && backendOf(a).keepsProjectNotes) return a;
+        fail("Choose a runnable Claude account.");
+        assert(0);
+    }
+
+    private static string profileOf(const Account a)
+    {
+        import headcount.agent : profileDir;
+
+        return a.kind == AccountKind.profile ? profileDir(a) : backendOf(a).defaultProfileDir();
+    }
+
+    /// Where the memories of a session can go: the role's project first, else the role, then the new worker. A company-wide role offers every project too.
+    private NoteScope[] noteScopes(string position)
+    {
+        const role = company.org.position(position);
+        NoteScope[] projects;
+        foreach (row; company.db.all("SELECT slug,name FROM projects WHERE CASE WHEN ? IS NULL THEN status<>'complete' ELSE id=? END ORDER BY slug", role.project_id, role.project_id))
+            projects ~= NoteScope("P:" ~ row["slug"].get!string, "Project: " ~ row["name"].get!string);
+        auto own = [NoteScope(role.slug, "Role: " ~ role.title)];
+        return (role.project_id.isNull ? own ~ projects : projects ~ own) ~ NoteScope("worker", "The imported worker (personal)");
+    }
+
+    // The memories a scope holds now, by key; none for the worker still to be made.
+    private Memory[string] held(StaffId by, string scopeName)
+    {
+        Memory[string] now;
+        if (scopeName == "worker") return now;
+        if (!scopeName.strip.length || scopeName.length > 120) fail(NO_SCOPE);
+        foreach (m; company.memories.list(company.memories.scopeOf(company.org.staff(by), scopeName, true).owner)) now[m.key] = m;
+        return now;
+    }
+
+    private NoteRow[] compared(StaffId by, string scopeName, Notes found)
+    {
+        const now = held(by, scopeName);
+        NoteRow[] rows;
+        foreach (n; found.notes)
+        {
+            const was = n.key in now;
+            rows ~= NoteRow(n.file, Nullable!string(n.key), n.summary, n.value.jsLength, n.type,
+                was is null ? NoteStatus.new_ : was.value == n.value && was.summary == n.summary ? NoteStatus.same : NoteStatus.update);
+        }
+        foreach (s; found.skipped) rows ~= NoteRow(s.file, Nullable!string.init, "", 0, Nullable!string.init, NoteStatus.skip, Nullable!string(s.reason));
+        return rows;
+    }
+
+    // Write the chosen memories into a scope, all or none. One that is there already as it is stays untouched.
+    private NotesTaken keep(StaffId by, string scopeName, const Notes found, const string[] keys)
+    {
+        return company.db.tx({
+            const me = company.org.staff(by), target = company.memories.scopeOf(me, scopeName, true);
+            const now = held(by, scopeName);
+            auto done = NotesTaken(target.name);
+            foreach (n; found.notes)
+            {
+                if (!keys.canFind(n.key)) continue;
+                const was = n.key in now;
+                if (was !is null && was.value == n.value && was.summary == n.summary)
+                {
+                    done.unchanged ~= n.key;
+                    continue;
+                }
+                company.memories.set(me, scopeName, n.key, n.value, Nullable!string(n.summary));
+                (was is null ? done.added : done.updated) ~= n.key;
+            }
+            return done;
+        });
+    }
+
+    /// The memories a client keeps for a session's working folder, compared with what a scope holds; without one, with the likeliest.
+    SessionNotes sessionNotes(StaffId by, string accountName, string cwd, string position, string scopeName = null)
+    {
+        if (!cwd.isAbsolute) fail("Choose a Claude session first.");
+        const profile = profileOf(notesAccount(by, accountName));
+        auto shown = SessionNotes(Nullable!string.init, scopeName, noteScopes(position));
+        if (!scopeName.length) shown.scope_ = shown.scopes[0].scope_;
+        else if (!shown.scopes.any!(s => s.scope_ == scopeName)) fail(NO_SCOPE);
+        const folder = noteFolderFor(profile, cwd);
+        if (!folder.length) return shown;
+        shown.folder = folder;
+        shown.rows = compared(by, shown.scope_, readNotes(profile, folder));
+        return shown;
+    }
+
+    /// The folders of memories an account's client keeps, those of folders a project is worked on in first.
+    ProjectNotes[] noteFolders(StaffId by, string accountName, string project)
+    {
+        import std.algorithm : sort;
+        import std.uni : icmp;
+
+        const profile = profileOf(notesAccount(by, accountName));
+        const p = company.projects.get(project);
+        company.memories.scopeOf(company.org.staff(by), "P:" ~ p.slug, true);
+        string[2][string] likely; // a path and what it is to the project, by the folder it would have
+        void add(string path, string why)
+        {
+            const folder = folderName(path).toLower;
+            if (path.length && folder !in likely) likely[folder] = [path, why];
+        }
+
+        foreach (path; company.workdirs.configured("projects", p.id.value)) add(path, "project folder");
+        foreach (row; company.db.all("SELECT w.path, p.slug FROM position_workdirs w JOIN positions p ON p.id=w.position_id WHERE p.project_id=? AND p.deleted_at IS NULL ORDER BY p.id,w.sort_order", p.id))
+            add(row["path"].get!string, row["slug"].get!string ~ " folder");
+        foreach (row; company.db.all("SELECT workdirs FROM tickets WHERE project_id=? AND workdirs IS NOT NULL ORDER BY id DESC LIMIT 200", p.id))
+            try
+                foreach (path; deserializeJson!(string[])(row["workdirs"].get!string)) add(path, "ticket folder");
+            catch (Exception) {}
+        // A session taken in counts where its role or its ticket is the project's.
+        foreach (row; company.db.all("SELECT DISTINCT s.launch_cwd, st.handle FROM sessions s JOIN staff st ON st.id=s.staff_id LEFT JOIN positions p ON p.id=s.position_id
+            LEFT JOIN tickets t ON t.id=s.ticket_id WHERE s.import_provider='claude' AND s.launch_cwd IS NOT NULL AND (p.project_id=? OR t.project_id=?) ORDER BY s.id DESC LIMIT 200", p.id, p.id))
+            add(row["launch_cwd"].get!string, "imported @" ~ row["handle"].get!string);
+
+        ProjectNotes[] shown;
+        foreach (f; .noteFolders(profile))
+        {
+            auto of = f.folder.toLower in likely;
+            shown ~= of is null ? ProjectNotes(f.folder, f.count) : ProjectNotes(f.folder, f.count, Nullable!string((*of)[0]), Nullable!string((*of)[1]));
+        }
+        shown.sort!((a, b) => a.path.isNull != b.path.isNull ? !a.path.isNull : icmp(a.folder, b.folder) < 0);
+        return shown;
+    }
+
+    /// What taking a folder of memories into a scope would do.
+    NotesPreview previewNotes(StaffId by, string accountName, string folder, string scopeName)
+    {
+        const profile = profileOf(notesAccount(by, accountName));
+        if (scopeName == "worker") fail(NO_SCOPE);
+        auto rows = compared(by, scopeName, readNotes(profile, folder));
+        return NotesPreview(folder, company.memories.scopeOf(company.org.staff(by), scopeName, true).name, rows);
+    }
+
+    /// Take the chosen memories of a folder into a scope.
+    NotesTaken takeNotes(StaffId by, string accountName, string folder, string scopeName, const string[] keys)
+    {
+        const profile = profileOf(notesAccount(by, accountName));
+        if (scopeName == "worker") fail(NO_SCOPE);
+        return keep(by, scopeName, readNotes(profile, folder), keys);
+    }
+
     private External[] listNow(const Account account, string only = null)
     {
         External[] rows;
@@ -273,7 +493,7 @@ final class Imports
                 {
                     if (told !is null) told(line);
                 }
-                auto thread = new Thread({
+                background({
                     External[] listed;
                     string error;
                     // A failure the server did not report itself, such as a client slow to start, is tried once more
@@ -316,8 +536,6 @@ final class Imports
                         snapshot.refreshing = false;
                     }
                 });
-                thread.isDaemon = true;
-                thread.start();
             }
             rows = snapshot.rows;
             answer.refreshing = snapshot.refreshing;
@@ -338,6 +556,7 @@ final class Imports
     static struct Taken
     {
         string worker, session; /// "@handle", "S-n"
+        @embedNullable Nullable!Json memories; /// what became of the memories asked for with it
     }
 
     /**
@@ -361,6 +580,18 @@ final class Imports
         if (!offered.length || offered[0].cwd != p.cwd || offered[0].launch != p.launch) fail("The source session or working folder changed. Reload the list before importing.");
         const row = offered[0];
         auto backend = backendOf(account);
+        // Read before anything is made, so that what cannot be taken in stops the import.
+        Notes notes;
+        if (!p.memories.isNull)
+        {
+            const into = p.memories.get.scope_;
+            if (!backend.keepsProjectNotes) fail("Only Claude sessions have project memories to import.");
+            if (!noteScopes(p.position).any!(s => s.scope_ == into)) fail(NO_SCOPE);
+            held(by, into);
+            const folder = noteFolderFor(profileOf(account), row.cwd);
+            if (!folder.length) fail("The session folder has no Claude memories any more. Reload the list before importing.");
+            notes = readNotes(profileOf(account), folder);
+        }
         // Its transcript: where the listing said, else where the backend keeps the sessions of that folder.
         string file = rows.filter!(x => x.id == p.id).front.file;
         if (!file.length)
@@ -464,6 +695,13 @@ final class Imports
             return Taken("@" ~ worker.handle, "S-" ~ sid.to!string);
         });
         committed = true;
+        if (!p.memories.isNull)
+        {
+            const into = p.memories.get.scope_ == "worker" ? taken.worker : p.memories.get.scope_;
+            // The worker is made by now: what went wrong is told, and the memories can be taken in from the project's settings.
+            try taken.memories = toWire(keep(by, into, notes, p.memories.get.keys));
+            catch (Exception e) taken.memories = Json(["scope": Json(into), "error": Json(e.msg)]);
+        }
         return taken;
     }
 }
@@ -639,4 +877,70 @@ unittest
     imports.lister = (const Account a, string only) => [External("019-u", "Another", gone, null, null, 1, rollout)];
     const sessions = company.db.get("SELECT COUNT(*) AS n FROM sessions")["n"].get!long;
     assert(collectExceptionMsg(imports.take(manu, thread)) == "Handle @cy is taken" && company.db.get("SELECT COUNT(*) AS n FROM sessions")["n"].get!long == sessions);
+}
+
+// The memories a client keeps for a project: found, compared with what is held, and taken in.
+unittest
+{
+    import std.exception : collectExceptionMsg;
+    import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+    import std.uuid : randomUUID;
+
+    import headcount.company : testCompany, testPosition;
+    import headcount.company.accounts : AccountSpec;
+
+    const root = buildPath(canonical(tempDir), "headcount-notes-in-" ~ randomUUID().toString[0 .. 8]), repo = buildPath(root, "repo");
+    scope (exit) if (exists(root)) rmdirRecurse(root);
+    mkdirRecurse(repo);
+    auto company = testCompany();
+    scope (exit) company.close();
+    const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id;
+    testPosition(company, "coder", "Coder", PositionId.init, "worker");
+    testPosition(company, "lead", "Lead", PositionId.init, "standing", true);
+    const ada = company.org.hire(Hire(handle: "ada", kind: StaffKind.agent, position: "lead")).id;
+    const server = company.db.insert("INSERT INTO projects (slug,name,created_at,updated_at) VALUES ('server','Server',?,?)", now(), now());
+    foreach (name; ["main", "other"])
+    {
+        mkdirRecurse(buildPath(root, name));
+        AccountSpec spec = {name: name, provider: "claude", kind: AccountKind.profile, value: buildPath(root, name)};
+        company.accounts.define(spec);
+    }
+    const folder = folderName(repo), dir = buildPath(root, "main", "projects", folder, "memory");
+    mkdirRecurse(dir);
+    write(buildPath(dir, "deploy.md"), "---\nname: deploy\ndescription: Ship it\n---\nRun the release.\n");
+    write(buildPath(dir, "style.md"), "Tabs, not spaces.\n");
+    write(buildPath(dir, "empty.md"), "\n");
+    auto imports = company.imports;
+
+    // Only a human manager reads them, from an account whose client keeps them.
+    assert(collectExceptionMsg(imports.noteFolders(ada, "main", "server")) == "Only a human manager can import external sessions.");
+    assert(collectExceptionMsg(imports.noteFolders(manu, "nobody", "server")) == "Choose a runnable Claude account.");
+
+    // A folder the project is worked on in comes with what it is; another account's are its own.
+    assert(imports.noteFolders(manu, "main", "server") == [ProjectNotes(folder, 3)] && imports.noteFolders(manu, "other", "server").length == 0);
+    company.db.run("UPDATE projects SET additional_workdirs=? WHERE id=?", Json([Json(repo)]).toString, server);
+    assert(imports.noteFolders(manu, "main", "server") == [ProjectNotes(folder, 3, Nullable!string(repo), Nullable!string("project folder"))]);
+
+    auto rows = imports.previewNotes(manu, "main", folder, "P:server").rows;
+    assert(rows.map!(r => r.status).array == [NoteStatus.new_, NoteStatus.new_, NoteStatus.skip] && rows[2].reason.get == "empty body" && rows[0].summary == "Ship it");
+    auto done = imports.takeNotes(manu, "main", folder, "P:server", ["deploy", "style"]);
+    assert(done == NotesTaken("P:server", ["deploy", "style"]));
+    assert(company.memories.get(company.org.staff(manu), "P:server", "deploy").value == "Run the release.");
+    // Taken in again nothing changes, and only what was changed since is updated.
+    assert(imports.takeNotes(manu, "main", folder, "P:server", ["deploy", "style"]) == NotesTaken("P:server", null, null, ["deploy", "style"]));
+    write(buildPath(dir, "style.md"), "Spaces, not tabs.\n");
+    assert(imports.previewNotes(manu, "main", folder, "P:server").rows[1].status == NoteStatus.update);
+    assert(imports.takeNotes(manu, "main", folder, "P:server", ["style"]) == NotesTaken("P:server", null, ["style"]));
+    assert(collectExceptionMsg(imports.previewNotes(manu, "main", folder, "worker")) == "Choose where to put the memories.");
+
+    // With a session: the role first, then the projects, then the worker being made, whom nothing is held for yet.
+    auto shown = imports.sessionNotes(manu, "main", repo, "coder");
+    assert(shown.folder.get == folder && shown.scope_ == "coder" && shown.scopes.map!(s => s.scope_).array == ["coder", "P:server", "worker"] && shown.rows[0].status == NoteStatus.new_);
+    company.db.run("UPDATE positions SET project_id=? WHERE slug='coder'", server);
+    shown = imports.sessionNotes(manu, "main", repo, "coder", "worker");
+    assert(shown.scopes.map!(s => s.scope_).array == ["P:server", "coder", "worker"] && shown.rows[0].status == NoteStatus.new_);
+    assert(imports.sessionNotes(manu, "main", repo, "coder").rows[0].status == NoteStatus.same);
+    assert(imports.sessionNotes(manu, "main", buildPath(root, "elsewhere"), "coder").folder.isNull);
+    assert(collectExceptionMsg(imports.sessionNotes(manu, "main", repo, "coder", "lead")) == "Choose where to put the memories.");
 }

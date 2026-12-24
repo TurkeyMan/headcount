@@ -10,7 +10,6 @@
 module headcount.host.forgework;
 
 import core.atomic : atomicLoad, atomicStore;
-import core.thread : Thread;
 import core.time : Duration, minutes, MonoTime, seconds;
 
 import std.algorithm : all, any, canFind, filter, map, maxElement, sort;
@@ -20,6 +19,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json;
 
+import headcount.background : background;
 import headcount.company : Company;
 import headcount.company.forgeaccounts : RequiredCheck;
 import headcount.company.forgewatch : Landing, Merged, Target, Waiting;
@@ -145,7 +145,7 @@ final class ForgeWork
                 && !company.ticketIssues.stale(nowMs(), 1).length) return;
         }
         busy_ = true;
-        auto thread = new Thread({
+        background({
             try cycle();
             catch (Throwable t)
             {
@@ -157,8 +157,6 @@ final class ForgeWork
             }
             mail.send({ busy_ = false; });
         });
-        thread.isDaemon = true;
-        thread.start();
     }
 
     // ── on the working thread: the company is reached only through `on` ──
@@ -845,7 +843,12 @@ final class ForgeWork
                 auto repository = reader(t);
                 if (repository is null) continue;
                 const read = watched(t, () => repository.feedback(t.number, d.cursors, d.threads));
-                on({ company.forgeWatch.takeFeedback(d.watched, read, nowMs()); });
+                const head = on(() {
+                    company.pullStates.read(t, read, nowMs());
+                    company.forgeWatch.takeFeedback(d.watched, read, nowMs());
+                    return company.pullStates.checksDue(t, nowMs());
+                });
+                if (head.length) watchHead(t, repository, head);
             }
             catch (Exception)
             {
@@ -853,6 +856,20 @@ final class ForgeWork
                 on({ company.forgeWatch.feedbackMissed(d.watched, nowMs()); });
             }
         }
+    }
+
+    // Read the checks on a pull request's head, to show whether one failed.
+    private void watchHead(const Target t, Repository repository, string head)
+    {
+        import headcount.forge.checks : Checks;
+
+        Checks found;
+        try found = watched(t, () => repository.checks(head));
+        catch (Exception)
+        {
+            // The account may read pull requests and not checks: the pull request is open all the same.
+        }
+        if (!isStopped) on({ company.pullStates.checked(t, head, found.checks, nowMs()); });
     }
 
     /// Read the issues of the repositories due a reading, and tell their subscribers and their tickets of what is new.
@@ -1177,6 +1194,9 @@ unittest
     // Its title is changed and it is marked ready; with no checks required, none are read.
     auto changed = outcome(writes.change(ada, session, PullChange(PR, Nullable!string("Vacuum it"), Nullable!string.init, Nullable!bool(false))));
     assert(changed["status"] == "ready" && changed["title"] == "Vacuum it" && changed["draft"] == false && !asked.canFind!(k => k.canFind("check-runs")), changed.toString);
+
+    // It is shown beside its people as it was last read: a draft then, and open once read again.
+    assert(company.pullStates.of(ticket, nowMs())[0].label == "#4");
 
     // What others say on a pull request its ticket links reaches the ticket's assignee: not what was there when it was first
     // read, but what comes after, quoted as what an outsider said.

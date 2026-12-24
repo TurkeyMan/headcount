@@ -11,7 +11,7 @@ import std.file : mkdirRecurse;
 import std.format : format;
 import std.regex : regex, matchFirst, matchAll, replaceFirst;
 import std.sumtype : SumType, match;
-import std.traits : isIntegral, isFloatingPoint, isSomeString;
+import std.traits : hasAliasing, isIntegral, isFloatingPoint, isSomeString;
 import std.typecons : Nullable;
 
 import d2sqlite3 : Database, Statement, SqliteException, SqliteType, ResultRange, Row;
@@ -19,6 +19,7 @@ import vibe.data.json : Json, parseJsonString;
 
 import headcount.company.context : CompanyContext;
 import headcount.id : isId;
+import headcount.remembered : Remembered, Touches;
 
 private enum SCHEMA = import("schema.sql");
 private enum SUBSCRIPTIONS_SCHEMA = import("subscriptions.sql");
@@ -173,7 +174,8 @@ final class DB
     {
         this.context = context;
         raw = Database(path);
-        scope (failure) raw.close();
+        remembered = new Remembered;
+        scope (failure) close();
         // Install the busy handler before WAL can contend with another opener/writer.
         raw.run("PRAGMA busy_timeout = 5000");
         // SQLite can return SQLITE_BUSY immediately when changing journal mode,
@@ -200,12 +202,14 @@ final class DB
         // Take the write lock before any schema inspection: a waiting opener must
         // observe the previous initializer's committed migrations, not stale columns.
         tx({ migrate(); });
+        remembering = true;
     }
 
     /// Per-connection settings that are not stored in the database file.
     private void configure()
     {
         raw.run("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+        remembered.attach(raw.handle);
         raw.createFunction("finalisation_hash_v1", (string kind, string json) {
             if (metadataHash is null) throw new Exception("Metadata hashing is unavailable");
             return metadataHash(kind, json);
@@ -216,6 +220,7 @@ final class DB
     {
         this.raw = raw;
         this.context = context;
+        remembered = new Remembered;
     }
 
     /**
@@ -234,14 +239,18 @@ final class DB
         const finished = sqlite3_backup_finish(backup);
         if (stepped != SQLITE_DONE || finished != SQLITE_OK) throw new Exception("Copying the database failed");
         copy.configure();
+        copy.remembering = true;
         return copy;
     }
 
     void close()
     {
         // A statement must be let go before its database closes, and the collector would do it too late.
-        foreach (ref statement; prepared) statement.finalize();
+        foreach (ref p; prepared) p.statement.finalize();
         prepared = null;
+        if (versionOf != Statement.init) versionOf.finalize();
+        versionOf = Statement.init;
+        remembered.detach();
         raw.close();
     }
 
@@ -384,6 +393,8 @@ final class DB
         raw.run("CREATE INDEX IF NOT EXISTS notices_received ON notices(received_session) WHERE received_session IS NOT NULL");
         raw.run("CREATE INDEX IF NOT EXISTS notices_broadcast_pending ON notices(staff_id) WHERE broadcast_pending=1");
         ensureColumn("items", "reviewer_id", "INTEGER REFERENCES staff(id)"); // set on a ticket's review check: who reviews it
+        // Whether someone reviews is asked before each of their turns.
+        raw.run("CREATE INDEX IF NOT EXISTS items_reviewer ON items(reviewer_id) WHERE reviewer_id IS NOT NULL");
         ensureColumn("items", "landing_approval_id", "INTEGER REFERENCES events(id)");
         ensureColumn("landings", "approval_event_id", "INTEGER REFERENCES events(id)");
         ensureColumn("landings", "rebase_assertion_id", "INTEGER REFERENCES events(id)");
@@ -590,6 +601,12 @@ final class DB
         if (!hasColumn(table, column)) raw.run(format("ALTER TABLE %s ADD COLUMN %s %s", table, column, decl));
     }
 
+    private static struct Prepared
+    {
+        Statement statement;
+        Touches touches;
+    }
+
     /**
      * Statements already compiled, by their text. The same few hundred statements make up nearly all
      * the work, and compiling one costs more than running most of them.
@@ -597,8 +614,14 @@ final class DB
      * Each helper below reads all it needs and resets its statement before returning, so a statement
      * is never taken from here while still in use, and none holds a read open between calls.
      */
-    private Statement[string] prepared;
+    private Prepared[string] prepared;
     private enum MAX_PREPARED = 1000; // text built per call (an IN list of IDs) would otherwise grow this without end
+
+    /// What reads found, kept until a table they read is written. While the schema is still being made nothing is.
+    Remembered remembered;
+    private bool remembering;
+    private Statement versionOf; // asks how often other connections wrote
+    private long lastVersion;
 
     // Make a statement ready for its next use. SQLite reports a failed statement's error again here; it has been thrown once already.
     private static void release(ref Statement statement) nothrow
@@ -609,19 +632,18 @@ final class DB
         }
     }
 
-    private Statement prepare(string sql, P[] p)
+    private Prepared prepare(string sql)
     {
-        Statement statement;
-        if (auto known = sql in prepared)
-        {
-            statement = *known;
-            statement.clearBindings();
-        }
-        else
-        {
-            statement = raw.prepare(sql);
-            if (prepared.length < MAX_PREPARED) prepared[sql] = statement;
-        }
+        if (auto known = sql in prepared) return *known;
+        Prepared made;
+        made.touches = remembered.gather({ made.statement = raw.prepare(sql); });
+        if (prepared.length < MAX_PREPARED) prepared[sql] = made;
+        return made;
+    }
+
+    private static void bind(ref Statement statement, P[] p)
+    {
+        statement.clearBindings();
         foreach (i, param; p)
         {
             auto index = cast(int) i + 1;
@@ -631,16 +653,103 @@ final class DB
                 (double v) => statement.bind(index, v),
                 (string v) => statement.bind(index, v));
         }
-        return statement;
+    }
+
+    // Let go of what was read before another connection wrote.
+    private void noticeOthers()
+    {
+        if (versionOf == Statement.init) versionOf = raw.prepare("PRAGMA data_version");
+        auto results = versionOf.execute();
+        const version_ = results.front.peek!long(0);
+        release(versionOf);
+        if (version_ != lastVersion) remembered.forget();
+        lastVersion = version_;
+    }
+
+    // Before every answer from memory: whoever committed, on whatever thread or in another process, a read begun after sees it.
+    // Within a transaction nobody else can have written.
+    private void catchUp()
+    {
+        if (depth == 0) noticeOthers();
+    }
+
+    /**
+     * Something worked out from reads, named with what it was worked out for. The work is done again only once a
+     * table those reads read was written. It must come from the reads alone: not from the time, a file, a setting that changes
+     * or anything kept in memory.
+     */
+    T derive(T, Args...)(string what, scope T delegate() work, Args args) if (!hasAliasing!T)
+    {
+        return derived!T(what, work, params(args));
+    }
+
+    /// The same, for a list: each caller gets its own.
+    T[] derive(T, Args...)(string what, scope T[] delegate() work, Args args) if (!hasAliasing!T)
+    {
+        return derived!(T[])(what, work, params(args)).dup;
+    }
+
+    private T derived(T)(string what, scope T delegate() work, P[] p)
+    {
+        const key = remembering ? keyOf!T(p, false) : null;
+        if (!key.length) return work();
+        catchUp();
+        return remembered.derive!T(what ~ key, work);
+    }
+
+    /*
+     * The rows of a read, or only the first. They may be kept to answer the same read again, so a caller
+     * hands on a copy.
+     */
+    private T[] read(T)(string sql, P[] p, bool first)
+    {
+        auto of = prepare(sql);
+        remembered.looked(of.touches);
+        T[] rows;
+        string key;
+        static if (is(T == Json) || !hasAliasing!T)
+            if (remembering && Remembered.serves(of.touches)) key = keyOf!T(p, first);
+        if (key.length)
+        {
+            catchUp();
+            if (remembered.find(of.touches, key, rows)) return rows;
+        }
+        auto timing = timed(sql);
+        bind(of.statement, p);
+        scope (exit) release(of.statement);
+        // A write that returns rows.
+        scope (exit) if (of.touches.writes.length) remembered.wrote(of.touches);
+        static if (is(T == Json)) string[] columns;
+        else int[string] columns;
+        foreach (row; of.statement.execute())
+        {
+            static if (is(T == Json))
+            {
+                if (columns is null) columns = columnNames(row);
+                rows ~= rowJson(row, columns);
+            }
+            else
+            {
+                if (columns is null) columns = columnIndex(row);
+                rows ~= rowStruct!T(row, columns);
+            }
+            if (first) break;
+        }
+        if (key.length) remembered.keep(of.touches, key, rows);
+        return rows;
     }
 
     /// Execute a write.
     RunResult run(Args...)(string sql, Args args)
     {
         auto timing = timed(sql);
-        auto statement = prepare(sql, params(args));
-        scope (exit) release(statement);
-        statement.execute();
+        auto of = prepare(sql);
+        bind(of.statement, params(args));
+        scope (exit) release(of.statement);
+        scope (failure) remembered.wrote(of.touches);
+        of.statement.execute();
+        // One that found nothing to change leaves what was read standing.
+        if (of.touches.writes.length && raw.changes) remembered.wrote(of.touches);
         return RunResult(raw.changes, raw.lastInsertRowid);
     }
 
@@ -653,54 +762,27 @@ final class DB
     /// The first row as an object keyed by column name, or `Json.undefined` when there is none.
     Json get(Args...)(string sql, Args args)
     {
-        auto timing = timed(sql);
-        auto statement = prepare(sql, params(args));
-        scope (exit) release(statement);
-        auto results = statement.execute();
-        return results.empty ? Json.undefined : rowJson(results.front, columnNames(results.front));
+        auto rows = read!Json(sql, params(args), true);
+        return rows.length ? rows[0].clone : Json.undefined;
     }
 
     /// Every row as an object keyed by column name.
     Json[] all(Args...)(string sql, Args args)
     {
-        auto timing = timed(sql);
-        Json[] rows;
-        string[] names;
-        auto statement = prepare(sql, params(args));
-        scope (exit) release(statement);
-        foreach (row; statement.execute())
-        {
-            if (names is null) names = columnNames(row);
-            rows ~= rowJson(row, names);
-        }
-        return rows;
+        return read!Json(sql, params(args), false).map!(row => row.clone).array;
     }
 
     /// The first row mapped onto a struct by column name, or null when there is none.
     Nullable!T one(T, Args...)(string sql, Args args) if (is(T == struct))
     {
-        auto timing = timed(sql);
-        auto statement = prepare(sql, params(args));
-        scope (exit) release(statement);
-        auto results = statement.execute();
-        if (results.empty) return Nullable!T.init;
-        return Nullable!T(rowStruct!T(results.front, columnIndex(results.front)));
+        auto rows = read!T(sql, params(args), true);
+        return rows.length ? Nullable!T(rows[0]) : Nullable!T.init;
     }
 
     /// Every row mapped onto a struct by column name.
     T[] list(T, Args...)(string sql, Args args) if (is(T == struct))
     {
-        auto timing = timed(sql);
-        T[] rows;
-        int[string] columns;
-        auto statement = prepare(sql, params(args));
-        scope (exit) release(statement);
-        foreach (row; statement.execute())
-        {
-            if (columns is null) columns = columnIndex(row);
-            rows ~= rowStruct!T(row, columns);
-        }
-        return rows;
+        return read!T(sql, params(args), false).dup;
     }
 
     /// Whether a transaction is open on this connection.
@@ -713,7 +795,13 @@ final class DB
         raw.run("BEGIN IMMEDIATE");
         depth++;
         scope (exit) depth--;
-        scope (failure) raw.run("ROLLBACK");
+        scope (failure)
+        {
+            // What was read since holds what is now undone.
+            remembered.forget();
+            raw.run("ROLLBACK");
+        }
+        if (remembering) noticeOthers();
         static if (is(T == void))
         {
             fn();
@@ -726,6 +814,27 @@ final class DB
             return r;
         }
     }
+}
+
+// Names a read among those of one statement: what is asked for and with which parameters. Empty for one not to be kept.
+private string keyOf(T)(const P[] p, bool first)
+{
+    enum LONGEST = 256; // a text this long is not asked for twice
+    char[] key;
+    key ~= first ? '1' : '*';
+    static if (!is(T == Json)) key ~= T.mangleof;
+    void raw(X)(X v) { key ~= (cast(const(char)*)&v)[0 .. X.sizeof]; }
+    foreach (ref param; p)
+    {
+        bool long_;
+        param.value.match!(
+            (const typeof(null) _) { key ~= 'n'; },
+            (const long v) { key ~= 'i'; raw(v); },
+            (const double v) { key ~= 'd'; raw(v); },
+            (const string v) { if (v.length > LONGEST) long_ = true; else { key ~= 's'; raw(v.length); key ~= v; } });
+        if (long_) return null;
+    }
+    return (() @trusted => cast(string) key)();
 }
 
 private string[] columnNames(Row row)
@@ -1085,4 +1194,142 @@ unittest
         }).start();
     foreach (t; threads) t.join();
     assert(errors.length == 0, (cast(string[]) errors).join("; "));
+}
+
+// A read is answered from memory until something it read is written: by this connection in any way, by a trigger or a
+// foreign key, or by another connection.
+unittest
+{
+    import std.exception : assertThrown;
+    import std.file : rmdirRecurse;
+    import std.path : dirName;
+
+    static struct Item
+    {
+        long id;
+        string name;
+    }
+
+    auto path = tempDbPath("remembered");
+    scope (exit) rmdirRecurse(dirName(path));
+    auto db = new DB(path);
+    scope (exit) db.close();
+    db.run("CREATE TABLE item (id INTEGER PRIMARY KEY, name TEXT)");
+    db.run("CREATE TABLE part (id INTEGER PRIMARY KEY, item_id INTEGER REFERENCES item(id) ON DELETE CASCADE)");
+    db.run("CREATE TABLE seen (n INTEGER)");
+    db.run("CREATE TRIGGER item_seen AFTER INSERT ON item BEGIN INSERT INTO seen VALUES (NEW.id); END");
+    db.run("INSERT INTO item (name) VALUES (?)", "a");
+    db.run("INSERT INTO part (item_id) VALUES (1)");
+
+    // What reading does, and whether the database was asked.
+    bool asked(T)(lazy T read, T expected)
+    {
+        const before = db.work.statements;
+        auto got = read;
+        assert(got == expected);
+        return db.work.statements != before;
+    }
+
+    Item[] items() => db.list!Item("SELECT * FROM item ORDER BY id");
+    long parts() => db.get("SELECT COUNT(*) n FROM part")["n"].get!long;
+    long triggered() => db.get("SELECT COUNT(*) n FROM seen")["n"].get!long;
+    const a = Item(1, "a"), b = Item(2, "b");
+    assert(asked(items, [a]) && !asked(items, [a]) && asked(parts, 1L) && asked(triggered, 1L));
+    // What a caller does to its rows stays with it, and other parameters are another read.
+    auto mine = items;
+    mine[0].name = "z";
+    auto row = db.get("SELECT * FROM item WHERE id=?", 1);
+    row["name"] = "z";
+    assert(!asked(items, [a]) && !asked(db.get("SELECT * FROM item WHERE id=?", 1)["name"].get!string, "a") && !db.get("SELECT * FROM item WHERE id=?", 2).found);
+    assert(asked(db.one!Item("SELECT * FROM item WHERE id=?", 1).get, a) && !asked(db.one!Item("SELECT * FROM item WHERE id=?", 1).get, a));
+
+    // A write to one table leaves what was read of the others, unless a trigger or a foreign key reaches them.
+    db.run("INSERT INTO item (name) VALUES (?)", "b");
+    assert(asked(items, [a, b]) && !asked(parts, 1L) && asked(triggered, 2L));
+    db.run("UPDATE item SET name='c' WHERE id=99");
+    assert(!asked(items, [a, b]));
+    db.run("DELETE FROM item WHERE id=1");
+    assert(asked(items, [b]) && asked(parts, 0L));
+    assert(db.get("INSERT INTO item (id, name) VALUES (1,'a') RETURNING id")["id"] == 1 && asked(items, [a, b]));
+
+    // What a transaction read of its own writes goes when it is undone.
+    assertThrown(db.tx({
+        db.run("UPDATE item SET name='c'");
+        assert(items[0].name == "c" && items[1].name == "c");
+        throw new Exception("No.");
+    }));
+    assert(asked(items, [a, b]) && !asked(items, [a, b]));
+
+    // Another connection's write is seen at once, by a transaction too.
+    auto other = new DB(path);
+    scope (exit) other.close();
+    other.run("UPDATE item SET name='d' WHERE id=2");
+    assert(asked(items, [a, Item(2, "d")]));
+    other.run("UPDATE item SET name='e' WHERE id=2");
+    db.tx({ assert(asked(items, [a, Item(2, "e")])); });
+    // So is one committed on another thread, by what was read and by what was worked out from it, though both were asked for
+    // over and over until that moment.
+    {
+        import core.atomic : atomicLoad, atomicStore;
+        import core.sync.semaphore : Semaphore;
+
+        long newest() => db.derive("newest", { return items[1].name[1 .. $].to!long; });
+        other.run("UPDATE item SET name='e0' WHERE id=2");
+        auto go = new Semaphore;
+        shared int committed;
+        auto elsewhere = new Thread({
+            auto theirs = new DB(path);
+            scope (exit) theirs.close();
+            foreach (i; 1 .. 51)
+            {
+                go.wait();
+                theirs.tx({ theirs.run("UPDATE item SET name=? WHERE id=2", "e" ~ i.to!string); });
+                atomicStore(committed, i);
+            }
+        });
+        elsewhere.isDaemon = true; // it waits for good when a check here fails
+        elsewhere.start();
+        foreach (i; 1 .. 51)
+        {
+            go.notify();
+            while (atomicLoad(committed) < i) assert(items.length == 2 && newest >= i - 1);
+            const now = Item(2, "e" ~ i.to!string);
+            if (i % 2) assert(items == [a, now] && newest == i);
+            else assert(newest == i && items == [a, now]);
+        }
+        elsewhere.join();
+    }
+    other.run("UPDATE item SET name='e' WHERE id=2");
+
+    // What is worked out from reads is worked out again when any of them would be read again.
+    size_t worked;
+    long count() => db.derive("count", { worked++; return items.length + parts; });
+    long twice() => db.derive("twice", { worked++; return 2 * count; });
+    const n = count, before = worked;
+    assert(count == n && twice == 2 * n && twice == 2 * n && worked == before + 1);
+    db.run("INSERT INTO part (item_id) VALUES (2)");
+    assert(twice == 2 * n + 2 && count == n + 1 && worked == before + 3);
+    db.run("INSERT INTO messages (id) SELECT 1 WHERE 0");
+    assert(twice == 2 * n + 2 && worked == before + 3);
+    long byId(long id) => db.derive("item", {
+        worked++;
+        auto item = db.one!Item("SELECT * FROM item WHERE id=?", id);
+        if (item.isNull) throw new Exception("No such item");
+        return cast(long) item.get.name.length;
+    }, id);
+    assert(byId(1) == 1 && byId(1) == 1 && worked == before + 4 && byId(2) == 1 && worked == before + 5);
+    assertThrown(byId(9));
+    long when() => db.derive("when", { worked++; return db.get("SELECT unixepoch('now') n")["n"].get!long; });
+    assert(when && when && worked == before + 8 && twice == 2 * n + 2 && worked == before + 8);
+
+    // What does not depend on tables alone is always asked.
+    db.run("DELETE FROM item");
+    assert(asked(items, null) && asked(db.get("SELECT changes() n")["n"].get!long, 2L) && asked(db.get("SELECT changes() n")["n"].get!long, 2L));
+    foreach (_; 0 .. 2) assert(asked(db.get("SELECT unixepoch('now') > 0 n")["n"].get!long, 1L));
+
+    // Searching goes by the index's own table. Whether a search is kept is left open: an older SQLite reads its schema while it compiles one.
+    long hits() => db.get("SELECT COUNT(*) n FROM messages_fts WHERE messages_fts MATCH 'hello'")["n"].get!long;
+    foreach (_; 0 .. 2) asked(hits, 0L);
+    db.run("INSERT INTO messages_fts (rowid, body) VALUES (1, 'hello there')");
+    assert(asked(hits, 1L));
 }

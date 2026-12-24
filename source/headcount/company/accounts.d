@@ -109,9 +109,11 @@ final class Accounts
 
     Account get(AccountId id)
     {
-        auto a = db.one!Account("SELECT * FROM accounts WHERE id=?", id);
-        if (a.isNull) fail("No such account: " ~ id.toString ~ ". See account_list.");
-        return resolved(a.get);
+        return db.derive("account", {
+            auto a = db.one!Account("SELECT * FROM accounts WHERE id=?", id);
+            if (a.isNull) fail("No such account: " ~ id.toString ~ ". See account_list.");
+            return resolved(a.get);
+        }, id);
     }
 
     /**
@@ -142,14 +144,16 @@ final class Accounts
 
     Account get(string name)
     {
-        auto a = db.one!Account("SELECT * FROM accounts WHERE name=?", name);
-        if (a.isNull) fail("No such account: " ~ name ~ ". See account_list.");
-        return resolved(a.get);
+        return db.derive("account named", {
+            auto a = db.one!Account("SELECT * FROM accounts WHERE name=?", name);
+            if (a.isNull) fail("No such account: " ~ name ~ ". See account_list.");
+            return resolved(a.get);
+        }, name);
     }
 
     Account[] all()
     {
-        return db.list!Account("SELECT * FROM accounts ORDER BY name").map!(a => resolved(a)).array;
+        return db.derive("accounts", () => db.list!Account("SELECT * FROM accounts ORDER BY name").map!(a => resolved(a)).array);
     }
 
     // A companion record shares its primary's sign-in and plan, and is disabled whenever its primary is.

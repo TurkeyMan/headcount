@@ -13,7 +13,6 @@
  */
 module headcount.host.archive;
 
-import core.thread : Thread;
 import core.time : Duration, hours, minutes;
 import std.algorithm : map, min;
 import std.array : array;
@@ -24,6 +23,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json;
 
+import headcount.background : background;
 import headcount.agent : Account, AgentBackend, agentBackend, nativeProfile;
 import headcount.company : Company;
 import headcount.company.events : Emit;
@@ -93,7 +93,7 @@ final class ThreadArchiver
         const a = account.get, cwd = company.db.context is null ? "." : company.db.context.home;
         auto putter = put;
         busy = true;
-        auto thread = new Thread({
+        background({
             AgentBackend.Archived outcome;
             string failure;
             bool stopped;
@@ -123,8 +123,6 @@ final class ThreadArchiver
                 settle(row, outcome);
             });
         });
-        thread.isDaemon = true;
-        thread.start();
     }
 
     /**

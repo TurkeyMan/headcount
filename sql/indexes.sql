@@ -18,3 +18,6 @@ CREATE INDEX IF NOT EXISTS messages_conv_author ON messages(conversation_id, aut
 CREATE INDEX IF NOT EXISTS review_rounds_result ON review_rounds(result_event_id);
 -- What a member did, newest first.
 CREATE INDEX IF NOT EXISTS events_actor ON events(actor_id, id);
+-- The open tickets a person works on, and those they answer for: on their page and before each of their turns.
+CREATE INDEX IF NOT EXISTS tickets_assignee ON tickets(assignee_id, status);
+CREATE INDEX IF NOT EXISTS tickets_owner ON tickets(owner_id, status);

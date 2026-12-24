@@ -10,13 +10,13 @@
 module headcount.host.artifactwork;
 
 import core.atomic : atomicLoad, atomicStore;
-import core.thread : Thread;
 import core.time : Duration, minutes, MonoTime, seconds;
 import std.conv : to;
 import std.path : buildPath;
 
 import vibe.data.json : Json;
 
+import headcount.background : background;
 import headcount.company : Company;
 import headcount.company.forgeartifacts : ArtifactOp, MAX_PAGE, Queued, READ_WITHIN, READS_AT_ONCE;
 import headcount.company.types : fail, HeadcountError;
@@ -83,7 +83,7 @@ final class ArtifactWork
     private void start(Queued q)
     {
         underWay[q.id] = q.op == ArtifactOp.download;
-        auto thread = new Thread({
+        background({
             string result, error;
             try result = run(q).toString;
             catch (Exception e)
@@ -97,8 +97,6 @@ final class ArtifactWork
                 if (!isStopped) company.forgeArtifacts.finish(q, !error.length, error.length ? error : result);
             });
         });
-        thread.isDaemon = true;
-        thread.start();
     }
 
     // ── on a working thread: the company is reached only through `on` ──

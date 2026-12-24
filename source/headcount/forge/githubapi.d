@@ -885,18 +885,23 @@ final class GitHubRepository : Repository
             if (kept.length) cursors = parseJsonString(kept);
         catch (Exception) {}
         if (cursors.type != Json.Type.object) cursors = Json.emptyObject;
-        auto pull = conditional("/pulls/" ~ n, text(at(cursors, "pull")));
+        // A reading from before the head was kept is made again.
+        auto pull = conditional("/pulls/" ~ n, text(at(cursors, "head")).length ? text(at(cursors, "pull")) : null);
         if (!pull.unchanged)
         {
             const state = text(at(pull.body, "state"));
             if (idOf(at(pull.body, "number")) != n || idOf(at(at(at(pull.body, "base"), "repo"), "id")) != id_ || (state != "open" && state != "closed"))
                 throw new ForgeError("GitHub returned a different pull request");
             cursors["open"] = state == "open";
+            cursors["draft"] = at(pull.body, "draft") == Json(true);
+            cursors["merged"] = at(pull.body, "merged") == Json(true);
+            cursors["head"] = text(at(at(pull.body, "head"), "sha"));
             if (pull.validator.length) cursors["pull"] = pull.validator;
             else cursors.remove("pull");
         }
         if (at(cursors, "open").type != Json.Type.bool_) throw new ForgeError("GitHub did not report the pull request state");
-        Feedback read = {open: at(cursors, "open").get!bool, complete: true, threadsComplete: true};
+        Feedback read = {open: at(cursors, "open").get!bool, draft: at(cursors, "draft") == Json(true), merged: at(cursors, "merged") == Json(true), head: text(at(cursors, "head")),
+            complete: true, threadsComplete: true};
         if (!read.open)
         {
             if (!pull.unchanged) read.merge = proven(pull.body);
@@ -1370,12 +1375,12 @@ unittest
             return Answer(200, ["etag": tag], lists[key]);
         };
         const whole = repo.feedback(7, null, false);
-        assert(whole.open && whole.complete && whole.items.map!(i => i.kind).array == ["issue_comment", "review", "review_comment"] && whole.items[1].state == "APPROVED"
+        assert(whole.open && !whole.draft && !whole.merged && whole.head == HEAD && whole.complete && whole.items.map!(i => i.kind).array == ["issue_comment", "review", "review_comment"] && whole.items[1].state == "APPROVED"
             && whole.items[1].createdAt == "2026-12-02T00:00:00Z" && whole.items[1].commit == HEAD);
         assert(whole.threadsRead && whole.threadsComplete && whole.threads.length == 1 && whole.threads[0].node == "PRRT_1" && whole.threads[0].outdated
             && whole.threads[0].comments == [31] && graphs == 1 && parseJsonString(whole.cursors)["threads"].type == Json.Type.undefined);
         const again = repo.feedback(7, whole.cursors, false);
-        assert(again.open && again.complete && !again.items.length && !again.threadsRead && unchanged == 4 && graphs == 1);
+        assert(again.open && again.head == HEAD && again.complete && !again.items.length && !again.threadsRead && unchanged == 4 && graphs == 1);
         // A new comment changes its page alone; a pull request that closed is read no further.
         lists["/repos/acme/site/issues/7/comments?per_page=50&page=1"] = `[{"id":10,"html_url":"https://github.com/acme/site/pull/7#issuecomment-10","user":{"login":"octo"},"body":"Looks fine"},`
             ~ `{"id":11,"html_url":"https://github.com/acme/site/pull/7#issuecomment-11","user":{"login":"octo"},"body":"One more thing"}]`;

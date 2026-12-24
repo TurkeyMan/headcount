@@ -189,7 +189,9 @@ final class Web
     bool logRequests; /// write what each company request cost to the error stream
     void delegate(Duration) pause; /// how a request waits for the host's part of it; null when no host runs
     Duration remember;
+    string[2][] settings; /// what the server runs with, for its administrators: each a name and a value
     private Stream[] streams;
+    private bool restarting;
 
     this(SignIn store, Mount[] mounts, WebFiles files, ushort port = 4780)
     {
@@ -336,7 +338,15 @@ final class Web
     private Json body(Request req, size_t limit)
     {
         if (req.read is null) throw new BadRequest;
-        const raw = req.read(limit);
+        return parsed(req.read(limit));
+    }
+
+    private static Json parsed(string raw)
+    {
+        import headcount.rawjson : nestedWithin;
+
+        enum DEEPEST = 200; // far more than any request means
+        if (!nestedWithin(raw, DEEPEST)) throw new BadRequest;
         try return parseJsonString(raw);
         catch (Exception) throw new BadRequest;
     }
@@ -455,8 +465,9 @@ final class Web
         if (serverApi)
         {
             if (viaToken) return json(403, refusal("Interactive sign-in required"));
-            requireAdmin(req);
+            auto admin = requireAdmin(req);
             if (pathname == "/api/serve/admin" || pathname.startsWith("/api/serve/admin/")) return adminRoute(req, pathname);
+            if (method == "GET" || method == "POST") return controlRoute(req, method, pathname, admin);
             return json(404, refusal("Not found"));
         }
         if (pathname.startsWith("/api/auth/"))
@@ -563,11 +574,7 @@ final class Web
             if (method == "POST")
             {
                 const raw = req.read is null ? "" : req.read(route.limit);
-                if (raw.length)
-                {
-                    try call.body = parseJsonString(raw);
-                    catch (Exception) throw new BadRequest;
-                }
+                if (raw.length) call.body = parsed(raw);
                 // A grant or the person behind it may have changed while the body was being sent.
                 auto current = caller(req);
                 if (current.isNull) return json(401, refusal("Sign in required"));
@@ -590,16 +597,15 @@ final class Web
             if (!logRequests)
             {
                 // A request that keeps the server's thread long is always said.
-                import core.time : MonoTime, usecs;
+                import core.time : usecs;
                 import std.stdio : stdout;
                 import busy = headcount.busy;
 
                 away = 0;
-                const began = MonoTime.currTime;
+                const work = busy.Work.begin;
                 auto answer = route.run(call);
                 // What it waited for elsewhere kept nobody else waiting.
-                const spent = MonoTime.currTime - began - away.usecs, took = spent.total!"msecs";
-                busy.note(busy.kind(method, path), spent);
+                const took = busy.note(busy.kind(method, path), work, away.usecs).total!"msecs";
                 if (took >= 100)
                 {
                     try
@@ -912,6 +918,70 @@ final class Web
         }
     }
 
+    // ── running the server itself ──
+
+    /// The person a pause of the whole server is put down to: who the administrator is in the server's own company, else its owner.
+    private StaffId answerable(const Principal admin)
+    {
+        auto staff = staffOf(admin, mounts[0]);
+        return staff.isNull ? StaffId(mounts[0].company.db.get("SELECT owner_id FROM company")["owner_id"].get!long) : staff.get.id;
+    }
+
+    // A pause or restart of the first company is one of every company here. A server that runs no agents has neither.
+    private Reply controlRoute(Request req, string method, string path, Principal admin)
+    {
+        auto company = mounts[0].company;
+        if (company.host.running is null) return json(404, refusal("Not found"));
+        Json held()
+        {
+            auto hold = company.sessions.hold;
+            return hold.isNull ? Json(null) : serializeToJson(hold.get);
+        }
+
+        switch (path)
+        {
+        case "/api/serve/status":
+            long running;
+            foreach (m; mounts) running += m.company.db.get("SELECT COUNT(*) AS n FROM sessions WHERE status='running'")["n"].get!long;
+            import headcount.busy : heap;
+
+            const h = heap();
+            auto memory = Json(["used": Json(h.used), "free": Json(h.free), "collections": Json(h.collections), "stopped_ms": Json(h.collecting.total!"msecs"), "longest_ms": Json(h.longest.total!"msecs")]);
+            return json(200, Json(["running": Json(running), "paused": held(), "restart_requested": Json(restarting), "heap": memory]));
+        case "/api/serve/settings":
+            Json[] rows;
+            foreach (s; settings) rows ~= Json(["key": Json(s[0]), "observed": Json(s[1])]);
+            return json(200, Json(["rows": Json(rows)]));
+        case "/api/serve/pause":
+            if (method != "POST") break;
+            company.sessions.holdAll(answerable(admin), field!bool(strict(body(req, 16_384), "paused"), "paused"));
+            return json(200, Json(["paused": held()]));
+        case "/api/serve/restart":
+            if (method != "POST") break;
+            const dryRun = field!bool(strict(body(req, 16_384), "dry_run"), "dry_run", true);
+            Json[] interrupted, queued;
+            foreach (m; mounts)
+            {
+                auto plan = m.company.host.restartPlan();
+                foreach (kind; ["interrupted", "queued"])
+                    foreach (session; plan[kind])
+                    {
+                        session["company_id"] = m.id;
+                        (kind == "queued" ? queued : interrupted) ~= session;
+                    }
+            }
+            if (!dryRun)
+            {
+                company.host.restart(answerable(admin), false);
+                restarting = true;
+            }
+            return json(200, Json(["dry_run": Json(dryRun), "requested": Json(!dryRun), "interrupted": Json(interrupted), "queued": Json(queued)]));
+        default:
+            break;
+        }
+        return json(404, refusal("Not found"));
+    }
+
     // ── the event stream ──
 
     private Reply events(Request req, const Principal who, Mount mount, StaffId staff)
@@ -1045,6 +1115,7 @@ unittest
     import std.process : thisProcessID;
 
     import headcount.company : testCompany;
+    import headcount.company.host : Host, HostState;
     import headcount.company.org : Hire;
 
     assert(exactOrigin("https://hc.example.com", "X") == "https://hc.example.com" && exactOrigin("http://localhost:4780", "X").length);
@@ -1170,6 +1241,30 @@ unittest
     auto bob = web.serve(testRequest("POST", "/api/auth/login", null, `{"login":"bob","password":"correct horse battery"}`));
     const bobCookie = bob.headers["Set-Cookie"]["headcount_session=".length .. $].split(";")[0];
     assert(web.serve(testRequest("POST", "/api/serve/admin", bobCookie, "{}")).status == 403);
+
+    // An administrator pauses and restarts the server itself, once it runs agents.
+    Json control(string what, string body = "{}") => reply(web.serve(testRequest("POST", "/api/serve/" ~ what, cookie, body)));
+    assert(control("status")["error"] == "Not found");
+    static final class Runs : Host
+    {
+        bool asked;
+
+        HostState state() => HostState(1, "2026-01-01T00:00:00.000Z", true);
+        void restart(StaffId by) { asked = true; }
+        void refreshUsage(string account = null) {}
+        size_t usagePending() => 0;
+    }
+
+    auto host = new Runs;
+    company.host.running = host;
+    scope (exit) company.host.running = null;
+    web.settings = [["Serve home", "D:\\serve"]];
+    assert(web.serve(testRequest("POST", "/api/serve/status", bobCookie, "{}")).status == 403);
+    assert(control("status")["paused"].type == Json.Type.null_ && control("status")["restart_requested"] == false && control("settings")["rows"][0]["observed"] == "D:\\serve");
+    assert(control("pause", `{"paused":true}`)["paused"]["paused_by"] == "manu" && !company.sessions.hold.isNull);
+    assert(control("pause", `{"paused":false}`)["paused"].type == Json.Type.null_ && company.sessions.hold.isNull);
+    assert(control("restart", `{"dry_run":true}`)["requested"] == false && !host.asked);
+    assert(control("restart", `{"dry_run":false}`)["requested"] == true && host.asked && control("status")["restart_requested"] == true);
     assert(web.serve(testRequest("GET", "/", bobCookie)).status == 403 && web.serve(testRequest("GET", "/api/whoami", bobCookie)).status == 404);
 
     // The event stream ends when its session does; each credential may hold only a few.
@@ -1200,20 +1295,20 @@ private string repeat(string s, size_t n)
 }
 
 // A long record, read on a worker thread while the request that asked waits without holding the server's.
-private bool warmOnWorker(shared(Records) records, long session) @trusted nothrow
+private bool warmOnWorker(shared(Records) records, long session, size_t entries) @trusted nothrow
 {
-    try (cast() records).warm(session);
+    try (cast() records).warm(session, entries);
     catch (Exception) {}
     return true;
 }
 
-private void readElsewhere(Records records, long session)
+private void readElsewhere(Records records, long session, size_t entries)
 {
     import core.time : MonoTime;
     import vibe.core.concurrency : async;
 
     const began = MonoTime.currTime;
-    async(&warmOnWorker, cast(shared) records, session).getResult();
+    async(&warmOnWorker, cast(shared) records, session, entries).getResult();
     away = away + (MonoTime.currTime - began).total!"usecs";
 }
 

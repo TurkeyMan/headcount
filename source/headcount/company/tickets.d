@@ -635,7 +635,7 @@ final class Tickets
         auto tags = company.tags.of(company.refer(t.id));
         if (!tags.length) return null;
         auto marks = tags.map!(_ => "?").join(",");
-        P[] params = [P(now())];
+        P[] params = [P(company.org.seatMoment)];
         foreach (_; 0 .. 2)
             foreach (tag; tags) params ~= P(tag);
         return db.all(`SELECT DISTINCT s.id FROM staff s JOIN seats st ON st.staff_id=s.id AND (st.until IS NULL OR st.until>?) JOIN positions p ON p.id=st.position_id AND p.kind='standing'

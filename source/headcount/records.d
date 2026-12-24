@@ -13,16 +13,17 @@
 module headcount.records;
 
 import core.sync.mutex : Mutex;
-import core.time : Duration, msecs;
-import std.algorithm : canFind, filter, map, max, startsWith;
+import core.sync.rwmutex : ReadWriteMutex;
+import core.time : Duration, minutes, MonoTime;
+import std.algorithm : canFind, filter, map, max, min, startsWith;
 import std.array : array, join;
 import std.conv : to;
 import std.file : append, exists, getSize, mkdirRecurse, read, readText, remove, rename, write;
 import std.path : buildPath;
 
-import headcount.agent : AgentBackend, agentBackends, RecordLine, Turnlet;
+import headcount.agent : AgentBackend, agentBackend, agentBackends, RecordLine, Turnlet;
 import headcount.rawjson : quoted, Raw;
-import headcount.zstd : compress, decompress;
+import headcount.zstd : decompress, pack, unpackFile;
 import std.typecons : Nullable;
 
 /// A record untouched this long is compressed by the host's sweep.
@@ -57,18 +58,32 @@ RecordLine[] parseRecord(string text)
 // Add the lines of more of a record's text to those already read. `last` is the last line number read.
 private void parseInto(ref RecordLine[] lines, ref long last, string text)
 {
-    import std.string : lineSplitter, strip;
+    import std.string : strip;
+    import headcount.rawjson : jsonLines;
 
-    foreach (raw; text.lineSplitter)
+    foreach (raw; text.jsonLines)
     {
         const trimmed = raw.strip;
         if (!trimmed.length) continue;
         const l = Raw.parse(trimmed);
         if (!l.isObject) continue;
-        const seq = l["seq"].integer;
-        if (seq <= last) continue;
-        last = seq;
-        lines ~= RecordLine(seq, l["at"].str, l["src"].str, l["nid"].str, l["sub"].str, l["inherited"].truthy, l["e"], trimmed);
+        auto line = RecordLine(0, null, null, null, null, false, Raw.init, trimmed);
+        // All in one pass: a line may be long, and each name asked for is a pass over it.
+        foreach (key, value; l.members)
+            switch (key)
+            {
+            case "seq": line.seq = value.integer; break;
+            case "at": line.at = value.str; break;
+            case "src": line.src = value.str; break;
+            case "nid": line.nid = value.str; break;
+            case "sub": line.sub = value.str; break;
+            case "inherited": line.inherited = value.truthy; break;
+            case "e": line.e = value; break;
+            default:
+            }
+        if (line.seq <= last) continue; // a sweep cut short leaves some lines twice
+        last = line.seq;
+        lines ~= line;
     }
 }
 
@@ -198,55 +213,201 @@ Turnlet[] fullHistory(const RecordLine[] lines)
 }
 
 /// Set by a server that has other threads to read on: runs `Records.warm` on one while the caller waits without holding its own.
-__gshared void function(Records, long) elsewhere;
+__gshared void function(Records, long session, size_t entries) elsewhere;
 
+/// The entries last shown of a record.
+struct Recent
+{
+    size_t total; /// how many the record shows in all
+    const(Turnlet)[] entries;
+}
+
+/**
+ * What is kept in memory of a record: how far it was read, what tells an entry it holds from a new one, where the
+ * texts given to its agent landed, and the last entries it shows. The rest is on disk. A record is tens of megabytes
+ * and grows with every step its agent takes, so nothing here is a slice of the record's text, and new lines are
+ * read as they come and not the record again.
+ */
+private final class Digest
+{
+    // One backend session of the record.
+    static final class Part
+    {
+        string nid;
+        AgentBackend.Reader reader; // null where the backend is not known
+        size_t total; // how many entries it shows
+        Turnlet[] last; // the end of them
+        size_t owned; // how many of those hold copies of their own
+        size_t[string] at; // by origin, the first entry read from there, counted from 1
+
+        void read(const RecordLine line)
+        {
+            if (reader is null) return;
+            Turnlet[] seen;
+            if (reader.read(line, seen))
+            {
+                total = owned = 0;
+                last = null;
+                at = null;
+            }
+            foreach (t; seen)
+            {
+                ++total;
+                if (t.origin.length && t.origin !in at) at[t.origin.idup] = total;
+            }
+            last ~= seen;
+            // Cut when it has grown to twice what is wanted, so that few lines pay for it.
+            if (last.length > 2 * Records.SHOWN)
+            {
+                const cut = last.length - Records.SHOWN;
+                last = last[cut .. $].dup;
+                owned = owned > cut ? owned - cut : 0;
+            }
+        }
+
+        // Give the entries read last copies of their own, so that they do not keep the text they were read from.
+        void settle()
+        {
+            foreach (ref t; last[owned .. $]) t = Turnlet(t.role.idup, t.kind, t.id.idup, t.name.idup, t.content.idup, t.origin.idup);
+            owned = last.length;
+        }
+    }
+
+    Mutex lock; // held while the record is read or written, on whatever thread
+    MonoTime used;
+    ulong packed, plain; // the sizes of the record's two files when read; of the plain one, up to its last whole line
+    long packedAt; // when the compressed one was written
+    long seq; // the last line's number
+    bool[string] keyed; // the entries held that their backend can tell apart, by session, part and key
+    size_t[string] counted; // how many of the others are held, by session and part
+    Part[] parts; // the backend sessions, in the order each first appears
+    bool[string] origins; // what each line can be found by, where its backend says (`AgentBackend.lineOrigin`)
+    AgentBackend.Landable[] landable; // the entries a text may be found as, where its backend does not name them
+    long[string][string] landing; // what each backend counted while giving those
+    AgentBackend.Mark[string] taken; // how far what the backend's client writes was taken into the record
+
+    this()
+    {
+        lock = new Mutex;
+        used = MonoTime.currTime;
+    }
+
+    // The record was written anew: nothing read of it holds. How far its client's own files were read still does.
+    void clear()
+    {
+        packed = plain = packedAt = seq = 0;
+        keyed = null;
+        counted = null;
+        parts = null;
+        origins = null;
+        landable = null;
+        landing = null;
+    }
+
+    // Read whole lines of the record's text. Returns how many were new.
+    size_t read(string text)
+    {
+        RecordLine[] lines;
+        parseInto(lines, seq, text);
+        foreach (l; lines) read(l);
+        foreach (p; parts) p.settle();
+        return lines.length;
+    }
+
+    private void read(const RecordLine l)
+    {
+        if (!l.nid.length) return;
+        auto backend = agentBackend(l.src);
+        const key = backend is null ? null : backend.entryKey(l.e.text);
+        if (key.length) keyed[l.nid ~ "/" ~ l.sub ~ "/" ~ key] = true;
+        else if (!l.inherited) counted[l.nid ~ "/" ~ l.sub]++;
+        if (l.src == "harness") return;
+        if (backend !is null)
+        {
+            const origin = backend.lineOrigin(l);
+            if (origin.length) origins[origin.idup] = true;
+            AgentBackend.Landable one;
+            if (backend.id !in landing) landing[backend.id] = null;
+            if (backend.landable(l, landing[backend.id], one)) landable ~= AgentBackend.Landable(one.src.idup, one.origin.idup, one.nid.idup, one.sha.idup, one.at);
+        }
+        if (l.sub.length) return;
+        foreach (p; parts)
+            if (p.nid == l.nid) return p.read(l);
+        auto part = new Part;
+        part.nid = l.nid.idup;
+        // History seeded into a later session appears once, where it ran.
+        if (backend !is null) part.reader = backend.reader(false, true);
+        parts ~= part;
+        part.read(l);
+    }
+
+    // The last entries of the whole record: those of its last session, and before them those of the ones before.
+    Recent recent(size_t most) const
+    {
+        Recent found;
+        foreach_reverse (p; parts)
+        {
+            found.total += p.total;
+            const room = most - found.entries.length;
+            if (room) found.entries = p.last[$ - min(room, $) .. $] ~ found.entries;
+        }
+        return found;
+    }
+
+    // Where an origin's entry stands among those of the whole record, counted from 1; 0 when none is shown.
+    size_t entryAt(string origin) const
+    {
+        size_t before;
+        foreach (p; parts)
+        {
+            if (auto n = origin in p.at) return before + *n;
+            before += p.total;
+        }
+        return 0;
+    }
+}
+
+/**
+ * The records of a company. Every function here may be called on any thread: a long record is read, and what a
+ * turn's client wrote is taken in, without keeping the server's thread.
+ */
 final class Records
 {
+    import core.atomic : atomicOp;
+
     immutable string dir;
 
-    // What is known of each record without reading it again.
-    private static struct Known
+    /// How many of a record's last entries can be given without reading it.
+    enum SHOWN = 400;
+    /// How long what is known of a record is kept after it was last asked for.
+    enum KEEP = 15.minutes;
+    /// How much of a record may be unread before reading it is worth another thread.
+    enum AHEAD_BYTES = 256 * 1024;
+
+    private Digest[long] digests;
+    // One whole history, for whoever pages through a record from its start.
+    private static struct Whole
     {
-        long seq; // the last line's
-        bool[string] keyed; // the entries held that their backend can tell apart, by session, part and key
-        size_t[string] counted; // how many of the others are held, by session and part
+        long session;
+        ulong size;
+        Turnlet[] entries;
+        MonoTime used;
     }
 
-    private Known[long] cache;
-
-    // A record as it was last read. A record only grows at its end, so reading it again is reading what was added.
-    private static struct Loaded
-    {
-        ulong packed, plain; // the sizes of the two parts when read; of the plain part, up to its last whole line
-        long packedAt; // when the compressed part was written
-        RecordLine[] lines;
-        long last;
-        Turnlet[] history; // of all of it, once asked for
-        size_t historyOf; // how many lines that history is of
-        bool hasHistory;
-        Duration showing; // how long it took to work that history out
-        size_t[string] anew; // by backend session, the last line its visible history begins anew at (`AgentBackend.startsAnew`)
-        size_t anewOf; // how many lines were looked at for those
-        bool[string] origins; // what each line can be found by, where its backend says (`AgentBackend.lineOrigin`)
-        size_t originsOf; // how many lines those are of
-        AgentBackend.Landable[] landable; // the entries a text may be found as, where its backend does not name them (`AgentBackend.landable`)
-        long[string][string] counted; // what each backend counted while giving those
-        ulong used; // a larger number is a later use
-    }
-
-    private Loaded[long] loaded;
-    // Held wherever what is read of the records is looked at or changed: `warm` runs on other threads.
-    private Mutex lock;
-    private ulong uses;
+    private Whole whole;
+    private MonoTime tidied;
+    private Mutex lock; // held only to look at the two above
+    // A record's archive and its plain part are read as one: the sweep puts the one in the other's place in between.
+    private ReadWriteMutex swapping;
+    version (unittest) private void delegate() betweenParts; // called by a reader that has read the first and not the second
     /// How many lines have been read from the files, over all records: what tells a record read again from one read on.
-    ulong parsed;
-    /// How many records are kept as read. A long one is tens of megabytes.
-    enum KEPT = 6;
+    shared ulong parsed;
 
     this(string dir)
     {
         this.dir = dir;
         lock = new Mutex;
+        swapping = new ReadWriteMutex;
     }
 
     string path(long session) const => buildPath(dir, "S-" ~ session.to!string ~ ".jsonl");
@@ -258,235 +419,169 @@ final class Records
         string all;
         void add(string part)
         {
-            all ~= part;
+            all = all.length ? all ~ part : part;
             if (part.length && part[$ - 1] != '\n') all ~= '\n';
         }
 
-        if (compressedPath(session).exists) add(cast(string) decompress(cast(const(ubyte)[]) read(compressedPath(session))));
-        if (path(session).exists) add(cast(string) read(path(session)));
+        const files = both(session);
+        if (files.packed.length) add(cast(string) decompress(files.packed));
+        if (files.plain.length) add(files.plain);
         return all;
     }
 
-    RecordLine[] lines(long session) const => (cast() this).load(session).lines;
-
-    /*
-     * Reading a record is in three steps, so that the long one can be done on another thread without keeping
-     * this object from the server's: what there is to read is seen and what was read is kept under the lock;
-     * the reading between them touches only the files.
-     */
-
-    // What a reading starts from.
-    private static struct From
+    // Both files of a record as they stood at one moment.
+    private static struct Both
     {
-        bool anew; // nothing read before is kept
-        ulong packed, plain, size; // the compressed part's size; how far the plain part was read, and its size now
-        long packedAt, last;
+        const(ubyte)[] packed;
+        string plain;
     }
 
-    private static struct Got
+    private Both both(long session) const
     {
-        RecordLine[] lines;
-        long last;
-        ulong plain;
+        Both files;
+        synchronized ((cast(ReadWriteMutex) swapping).reader)
+        {
+            if (compressedPath(session).exists) files.packed = cast(const(ubyte)[]) read(compressedPath(session));
+            version (unittest) if (betweenParts !is null) betweenParts();
+            if (path(session).exists) files.plain = cast(string) read(path(session));
+        }
+        return files;
     }
 
-    // What there is to read of a record that is not held. False when it is held as it stands.
-    private bool unread(long session, out From from)
+    /// Every line of a record, read from disk.
+    RecordLine[] lines(long session) const => parseRecord(text(session));
+
+    // What is known of a record, or null before it was asked for. What nobody has asked for in a while is let go.
+    private Digest known(long session)
+    {
+        synchronized (lock)
+        {
+            const now = MonoTime.currTime;
+            if (now - tidied > 1.minutes)
+            {
+                tidied = now;
+                foreach (id; digests.keys)
+                    if (now - digests[id].used > KEEP) digests.remove(id);
+                if (now - whole.used > KEEP) whole = Whole.init;
+            }
+            auto found = session in digests;
+            if (found is null) return null;
+            found.used = now;
+            return *found;
+        }
+    }
+
+    // What is known of a record, made when there is nothing yet.
+    private Digest digest(long session)
+    {
+        if (auto found = known(session)) return found;
+        synchronized (lock)
+        {
+            if (auto found = session in digests) return *found;
+            return digests[session] = new Digest;
+        }
+    }
+
+    // How a record stands on disk against what was read of it.
+    private static struct Standing
+    {
+        ulong packed, plain;
+        long packedAt;
+        bool anew; // what was read does not hold
+
+        ulong unread(const Digest d) const => anew ? packed + plain : plain - d.plain;
+    }
+
+    private Standing standing(long session, const Digest d) const
     {
         import std.file : timeLastModified;
 
         const packedPath = compressedPath(session), plainPath = path(session);
-        from.packed = packedPath.exists ? packedPath.getSize : 0;
-        from.size = plainPath.exists ? plainPath.getSize : 0;
-        from.packedAt = from.packed ? packedPath.timeLastModified.stdTime : 0;
-        auto l = session in loaded;
-        from.anew = l is null || l.packed != from.packed || l.packedAt != from.packedAt || from.size < l.plain;
-        if (!from.anew)
-        {
-            from.plain = l.plain;
-            from.last = l.last;
-        }
-        return from.anew || from.size > from.plain;
+        Standing s;
+        s.packed = packedPath.exists ? packedPath.getSize : 0;
+        s.plain = plainPath.exists ? plainPath.getSize : 0;
+        s.packedAt = s.packed ? packedPath.timeLastModified.stdTime : 0;
+        s.anew = d.packed != s.packed || d.packedAt != s.packedAt || s.plain < d.plain;
+        return s;
     }
 
-    private Got readMore(long session, From from) const
+    // Read what a record holds that was not read yet. To be called with the digest's lock held.
+    private void readOn(long session, Digest d)
     {
-        import std.stdio : File;
-        import std.string : lastIndexOf;
+        import headcount.linebuffer : eachStretch, LineBuffer;
 
-        auto got = Got(null, from.last, from.plain);
-        if (from.anew && from.packed) parseInto(got.lines, got.last, cast(string) decompress(cast(const(ubyte)[]) read(compressedPath(session))));
-        if (from.size > from.plain)
+        const s = standing(session, d);
+        if (!s.unread(d) && !s.anew) return;
+        size_t lines;
+        // What was read before it failed may still point into text that is gone.
+        scope (failure) d.clear();
+        if (s.anew)
         {
-            auto file = File(path(session), "rb");
-            file.seek(from.plain);
-            auto added = new char[cast(size_t)(from.size - from.plain)];
-            auto text = cast(string) file.rawRead(added);
-            // A line still being written is left for the next reading.
-            const whole = text.lastIndexOf('\n') + 1;
-            parseInto(got.lines, got.last, text[0 .. whole]);
-            got.plain += whole;
-        }
-        return got;
-    }
-
-    // Keep what was read, unless the record was read further meanwhile.
-    private void keep(long session, From from, Got got)
-    {
-        auto l = session in loaded;
-        if (from.anew)
-        {
-            if (l is null && loaded.length >= KEPT)
+            d.clear();
+            if (s.packed)
             {
-                long oldest;
-                ulong least = ulong.max;
-                foreach (id, ref kept; loaded)
-                    if (kept.used < least)
-                    {
-                        least = kept.used;
-                        oldest = id;
-                    }
-                loaded.remove(oldest);
+                LineBuffer buffer;
+                void take(string text)
+                {
+                    lines += d.read(text);
+                }
+
+                unpackFile(compressedPath(session), (const(ubyte)[] part) {
+                    buffer.put(cast(const(char)[]) part);
+                    buffer.handOn(&take);
+                });
+                buffer.put("\n");
+                buffer.handOn(&take, true);
             }
-            loaded[session] = Loaded(from.packed, 0, from.packedAt);
-            l = session in loaded;
+            d.packed = s.packed;
+            d.packedAt = s.packedAt;
         }
-        else if (l is null || l.packed != from.packed || l.packedAt != from.packedAt || l.plain != from.plain) return;
-        l.lines ~= got.lines;
-        l.last = got.last;
-        l.plain = got.plain;
-        parsed += got.lines.length;
+        // A line still being written is left for the next reading.
+        if (s.plain > d.plain)
+            d.plain = eachStretch(path(session), d.plain, s.plain, (string text) {
+                lines += d.read(text);
+                return true;
+            });
+        atomicOp!"+="(parsed, lines);
     }
 
-    // The record as it stands, read from where the last reading ended when it has only grown since.
-    private Loaded* load(long session)
+    // Do something with what is known of a record, brought up to date.
+    private T with_(T)(long session, scope T delegate(Digest) act)
     {
-        synchronized (lock)
+        auto d = digest(session);
+        synchronized (d.lock)
         {
-            From from;
-            if (unread(session, from)) keep(session, from, readMore(session, from));
-            auto l = session in loaded;
-            l.used = ++uses;
-            return l;
+            readOn(session, d);
+            return act(d);
         }
+    }
+
+    /// Read a record so that asking for its last entries, or for all when more are wanted than are kept, is short afterwards.
+    void warm(long session, size_t entries = SHOWN)
+    {
+        if (entries > SHOWN) history(session);
+        else with_(session, (Digest d) => d.seq);
+    }
+
+    /// Whether asking for a record's last entries now would be short.
+    bool ready(long session, size_t entries = SHOWN)
+    {
+        if (entries > SHOWN)
+            synchronized (lock) return size(session) <= AHEAD_BYTES || (whole.session == session && whole.size == size(session));
+        auto d = known(session);
+        if (d is null) return size(session) <= AHEAD_BYTES;
+        if (!d.lock.tryLock()) return false; // someone is reading it
+        scope (exit) d.lock.unlock();
+        return standing(session, d).unread(d) <= AHEAD_BYTES;
     }
 
     /**
-     * Read a record, and what is asked of it most, so that asking afterwards is short. This may be called on any
-     * thread: the files are read without the lock, and so without keeping the server's thread from this object.
-     */
-    void warm(long session)
-    {
-        From from;
-        bool some;
-        synchronized (lock) some = unread(session, from);
-        if (some)
-        {
-            auto got = readMore(session, from);
-            synchronized (lock) keep(session, from, got);
-        }
-        // The history is worked out without the lock too, from the lines as they stand; lines are only ever added.
-        const(RecordLine)[] lines;
-        size_t[string] anew;
-        size_t anewOf;
-        synchronized (lock)
-        {
-            auto l = load(session);
-            if (!l.hasHistory || l.historyOf != l.lines.length)
-            {
-                lines = l.lines;
-                anew = l.anew.dup;
-                anewOf = l.anewOf;
-            }
-        }
-        if (lines.length)
-        {
-            auto shown = show(lines, anew, anewOf);
-            synchronized (lock)
-                if (auto l = session in loaded)
-                    if (l.lines.length >= lines.length && l.lines.ptr[0 .. lines.length] is lines && l.historyOf <= lines.length) take(*l, shown);
-        }
-        // A stretch at a time, so that whoever wants the lock meanwhile waits for one stretch only.
-        for (bool more = true; more;)
-            synchronized (lock) more = indexOrigins(*load(session), 1000);
-    }
-
-    // The history of lines, with where each segment's begins.
-    private static struct Shown
-    {
-        Turnlet[] history;
-        size_t[string] anew;
-        size_t of;
-        Duration took;
-    }
-
-    private static Shown show(const RecordLine[] lines, size_t[string] anew, size_t anewOf)
-    {
-        import core.time : MonoTime;
-
-        const began = MonoTime.currTime;
-        // Each segment is read from where what can be seen of it last began anew: looked for in the new lines only.
-        foreach (i, line; lines[anewOf .. $])
-        {
-            if (line.src == "harness" || !line.nid.length) continue;
-            foreach (b; agentBackends)
-                if (b.id == line.src && b.startsAnew(line)) anew[line.nid] = anewOf + i;
-        }
-        Turnlet[] all;
-        foreach (s; segments(lines)) all ~= visible(lines[anew.get(s.nid, 0) .. $].filter!(x => x.nid == s.nid).array, false, true);
-        return Shown(all, anew, lines.length, MonoTime.currTime - began);
-    }
-
-    private static void take(ref Loaded l, Shown shown)
-    {
-        l.history = shown.history;
-        l.anew = shown.anew;
-        l.historyOf = l.anewOf = shown.of;
-        l.showing = shown.took;
-        l.hasHistory = true;
-    }
-
-    // Look at up to `most` more lines for what each can be found by. Returns whether any are left.
-    private static bool indexOrigins(ref Loaded l, size_t most = size_t.max)
-    {
-        import headcount.agent : agentBackend;
-
-        for (; l.originsOf < l.lines.length; l.originsOf++)
-        {
-            if (!most--) return true;
-            auto backend = agentBackend(l.lines[l.originsOf].src);
-            if (backend is null) continue;
-            const origin = backend.lineOrigin(l.lines[l.originsOf]);
-            if (origin.length) l.origins[origin] = true;
-            AgentBackend.Landable one;
-            if (backend.id !in l.counted) l.counted[backend.id] = null;
-            if (backend.landable(l.lines[l.originsOf], l.counted[backend.id], one)) l.landable ~= one;
-        }
-        return false;
-    }
-
-    /// How much of a record may be unread before reading it is worth another thread.
-    enum AHEAD_BYTES = 256 * 1024;
-    /// How long working out its history must have taken last time for that to be.
-    enum AHEAD_SHOWING = 10.msecs;
-
-    /**
-     * Before asking for a record's history on the server's thread: have it read on another where that is long,
+     * Before asking for a record's last entries on the server's thread: have it read on another where that is long,
      * while the caller waits without holding the thread. Without `elsewhere`, nothing is done and the asking reads.
      */
-    void ahead(long session)
+    void ahead(long session, size_t entries = SHOWN)
     {
-        if (elsewhere is null) return;
-        bool much;
-        synchronized (lock)
-        {
-            From from;
-            const some = unread(session, from);
-            auto l = session in loaded;
-            much = (some && (from.anew || from.size - from.plain > AHEAD_BYTES))
-                || (l !is null && (!l.hasHistory || (l.showing >= AHEAD_SHOWING && (some || l.historyOf != l.lines.length))));
-        }
-        if (much) elsewhere(this, session);
+        if (elsewhere !is null && !ready(session, entries)) elsewhere(this, session, entries);
     }
 
     /// A record's history with what reading it cost.
@@ -501,8 +596,8 @@ final class Records
     {
         import headcount.zstd : TooLarge;
 
-        const packed = compressedPath(session).exists ? cast(const(ubyte)[]) read(compressedPath(session)) : null;
-        const plain = path(session).exists ? cast(string) read(path(session)) : null;
+        if (size(session) > budget) return Nullable!Read.init;
+        const files = both(session), packed = files.packed, plain = files.plain;
         if (packed.length + plain.length > budget) return Nullable!Read.init;
         const room = budget - packed.length - plain.length;
         if (packed.length && !room) return Nullable!Read.init;
@@ -516,43 +611,21 @@ final class Records
     ulong size(long session) const
     {
         ulong bytes;
-        foreach (p; [path(session), compressedPath(session)])
-            if (p.exists) bytes += p.getSize;
+        synchronized ((cast(ReadWriteMutex) swapping).reader)
+            foreach (p; [path(session), compressedPath(session)])
+                if (p.exists) bytes += p.getSize;
         return bytes;
     }
 
-    /// Forget what is cached of a record that was rewritten outside this object, or of all of them.
+    /// Forget what is known of a record that was rewritten outside this object, or of all of them.
     void forget(long session = 0)
     {
         synchronized (lock)
         {
-            if (session)
-            {
-                cache.remove(session);
-                loaded.remove(session);
-            }
-            else
-            {
-                cache = null;
-                loaded = null;
-            }
+            whole = Whole.init;
+            if (session) digests.remove(session);
+            else digests = null;
         }
-    }
-
-    private Known* known(long session)
-    {
-        if (auto k = session in cache) return k;
-        Known k;
-        foreach (l; lines(session))
-        {
-            k.seq = max(k.seq, l.seq);
-            if (!l.nid.length) continue;
-            const key = entryKey(l.src, l.e.text);
-            if (key.length) k.keyed[l.nid ~ "/" ~ l.sub ~ "/" ~ key] = true;
-            else if (!l.inherited) k.counted[l.nid ~ "/" ~ l.sub]++;
-        }
-        cache[session] = k;
-        return session in cache;
     }
 
     // ── writing ──
@@ -563,16 +636,24 @@ final class Records
         import std.datetime.systime : Clock;
         import std.datetime.timezone : UTC;
         import headcount.db : timestamp;
+        import headcount.linebuffer : LineBuffer;
 
         if (!entries.length) return;
         mkdirRecurse(dir);
-        auto k = known(session);
         const at = Clock.currTime(UTC()).timestamp;
-        string text;
-        foreach (e; entries)
-            text ~= `{"seq":` ~ (++k.seq).to!string ~ `,"at":` ~ quoted(at) ~ `,"src":` ~ quoted(e.src) ~ (e.nid.length ? `,"nid":` ~ quoted(e.nid) : "")
-                ~ (e.sub.length ? `,"sub":` ~ quoted(e.sub) : "") ~ `,"e":` ~ e.e ~ "}\n";
-        append(path(session), text);
+        with_(session, (Digest d) {
+            auto seq = d.seq;
+            LineBuffer text;
+            foreach (e; entries)
+            {
+                text.put(`{"seq":` ~ (++seq).to!string ~ `,"at":` ~ quoted(at) ~ `,"src":` ~ quoted(e.src) ~ (e.nid.length ? `,"nid":` ~ quoted(e.nid) : "")
+                    ~ (e.sub.length ? `,"sub":` ~ quoted(e.sub) : "") ~ `,"e":`);
+                text.put(e.e);
+                text.put("}\n");
+            }
+            text.handOn((string all) { append(path(session), all); }, true);
+            return seq;
+        });
     }
 
     /// A marker of the host's own in a record: a segment starting, a switch, a handover.
@@ -595,51 +676,55 @@ final class Records
      */
     size_t addEntries(long session, string src, string nid, const string[] entries, string sub = null)
     {
-        auto k = known(session);
-        Entry[] fresh;
-        foreach (e; entries)
-        {
-            const key = entryKey(src, e);
-            if (key.length)
+        return with_(session, (Digest d) {
+            Entry[] fresh;
+            bool[string] these;
+            foreach (e; entries)
             {
-                const full = nid ~ "/" ~ sub ~ "/" ~ key;
-                if (full in k.keyed) continue;
-                k.keyed[full] = true;
+                const key = entryKey(src, e);
+                if (key.length)
+                {
+                    const full = nid ~ "/" ~ sub ~ "/" ~ key;
+                    if (full in d.keyed || full in these) continue;
+                    these[full] = true;
+                }
+                fresh ~= Entry(src, nid, sub, e);
             }
-            else k.counted[nid ~ "/" ~ sub]++;
-            fresh ~= Entry(src, nid, sub, e);
-        }
-        add(session, fresh);
-        return fresh.length;
+            add(session, fresh);
+            return fresh.length;
+        });
     }
 
     /**
-     * Take in what a backend's client wrote of a session, adding only what the record lacks: entries not yet
-     * held where they can be told apart, and otherwise those beyond the number held. Returns how many were new.
+     * Take in what a backend's client wrote of a session since it was last taken, adding only what the record lacks:
+     * entries not yet held where they can be told apart, and otherwise those beyond the number held. Returns how
+     * many were new.
      */
-    size_t capture(long session, const AgentBackend backend, string nid, string file, AgentBackend.Mark[string]* read = null)
+    size_t capture(long session, const AgentBackend backend, string nid, string file)
     {
-        import std.algorithm : min;
-
-        size_t added;
-        // With `read`, only what the client wrote since the last taking is looked at.
-        foreach (part; read is null ? backend.captured(file) : backend.capturedSince(file, *read))
-        {
-            const(string)[] entries = part.entries;
-            if (entries.length && backend.entryKey(entries[0]) is null)
+        return with_(session, (Digest d) {
+            size_t added;
+            bool lacking;
+            long[string] had; // how many entries the record held of each part before this
+            backend.capturedSince(file, d.taken, (part) {
+                const(string)[] entries = part.entries;
+                if (backend.entryKey(entries[0]) is null)
                 {
-                const held = known(session).counted.get(nid ~ "/" ~ part.sub, 0);
-                if (held < part.first)
-                {
-                    // The record lacks some of what was read before: the whole is looked at again.
-                    *read = null;
-                    return added + capture(session, backend, nid, file, read);
+                    if (part.sub !in had)
+                    {
+                        had[part.sub] = held(session, nid, part.sub);
+                        lacking |= had[part.sub] < part.first;
+                    }
+                    if (lacking) return;
+                    entries = entries[min(max(had[part.sub] - cast(long) part.first, 0), $) .. $];
                 }
-                entries = entries[min(held - part.first, $) .. $];
-            }
-            added += addEntries(session, backend.id, nid, entries, part.sub);
-        }
-        return added;
+                added += addEntries(session, backend.id, nid, entries, part.sub);
+            });
+            if (!lacking) return added;
+            // The record lacks some of what was read before: the whole is looked at again.
+            d.taken = null;
+            return added + capture(session, backend, nid, file);
+        });
     }
 
     /// The Claude entries of one backend session, or of one of its subagents, as they were handed over.
@@ -657,8 +742,7 @@ final class Records
     /// Whether a record holds anything of a backend session yet.
     bool hasSegment(long session, string nid)
     {
-        auto k = known(session);
-        return k.keyed.byKey.canFind!(key => key.startsWith(nid ~ "/")) || k.counted.byKey.canFind!(key => key.startsWith(nid ~ "/"));
+        return with_(session, (Digest d) => d.keyed.byKey.canFind!(key => key.startsWith(nid ~ "/")) || d.counted.byKey.canFind!(key => key.startsWith(nid ~ "/")));
     }
 
     // ── reading ──
@@ -704,27 +788,36 @@ final class Records
         return all ~ own.filter!(l => l.nid == nid).array;
     }
 
-    /// What can be seen of the whole record.
-    Turnlet[] history(long session) const
+    /// What can be seen of the whole record. The last one asked for is kept, for it is often asked for page by page.
+    const(Turnlet)[] history(long session)
     {
-        synchronized (cast() lock) return (cast() this).historyHeld(session);
+        const now = size(session);
+        synchronized (lock)
+            if (whole.session == session && whole.size == now)
+            {
+                whole.used = MonoTime.currTime;
+                return whole.entries;
+            }
+        auto entries = fullHistory(lines(session));
+        synchronized (lock) whole = Whole(session, now, entries, MonoTime.currTime);
+        return entries;
     }
 
-    private Turnlet[] historyHeld(long session)
+    /// The last entries of what can be seen of the whole record, and how many there are.
+    Recent recent(long session, size_t most)
     {
-        auto l = load(session);
-        if (!l.hasHistory || l.historyOf != l.lines.length)
-            take(*l, show(l.lines, l.anew, l.anewOf));
-        return l.history;
+        if (most <= SHOWN) return with_(session, (Digest d) => d.recent(most));
+        auto all = history(session);
+        return Recent(all.length, all[$ - min(most, $) .. $]);
     }
 
     // ── where a delivery stands ──
 
     /// How many entries of a backend session's own the record holds, where its backend's transcript only grows.
-    long held(long session, string nid) => cast(long) known(session).counted.get(nid ~ "/", 0);
+    long held(long session, string nid, string sub = null) => with_(session, (Digest d) => cast(long) d.counted.get(nid ~ "/" ~ sub, 0));
 
     /// The record's last line.
-    long seq(long session) => known(session).seq;
+    long seq(long session) => with_(session, (Digest d) => d.seq);
 
     /// A text a backend took in, and where its backend said it would stand (`AgentBackend.placed`).
     static struct Delivery
@@ -745,28 +838,18 @@ final class Records
      * the backend and is not saved. Deliveries are matched in the order they were sent, so equal texts pair off
      * one to one; several notices sent as one text share its place.
      */
-    Landing[long] landings(long session, const Delivery[] deliveries) const
+    Landing[long] landings(long session, const Delivery[] deliveries)
     {
-        synchronized (cast() lock) return (cast() this).landingsHeld(session, deliveries);
+        if (!deliveries.length) return null;
+        return with_(session, (Digest d) => landingsIn(d, deliveries));
     }
 
-    private Landing[long] landingsHeld(long session, const Delivery[] deliveries)
+    private static Landing[long] landingsIn(const Digest digest, const Delivery[] deliveries)
     {
         import std.algorithm : sort;
         import headcount.agent : agentBackend;
-        import headcount.rawjson : Raw;
 
         Landing[long] found;
-        if (!deliveries.length) return found;
-        // One reading for the entries and for the lines they came from.
-        auto l = load(session);
-        indexOrigins(*l);
-        const origins = l.origins;
-        const landable = l.landable;
-        long[string] at;
-        foreach (i, t; history(session))
-            if (t.origin.length && t.origin !in at) at[t.origin] = i + 1;
-
         static struct Sent
         {
             long id, line;
@@ -797,12 +880,12 @@ final class Records
             Landing landing;
             auto backend = agentBackend(runtime);
             // Looked up among the origins where the backend names its entries; read for among the lines where it does not.
-            const origin = backend is null ? null : backend.namesEntries ? backend.landingAmong(origins, s.place) : backend.landingOf(landable, s.place, taken);
+            const origin = backend is null ? null : backend.namesEntries ? backend.landingAmong(digest.origins, s.place) : backend.landingOf(digest.landable, s.place, taken);
             if (origin.length)
             {
                 taken[origin] = true;
-                if (auto entry = origin in at) landing.entry = *entry;
-                else landing.compacted = true;
+                landing.entry = digest.entryAt(origin);
+                landing.compacted = !landing.entry;
             }
             done[delivery] = landing;
             found[s.id] = landing;
@@ -814,22 +897,102 @@ final class Records
 
     /**
      * Compress a record: all of it so far becomes one zstd frame, written beside and renamed into place, and
-     * the plain part is removed. Lines added later start a new plain part, folded in by the next sweep. A
-     * reader between the rename and the removal sees some lines twice and drops them by number. Returns the
-     * bytes before and after; nothing when there is no plain part.
+     * the plain part is removed, which no reader sees half done. Lines added later start a new plain part, folded
+     * in by the next sweep. Where a crash left both, the lines in both are told by their number. Returns the
+     * bytes before and after; nothing when there is no plain part, or when lines were added meanwhile.
+     *
+     * This takes seconds for a long record, so it runs beside the server's thread and holds nothing while it does.
      */
-    bool compressRecord(long session, out ulong before, out ulong after)
+    bool compressRecord(long session, out ulong before, out ulong after, scope void delegate() beforeSwap = null)
     {
+        import std.stdio : File;
+
         const plain = path(session), packed = compressedPath(session);
         if (!plain.exists) return false;
-        before = size(session);
-        // The lines as stored, not written out again.
-        const frame = compress(cast(const(ubyte)[])(lines(session).map!(l => l.raw).join("\n") ~ "\n"));
-        write(packed ~ ".tmp", frame);
-        rename(packed ~ ".tmp", packed);
-        remove(plain);
-        after = frame.length;
+        scope (failure) if (exists(packed ~ ".tmp")) remove(packed ~ ".tmp");
+        auto d = digest(session);
+        ulong[2] parts() => [plain.exists ? plain.getSize : 0, packed.exists ? packed.getSize : 0];
+        ulong[2] stood;
+        synchronized (d.lock) stood = parts();
+        // The lines as stored, first counted and then compressed: a record is too long to hold it whole for this.
+        ulong length;
+        eachPart(session, (part) { length += part.length; });
+        {
+            auto frame = File(packed ~ ".tmp", "wb");
+            pack(length, (scope put) { eachPart(session, (part) { put(cast(const(ubyte)[]) part); }); }, (part) { frame.rawWrite(part); });
+        }
+        if (beforeSwap !is null) beforeSwap();
+        synchronized (d.lock)
+        {
+            if (parts() != stood)
+            {
+                remove(packed ~ ".tmp");
+                return false; // the next sweep takes what was added too
+            }
+            synchronized (swapping.writer)
+            {
+                rename(packed ~ ".tmp", packed);
+                remove(plain);
+            }
+            d.clear(); // it is read again if somebody asks for it, which nobody has in hours
+            after = packed.getSize;
+        }
+        before = stood[0] + stood[1];
         return true;
+    }
+
+    // A record's text a part at a time, each line of it once. A part is overwritten by the next.
+    private void eachPart(long session, scope void delegate(const(char)[] part) take) const
+    {
+        import std.stdio : File;
+        import std.string : indexOf;
+
+        long last; // the number of the last line compressed before
+        if (compressedPath(session).exists)
+        {
+            char[] line; // the start of the present line, as far as its number needs
+            char ending = '\n';
+            unpackFile(compressedPath(session), (const(ubyte)[] bytes) {
+                auto part = cast(const(char)[]) bytes;
+                take(part);
+                ending = part[$ - 1];
+                for (;;)
+                {
+                    const end = part.indexOf('\n');
+                    line ~= (end < 0 ? part : part[0 .. end])[0 .. min($, NUMBERED - min(line.length, NUMBERED))];
+                    if (end < 0) break;
+                    last = max(last, numberOf(line));
+                    line.length = 0;
+                    line.assumeSafeAppend();
+                    part = part[end + 1 .. $];
+                }
+            });
+            last = max(last, numberOf(line));
+            if (ending != '\n') take("\n");
+        }
+        if (!path(session).exists) return;
+        auto file = File(path(session), "rb");
+        char[] line;
+        while (file.readln(line))
+        {
+            // Lines of a sweep cut short are in both files.
+            const number = last ? numberOf(line) : 0;
+            if (number && number <= last) continue;
+            take(line);
+            if (line[$ - 1] != '\n') take("\n");
+        }
+    }
+
+    // The number a line starts with; 0 for one torn by a crash.
+    private enum NUMBERED = 32;
+    private static long numberOf(const(char)[] line)
+    {
+        import std.conv : parse;
+
+        enum START = `{"seq":`;
+        if (!line.startsWith(START)) return 0;
+        auto digits = line[START.length .. $];
+        return digits.length && digits[0] >= '0' && digits[0] <= '9' ? digits.parse!long : 0;
     }
 
     /// The records whose plain part has not been touched for a while: the sweep's candidates. One being imported is left alone.
@@ -960,6 +1123,12 @@ unittest
     assert(records.history(1, "g-1") == [Turnlet.said("user", "old"), Turnlet.said("assistant", "Done")] && records.history(1, "g-1", false).length == 1);
 
     ulong before, after;
+    // A line added while it is being compressed is kept, and the record stays as it was.
+    const crossed = records.size(1);
+    assert(!records.compressRecord(1, before, after, { records.mark(1, `{"type":"late"}`); }) && records.size(1) > crossed && !records.compressedPath(1).exists
+        && !exists(records.compressedPath(1) ~ ".tmp") && records.lines(1).length == 7);
+    write(records.path(1), cast(ubyte[]) read(records.path(1))[0 .. cast(size_t) crossed]);
+    records.forget();
     assert(records.compressRecord(1, before, after) && !records.path(1).exists && records.compressedPath(1).exists && after == records.size(1) && before > 0);
     // A reading within a budget counts the archive, what it unpacks to and the plain part; one that would exceed it is not made.
     const whole = records.within(1, size_t.max).get;
@@ -971,9 +1140,33 @@ unittest
     records.addGemini(1, "g-1", [Turnlet.call("q", "read", "{}")]);
     stored = records.lines(1);
     assert(stored.length == 7 && stored[6].seq == 7 && records.path(1).exists);
-    // A sweep cut short after writing the archive leaves the plain part too: its lines are read once.
+    // A reader that has the archive in hand gets the plain part that went with it: the sweep waits for it.
+    {
+        import core.sync.semaphore : Semaphore;
+        import core.thread : Thread;
+        import core.time : msecs;
+
+        auto made = new Semaphore, swapped = new Semaphore;
+        auto sweep = new Thread({
+            ulong was, became;
+            records.compressRecord(1, was, became, { made.notify(); });
+            swapped.notify();
+        });
+        records.betweenParts = {
+            records.betweenParts = null;
+            sweep.start();
+            made.wait();
+            assert(!swapped.wait(200.msecs));
+        };
+        assert(records.lines(1).map!(l => l.raw).array == stored.map!(l => l.raw).array);
+        sweep.join();
+        assert(!records.path(1).exists && records.lines(1).map!(l => l.raw).array == stored.map!(l => l.raw).array);
+    }
+    // A sweep cut short after writing the archive leaves the plain part too: its lines are read once, and compressed once.
     append(records.path(1), stored[2].raw ~ "\n");
     assert(records.lines(1).length == 7);
+    assert(records.compressRecord(1, before, after) && cast(string) decompress(cast(ubyte[]) read(records.compressedPath(1))) == stored.map!(l => l.raw ~ "\n").join);
+    write(records.path(1), stored[6].raw ~ "\n");
     assert(!records.dormant().length && records.dormant(Duration.zero - 1.hours) == [1]);
 
     // An import cut short leaves no record behind; one that was committed keeps it.
@@ -986,6 +1179,9 @@ unittest
     assert(records.path(2).exists);
     records.recoverImports(id => id == 3);
     assert(!records.path(2).exists && records.path(3).exists && !records.importMarker(3).exists && !records.importMarker(2).exists);
+
+    // Only a newline ends a line: an entry's text may hold the other characters that break one.
+    assert(parseRecord(`{"seq":1,"src":"claude","nid":"n","e":{"text":"a\u2028b\u0085c"}}` ~ "\n").length == 1);
 
     // The items a Codex thread's model saw come back as they were written.
     const items = Codex.items(lines.filter!(l => l.nid == "x-1").array);
@@ -1045,8 +1241,8 @@ unittest
 
     void ask()
     {
-        assert(records.lines(1).length >= LONG);
-        assert(records.history(1).length >= LONG);
+        const last = records.recent(1, 3);
+        assert(last.total >= LONG && last.entries.length == 3);
         const found = records.landings(1, sent);
         assert(found.length == sent.length && found[1].entry == 1 && found[81].entry == 81);
     }
@@ -1060,6 +1256,25 @@ unittest
     records.addEntries(1, "claude", "c-1", [`{"type":"user","uuid":"more","message":{"content":"said"}}`]);
     ask();
     assert(records.parsed - before == once + 1);
+
+    // The last entries are those of the whole history, across the sessions of its backend, however many are asked for.
+    records.addEntries(1, "claude", "c-2", [`{"type":"user","uuid":"n1","message":{"content":"moved"}}`, `{"type":"user","uuid":"n2","message":{"content":"on"}}`]);
+    const all = records.history(1);
+    foreach (most; [0, 1, 2, 3, Records.SHOWN, Records.SHOWN + 1, 10 * LONG])
+    {
+        const last = records.recent(1, most);
+        assert(last.total == all.length && last.entries == all[$ - min(most, $) .. $]);
+    }
+    assert(records.landings(1, [Records.Delivery(1, `{"runtime":"claude","uuid":"n2"}`)])[1].entry == LONG + 3);
+
+    // Many records asked for in turn are each read once.
+    foreach (id; 2 .. 14) records.addEntries(id, "claude", "c", entries[0 .. 50]);
+    records.forget();
+    foreach (id; 2 .. 14) records.warm(id);
+    const read = records.parsed;
+    foreach (round; 0 .. 3)
+        foreach (id; 2 .. 14) assert(records.recent(id, 10).total == 50);
+    assert(records.parsed == read);
 }
 
 // A record read ahead on another thread is held as one read here, and is not read again.
@@ -1075,32 +1290,45 @@ unittest
     auto records = new Records(dir);
     string said(string uuid) => `{"type":"user","uuid":"` ~ uuid ~ `","message":{"content":"said"}}`;
     records.addEntries(1, "claude", "c-1", [said("u1"), said("u2")]);
-    records.forget();
     const whole = fullHistory(parseRecord(records.text(1)));
 
+    records.forget();
     const before = records.parsed;
     auto reader = new Thread({ records.warm(1); });
     reader.start();
     reader.join();
     const read = records.parsed;
-    assert(read > before && records.history(1) == whole && records.parsed == read);
+    assert(read > before && records.recent(1, 9).entries == whole && records.parsed == read);
     assert(records.landings(1, [Records.Delivery(5, `{"runtime":"claude","uuid":"u2"}`)])[5].entry == 2);
+
+    import std.array : replicate, replace;
 
     // `ahead` hands a record over only where there is much to read.
     static int handed;
-    elsewhere = (Records r, long session) { handed++; r.warm(session); };
+    elsewhere = (Records r, long session, size_t entries) { handed++; r.warm(session, entries); };
     scope (exit) elsewhere = null;
-    records.ahead(1);
-    assert(!handed);
     records.forget();
     records.ahead(1);
-    assert(handed == 1 && records.history(1) == whole);
+    assert(!handed && records.ready(1) && records.ready(7));
+    records.addEntries(1, "claude", "c-1", [said("u3").replace("said", "x".replicate(Records.AHEAD_BYTES))]);
+    records.ahead(1);
+    assert(handed == 1 && records.ready(1) && records.recent(1, 9).total == 3);
+    records.forget();
+    records.ahead(1);
+    assert(handed == 2 && records.ready(1));
+    // All of a long record is a longer reading than its end, and is kept for whoever pages through it.
+    records.ahead(1, 1000);
+    records.ahead(1, 1000);
+    assert(handed == 3 && records.recent(1, 1000).total == 3);
 }
 
 // A transcript whose entries have no key is taken on from where it was read to, and nothing in it twice, whoever takes it in between.
 unittest
 {
+    import std.array : replicate;
     import std.file : mkdirRecurse, rmdirRecurse, tempDir;
+    import std.string : splitLines;
+    import std.typecons : Yes;
     import std.uuid : randomUUID;
     import headcount.agent : agentBackend;
 
@@ -1111,23 +1339,86 @@ unittest
     auto codex = agentBackend("codex");
     const file = buildPath(dir, "rollout.jsonl");
     string entry(int n) => `{"type":"event","n":` ~ n.to!string ~ "}";
-    AgentBackend.Mark[string] read;
-    size_t follow() => records.capture(1, codex, "x-1", file, &read);
-    size_t whole() => records.capture(1, codex, "x-1", file);
+    size_t follow() => records.capture(1, codex, "x-1", file);
     string[] held() => records.lines(1).map!(l => l.e.text).array;
 
     write(file, entry(1) ~ "\n" ~ entry(2) ~ "\n" ~ entry(3)[0 .. 9]);
-    assert(follow() == 2 && follow() == 0 && read[file].entries == 2);
+    assert(follow() == 2 && follow() == 0);
     append(file, entry(3)[9 .. $] ~ "\n");
     assert(follow() == 1 && held == [entry(1), entry(2), entry(3)]);
-    // Taken whole meanwhile, with a last line that has no end yet: what is followed next is not taken again.
+    // Read from its start by another run of the server, with a last line that has no end yet: nothing is taken again.
     append(file, entry(4) ~ "\n" ~ entry(5));
-    assert(whole() == 2);
+    records.forget();
+    assert(follow() == 1);
     append(file, "\n" ~ entry(6) ~ "\n");
-    assert(follow() == 1 && held.length == 6 && held[$ - 1] == entry(6));
+    assert(follow() == 2 && held.length == 6 && held[$ - 1] == entry(6));
     // A record that lost what was read of the file is made good from the whole of it.
     remove(records.path(1));
     records.forget();
     append(file, entry(7) ~ "\n");
     assert(follow() == 7 && held.length == 7 && held[0] == entry(1) && held[$ - 1] == entry(7) && follow() == 0);
+    // A long one comes in several parts, and so do the entries a record lacks at its end or altogether.
+    string wide(int n) => entry(n)[0 .. $ - 1] ~ `,"text":"` ~ "x".replicate(1 << 17) ~ `"}`;
+    foreach (n; 8 .. 48) append(file, wide(n) ~ "\n");
+    assert(follow() == 40 && held.length == 47 && held[7] == wide(8) && held[$ - 1] == wide(47) && follow() == 0);
+    write(records.path(1), records.text(1).splitLines(Yes.keepTerminator)[0 .. 17].join);
+    records.forget();
+    assert(follow() == 30 && held.length == 47 && held[$ - 1] == wide(47) && follow() == 0);
+    remove(records.path(1));
+    records.forget();
+    assert(follow() == 47 && held.length == 47 && held[6] == entry(7) && held[$ - 1] == wide(47));
+}
+
+// Whether anything that can be reached from an object points into a text. Then the collector must keep all of the text
+// for it, however little is pointed at, so this follows pointers as the collector does: any word that looks like one.
+version (unittest) private bool pins(const(void)* object, const(char)[] text)
+{
+    import core.memory : GC;
+
+    const from = cast(size_t) text.ptr, to = from + text.length;
+    bool[size_t] visited;
+    size_t[] left = [cast(size_t) object];
+    while (left.length)
+    {
+        const at = left[$ - 1];
+        left = left[0 .. $ - 1];
+        if (at >= from && at < to) return true;
+        const block = GC.query(cast(void*) at);
+        const base = cast(size_t) block.base;
+        if (block.base is null || base in visited) continue;
+        visited[base] = true;
+        if (block.attr & GC.BlkAttr.NO_SCAN) continue;
+        foreach (word; (cast(const(size_t)*) block.base)[0 .. block.size / size_t.sizeof]) left ~= word;
+    }
+    return false;
+}
+
+unittest
+{
+    // What is remembered of a record holds none of the text it was read from, whichever backend wrote the lines.
+    string line(long seq, string src, string nid, string e) => `{"seq":` ~ seq.to!string ~ `,"at":"2026-12-24T00:00:00.000Z","src":"` ~ src ~ `","nid":"` ~ nid ~ `","e":` ~ e ~ "}\n";
+    static immutable claude = [
+        `{"type":"user","uuid":"u1","message":{"role":"user","content":"Write the store, please"}}`,
+        `{"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":"I will write it"},{"type":"tool_use","id":"toolu_1","name":"Write","input":{"path":"store.d"}}]}}`,
+        `{"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"It is written now"}]}}`];
+    static immutable codex = [
+        `{"timestamp":"t1","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Write the store, please"}]}}`,
+        `{"timestamp":"t2","type":"response_item","payload":{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{\"command\":\"ls\"}"}}`,
+        `{"timestamp":"t3","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"store.d and more"}}`];
+    static immutable gemini = [
+        `{"role":"user","kind":"text","text":"Write the store, please"}`,
+        `{"role":"assistant","kind":"call","id":"call_1","name":"write_file","input":"store.d and more"}`];
+    foreach (src, entries; ["claude": claude, "codex": codex, "gemini": gemini])
+    {
+        string text;
+        foreach (i, e; entries) text ~= line(i + 1, src, "session-of-" ~ src, e);
+        auto digest = new Digest;
+        assert(digest.read(text) == entries.length && digest.recent(9).entries.length >= entries.length, src);
+        assert(!pins(cast(void*) digest, text), "a slice kept of what " ~ src ~ " wrote");
+    }
+    // One that keeps a slice is found.
+    string text = "a text long enough to be cut into pieces".idup;
+    auto digest = new Digest;
+    digest.keyed[text[2 .. 6]] = true;
+    assert(pins(cast(void*) digest, text));
 }

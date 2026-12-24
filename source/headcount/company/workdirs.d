@@ -144,7 +144,7 @@ final class Workdirs
         return r;
     }
 
-    private string[] configured(string table, long id)
+    package string[] configured(string table, long id)
     {
         return deserializeJson!(string[])(db.get("SELECT additional_workdirs FROM " ~ table ~ " WHERE id=?", id)["additional_workdirs"].get!string);
     }

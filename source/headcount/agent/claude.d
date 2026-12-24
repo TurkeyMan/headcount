@@ -107,6 +107,11 @@ final class Claude : AgentBackend
         return w;
     }
 
+    override bool keepsProjectNotes() const
+    {
+        return true;
+    }
+
     override bool listsExternals() const
     {
         return true;
@@ -144,9 +149,10 @@ final class Claude : AgentBackend
         import std.array : array;
         import std.file : dirEntries, exists, isDir, readText, SpanMode;
         import std.path : baseName, buildPath, stripExtension;
-        import std.string : lineSplitter, strip;
+        import std.string : strip;
+        import headcount.rawjson : jsonLines;
 
-        static string[] entries(string path) => readText(path).lineSplitter.map!(l => l.strip).filter!(l => l.length > 1 && l[0] == '{').map!(l => l.idup).array;
+        static string[] entries(string path) => readText(path).jsonLines.map!(l => l.strip).filter!(l => l.length > 1 && l[0] == '{').map!(l => l.idup).array;
 
         if (!file.length || !file.exists) return null;
         auto parts = [Part(null, entries(file))];
@@ -160,26 +166,21 @@ final class Claude : AgentBackend
     }
 
     /// The whole lines added to the transcript and to those of its subagents since each was last read.
-    override Part[] capturedSince(string file, ref Mark[string] read) const
+    override void capturedSince(string file, ref Mark[string] read, scope void delegate(const Part) take) const
     {
         import std.algorithm : map, sort;
         import std.array : array;
         import std.file : dirEntries, exists, isDir, SpanMode;
         import std.path : baseName, buildPath, stripExtension;
 
-        if (!file.length || !file.exists) return null;
-        auto parts = [addedTo(file, read)];
+        if (!file.length || !file.exists) return;
+        addedTo(file, read, take);
         const agents = buildPath(file.stripExtension, "subagents");
         if (agents.exists && agents.isDir)
         {
             auto files = dirEntries(agents, "*.jsonl", SpanMode.shallow).map!(e => e.name).array;
-            foreach (path; files.sort)
-            {
-                auto part = addedTo(path, read, "subagents/" ~ path.baseName.stripExtension);
-                if (part.entries.length) parts ~= part;
-            }
+            foreach (path; files.sort) addedTo(path, read, take, "subagents/" ~ path.baseName.stripExtension);
         }
-        return parts;
     }
 
     /// An entry's uuid, or for the few without one its content.
@@ -370,12 +371,6 @@ final class Claude : AgentBackend
         return id.isString ? id.str : null;
     }
 
-    // A compaction: `visible` drops all that came before it.
-    override bool startsAnew(const RecordLine l) const
-    {
-        return !l.sub.length && l.src == "claude" && l.e["type"].str == "system" && l.e["subtype"].str == "compact_boundary" && !l.e["isSidechain"].truthy;
-    }
-
     override bool namesEntries() const
     {
         return true;
@@ -388,59 +383,65 @@ final class Claude : AgentBackend
     }
 
     // From the last compaction on: what the model itself still sees. Thinking is left out; it is readable only by the account that produced it.
-    override Turnlet[] visible(const RecordLine[] lines, bool seeded = true, bool whole = false) const
+    private static final class Lines : Reader
     {
-        import std.string : strip;
-        import headcount.agent.record : asText;
-        import headcount.rawjson : Raw;
+        private string[string] names; // the tool each call was made to, for its result
 
-        Raw[] entries;
-        foreach (l; lines)
+        bool read(const RecordLine l, ref Turnlet[] seen)
         {
-            const type = l.e["type"].str;
-            if (l.e["isSidechain"].truthy) continue;
-            if (type == "system" && l.e["subtype"].str == "compact_boundary") entries = null;
-            else if (type == "user" || type == "assistant" || takenMidTurn(l.e).exists) entries ~= l.e;
-        }
-        Turnlet[] seen;
-        string[string] names; // the tool each call was made to, for its result
-        foreach (e; entries)
-        {
-            if (e["isMeta"].truthy) continue;
-            const midTurn = takenMidTurn(e), content = midTurn.exists ? midTurn["prompt"] : e["message"]["content"];
-            if (e["type"].str != "assistant")
+            import std.string : strip;
+            import headcount.agent.record : asText;
+            import headcount.rawjson : Raw;
+
+            const e = l.e, type = e["type"].str;
+            if (e["isSidechain"].truthy) return false;
+            if (type == "system" && e["subtype"].str == "compact_boundary")
             {
-                const id = idOf(e), origin = id.length ? "c:" ~ id : null;
-                if (content.isString)
+                names = null;
+                return true;
+            }
+            const midTurn = takenMidTurn(e);
+            if ((type != "user" && type != "assistant" && !midTurn.exists) || e["isMeta"].truthy) return false;
+            const content = midTurn.exists ? midTurn["prompt"] : e["message"]["content"];
+            if (type == "assistant")
+            {
+                foreach (block; content.elements)
                 {
-                    if (content.str.strip.length) seen ~= Turnlet.said("user", content.str).from(origin);
+                    const kind = block["type"].str;
+                    if (kind == "text" && block["text"].str.strip.length) seen ~= Turnlet.said("assistant", block["text"].str);
+                    else if (kind == "tool_use")
+                    {
+                        const id = block["id"].str, name = block["name"].str;
+                        names[id.idup] = name.idup; // copies: a slice would keep the whole text it was read from
+                        seen ~= Turnlet.call(id, name, block["input"].text);
+                    }
+                }
+                return false;
+            }
+            const known = idOf(e), origin = known.length ? "c:" ~ known : null;
+            if (content.isString)
+            {
+                if (content.str.strip.length) seen ~= Turnlet.said("user", content.str).from(origin);
+                return false;
+            }
+            foreach (block; content.elements)
+            {
+                if (block["type"].str == "tool_result")
+                {
+                    const id = block["tool_use_id"].str;
+                    seen ~= Turnlet.result(id, names.get(id, "tool"), asText(block["content"]) ~ (block["is_error"].truthy ? "\n[error]" : ""));
                     continue;
                 }
-                foreach (block; content.elements)
-                {
-                    if (block["type"].str == "tool_result")
-                    {
-                        const id = block["tool_use_id"].str;
-                        seen ~= Turnlet.result(id, names.get(id, "tool"), asText(block["content"]) ~ (block["is_error"].truthy ? "\n[error]" : ""));
-                        continue;
-                    }
-                    const text = asText(Raw("[" ~ block.text ~ "]"));
-                    if (text.strip.length) seen ~= Turnlet.said("user", text).from(origin);
-                }
+                const text = asText(Raw("[" ~ block.text ~ "]"));
+                if (text.strip.length) seen ~= Turnlet.said("user", text).from(origin);
             }
-            else
-                foreach (block; content.elements)
-                {
-                    const type = block["type"].str;
-                    if (type == "text" && block["text"].str.strip.length) seen ~= Turnlet.said("assistant", block["text"].str);
-                    else if (type == "tool_use")
-                    {
-                        names[block["id"].str] = block["name"].str;
-                        seen ~= Turnlet.call(block["id"].str, block["name"].str, block["input"].text);
-                    }
-                }
+            return false;
         }
-        return seen;
+    }
+
+    override Reader reader(bool seeded, bool whole) const
+    {
+        return new Lines;
     }
 
     override bool hostDefault() const
@@ -519,14 +520,24 @@ unittest
     const file = buildPath(dir, "t.jsonl");
     auto backend = agentBackend("claude");
     AgentBackend.Mark[string] read;
+    AgentBackend.Part[] since()
+    {
+        AgentBackend.Part[] parts;
+        backend.capturedSince(file, read, (part) {
+            parts ~= AgentBackend.Part(part.sub.idup, null, part.first);
+            foreach (e; part.entries) parts[$ - 1].entries ~= e.idup;
+        });
+        return parts;
+    }
+
     write(file, "{\"uuid\":\"a\"}\n{\"uuid\":\"b\"}\n{\"uuid\":\"c");
-    auto parts = backend.capturedSince(file, read);
+    auto parts = since();
     assert(parts.length == 1 && parts[0].entries == [`{"uuid":"a"}`, `{"uuid":"b"}`]);
-    assert(backend.capturedSince(file, read)[0].entries.length == 0);
+    assert(!since().length);
     append(file, "\"}\n");
     write(buildPath(dir, "t", "subagents", "s1.jsonl"), "{\"uuid\":\"x\"}\n");
-    parts = backend.capturedSince(file, read);
-    assert(parts.length == 2 && parts[0].entries == [`{"uuid":"c"}`] && parts[1].sub == "subagents/s1" && parts[1].entries == [`{"uuid":"x"}`]);
+    parts = since();
+    assert(parts.length == 2 && parts[0].entries == [`{"uuid":"c"}`] && parts[0].first == 2 && parts[1].sub == "subagents/s1" && parts[1].entries == [`{"uuid":"x"}`]);
     write(file, "{\"uuid\":\"z\"}\n");
-    assert(backend.capturedSince(file, read)[0].entries == [`{"uuid":"z"}`]);
+    assert(since()[0].entries == [`{"uuid":"z"}`]);
 }

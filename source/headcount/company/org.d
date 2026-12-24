@@ -345,18 +345,32 @@ final class Org
         db.run("UPDATE seats SET until=? WHERE staff_id=? AND position_id=? AND (until IS NULL OR until>?)", now(), staffId, position(role).id, now());
     }
 
+    /**
+     * The moment to hold a seat's end against, to tell who sits now: the last end that has passed. No seat ends between
+     * it and now, so the answer is the same; but it stands still until one does, and a read that asks by it can be
+     * answered from memory.
+     */
+    string seatMoment()
+    {
+        import std.range : assumeSorted;
+
+        auto ends = db.derive("seat ends", () => db.all("SELECT DISTINCT until FROM seats WHERE until IS NOT NULL ORDER BY until").map!(r => r["until"].get!string).array);
+        auto passed = ends.assumeSorted.lowerBound(now() ~ "\0");
+        return passed.length ? passed[$ - 1] : "";
+    }
+
     /// The roles a staff member sits in now, oldest seat first.
     Position[] seatsOf(StaffId staffId)
     {
         return db.list!Position("SELECT p.* FROM positions p JOIN seats s ON s.position_id=p.id WHERE s.staff_id=? AND (s.until IS NULL OR s.until>?) ORDER BY s.id",
-            staffId, now());
+            staffId, seatMoment);
     }
 
     /// Who sits in a role now.
     Staff[] occupants(PositionId positionId)
     {
         return db.list!Staff("SELECT st.* FROM staff st JOIN seats s ON s.staff_id=st.id WHERE s.position_id=? AND (s.until IS NULL OR s.until>?) AND st.status<>'retired' ORDER BY s.id",
-            positionId, now());
+            positionId, seatMoment);
     }
 
     // ── authority ──
@@ -510,6 +524,12 @@ unittest
     assert(company.db.get("SELECT count(*) n FROM seats WHERE staff_id=?", ada.id)["n"] == 1);
     company.org.seat(ada.id, "coder", Nullable!string("2999-01-01T00:00:00.000Z"));
     assert(company.db.get("SELECT until FROM seats WHERE staff_id=?", ada.id)["until"] == "2999-01-01T00:00:00.000Z");
+    // A seat that ends later is held now, and one whose end has passed is not.
+    const ends = company.org.seatMoment;
+    assert(ends < now() && company.org.seatsOf(ada.id).length == 1);
+    company.db.run("UPDATE seats SET until='2020-01-01T00:00:00.000Z' WHERE staff_id=?", ada.id);
+    assert(company.org.seatMoment == "2020-01-01T00:00:00.000Z" && !company.org.seatsOf(ada.id).length);
+    company.db.run("UPDATE seats SET until='2999-01-01T00:00:00.000Z' WHERE staff_id=?", ada.id);
     company.org.seat(ada.id, "coder", Nullable!string(""));
     assert(company.db.get("SELECT until FROM seats WHERE staff_id=?", ada.id)["until"].type == Json.Type.null_);
     company.org.seat(ada.id, "lead", Nullable!string.init, "covering");

@@ -27,7 +27,7 @@ import headcount.company.homecleanup : HOME_SWEEP_BUDGET, HOME_SWEEP_EVERY, Home
 import headcount.company.homes : enclosingCheckout;
 import headcount.company.host : Host, HostState;
 import headcount.company.types;
-import headcount.db : DB, now, timestamp;
+import headcount.db : DB, found, now, timestamp;
 import headcount.host.delivery : Delivery, Timing;
 import headcount.host.dispatch : Dispatch, Room;
 import headcount.host.signins : SignIns;
@@ -77,6 +77,7 @@ final class HostLoop : Host
     private HostOptions options;
     private bool started, stopping, restartAsked, wasHeld;
     private SysTime beat, saidAt, homesDue, compressDue, sweepDue, nudgeDue, remindDue;
+    private bool compressing;
     private string[string] homeNotes;
     private Delivery delivery;
     private Turns turns;
@@ -144,11 +145,9 @@ final class HostLoop : Host
     /// Do what turns in progress have asked for.
     void attend()
     {
-        import core.time : MonoTime;
-
-        const began = MonoTime.currTime;
+        const work = Work.begin;
         if (turns !is null) turns.mail.drain();
-        slow("what turns asked", began);
+        slow("what turns asked", work);
     }
 
     private void log(string line)
@@ -194,7 +193,8 @@ final class HostLoop : Host
         // Two hosts on one company would each take the other's turns for ones cut short, and run them again.
         auto other = company.host.elsewhere();
         if (!other.isNull)
-            throw new Exception("Another host is running this company (process " ~ other.get.pid.to!string ~ ", last heard " ~ other.get.at ~ "). Stop it first.");
+            throw new CannotServe(CannotServe.Because.companyRunning, "Another host is running this company (process " ~ other.get.pid.to!string ~ ", last heard " ~ other.get.at ~ "). Stop it first.");
+        registerSignIns();
         warnHomesInCheckout();
         sweepHomes(Clock.currTime(UTC()), true);
         log("[host] previous exit: " ~ (leftClean() ? "clean" : "unclean or first start"));
@@ -417,23 +417,22 @@ final class HostLoop : Host
     }
 
     // One duty of a pass, which may fail without stopping the others.
-    private void duty(string what, scope void delegate() work)
+    private void duty(string what, scope void delegate() perform)
     {
-        import core.time : MonoTime;
-
-        const began = MonoTime.currTime;
-        try work();
+        const work = Work.begin;
+        try perform();
         catch (Exception e) log("[host] " ~ what ~ " failed: " ~ e.msg);
-        slow(what, began);
+        slow(what, work);
     }
 
-    // The host works on the thread that answers requests: what keeps it long is said, so that it can be found.
-    private void slow(string what, MonoTime began)
-    {
-        import busy = headcount.busy;
+    import headcount.busy : Work;
 
-        const spent = MonoTime.currTime - began, took = spent.total!"msecs";
-        busy.note(what, spent);
+    // The host works on the thread that answers requests: what keeps it long is said, so that it can be found.
+    private void slow(string what, const Work work)
+    {
+        import headcount.busy : note;
+
+        const took = note(what, work).total!"msecs";
         if (took >= SLOW_MS) log("[slow] " ~ what ~ " took " ~ took.to!string ~ " ms");
     }
 
@@ -554,6 +553,23 @@ final class HostLoop : Host
 
     // ── ended homes ──
 
+    // Every installation starts with this machine's own sign-ins as accounts: without one no agent could run.
+    private void registerSignIns()
+    {
+        import headcount.agent : agentBackends;
+
+        company.accounts.registerMachineSignIns();
+        foreach (b; agentBackends)
+        {
+            if (b.hostDefault || options.tools is null || db.get("SELECT 1 FROM accounts WHERE provider=? AND kind='default'", b.id).found || !b.installed) continue;
+            const added = company.accounts.registerMachineSignIn(b);
+            if (added.length) log("[host] registered this machine's " ~ b.label ~ " sign-in as account " ~ added);
+        }
+        // Never a silent substitute for the account the host was told to use.
+        const warning = company.accounts.fallbackWarning;
+        if (warning.length) log("[host] WARNING: " ~ warning);
+    }
+
     // Each home's state is said once for each change, not on every sweep.
     private void note(string key, string line)
     {
@@ -591,30 +607,48 @@ final class HostLoop : Host
 
     // ── records ──
 
-    // A record nobody has touched for some hours is compressed, an hour apart at most.
+    // A record nobody has touched for some hours is compressed, an hour apart at most, on a thread of its own.
     private void compressRecords(SysTime at)
     {
         import std.format : format;
+        import headcount.background : background;
 
-        if (at < compressDue || db.context is null) return;
+        if (at < compressDue || compressing || db.context is null) return;
         compressDue = at + 1.hours;
         auto records = company.records;
-        size_t count;
-        ulong before, after;
-        foreach (id; records.dormant)
+        auto due = records.dormant.filter!(id => !db.get("SELECT 1 FROM sessions WHERE id=? AND status='running'", id).found).array;
+        if (!due.length) return;
+        auto done = mail;
+        void compressAll()
         {
-            if (db.get("SELECT 1 FROM sessions WHERE id=? AND status='running'", id).type != Json.Type.undefined) continue;
-            try
+            string[] said;
+            size_t count;
+            ulong before, after;
+            foreach (id; due)
             {
-                ulong was, became;
-                if (!records.compressRecord(id, was, became)) continue;
-                ++count;
-                before += was;
-                after += became;
+                try
+                {
+                    ulong was, became;
+                    if (!records.compressRecord(id, was, became)) continue;
+                    ++count;
+                    before += was;
+                    after += became;
+                }
+                catch (Exception e) said ~= "[S-" ~ id.to!string ~ "] could not compress its record: " ~ e.msg;
             }
-            catch (Exception e) log("[S-" ~ id.to!string ~ "] could not compress its record: " ~ e.msg);
+            if (count) said ~= format("[host] compressed %s dormant session record(s): %.1f MB → %.1f MB", count, before / 1e6, after / 1e6);
+            void tell()
+            {
+                compressing = false;
+                foreach (line; said) log(line);
+            }
+            if (done is null) tell();
+            else done.send(&tell);
         }
-        if (count) log(format("[host] compressed %s dormant session record(s): %.1f MB → %.1f MB", count, before / 1e6, after / 1e6));
+
+        compressing = true;
+        if (done is null) compressAll();
+        else background(&compressAll);
     }
 }
 
@@ -650,6 +684,8 @@ unittest
     assert(company.host.running is null);
     host.start();
     assert(company.host.running is host && collectExceptionMsg(host.start()) == "Host already started");
+    // An agent of a new company has an account to run on.
+    assert(company.accounts.fallback.get.name == "claude" && company.accounts.all.map!(a => a.name).canFind("codex"));
 
     auto queued = company.db.get("SELECT status, prompt, prompt_convs, prompt_wake, active_prompt FROM sessions WHERE id=?", working);
     assert(queued["status"] == "queued" && queued["prompt"] == RESTART_RESUME ~ "\n\nCount the rows.\n\nA later message." && queued["prompt_convs"] == "[3,7]");

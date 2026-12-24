@@ -20,6 +20,49 @@ enum Kind
     object,
 }
 
+/// The lines of a text of one JSON value a line, without their ends. Only a newline ends one: a string may hold any other character that breaks lines.
+auto jsonLines(string text)
+{
+    static struct Lines
+    {
+        string line, rest;
+        bool empty;
+
+        void popFront()
+        {
+            import std.string : indexOf;
+
+            empty = !rest.length;
+            const end = rest.indexOf('\n');
+            line = end < 0 ? rest : rest[0 .. end];
+            rest = end < 0 ? null : rest[end + 1 .. $];
+        }
+
+        string front() const => line;
+    }
+
+    auto lines = Lines(null, text);
+    lines.popFront();
+    return lines;
+}
+
+/// Whether a JSON text has no value inside more than `depth` others: asked of what comes from outside, before a parser that calls itself for each reads it.
+bool nestedWithin(string json, size_t depth)
+{
+    size_t open;
+    bool inside;
+    for (size_t i; i < json.length; i++)
+        switch (json[i])
+        {
+        case '"': inside = !inside; break;
+        case '\\': if (inside) i++; break;
+        case '[', '{': if (!inside && ++open > depth) return false; break;
+        case ']', '}': if (!inside && open) open--; break;
+        default:
+        }
+    return true;
+}
+
 struct Raw
 {
     string text; /// exactly one value, without surrounding space; empty for none
@@ -206,22 +249,31 @@ size_t skipSpace(string text, size_t at)
     return at;
 }
 
+// How deep values may lie in one another. Reading one is a call within the last, on a stack that ends.
+enum DEEPEST = 1000;
+
 // Step over the value starting at `at`. False when the text is not a value; `at` is then wherever the trouble was.
-bool skipValue(string text, ref size_t at)
+bool skipValue(string text, ref size_t at, size_t depth = 0)
 {
-    if (at >= text.length) return false;
+    if (at >= text.length || depth > DEEPEST) return false;
     switch (text[at])
     {
     case '"':
-        for (at++; at < text.length; at++)
+        // Nearly all of a record is inside strings, some of them megabytes long, so the C library looks for the quote.
+        for (const start = ++at; at < text.length; at++)
         {
-            if (text[at] == '\\') at++;
-            else if (text[at] == '"')
-            {
-                at++;
-                return true;
-            }
+            import core.stdc.string : memchr;
+
+            const quote = () @trusted { return cast(const(char)*) memchr(text.ptr + at, '"', text.length - at); }();
+            if (quote is null) break;
+            at = quote - text.ptr;
+            size_t escapes; // a quote after an odd number of backslashes is part of the text
+            while (at - escapes > start && text[at - escapes - 1] == '\\') ++escapes;
+            if (escapes % 2) continue;
+            at++;
+            return true;
         }
+        at = text.length;
         return false;
     case '{', '[':
         const close = text[at] == '{' ? '}' : ']';
@@ -243,7 +295,7 @@ bool skipValue(string text, ref size_t at)
                 at++;
             }
             at = skipSpace(text, at);
-            if (!skipValue(text, at)) return false;
+            if (!skipValue(text, at, depth + 1)) return false;
             at = skipSpace(text, at);
             if (at >= text.length) return false;
             if (text[at] == close)
@@ -345,6 +397,20 @@ unittest
     foreach (key, value; l["e"].members) keys ~= key;
     assert(keys == ["type", "message", "isMeta"]);
     assert(!l["e"]["isMeta"].truthy && l["e"]["type"].truthy && !l["e"]["missing"].truthy && !Raw.parse(`""`).truthy && Raw.parse(" [ ] ").truthy && !Raw.parse("0").truthy);
+
+    import std.algorithm : equal;
+
+    assert("a\nb\u2028c\r\n\nd".jsonLines.equal(["a", "b\u2028c\r", "", "d"]) && "a\n".jsonLines.equal(["a"]) && "".jsonLines.empty);
+
+    // A quote ends a string unless a backslash that is not itself escaped stands before it.
+    assert(Raw.parse(`["a\"b\\","\\\"","",1]`).array.length == 4 && Raw.parse(`"\\"`).str == "\\" && !Raw.parse(`"\"`).exists && !Raw.parse(`"a\\\"`).exists);
+
+    // A value too deep in others is refused, not read until the stack ends.
+    import std.array : replicate;
+
+    string deep(size_t n) => "[".replicate(n) ~ "]".replicate(n);
+    assert(Raw.parse(deep(900)).exists && !Raw.parse(deep(100_000)).exists);
+    assert(nestedWithin(deep(9), 9) && !nestedWithin(deep(10), 9) && nestedWithin(`{"a":"[[[[\"[[[","b":[1]}`, 2) && nestedWithin("[]".replicate(50), 1));
 
     // Text that is not one whole value is none.
     foreach (bad; [``, `{"a":1`, `{"a":1} x`, `{"a" 1}`, `[1,]`, `"open`, `nul`])

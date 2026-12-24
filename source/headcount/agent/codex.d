@@ -55,6 +55,14 @@ final class Codex : AgentBackend
         return role.get(true) ? NetworkAccess(role, true, Enforcement.sandbox, "Network on") : NetworkAccess(role, false, Enforcement.sandbox, "Network off (role)");
     }
 
+    override string shellNotice(Shell shell) const
+    {
+        return "## Shell access\n" ~ (shell.fullAccess
+                ? "Codex sandbox: full (danger-full-access). Shells use the host process identity and its ordinary OS access, including files and credentials outside workdirs. "
+                    ~ "Harness tool authorization remains separate. Managed policy can still restrict access."
+                : "Codex sandbox: confined (workspace-write). Shell writes are restricted by the configured backend policy and workdirs.");
+    }
+
     /// A Codex account is always a sign-in; a profile may itself be signed in with an API key.
     override void checkKind(AccountKind kind) const
     {
@@ -136,117 +144,112 @@ final class Codex : AgentBackend
         return text;
     }
 
-    // One thing a record shows of a thread: an item of the model's history, or an action that finished inside another tool call.
-    private static struct Shown
-    {
-        Raw item;
-        bool nested;
-        string origin; // of an item read from a line of the thread's own: the thread and the line's number in it
-    }
-
     /**
-     * What a record shows of a thread, from the thread's lines: the model's items, and where each finished, the
-     * actions taken inside another tool call. A compaction replaces the model's history; `whole` keeps what came
-     * before it and adds only what the replacement holds that is not already shown, such as Codex's summary.
+     * What a record shows of a thread: the model's items, and where each finished, the actions taken inside another
+     * tool call. A compaction replaces the model's history; `whole` keeps what came before it and adds only what the
+     * replacement holds that is not already shown, such as Codex's summary.
      */
-    private static Shown[] shown(const RecordLine[] lines, bool whole)
+    private static final class Lines : Reader
     {
-        import headcount.agent.codexactions : isNestedAction;
+        import headcount.agent.record : asText;
 
-        import std.conv : to;
+        private immutable bool whole;
+        private long[string] count; // each thread's own lines so far, numbered as its client wrote them
+        private bool[string] called; // the calls shown, for the actions that are also there as a call
+        private string[string] names; // the tool each call was made to, for its result
+        private size_t[string] held; // how many items were shown under each key, for the copies in a replacement
 
-        Shown[] all;
-        long[string] count; // each thread's own lines so far, numbered as its client wrote them
-        foreach (l; lines)
+        this(bool whole)
         {
-            if (l.src != "codex") continue;
+            this.whole = whole;
+        }
+
+        bool read(const RecordLine l, ref Turnlet[] seen)
+        {
+            import std.conv : to;
+            import headcount.agent.codexactions : isNestedAction, nestedTurnlets;
+
+            if (l.src != "codex") return false;
             // History a forked thread brought with it was another thread's lines.
             string origin;
-            if (!l.inherited && l.nid.length) origin = l.nid ~ ":" ~ (count[l.nid] = count.get(l.nid, -1) + 1).to!string;
+            if (!l.inherited && l.nid.length)
+            {
+                if (auto n = l.nid in count) ++*n;
+                else count[l.nid.idup] = 0;
+                origin = l.nid ~ ":" ~ count[l.nid].to!string;
+            }
             const type = l.e["type"].str;
             if (type == "compacted" && l.e["payload"]["replacement_history"].isArray)
             {
                 auto replacement = l.e["payload"]["replacement_history"].array;
-                if (whole) foreach (i; unshown(all, replacement)) all ~= Shown(i);
+                if (whole) replacement = unshown(replacement);
                 else
                 {
-                    all = null;
-                    foreach (i; replacement) all ~= Shown(i);
+                    called = null;
+                    names = null;
                 }
+                foreach (i; replacement) show(i, null, seen);
+                return !whole;
             }
-            else if (type == "response_item") all ~= Shown(l.e["payload"], false, origin);
-            else if (isNestedAction(l.e)) all ~= Shown(l.e["payload"]["item"], true);
-        }
-        return all;
-    }
-
-    // The items of a replacement history not already shown. Codex copies the items it keeps into the replacement, so each
-    // copy is matched to one earlier item: a message by its role and text, a call or its output by the call, anything else by its JSON.
-    private static Raw[] unshown(const Shown[] before, Raw[] replacement)
-    {
-        import headcount.agent.record : asText;
-
-        static string key(Raw i)
-        {
-            if (i["type"].str == "message") return "message\0" ~ i["role"].str ~ "\0" ~ asText(i["content"]);
-            const call = i["call_id"];
-            return call.kind != Kind.none && call.kind != Kind.null_ ? i["type"].str ~ "\0" ~ (call.isString ? call.str : call.text) : i.text;
-        }
-
-        size_t[string] copies;
-        foreach (s; before)
-            if (!s.nested) copies[key(s.item)]++;
-        Raw[] added;
-        foreach (i; replacement)
-        {
-            if (auto left = key(i) in copies)
-                if (*left)
-                {
-                    --*left;
-                    continue;
-                }
-            added ~= i;
-        }
-        return added;
-    }
-
-    override Turnlet[] visible(const RecordLine[] lines, bool seeded = true, bool whole = false) const
-    {
-        import headcount.agent.codexactions : nestedTurnlets;
-
-        Turnlet[] seen;
-        Raw[] run; // the items since the last action
-        string[] origins; // and where each was read from
-        bool[string] called;
-        string[string] names; // a result may follow its call across an action
-        void flush()
-        {
-            foreach (t; visibleItems(run, names, origins))
+            if (type == "response_item") show(l.e["payload"], origin, seen);
+            else if (isNestedAction(l.e))
             {
-                if (t.kind == Turnlet.Kind.call) called[t.id] = true;
+                // Each action is shown once. One whose id is a call already shown is that call made directly.
+                auto item = l.e["payload"]["item"];
+                const id = item["id"].isString ? item["id"].str : item["id"].kind == Kind.none || item["id"].kind == Kind.null_ ? "" : item["id"].text;
+                if (!id.length || id in called) return false;
+                called[id.idup] = true;
+                seen ~= nestedTurnlets(item);
+            }
+            return false;
+        }
+
+        private void show(Raw item, string origin, ref Turnlet[] seen)
+        {
+            if (whole) held[key(item)]++;
+            foreach (t; visibleItems([item], names, [origin]))
+            {
+                if (t.kind == Turnlet.Kind.call && t.id !in called) called[t.id.idup] = true;
                 seen ~= t;
             }
-            run = null;
-            origins = null;
         }
 
-        foreach (s; shown(lines, whole))
+        // The items of a replacement history not already shown. Codex copies the items it keeps into the replacement,
+        // so each copy is matched to one earlier item.
+        private Raw[] unshown(Raw[] replacement)
         {
-            if (!s.nested)
+            auto copies = held.dup;
+            Raw[] added;
+            foreach (i; replacement)
             {
-                run ~= s.item;
-                origins ~= s.origin;
-                continue;
+                if (auto left = key(i) in copies)
+                    if (*left)
+                    {
+                        --*left;
+                        continue;
+                    }
+                added ~= i;
             }
-            // Each action is shown once. One whose id is a call already shown is that call made directly.
-            const id = s.item["id"].isString ? s.item["id"].str : s.item["id"].kind == Kind.none || s.item["id"].kind == Kind.null_ ? "" : s.item["id"].text;
-            flush();
-            if (!id.length || id in called) continue;
-            called[id] = true;
-            seen ~= nestedTurnlets(s.item);
+            return added;
         }
-        flush();
-        return seen;
+
+        // What a copy of an item is known by: a message by its role and text, a call or its output by the call, anything
+        // else by its JSON. Kept as a hash, for the texts may be long.
+        private static string key(Raw i)
+        {
+            import std.digest.sha : sha1Of;
+
+            const call = i["call_id"];
+            const by = i["type"].str == "message" ? "message\0" ~ i["role"].str ~ "\0" ~ asText(i["content"])
+                : call.kind != Kind.none && call.kind != Kind.null_ ? i["type"].str ~ "\0" ~ (call.isString ? call.str : call.text) : i.text;
+            const hash = sha1Of(by);
+            return (cast(const(char)[]) hash[]).idup;
+        }
+    }
+
+    override Reader reader(bool seeded, bool whole) const
+    {
+        return new Lines(whole);
     }
 
     override bool archives() const
@@ -307,8 +310,10 @@ final class Codex : AgentBackend
         import headcount.agent.record : textSha;
 
         if (l.src != "codex" || l.inherited) return false;
-        const at = counted.get(l.nid, 0);
-        counted[l.nid] = at + 1;
+        auto count = l.nid in counted;
+        const at = count is null ? 0 : *count;
+        if (count is null) counted[l.nid.idup] = 1; // a copy: a slice would keep the whole text it was read from
+        else ++*count;
         if (l.e["type"].str != "response_item" || l.e["payload"]["type"].str != "message" || l.e["payload"]["role"].str != "user") return false;
         const text = messageText(l.e["payload"]);
         if (text is null) return false;
@@ -350,7 +355,7 @@ final class Codex : AgentBackend
             case "function_call", "custom_tool_call", "local_shell_call":
                 const name = i["namespace"].truthy ? i["namespace"].str ~ "." ~ i["name"].str : i["name"].str("shell");
                 const id = i["call_id"].str;
-                names[id] = name;
+                names[id.idup] = name.idup; // copies: a slice would keep the whole text it was read from
                 seen ~= Turnlet.call(id, name, i["arguments"].isString ? i["arguments"].str : i["input"].isString ? i["input"].str : i["action"].exists ? i["action"].text : "{}");
                 break;
             case "function_call_output", "custom_tool_call_output", "local_shell_call_output":

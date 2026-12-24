@@ -179,7 +179,8 @@ struct Thread
 /// What was said on a pull request, read from where the last reading stopped.
 struct Feedback
 {
-    bool open; /// whether the pull request is
+    bool open, draft, merged; /// whether the pull request is
+    string head; /// the commit at its tip
     string cursors; /// where this reading stopped, for the forge to carry on from; its own business what is in it
     Comment[] items; /// everything on the parts that changed since
     bool complete; /// every list was read to its end

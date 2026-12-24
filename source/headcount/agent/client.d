@@ -10,8 +10,10 @@ module headcount.agent.client;
 
 import core.sync.condition : Condition;
 import core.sync.mutex : Mutex;
-import core.thread : Thread;
+import core.sync.semaphore : Semaphore;
 import core.time : Duration, MonoTime, seconds;
+
+import headcount.background : background;
 
 /// Something a turn hears.
 struct Heard
@@ -133,7 +135,7 @@ final class Child
     import headcount.process : Console, Piped, Proc, Start;
 
     private Proc pipes;
-    private Thread reader, listener;
+    private Semaphore ended; // told by each of the two that read its streams
     private bool inputOpen;
     private string said; // the end of what it wrote on its error stream
 
@@ -155,14 +157,17 @@ final class Child
         pipes = Proc.start(command, Piped.all, Start(env: env, wholeEnv: env.length > 0, cwd: cwd,
             console: sharesConsole && hasConsole() ? Console.shared_ : Console.hidden));
         inputOpen = true;
-        reader = new Thread({
+        ended = new Semaphore;
+        background({
+            scope (exit) ended.notify();
             try
                 foreach (line; pipes.stdout.byLineCopy) inbox.put(Heard(Heard.Kind.line, line));
             catch (Exception) {}
             inbox.put(Heard(Heard.Kind.gone));
         });
         // What it says on its error stream is kept for when it dies with nothing else to say.
-        listener = new Thread({
+        background({
+            scope (exit) ended.notify();
             try
                 foreach (line; pipes.stderr.byLineCopy)
                 {
@@ -171,11 +176,6 @@ final class Child
                 }
             catch (Exception) {}
         });
-        // One left reading a stream that never ends does not keep this process from ending.
-        reader.isDaemon = true;
-        listener.isDaemon = true;
-        reader.start();
-        listener.start();
     }
 
     /// Whether its input is still open.
@@ -217,8 +217,7 @@ final class Child
         import core.time : msecs;
         closeInput();
         const status = pipes.wait();
-        foreach (stream; [reader, listener])
-            for (auto waited = 0; stream.isRunning && waited < LINGER; waited += 10) Thread.sleep(10.msecs);
+        foreach (stream; 0 .. 2) ended.wait(LINGER.msecs);
         return status;
     }
 

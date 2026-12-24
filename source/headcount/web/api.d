@@ -11,6 +11,7 @@ import std.algorithm : any, canFind, filter, map, min;
 import std.array : array;
 import std.conv : to;
 import std.regex : ctRegex, matchFirst, Regex;
+import std.string : toLower;
 import std.typecons : Nullable;
 
 import vibe.data.json : Json, parseJsonString;
@@ -20,6 +21,7 @@ import headcount.company : Company;
 import headcount.company.conversations : ConversationFilter, ConversationPage, IndexMode, Message, ReadOptions;
 import headcount.company.events : InboxOptions;
 import headcount.company.memories : MemoryEntry;
+import headcount.company.presence : Person;
 import headcount.company.roles : hostCodexSandbox, ModelChoices, RoleFolder, Roles;
 import headcount.company.workdirs : WorkdirList, WorkdirScope;
 import headcount.company.runtimes : RuntimeExplanation;
@@ -33,7 +35,40 @@ import headcount.wire : toWire;
 private Route reading(R)(R pattern, Json delegate(ref Call) run) => Route("GET", cast(Regex!char) pattern, run);
 private Route writing(R)(R pattern, Json delegate(ref Call) run) => Route("POST", cast(Regex!char) pattern, run);
 
+// People as the client's lists show them, with the pull requests of each.
+private Json personRows(Company company, Person[] people)
+{
+    return Json(people.map!((person) {
+        auto row = toWire(person);
+        row["pr_links"] = pullLinks(company, row);
+        return row;
+    }).array);
+}
+
 private Route filing(R)(R pattern, FileReply delegate(ref Call) file) => Route("GET", cast(Regex!char) pattern, null, 0, file);
+
+// A piece of text a request must give, of at most `max` characters.
+private string textIn(const Json body, string name, size_t max, string otherwise)
+{
+    import std.string : strip;
+
+    if (body.type != Json.Type.object || body[name].type != Json.Type.string) fail(otherwise);
+    const value = body[name].get!string.strip;
+    if (!value.length || value.length > max) fail(otherwise);
+    return value;
+}
+
+private string[] noteKeys(const Json keys, string otherwise)
+{
+    if (keys.type != Json.Type.array || keys.length > 500) fail(otherwise);
+    string[] list;
+    foreach (k; keys)
+    {
+        if (k.type != Json.Type.string || k.get!string.jsLength > 80) fail(otherwise);
+        list ~= k.get!string;
+    }
+    return list;
+}
 
 private void managersOnly(ref Call call, string what)
 {
@@ -220,7 +255,7 @@ Json personPage(Company company, StaffId viewer, string handle)
     auto sessions = company.sessions.recent(s.id);
     auto active = company.sessions.active(s.id);
     auto page = toWire(company.presence.of(s));
-    page["pr_links"] = Json.emptyArray; // pull request status is not shown beside people yet
+    page["pr_links"] = pullLinks(company, page);
     page["persona"] = toWire(s.persona);
 
     // The chat of just the two of them, the most recently used.
@@ -284,8 +319,16 @@ Json personPage(Company company, StaffId viewer, string handle)
     context["positions"] = Json(memory.roles.map!(r => Json(["slug": Json(r.slug), "title": Json(r.title), "notes": toWire(r.entries)])).array);
     context["projects"] = Json(memory.projects.map!(p => Json(["slug": Json(p.slug), "name": Json(p.name), "notes": toWire(p.entries)])).array);
     page["context"] = context;
-    // The prompt builder is not written yet; the page says so where the prompt would be.
-    page["system_prompt"] = s.kind == StaffKind.agent ? Json("(The system prompt cannot be rendered: this server does not build prompts yet)") : Json(null);
+    page["system_prompt"] = null;
+    if (s.kind == StaffKind.agent)
+    {
+        // What the session in progress is told, else the last one, else what a first one would be.
+        Session next = {staff_id: s.id};
+        if (!active.isNull) next = active.get;
+        else if (sessions.length) next = sessions[0];
+        try page["system_prompt"] = company.startup.guidance(next, s, company.workdirs.workspace(next));
+        catch (Exception e) page["system_prompt"] = "(The system prompt cannot be rendered: " ~ e.msg ~ ")";
+    }
     page["sessions"] = Json(sessions.map!(x => toWire(company.sessions.view(x))).array);
     page["tickets"] = toWire(summariesOf(company, company.tickets.lookup(TicketQuery(assignee: s.handle, open_only: true))));
     page["owned"] = toWire(summariesOf(company, company.tickets.lookup(TicketQuery(owner: s.handle, open_only: true))));
@@ -362,12 +405,23 @@ TicketSummary[] summariesOf(Company company, const Ticket[] tickets)
     return summaries;
 }
 
+// The pull requests of the ticket a person is on, from their row; none for a person who has left.
+private Json pullLinks(Company company, const Json row)
+{
+    const ticket = row["ticket"];
+    if (row["kind"] != Json("agent") || row["status"] == Json("retired") || ticket.type != Json.Type.string) return Json.emptyArray;
+    return toWire(company.pullStates.of(TicketId(ticket.get!string[2 .. $].to!long), nowMs()));
+}
+
+private long nowMs()
+{
+    import std.datetime.systime : Clock;
+
+    return Clock.currStdTime / 10_000 - 62_135_596_800_000;
+}
+
 /**
  * A ticket as its page shows it: the summary, then everything attached to the ticket.
- *
- * Not served yet, because the forge and command records are not written: `command_results` is empty,
- * `pr_repo` and `forge_issue` are null, and a reference's `pr_label` does not shorten to the project's
- * repository.
  */
 Json ticketPage(Company company, StaffId reader, TicketId id, long logLines)
 {
@@ -398,20 +452,29 @@ Json ticketPage(Company company, StaffId reader, TicketId id, long logLines)
         return item;
     }).array);
     page["depends_on"] = toWire(summariesOf(company, company.tickets.dependencies(id)));
-    page["command_results"] = Json.emptyArray;
+    page["command_results"] = Json(company.evidence.of(id).map!((r) {
+        auto row = toWire(r);
+        row["by"] = company.org.handleOf(Nullable!StaffId(r.staff_id));
+        try row["tail"] = company.evidence.tail(r.id);
+        catch (Exception e) row["tail"] = "(The output cannot be read: " ~ e.msg ~ ")";
+        return row;
+    }).array);
     page["workdirs"] = t.workdirs.length ? parseJsonString(t.workdirs) : Json.emptyArray;
-    page["pr_repo"] = null;
+    page["pr_repo"] = t.project_id.isNull ? Json(null) : toWire(company.pullStates.soleRepository(t.project_id.get));
+    const pulls = company.pullStates.of(id, nowMs());
     page["code_refs"] = Json(company.codeRefs.of(id).map!((r) {
         auto row = toWire(r);
         auto target = r.target;
         row["label"] = target.label;
         target.branch.nullify();
-        row["pr_label"] = target.label[1 .. $ - 1];
+        auto shown = pulls.filter!(p => p.url.toLower == r.pr_url.get("").toLower);
+        row["pr_label"] = shown.empty ? target.label[1 .. $ - 1] : shown.front.label;
         row["branch_url"] = toWire(r.target.branchUrl);
         return row;
     }).array);
     page["can_edit_code_refs"] = company.codeRefs.mayEdit(id, reader);
-    page["forge_issue"] = null;
+    const issue = company.ticketIssues.of(id);
+    page["forge_issue"] = issue.isNull ? Json(null) : Json(["repo_id": Json(issue.get.repository), "issue_number": Json(issue.get.number), "issue_url": Json(issue.get.url)]);
     page["links"] = Json(company.db.all("SELECT to_type AS t, to_id AS i, note FROM links WHERE from_type='ticket' AND from_id=?
         UNION SELECT from_type, from_id, note FROM links WHERE to_type='ticket' AND to_id=?", id, id).map!((l) {
         const linked = company.refer(enumOf!Entity(l["t"].get!string), l["i"].get!long);
@@ -535,6 +598,8 @@ Route[] companyRoutes()
             managersOnly(call, "read review criteria settings");
             return toWire(call.company.kb.reviewCriteria());
         }),
+        // Those who have retired. There are ever more of them and a client seldom shows them, so `/api/state?retired=0` leaves them out.
+        reading(ctRegex!`^/api/retired$`, (ref Call call) => personRows(call.company, call.company.presence.everyone(true))),
         // Everything the client's frame shows: who is here, what each is doing, and what needs the caller.
         reading(ctRegex!`^/api/state$`, (ref Call call) {
             import headcount.company.events : BROADCAST_TYPE;
@@ -543,7 +608,7 @@ Route[] companyRoutes()
             auto company = call.company;
             const me = company.org.staff(call.staff);
             auto state = Json.emptyObject;
-            state["can_import_session"] = false; // sessions begun outside the company are not taken in by this server
+            state["can_import_session"] = company.workdirs.mayManage(call.staff);
             state["host"] = company.presence.hostAlive();
             // Workers can be spawned only where something runs them.
             state["worker_controls"] = state["host"];
@@ -574,11 +639,7 @@ Route[] companyRoutes()
                 row["paused_reason"] = held.isNull || !held.get.reason.length ? Json(null) : Json(held.get.reason);
                 return row;
             }).array);
-            state["staff"] = Json(company.presence.everyone.map!((person) {
-                auto row = toWire(person);
-                row["pr_links"] = Json.emptyArray; // pull request status is not shown beside people yet
-                return row;
-            }).array);
+            state["staff"] = personRows(company, call.query.get("retired", "1") == "0" ? company.presence.everyone(false) : company.presence.everyone);
             state["pr_repos"] = Json(company.db.all(`SELECT DISTINCT r.name FROM forge_project_repositories p
                 JOIN forge_account_repositories r USING (account_id,repo_id) ORDER BY r.name`).map!(r => r["name"]).array);
             auto roles = company.org.positions;
@@ -591,7 +652,7 @@ Route[] companyRoutes()
                 node["reports_to"] = above.empty ? Json(null) : Json(above.front.slug);
                 return node;
             }).array);
-            state["retired"] = company.db.get("SELECT COUNT(*) n FROM staff WHERE status='retired'")["n"];
+            state["retired"] = company.db.get("SELECT COUNT(*) n FROM staff WHERE status='retired' AND deleted_at IS NULL")["n"];
             state["stopped"] = company.presence.stopped();
             return state;
         }),
@@ -706,14 +767,14 @@ Route[] companyRoutes()
             long tail = 400;
             try tail = call.query.get("tail", "400").to!long;
             catch (Exception) {}
-            call.company.records.ahead(session.id.value);
-            const all = call.company.records.history(session.id.value);
-            const shown = all[$ - min(cast(size_t)(tail < 0 ? 0 : tail), $) .. $];
+            const most = cast(size_t)(tail < 0 ? 0 : tail);
+            call.company.records.ahead(session.id.value, most);
+            const shown = call.company.records.recent(session.id.value, most);
             auto entries = Json.emptyArray;
-            foreach (i, t; shown)
-                entries ~= Json(["n": Json(all.length - shown.length + i + 1), "kind": Json(t.kind.to!string), "role": Json(t.role),
+            foreach (i, t; shown.entries)
+                entries ~= Json(["n": Json(shown.total - shown.entries.length + i + 1), "kind": Json(t.kind.to!string), "role": Json(t.role),
                     "name": t.kind == Turnlet.Kind.text ? Json(null) : Json(t.name), "text": Json(t.content)]);
-            return Json(["total": Json(all.length), "version": Json(version_), "entries": entries, "live": Json(null)]);
+            return Json(["total": Json(shown.total), "version": Json(version_), "entries": entries, "live": Json(null)]);
         }),
         // A session's notices as the asker may see them: those waiting, and those its backend received, each placed in the record once it is there.
         reading(ctRegex!`^/api/session/S?-?(\d+)/notices$`, (ref Call call) {
@@ -761,8 +822,34 @@ Route[] companyRoutes()
             const launch = field("launch", 8);
             if (launch != "original" && launch != "home") fail(INCOMPLETE);
             wanted.launch = cast(Launch) launch;
-            if (b["memories"].type != Json.Type.undefined) fail("Claude memories cannot be imported with a session yet.");
+            if (b["memories"].type != Json.Type.undefined)
+            {
+                import headcount.company.imports : NotesWanted;
+
+                const m = b["memories"];
+                if (m.type != Json.Type.object || m["scope"].type != Json.Type.string || !m["scope"].get!string.length || m["scope"].get!string.length > 120) fail(INCOMPLETE);
+                wanted.memories = NotesWanted(m["scope"].get!string, noteKeys(m["keys"], INCOMPLETE));
+            }
             return toWire(call.company.imports.take(call.staff, wanted));
+        }),
+        // The memories Claude Code keeps for a project: of a session about to be taken in, or by themselves from a project's settings.
+        writing(ctRegex!`^/api/session-import/memories$`, (ref Call call) {
+            enum WANTED = "Choose a Claude session first.";
+            const b = call.body;
+            return toWire(call.company.imports.sessionNotes(call.staff, textIn(b, "account", 80, WANTED), textIn(b, "cwd", 1024, WANTED), textIn(b, "position", 80, WANTED),
+                b["scope"].type == Json.Type.undefined ? null : textIn(b, "scope", 120, WANTED)));
+        }),
+        writing(ctRegex!`^/api/claude-memories/(folders|preview|import)$`, (ref Call call) {
+            enum WANTED = "Choose a Claude account and project folder.", ACCOUNT = "Choose a Claude account.";
+            const b = call.body;
+            auto imports = call.company.imports;
+            if (call.captures[0] == "folders") return Json(["folders": toWire(imports.noteFolders(call.staff, textIn(b, "account", 80, ACCOUNT), textIn(b, "project", 80, ACCOUNT)))]);
+            const account = textIn(b, "account", 80, WANTED), folder = textIn(b, "folder", 255, WANTED), into = textIn(b, "scope", 120, WANTED);
+            if (call.captures[0] == "preview") return toWire(imports.previewNotes(call.staff, account, folder, into));
+            if (b["keys"].type == Json.Type.undefined) fail("Preview the memories before importing them.");
+            auto done = toWire(imports.takeNotes(call.staff, account, folder, into, noteKeys(b["keys"], WANTED)));
+            done["folder"] = folder;
+            return done;
         }),
         reading(ctRegex!`^/api/forge/accounts$`, (ref Call call) {
             managersOnly(call, "administer forge accounts");
@@ -1093,6 +1180,16 @@ unittest
         && people[1]["model"]["name"] == "opus-5" && people[1]["pr_links"].length == 0 && people[0]["state"] == "human" && people[0]["model"].type == Json.Type.null_);
     assert(state["org"][].filter!(r => r["slug"] == "coder").front["reports_to"] == "lead" && state["accounts"][0]["windows"].type == Json.Type.array
         && state["decisions"].length == 0 && state["unread"] == 0);
+    // Those who have retired are among the staff unless they are left out, and can be asked for alone.
+    company.db.run("UPDATE staff SET status='retired' WHERE handle='ada'");
+    string[] handles(Json rows) => rows[].map!(p => p["handle"].get!string).array;
+    assert(handles(ask("GET", "/api/state", manu)["staff"]) == ["manu", "ada"] && handles(ask("GET", "/api/retired", manu)) == ["ada"]);
+    auto present = ask("GET", "/api/state", manu, Json.undefined, ["retired": "0"]);
+    assert(handles(present["staff"]) == ["manu"] && present["retired"] == 1 && present["staff"][0] == ask("GET", "/api/state", manu)["staff"][0]);
+    // One deleted since keeps the status, but is on no list and so not counted.
+    company.db.run("UPDATE staff SET deleted_at='2026-12-01T00:00:00.000Z' WHERE handle='ada'");
+    assert(ask("GET", "/api/state", manu)["retired"] == 0 && ask("GET", "/api/retired", manu).length == 0);
+    company.db.run("UPDATE staff SET status='active', deleted_at=NULL WHERE handle='ada'");
 
     // Tickets, memories, conversations, accounts and the inbox.
     company.tickets.create(CreateTicket(by: manu, title: "Port the edge", assignee: "ada"));
@@ -1267,8 +1364,24 @@ unittest
     auto whole = ask("GET", "/api/ticket/T-1", manu);
     assert(whole["ref"] == "T-1" && whole["brief"].type == Json.Type.string && whole["spend"]["turns"] == 0 && whole["blocked"] == false && whole["review"].type == Json.Type.null_
         && whole["sign_off"].type == Json.Type.null_ && whole["project"].type == Json.Type.null_ && whole["parent"].type == Json.Type.null_ && whole["workdirs"].type == Json.Type.array);
-    assert(whole["code_refs"][0]["label"] == "[edge - #7]" && whole["code_refs"][0]["pr_label"] == "#7" && whole["code_refs"][0]["version"] == 1
+    assert(whole["code_refs"][0]["label"] == "[edge - #7]" && whole["code_refs"][0]["pr_label"] == "app#7" && whole["code_refs"][0]["version"] == 1
         && whole["code_refs"][0]["branch_url"] == "https://github.com/acme/app/tree/edge" && whole["can_edit_code_refs"] == true);
+    assert(whole["pr_repo"].type == Json.Type.null_ && whole["forge_issue"].type == Json.Type.null_ && whole["command_results"].length == 0);
+    // Beside the person on it, its pull request is shown as it was last read.
+    {
+        import headcount.company.forgewatch : Target;
+        import headcount.forge.repository : Feedback;
+
+        company.db.run("UPDATE sessions SET ticket_id=1 WHERE id=?", run);
+        scope (exit) company.db.run("UPDATE sessions SET ticket_id=NULL WHERE id=?", run);
+        Target target = {account: 1, repository: "501", name: "acme/app", number: 7, pr: "https://github.com/acme/app/pull/7"};
+        Feedback read = {open: true, head: "aaa"};
+        company.pullStates.read(target, read, nowMs());
+        foreach (links; [ask("GET", "/api/staff/ada", manu)["pr_links"], ask("GET", "/api/state", manu)["staff"][].filter!(p => p["handle"] == "ada").front["pr_links"]])
+            assert(links.length == 1 && links[0]["url"] == target.pr && links[0]["number"] == 7 && links[0]["state"] == "open" && links[0]["stale"] == false
+                && links[0]["label"] == "app#7" && links[0]["age_seconds"].get!long < 60, links.toString);
+        assert(ask("GET", "/api/ticket/T-1", manu)["code_refs"][0]["pr_label"] == "app#7");
+    }
     assert(whole["log"]["total"].get!long >= 2 && whole["log"]["entries"][whole["log"]["entries"].length - 1]["by"] == "@ada");
     auto waits = ask("GET", "/api/ticket/" ~ sub.to!string, ada);
     assert(waits["blocked"] == true && waits["blockers"][0]["kind"] == "dependency" && waits["blockers"][0]["ref"] == "T-1" && waits["depends_on"][0]["ref"] == "T-1"

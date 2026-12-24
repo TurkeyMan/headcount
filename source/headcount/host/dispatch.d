@@ -8,13 +8,14 @@
  */
 module headcount.host.dispatch;
 
-import core.time : Duration, minutes, msecs, seconds;
+import core.time : Duration, minutes, MonoTime, msecs, seconds;
 import std.conv : to;
 import std.datetime.systime : SysTime;
 import std.typecons : Nullable;
 
 import headcount.agent : Account, UsageWindow;
 import headcount.agent.selection : knownExhaustion;
+import headcount.background : background;
 import headcount.company : Company;
 import headcount.company.events : Emit;
 import headcount.company.handover : Exhausted, Handovers;
@@ -26,6 +27,9 @@ import vibe.data.json : Json;
 
 /// How long a session that hit an outage waits before each further try.
 immutable Duration[] OUTAGE_BACKOFF = [1.minutes, 5.minutes, 15.minutes];
+
+/// How long a session waits for its record to be read beside the server's thread. After that it starts, and reads it itself.
+private enum READ_WITHIN = 20.seconds;
 
 /// The wait before the try after `attempts` of them, with a little that differs by session and never changes, so that a restart moves no deadline.
 Duration outageDelay(SessionId session, long attempts)
@@ -109,6 +113,7 @@ final class Dispatch
     void delegate(SessionId session) launch;
 
     private bool[SessionId] running;
+    private MonoTime[SessionId] reading; // those whose records are being read before they start, and since when
     // What each waiting session was last said to wait for, so that it is said once.
     private string[SessionId] exhaustionWait, migrationWait;
 
@@ -213,6 +218,22 @@ final class Dispatch
         return onExhausted(s, a, Exhausted(key ~ " used up", known.get.resets_at.get("")))  != Handovers.Migration.Outcome.skip;
     }
 
+    // Whether a session's record is known, which starting its turn asks for. A long one not read since the server
+    // started is read on another thread first, and the session starts on a later pass.
+    private bool recordRead(SessionId id)
+    {
+        if (company.db.context is null || company.records.ready(id.value))
+        {
+            reading.remove(id);
+            return true;
+        }
+        const now = MonoTime.currTime;
+        if (auto since = id in reading) return now - *since > READ_WITHIN;
+        reading[id] = now;
+        background({ company.records.warm(id.value); });
+        return false;
+    }
+
     /// Start every queued session that may start now. Returns whether one was left waiting for room.
     bool pass(SysTime at)
     {
@@ -230,6 +251,7 @@ final class Dispatch
             }
             const target = company.handovers.dispatchTarget(s);
             if (!target.account.isNull && waitsOnQuota(s, target.account.get, target.model.get(""), at)) continue;
+            if (!recordRead(s.id)) continue;
             exhaustionWait.remove(s.id);
             migrationWait.remove(s.id);
             running[s.id] = true;

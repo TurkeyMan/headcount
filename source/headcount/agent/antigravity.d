@@ -57,6 +57,15 @@ final class Antigravity : AgentBackend
                 : "Gemini Confined: native tool requests denied; agy may auto-approve web searches");
     }
 
+    override string shellNotice(Shell shell) const
+    {
+        import headcount.company.types : CodexSandbox;
+
+        return "## Tools\n" ~ (!shell.role.isNull && shell.role.get == CodexSandbox.full
+                ? "Gemini (agy) Full access approves native shell and file requests. Commands start in the session home and inherit the host account’s filesystem and network access."
+                : "Gemini (agy) Confined denies native tool permission requests.") ~ " Antigravity may auto-approve workspace reads and web searches without asking Headcount.";
+    }
+
     override AccountKind defaultKind() const
     {
         return AccountKind.apiKey;
@@ -213,18 +222,29 @@ final class Antigravity : AgentBackend
     }
 
     // The host writes these entries itself as each turn runs, already in the shape of the history.
-    override Turnlet[] visible(const RecordLine[] lines, bool seeded = true, bool whole = false) const
+    private static final class Lines : Reader
     {
-        Turnlet[] seen;
-        foreach (l; lines)
+        private immutable bool seeded;
+
+        this(bool seeded)
         {
-            if (!l.e.isObject || (!seeded && l.e["seeded"].truthy)) continue;
+            this.seeded = seeded;
+        }
+
+        bool read(const RecordLine l, ref Turnlet[] seen)
+        {
+            if (!l.e.isObject || (!seeded && l.e["seeded"].truthy)) return false;
             const kind = l.e["kind"].str, role = l.e["role"].str;
             if (kind == "text" && (role == "user" || role == "assistant")) seen ~= Turnlet.said(role, l.e["text"].str("")).from("g:" ~ l.seq.to!string);
             else if (kind == "call") seen ~= Turnlet.call(l.e["id"].str(""), l.e["name"].str("tool"), l.e["input"].str(""));
             else if (kind == "result") seen ~= Turnlet.result(l.e["id"].str(""), l.e["name"].str("tool"), l.e["output"].str(""));
+            return false;
         }
-        return seen;
+    }
+
+    override Reader reader(bool seeded, bool whole) const
+    {
+        return new Lines(seeded);
     }
 
     override bool historyInPrompt() const
@@ -358,6 +378,15 @@ final class Antigravity : AgentBackend
         if (!splitsQuota(a.kind)) return;
         view.quota_bucket = cast(string) bucketOf(a);
         if (parent.length) view.parent_account = parent;
+    }
+
+    override bool installed() const
+    {
+        import std.process : environment;
+        import headcount.agent.antigravityturn : agyCommand;
+
+        try return agyCommand(environment.toAA).length > 0;
+        catch (Exception) return false;
     }
 
     override string machineSignInNote() const

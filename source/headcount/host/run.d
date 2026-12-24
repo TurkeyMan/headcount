@@ -21,6 +21,7 @@ import std.typecons : Nullable;
 import vibe.data.json : Json, parseJsonString, serializeToJsonString;
 
 import headcount.agent.record : Turnlet;
+import headcount.background : background;
 import headcount.agent : Account, AccountKind, AgentBackend, agentBackend, LiveTurn, nativeProfile, NetworkAccess, Sending, Shell, WakeCause, profileDir, TurnResult, TurnSink, TurnSpec, Unanswered;
 import core.time : Duration, MonoTime, seconds;
 import headcount.company : Company;
@@ -104,7 +105,6 @@ final class Turns
     private static final class Live
     {
         LiveTurn turn;
-        Thread thread;
         StaffId staff;
         Claim claim;
         ConversationId[] chats; // those the turn is charged with so far
@@ -125,6 +125,7 @@ final class Turns
         bool promptReceived; // the backend said it took the prompt in
         MonoTime followDue; // when its transcript is next looked at
         ulong followed; // the size the transcript had when it was last taken into the record
+        bool following; // it is being taken now, on another thread
     }
 
     // A text on its way to a backend: the notices it carries, and what the record held when it went.
@@ -188,51 +189,13 @@ final class Turns
     /// Whether a session's turn is in progress here.
     bool running(SessionId id) const => (id in live) !is null;
 
-    private Nullable!Position roleOf(const Session s, const Staff me)
-    {
-        if (!s.position_id.isNull) return Nullable!Position(company.org.position(s.position_id.get));
-        auto seats = company.org.seatsOf(me.id);
-        return seats.length ? Nullable!Position(seats[0]) : Nullable!Position.init;
-    }
-
-    /**
-     * A session's standing guidance, given to its backend as system text: what its startup documents say, who
-     * the agent is, and what the host lets it do. Rendered for every turn, so it is current when a session
-     * is resumed.
-     */
-    private string guidance(const Session s, const Staff me, const Workspace w)
-    {
-
-        import headcount.company.reviews : REVIEW_POOL;
-
-        string[] parts;
-        auto role = roleOf(s, me);
-        auto documents = company.startup.documents(s, me, role);
-        if (!documents.isNull && documents.get.homeText.strip.length) parts ~= documents.get.homeText.strip;
-        if (me.persona.get("").length) parts ~= "## You, specifically\n" ~ me.persona.get;
-        const reviewer = company.org.seatsOf(me.id).any!(p => p.slug == REVIEW_POOL) || db.get("SELECT 1 FROM items WHERE reviewer_id=? LIMIT 1", me.id).found;
-        if (!s.ticket_id.isNull && !reviewer && !role.isNull && role.get.kind == PositionKind.worker)
-            parts ~= "You may commit and push your ticket branch and open or update its pull request (fixes, rebases) without asking: use `git push` and `gh pr create --draft`. "
-                ~ "Open it as a draft as soon as the branch is pushed; the host marks it ready when its review passes. Record the PR URL in the ticket result. Never push master.";
-        const everyone = company.workdirs.shared_;
-        if (everyone.length)
-            parts ~= "## Shared work directories\nThe operator grants all roles in this host these additional write directories: " ~ serializeToJsonString(everyone)
-                ~ ". Existing home and assigned-ticket access remains. These are configured roots, not proof of backend or native-app availability.";
-        if (w.roleWorkdirs.length)
-            parts ~= "## Role work directories\nThe operator assigned these additional directories to your session's role: " ~ serializeToJsonString(w.roleWorkdirs)
-                ~ ". Runtime and tool permissions still apply.";
-        if (w.additionalWorkdirs.length)
-            parts ~= "## Project, worker and session work directories\n" ~ serializeToJsonString(w.additionalWorkdirs) ~ ". Runtime and tool permissions still apply.";
-        return parts.join("\n\n");
-    }
-
     /// The network a session gets on its next turn: what its role asks for, as far as its backend and the operator allow.
     NetworkAccess network(const Session s, const Staff me)
     {
         import std.process : environment;
         import headcount.company.roles : hostCodexSandbox;
 
-        auto role = roleOf(s, me);
+        auto role = company.startup.roleOf(s, me);
         const known = agentBackend(s.runtime.get("claude"));
         const backend = known is null ? agentBackend("claude") : known;
         const setting = role.isNull || role.get.network.isNull ? Nullable!bool.init : Nullable!bool(role.get.network.get != 0);
@@ -420,7 +383,7 @@ final class Turns
             // A session taken in from outside carries on where it was run, while that folder is its worker's.
             spec.cwd = company.workdirs.launchDir(s, c.home);
             spec.additionalDirs = w.additionalDirectories.dup;
-            spec.guidance = guidance(s, me, w);
+            spec.guidance = company.startup.guidance(s, me, w);
             auto backend = agentBackend(s.runtime.get("claude"));
             const state = switchState(s);
             // With no model of its own a session takes the host's, unless it was moved to its account's own default.
@@ -460,7 +423,7 @@ final class Turns
                 import std.file : thisExePath;
                 import headcount.company.roles : hostCodexSandbox;
 
-                auto role = roleOf(s, me);
+                auto role = company.startup.roleOf(s, me);
                 spec.confined = !Shell(role.isNull ? Nullable!CodexSandbox.init : role.get.codex_sandbox, hostCodexSandbox()).fullAccess;
                 // A client that starts its own tool server is given this program, and what names the session to it.
                 auto context = db.context;
@@ -513,13 +476,24 @@ final class Turns
             return finished(id, failed);
         }
         auto turn = l.turn;
-        l.thread = new Thread({
+        background({
             TurnResult result;
             try result = turn.run();
             catch (Throwable t) result.error = t.msg;
+            // What its client wrote last is taken in here, so that the host has nothing long to read when it settles the turn.
+            try
+            {
+                Session s;
+                string file;
+                mail.ask({
+                    s = company.sessions.get(id);
+                    file = transcriptOf(s);
+                });
+                if (file.length) company.records.capture(id.value, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file);
+            }
+            catch (Exception) {} // `finished` takes it, or says why it cannot
             mail.send({ finished(id, result); });
         });
-        l.thread.start();
     }
 
     private static string firstLine(string text)
@@ -775,15 +749,12 @@ final class Turns
         return files.length ? files[0] : null;
     }
 
-    // How far each transcript has been taken into its record. It outlasts a turn: a long one is read whole once.
-    private AgentBackend.Mark[string] taken;
-
     // What the backend's client wrote of the session goes into the record, which is the copy that lasts.
     private void capture(const Session s)
     {
         const file = transcriptOf(s);
         if (!file.length) return;
-        company.records.capture(s.id.value, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file, &taken);
+        company.records.capture(s.id.value, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file);
         transcripts[s.sdk_session_id.get] = file;
     }
 
@@ -796,7 +767,7 @@ final class Turns
         const at = MonoTime.currTime;
         foreach (id, l; live)
         {
-            if (at < l.followDue) continue;
+            if (l.following || at < l.followDue) continue;
             l.followDue = at + FOLLOW_EVERY;
             try
             {
@@ -806,11 +777,22 @@ final class Turns
                 const size = getSize(file);
                 if (size == l.followed) continue;
                 l.followed = size;
-                company.records.capture(s.id.value, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file, &taken);
                 transcripts[s.sdk_session_id.get] = file;
+                take(l, s.id, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file);
             }
             catch (Exception) {} // it is taken whole when the turn ends
         }
+    }
+
+    // On another thread: the first time, all of a long transcript is read. A function of its own, for each round of a loop its own delegate.
+    private void take(Live l, SessionId id, const AgentBackend backend, string native, string file)
+    {
+        l.following = true;
+        background({
+            try company.records.capture(id.value, backend, native, file);
+            catch (Exception) {} // it is taken whole when the turn ends
+            mail.send({ l.following = false; });
+        });
     }
 
     // A session is resumed from what its client wrote. Where that file is not there, on another account's profile or
@@ -850,7 +832,6 @@ final class Turns
         if (found is null) return;
         auto l = *found;
         live.remove(id);
-        if (l.thread !is null) l.thread.join(false);
         const name = "S-" ~ id.to!string;
         try
         {
@@ -947,7 +928,7 @@ final class Turns
             // A long record is read here, before the host is asked for a page of it.
             if (const id = recordAsked(message))
             {
-                try turns.company.records.warm(id);
+                try turns.company.records.history(id);
                 catch (Exception) {}
             }
             // Work a tool queued for the host is waited for here, on the turn's thread: the host goes on meanwhile.
@@ -1093,7 +1074,7 @@ unittest
     serve();
     auto s = row(first);
     assert(turns.busy == 0 && over == [first] && s.status == SessionStatus.idle && s.sdk_session_id.get == "native-1" && s.model.get == "opus" && s.turns == 1 && s.cost_usd == 0.25);
-    assert(last.spec.prompt.startsWith("Count the rows.") && last.spec.home == s.home_dir.get && last.spec.guidance.canFind("## You, specifically\nCareful.") && !last.spec.resume.length
+    assert(last.spec.prompt.startsWith("Count the rows.") && last.spec.home == s.home_dir.get && last.spec.guidance.canFind("## You, specifically\nCareful.") && !last.spec.guidance.canFind("## Shell access") && !last.spec.resume.length
         && "GIT_CEILING_DIRECTORIES" in last.spec.env && !last.spec.env.byKey.any!(k => k.startsWith("HARNESS_")));
     assert(whoami.canFind("ada") && denied.canFind("is outside your workspace") && !allowed.length);
     assert(notes.canFind("THINKS Counting.") && notes.any!(n => n.startsWith("PROMPT Count the rows.")) && notes.any!(n => n.startsWith("TOOL whoami")));

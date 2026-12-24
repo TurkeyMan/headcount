@@ -44,10 +44,12 @@ UsageReading claudeReading(const Json opened, const Json usage)
 {
     import std.regex : ctRegex, replaceFirst;
 
+    const account = at(opened, "account");
+    // The client opens a session without a sign-in too, and lists its models; it is the first message that fails.
+    if (text(at(account, "tokenSource")) == "none" && !text(at(account, "apiKeySource")).length) return noReading("Not signed in");
     UsageReading r;
     r.ok = true;
     r.checked_at = now();
-    const account = at(opened, "account");
     r.identity = known(text(at(account, "email")).length ? text(at(account, "email")) : text(at(account, "organization")));
     r.plan = known(text(at(usage, "subscription_type")).length ? text(at(usage, "subscription_type"))
             : text(at(account, "subscriptionType")).length ? text(at(account, "subscriptionType")) : text(at(account, "apiKeySource")).length ? "API key" : null);
@@ -640,6 +642,13 @@ unittest
     r = claudeReading(parseJsonString(`{"account":{"organization":"Org","apiKeySource":"env"},"models":[{"value":"default","description":"Sonnet 5.5 | Fast"}]}`), parseJsonString(`{"rate_limits":null}`));
     assert(r.identity.get == "Org" && r.plan.get == "API key" && r.default_model.get == "Sonnet 5.5" && !r.windows.length
         && r.note.get == "Plan limits do not apply to this account (API key or third-party provider)");
+    // Neither a sign-in nor a key; a key alone; another provider, which has its own.
+    foreach (account, ok; [`{"tokenSource":"none","apiProvider":"firstParty"}`: false, `{"tokenSource":"none","apiKeySource":"ANTHROPIC_API_KEY","apiProvider":"firstParty"}`: true,
+        `{"tokenSource":"CLAUDE_CODE_OAUTH_TOKEN","apiProvider":"firstParty"}`: true, `{"apiProvider":"bedrock"}`: true])
+    {
+        const said = claudeReading(parseJsonString(`{"account":` ~ account ~ `}`), parseJsonString(`{"rate_limits_available":false}`));
+        assert(said.ok == ok && (ok || said.error.get == "Not signed in"), account);
+    }
 
     // What Codex says.
     auto limits = parseJsonString(`{"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":12.5,"windowDurationMins":300,"resetsAt":1800000000},
