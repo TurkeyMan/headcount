@@ -45,7 +45,7 @@ long copyBeneath(string from, string source, string to, string dest)
     }
     else
     {
-        import std.file : copy, dirEntries, getSize, isDir, isSymlink, mkdirRecurse, SpanMode;
+        import std.file : copy, dirEntries, FileException, getSize, isDir, isSymlink, mkdirRecurse, SpanMode;
         import std.path : baseName, dirName;
         import headcount.agent.profile : canonical;
         import headcount.company.vault : within;
@@ -53,7 +53,8 @@ long copyBeneath(string from, string source, string to, string dest)
         static void inside(string root, string path)
         {
             const realRoot = canonical(root), real_ = canonical(path);
-            if (!realRoot.length || !real_.length || !within(realRoot, real_)) throw new NotBeneath("A link leads out of the folder: " ~ path);
+            if (!realRoot.length || !real_.length) throw new FileException(realRoot.length ? path : root, "The server may not read it.");
+            if (!within(realRoot, real_)) throw new NotBeneath("A link leads out of the folder: " ~ path);
         }
 
         static long tree(string source, string dest)
