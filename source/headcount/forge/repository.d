@@ -66,6 +66,23 @@ struct JobQuery
     long page = 1, perPage = 20;
 }
 
+/// What of a pull request to show.
+enum PullView : string
+{
+    details = "details", /// what it says of itself, and how it stands
+    files = "files", /// what it changes, as a diff
+    commits = "commits",
+}
+
+/// Which pull request to show, and what of it.
+struct PullQuery
+{
+    long number;
+    PullView view;
+    string file; /// only the changes to this file, given whole
+    long page = 1, perPage = 20;
+}
+
 /// What part of a job's log to read: of the step that failed, of the one given, or from a line on.
 struct LogQuery
 {
@@ -277,6 +294,12 @@ abstract class Repository
     Json runs(RunQuery query, MonoTime until)
     {
         throw new Unavailable("This forge lists no workflow runs.");
+    }
+
+    /// One of its pull requests: what it says, one page of what it changes, or one page of its commits, as data to show.
+    Json shown(PullQuery query, MonoTime until)
+    {
+        throw new Unavailable("This forge shows no pull requests.");
     }
 
     /// What its workflow runs kept: one page, as data to show.

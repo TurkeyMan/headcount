@@ -26,6 +26,7 @@ import std.typecons : Nullable;
 import vibe.data.json : Json, parseJsonString;
 
 import headcount.agent.client : Child, Heard, Inbox;
+import headcount.agent.sandbox : confined;
 import headcount.agent.session : Totals, TurnCache;
 import headcount.agent.turn;
 
@@ -718,7 +719,8 @@ final class ClaudeRun : LiveTurn
         auto env = spec.env.length ? cast(string[string]) spec.env.dup : environment.toAA;
         env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-ts";
         if (spec.profile.length) env["CLAUDE_CONFIG_DIR"] = spec.profile;
-        try child = new Child(command ~ claudeArgs(spec), env, spec.cwd.length ? spec.cwd : spec.home, inbox);
+        const cwd = spec.cwd.length ? spec.cwd : spec.home;
+        try child = new Child(confined(spec.sight, spec.home, cwd, env, command ~ claudeArgs(spec)), env, cwd, inbox);
         catch (Exception e) return end("Claude Code could not be started: " ~ e.msg);
 
         turn.begin();

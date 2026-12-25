@@ -1135,6 +1135,15 @@ final class Presence
         return s;
     }
 
+    /// How many of the places for running turns are taken, and how many there are. All companies on a server share them.
+    static struct Places
+    {
+        size_t taken, of;
+    }
+
+    /// Where the host says that; null where none runs in this process.
+    Places delegate() places;
+
     /// Whether a host process is running this company's agents right now: it leaves a heartbeat every few seconds.
     bool hostAlive()
     {

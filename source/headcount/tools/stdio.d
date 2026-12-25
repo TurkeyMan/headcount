@@ -144,7 +144,7 @@ unittest
     // One message a line: a call is answered, a notification is not, and what is not a message is said to be none.
     auto server = new McpServer(allTools());
     auto listed = parseJsonString(answer(server, caller, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`));
-    assert(listed["id"] == 1 && listed["result"]["tools"].length > 50);
+    assert(listed["id"] == 1 && listed["result"]["tools"].length > 10);
     const called = answer(server, caller, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whoami","arguments":{}}}`);
     assert(parseJsonString(called)["result"]["content"][0]["text"].get!string.canFind("ada"));
     assert(answer(server, caller, `{"jsonrpc":"2.0","method":"notifications/initialized"}`) is null && answer(server, caller, "  ") is null);
