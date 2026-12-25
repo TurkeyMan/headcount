@@ -1,15 +1,19 @@
 /// Tools for decisions and assistance asked of someone.
 module headcount.tools.requests;
 
+import std.algorithm : map;
+import std.array : array;
 import std.typecons : Nullable;
 
 import headcount.company.requests : AnswerDecision, AskAssistance, AskDecision, Asked, RequestFilter, RequestView, Revised, ReviseDecision;
 import headcount.company.types;
-import headcount.tools : Caller, doc, optional, RefArg, tool;
+import headcount.tools : Caller, Choice, doc, optional, RefArg, tool;
 
 alias thisModule = headcount.tools.requests;
 
 private enum WORKING_ON = "A brief of your session for someone who has not seen it, in one or two sentences: the task you are on, for whom, and how far along it is";
+
+private string[] texts(Choice[] choices) => choices.map!(c => c.text).array;
 
 struct AskDecisionArgs
 {
@@ -21,7 +25,7 @@ struct AskDecisionArgs
     @doc("Things worth opening before deciding: tickets (T-12), conversations (C-5), articles (kb:slug), vault items (V-3)") @optional string[] refs;
     @doc("The one question to be decided, in one line") string question;
     @doc(`Two to four concrete choices, your recommendation first. Write each as the choice, then its consequence after a colon, e.g. "Raise to 5 for the vendor only: meets the contract, no change for our users". "Something else" is always offered; do not add it`)
-    string[] options;
+    Choice[] options;
     @doc(`"manager" (default), "human", or a handle`) Nullable!string to;
     @doc("Related ticket") Nullable!RefArg ticket;
 }
@@ -30,7 +34,7 @@ struct AskDecisionArgs
 Asked askDecision(ref Caller c, AskDecisionArgs a)
 {
     AskDecision p = {
-        by: c.staff, to: a.to.get(null), working_on: a.working_on, why_yours: a.why_yours, refs: a.refs, situation: a.context, question: a.question, options: a.options,
+        by: c.staff, to: a.to.get(null), working_on: a.working_on, why_yours: a.why_yours, refs: a.refs, situation: a.context, question: a.question, options: texts(a.options),
         ticket_id: a.ticket.isNull ? TicketId.init : TicketId(a.ticket.get.id), session_id: c.session,
     };
     return c.company.requests.askDecision(p);
@@ -80,7 +84,7 @@ struct DecisionRevise
     @doc("One line for the decider: what changed and why") string note;
     @doc("New context (for assistance: the instructions), whole, up to 2500 characters") Nullable!string context;
     @doc("New question (for assistance: the one-line summary of what you need)") Nullable!string question;
-    @doc("New options, whole list, your recommendation first (for assistance: the outcomes)") Nullable!(string[]) options;
+    @doc("New options, whole list, your recommendation first (for assistance: the outcomes)") Nullable!(Choice[]) options;
     Nullable!string working_on;
     @doc("Decisions only") Nullable!string why_yours;
     @doc("New refs, whole list") Nullable!(string[]) refs;
@@ -89,9 +93,11 @@ struct DecisionRevise
 @tool("decision_revise", "Revise an open decision or assistance request you asked (D-n), usually after a question in its side-chat changed what you need. Give only what changes; the previous version is kept in the side-chat and history, the decider is told, and answers to the older version are refused. If the discussion changes nothing, reply in the side-chat that it stands instead.")
 Revised decisionRevise(ref Caller c, DecisionRevise a)
 {
+    Nullable!(string[]) options;
+    if (!a.options.isNull) options = texts(a.options.get);
     ReviseDecision p = {
         by: c.staff, id: RequestId(parseId(a.request)), expected_card: a.expected_card, note: a.note, working_on: a.working_on, why_yours: a.why_yours, context: a.context,
-        question: a.question, options: a.options, refs: a.refs,
+        question: a.question, options: options, refs: a.refs,
     };
     return c.company.requests.revise(p);
 }
@@ -126,6 +132,7 @@ RequestView decisionGet(ref Caller c, DecisionGet a)
 
 unittest
 {
+    import std.algorithm : canFind, startsWith;
     import std.exception : collectExceptionMsg;
 
     import vibe.data.json : Json;
@@ -163,4 +170,21 @@ unittest
     auto help = tools.call(asAda, "ask_assistance", Json(["working_on": Json("The store, for Manu; half done."), "summary": Json("Plug in the test phone"), "instructions": Json("Use the left port on the build machine, then check that the phone shows as connected.")])).value;
     assert(help["request"] == "D-2" && tools.call(asAda, "decision_withdraw", Json(["request": Json("D-2")])).text.length);
     assert(tools.call(asAda, "decision_list").value["asked_by_you"].length == 0);
+
+    // A choice may come in two parts, new or revised. No other text may.
+    auto parts = Json(["label": Json("By name"), "description": Json("slower, safer")]), said = ask.clone;
+    said["options"] = Json([parts, Json("By position: faster")]);
+    assert(tools.call(asAda, "ask_decision", said).value["request"] == "D-3");
+    auto shown = tools.call(asManu, "decision_get", Json(["request": Json("D-3")]));
+    assert(shown.text.canFind("By name: slower, safer"));
+    parts["description"] = "still safer";
+    tools.call(asAda, "decision_revise", Json(["request": Json("D-3"), "expected_card": shown.value["card"], "note": Json("Clearer"), "options": Json([parts, Json("By position: faster")])]));
+    assert(tools.call(asManu, "decision_get", Json(["request": Json("D-3")])).text.canFind("By name: still safer"));
+    said["question"] = parts;
+    assert(collectExceptionMsg(tools.call(asAda, "ask_decision", said)) == "Bad arguments for ask_decision: question: Invalid input: expected string, received object");
+    assert(collectExceptionMsg(tools.call(asAda, "conv_open", Json(["members": Json([Json("manu")]), "message": parts])))
+        == "Bad arguments for conv_open: message: Invalid input: expected string, received object");
+    said["question"] = "Which?";
+    said["options"] = Json([Json(["label": Json("By name")]), Json("By position: faster")]);
+    assert(collectExceptionMsg(tools.call(asAda, "ask_decision", said)).startsWith("Bad arguments for ask_decision: options"));
 }

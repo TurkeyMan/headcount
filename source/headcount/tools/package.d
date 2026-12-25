@@ -67,6 +67,12 @@ struct RefArg
     long id() const => parseId(text);
 }
 
+/// A choice put to someone, with what comes of it. It is one text, and is also taken with the two given apart, as clients' own tools for asking take it.
+struct Choice
+{
+    string text;
+}
+
 /// An image a tool shows its caller, with a line saying what it is.
 struct Picture
 {
@@ -346,6 +352,15 @@ T decode(T)(Json v, string path, ref string[] issues, bool strict = false)
         issues ~= (path.length ? path : "(root)") ~ ": Invalid input";
         return T.init;
     }
+    else static if (is(T == Choice))
+    {
+        if (v.type == Json.Type.string) return Choice(v.get!string);
+        const parts = v;
+        if (v.type == Json.Type.object && v.length == 2 && parts["label"].type == Json.Type.string && parts["description"].type == Json.Type.string)
+            return Choice(parts["label"].get!string ~ ": " ~ parts["description"].get!string);
+        wrong("string");
+        return T.init;
+    }
     else static if (is(T == enum))
     {
         if (v.type == Json.Type.string)
@@ -477,6 +492,7 @@ Json schemaOf(T)()
     }
     else static if (is(T : Nullable!U, U)) return schemaOf!U;
     else static if (is(T == RefArg)) return Json(["type": Json([Json("string"), Json("number")])]);
+    else static if (is(T == Choice)) return Json(["type": Json("string")]);
     else static if (is(T == enum)) return Json(["type": Json("string"), "enum": Json([EnumMembers!T].map!(m => Json(cast(OriginalType!T) m)).array)]);
     else static if (is(T == bool)) return Json(["type": Json("boolean")]);
     else static if (is(T == long)) return Json(["type": Json("integer")]);
@@ -531,7 +547,7 @@ private string formOf(T)()
 {
     static if (is(T : Change!U, U) || is(T : Nullable!U, U)) return formOf!U;
     else static if (is(T == enum)) return ": " ~ [EnumMembers!T].map!(m => cast(string) cast(OriginalType!T) m).join("|");
-    else static if (is(T == RefArg) || is(T == Json) || isSomeString!T) return "";
+    else static if (is(T == RefArg) || is(T == Choice) || is(T == Json) || isSomeString!T) return "";
     else static if (isArray!T)
     {
         enum of = formOf!(typeof(T.init[0]));
