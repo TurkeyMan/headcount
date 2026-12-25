@@ -67,6 +67,12 @@ struct RefArg
     long id() const => parseId(text);
 }
 
+/// A choice put to someone, with what comes of it. It is one text, and is also taken with the two given apart, as clients' own tools for asking take it.
+struct Choice
+{
+    string text;
+}
+
 /// An image a tool shows its caller, with a line saying what it is.
 struct Picture
 {
@@ -131,6 +137,7 @@ struct Tool
     string name, description;
     bool humanOnly;
     Json schema; /// JSON Schema of the arguments
+    string signature; /// the arguments in one line, see `signatureOf`
     Output function(ref Caller, Json) run;
     Settled settled;
 }
@@ -182,7 +189,7 @@ private Tool entry(alias fn, tool mark)()
         {
             string[] issues;
             auto parsed = decode!(P[1])(args.type == Json.Type.undefined || args.type == Json.Type.null_ ? Json.emptyObject : args, "", issues, mark.strict);
-            if (issues.length) fail("Bad arguments for " ~ mark.name ~ ": " ~ issues.join("; "));
+            if (issues.length) throw new BadArguments("Bad arguments for " ~ mark.name ~ ": " ~ issues.join("; "));
             static if (is(ReturnType!fn == void))
             {
                 fn(caller, parsed);
@@ -193,9 +200,17 @@ private Tool entry(alias fn, tool mark)()
         else return output(fn(caller));
     }
 
-    static if (P.length == 2) auto schema = schemaOf!(P[1]);
-    else auto schema = Json(["type": Json("object"), "properties": Json.emptyObject]);
-    return Tool(mark.name, mark.description, mark.humanOnly, schema, &run);
+    static if (P.length == 2)
+    {
+        auto schema = schemaOf!(P[1]);
+        const signature = signatureOf!(P[1]);
+    }
+    else
+    {
+        auto schema = Json(["type": Json("object"), "properties": Json.emptyObject]);
+        const signature = "";
+    }
+    return Tool(mark.name, mark.description, mark.humanOnly, schema, signature, &run);
 }
 
 /// The table.
@@ -213,6 +228,9 @@ final class Tools
             byName[t.name] = t;
         }
     }
+
+    /// The tool of a name; null when there is none.
+    Tool* find(string name) => name in byName;
 
     /// Call a tool. A call that would wait for the host is dropped and refused unless the caller `mayWait`, and then finishes it.
     Output call(ref Caller caller, string name, Json args = Json.undefined, bool mayWait = false)
@@ -334,6 +352,15 @@ T decode(T)(Json v, string path, ref string[] issues, bool strict = false)
         issues ~= (path.length ? path : "(root)") ~ ": Invalid input";
         return T.init;
     }
+    else static if (is(T == Choice))
+    {
+        if (v.type == Json.Type.string) return Choice(v.get!string);
+        const parts = v;
+        if (v.type == Json.Type.object && v.length == 2 && parts["label"].type == Json.Type.string && parts["description"].type == Json.Type.string)
+            return Choice(parts["label"].get!string ~ ": " ~ parts["description"].get!string);
+        wrong("string");
+        return T.init;
+    }
     else static if (is(T == enum))
     {
         if (v.type == Json.Type.string)
@@ -441,6 +468,15 @@ T decode(T)(Json v, string path, ref string[] issues, bool strict = false)
     else static assert(0, "No argument form for " ~ T.stringof);
 }
 
+/// A call whose arguments do not fit its tool.
+final class BadArguments : HeadcountError
+{
+    this(string msg)
+    {
+        super(msg);
+    }
+}
+
 /// Marks an argument that may be left out, keeping the value its field starts with.
 enum optional;
 
@@ -456,6 +492,7 @@ Json schemaOf(T)()
     }
     else static if (is(T : Nullable!U, U)) return schemaOf!U;
     else static if (is(T == RefArg)) return Json(["type": Json([Json("string"), Json("number")])]);
+    else static if (is(T == Choice)) return Json(["type": Json("string")]);
     else static if (is(T == enum)) return Json(["type": Json("string"), "enum": Json([EnumMembers!T].map!(m => Json(cast(OriginalType!T) m)).array)]);
     else static if (is(T == bool)) return Json(["type": Json("boolean")]);
     else static if (is(T == long)) return Json(["type": Json("integer")]);
@@ -485,6 +522,39 @@ Json schemaOf(T)()
         return schema;
     }
     else static assert(0, "No schema for " ~ T.stringof);
+}
+
+/**
+ * A struct of arguments in one line, those that must be given first: `ticket, state?: open|done, tags?[]`.
+ * A question mark is on what may be left out, brackets on a list, braces around the fields of an object.
+ */
+string signatureOf(T)()
+{
+    string[] needed, others;
+    static foreach (field; FieldNameTuple!T)
+    {{
+        alias F = typeof(__traits(getMember, T, field));
+        enum given = hasUDA!(__traits(getMember, T, field), nullable) || (!isNullable!F && !hasUDA!(__traits(getMember, T, field), optional));
+        const said = (field[$ - 1] == '_' ? field[0 .. $ - 1] : field) ~ (given ? "" : "?") ~ formOf!F;
+        if (given) needed ~= said;
+        else others ~= said;
+    }}
+    return (needed ~ others).join(", ");
+}
+
+// What a signature says of an argument's type, where its name leaves that open.
+private string formOf(T)()
+{
+    static if (is(T : Change!U, U) || is(T : Nullable!U, U)) return formOf!U;
+    else static if (is(T == enum)) return ": " ~ [EnumMembers!T].map!(m => cast(string) cast(OriginalType!T) m).join("|");
+    else static if (is(T == RefArg) || is(T == Choice) || is(T == Json) || isSomeString!T) return "";
+    else static if (isArray!T)
+    {
+        enum of = formOf!(typeof(T.init[0]));
+        return "[" ~ (of.length > 2 && of[0 .. 2] == ": " ? of[2 .. $] : of) ~ "]";
+    }
+    else static if (is(T == struct)) return "{" ~ signatureOf!T ~ "}";
+    else return "";
 }
 
 unittest
@@ -520,4 +590,5 @@ unittest
     assert(schema["properties"]["ticket"]["description"] == "What it is about" && schema["properties"]["count"]["type"] == "integer"
         && schema["properties"]["colours"]["items"]["enum"].length == 2 && schema["properties"]["in"]["type"] == "string"
         && schema["required"].length == 3 && schema["properties"]["inner"]["required"][0] == "name");
+    assert(signatureOf!Args == "ticket, text, colours[red|green], count?, loud?, inner?{name}, in?", signatureOf!Args);
 }
