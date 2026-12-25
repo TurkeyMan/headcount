@@ -55,11 +55,14 @@ version (Windows)
 private long recordAsked(Json message)
 {
     import headcount.company.types : parseId;
+    import headcount.tools.kits : unfolded;
 
     try
     {
-        if (message["method"].opt!string != "tools/call" || message["params"]["name"].opt!string != "record_read") return 0;
-        const session = message["params"]["arguments"]["session"];
+        if (message["method"].opt!string != "tools/call") return 0;
+        auto args = message["params"]["arguments"];
+        if (unfolded(message["params"]["name"].opt!string, args) != "record_read") return 0;
+        const session = args["session"];
         return session.type == Json.Type.int_ ? session.get!long : parseId(session.get!string);
     }
     catch (Exception) return 0; // the tool says what is wrong with it
@@ -72,6 +75,8 @@ unittest
     long asked(string text) => recordAsked(parseJsonString(text));
     assert(asked(`{"method":"tools/call","params":{"name":"record_read","arguments":{"session":"S-12"}}}`) == 12);
     assert(asked(`{"method":"tools/call","params":{"name":"record_read","arguments":{"session":12}}}`) == 12);
+    assert(asked(`{"method":"tools/call","params":{"name":"session","arguments":{"action":"record_read","args":{"session":"S-12"}}}}`) == 12);
+    assert(!asked(`{"method":"tools/call","params":{"name":"session","arguments":{"action":"list","args":{"session":"S-12"}}}}`));
     assert(!asked(`{"method":"tools/call","params":{"name":"record_read","arguments":{"session":"?"}}}`));
     assert(!asked(`{"method":"tools/call","params":{"name":"record_read"}}`) && !asked(`{"method":"tools/call","params":{"name":"inbox"}}`) && !asked(`{"method":"ping"}`));
 }
