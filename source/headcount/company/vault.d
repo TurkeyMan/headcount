@@ -2,10 +2,11 @@
 module headcount.company.vault;
 
 import std.conv : to;
-import std.file : copy, dirEntries, exists, getSize, isDir, isSymlink, mkdirRecurse, SpanMode;
+import std.file : exists, mkdirRecurse;
 import std.path : absolutePath, baseName, buildNormalizedPath, buildPath, dirName, dirSeparator, filenameCmp, isAbsolute, relativePath;
 import std.typecons : Nullable;
 
+import headcount.beneath : copyBeneath;
 import headcount.db : DB, found, now;
 import headcount.company : Company;
 import headcount.company.events : Emit;
@@ -17,6 +18,7 @@ struct Keep
     StaffId by;
     SessionId session; /// the session keeping it, zero for none
     string source; /// the file or folder, as a full path
+    string beneath; /// the folder it must lie in, no link leading out of it; empty for anywhere
     string title, description;
     string[] tags;
     Nullable!TicketId ticket;
@@ -50,23 +52,10 @@ bool within(string folder, string path)
     return target.length > root.length + 1 && !filenameCmp(target[0 .. root.length], root) && (target[root.length] == '/' || target[root.length] == '\\');
 }
 
-/**
- * Copy a file or a folder with all it holds, and return the bytes copied. Links are left out: a link need not
- * stay within what was asked for, and what it points to is not the caller's to copy by naming the link.
- */
-long copyTree(string from, string to)
+private string made(string folder)
 {
-    if (from.isSymlink) return 0;
-    if (!from.isDir)
-    {
-        mkdirRecurse(to.dirName);
-        copy(from, to);
-        return getSize(to);
-    }
-    mkdirRecurse(to);
-    long bytes;
-    foreach (entry; dirEntries(from, SpanMode.shallow, false)) bytes += copyTree(entry.name, buildPath(to, entry.name.baseName));
-    return bytes;
+    mkdirRecurse(folder);
+    return folder;
 }
 
 final class Vault
@@ -80,22 +69,38 @@ final class Vault
         db = company.db;
     }
 
-    /// Keep a copy of a file or folder. It is filed under its own number, tagged, and linked to its ticket if it has one.
+    /// Keep a copy of a file or folder. It is filed under its own number, tagged, and linked to its ticket if it has one. When the copy fails, nothing of it stays.
     VaultId store(Keep k)
     {
         if (!exists(k.source)) fail("Nothing at " ~ k.source);
         const id = VaultId(db.insert("INSERT INTO vault (title,description,rel_path,staff_id,session_id,ticket_id,created_at) VALUES (?,?,?,?,?,?,?)", k.title, k.description, "", k.by,
             k.session ? Nullable!SessionId(k.session) : Nullable!SessionId.init, k.ticket, now()));
+        scope (failure) forget(id);
         const name = "V-" ~ id.to!string;
         // The stored path is written with the host's separator, as it always has been.
         const rel = id.to!string ~ dirSeparator ~ k.source.buildNormalizedPath.baseName;
-        const bytes = copyTree(k.source, buildPath(company.context.vaultDir, rel));
+        const from = k.beneath.length ? k.beneath : k.source.buildNormalizedPath.dirName;
+        const bytes = copyBeneath(from, relativePath(k.source.absolutePath.buildNormalizedPath, from.absolutePath.buildNormalizedPath), made(company.context.vaultDir), rel);
         db.run("UPDATE vault SET rel_path=?, bytes=? WHERE id=?", rel, bytes, id);
         if (k.tags.length) company.tags.set(company.refer(id), k.tags);
         if (!k.ticket.isNull) company.links.link("T-" ~ k.ticket.get.to!string, name, k.by);
         company.events.emit(Emit(type: "vault.stored", entity: company.refer(id), actor: k.by, tags: k.tags,
             summary: "@" ~ company.org.staff(k.by).handle ~ " stored " ~ name ~ ` "` ~ k.title ~ `" in the vault` ~ (k.ticket.isNull ? "" : " for T-" ~ k.ticket.get.to!string)));
         return id;
+    }
+
+    // Take back an item that was not kept after all, with what was copied of it.
+    private void forget(VaultId id) nothrow
+    {
+        import std.file : rmdirRecurse;
+
+        try
+        {
+            db.run("DELETE FROM vault WHERE id=?", id);
+            const folder = buildPath(company.context.vaultDir, id.to!string);
+            if (exists(folder)) rmdirRecurse(folder);
+        }
+        catch (Exception) {}
     }
 
     /// Kept items, the latest first.
@@ -113,7 +118,7 @@ final class Vault
         }
 
         const like = "%" ~ s.query ~ "%";
-        const sql = "SELECT * FROM vault WHERE (?='' OR title LIKE ? OR description LIKE ?) AND (? IS NULL OR ticket_id=?)"
+        const sql = "SELECT * FROM vault WHERE rel_path<>'' AND (?='' OR title LIKE ? OR description LIKE ?) AND (? IS NULL OR ticket_id=?)"
             ~ (s.tags.length ? " AND id IN " ~ company.tags.taggedIds(Entity.vault, s.tags) : "") ~ " ORDER BY id DESC LIMIT ?";
         Kept[] found;
         foreach (v; db.list!Row(sql, s.query, like, like, s.ticket, s.ticket, s.limit))
@@ -127,7 +132,10 @@ final class Vault
     {
         auto v = db.get("SELECT rel_path FROM vault WHERE id=?", id);
         if (!v.found) fail("No such vault item: V-" ~ id.to!string);
-        return buildPath(company.context.vaultDir, v["rel_path"].get!string);
+        // An item whose copy never came about names no file: its path would be the whole vault's.
+        const kept = v["rel_path"].get!string;
+        if (!kept.length) fail("V-" ~ id.to!string ~ " holds nothing: what it was for could not be copied when it was stored.");
+        return buildPath(company.context.vaultDir, kept);
     }
 
     /// Copy a kept item into a folder, under vault/V-n, and return where it went relative to that folder.
@@ -135,7 +143,7 @@ final class Vault
     {
         const from = path(id);
         const dest = buildPath(home, "vault", "V-" ~ id.to!string, fileName(from));
-        copyTree(from, dest);
+        copyBeneath(from.dirName, from.baseName, made(home), relativePath(dest, home));
         return relativePath(dest, home);
     }
 
@@ -150,7 +158,8 @@ final class Vault
 
 unittest
 {
-    import std.exception : collectExceptionMsg;
+    import std.algorithm : startsWith;
+    import std.exception : collectException, collectExceptionMsg;
     import std.file : readText, rmdirRecurse, tempDir, write;
 
     import headcount.company : testCompany;
@@ -190,4 +199,19 @@ unittest
     assert(company.vault.fetch(single, other) == buildPath("vault", "V-2", "summary.md") && readText(buildPath(other, "vault", "V-2", "summary.md")) == "Fast.");
     assert(company.vault.fetch(id, other) == buildPath("vault", "V-1", "report") && exists(buildPath(other, "vault", "V-1", "report", "data", "runs.csv")));
     assert(collectExceptionMsg(company.vault.path(VaultId(9))) == "No such vault item: V-9");
+
+    // A copy that fails leaves neither an item nor files behind; one left by an earlier version is not listed, and holds nothing.
+    assert(collectException(company.vault.store(Keep(by: ada, source: buildPath(home, "report", "data"), beneath: buildPath(home, "report", "summary.md"), title: "Out of place"))) !is null);
+    assert(company.vault.search(VaultSearch()).length == 2 && !exists(buildPath(company.context.vaultDir, "3")) && collectExceptionMsg(company.vault.path(VaultId(3))) == "No such vault item: V-3");
+    // Nor does one that fails with part of it copied, or with all of it copied and the item not yet named.
+    const partly = buildPath(company.context.vaultDir, "3");
+    mkdirRecurse(buildPath(partly, "report", "summary.md", "in the way"));
+    assert(collectException(company.vault.store(Keep(by: ada, source: buildPath(home, "report"), title: "Partly"))) !is null);
+    assert(company.vault.search(VaultSearch()).length == 2 && !exists(partly) && !company.db.get("SELECT 1 FROM vault WHERE title='Partly'").found);
+    company.db.run("CREATE TEMP TRIGGER unnamed BEFORE UPDATE ON vault BEGIN SELECT RAISE(ABORT, 'no room'); END");
+    assert(collectException(company.vault.store(Keep(by: ada, source: buildPath(home, "report"), title: "Whole"))) !is null);
+    company.db.run("DROP TRIGGER unnamed");
+    assert(!exists(partly) && !company.db.get("SELECT 1 FROM vault WHERE title='Whole'").found);
+    company.db.run("INSERT INTO vault (id,title,description,rel_path,staff_id,created_at) VALUES (7,'Half','','',?,?)", ada, now());
+    assert(company.vault.search(VaultSearch()).length == 2 && collectExceptionMsg(company.vault.fetch(VaultId(7), other)).startsWith("V-7 holds nothing"));
 }
