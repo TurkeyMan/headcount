@@ -88,6 +88,7 @@ private auto served(out string home)
     import std.process : environment;
     import std.string : strip;
     import headcount.company.context : resolvePath;
+    import headcount.company.founding : isPlaceholder;
     import headcount.company.registry : holdHome, openAll, Opened, readRegistry;
 
     const explicit = environment.get("HARNESS_SERVE_HOME", null);
@@ -99,7 +100,10 @@ private auto served(out string home)
     // A home that has users had companies too: without its list this is a mistake, not a new home.
     if (explicit !is null && environment.get("HARNESS_HOME", null) is null && exists(buildPath(home, "auth.db")) && !exists(defaultCompany().dbPath))
         throw new HeadcountError("Provide a companies.json registry in the Serve home, or set HARNESS_HOME for single-company operation.");
+    // The empty one of a new server is the server's own, and goes once the first company is founded. One that was there is somebody's.
+    const makes = explicit !is null && environment.get("HARNESS_HOME", null) is null && !exists(defaultCompany().dbPath);
     auto company = new Company(new DB(defaultCompany()));
+    if (makes) company.isPlaceholder();
     return [Opened(company, nameOf(company))];
 }
 
@@ -307,6 +311,7 @@ private int run(string[] args)
         auto companies = served(serveHome);
         scope (exit) foreach (c; companies) c.company.close();
         // The first is the server's own: it alone restarts the program, and a pause of all its agents holds the others' too.
+        // Of a new server it is an empty one, whose place the first that is founded takes.
         auto company = companies[0].company;
         auto store = new SignIn(authPath(serveHome, authDb));
         scope (exit) store.close();
@@ -366,49 +371,53 @@ private int run(string[] args)
             catch (Exception) throw new CannotServe(CannotServe.Because.portTaken, "Port " ~ pagesOn.to!string ~ " could not be listened on for the web client. Set web_port to another.");
         }
         web.startsPaused = paused;
-        import headcount.company.founding : unfounded;
+        import core.time : seconds;
+        import headcount.company.founding : Founding, unfounded;
         if (paused && !company.unfounded && company.sessions.hold().isNull)
             company.sessions.holdAll(StaffId(company.db.get("SELECT owner_id FROM company")["owner_id"].get!long), true);
-        // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
-        company.workdirs.shared_ = hostSharedFolders();
-        if (agentsConfined())
-        {
-            import headcount.agent.sandbox : installFolder, sandboxTrouble;
-            import std.path : absolutePath, buildNormalizedPath;
+        import headcount.forge.tokens : TokenStore;
+        import std.path : buildPath, dirName;
 
-            const readable = agentReadable();
-            foreach (c; companies)
+        // Forge tokens are kept beside the sign-in database, never in a company's own.
+        auto tokens = new TokenStore(environment.get("HARNESS_FORGE_TOKEN_STORE", buildPath(dirName(authPath(serveHome, authDb)), "github-credentials")));
+        // What the server gives each company it answers for.
+        void furnish(Company one)
+        {
+            // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
+            if (one is company) one.workdirs.shared_ = hostSharedFolders();
+            if (agentsConfined())
             {
-                auto dirs = c.company.workdirs;
+                import headcount.agent.sandbox : installFolder;
+                import std.path : absolutePath, buildNormalizedPath;
+
+                auto dirs = one.workdirs;
                 dirs.confined = true;
                 // Nor is any agent to be given the server's own folder, where its sign-ins are.
                 dirs.peerHomes ~= serveHome;
                 if (auto installed = installFolder()) dirs.peerHomes ~= installed;
                 if (settingsFile.length) dirs.settingsFile = buildNormalizedPath(absolutePath(settingsFile));
+                auto readable = agentReadable();
                 foreach (path; readable)
                     if (dirs.refused(path)) throw new HeadcountError("agent_readable cannot name " ~ path ~ ": the server's or a company's own data is in it.");
-                dirs.readable = readable.dup;
+                dirs.readable = readable;
             }
-            if (auto why = sandboxTrouble()) stderr.writeln("[host] no agent can run: " ~ why);
+            // A listing of a client's sessions that fails says where it stopped.
+            one.imports.log = (string line) {
+                try stderr.writeln(line);
+                catch (Exception) {}
+            };
+            one.forgeAccounts.tokens = tokens;
+            bool[string] live;
+            foreach (row; one.db.all("SELECT credential_ref FROM forge_accounts WHERE credential_ref IS NOT NULL")) live[row["credential_ref"].get!string] = true;
+            tokens.reconcile(one.db.context.id, live);
         }
-        {
-            // Forge tokens are kept beside the sign-in database, never in a company's own.
-            import headcount.forge.tokens : TokenStore;
-            import std.path : buildPath, dirName;
 
-            auto tokens = new TokenStore(environment.get("HARNESS_FORGE_TOKEN_STORE", buildPath(dirName(authPath(serveHome, authDb)), "github-credentials")));
-            foreach (c; companies)
-            {
-                // A listing of a client's sessions that fails says where it stopped.
-                c.company.imports.log = (string line) {
-                    try stderr.writeln(line);
-                    catch (Exception) {}
-                };
-                c.company.forgeAccounts.tokens = tokens;
-                bool[string] live;
-                foreach (row; c.company.db.all("SELECT credential_ref FROM forge_accounts WHERE credential_ref IS NOT NULL")) live[row["credential_ref"].get!string] = true;
-                tokens.reconcile(c.company.db.context.id, live);
-            }
+        foreach (c; companies) furnish(c.company);
+        if (agentsConfined())
+        {
+            import headcount.agent.sandbox : sandboxTrouble;
+
+            if (auto why = sandboxTrouble()) stderr.writeln("[host] no agent can run: " ~ why);
         }
         if (attached)
         {
@@ -426,6 +435,8 @@ private int run(string[] args)
         }
         // A host runs a company's agents. Without them the server only answers.
         HostLoop[] hosts;
+        Company[string] running; // those with one, by ID
+        void delegate(Company) employ; // starts one for a company; null when the server only answers
         if (!noHost)
         {
             import headcount.host.dispatch : Room;
@@ -452,11 +463,6 @@ private int run(string[] args)
             }
             // All the companies' turns run in one room, so that --max is the most the machine runs.
             auto room = new Room(most);
-            {
-                import headcount.company.presence : Presence;
-
-                foreach (c; companies) c.company.presence.places = () => Presence.Places(room.busy, room.max);
-            }
             // How many that is can be changed in the settings file while the server runs. One given on the command line stays.
             if (settingsFile.length && !maxGiven)
             {
@@ -488,8 +494,7 @@ private int run(string[] args)
                 }, true);
             }
             // Companies that run on the same sign-in share what each learns of its usage and its limits.
-            auto signIns = companies.length > 1 ? new SignIns((string line) => say(line)) : null;
-            Company[string] running;
+            auto signIns = new SignIns((string line) => say(line));
             // Each call has its own `one`, which what it makes goes on using.
             HostLoop hostOf(Company one)
             {
@@ -523,20 +528,23 @@ private int run(string[] args)
                 return new HostLoop(one, options);
             }
 
-            foreach (c; companies)
-            {
-                auto host = hostOf(c.company);
+            employ = (Company one) {
+                import headcount.company.presence : Presence;
+
+                one.presence.places = () => Presence.Places(room.busy, room.max);
+                auto host = hostOf(one);
                 // A company that cannot start is left unscheduled; the server and the others carry on.
                 try drive(host, &say);
                 catch (Exception e)
                 {
-                    if (c.company is company) throw cast(HeadcountError) e is null ? new HeadcountError(e.msg) : e;
-                    say("[host] " ~ c.company.db.context.id ~ " is not scheduled: " ~ e.msg);
-                    continue;
+                    if (one is company) throw cast(HeadcountError) e is null ? new HeadcountError(e.msg) : e;
+                    say("[host] " ~ one.db.context.id ~ " is not scheduled: " ~ e.msg);
+                    return;
                 }
                 hosts ~= host;
-                running[c.company.db.context.id] = c.company;
-            }
+                running[one.db.context.id] = one;
+            };
+            foreach (c; companies) employ(c.company);
             // New versions are looked for, and restarted into, as the administrators chose.
             if (web.updates !is null)
             {
@@ -587,6 +595,44 @@ private int run(string[] args)
             import headcount.host.attached : whenLetGo;
 
             whenLetGo(() nothrow { exitEventLoop(); });
+        }
+        web.founds = (const Founding given) {
+            import headcount.company.context : companyRootKey;
+            import headcount.company.founding : establish, vacate;
+            import headcount.company.registry : addCompany, Opened;
+
+            if (company.unfounded)
+            {
+                // One that was given a home by name is founded there.
+                if (companyRootKey(company.context.home) != companyRootKey(buildPath(serveHome, "company")))
+                {
+                    const founder = company.establish(given);
+                    companies[0] = Opened(company, nameOf(company), founder);
+                    return companies[0];
+                }
+                auto first = addCompany(serveHome, null, given);
+                // The empty one made way. It has had no agents, so that its host has nothing to wait for.
+                foreach (host; hosts) host.stop(0.seconds);
+                hosts = null;
+                running = null;
+                const left = company.context.home;
+                try if (!company.vacate) stderr.writeln("[serve] ", left, " is no longer used. Not everything in it is known to be the server's own, so it stays.");
+                catch (Exception e) stderr.writeln("[serve] ", left, " is no longer used, but could not be removed: ", e.msg);
+                company = first.company;
+                companies = [first];
+            }
+            else companies ~= addCompany(serveHome, companies, given);
+            auto made = companies[$ - 1];
+            furnish(made.company);
+            // It is founded and listed by now: one whose agents cannot start yet has them when the server starts again.
+            try if (employ !is null) employ(made.company);
+            catch (Exception e) stderr.writeln("[host] ", made.company.context.id, " is not scheduled: ", e.msg);
+            return made;
+        };
+        {
+            import headcount.company.registry : noRoom;
+
+            web.noRoom = noRoom(serveHome, companies);
         }
         web.settings = [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", most.to!string],
             ["Settings file", settingsFile.length ? settingsFile : "none"], ["Web client", webDir.length ? webDir : "none"]];

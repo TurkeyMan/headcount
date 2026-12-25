@@ -7,7 +7,7 @@ newer versions is the same program behind a script that says another version and
 import glob, hashlib, json, os, shutil, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 PLACE, HOME, URL = "/opt/headcount", "/home/headcount/companies", "http://127.0.0.1:4781"
-DATA = HOME + "/company/harness.db"
+DATA = HOME + "/acme/harness.db"
 began, token = time.time(), None
 
 

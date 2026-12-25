@@ -321,6 +321,7 @@ final class HostLoop : Host
             if (turns.busy) log("[host] " ~ turns.busy.to!string ~ " turn(s) had not stopped when the host stood down");
             turns.mail.close();
         }
+        if (options.signIns !is null) options.signIns.leave(company);
         if (company.host.running is this) company.host.running = null;
         // It left cleanly only if nothing is still marked as running and all that was written is in the database itself.
         try

@@ -23,7 +23,8 @@ import vibe.core.core : TaskLocal;
 import vibe.data.json : Json, parseJsonString, serializeToJson;
 
 import headcount.company : Company;
-import headcount.company.founding : establish, Founding, unfounded;
+import headcount.company.founding : establish, finished, Founding, resume, unfinished, unfounded;
+import headcount.company.registry : Opened;
 import headcount.company.types : ChangedMeanwhile, HeadcountError, Staff, StaffId, StaffKind, StaffStatus;
 import records = headcount.records;
 import takingIn = headcount.company.imports;
@@ -198,6 +199,8 @@ final class Web
     Duration remember;
     Updates updates; /// brings new versions of this server; null when no service runs it
     bool startsPaused; /// a company founded here has all its agents paused until someone resumes them
+    Opened delegate(const Founding) founds; /// founds a company and serves it from then on; null when only the one here can be founded
+    string noRoom = "This server can hold no other company."; /// why it can take in no more companies; null when it can
     string[2][] settings; /// what the server runs with, for its administrators: each a name and a value
     private Stream[] streams;
     private bool restarting;
@@ -209,6 +212,8 @@ final class Web
         this.files = files;
         this.port = port;
         remember = rememberLifetime();
+        // Stopped right after its first user was stored, a server had no time to note that its setup is over.
+        if (store.hasUsers) foreach (m; mounts) m.company.finished();
     }
 
     /// Answer a request. Never throws: every failure becomes a reply.
@@ -711,10 +716,10 @@ final class Web
 
     // ── a user's own account ──
 
-    // Whether this caller may set the server up: it is new, and only somebody at this machine can have started it.
+    // Whether this caller may set the server up: it is new, or was stopped in the middle of its setup, and only somebody at this machine can have started it.
     private bool canSetUp(const Request req, string origin)
     {
-        return atThisMachine(req, origin) && mounts.length == 1 && !store.hasUsers && mounts[0].company.unfounded;
+        return atThisMachine(req, origin) && mounts.length == 1 && !store.hasUsers && (mounts[0].company.unfounded || !mounts[0].company.unfinished.isNull);
     }
 
     // Where a caller is. A public server is reached through a proxy on this machine, which adds to a list who it took the request from.
@@ -740,11 +745,14 @@ final class Web
         auto grants = [Grant.init];
         store.createUser(founder, Nullable!(Grant[])(grants), {
             if (store.hasUsers) throw new SignInError(ALREADY_SET_UP, 409);
-            const person = mounts[0].company.establish(Founding(company, founder.username, founder.display_name));
-            if (startsPaused) mounts[0].company.sessions.holdAll(person, true);
-            mounts[0] = Mount(mounts[0].company.context.id, company.strip, mounts[0].company);
-            grants[0] = Grant(0, mounts[0].id, person.value);
+            const founding = Founding(company, founder.username, founder.display_name, true);
+            auto here = mounts[0].company;
+            auto made = here.unfounded && founds !is null ? founds(founding) : Opened(here, company.strip, here.unfounded ? here.establish(founding) : here.resume(founding));
+            if (startsPaused) made.company.sessions.holdAll(made.operator, true);
+            mounts[0] = Mount(made.company.context.id, made.name, made.company);
+            grants[0] = Grant(0, mounts[0].id, made.operator.value);
         });
+        mounts[0].company.finished();
     }
 
     private Reply accountRoute(Request req, string path, string origin, Nullable!Principal actor)
@@ -933,6 +941,7 @@ final class Web
             }).array);
             view["grants"] = serializeToJson(store.grants);
             view["companies"] = named(mounts);
+            view["adds_companies"] = noRoom is null;
             return json(200, view);
         }
         if (method != "GET" && method != "POST") return json(404, refusal("Not found"));
@@ -964,6 +973,18 @@ final class Web
             result["revoked"] = store.revokeTokens(requireAdmin(req).id, field!long(input, "user_id"), field!long(input, "token_id", 0));
             sweep();
             return json(200, result);
+        case "/api/serve/admin/companies":
+            // Another company, with the administrator who asks for it as its first person.
+            auto input = strict(body(req, 16_384), "name", "handle");
+            const admin = requireAdmin(req);
+            if (noRoom !is null) throw new SignInError(noRoom, 409);
+            auto made = founds(Founding(field!string(input, "name"), field!string(input, "handle", admin.username), admin.display_name));
+            mounts ~= Mount(made.company.context.id, made.name, made.company);
+            store.setGrant(admin.id, made.company.context.id, Nullable!long(made.operator.value));
+            sweep();
+            auto added = named(mounts[$ - 1 .. $])[0];
+            added["staff_handle"] = made.company.org.staff(made.operator).handle;
+            return json(200, added);
         case "/api/serve/admin/grants":
             auto input = strict(body(req, 16_384), "user_id", "company_id", "staff_handle");
             requireAdmin(req);
@@ -1164,6 +1185,7 @@ unittest
     import std.process : thisProcessID;
 
     import headcount.company.context : CompanyContext, realPath;
+    import headcount.company.org : Hire;
     import headcount.db : DB;
 
     const dir = buildPath(realPath(tempDir), "headcount-setup-test-" ~ thisProcessID.to!string);
@@ -1214,6 +1236,87 @@ unittest
     assert(list.length == 1 && list[0]["id"] == "acme-ltd" && list[0]["name"] == "Acme Ltd");
     assert(store.users.length == 1 && store.users[0].is_server_admin && !company.sessions.hold().isNull);
     assert(status["setup"] == false && status["bootstrapped"] == true && web.serve(ask()).status == 409);
+
+    // An administrator adds another company and is in it at once. A server that can hold no other says so.
+    Reply add(string input, string token = answer["token"].get!string)
+    {
+        auto req = testRequest("POST", "/api/serve/admin/companies", null, input);
+        if (token.length) req.headers["authorization"] = ["Bearer " ~ token];
+        return web.serve(req);
+    }
+
+    bool adds()
+    {
+        auto req = testRequest("POST", "/api/serve/admin", null, "{}");
+        req.headers["authorization"] = mine.headers["authorization"];
+        return reply(web.serve(req))["adds_companies"].get!bool;
+    }
+
+    assert(add(`{"name":"Bolt"}`, null).status == 401 && add(`{"name":"Bolt"}`).status == 409 && add(`{"name":"Bolt","home":"/etc"}`).status == 400 && !adds);
+    Company bolt;
+    scope (exit) if (bolt !is null) bolt.close();
+    web.founds = (const Founding given) {
+        assert(given == Founding("Bolt", "ada", "Ada Lovelace"));
+        bolt = new Company(new DB(new CompanyContext(buildPath(dir, "bolt"))));
+        const founder = bolt.establish(given);
+        return Opened(bolt, given.company, founder);
+    };
+    web.noRoom = null;
+    assert(adds);
+    const added = reply(add(`{"name":"Bolt"}`));
+    assert(added["id"] == "bolt" && added["name"] == "Bolt" && added["staff_handle"] == "ada", added.toString);
+    assert(reply(web.serve(mine))["companies"].length == 2);
+    auto there = testRequest("GET", "/api/company/bolt/state");
+    there.headers["authorization"] = mine.headers["authorization"];
+    assert(web.serve(there).status != 403 && web.serve(there).status != 401);
+
+    // A server that is stopped with its first company listed and no user stored can still be set up when it starts again.
+    import std.exception : collectExceptionMsg;
+    import headcount.company.registry : addCompany, openAll, readRegistry;
+
+    const place = buildPath(dir, "serve");
+    mkdirRecurse(place);
+    auto early = new SignIn(buildPath(place, "auth.db"));
+    early.hasher = store.hasher;
+    auto empty = new Company(new DB(new CompanyContext(buildPath(place, "company"))));
+    web = new Web(early, [Mount(empty.context.id, "Headcount", empty)], new WebFiles(dir));
+    web.founds = (const Founding given) {
+        addCompany(place, null, Founding("Acmee", given.handle, given.name, given.setsUp)).company.close();
+        throw new Exception("stopped");
+    };
+    collectExceptionMsg(web.serve(ask()));
+    assert(!early.hasUsers && buildPath(place, "companies.json").exists);
+    empty.close();
+    early.close();
+    auto late = new SignIn(buildPath(place, "auth.db"));
+    scope (exit) late.close();
+    late.hasher = store.hasher;
+    auto again = openAll(readRegistry(buildPath(place, "companies.json")));
+    auto cut = again[0].company;
+    scope (exit) cut.close();
+    const first = again[0].operator;
+    web = new Web(late, [Mount(cut.context.id, "Acmee", cut)], new WebFiles(dir));
+    web.founds = (const Founding) { assert(false); };
+    assert(status["setup"] == true);
+    auto done = web.serve(ask("correct horse battery", "adam", `,"mode":"token"`));
+    assert(done.status == 200 && status["setup"] == false && late.staffGrant(late.users[0].id, "acmee").get == first.value, done.text);
+    mine.headers["authorization"] = ["Bearer " ~ reply(done)["token"].get!string];
+    assert(reply(web.serve(mine))["companies"][0]["name"] == "Acme Ltd");
+
+    // Its setup is over with that. A company that is founded is nobody's to take, though its founder is alone there and the server has no users.
+    auto none = new SignIn(buildPath(dir, "none.db"));
+    scope (exit) none.close();
+    none.hasher = store.hasher;
+    web = new Web(none, [Mount(cut.context.id, "Acmee", cut)], new WebFiles(dir));
+    assert(status["setup"] == false && web.serve(ask()).status == 409 && !none.hasUsers && cut.org.staff(first).name == "Ada Lovelace");
+    // Nor is one whose setup was cut short, once somebody else is there.
+    auto other = new Company(new DB(new CompanyContext(buildPath(dir, "other"))));
+    scope (exit) other.close();
+    other.establish(Founding("Cog", "ada", "Ada", true));
+    web = new Web(none, [Mount(other.context.id, "Cog", other)], new WebFiles(dir));
+    assert(status["setup"] == true);
+    other.org.hire(Hire(handle: "bob", name: "Bob", kind: StaffKind.human, position: "director"));
+    assert(status["setup"] == false && web.serve(ask()).status == 409);
 }
 
 unittest
