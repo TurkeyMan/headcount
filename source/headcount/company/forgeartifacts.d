@@ -17,7 +17,7 @@ import std.algorithm : any, canFind, filter, map;
 import std.array : array, join;
 import std.conv : to;
 import std.string : strip, stripRight, toLower;
-import core.time : Duration, seconds;
+import core.time : Duration, MonoTime, seconds;
 import std.typecons : Nullable;
 
 import vibe.data.json : Json, parseJsonString;
@@ -97,6 +97,9 @@ private struct Binding
     bool connected; /// its project is active and its account holds a credential
 }
 
+/// How long a review waits for an edit of its pull request that is queued.
+enum EDIT_WITHIN = 90.seconds;
+
 /**
  * The readings of pull request heads one call queued. Only that call may use what they find, and only while
  * every link they went through stands as it stood.
@@ -115,6 +118,16 @@ final class HeadReads
     private StaffId by;
     private Read[] reads;
 
+    // An edit of a pull request's text that the call waits for.
+    private static struct Edit
+    {
+        string pr;
+        long id;
+    }
+
+    private Edit[] edits;
+    private MonoTime patience;
+
     private this(ForgeArtifacts owner, StaffId by)
     {
         this.owner = owner;
@@ -124,8 +137,42 @@ final class HeadReads
     /// Whether a pull request is among those read here.
     bool covers(string pr) const => reads.any!(r => r.pr == pr);
 
-    /// How long the readings may take.
-    Duration within() const => headBudget(reads.length);
+    /// How long the readings may take, and the edits that are waited for.
+    Duration within() const => headBudget(reads.length) + (edits.length ? owner.editWithin : Duration.zero);
+
+    /**
+     * Wait for the edits of these pull requests' titles and texts that are queued now, so that whoever is sent
+     * there reads what the author wrote before asking. Later ones are not waited for, and one that has failed
+     * already does not count, so that asking again gets past it.
+     */
+    void awaitEdits()
+    {
+        patience = MonoTime.currTime + owner.editWithin;
+        foreach (r; reads)
+            foreach (row; owner.db.all("SELECT id FROM forge_write_ops WHERE state='pending' AND op='pr_update' AND repo_id=? AND pr_number=? "
+                ~ "AND (json_extract(args,'$.title') IS NOT NULL OR json_extract(args,'$.body') IS NOT NULL)", r.to.repository, r.number))
+                edits ~= Edit(r.pr, row["id"].get!long);
+    }
+
+    /// Whether the edits that are waited for are made. One that failed or takes too long is refused, and the caller told which.
+    bool edited()
+    {
+        bool made = true;
+        foreach (e; edits)
+        {
+            auto row = owner.db.get("SELECT state, error FROM forge_write_ops WHERE id=?", e.id);
+            const named = "The edit of " ~ e.pr ~ " queued as operation " ~ e.id.to!string;
+            if (row["state"] == Json("failed"))
+                fail(named ~ " failed, so GitHub still shows the old text: " ~ (row["error"].type == Json.Type.string ? row["error"].get!string : "no reason given.")
+                    ~ " Nothing was recorded. Make the edit again, or repeat this request to go on with the old text.");
+            if (row["state"] != Json("pending")) continue;
+            if (MonoTime.currTime >= patience)
+                fail(named ~ " has not reached GitHub yet, so a reviewer could read the old text. Nothing was recorded. Repeat this request once forge_op_status(operation="
+                    ~ e.id.to!string ~ ") says ready.");
+            made = false;
+        }
+        return made;
+    }
 
     /// The heads, once the host has read every one; false while any waits. A reading that failed or whose link changed is refused.
     bool poll(out PullHead[string] heads)
@@ -180,6 +227,7 @@ final class ForgeArtifacts
 {
     private Company company;
     private DB db;
+    Duration editWithin = EDIT_WITHIN; /// how long a review waits for a queued edit of its pull request
 
     this(Company company)
     {
@@ -424,8 +472,8 @@ final class ForgeArtifacts
         import std.uuid : randomUUID;
 
         const all = links();
-        // The caller may also spend some seconds on each pull request no link covers before looking. Allow for either kind of reading.
-        const expires = clockMs() + (headBudget(prs.length) + 60.seconds).total!"msecs";
+        // The caller may also spend some seconds on each pull request no link covers before looking, and wait for an edit. Allow for all of it.
+        const expires = clockMs() + (headBudget(prs.length) + EDIT_WITHIN + 60.seconds).total!"msecs";
         auto mine = new HeadReads(this, by);
         foreach (pr; prs)
         {

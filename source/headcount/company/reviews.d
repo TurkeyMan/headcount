@@ -525,6 +525,8 @@ final class Reviews
             if (!each.canFind(pr)) each ~= pr;
         const project = company.tickets.get(ticketId).project_id;
         auto read = db.tx(() => company.forgeArtifacts.heads(by, each, project, session));
+        // A review is of what the author last wrote, so it waits for an edit that is still queued.
+        if (read !is null && purpose == HeadsFor.review) read.awaitEdits();
         PullHead[string] local;
         foreach (pr; each)
         {
@@ -541,7 +543,7 @@ final class Reviews
             return db.tx({
                 if (company.tickets.get(ticketId).project_id != project) fail("Ticket project changed during the PR read. Retry.");
                 PullHead[string] linked;
-                if (read !is null && !read.poll(linked)) return Nullable!T.init;
+                if (read !is null && (!read.edited() || !read.poll(linked))) return Nullable!T.init;
                 PinnedHead[] heads;
                 foreach (pr; each)
                 {
