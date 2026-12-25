@@ -570,6 +570,59 @@ unittest
     signed = signOff(second, PR, 5.seconds);
     assert(signed["content"][0]["text"] == "in_progress → signed_off" && headsQueued == 0 && wire.asked.count!(a => a.url.endsWith("/pulls/4")) == asksBefore + 1, signed.toString);
 
+    // A review waits for an edit of its pull request's text that is still queued, and is not asked for when that fails or takes too long.
+    import core.thread : Thread;
+    import headcount.company.reviews : Packet;
+    import headcount.company.types : Awaited;
+
+    long queuedEdit(string args)
+    {
+        return company.db.insert("INSERT INTO forge_write_ops (op,staff_id,project_id,account_id,repo_id,pr_number,args,created_at) VALUES ('pr_update',?,1,1,'501',4,?,?)", ada, args, now());
+    }
+    Awaited!string reviewed()
+    {
+        Packet packet = {prs: [PR]};
+        auto wanted = company.reviews.request(ada, third, null, Nullable!Packet(packet), here);
+        settle();
+        return wanted;
+    }
+    // Asking gets this far once nothing holds it up.
+    enum WENT_ON = `There is no "reviewer" worker pool`;
+    auto edit = queuedEdit(`{"url":"` ~ PR ~ `","body":"New"}`);
+    auto wanted = reviewed();
+    assert(wanted.within == 130.seconds && wanted.poll().isNull && wanted.poll().isNull);
+    company.db.run("UPDATE forge_write_ops SET state='ready' WHERE id=?", edit);
+    assert(collectExceptionMsg(wanted.poll()).startsWith(WENT_ON), collectExceptionMsg(wanted.poll()));
+    wanted.retire();
+    edit = queuedEdit(`{"url":"` ~ PR ~ `","title":"New"}`);
+    wanted = reviewed();
+    assert(wanted.poll().isNull);
+    company.db.run("UPDATE forge_write_ops SET state='failed', error='GitHub reported the resource unavailable (404).' WHERE id=?", edit);
+    assert(collectExceptionMsg(wanted.poll()) == "The edit of " ~ PR ~ " queued as operation " ~ edit.to!string ~ " failed, so GitHub still shows the old text: "
+        ~ "GitHub reported the resource unavailable (404). Nothing was recorded. Make the edit again, or repeat this request to go on with the old text.");
+    wanted.retire();
+    // The failure does not hold up the next request, nor does an edit that leaves the text alone.
+    const draft = queuedEdit(`{"url":"` ~ PR ~ `","draft":false}`);
+    wanted = reviewed();
+    assert(wanted.within == 40.seconds && collectExceptionMsg(wanted.poll()).startsWith(WENT_ON));
+    wanted.retire();
+    company.db.run("UPDATE forge_write_ops SET state='ready' WHERE id=?", draft);
+    // Nor does an edit queued after it: the time to wait was settled when the review was asked for.
+    wanted = reviewed();
+    edit = queuedEdit(`{"url":"` ~ PR ~ `","body":"Later"}`);
+    assert(wanted.within == 40.seconds && collectExceptionMsg(wanted.poll()).startsWith(WENT_ON), collectExceptionMsg(wanted.poll()));
+    wanted.retire();
+    company.db.run("UPDATE forge_write_ops SET state='ready' WHERE id=?", edit);
+    reads.editWithin = 20.msecs;
+    edit = queuedEdit(`{"url":"` ~ PR ~ `","body":"Newer"}`);
+    wanted = reviewed();
+    Thread.sleep(25.msecs);
+    assert(collectExceptionMsg(wanted.poll()) == "The edit of " ~ PR ~ " queued as operation " ~ edit.to!string
+        ~ " has not reached GitHub yet, so a reviewer could read the old text. Nothing was recorded. Repeat this request once forge_op_status(operation=" ~ edit.to!string ~ ") says ready.");
+    company.db.run("UPDATE forge_write_ops SET state='ready' WHERE id=?", edit);
+    wanted.retire();
+    assert(headsQueued == 0 && company.tickets.get(third).status == TicketStatus.inProgress);
+
     // What was read through a link that has since changed is not used, and a reading whose call has gone is dropped by the host.
     auto stale = company.reviews.signOffByAuthor(ada, third, "Docs only", [PR], here);
     assert(stale.waits && stale.within == 40.seconds && stale.poll().isNull);
