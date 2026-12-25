@@ -142,6 +142,15 @@ final class Mirrors
     /// ditto
     string stagingPath(string repository) => buildPath(root, ".serve", folder(repository) ~ ".git");
 
+    /// The mirrors a session's worktrees belong to, or may: git in a worktree works in its mirror as well.
+    string[] mirrorsFor(const Session s)
+    {
+        import std.algorithm : filter, map;
+        import std.array : array;
+
+        return company.worktrees.repositories(s).map!(id => mirrorPath(id)).filter!(path => path.exists).array;
+    }
+
     /// A merge was made or seen on a forge: this repository's mirror is fetched next, before other queued work.
     void advance(long account, string repository)
     {

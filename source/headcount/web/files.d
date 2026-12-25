@@ -54,6 +54,51 @@ Nullable!string staticPath(string target)
     return parts.all!safeSegment ? Nullable!string(parts.join("/")) : Nullable!string.init;
 }
 
+/// What a plain web server says.
+struct Page
+{
+    int status;
+    WebFile file; /// nothing but with status 200
+    string tag; /// changes when the file does
+    string location; /// where to ask instead, with status 302 or 308
+}
+
+/**
+ * Answer as a plain web server that has only these files. They are the same for everybody and hold no secrets: the client asks
+ * its server for those. Which server that is, it learns from a file of its own. `known` is the tag of what the browser has already.
+ */
+Page page(WebFiles files, string server, string method, string target, string known)
+{
+    import std.digest : LetterCase, toHexString;
+    import std.digest.sha : sha256Of;
+    import std.string : indexOf;
+    import vibe.data.json : Json;
+
+    if (method != "GET" && method != "HEAD") return Page(405);
+    if (!target.startsWith("/")) return Page(404);
+    const path = staticPath(target);
+    if (path.isNull || path.get == "api" || path.get.startsWith("api/")) return Page(404); // the server is at another port
+    // The client finds its own way from the address, so that every address without a file name opens it.
+    const last = path.get.split("/");
+    string name = last.length && last[$ - 1].canFind('.') ? path.get : "index.html";
+    // A folder with a page of its own opens that, at an address that ends in a slash: what the page names is beside it.
+    if (name != path.get && path.get.length && !files.file(path.get ~ "/index.html").isNull)
+    {
+        const mark = target.indexOf('?');
+        const address = mark < 0 ? target : target[0 .. mark];
+        if (!address.endsWith("/")) return Page(308, WebFile.init, null, address ~ "/");
+        name = path.get ~ "/index.html";
+    }
+    // Of the client's two interfaces only the one in app/ can ask a server that is not where its pages are.
+    else if (name != path.get && !files.file("app/index.html").isNull) return Page(302, WebFile.init, null, "/app/");
+    // These two belong to a server that signs browsers in itself.
+    if (name == "login.html" || name == "serve-users.html") return Page(404);
+    auto file = name == "app/server.json" ? Nullable!WebFile(WebFile(cast(immutable(ubyte)[]) Json(["address": Json(server)]).toString, MIME[".json"])) : files.file(name);
+    if (file.isNull) return Page(404);
+    const tag = `"` ~ sha256Of(file.get.content)[0 .. 12].toHexString!(LetterCase.lower).idup ~ `"`;
+    return tag == known ? Page(304, WebFile.init, tag) : Page(200, file.get, tag);
+}
+
 struct WebFile
 {
     immutable(ubyte)[] content;
@@ -145,5 +190,19 @@ unittest
     assert(files.file("index.html").get == WebFile(cast(immutable(ubyte)[]) "<p>hi", "text/html; charset=utf-8"));
     assert(files.file("assets/app.js").get.type == "text/javascript; charset=utf-8");
     assert(files.file("assets/flat.css").get.content == "b{}"); // found beside the pages
+    // As a web server of its own: its files, the app for every other address, and nothing else.
+    const app = files.page("https://api.example", "GET", "/", null);
+    assert(app.status == 200 && cast(string) app.file.content == "<p>hi" && files.page("https://api.example", "GET", "/c/main/", null) == app && files.page("https://api.example", "HEAD", "/index.html?x=1", null) == app);
+    assert(files.page("https://api.example", "GET", "/", app.tag) == Page(304, WebFile.init, app.tag) && files.page("https://api.example", "GET", "/assets/app.js", app.tag).status == 200);
+    write(buildPath(dir, "login.html"), "<p>in");
+    foreach (no; ["/login.html", "/missing.js", "/notes.txt", "/../index.html", "/.env", "//x", "*", "", "http://x/index.html", "/api", "/api/auth/me", "/%61pi/auth/me"]) assert(files.page("https://api.example", "GET", no, null) == Page(404), no);
+    mkdirRecurse(buildPath(dir, "app"));
+    write(buildPath(dir, "app", "index.html"), "<p>new");
+    assert(cast(string) files.page("https://api.example", "GET", "/app/?x=1", null).file.content == "<p>new" && files.page("https://api.example", "GET", "/index.html", null) == app);
+    foreach (other; ["/", "/c/main/", "/app/c/main"]) assert(files.page("https://api.example", "GET", other, null) == Page(302, WebFile.init, null, "/app/"), other);
+    assert(files.page("https://api.example", "GET", "/app?x=1", null) == Page(308, WebFile.init, null, "/app/"));
+    assert(cast(string) files.page("https://api.example", "GET", "/app/server.json", null).file.content == `{"address":"https://api.example"}`);
+    foreach (method; ["POST", "PUT", "DELETE", "OPTIONS"]) assert(files.page("https://api.example", method, "/", null) == Page(405));
+
     assert(files.file("notes.txt").isNull && files.file("missing.html").isNull && files.file("../index.html").isNull && files.file("assets/../index.html").isNull);
 }

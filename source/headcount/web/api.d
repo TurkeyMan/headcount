@@ -148,16 +148,50 @@ private Json folderList(WorkdirList list)
 /// The folders the host grants every worker.
 string[] hostSharedFolders()
 {
-    import std.process : environment;
+    import headcount.config : configured;
+
+    return hostSharedFolders(configured("HARNESS_WORKER_WORKDIRS"));
+}
+
+/// ditto, as a setting gives them
+string[] hostSharedFolders(string raw)
+{
     import vibe.data.json : deserializeJson, parseJsonString;
     import headcount.company.roles : grantedFolders;
 
-    const raw = environment.get("HARNESS_WORKER_WORKDIRS", null);
     if (raw is null) return null;
     string[] paths;
     try paths = deserializeJson!(string[])(parseJsonString(raw));
-    catch (Exception) throw new Exception("HARNESS_WORKER_WORKDIRS must be a JSON array of absolute directory paths.");
+    catch (Exception) throw new Exception("worker_workdirs must be a JSON list of absolute folder paths.");
     return grantedFolders(paths);
+}
+
+/// Whether agents' processes are confined to their folders: on Linux, unless the operator turned it off.
+bool agentsConfined()
+{
+    import std.process : environment;
+
+    const asked = environment.get("HEADCOUNT_AGENT_ISOLATION", "");
+    if (asked.length && asked != "on" && asked != "off") throw new Exception("agent_isolation must be on or off.");
+    version (linux) return asked != "off";
+    else return false;
+}
+
+/// What confined agents may read besides the system.
+string[] agentReadable()
+{
+    import std.path : isAbsolute;
+    import std.process : environment;
+    import vibe.data.json : deserializeJson, parseJsonString;
+
+    const raw = environment.get("HEADCOUNT_AGENT_READABLE", "");
+    if (!raw.length) return null;
+    string[] paths;
+    try paths = deserializeJson!(string[])(parseJsonString(raw));
+    catch (Exception) throw new Exception("agent_readable must be a JSON list of absolute paths.");
+    foreach (path; paths)
+        if (!path.isAbsolute) throw new Exception("agent_readable must be a JSON list of absolute paths.");
+    return paths;
 }
 
 private FolderView folderView(RoleFolder[] granted, Nullable!CodexSandbox role)
@@ -631,6 +665,8 @@ Route[] companyRoutes()
             state["waiting_on_host"] = company.db.get(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id
                 WHERE n.delivered_at IS NULL AND e.type<>? AND n.staff_id IN (SELECT id FROM staff WHERE kind='agent' AND status='active'))
                 + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)["n"];
+            // A queued agent waits for a place when none is free, and otherwise is about to start.
+            state["places"] = company.presence.places is null ? Json(null) : toWire(company.presence.places());
             state["me"] = me.handle;
             state["server_admin"] = call.principal.is_server_admin;
             state["unread"] = company.events.inbox(call.staff).length;

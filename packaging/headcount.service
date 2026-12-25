@@ -1,0 +1,22 @@
+# Runs Headcount as a systemd service. docs/install-linux.md says how to install it.
+[Unit]
+Description=Headcount
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The person whose Claude, Codex and Gemini sign-ins the agents use. Agents run commands: give them a user of their own, not root.
+User=headcount
+# Where Claude Code and others put themselves when that user installs them comes first.
+Environment=PATH=/home/headcount/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/headcount/headcount service
+Restart=on-failure
+RestartSec=5
+# Only the service is told to stop. It has the server end its turns, which may take a minute, and what is left then is killed.
+KillMode=mixed
+TimeoutStopSec=120
+# A server with many agents holds many files open.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -5,6 +5,7 @@ import std.datetime.systime : SysTime;
 import std.regex : ctRegex, matchFirst;
 import std.typecons : Nullable;
 
+import headcount.agent.sandbox : Sandbox;
 import headcount.rawjson : Raw;
 import headcount.agent : Access, Account, AccountKind, AgentBackend, External, LiveTurn, RecordLine, Sending, TurnSink, TurnSpec, Turnlet, Enforcement, NetworkAccess, Turn, UsageReading, UsageWindow, Warmth, WarmthState, WEEK_MS, WeeklyLimits;
 
@@ -44,11 +45,16 @@ final class Claude : AgentBackend
     {
         import headcount.agent.claudeturn : ClaudeRun;
 
+        if (spec.sight.confined)
+        {
+            const cwd = spec.cwd.length ? spec.cwd : spec.home, root = spec.profile.length ? spec.profile : defaultProfileDir;
+            spec.sight.needs = (ref box) { seesProfile(box, root, cwd); };
+        }
         return new ClaudeRun(spec, sink);
     }
 
     // Where Claude Code keeps the transcripts of sessions run in one directory.
-    private static string projectDir(string home, string profile)
+    package static string projectDir(string home, string profile)
     {
         import std.ascii : isAlphaNum;
         import std.path : buildPath;
@@ -506,6 +512,42 @@ final class Claude : AgentBackend
 }
 
 // A transcript is taken in as it grows: whole lines only, each once, and from the start when it is written anew.
+/**
+ * What a confined client sees of the profile it signs in from. The client replaces its sign-in file when it
+ * renews the sign-in, and keeps a lock beside it, so it is given the folder itself. But in that folder are
+ * other sessions' transcripts as well: every folder there is covered by one of the session's own, except its
+ * own project's, which the host reads, and every other file is emptied.
+ */
+private void seesProfile(ref Sandbox box, string root, string cwd)
+{
+    import std.algorithm : canFind, startsWith;
+    import std.file : dirEntries, exists, isDir, mkdirRecurse, SpanMode, write;
+    import std.path : baseName, buildPath;
+
+    const project = Claude.projectDir(cwd, root);
+    mkdirRecurse(project);
+    box.opens(root);
+    // Those a client is known to make are covered before it does.
+    foreach (name; ["projects", "file-history", "todos", "tasks", "plans", "shell-snapshots", "session-env", "sessions", "debug", "paste-cache", "backups", "cache", "telemetry", "statsig",
+        "agents", "commands", "hooks", "output-styles", "plugins", "rules", "skills", "workflows"])
+    {
+        mkdirRecurse(buildPath(root, name));
+        box.owns(buildPath(root, name), buildPath("claude", name));
+    }
+    // So are the settings: one agent's would have the others' clients run its commands.
+    foreach (name; ["settings.json", "CLAUDE.md"])
+        if (!buildPath(root, name).exists) write(buildPath(root, name), name == "CLAUDE.md" ? "" : "{}\n");
+    foreach (entry; dirEntries(root, SpanMode.shallow, false))
+    {
+        const name = entry.name.baseName;
+        if (name.canFind("credentials") || name.canFind(".lock") || name.startsWith(".claude.json")) continue;
+        if (entry.isSymlink) continue; // it leads to what is not shown
+        if (entry.isDir) box.owns(entry.name, buildPath("claude", name));
+        else box.empties(entry.name);
+    }
+    box.opens(project);
+}
+
 unittest
 {
     import std.file : append, mkdirRecurse, rmdirRecurse, tempDir, write;

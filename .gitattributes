@@ -1,3 +1,5 @@
-third_party/sqlite/build.cmd text eol=crlf
-third_party/zstd/build.cmd text eol=crlf
+*.sh text eol=lf
+third_party/*/build.cmd text eol=crlf
+third_party/*/pin.txt text eol=lf
+packaging/*.txt text eol=lf
 source/headcount/testdata/* -text
