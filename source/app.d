@@ -264,7 +264,9 @@ private int run(string[] args)
         import std.stdio : stdout;
         import headcount.host : HostLoop, HostOptions;
 
-        import headcount.config : ConfigError, loadConfig, truthy, wholeNumber;
+        import std.algorithm : canFind, find;
+        import headcount.config : ConfigError, defaultConfigPath, loadConfig, truthy, wholeNumber;
+        import headcount.settings : LiveSettings;
 
         // A task's stack is taken from the system whole, and there is one for every request and event stream under way and
         // for every thread that wakes this one: the library's 16 MB each came to gigabytes. Nothing here goes deep, and what
@@ -277,13 +279,20 @@ private int run(string[] args)
         try settings = loadConfig(flag(args, "config"), settingsFile);
         catch (ConfigError e) throw new HeadcountError(e.msg);
         string either(string given, string key) => given.length ? given : settings.get(key, null);
+        // Those the command line gives stay as they are whatever becomes of the file.
+        string[string] given;
+        foreach (name, key; ["port": "port", "auth-db": "auth_db", "max": "max_agents", "paused": "paused", "web-dir": "web_dir"])
+        {
+            const rest = args.find("--" ~ name);
+            if (rest.length) given[key] = key == "paused" ? "true" : rest.length > 1 ? rest[1] : "";
+        }
         const port = either(flag(args, "port"), "port"), authDb = flag(args, "auth-db"), max = either(flag(args, "max"), "max_agents");
-        const maxGiven = settings.get("max_agents", null) != max;
         const noHost = toggle(args, "no-host"), attached = toggle(args, "attached");
         bool paused = toggle(args, "paused");
         ushort listenOn, pagesOn;
         size_t most = HostOptions.init.maxConcurrent;
         long slowSql;
+        bool logged;
         // All are looked at before anything is started or changed, wherever they were set.
         try
         {
@@ -291,6 +300,7 @@ private int run(string[] args)
             listenOn = cast(ushort) wholeNumber(port.length ? port : environment.get("PORT", "4780"), "port", 0, ushort.max);
             if (auto pages = settings.get("web_port", null)) pagesOn = cast(ushort) wholeNumber(pages, "web_port", 1, ushort.max);
             if (max.length) most = cast(size_t) wholeNumber(max, "max_agents", 1, 1000);
+            logged = truthy(environment.get("HEADCOUNT_LOG_REQUESTS", ""), "log_requests");
             if (auto slow = environment.get("HEADCOUNT_SLOW_SQL_MS", null)) slowSql = wholeNumber(slow, "slow_sql_ms", 1, int.max);
         }
         catch (ConfigError e) throw new HeadcountError((settingsFile.length ? settingsFile ~ ": " : "") ~ e.msg);
@@ -303,8 +313,10 @@ private int run(string[] args)
         scope (exit) if (again && !attached)
         {
             import std.file : thisExePath;
+            import headcount.config : forgetConfig;
             import headcount.process : Console, Piped, Proc, Start;
 
+            forgetConfig();
             Proc.start([thisExePath(), "serve"] ~ asGiven, Piped.none, Start(console: Console.detached));
         }
         string serveHome;
@@ -324,19 +336,23 @@ private int run(string[] args)
         web.routes = companyRoutes();
         web.remember = rememberLifetime(environment.get("HARNESS_REMEMBER_DAYS", "30"));
         // Diagnostics: HEADCOUNT_LOG_REQUESTS=1 reports each request's cost, HEADCOUNT_SLOW_SQL_MS=n each statement of n ms or more.
-        web.logRequests = environment.get("HEADCOUNT_LOG_REQUESTS", "") == "1";
+        web.logRequests = logged;
         if (slowSql) DB.slowMs = slowSql;
         if (auto origin = environment.get("HARNESS_PUBLIC_ORIGIN", null)) web.publicOrigin = exactOrigin(origin, "HARNESS_PUBLIC_ORIGIN");
-        if (auto origins = environment.get("HARNESS_ALLOWED_ORIGINS", null))
+        string[] originsOf(string value)
         {
             import std.algorithm : map;
             import std.array : array, split;
             import std.string : strip;
 
-            web.allowedOrigins = origins.split(",").map!(o => exactOrigin(o.strip, "HARNESS_ALLOWED_ORIGINS")).array;
+            string[] all;
+            if (value.length) all = value.split(",").map!(o => exactOrigin(o.strip, "allowed_origins")).array;
+            if (pagesOn)
+                foreach (name; ["127.0.0.1", "localhost"]) all ~= "http://" ~ name ~ ":" ~ pagesOn.to!string;
+            return all;
         }
-        if (pagesOn)
-            foreach (name; ["127.0.0.1", "localhost"]) web.allowedOrigins ~= "http://" ~ name ~ ":" ~ pagesOn.to!string;
+
+        web.allowedOrigins = originsOf(environment.get("HARNESS_ALLOWED_ORIGINS", null));
         // The port is taken before anything is changed or any agent is run: a server that cannot answer must not act on the
         // companies either. One started to take over from another that is stopping finds the port still held for a moment.
         typeof(listen(web)) listener;
@@ -433,10 +449,58 @@ private int run(string[] args)
                 web.updates = new Updates(root, VERSION, new Network);
             }
         }
+        // Its settings can be changed while it runs, by its administrators or in the file.
+        auto live = new LiveSettings(settingsFile.length ? settingsFile : defaultConfigPath(), settings, given);
+        live.log = (string line) {
+            writeln(line);
+            stdout.flush();
+        };
+        live.on("log_requests", (value) {
+            const wanted = value.length && truthy(value, "log_requests");
+            return { web.logRequests = wanted; };
+        });
+        live.on("slow_sql_ms", (value) {
+            const ms = value.length ? wholeNumber(value, "slow_sql_ms", 1, int.max) : -1;
+            return { DB.slowMs = ms; };
+        });
+        live.on("remember_days", (value) {
+            const lasts = rememberLifetime(value.length ? value : "30");
+            return { web.remember = lasts; };
+        });
+        live.on("allowed_origins", (value) {
+            auto origins = originsOf(value);
+            return { web.allowedOrigins = origins; };
+        });
+        live.on("account", (value) { return { foreach (c; companies) c.company.accounts.hostAccount = value; }; });
+        foreach (key; ["model", "codex_model"])
+            live.on(key, (value) { return { foreach (c; companies) c.company.runtimes.takeHostModels(); }; });
+        live.on("worker_workdirs", (value) {
+            auto folders = hostSharedFolders(value);
+            return { company.workdirs.shared_ = folders; };
+        });
+        // What only the next start uses is looked at as it would be then, so that no change made here keeps the server from starting.
+        live.startable = (values) {
+            string of(string key) => values.get(key, null);
+            if (of("web_port").length)
+            {
+                if (!of("web_dir").length) throw new ConfigError("web_port needs a web client: set web_dir to its folder.");
+                if (of("web_port").to!long == of("port").to!long) throw new ConfigError("web_port must be another port than the server's own.");
+            }
+            try if (of("public_origin").length) exactOrigin(of("public_origin"), "public_origin");
+            catch (Exception e) throw new ConfigError(e.msg);
+        };
+        web.settings = live;
+        {
+            import core.time : seconds;
+            import vibe.core.core : setTimer;
+
+            setTimer(3.seconds, () nothrow { live.reread(); }, true);
+        }
         // A host runs a company's agents. Without them the server only answers.
         HostLoop[] hosts;
         Company[string] running; // those with one, by ID
         void delegate(Company) employ; // starts one for a company; null when the server only answers
+        size_t delegate() places = () => most; // how many turns may run at once
         if (!noHost)
         {
             import headcount.host.dispatch : Room;
@@ -463,36 +527,11 @@ private int run(string[] args)
             }
             // All the companies' turns run in one room, so that --max is the most the machine runs.
             auto room = new Room(most);
-            // How many that is can be changed in the settings file while the server runs. One given on the command line stays.
-            if (settingsFile.length && !maxGiven)
-            {
-                import core.time : seconds;
-                import std.datetime.systime : SysTime;
-                import std.file : readText, timeLastModified;
-                import vibe.core.core : setTimer;
-                import headcount.config : parseConfig;
-
-                auto seen = timeLastModified(settingsFile, SysTime.init);
-                setTimer(3.seconds, () nothrow {
-                    try
-                    {
-                        const changed = timeLastModified(settingsFile, SysTime.init);
-                        if (changed == seen) return;
-                        seen = changed;
-                        const asked = parseConfig(readText(settingsFile), settingsFile).get("max_agents", null);
-                        const now = asked.length ? cast(size_t) wholeNumber(asked, "max_agents", 1, 1000) : HostOptions.init.maxConcurrent;
-                        if (now == room.max) return;
-                        room.max = now;
-                        say("[host] up to " ~ now.to!string ~ " agents may now work at once");
-                    }
-                    catch (Exception e)
-                    {
-                        // Being written, or written wrong: what was read before stays.
-                        try say("[host] the settings file could not be read again: " ~ e.msg);
-                        catch (Exception) {}
-                    }
-                }, true);
-            }
+            places = () => room.max;
+            live.on("max_agents", (value) {
+                const most = value.length ? cast(size_t) wholeNumber(value, "max_agents", 1, 1000) : HostOptions.init.maxConcurrent;
+                return { room.max = most; };
+            });
             // Companies that run on the same sign-in share what each learns of its usage and its limits.
             auto signIns = new SignIns((string line) => say(line));
             // Each call has its own `one`, which what it makes goes on using.
@@ -634,7 +673,7 @@ private int run(string[] args)
 
             web.noRoom = noRoom(serveHome, companies);
         }
-        web.settings = [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", most.to!string],
+        web.facts = () => [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", places().to!string],
             ["Settings file", settingsFile.length ? settingsFile : "none"], ["Web client", webDir.length ? webDir : "none"]];
         import headcount.service.supervisor : ANSWERING;
 

@@ -30,6 +30,7 @@ import records = headcount.records;
 import takingIn = headcount.company.imports;
 import headcount.records : Records;
 import headcount.service.update : Updates;
+import headcount.settings : LiveSettings;
 import headcount.web.files : page, staticPath, WebFile, WebFiles;
 import headcount.web.signin;
 
@@ -201,7 +202,8 @@ final class Web
     bool startsPaused; /// a company founded here has all its agents paused until someone resumes them
     Opened delegate(const Founding) founds; /// founds a company and serves it from then on; null when only the one here can be founded
     string noRoom = "This server can hold no other company."; /// why it can take in no more companies; null when it can
-    string[2][] settings; /// what the server runs with, for its administrators: each a name and a value
+    string[][] delegate() facts; /// what the server runs with, for its administrators: each a name and a value
+    LiveSettings settings; /// its settings, which administrators can change; null when it has none of its own
     private Stream[] streams;
     private bool restarting;
 
@@ -1041,9 +1043,31 @@ final class Web
         case "/api/serve/update", "/api/serve/update/check", "/api/serve/update/install", "/api/serve/update/upload", "/api/serve/update/back", "/api/serve/update/automatic":
             return updateRoute(req, method, path["/api/serve/update".length .. $]);
         case "/api/serve/settings":
+            if (method == "POST")
+            {
+                auto wanted = strict(body(req, 65_536), "changes")["changes"];
+                // Without any this only answers: a browser says where a page came from when it posts, and not when it gets.
+                if (wanted.type == Json.Type.undefined) wanted = Json.emptyObject;
+                if (wanted.type != Json.Type.object) throw new SignInError("Give changes: each setting's key with its new value, or null to take it out.");
+                string[string] changes;
+                foreach (string key, value; wanted)
+                {
+                    if (value.type == Json.Type.null_) changes[key] = null;
+                    else if (value.type == Json.Type.string) changes[key] = value.get!string.length ? value.get!string : "";
+                    else if (value.type == Json.Type.int_ || value.type == Json.Type.bool_) changes[key] = value.toString;
+                    else throw new SignInError("\"" ~ key ~ "\" must be given as a text, a whole number, true, false or null.");
+                }
+                import headcount.config : ConfigError;
+
+                if (changes.length && settings is null) break;
+                if (changes.length) try settings.change(changes, admin.username);
+                catch (ConfigError e) throw new SignInError(e.msg);
+            }
             Json[] rows;
-            foreach (s; settings) rows ~= Json(["key": Json(s[0]), "observed": Json(s[1])]);
-            return json(200, Json(["rows": Json(rows)]));
+            if (facts !is null) foreach (s; facts()) rows ~= Json(["key": Json(s[0]), "observed": Json(s[1])]);
+            auto shown = settings is null ? Json.emptyObject : settings.view();
+            shown["rows"] = Json(rows);
+            return json(200, shown);
         case "/api/serve/pause":
             if (method != "POST") break;
             company.sessions.holdAll(answerable(admin), field!bool(strict(body(req, 16_384), "paused"), "paused"));
@@ -1474,9 +1498,34 @@ unittest
     auto host = new Runs;
     company.host.running = host;
     scope (exit) company.host.running = null;
-    web.settings = [["Serve home", "D:\\serve"]];
+    web.facts = () => [["Serve home", "D:\\serve"]];
     assert(web.serve(testRequest("POST", "/api/serve/status", bobCookie, "{}")).status == 403);
     assert(control("status")["paused"].type == Json.Type.null_ && control("status")["restart_requested"] == false && control("settings")["rows"][0]["observed"] == "D:\\serve");
+    // Its settings are the administrators' to change, while it runs.
+    {
+        import std.file : exists, readText, remove, tempDir, write;
+        import std.path : buildPath;
+
+        const file = buildPath(tempDir, "headcount-web-settings.conf");
+        if (file.exists) remove(file);
+        scope (exit) if (file.exists) remove(file);
+        web.settings = new LiveSettings(file, null, null);
+        scope (exit) web.settings = null;
+        string model;
+        web.settings.on("model", (value) { return { model = value; }; });
+        const changed = control("settings", `{"changes":{"model":"haiku","max_agents":20,"port":4791}}`);
+        assert(model == "haiku" && readText(file).canFind("max_agents = 20\n") && changed["restart_needed"] == true && changed["rows"].length == 1 && changed["settings"].length > 20);
+        assert(control("settings", `{"changes":{"model":null,"port":null}}`)["restart_needed"] == false && model is null && readText(file) == "max_agents = 20\n");
+        // It is told without a change too, also what is wrong with the file.
+        write(file, "what\n");
+        foreach (asked; [`{}`, `{"changes":{}}`]) assert(control("settings", asked)["fault"].type == Json.Type.string);
+        write(file, "max_agents = 20\n");
+        assert(control("settings", `{}`)["fault"].type == Json.Type.undefined);
+        auto refused = web.serve(testRequest("POST", "/api/serve/settings", cookie, `{"changes":{"max_agents":"none"}}`));
+        assert(refused.status == 400 && reply(refused)["error"].get!string.startsWith(`"max_agents" must be a whole number`));
+        assert(web.serve(testRequest("POST", "/api/serve/settings", bobCookie, `{"changes":{"max_agents":1}}`)).status == 403 && readText(file) == "max_agents = 20\n");
+        assert(web.serve(testRequest("POST", "/api/serve/settings", cookie, `{"changes":[1]}`)).status == 400);
+    }
     assert(control("pause", `{"paused":true}`)["paused"]["paused_by"] == "manu" && !company.sessions.hold.isNull);
     assert(control("pause", `{"paused":false}`)["paused"].type == Json.Type.null_ && company.sessions.hold.isNull);
     assert(control("restart", `{"dry_run":true}`)["requested"] == false && !host.asked);

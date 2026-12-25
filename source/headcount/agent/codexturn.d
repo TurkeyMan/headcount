@@ -127,15 +127,14 @@ CodexClient codexClient(string custom, string path)
 CodexClient codexClient()
 {
     import std.process : environment;
+    import headcount.config : configured;
 
-    return codexClient(environment.get("HARNESS_CODEX_BIN", ""), environment.get("PATH", ""));
+    return codexClient(configured("HARNESS_CODEX_BIN", ""), environment.get("PATH", ""));
 }
 
 /// The client's arguments for a turn: its configuration, which is the same for every turn of the session.
 string[] codexArgs(const TurnSpec spec)
 {
-    import std.process : environment;
-
     // A JSON string or list of strings is the same value in the client's own notation.
     static string value(const string[] list) => Json(list.map!(s => Json(s)).array).toString;
     string[] config;
@@ -155,7 +154,12 @@ string[] codexArgs(const TurnSpec spec)
     if (spec.confined)
     {
         // On Windows, the sandbox that needs no administrator to set it up.
-        version (Windows) config ~= "windows.sandbox=" ~ Json(environment.get("HARNESS_CODEX_WINDOWS_SANDBOX", "unelevated")).toString;
+        version (Windows)
+        {
+            import headcount.config : configured;
+
+            config ~= "windows.sandbox=" ~ Json(configured("HARNESS_CODEX_WINDOWS_SANDBOX", "unelevated")).toString;
+        }
         config ~= "sandbox_workspace_write.network_access=" ~ (spec.network ? "true" : "false");
     }
     return ["app-server"] ~ config.map!(c => ["-c", c]).join;
