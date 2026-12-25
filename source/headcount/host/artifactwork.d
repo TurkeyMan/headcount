@@ -20,7 +20,7 @@ import headcount.background : background;
 import headcount.company : Company;
 import headcount.company.forgeartifacts : ArtifactOp, MAX_PAGE, Queued, READ_WITHIN, READS_AT_ONCE;
 import headcount.company.types : fail, HeadcountError;
-import headcount.forge.repository : ArtifactQuery, Download, DownloadKind, ReleaseQuery, Repository, RunQuery, TookTooLong, Unavailable;
+import headcount.forge.repository : ArtifactQuery, Download, DownloadKind, JobQuery, LogQuery, ReleaseQuery, Repository, RunQuery, TookTooLong, Unavailable;
 import headcount.host.downloads : downloadFolder, downloadName, FileId, identity, place, placed, stagingFolder;
 import headcount.host.mailbox : Mailbox;
 
@@ -133,7 +133,10 @@ final class ArtifactWork
         final switch (q.op)
         {
         case ArtifactOp.runs:
-            result = repository.runs(RunQuery(number(a["pr"]), text(a["branch"]), text(a["sha"]), text(a["workflow"]), text(a["status"]), number(a["page"]), number(a["per_page"])), until);
+            const run = number(a["run"]), attempt = number(a["attempt"]), job = number(a["job"]);
+            result = job ? repository.jobLog(LogQuery(run, attempt, job, number(a["step"]), number(a["from_line"]), number(a["lines"])), until)
+                : run ? repository.jobs(JobQuery(run, attempt, number(a["page"]), number(a["per_page"])), until)
+                : repository.runs(RunQuery(number(a["pr"]), text(a["branch"]), text(a["sha"]), text(a["workflow"]), text(a["status"]), number(a["page"]), number(a["per_page"])), until);
             break;
         case ArtifactOp.artifacts:
             result = repository.artifacts(ArtifactQuery(number(a["run"]), text(a["name"]), number(a["page"]), number(a["per_page"])), until);
@@ -275,7 +278,12 @@ unittest
 
     // A forge with one run, one kept file behind signed storage, and one release file it sends itself.
     string location = STORE;
-    string stored = "zip bytes", pull6;
+    string stored = "zip bytes", pull6, jobStatus = "completed", inName;
+    Answer logs = Answer(302, ["location": STORE], "");
+    string jobJson() => `{"id":31,"run_id":77,"run_attempt":2,"name":"Tests\nwindows` ~ inName ~ `","status":"` ~ jobStatus ~ `","conclusion":"failure","started_at":"2026-12-22T00:00:00Z",`
+        ~ `"completed_at":"2026-12-22T00:01:00Z","html_url":"https://github.com/acme/app/actions/runs/77/job/31","steps":[{"number":1,"name":"Set up","status":"completed",`
+        ~ `"conclusion":"success","started_at":"2026-12-22T00:00:00Z","completed_at":"2026-12-22T00:00:02Z"},{"number":2,"name":"Run the tests` ~ inName ~ `","status":"completed",`
+        ~ `"conclusion":"failure","started_at":"2026-12-22T00:00:03Z","completed_at":"2026-12-22T00:00:09Z"}]}`;
     auto wire = new TestWire;
     company.forgeAccounts.wire = wire;
     wire.answer = (Ask a) {
@@ -287,6 +295,12 @@ unittest
             return Answer(200, null, `{"id":501,"full_name":"acme/app"}`);
         case "GET /repos/acme/app/pulls/4":
             return Answer(200, null, `{"number":4,"state":"open","merged":false,"merged_at":null,"head":{"sha":"` ~ HEAD ~ `","ref":"ada/app"},"base":{"repo":{"id":501}}}`);
+        case "GET /repos/acme/app/actions/runs/77/attempts/2/jobs?per_page=20&page=1":
+            return Answer(200, null, `{"total_count":1,"jobs":[` ~ jobJson() ~ `]}`);
+        case "GET /repos/acme/app/actions/jobs/31":
+            return Answer(200, null, jobJson());
+        case "GET /repos/acme/app/actions/jobs/31/logs":
+            return logs;
         case "GET /repos/acme/app/actions/runs?per_page=20&page=50&head_sha=" ~ HEAD:
             return Answer(200, ["link": `<https://api.github.com/x?page=51>; rel="next"`], `{"total_count":2000,"workflow_runs":[{"id":77,"name":"CI\nbuild","path":".github/workflows/ci.yml",`
                 ~ `"workflow_id":3,"event":"pull_request","status":"completed","conclusion":"success","head_sha":"` ~ HEAD ~ `","head_branch":"ada/app","run_number":9,"run_attempt":1,`
@@ -392,6 +406,63 @@ unittest
         == "Give a GitHub pull request URL, e.g. https://github.com/owner/repo/pull/12.");
     assert(collectExceptionMsg(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(url: Nullable!string("https://github.com/acme/none/pull/6"))))
         .startsWith("acme/none is not a GitHub repository linked to a project you can read."));
+
+    // The jobs of a run, with the step that failed; and of that step's log what it said up to its error, from GitHub's storage, with no token there and its secrets masked.
+    Nullable!long some(long n) => Nullable!long(n);
+    auto jobs = outcome(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(run: some(77), attempt: some(2))));
+    assert(jobs["status"] == "ready" && jobs["run_id"] == 77 && jobs["jobs"][0]["job_id"] == 31 && jobs["jobs"][0]["name"] == "Tests windows" && jobs["jobs"][0]["conclusion"] == "failure"
+        && jobs["jobs"][0]["steps"][1]["name"] == "Run the tests" && jobs["jobs"][0]["steps"][1]["conclusion"] == "failure" && jobs["next_page"].type == Json.Type.null_, jobs.toString);
+    stored = "2026-12-22T00:00:01.0000000Z Ready\n2026-12-22T00:00:04.0000000Z PASSWORD=hunter2\n2026-12-22T00:00:05.0000000Z app.d(7): Assertion failure\n"
+        ~ "2026-12-22T00:00:09.0000000Z ##[error]Process completed with exit code 1.\n2026-12-22T00:00:20.0000000Z Tidied up\n";
+    Json logged(ArtifactRead what)
+    {
+        what.run = some(77);
+        what.job = some(31);
+        return outcome(reads.read(ada, here, ArtifactOp.runs, what));
+    }
+    auto log = logged(ArtifactRead());
+    assert(log["status"] == "ready" && log["log"] == "PASSWORD=[masked]\napp.d(7): Assertion failure\n##[error]Process completed with exit code 1." && log["first_line"] == 2
+        && log["last_line"] == 4 && log["total_lines"] == 5 && log["log_complete"] == true && log["step"]["step"] == 2 && log["job"]["run_attempt"] == 2, log.toString);
+    assert(log["external_content"].get!string.canFind("untrusted") && log["note"].get!string.startsWith("It ends at the last error reported in the step.") && !log.toString.canFind("sig=")
+        && !company.db.get("SELECT result FROM forge_artifact_ops ORDER BY id DESC LIMIT 1")["result"].get!string.canFind("hunter2"));
+    foreach (a; wire.asked)
+        if (a.url == STORE) assert("Authorization" !in a.headers);
+    // A workflow can put a secret in a name too. It is masked before the name is cut, in what is kept as in what is told.
+    import std.array : replicate;
+
+    enum LEAK = "ghp_0123456789abcdefABCD";
+    inName = " with " ~ LEAK;
+    Json[] leaky = [outcome(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(run: some(77), attempt: some(2)))), logged(ArtifactRead())];
+    assert(leaky[0]["jobs"][0]["name"] == "Tests windows with [masked]" && leaky[0]["jobs"][0]["steps"][1]["name"] == "Run the tests with [masked]", leaky[0].toString);
+    assert(leaky[1]["job"]["name"] == "Tests windows with [masked]" && leaky[1]["step"]["name"] == "Run the tests with [masked]", leaky[1].toString);
+    // One that stands where a name is cut, so that only its beginning would be left.
+    inName = " " ~ "x".replicate(170) ~ " " ~ LEAK;
+    leaky ~= logged(ArtifactRead());
+    foreach (l; leaky) assert(!l.toString.canFind("ghp_"), l.toString);
+    assert(!company.db.get("SELECT count(*) n FROM forge_artifact_ops WHERE result LIKE '%ghp!_%' ESCAPE '!'")["n"].get!long);
+    inName = null;
+    assert(logged(ArtifactRead(step: some(1)))["log"] == "Ready");
+    assert(logged(ArtifactRead(from_line: some(5)))["log"] == "Tidied up");
+    // A job is of the run named, and of its attempt; one still running, a step it has not got and a log that is gone are said to be so.
+    assert(logged(ArtifactRead(attempt: some(1)))["error"] == "Job 31 is of another attempt of the run. List the jobs of attempt 1 with forge_ci_runs(run=77, attempt=1).");
+    assert(outcome(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(run: some(78), job: some(31))))["error"] == "Job 31 is not of run 78. List the run's jobs with forge_ci_runs(run=78).");
+    assert(logged(ArtifactRead(step: some(9)))["error"] == "The job has no step 9. forge_ci_runs(run=77) lists its steps.");
+    jobStatus = "in_progress";
+    assert(logged(ArtifactRead())["error"] == "The job has not finished (in_progress). GitHub gives its log once it has.");
+    jobStatus = "completed";
+    logs = Answer(410, null, "");
+    assert(logged(ArtifactRead())["error"] == "GitHub no longer keeps this job's log: it has expired or was deleted.");
+    logs = Answer(403, null, "");
+    assert(logged(ArtifactRead())["error"] == "GitHub denied access (403). Check that the company's forge account has Actions: Read on this repository.");
+    logs = Answer(302, ["location": "https://evil.test/log"], "");
+    assert(logged(ArtifactRead())["error"] == "GitHub redirected the download to an unapproved storage host, so Serve did not follow it.");
+    assert(collectExceptionMsg(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(run: some(77), lines: some(9)))) == "Give job too: step, from_line and lines choose a part of one job's log.");
+    assert(collectExceptionMsg(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(job: some(31)))) == "Give run too: the workflow run ID the job or attempt is of.");
+    assert(collectExceptionMsg(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(run: some(77), pr: some(4))))
+        == "Give run to list its jobs, or pr, url, branch, sha, workflow or status to list runs, not both.");
+    assert(collectExceptionMsg(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(run: some(77), job: some(31), lines: some(1001)))) == "lines is 1 to 1000.");
+    assert(collectExceptionMsg(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(run: some(77), job: some(31), step: some(1), from_line: some(1)))) == "Give step or from_line, not both.");
+    stored = "zip bytes";
 
     // A kept file is fetched from the storage GitHub sends the request on to, with no token there, and put in the session's folder under a new name.
     auto fetched = outcome(reads.download(ada, here, Nullable!string.init, Nullable!long(9), Nullable!long.init));

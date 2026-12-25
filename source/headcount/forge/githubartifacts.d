@@ -10,7 +10,7 @@ module headcount.forge.githubartifacts;
 
 import core.time : Duration, MonoTime, seconds;
 import std.algorithm : canFind, map, startsWith;
-import std.array : array;
+import std.array : array, join;
 import std.conv : to;
 import std.regex : ctRegex, matchFirst;
 
@@ -19,7 +19,7 @@ import vibe.data.json : Json, parseJsonString;
 import headcount.forge : PullHead, PullState;
 import headcount.forge.githubapi : GitHubApi, GITHUB_API;
 import headcount.forge.http : Answer;
-import headcount.forge.repository : ArtifactQuery, Download, DownloadKind, ReleaseQuery, RunQuery, TookTooLong, Unavailable;
+import headcount.forge.repository : ArtifactQuery, Download, DownloadKind, JobQuery, LogQuery, ReleaseQuery, RunQuery, TookTooLong, Unavailable;
 
 /// How many of a release's files are listed with it; one with more says how the rest are read.
 enum RELEASE_ASSETS = 100;
@@ -247,6 +247,121 @@ Json artifacts(GitHubApi api, string path, string repository, ArtifactQuery q, M
     return Json(["total_count": count(at(read.body, "total_count")), "page": Json(q.page), "next_page": read.more ? Json(q.page + 1) : Json(null), "artifacts": Json(found)]);
 }
 
+// A name a workflow gives, which can carry what a variable held: masked whole, before it is cut to length.
+private Json named(const Json j)
+{
+    import headcount.forge.joblog : maskSecrets;
+
+    const whole = text(j, size_t.max);
+    return whole.type == Json.Type.string ? text(Json(maskSecrets(whole.get!string))) : whole;
+}
+
+// One job as it is listed. It must be of the run asked about, and of the attempt when one was named.
+private Json jobOf(const Json raw, long run, long attempt)
+{
+    if (at(raw, "run_id") != Json(run) || (attempt && at(raw, "run_attempt") != Json(attempt))) unreadable();
+    Json[] steps;
+    if (at(raw, "steps").type == Json.Type.array)
+        foreach (s; at(raw, "steps"))
+            steps ~= Json(["step": count(at(s, "number")), "name": named(at(s, "name")), "status": text(at(s, "status"), 40), "conclusion": text(at(s, "conclusion"), 40)]);
+    return Json(["job_id": Json(required(at(raw, "id"))), "name": named(at(raw, "name")), "run_attempt": count(at(raw, "run_attempt")), "status": text(at(raw, "status"), 40),
+        "conclusion": text(at(raw, "conclusion"), 40), "started_at": time(at(raw, "started_at")), "completed_at": time(at(raw, "completed_at")), "url": web(at(raw, "html_url")),
+        "steps": Json(steps)]);
+}
+
+/// One page of the jobs of a workflow run, with their steps.
+Json jobs(GitHubApi api, string path, JobQuery q, MonoTime until)
+{
+    const read = get(api, path ~ "/actions/runs/" ~ q.run.to!string ~ (q.attempt ? "/attempts/" ~ q.attempt.to!string : "") ~ "/jobs?" ~ paging(q.perPage, q.page), until, ACTIONS);
+    const listed = at(read.body, "jobs");
+    if (listed.type != Json.Type.array || listed.length > q.perPage) unreadable();
+    Json[] found;
+    foreach (raw; listed) found ~= jobOf(raw, q.run, q.attempt);
+    return Json(["run_id": Json(q.run), "total_count": count(at(read.body, "total_count")), "page": Json(q.page), "next_page": read.more ? Json(q.page + 1) : Json(null),
+        "jobs": Json(found)]);
+}
+
+/// The most of a log that is read.
+enum LOG_LIMIT = 64 * 1024 * 1024;
+
+/**
+ * The part of one job's log that was asked for: from a line on, or of a step up to the last error reported in
+ * it, that step being the first to fail unless one is named. A log tells no steps apart, so a step's lines are
+ * those of its time. Where that finds none, the last error of the whole log is shown and that is said.
+ */
+Json jobLog(GitHubApi api, string path, LogQuery q, MonoTime until)
+{
+    import std.algorithm : min;
+
+    import headcount.forge.joblog : LogPart, LogReader;
+
+    static class Enough : Exception
+    {
+        this()
+        {
+            super("enough");
+        }
+    }
+
+    const raw = get(api, path ~ "/actions/jobs/" ~ q.job.to!string, until, ACTIONS).body;
+    if (at(raw, "id") != Json(q.job)) unreadable();
+    if (at(raw, "run_id") != Json(q.run)) throw new Unavailable("Job " ~ q.job.to!string ~ " is not of run " ~ q.run.to!string ~ ". List the run's jobs with forge_ci_runs(run=" ~ q.run.to!string ~ ").");
+    if (q.attempt && at(raw, "run_attempt") != Json(q.attempt))
+        throw new Unavailable("Job " ~ q.job.to!string ~ " is of another attempt of the run. List the jobs of attempt " ~ q.attempt.to!string ~ " with forge_ci_runs(run=" ~ q.run.to!string ~ ", attempt=" ~ q.attempt.to!string ~ ").");
+    auto job = jobOf(raw, q.run, q.attempt);
+    if (at(raw, "status") != Json("completed"))
+        throw new Unavailable("The job has not finished (" ~ (job["status"].type == Json.Type.string ? job["status"].get!string : "unknown") ~ "). GitHub gives its log once it has.");
+
+    LogPart part = {line: q.line, lines: cast(size_t) q.lines};
+    Json step = null;
+    if (!q.line && at(raw, "steps").type == Json.Type.array)
+    {
+        Json chosen;
+        foreach (s; at(raw, "steps"))
+            if (q.step ? at(s, "number") == Json(q.step) : at(s, "conclusion") == Json("failure") || at(s, "conclusion") == Json("timed_out"))
+            {
+                chosen = cast() s;
+                break;
+            }
+        if (chosen.type == Json.Type.object)
+        {
+            static string moment(const Json j) => time(j).type == Json.Type.string ? j.get!string : null;
+            part.from = moment(at(chosen, "started_at"));
+            part.to = moment(at(chosen, "completed_at"));
+            step = Json(["step": count(at(chosen, "number")), "name": named(at(chosen, "name")), "conclusion": text(at(chosen, "conclusion"), 40)]);
+        }
+    }
+    if (q.step && step.type != Json.Type.object) throw new Unavailable("The job has no step " ~ q.step.to!string ~ ". forge_ci_runs(run=" ~ q.run.to!string ~ ") lists its steps.");
+
+    auto reader = LogReader(part);
+    size_t size;
+    bool whole = true;
+    try follow(api, GITHUB_API ~ path ~ "/actions/jobs/" ~ q.job.to!string ~ "/logs", "application/vnd.github+json", until, (const Answer a) {}, (const(ubyte)[] bytes) {
+        const some = bytes[0 .. min($, LOG_LIMIT - size)];
+        reader.put(some);
+        size += some.length;
+        if (some.length < bytes.length) throw new Enough;
+        left(until);
+    }, (const Answer a) => a.status == 404 || a.status == 410 ? new Unavailable("GitHub no longer keeps this job's log: it has expired or was deleted.") : refused(a, ACTIONS));
+    catch (Enough) whole = false;
+
+    const e = reader.done();
+    // What is left out is said, since a cut log looks like one that ends there.
+    string[] notes;
+    if (!e.first) notes ~= q.line ? "The log has only " ~ e.total.to!string ~ " lines." : "The log is empty.";
+    else if (!q.line)
+    {
+        if (step.type == Json.Type.object && !e.placed) notes ~= "No line of the log is of the step's time, so this is from the whole log.";
+        notes ~= e.error ? "It ends at the last error reported" ~ (e.placed ? " in the step." : ".") : "No error was reported there, so it ends where the " ~ (e.placed ? "step" : "log") ~ " does.";
+    }
+    if (e.earlier) notes ~= "More of it comes before. Use from_line to read there.";
+    if (!whole) notes ~= "Serve read only the first " ~ (LOG_LIMIT / 1024 / 1024).to!string ~ " MB of the log, and the rest may matter.";
+    notes ~= "What looks like a secret is masked, though not every secret can be known for one.";
+    job.remove("steps");
+    return Json(["run_id": Json(q.run), "job": job, "step": step, "first_line": e.first ? Json(e.first) : Json(null), "last_line": e.last ? Json(e.last) : Json(null),
+        "total_lines": Json(e.total), "log_complete": Json(whole), "note": Json(notes.join(" ")), "log": Json(e.text)]);
+}
+
 /// A repository's releases with what they carry, one release by its tag, or one page of what a release carries.
 Json releases(GitHubApi api, string path, ReleaseQuery q, MonoTime until)
 {
@@ -303,24 +418,33 @@ void download(GitHubApi api, string path, string repository, DownloadKind kind, 
     const size = count(at(about, kept ? "size_in_bytes" : "size"));
     if (size.type == Json.Type.int_) file.size = size.get!long;
 
-    string next = GITHUB_API ~ path ~ (kept ? "/actions/artifacts/" ~ id.to!string ~ "/zip" : "/releases/assets/" ~ id.to!string);
+    follow(api, GITHUB_API ~ path ~ (kept ? "/actions/artifacts/" ~ id.to!string ~ "/zip" : "/releases/assets/" ~ id.to!string),
+        kept ? "application/vnd.github+json" : "application/octet-stream", until, (const Answer a) {
+        const announced = a.header("content-length");
+        if (!announced.matchFirst(ctRegex!`^\d{1,15}$`).empty) file.length = announced.to!long;
+        begin(file);
+    }, part, (const Answer a) => refused(a, permission));
+}
+
+// Ask the API for bytes it may keep elsewhere, and take them where it sends the request on to. Only the API is told who asks, and only approved storage is followed to.
+private void follow(GitHubApi api, string next, string accept, MonoTime until, scope void delegate(const Answer) begin, scope void delegate(const(ubyte)[]) part,
+    scope Unavailable delegate(const Answer) refusal)
+{
     for (int hop = 0;; hop++)
     {
         Answer head;
         bool came;
-        api.stream(next, hop == 0, hop == 0 ? (kept ? "application/vnd.github+json" : "application/octet-stream") : "*/*", left(until), (const Answer a) {
+        api.stream(next, hop == 0, hop == 0 ? accept : "*/*", left(until), (const Answer a) {
             head = cast() a;
             if (a.status != 200) return false;
-            const announced = a.header("content-length");
-            if (!announced.matchFirst(ctRegex!`^\d{1,15}$`).empty) file.length = announced.to!long;
-            begin(file);
+            begin(a);
             return came = true;
         }, part);
         if (came) return;
         const location = head.header("location");
         if (![301, 302, 303, 307, 308].canFind(head.status) || !location.length)
         {
-            if (hop == 0) throw refused(head, permission);
+            if (hop == 0) throw refusal(head);
             throw new Unavailable("The storage host refused the download (" ~ head.status.to!string ~ "). The signed link may have expired; request the download again.");
         }
         if (hop >= HOPS) throw new Unavailable("GitHub redirected the download too many times.");
