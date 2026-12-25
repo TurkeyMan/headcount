@@ -83,7 +83,7 @@ version (unittest) private void alsoAt(string path, string other)
 }
 
 /// Called with what is about to be changed, to have a test end there.
-version (unittest) private void delegate(string what) cutShort;
+version (unittest) package void delegate(string what) cutShort;
 
 // Whether something is in a folder itself: neither it nor any folder on the way is a link that may lead elsewhere. The folder is given by its real name.
 private bool isIn(string folder, string path) => path.exists && insidePlace(folder, path) && samePlace(realPath(path), path);
@@ -103,19 +103,22 @@ private void refuseLink(string path)
     if (path.isLink) fail(path ~ " is a link. Copy what it leads to in its place.");
 }
 
-private void discard(string path)
+package void discard(string path)
 {
     import std.file : remove;
 
     if (path.isLink || path.exists) remove(path);
 }
 
+/// Where `exchange` makes what is to take a file's place.
+package string freshOf(string path) => path ~ ".settling";
+
 // Put something new in the place of a file, all at once. What was there stays until then.
-private void exchange(string path, scope void delegate(string fresh) make)
+package void exchange(string path, scope void delegate(string fresh) make)
 {
     import std.file : rename;
 
-    const fresh = path ~ ".settling";
+    const fresh = freshOf(path);
     discard(fresh);
     make(fresh);
     version (unittest) if (cutShort !is null) cutShort(path);
