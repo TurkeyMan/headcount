@@ -90,6 +90,13 @@ private ConversationId conversationIn(string reference, out Nullable!MessageId m
     return ConversationId(m[1].to!long);
 }
 
+// Where only a conversation can be meant, one of its messages stands for it.
+private ConversationId conversationOf(string reference)
+{
+    Nullable!MessageId message;
+    return conversationIn(reference, message);
+}
+
 // What a send to another company says: delivery is tried at once, and the caller is told when it has not gone through yet.
 private string sent(ref Caller c, ConversationId id, string said)
 {
@@ -149,7 +156,7 @@ struct ConvPost
 @tool("conv_post", "Post a message to a conversation you are a member of, or answer once where you were @mentioned without being a member (you do not join). In a chat of two the other person is notified; in a group chat only the people you @mention and the author you are answering are woken (humans see everything). @handle mentions notify that person even if they are not a member. Posting to a concluded conversation reopens it. Peer chats accept participant text only. Mentions and references in remote messages are literal.")
 string convPost(ref Caller c, ConvPost a)
 {
-    const id = ConversationId(a.conversation.id);
+    const id = conversationOf(a.conversation.text);
     const peer = !c.company.peerChats.link(id, c.staff).isNull;
     if (peer && a.images.length) fail("Peer chats support text only.");
     const posted = c.company.conversations.post(id, c.staff, a.message, a.urgent, read(c, a.images), Nullable!StaffId.init, c.session);
@@ -161,9 +168,9 @@ string convPost(ref Caller c, ConvPost a)
 struct ConvRead
 {
     @doc("e.g. C-5, or C-5:812 for one post and its surroundings") RefArg conversation;
-    @doc("How many messages, 0-200: the latest, or the next page from before_id/after_id. Agents must give this unless they name a post.") Nullable!long limit;
+    @doc("How many messages, 0-200: the latest, or the next page from before_id/after_id; with a post named, those up to and including it. Agents must give this unless they name a post.") Nullable!long limit;
     Nullable!long before_id, after_id;
-    @doc("Message ID to centre on (same as C-5:812); must belong to this conversation. Not combinable with limit, before_id or after_id.") Nullable!long around_id;
+    @doc("Message ID to centre on (same as C-5:812); must belong to this conversation. Not combinable with before_id or after_id.") Nullable!long around_id;
     @doc("Centered read: older messages to include, 0-100 (default 0)") Nullable!long before;
     @doc("Centered read: newer messages to include, 0-100 (default 0)") Nullable!long after;
 }
@@ -213,7 +220,7 @@ struct ConvInvite
 @tool("conv_invite", "Bring more staff (agents or humans) into a conversation.")
 string convInvite(ref Caller c, ConvInvite a)
 {
-    const invited = c.company.conversations.invite(ConversationId(a.conversation.id), c.staff, a.members);
+    const invited = c.company.conversations.invite(conversationOf(a.conversation.text), c.staff, a.members);
     return "Invited " ~ (invited.length ? invited.join(", ") : "nobody new");
 }
 
@@ -227,7 +234,7 @@ struct ConvEdit
 @tool("conv_edit", "Retitle a conversation, revise its agenda, or set its tags so it can be found later.")
 string convEdit(ref Caller c, ConvEdit a)
 {
-    c.company.conversations.edit(ConversationId(a.conversation.id), a.title, a.agenda, a.tags);
+    c.company.conversations.edit(conversationOf(a.conversation.text), a.title, a.agenda, a.tags);
     return "Updated";
 }
 
@@ -240,7 +247,7 @@ struct ConvConclude
 @tool("conv_conclude", "Mark a conversation concluded and record its outcome: what was decided and what follows. The summary is what future searches will find, so make it stand on its own.")
 string convConclude(ref Caller c, ConvConclude a)
 {
-    c.company.conversations.conclude(ConversationId(a.conversation.id), c.staff, a.summary);
+    c.company.conversations.conclude(conversationOf(a.conversation.text), c.staff, a.summary);
     return "Concluded";
 }
 
@@ -298,15 +305,18 @@ unittest
     const second = read["messages"][0]["id"].get!long;
     auto one = tools.call(asAda, "conv_read", Json(["conversation": Json("C-1:" ~ second.to!string)])).value;
     assert(one["messages"].length == 1 && one["messages"][0]["body"] == "Yes." && one["window"].type == Json.Type.object);
+    auto upTo = tools.call(asAda, "conv_read", Json(["conversation": Json("C-1:" ~ second.to!string), "limit": Json(2)])).value["messages"];
+    assert(upTo.length == 2 && upTo[0]["body"] == "Shall I start?" && upTo[1]["body"] == "Yes.");
+    assert(collectExceptionMsg(text(asAda, "conv_read", Json(["conversation": Json("C-1:" ~ second.to!string), "limit": Json(2), "after": Json(1)]))).startsWith("around_id reads a window by itself"));
     assert(collectExceptionMsg(text(asAda, "conv_read", Json(["conversation": Json("C-1")])))
         == "Say how much of C-1 to read: name a post (C-1:<message id>, with before/after for context), or give limit (1-200) for the latest messages, or with before_id/after_id to page.");
     assert(collectExceptionMsg(text(asAda, "conv_read", Json(["conversation": Json("C-1:" ~ second.to!string), "around_id": Json(second + 1)])))
         == "C-1:" ~ second.to!string ~ " already names message " ~ second.to!string ~ "; around_id " ~ (second + 1).to!string ~ " conflicts with it. Give one anchor.");
     assert(tools.call(asManu, "conv_read", Json(["conversation": Json("C-1")])).value["messages"].length == 3);
 
-    // An image by its bytes; a path is for agent sessions.
+    // An image by its bytes; a path is for agent sessions. A post stands for its conversation.
     enum PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-    assert(text(asManu, "conv_post", Json(["conversation": Json("C-1"), "message": Json(""), "images": Json([Json(["name": Json("dot.png"), "data": Json("data:image/png;base64," ~ PNG)])])]))
+    assert(text(asManu, "conv_post", Json(["conversation": Json("C-1:" ~ second.to!string), "message": Json(""), "images": Json([Json(["name": Json("dot.png"), "data": Json("data:image/png;base64," ~ PNG)])])]))
         == "Posted with A-1");
     assert(collectExceptionMsg(text(asManu, "conv_post", Json(["conversation": Json("C-1"), "message": Json("x"), "images": Json([Json(["path": Json("a.png")])])])))
         == "a.png: attaching by path is for agent sessions; send the image as data.");
@@ -318,11 +328,12 @@ unittest
     // List, invite, edit, conclude.
     assert(tools.call(asAda, "conv_list", Json.emptyObject).value.length == 1 && tools.call(asAda, "conv_list", Json(["status": Json("concluded")])).value.length == 0);
     assert(collectExceptionMsg(text(asAda, "conv_list", Json(["kind": Json("party")]))) == "Bad arguments for conv_list: kind: Invalid option: expected one of \"chat\"|\"escalation\"|\"decision\"");
-    assert(text(asAda, "conv_invite", Json(["conversation": Json("C-1"), "members": Json([Json("bob")])])) == "Invited @bob");
+    const post = Json("C-1:" ~ second.to!string);
+    assert(text(asAda, "conv_invite", Json(["conversation": post, "members": Json([Json("bob")])])) == "Invited @bob");
     assert(text(asAda, "conv_invite", Json(["conversation": Json("C-1"), "members": Json([Json("bob")])])) == "Invited nobody new");
-    assert(text(asAda, "conv_edit", Json(["conversation": Json("C-1"), "title": Json("The store"), "tags": Json([Json("d")])])) == "Updated");
+    assert(text(asAda, "conv_edit", Json(["conversation": post, "title": Json("The store"), "tags": Json([Json("d")])])) == "Updated");
     assert(company.conversations.get(ConversationId(1)).title == "The store");
-    assert(text(asAda, "conv_conclude", Json(["conversation": Json("C-1"), "summary": Json("Started.")])) == "Concluded");
+    assert(text(asAda, "conv_conclude", Json(["conversation": post, "summary": Json("Started.")])) == "Concluded");
     assert(tools.call(asAda, "conv_list", Json(["status": Json("concluded")])).value.length == 1);
 
     // An escalation with no manager goes to the nearest person, as an urgent conversation of its own.
@@ -333,6 +344,18 @@ unittest
     // A mention of someone retired for good is pointed out.
     company.db.run("UPDATE staff SET status='retired', admin_retired_at='2026-12-01T00:00:00.000Z' WHERE handle='bob'");
     assert(text(asManu, "conv_post", Json(["conversation": Json("C-1"), "message": Json("@bob are you there?")])) == "Posted\n@bob is retired; ask a manager to reassign or revive.");
+
+    // Of a named post, as many are given as are asked for, up to the most of any page.
+    company.db.run("INSERT INTO conversations (id,kind,title,status,created_by,created_at,updated_at) SELECT 77,kind,'Long',status,created_by,created_at,updated_at FROM conversations WHERE id=1");
+    company.db.run("INSERT INTO messages (conversation_id,author_id,body,created_at) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<250) SELECT 77,?,'m'||i,'2026-01-01' FROM n", ada);
+    const last = "C-77:" ~ company.db.get("SELECT MAX(id) id FROM messages WHERE conversation_id=77")["id"].get!long.to!string;
+    foreach (n; [1, 101, 150, 200])
+    {
+        auto page = tools.call(asAda, "conv_read", Json(["conversation": Json(last), "limit": Json(n)])).value["messages"];
+        assert(page.length == n && page[n - 1]["body"] == "m250" && page[0]["body"] == "m" ~ (251 - n).to!string);
+    }
+    assert(tools.call(asAda, "conv_read", Json(["conversation": Json(last), "limit": Json(0)])).value["messages"].length == 0);
+    foreach (n; [-1, 201]) assert(collectExceptionMsg(text(asAda, "conv_read", Json(["conversation": Json(last), "limit": Json(n)]))) == "limit must be a whole number from 0 to 200.");
 }
 
 // Chats between two companies on one host, through the tools.
