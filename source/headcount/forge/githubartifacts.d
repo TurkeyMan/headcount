@@ -162,7 +162,31 @@ PullHead pullHead(GitHubApi api, string path, string repository, long number, Mo
     return PullHead(at(at(pull, "head"), "sha").get!string, merged ? PullState.merged : state == Json("open") ? PullState.open : PullState.closed);
 }
 
-/// One page of a repository's workflow runs.
+/**
+ * How one pull request of a repository stands. A merged one gives the head that was merged as well as the commit
+ * that made, since a squash or a rebase leaves the head out of the base branch. An answer that does not say
+ * plainly whether it was merged is refused, so that it never passes for one that was not.
+ */
+private Json standing(const Json pull, string repository, long number)
+{
+    const state = at(pull, "state"), merged = at(pull, "merged"), head = at(at(pull, "head"), "sha"), mergedAt = time(at(pull, "merged_at"));
+    if (idOf(at(pull, "number")) != number.to!string || idOf(at(at(at(pull, "base"), "repo"), "id")) != repository || !isCommit(head)
+        || (state != Json("open") && state != Json("closed")) || merged.type != Json.Type.bool_ || (merged.get!bool ? mergedAt.type != Json.Type.string : at(pull, "merged_at").type != Json.Type.null_)
+        || (merged.get!bool && state == Json("open"))) unreadable();
+    auto told = Json(["number": Json(number), "url": web(at(pull, "html_url")), "state": merged.get!bool ? Json("merged") : cast() state, "draft": Json(at(pull, "draft") == Json(true)),
+        "head_sha": cast() head, "head_branch": text(at(at(pull, "head"), "ref")), "base": text(at(at(pull, "base"), "ref"))]);
+    if (merged.get!bool)
+    {
+        // An open pull request has such a commit too, of a merge GitHub only tried.
+        told["merge_commit"] = isCommit(at(pull, "merge_commit_sha")) ? cast() at(pull, "merge_commit_sha") : Json(null);
+        told["merged_at"] = cast() mergedAt;
+        told["merged_by"] = text(at(at(pull, "merged_by"), "login"), 60);
+    }
+    else if (state == Json("closed")) told["closed_at"] = time(at(pull, "closed_at"));
+    return told;
+}
+
+/// One page of a repository's workflow runs; those of a pull request come with how it stands.
 Json runs(GitHubApi api, string path, string repository, RunQuery q, MonoTime until)
 {
     import std.uri : encodeComponent;
@@ -171,11 +195,8 @@ Json runs(GitHubApi api, string path, string repository, RunQuery q, MonoTime un
     string sha = q.sha;
     if (q.pr)
     {
-        const pull = get(api, path ~ "/pulls/" ~ q.pr.to!string, until, PULLS).body;
-        if (idOf(at(pull, "number")) != q.pr.to!string || idOf(at(at(at(pull, "base"), "repo"), "id")) != repository || !isCommit(at(at(pull, "head"), "sha"))) unreadable();
-        sha = at(at(pull, "head"), "sha").get!string;
-        result["pull_request"] = Json(["number": Json(q.pr), "head_sha": Json(sha), "head_branch": text(at(at(pull, "head"), "ref")),
-            "state": Json(at(pull, "state") == Json("open") ? "open" : "closed")]);
+        result["pull_request"] = standing(get(api, path ~ "/pulls/" ~ q.pr.to!string, until, PULLS).body, repository, q.pr);
+        sha = result["pull_request"]["head_sha"].get!string;
     }
     string params = paging(q.perPage, q.page);
     if (sha.length) params ~= "&head_sha=" ~ sha;

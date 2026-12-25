@@ -125,6 +125,10 @@ final class ArtifactWork
             const read = repository.pullHead(number(a["pr"]), until);
             return Json(["number": a["pr"], "head": Json(read.head), "state": Json((cast(string) read.state).toUpper)]);
         }
+        import headcount.db : now;
+
+        // What is told can have changed since, a pull request's state above all.
+        const asOf = now();
         Json result;
         final switch (q.op)
         {
@@ -141,6 +145,7 @@ final class ArtifactWork
         case ArtifactOp.head:
             assert(0);
         }
+        result["read_at"] = asOf;
         if (result["next_page"].type == Json.Type.int_ && result["next_page"].get!long > MAX_PAGE)
         {
             result["next_page"] = null;
@@ -270,7 +275,7 @@ unittest
 
     // A forge with one run, one kept file behind signed storage, and one release file it sends itself.
     string location = STORE;
-    string stored = "zip bytes";
+    string stored = "zip bytes", pull6;
     auto wire = new TestWire;
     company.forgeAccounts.wire = wire;
     wire.answer = (Ask a) {
@@ -281,11 +286,15 @@ unittest
         case "GET /repositories/501":
             return Answer(200, null, `{"id":501,"full_name":"acme/app"}`);
         case "GET /repos/acme/app/pulls/4":
-            return Answer(200, null, `{"number":4,"state":"open","head":{"sha":"` ~ HEAD ~ `","ref":"ada/app"},"base":{"repo":{"id":501}}}`);
+            return Answer(200, null, `{"number":4,"state":"open","merged":false,"merged_at":null,"head":{"sha":"` ~ HEAD ~ `","ref":"ada/app"},"base":{"repo":{"id":501}}}`);
         case "GET /repos/acme/app/actions/runs?per_page=20&page=50&head_sha=" ~ HEAD:
             return Answer(200, ["link": `<https://api.github.com/x?page=51>; rel="next"`], `{"total_count":2000,"workflow_runs":[{"id":77,"name":"CI\nbuild","path":".github/workflows/ci.yml",`
                 ~ `"workflow_id":3,"event":"pull_request","status":"completed","conclusion":"success","head_sha":"` ~ HEAD ~ `","head_branch":"ada/app","run_number":9,"run_attempt":1,`
                 ~ `"created_at":"2026-12-22T00:00:00Z","updated_at":"nonsense","html_url":"https://evil.test/x","repository":{"id":501}}]}`);
+        case "GET /repos/acme/app/pulls/6":
+            return Answer(200, null, pull6);
+        case "GET /repos/acme/app/actions/runs?per_page=20&page=1&head_sha=" ~ HEAD:
+            return Answer(200, null, `{"total_count":0,"workflow_runs":[]}`);
         case "GET /repos/acme/app/actions/artifacts/9":
             return Answer(200, null, `{"id":9,"name":"build logs","size_in_bytes":9,"expired":false,"workflow_run":{"repository_id":501}}`);
         case "GET /repos/acme/app/actions/artifacts/9/zip":
@@ -341,6 +350,48 @@ unittest
     auto missing = outcome(reads.read(ada, here, ArtifactOp.releases, ArtifactRead(tag: Nullable!string("v1"))));
     assert(missing["status"] == "failed" && missing["error"]
         == "GitHub reported the resource unavailable (404): it does not exist, or the company's forge account lacks Contents: Read on this repository.");
+
+    // Asked by pull request, it also tells how that stands at the moment, whether or not a ticket links it.
+    enum SQUASHED = "89abcdef0123456789abcdef0123456789abcdef";
+    string pullJson(string state, string merged, string mergedAt)
+    {
+        return `{"number":6,"html_url":"https://github.com/acme/app/pull/6","state":"` ~ state ~ `","merged":` ~ merged ~ `,"draft":false,"head":{"sha":"` ~ HEAD ~ `","ref":"ada/app"},`
+            ~ `"base":{"ref":"main","repo":{"id":501}},"merge_commit_sha":"` ~ SQUASHED ~ `","merged_at":` ~ mergedAt ~ `,"merged_by":{"login":"octo"},"closed_at":"2026-12-23T00:00:00Z"}`;
+    }
+    Json asked(string answer)
+    {
+        pull6 = answer;
+        return outcome(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(url: Nullable!string("https://github.com/Acme/App/pull/6/"))));
+    }
+    const asOf = now();
+    auto told = asked(pullJson("closed", "true", `"2026-12-22T00:00:00Z"`));
+    assert(told["status"] == "ready" && told["read_at"].get!string >= asOf && told["runs"].length == 0, told.toString);
+    auto merged = told["pull_request"];
+    assert(merged["state"] == "merged" && merged["number"] == 6 && merged["head_sha"] == HEAD && merged["base"] == "main" && merged["draft"] == false
+        && merged["merge_commit"] == SQUASHED && merged["merged_at"] == "2026-12-22T00:00:00Z" && merged["merged_by"] == "octo", told.toString);
+    // The commit GitHub names for one that is not merged is of a merge it only tried.
+    auto shut = asked(pullJson("closed", "false", "null"))["pull_request"];
+    assert(shut["state"] == "closed" && shut["closed_at"] == "2026-12-23T00:00:00Z" && shut["merge_commit"].type == Json.Type.undefined, shut.toString);
+    auto open = asked(pullJson("open", "false", "null"))["pull_request"];
+    assert(open["state"] == "open" && open["merge_commit"].type == Json.Type.undefined && open["closed_at"].type == Json.Type.undefined, open.toString);
+    // An answer that does not say whether it was merged, or says both, tells nothing; nor does one that did not come.
+    import std.array : replace;
+
+    foreach (unclear; [pullJson("closed", "false", "null").replace(`"merged_at":null,`, ""), pullJson("closed", "false", `"some day"`), pullJson("closed", "false", "20261222"),
+        pullJson("closed", "null", "null"), pullJson("closed", "false", `"2026-12-22T00:00:00Z"`), pullJson("closed", "true", "null"), pullJson("open", "true", `"2026-12-22T00:00:00Z"`)])
+    {
+        auto nothing = asked(unclear);
+        assert(nothing["status"] == "failed" && nothing["error"] == "GitHub returned an unreadable answer." && nothing["pull_request"].type == Json.Type.undefined, nothing.toString);
+    }
+    auto absent = outcome(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(pr: Nullable!long(5))));
+    assert(absent["error"] == "GitHub reported the resource unavailable (404): it does not exist, or the company's forge account lacks Pull requests: Read on this repository."
+        && absent["pull_request"].type == Json.Type.undefined, absent.toString);
+    assert(collectExceptionMsg(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(pr: Nullable!long(6), url: Nullable!string("https://github.com/acme/app/pull/6"))))
+        == "Give either url, or pr with repo.");
+    assert(collectExceptionMsg(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(url: Nullable!string("https://github.com/acme/app/issues/6"))))
+        == "Give a GitHub pull request URL, e.g. https://github.com/owner/repo/pull/12.");
+    assert(collectExceptionMsg(reads.read(ada, here, ArtifactOp.runs, ArtifactRead(url: Nullable!string("https://github.com/acme/none/pull/6"))))
+        .startsWith("acme/none is not a GitHub repository linked to a project you can read."));
 
     // A kept file is fetched from the storage GitHub sends the request on to, with no token there, and put in the session's folder under a new name.
     auto fetched = outcome(reads.download(ada, here, Nullable!string.init, Nullable!long(9), Nullable!long.init));

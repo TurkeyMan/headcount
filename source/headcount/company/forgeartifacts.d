@@ -16,7 +16,7 @@ module headcount.company.forgeartifacts;
 import std.algorithm : any, canFind, filter, map;
 import std.array : array, join;
 import std.conv : to;
-import std.string : strip, toLower;
+import std.string : strip, stripRight, toLower;
 import core.time : Duration, seconds;
 import std.typecons : Nullable;
 
@@ -54,7 +54,7 @@ struct ArtifactRead
 {
     Nullable!string repo;
     Nullable!long pr;
-    Nullable!string branch, sha, workflow, status;
+    Nullable!string url, branch, sha, workflow, status;
     Nullable!long run;
     Nullable!string name, tag;
     Nullable!long release, page, per_page;
@@ -327,6 +327,19 @@ final class ForgeArtifacts
             final switch (op)
             {
             case ArtifactOp.runs:
+                if (!input.url.isNull)
+                {
+                    if (!input.repo.isNull || !input.pr.isNull) fail("Give either url, or pr with repo.");
+                    foreach (forge; company.forges)
+                    {
+                        auto named = forge.pull(input.url.get.strip.stripRight("/"));
+                        if (named.isNull) continue;
+                        input.repo = named.get.repository;
+                        input.pr = named.get.number;
+                        break;
+                    }
+                    if (input.pr.isNull) fail("Give a GitHub pull request URL, e.g. https://github.com/owner/repo/pull/12.");
+                }
                 if ([!input.pr.isNull, !input.branch.isNull, !input.sha.isNull].count(true) > 1) fail("Give one of pr, branch or sha.");
                 if (!input.pr.isNull && input.pr.get < 1) fail("Give pr as a pull request number.");
                 if (!input.branch.isNull && !isBranch(input.branch.get)) fail("Give a valid branch name.");
