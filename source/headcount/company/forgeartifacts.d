@@ -27,6 +27,7 @@ import headcount.company.types;
 import headcount.db : DB, found, now;
 import headcount.forge : PullHead, PullState;
 import headcount.forge.joblog : MOST_LINES;
+import headcount.forge.repository : PullView;
 
 /// The folder of a session home that fetched files go to. The server makes it and names every file in it.
 enum DOWNLOAD_DIR = "forge-downloads";
@@ -60,6 +61,8 @@ struct ArtifactRead
     Nullable!string name, tag;
     Nullable!long release, page, per_page;
     Nullable!long attempt, job, step, from_line, lines;
+    Nullable!PullView view; /// of the pull request, in place of its runs
+    Nullable!string file; /// with a view of its files, the one to give whole
 }
 
 /// One piece of queued work.
@@ -410,6 +413,15 @@ final class ForgeArtifacts
                 }
                 if ([!input.pr.isNull, !input.branch.isNull, !input.sha.isNull].count(true) > 1) fail("Give one of pr, branch or sha.");
                 if (!input.pr.isNull && input.pr.get < 1) fail("Give pr as a pull request number.");
+                if (!input.view.isNull)
+                {
+                    if (input.pr.isNull) fail("Give pr: the pull request's GitHub URL, or its number.");
+                    if (!input.file.isNull && input.view.get != PullView.files) fail("Give file with show files, to read the changes to that one.");
+                    args.put("pr", input.pr);
+                    args.put("view", Nullable!string(cast(string) input.view.get));
+                    args.put("file", input.file);
+                    break;
+                }
                 if (!input.branch.isNull && !isBranch(input.branch.get)) fail("Give a valid branch name.");
                 if (!input.sha.isNull && input.sha.get.matchFirst(ctRegex!`^[a-f0-9]{40}$`).empty) fail("Give sha as a full 40-character commit SHA.");
                 if (!input.workflow.isNull && input.workflow.get.matchFirst(ctRegex!`^(?:[1-9]\d{0,18}|[\w.-]{1,100}\.ya?ml)$`).empty)
