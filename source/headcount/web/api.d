@@ -148,15 +148,21 @@ private Json folderList(WorkdirList list)
 /// The folders the host grants every worker.
 string[] hostSharedFolders()
 {
-    import std.process : environment;
+    import headcount.config : configured;
+
+    return hostSharedFolders(configured("HARNESS_WORKER_WORKDIRS"));
+}
+
+/// ditto, as a setting gives them
+string[] hostSharedFolders(string raw)
+{
     import vibe.data.json : deserializeJson, parseJsonString;
     import headcount.company.roles : grantedFolders;
 
-    const raw = environment.get("HARNESS_WORKER_WORKDIRS", null);
     if (raw is null) return null;
     string[] paths;
     try paths = deserializeJson!(string[])(parseJsonString(raw));
-    catch (Exception) throw new Exception("HARNESS_WORKER_WORKDIRS must be a JSON array of absolute directory paths.");
+    catch (Exception) throw new Exception("worker_workdirs must be a JSON list of absolute folder paths.");
     return grantedFolders(paths);
 }
 

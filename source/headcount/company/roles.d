@@ -81,9 +81,9 @@ enum MAX_FOLDERS = 64, MAX_WORKER_MODELS = 50;
 /// The host's default for how far a session's shell may reach, where a role does not say.
 CodexSandbox hostCodexSandbox()
 {
-    import std.process : environment;
+    import headcount.config : configured;
 
-    const value = environment.get("HARNESS_CODEX_SANDBOX", "");
+    const value = configured("HARNESS_CODEX_SANDBOX", "");
     if (!value.length || value == "confined") return CodexSandbox.confined;
     if (value == "full") return CodexSandbox.full;
     throw new Exception("HARNESS_CODEX_SANDBOX must be confined or full");
@@ -92,14 +92,14 @@ CodexSandbox hostCodexSandbox()
 /// What a staff member's sessions may reach: each setting is their own, or their role's where they have none.
 Access accessOf(const Staff who, const Nullable!Position role)
 {
-    import std.process : environment;
+    import headcount.config : configured;
 
     Access may;
     may.own = !who.network.isNull;
     if (may.own) may.network = who.network.get != 0;
     else if (!role.isNull && !role.get.network.isNull) may.network = role.get.network.get != 0;
     may.shell = Shell(!who.codex_sandbox.isNull || role.isNull ? who.codex_sandbox : role.get.codex_sandbox, hostCodexSandbox(),
-        environment.get("HARNESS_CODEX_NETWORK", "") != "off");
+        configured("HARNESS_CODEX_NETWORK", "") != "off");
     return may;
 }
 

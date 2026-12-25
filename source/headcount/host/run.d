@@ -397,9 +397,9 @@ final class Turns
             spec.model = s.model.get("");
             if (!spec.model.length && !spec.clientModel && backend !is null && backend.hostModelVariable.length)
             {
-                import std.process : environment;
+                import headcount.config : configured;
 
-                spec.model = environment.get(backend.hostModelVariable, "");
+                spec.model = configured(backend.hostModelVariable, "");
             }
             // A hold can arrive after the claim, and a switch that failed leaves the turn on the account it was leaving.
             if (!account.isNull && !company.accounts.pause(account.get, spec.model).isNull)

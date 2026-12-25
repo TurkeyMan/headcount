@@ -59,8 +59,12 @@ until `kernel.apparmor_restrict_unprivileged_userns` is 0. `agent_isolation = of
 it; they can then read and change everything this user can, the databases and all sign-ins included.
 
 Up to 100 agents work at once, in all companies together. On a small machine, say in `headcount.conf` how many it can bear,
-such as `max_agents = 20`. The server takes up a change to that line within seconds, without a restart. Agents above the
-limit wait for a place.
+such as `max_agents = 20`. Agents above the limit wait for a place.
+
+The server takes up a change to the file within seconds, and no agent is stopped for it. An administrator can change most
+settings from the app too: it writes them to the file, and leaves your comments and the other lines as they are. What names
+programs or folders on the machine, or confines agents to theirs, is changed in the file only. A few settings, such as the
+ports, count from the next start.
 
 ## 3. Make the first sign-in, before the server is public
 
