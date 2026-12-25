@@ -18,8 +18,8 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json;
 
-import headcount.company.types : StaffKind;
-import headcount.tools : callAgain, Caller, Output, Tool, Tools, WAITED_TOO_LONG, Waiting;
+import headcount.tools : BadArguments, callAgain, Caller, Output, Tools, WAITED_TOO_LONG, Waiting;
+import headcount.tools.kits : explained, INTRODUCTION, Offer, offers, Resolved, resolve;
 
 /// The protocol version answered when a client names none.
 enum MCP_VERSION = "2025-06-18";
@@ -107,12 +107,8 @@ final class McpServer
             }
     }
 
-    /// The tools a caller is offered: people get all of them, agents all but those kept for people.
-    Tool[] offered(ref Caller caller)
-    {
-        const person = caller.company.org.staff(caller.staff).kind == StaffKind.human;
-        return tools.all.filter!(t => person || !t.humanOnly).array;
-    }
+    /// The tools a caller is offered.
+    Offer[] offered(ref Caller caller) => offers(tools, caller);
 
     // An Antigravity session's client is not handed the schemas with the list, so the session asks for those it needs.
     private static bool looksUp(ref Caller caller)
@@ -182,6 +178,24 @@ final class McpServer
     {
         import headcount.company.types : HeadcountError;
 
+        const calledAs = name;
+        const sent = args;
+        const action = sent.type == Json.Type.object && sent["action"].type == Json.Type.string ? sent["action"].get!string : "";
+        Resolved meant;
+        try meant = resolve(tools, caller, name, args);
+        catch (HeadcountError e)
+        {
+            // What the call would have carried is left out: there is no telling whether it was private.
+            if (record !is null) record(caller, "TOOL " ~ name ~ " " ~ action ~ " → ERROR " ~ e.msg);
+            return refusal(e.msg);
+        }
+        name = meant.tool;
+        args = meant.args;
+        if (meant.help.length)
+        {
+            if (record !is null) record(caller, toolLog(name, args));
+            return Json(["content": content(Output(Json(meant.help)))]);
+        }
         try
         {
             import std.conv : to;
@@ -216,6 +230,8 @@ final class McpServer
         {
             if (cast(HeadcountError) e is null && crashed !is null) crashed(caller, name, e);
             if (record !is null) record(caller, toolLog(name, args, e.msg, true));
+            // Whoever called through a kit has seen one line about these arguments, and now needs the rest.
+            if (meant.viaKit && cast(BadArguments) e !is null) return refusal(e.msg ~ "\n\n" ~ explained(calledAs ~ " " ~ action, *tools.find(name)));
             return refusal(e.msg);
         }
     }
@@ -336,11 +352,13 @@ final class McpServer
         case "initialize":
             const asked = params.type == Json.Type.object && params["protocolVersion"].type == Json.Type.string ? params["protocolVersion"].get!string : MCP_VERSION;
             return Nullable!Json(answer(Json(["protocolVersion": Json(asked), "capabilities": Json(["tools": Json.emptyObject]),
-                "serverInfo": Json(["name": Json("harness"), "version": Json("1.0.0")])])));
+                "serverInfo": Json(["name": Json("harness"), "version": Json("1.0.0")]), "instructions": Json(INTRODUCTION)])));
         case "ping":
             return Nullable!Json(answer(Json.emptyObject));
         case "tools/list":
-            auto listed = offered(caller).map!(t => Json(["name": Json(t.name), "description": Json(t.description), "inputSchema": t.schema])).array;
+            // Claude's client would otherwise show an agent the names alone, to be looked up before the first use of each.
+            auto listed = offered(caller).map!(t => Json(["name": Json(t.name), "description": Json(t.description), "inputSchema": t.schema,
+                "_meta": Json(["anthropic/alwaysLoad": Json(true)])])).array;
             if (looksUp(caller)) listed ~= lookup();
             return Nullable!Json(answer(Json(["tools": Json(listed)])));
         case "tools/call":
@@ -356,10 +374,13 @@ final class McpServer
 
 unittest
 {
-    import std.algorithm : canFind;
+    import std.algorithm : canFind, startsWith;
+
+    import vibe.data.json : parseJsonString;
 
     import headcount.company : testCompany;
     import headcount.company.org : Hire;
+    import headcount.company.types : StaffKind;
     import headcount.tools : allTools, Picture;
 
     auto company = testCompany();
@@ -383,9 +404,10 @@ unittest
     assert(server.handle(agent, Json(["jsonrpc": Json("2.0"), "method": Json("notifications/initialized")])).isNull);
     assert(ask(agent, "no/such")["error"]["code"] == -32601);
 
-    // People are offered every tool, agents all but those kept for people; each comes with its schema.
+    // Each tool offered comes with its schema, and is marked to be shown from the start.
     const forAgent = ask(agent, "tools/list")["result"]["tools"], forPerson = ask(person, "tools/list")["result"]["tools"];
-    assert(forPerson.length == allTools().all.length && forAgent.length < forPerson.length && forAgent[0]["inputSchema"]["type"] == "object");
+    assert(forAgent.length == forPerson.length && forAgent[0]["name"] == "whoami" && forAgent[0]["inputSchema"]["type"] == "object" && forAgent[0]["_meta"]["anthropic/alwaysLoad"] == true);
+    assert(hello["result"]["instructions"].get!string.length <= 512);
 
     // A call gives the tool's text, and a refusal is a result the model can read.
     auto who = ask(agent, "tools/call", Json(["name": Json("whoami"), "arguments": Json.emptyObject]))["result"];
@@ -393,11 +415,19 @@ unittest
     auto refused = ask(agent, "tools/call", Json(["name": Json("staff_delete"), "arguments": Json(["handle": Json("manu")])]))["result"];
     assert(refused["isError"] == true && refused["content"][0]["text"] == "Only a human can delete a worker.");
     assert(logged == [`TOOL whoami {}`, `TOOL staff_delete {"handle":"manu"} → ERROR Only a human can delete a worker.`]);
+    // An action is logged as the tool it stands for. One called wrongly is explained; one that is none at all is logged without what it carried.
+    logged = null;
+    Json took(string name, string args) => ask(agent, "tools/call", Json(["name": Json(name), "arguments": parseJsonString(args)]))["result"];
+    assert(took("staff", `{"action":"list"}`)["content"][0]["text"].get!string.canFind("ada"));
+    const wrong = took("notices", `{"action":"subscribe","args":{"target":"T-1"}}`);
+    assert(wrong["isError"] == true && wrong["content"][0]["text"].get!string.canFind("subscribe: target_type: ") && wrong["content"][0]["text"].get!string.canFind("\n\nnotices subscribe(target_type"));
+    assert(took("notices", `{"action":"shout","args":{"message":"secret"}}`)["isError"] == true);
+    assert(took("notices", `{"action":"help","args":{"action":"broadcast"}}`)["content"][0]["text"].get!string.canFind("- message"));
+    assert(logged.length == 4 && logged[0] == "TOOL staff_list {}" && logged[1].startsWith("TOOL subscribe ") && logged[2].startsWith("TOOL notices shout → ERROR") && !logged[2].canFind("secret")
+        && logged[3] == `TOOL notices help {"action":"broadcast"}`);
     assert(toolLog("broadcast_notice", Json(["message": Json("secret")]), "secret", true) == "TOOL broadcast_notice → ERROR");
 
     // A Gemini session asks for the schemas it needs; no other caller is offered the lookup.
-    import vibe.data.json : parseJsonString;
-
     import headcount.company.types : SessionId;
     import headcount.db : now;
 
