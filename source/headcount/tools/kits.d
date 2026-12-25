@@ -93,6 +93,7 @@ immutable(Kit[]) KITS = [
     Kit("forge", "GitHub, through the company's own account, so you need no credentials: pull requests and their comments, CI down to the log of the step that failed, build artifacts, releases and issues. "
         ~ "Use it for whatever you would open github.com or run gh for. Repositories are those linked to projects; `repo` (owner/name) can be left out when yours has one. Get and push code with worktree.", [
         Act("pr_create", "pr_create", "open a PR for a worktree you pushed"),
+        Act("pr_get", "pr_get", "read a PR as it is now: description and state, its diff, or its commits"),
         Act("pr_update", "pr_update", "its title, body, draft or ready"),
         Act("pr_comments", "pr_comments", "read comments, reviews and threads"),
         Act("pr_comment", "pr_comment", "comment on the PR, on a line, or in reply"),
