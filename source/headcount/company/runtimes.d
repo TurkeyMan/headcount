@@ -71,12 +71,19 @@ final class Runtimes
 
     this(Company company)
     {
-        import std.process : environment;
-
         this.company = company;
+        takeHostModels();
+    }
+
+    /// Look again at the models the server's settings name.
+    void takeHostModels()
+    {
+        import headcount.config : configured;
+
+        hostModels = null;
         foreach (backend; agentBackends)
             if (auto variable = backend.hostModelVariable)
-                if (auto model = environment.get(variable)) hostModels[backend.id] = model;
+                if (auto model = configured(variable)) hostModels[backend.id] = model;
     }
 
     private bool fits(Nullable!Account account, string provider, string model)

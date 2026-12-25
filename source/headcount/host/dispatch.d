@@ -367,4 +367,11 @@ unittest
     room.leave();
     room.leave();
     assert(room.busy == 0 && room.open(b));
+
+    // Raising the limit lets in who waited for a place.
+    room.max = 1;
+    room.enter(b);
+    assert(!room.open(a));
+    room.max = 2;
+    assert(room.open(a));
 }

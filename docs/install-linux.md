@@ -49,6 +49,11 @@ journalctl -u headcount -f
 Up to 100 agents work at once, in all companies together. On a small machine, say in `headcount.conf` how many it can bear,
 such as `max_agents = 20`. Agents above the limit wait for a place.
 
+The server takes up a change to the file within seconds, and no agent is stopped for it. An administrator can change most
+settings from the app too: it writes them to the file, and leaves your comments and the other lines as they are. What names
+programs or folders on the machine, or confines agents to theirs, is changed in the file only. A few settings, such as the
+ports, count from the next start.
+
 ## 3. Make the first sign-in, before the server is public
 
 A new server is set up only from the machine it runs on, and not at all once it has a public address. This founds the
