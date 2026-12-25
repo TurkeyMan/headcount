@@ -59,6 +59,21 @@ struct ArtifactQuery
     long page = 1, perPage = 20;
 }
 
+/// Which jobs of a workflow run to list: those of its latest attempt, or of the one given.
+struct JobQuery
+{
+    long run, attempt; /// no attempt is zero
+    long page = 1, perPage = 20;
+}
+
+/// What part of a job's log to read: of the step that failed, of the one given, or from a line on.
+struct LogQuery
+{
+    long run, attempt, job; /// no attempt is zero: then it is whichever the job belongs to
+    long step, line; /// zero for none
+    long lines = 200;
+}
+
 /// Which releases to list: one by its tag, the files of one by its number, or all of them.
 struct ReleaseQuery
 {
@@ -268,6 +283,18 @@ abstract class Repository
     Json artifacts(ArtifactQuery query, MonoTime until)
     {
         throw new Unavailable("This forge lists no workflow artifacts.");
+    }
+
+    /// The jobs of one of its workflow runs, with their steps: one page, as data to show.
+    Json jobs(JobQuery query, MonoTime until)
+    {
+        throw new Unavailable("This forge lists no workflow jobs.");
+    }
+
+    /// The part of one job's log that was asked for, as data to show, with what looks like a secret masked.
+    Json jobLog(LogQuery query, MonoTime until)
+    {
+        throw new Unavailable("This forge keeps no job logs.");
     }
 
     /// Its releases with what they carry, or one release, or one page of what a release carries, as data to show.

@@ -408,6 +408,8 @@ final class GitHubRepository : Repository
     override PullHead pullHead(long number, MonoTime until) => artifactReads.pullHead(api, path, id_, number, until);
     override Json runs(RunQuery query, MonoTime until) => artifactReads.runs(api, path, id_, query, until);
     override Json artifacts(ArtifactQuery query, MonoTime until) => artifactReads.artifacts(api, path, id_, query, until);
+    override Json jobs(JobQuery query, MonoTime until) => artifactReads.jobs(api, path, query, until);
+    override Json jobLog(LogQuery query, MonoTime until) => artifactReads.jobLog(api, path, query, until);
     override Json releases(ReleaseQuery query, MonoTime until) => artifactReads.releases(api, path, query, until);
 
     override void download(DownloadKind kind, long id, MonoTime until, scope void delegate(const Download) begin, scope void delegate(const(ubyte)[]) part)
