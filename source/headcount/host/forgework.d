@@ -47,6 +47,11 @@ enum READ_EVERY = 5.seconds;
 /// ditto
 enum READS_PER_CYCLE = 16;
 
+/// How often the pull requests of a sign-off are looked at while their checks decide nothing, and how long something must keep them from it before its people are told.
+enum LOOK_EVERY = 1.minutes;
+/// ditto
+enum STALLED_FOR = 10.minutes;
+
 /// How many review actions one cycle carries out, how long one that failed waits for each try it has had, and how often pull requests are measured against their base.
 enum ACTIONS_PER_CYCLE = 20;
 /// ditto
@@ -109,6 +114,15 @@ final class ForgeWork
 
     private Seen[string] seen;
     private MonoTime[long] checksDue; // by ticket
+
+    // What keeps a waiting sign-off's checks from ever being read as passed or failed, and since when.
+    private static struct Stall
+    {
+        MonoTime lookDue, since;
+        string[] ways;
+    }
+
+    private Stall[long] stalls; // by ticket
     private MonoTime behindAt;
 
     /// Told once a merge was made, on the host's thread: the repository's mirror is to be fetched at once.
@@ -949,7 +963,11 @@ final class ForgeWork
     {
         auto waiting = on(() => company.forgeWatch.waiting());
         foreach (ticket; checksDue.keys)
-            if (!waiting.any!(w => w.ticket.value == ticket)) checksDue.remove(ticket);
+            if (!waiting.any!(w => w.ticket.value == ticket))
+            {
+                checksDue.remove(ticket);
+                stalls.remove(ticket);
+            }
         MonoTime dueOf(const Waiting w) => checksDue.get(w.ticket.value, MonoTime.init);
         const at = MonoTime.currTime;
         auto due = waiting.filter!(w => dueOf(w) <= at).array;
@@ -970,15 +988,19 @@ final class ForgeWork
     private void judge(const Waiting w, string companyId)
     {
         Json[] checks;
-        bool failed, passed = true;
+        bool failed, passed = true, unsure, stale;
+        string[] bare;
         foreach (i, t; w.targets)
         {
             auto repository = reader(t);
             if (repository is null) return;
             const rollup = !w.required[i].length;
-            const found = verdict(w.required[i], watched(t, () => repository.checks(t.head, rollup)));
+            const read = watched(t, () => repository.checks(t.head, rollup));
+            const found = verdict(w.required[i], read);
+            if (!read.checks.length && !read.suites.any!(s => s.runs > 0))
+                bare ~= "GitHub reports no checks for " ~ t.pr ~ " at " ~ brief(t.head) ~ ", and the project's CI gate needs them. Start them, or give that repository a workflow for pull requests.";
             // A reading that cannot decide says nothing yet.
-            if (found.outcome == Outcome.incomplete) return;
+            unsure = unsure || found.outcome == Outcome.incomplete;
             foreach (c; found.checks)
             {
                 auto check = Json(["key": t.key(companyId), "head": Json(t.head), "name": Json(c.name), "publisher": Json(c.publisher), "attempt": Json(c.attempt),
@@ -997,18 +1019,36 @@ final class ForgeWork
                 {
                     bool same = check["head"] == before["head"] && check["name"] == before["name"] && check["publisher"] == before["publisher"] && suiteOf(check) == suiteOf(before);
                     foreach (part; ["forge", "authority", "connection", "repository", "change"]) same = same && check["key"][part] == before["key"][part];
-                    if (same && before["attempt"].type == Json.Type.int_ && check["attempt"].get!long <= before["attempt"].get!long) return;
+                    if (same && before["attempt"].type == Json.Type.int_ && check["attempt"].get!long <= before["attempt"].get!long) stale = true;
                 }
-        if (!failed && !passed) return;
+        const decided = !unsure && !stale && (failed || passed);
+        const at = MonoTime.currTime;
+        auto stall = &stalls.require(w.ticket.value, Stall.init);
+        if (!decided && stall.lookDue > at) return;
+        stall.lookDue = at + LOOK_EVERY;
         // Checks on a head count only while every pull request still points at it: a push made while they ran decides nothing.
+        string[] ways;
         foreach (t; w.targets)
         {
             auto repository = reader(t);
             if (repository is null) return;
             const pull = watched(t, () => repository.pull(t.number));
-            if (pull.head != t.head || pull.base != t.base) return;
+            if (pull.head != t.head)
+                ways ~= t.pr ~ " moved to " ~ brief(pull.head) ~ " from " ~ (w.reviewed ? "the reviewed " : "") ~ brief(t.head) ~ ". "
+                    ~ (w.reviewed ? "After a plain rebase use review_rebase; otherwise request a review round." : "Sign the ticket off again.");
+            else if (pull.base != t.base) ways ~= t.pr ~ " targets " ~ pull.base ~ ". The ticket is signed off once it targets " ~ t.base ~ ".";
+            else if (!decided && !pull.open && !pull.merged) ways ~= t.pr ~ " is closed. Reopen it, or offer the ticket again without it.";
         }
-        on({ company.forgeWatch.checked(w, !failed, Json(checks)); });
+        if (decided && !ways.length)
+        {
+            stalls.remove(w.ticket.value);
+            on({ company.forgeWatch.checked(w, !failed, Json(checks)); });
+            return;
+        }
+        // It may yet clear by itself: a rebase is recorded after its push, and checks start some time after theirs.
+        if (!ways.length) ways = bare;
+        if (stall.ways != ways) *stall = Stall(stall.lookDue, at, ways);
+        else if (ways.length && at - stall.since >= STALLED_FOR) on({ company.reviews.sayStalled(w.ticket, ways); });
     }
 }
 
@@ -1134,6 +1174,7 @@ unittest
         case "DELETE /repos/acme/app/git/refs/heads/ada/app":
             return Answer(204, null, "");
         case "GET /repos/acme/app/commits/" ~ HEAD ~ "/check-runs?filter=latest&per_page=100":
+            if (!checks.length) return Answer(200, null, `{"total_count":0,"check_runs":[]}`);
             return Answer(200, null, `{"total_count":1,"check_runs":[{"id":` ~ checkRun.to!string ~ `,"name":"test","head_sha":"` ~ HEAD ~ `","html_url":"https://github.com/acme/app/runs/1","status":"completed",`
                 ~ `"conclusion":"` ~ checks ~ `","app":{"slug":"github-actions"},"check_suite":{"id":70}}]}`);
         case "GET /repos/acme/app/commits/" ~ HEAD ~ "/check-suites?per_page=100":
@@ -1332,9 +1373,37 @@ unittest
     checks = "success";
     readAgain();
     assert(company.forgeWatch.waiting().length == 1 && company.tickets.get(third).status == TicketStatus.inProgress);
+    // What can never pass is said once, when it has lasted: no checks at all, or a head that moved.
+    string[] stalled()
+    {
+        string[] all;
+        foreach (row; company.db.all("SELECT summary FROM events WHERE type='ticket.signoff_blocked' AND entity_id=? ORDER BY id", third)) all ~= row["summary"].get!string;
+        return all;
+    }
+    void lasting()
+    {
+        work.stalls[third.value].lookDue = MonoTime.init;
+        readAgain();
+        assert(work.stalls[third.value].ways.length == 1);
+        foreach (time; 0 .. 2)
+        {
+            work.stalls[third.value].lookDue = MonoTime.init;
+            work.stalls[third.value].since = MonoTime.currTime - STALLED_FOR;
+            readAgain();
+        }
+    }
+    checks = "";
+    lasting();
+    assert(stalled() == ["T-3 waits for CI but cannot be signed off as it is. GitHub reports no checks for " ~ THIRD ~ " at 0123456789ab, and the project's CI gate needs them. "
+        ~ "Start them, or give that repository a workflow for pull requests."], stalled().to!string);
+    checks = "success";
+    pulls[6].head = MOVED;
+    lasting();
+    assert(stalled().length == 2 && stalled()[1].endsWith(THIRD ~ " moved to 1111111111ab from 0123456789ab. Sign the ticket off again."), stalled().to!string);
+    pulls[6].head = HEAD;
     checkRun = 2;
     readAgain();
-    assert(company.tickets.get(third).status == TicketStatus.signedOff && !company.forgeWatch.waiting().length);
+    assert(company.tickets.get(third).status == TicketStatus.signedOff && !company.forgeWatch.waiting().length && !work.stalls.length);
 
     // What a review asks of a pull request: a pass marks it ready at the head it covers, a new round returns it to draft,
     // and a head that moved since the pass is left as it is and said so.

@@ -22,6 +22,7 @@ import headcount.company : Company;
 import headcount.company.forgeaccounts : RequiredCheck;
 import headcount.company.pullmerges : MergeNews, PullMerge;
 import headcount.company.reviews : PinnedHead;
+import headcount.company.tickets : SignoffMode;
 import headcount.company.types;
 import headcount.forge : Numbered;
 import headcount.forge.repository : Comment, Feedback;
@@ -155,6 +156,7 @@ struct Waiting
     EventId candidate; /// the event that holds it
     Target[] targets;
     RequiredCheck[][] required; /// for each target; none where every check on the head counts
+    bool reviewed; /// by a review's pass, not its author's word
     Json retryAfter; /// the checks that failed before it was offered again; undefined when it never failed
 }
 
@@ -463,7 +465,7 @@ final class ForgeWatch
         // A repository that names no checks is judged by every check on the head.
         auto required = found.get.map!(t => company.forgeAccounts.requiredChecks(t.account, t.repository)).array;
         const stored = parseJsonString(db.get("SELECT payload FROM events WHERE id=?", held.get.event)["payload"].get!string)["candidate"]["retryAfter"];
-        return Nullable!Waiting(Waiting(id, held.get.event, found.get, required, cast() stored));
+        return Nullable!Waiting(Waiting(id, held.get.event, found.get, required, held.get.signoff.mode == SignoffMode.review, cast() stored));
     }
 
     /// Every ticket whose sign-off waits for checks, the oldest first.
@@ -477,6 +479,7 @@ final class ForgeWatch
             if (!company.reviews.renewHeld(TicketId(row["id"].get!long))) continue;
             auto one = waitingOn(TicketId(row["id"].get!long));
             if (!one.isNull) all ~= one.get;
+            else company.reviews.sayStalled(TicketId(row["id"].get!long), ["Its project does not link the repository of every pull request it is signed off on, or the GitHub account is disconnected. A manager can put that right in the project's settings."]);
         }
         return all;
     }
