@@ -702,16 +702,19 @@ final class Conversations
     // The target message with at most `before` older and `after` newer messages of the same conversation, oldest first.
     private Transcript viewAround(ConversationId convId, StaffId readerId, ReadOptions opts)
     {
-        if (!opts.after_id.isNull || !opts.before_id.isNull || !opts.limit.isNull)
-            fail("around_id reads a window by itself; use before and after counts instead of before_id, after_id or limit.");
+        if (!opts.after_id.isNull || !opts.before_id.isNull || (!opts.limit.isNull && (!opts.before.isNull || !opts.after.isNull)))
+            fail("around_id reads a window by itself; give before and after counts, or else a limit, and no before_id or after_id.");
         const aroundId = opts.around_id.get;
         if (!isSafeInteger(aroundId.value) || aroundId.value < 1) fail("around_id must be a message ID (a positive whole number).");
-        const before = pageCount(opts.before, "before", AROUND_DEFAULT, AROUND_MAX), after = pageCount(opts.after, "after", AROUND_DEFAULT, AROUND_MAX);
+        // So many messages of a post: it, and those before it.
+        const most = pageCount(opts.limit, "limit", 0, 200);
+        const before = most ? most - 1 : pageCount(opts.before, "before", AROUND_DEFAULT, AROUND_MAX), after = pageCount(opts.after, "after", AROUND_DEFAULT, AROUND_MAX);
         auto result = header(get(convId, readerId));
         // The target must belong to the conversation; otherwise nothing of the transcript is given.
         if (!db.get("SELECT 1 FROM messages WHERE id=? AND conversation_id=?", aroundId, convId).found)
             fail("Message " ~ aroundId.to!string ~ " is not in C-" ~ convId.to!string
                 ~ `. Check the conversation and message ID (conv_read returns "id"; search returns "message_id").`);
+        if (!opts.limit.isNull && !most) return result;
         notePagedBack(convId, readerId, opts.trackRead, "read around message " ~ aroundId.to!string);
         // One extra row each side tells whether more exists, without counting the whole transcript.
         auto older = db.list!Message(messageColumns ~ "m.id<? ORDER BY m.id DESC LIMIT ?", convId, aroundId, before + 1);
@@ -1008,7 +1011,7 @@ unittest
     auto alone = company.conversations.view(group, ada, ReadOptions(around_id: Nullable!MessageId(first)));
     assert(alone.messages.length == 1 && !alone.window.get.more_before && alone.window.get.more_after);
     assert(collectExceptionMsg(company.conversations.view(pair, ada, ReadOptions(around_id: Nullable!MessageId(mention)))).startsWith("Message " ~ mention.to!string ~ " is not in C-1."));
-    assert(collectExceptionMsg(company.conversations.view(group, ada, ReadOptions(around_id: Nullable!MessageId(mention), limit: Nullable!long(1)))).startsWith("around_id reads a window by itself"));
+    assert(collectExceptionMsg(company.conversations.view(group, ada, ReadOptions(around_id: Nullable!MessageId(mention), limit: Nullable!long(1), before: Nullable!long(1)))).startsWith("around_id reads a window by itself"));
     assert(collectExceptionMsg(company.conversations.view(group, ada, ReadOptions(around_id: Nullable!MessageId(mention), after: Nullable!long(101)))) == "after must be a whole number from 0 to 100.");
 
     // Editing keeps the index current; concluding records the outcome and posting reopens.

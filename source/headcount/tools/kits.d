@@ -359,6 +359,12 @@ Resolved resolve(Tools table, ref Caller caller, string name, const Json args)
     return Resolved(t.name, loosened(given, t.schema), true);
 }
 
+// Whether an object of this form must have the field.
+private bool demanded(const Json schema, string field)
+{
+    return schema["required"].type == Json.Type.array && schema["required"][].canFind(Json(field));
+}
+
 /**
  * Arguments with what was plainly meant put in the form the schema asks for: a client that was given no
  * schema for an argument may send a number, a yes or no, or a list as text.
@@ -399,6 +405,8 @@ Json loosened(Json value, const Json schema)
         foreach (string key, v; value)
         {
             const field = schema["properties"].type == Json.Type.object ? schema["properties"][key] : Json.undefined;
+            // Left empty where an empty text says nothing, as a reference or one of a few words: the same as left out.
+            if (v == Json("") && field.type == Json.Type.object && (field["type"] != Json("string") || field["enum"].type == Json.Type.array) && !demanded(schema, key)) continue;
             loose[key] = field.type == Json.Type.object ? loosened(v, field) : v;
         }
         return loose;
@@ -466,4 +474,7 @@ unittest
     const schema = parseJsonString(`{"type":"object","properties":{"n":{"type":"integer"},"on":{"type":"boolean"},"tags":{"type":"array","items":{"type":"string"}},"ref":{"type":["string","number"]}}}`);
     assert(loosened(parseJsonString(`{"n":"12","on":"true","tags":"[\"a\"]","ref":"12","more":"1"}`), schema) == parseJsonString(`{"n":12,"on":true,"tags":["a"],"ref":"12","more":"1"}`));
     assert(loosened(parseJsonString(`{"n":"many","on":"maybe","tags":"a"}`), schema) == parseJsonString(`{"n":"many","on":"maybe","tags":"a"}`));
+    // What was left empty was left out, unless it is asked for or an empty text means something.
+    const lax = parseJsonString(`{"type":"object","required":["must"],"properties":{"must":{"type":["string","number"]},"ref":{"type":["string","number"]},"n":{"type":"integer"},"kind":{"type":"string","enum":["a"]},"who":{"type":"string"}}}`);
+    assert(loosened(parseJsonString(`{"must":"","ref":"","n":"","kind":"","who":""}`), lax) == parseJsonString(`{"must":"","who":""}`));
 }
