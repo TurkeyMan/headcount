@@ -113,6 +113,7 @@ struct RoleView
     ExhaustionMigration exhaustion_migration;
     WorkerModelPair[] worker_model_pairs;
     ModelChoices role_model_choices;
+    string model_choices_version; /// what position_define takes back as expected_model_choices_version
     Nullable!CodexSandbox codex_sandbox;
     bool codex_sandbox_editable;
     CodexSandbox codex_sandbox_default;
@@ -187,7 +188,7 @@ private RoleView roleView(Company company, Position p, bool sandboxEditable, Acc
         id: p.id, slug: p.slug, title: p.title, description: p.description, role_prompt: p.role_prompt, kind: p.kind,
         worker_models: p.workerModels, model: p.model.get(""), can_manage: p.can_manage, cross_company_send: p.cross_company_send, network: p.network, network_applies: true,
         exhaustion_migration: p.exhaustion_migration.get(ExhaustionMigration.off), worker_model_pairs: p.workerPairs,
-        role_model_choices: company.roles.choices(Nullable!Position(p)), codex_sandbox: p.codex_sandbox, codex_sandbox_editable: sandboxEditable,
+        role_model_choices: company.roles.choices(Nullable!Position(p)), model_choices_version: Roles.modelsVersion(p), codex_sandbox: p.codex_sandbox, codex_sandbox_editable: sandboxEditable,
         codex_sandbox_default: hostCodexSandbox(), workdirs: folderView(company.roles.folders(p.id), p.codex_sandbox),
         reports_to: p.reports_to.isNull ? "" : company.org.position(p.reports_to.get).slug,
         account: p.account_id.isNull ? "" : company.accounts.get(p.account_id.get).name,
@@ -1178,6 +1179,21 @@ unittest
     use("context_set", `{"key":"note","value":"One","expected_updated_at":""}`, 200);
     late = use("context_set", `{"key":"note","value":"Mine","expected_updated_at":""}`, 409);
     assert(late["code"] == "VERSION_CHANGED" && company.memories.get(company.org.staff(manu), "me", "note").value == "One");
+
+    string read()
+    {
+        const got = web.serve(testRequest("GET", "/api/positions", cookie));
+        return parseJsonString(got.text)[].filter!(r => r["slug"] == "coder").front["model_choices_version"].get!string;
+    }
+    use("position_define", `{"slug":"coder","title":"Coder","expected_model_choices_version":""}`, 200);
+    const version_ = read();
+    use("position_define", `{"slug":"coder","worker_models":["opus-5"],"expected_model_choices_version":"` ~ version_ ~ `"}`, 200);
+    foreach (stale; [version_, ""])
+    {
+        late = use("position_define", `{"slug":"coder","title":"Mine","worker_models":[],"expected_model_choices_version":"` ~ stale ~ `"}`, 409);
+        assert(late["code"] == "VERSION_CHANGED" && company.org.position("coder").title == "Coder" && company.org.position("coder").workerModels == ["opus-5"]);
+    }
+    assert(read() != version_);
 }
 
 unittest
