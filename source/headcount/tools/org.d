@@ -123,6 +123,8 @@ struct PositionDefine
     Change!CodexSandbox codex_sandbox;
     @doc("What happens to an agent's waiting work when its account runs out of quota. off or null (the default): it waits for the account. swap: the same session moves to another eligible account/model from this role, keeping its history. handover: a fresh session of the same agent starts there from a host-written brief. Agents whose own account is set, or whose account and model are pinned, always wait. Not applied in a company whose turns run through a coordinated provider.")
     Change!ExhaustionMigration exhaustion_migration;
+    @doc("The model_choices_version you read the role with, or empty when there was none: if its accounts or models were changed since, nothing is saved")
+    Nullable!string expected_model_choices_version;
 }
 
 @tool("position_define", `Create or update a position (role). Requires management rights. kind "worker" makes it a pool that worker_spawn draws temporary staff from.`)
@@ -135,7 +137,7 @@ string positionDefine(ref Caller c, PositionDefine a)
     DefineRole p = {
         slug: a.slug, title: a.title, description: a.description, role_prompt: a.role_prompt, reports_to: a.reports_to, kind: a.kind, model: a.model, can_manage: a.can_manage,
         account: a.account, expertise: a.expertise, worker_models: a.worker_models, network: a.network, codex_sandbox: a.codex_sandbox,
-        exhaustion_migration: a.exhaustion_migration, cross_company_send: a.cross_company_send, project: a.project,
+        exhaustion_migration: a.exhaustion_migration, cross_company_send: a.cross_company_send, project: a.project, expected: a.expected_model_choices_version,
     };
     if (!a.worker_model_pairs.isNull)
     {
