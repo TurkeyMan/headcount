@@ -26,11 +26,22 @@ enum USAGE = "usage: headcount <command>
                             belongs to the program that started it: it stops when it reads a line saying stop on standard
                             input or that input ends, and exits with 42 when it is to be started again; it exits with
                             43 when its port is taken, and with 44 when another server is running its company
+  service [--log <file>] [serve's flags...]
+                            keep the server of this installation running: start it again when it fails, and try an update
+                            that was put in place, going back to the version before when it does not work; it writes to
+                            headcount.log beside the program, or to standard output under systemd or with --log -
+  backup [--before <version>] [serve's flags...]
+                            copy the server's databases into a new folder in update-backups of its home, as they stand now
+  restore <folder>          put them back from such a folder, while the server is stopped; those they replace stay beside them
+  update <archive> [--sha256 <sum>]
+  update --back             put a version, or the one before, in place for the service of this installation; it is tried
+                            when the service is next started
   stop [--config <file>] [--within 60]
                             ask the server running here to stop, ending its turns so that the next one resumes them,
                             and wait for it to go
   mcp [--as <handle>]       serve the tools on standard input and output: as the session named by HARNESS_SESSION and
-                            HARNESS_TOKEN, else as that person";
+                            HARNESS_TOKEN, else as that person
+  version                   say which version this is, and which libraries it runs with";
 
 // The value of `--name value` in the arguments, removing both; null when absent.
 private string flag(ref string[] args, string name)
@@ -88,6 +99,28 @@ private auto served(out string home)
         throw new HeadcountError("Provide a companies.json registry in the Serve home, or set HARNESS_HOME for single-company operation.");
     auto company = new Company(new DB(defaultCompany()));
     return [Opened(company, nameOf(company))];
+}
+
+/**
+ * The databases of the server that would run with these settings, by the names they are copied under. They are not
+ * migrated; that of a server's only company is opened, to learn the company's name.
+ */
+private string[string] databasesOf(string authDb, out string home)
+{
+    import std.file : exists, readText;
+    import std.path : buildPath;
+    import std.process : environment;
+    import headcount.company.context : CompanyContext, resolvePath;
+    import headcount.company.registry : parseRegistry;
+
+    const explicit = environment.get("HARNESS_SERVE_HOME", null);
+    home = explicit.length ? resolvePath(explicit) : defaultCompany().home;
+    string[string] databases = ["auth.db": authPath(home, authDb)];
+    const list = buildPath(home, "companies.json");
+    if (exists(list))
+        foreach (c; parseRegistry(readText(list)).companies) databases[c.id ~ ".db"] = new CompanyContext(c.home, c.id).dbPath;
+    else databases[defaultCompany().id ~ ".db"] = defaultCompany().dbPath;
+    return databases;
 }
 
 // Ask the server of this home to stop and wait for it to go. Its companies are not opened: this may be another version's program.
@@ -241,7 +274,7 @@ private int run(string[] args)
         const port = either(flag(args, "port"), "port"), authDb = flag(args, "auth-db"), max = either(flag(args, "max"), "max_agents");
         const noHost = toggle(args, "no-host"), attached = toggle(args, "attached");
         bool paused = toggle(args, "paused");
-        ushort listenOn;
+        ushort listenOn, pagesOn;
         size_t most = HostOptions.init.maxConcurrent;
         long slowSql;
         // All are looked at before anything is started or changed, wherever they were set.
@@ -249,6 +282,7 @@ private int run(string[] args)
         {
             paused = paused || truthy(settings.get("paused", ""), "paused");
             listenOn = cast(ushort) wholeNumber(port.length ? port : environment.get("PORT", "4780"), "port", 0, ushort.max);
+            if (auto pages = settings.get("web_port", null)) pagesOn = cast(ushort) wholeNumber(pages, "web_port", 1, ushort.max);
             if (max.length) most = cast(size_t) wholeNumber(max, "max_agents", 1, 1000);
             if (auto slow = environment.get("HEADCOUNT_SLOW_SQL_MS", null)) slowSql = wholeNumber(slow, "slow_sql_ms", 1, int.max);
         }
@@ -275,7 +309,10 @@ private int run(string[] args)
         scope (exit) store.close();
         Mount[] mounts;
         foreach (c; companies) mounts ~= Mount(c.company.db.context.id, c.name, c.company);
-        auto web = new Web(store, mounts, new WebFiles(webDir), listenOn);
+        auto pages = new WebFiles(webDir);
+        if (pagesOn && !webDir.length) throw new HeadcountError("web_port needs a web client: set web_dir to its folder.");
+        if (pagesOn && pagesOn == listenOn) throw new HeadcountError("web_port must be another port than the server's own.");
+        auto web = new Web(store, mounts, pagesOn ? new WebFiles : pages, listenOn);
         web.routes = companyRoutes();
         web.remember = rememberLifetime(environment.get("HARNESS_REMEMBER_DAYS", "30"));
         // Diagnostics: HEADCOUNT_LOG_REQUESTS=1 reports each request's cost, HEADCOUNT_SLOW_SQL_MS=n each statement of n ms or more.
@@ -290,6 +327,8 @@ private int run(string[] args)
 
             web.allowedOrigins = origins.split(",").map!(o => exactOrigin(o.strip, "HARNESS_ALLOWED_ORIGINS")).array;
         }
+        if (pagesOn)
+            foreach (name; ["127.0.0.1", "localhost"]) web.allowedOrigins ~= "http://" ~ name ~ ":" ~ pagesOn.to!string;
         // The port is taken before anything is changed or any agent is run: a server that cannot answer must not act on the
         // companies either. One started to take over from another that is stopping finds the port still held for a moment.
         typeof(listen(web)) listener;
@@ -314,7 +353,18 @@ private int run(string[] args)
         }
         // Given no port of its own it was handed a free one, by which it knows a request is meant for it.
         if (!web.port) web.port = listener.bindAddresses[0].port;
-        if (paused && company.sessions.hold().isNull)
+        typeof(listen(web)) pagesListener;
+        scope (exit) pagesListener.stopListening();
+        if (pagesOn)
+        {
+            import headcount.web.server : listenForPages;
+
+            try pagesListener = listenForPages(pages, web.publicOrigin.length ? web.publicOrigin : "http://127.0.0.1:" ~ web.port.to!string, pagesOn);
+            catch (Exception) throw new CannotServe(CannotServe.Because.portTaken, "Port " ~ pagesOn.to!string ~ " could not be listened on for the web client. Set web_port to another.");
+        }
+        web.startsPaused = paused;
+        import headcount.company.founding : unfounded;
+        if (paused && !company.unfounded && company.sessions.hold().isNull)
             company.sessions.holdAll(StaffId(company.db.get("SELECT owner_id FROM company")["owner_id"].get!long), true);
         // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
         company.workdirs.shared_ = hostSharedFolders();
@@ -335,6 +385,20 @@ private int run(string[] args)
                 bool[string] live;
                 foreach (row; c.company.db.all("SELECT credential_ref FROM forge_accounts WHERE credential_ref IS NOT NULL")) live[row["credential_ref"].get!string] = true;
                 tokens.reconcile(c.company.db.context.id, live);
+            }
+        }
+        if (attached)
+        {
+            import headcount.about : VERSION;
+            import headcount.forge.http : Network;
+            import headcount.service.supervisor : ROOT_VARIABLE;
+            import headcount.service.update : Updates;
+
+            // Run by the service of an installation, it can fetch the version that takes its place. What it starts has no part in that.
+            if (const root = environment.get(ROOT_VARIABLE, null))
+            {
+                environment.remove(ROOT_VARIABLE);
+                web.updates = new Updates(root, VERSION, new Network);
             }
         }
         // A host runs a company's agents. Without them the server only answers.
@@ -380,7 +444,12 @@ private int run(string[] args)
                         again = true;
                         exitEventLoop();
                     };
-                    options.halt = () => exitEventLoop();
+                    options.halt = {
+                        import headcount.service.supervisor : ASKED_TO_STOP;
+
+                        say(ASKED_TO_STOP);
+                        exitEventLoop();
+                    };
                 }
                 else
                 {
@@ -437,7 +506,10 @@ private int run(string[] args)
         }
         web.settings = [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", most.to!string],
             ["Settings file", settingsFile.length ? settingsFile : "none"], ["Web client", webDir.length ? webDir : "none"]];
-        writeln("Headcount is answering at http://127.0.0.1:", web.port, webDir is null ? " (API only: no web client directory given)" : "");
+        import headcount.service.supervisor : ANSWERING;
+
+        writeln(ANSWERING, "http://127.0.0.1:", web.port, web.publicly || pagesOn ? (web.publicly ? " (for " ~ web.publicOrigin ~ ", and only who signs in" : " (without pages")
+            ~ (pagesOn ? "; the web client is at http://127.0.0.1:" ~ pagesOn.to!string : "") ~ ")" : webDir is null ? " (API only: no web client directory given)" : "");
         stdout.flush();
         {
             import headcount.host.attached : START_AGAIN;
@@ -445,6 +517,48 @@ private int run(string[] args)
             const left = runEventLoop();
             return again && attached ? START_AGAIN : left;
         }
+    case "service":
+        import headcount.service : runService;
+
+        const log = flag(args, "log");
+        return runService(args, log);
+    case "backup":
+        import std.file : exists;
+        import std.path : buildPath;
+        import headcount.config : ConfigError, loadConfig;
+        import headcount.service.update : COPIED, copyAside;
+
+        // What else a server is started with has no bearing on where its databases are.
+        string settingsFile, home;
+        try loadConfig(flag(args, "config"), settingsFile);
+        catch (ConfigError e) throw new HeadcountError(e.msg);
+        const before = flag(args, "before");
+        auto databases = databasesOf(flag(args, "auth-db"), home);
+        foreach (name; databases.keys)
+            if (!databases[name].exists) databases.remove(name);
+        writeln(COPIED, copyAside(databases, buildPath(home, "update-backups"), before.length ? before : "now"));
+        return 0;
+    case "restore":
+        import std.path : dirName;
+        import headcount.company.context : CompanyContext;
+        import headcount.company.host : hostIn;
+        import headcount.service.update : placesOf, putBack;
+
+        if (!args.length) throw new HeadcountError(USAGE);
+        const from = args[0];
+        // One made since then is not among them, and stays.
+        foreach (name, path; placesOf(from))
+            if (const pid = hostIn(new CompanyContext(path.dirName, name))) throw new HeadcountError("The server is running (process " ~ pid.to!string ~ "). Stop it first.");
+        putBack(from);
+        writeln("The databases are again as they were copied to ", from);
+        return 0;
+    case "update":
+        import headcount.service : updateHere;
+
+        const sum = flag(args, "sha256"), back = toggle(args, "back");
+        if (args.length != (back ? 0 : 1)) throw new HeadcountError(USAGE);
+        writeln("Version ", updateHere(back ? null : args[0], sum), " is in place. Restart the service to run it.");
+        return 0;
     case "stop":
         import std.conv : to;
         import headcount.config : ConfigError, loadConfig;
@@ -474,6 +588,11 @@ private int run(string[] args)
             person = named.id;
         }
         serveStdio(new McpServer(allTools()), identify(company, environment.toAA, person));
+        return 0;
+    case "version", "--version":
+        import headcount.about : about;
+
+        writeln(about());
         return 0;
     case "help", "--help", "-h":
         writeln(USAGE);

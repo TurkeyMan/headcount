@@ -2,5 +2,5 @@ node_modules/
 data/
 bin/
 .dub/
-third_party/sqlite/build/
-third_party/zstd/build/
+dist/
+third_party/*/build/
