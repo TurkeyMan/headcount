@@ -106,8 +106,8 @@ private string[] noteFiles(string dir)
     return names;
 }
 
-// How many names a file has.
-private size_t namesOf(string path)
+/// How many names a file has: with more than one, a change of it is a change somewhere else too.
+size_t namesOf(string path)
 {
     version (Windows)
     {
