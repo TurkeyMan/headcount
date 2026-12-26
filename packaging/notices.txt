@@ -1,0 +1,16 @@
+Headcount is built with the work of others. This file names it and gives the terms it is used under.
+
+SQLite is in the public domain: https://www.sqlite.org/copyright.html
+
+Under the Boost Software License 1.0, which is given in full with "d2sqlite3" below:
+- The D runtime and standard library: Copyright © the D Language Foundation and its contributors.
+- taggedalgebraic: Copyright © 2015 Sönke Ludwig.
+- stdx-allocator: Copyright © 2017 Team Phobos.
+
+Under the MIT license, which is given in full with "vibe-d" below:
+- vibe-http: Copyright © 2012-2024 Sönke Ludwig.
+
+Under the OpenSSL license, which is given in full with "OpenSSL" below:
+- openssl: the D declarations of OpenSSL, by the Deimos project.
+
+Everything else brings its own terms, which follow.

@@ -1,0 +1,333 @@
+/**
+ * Files below a folder that somebody else may be changing.
+ *
+ * An agent names files in its home for the server to copy, and the server may read and write far more than the
+ * agent. A name checked first and opened afterwards can lead elsewhere by then, through a link put in its way.
+ * So on POSIX nothing here is checked by name: each folder is opened from the one that holds it, without
+ * following a link, and what was opened is what is read or written. On Windows, where an agent has the
+ * server's own access to the disk, the real names are compared.
+ */
+module headcount.beneath;
+
+import std.algorithm : any;
+import std.path : buildPath, isRooted, pathSplitter;
+import std.stdio : File;
+
+/// A path that cannot be taken: through a link, or out of its folder.
+final class NotBeneath : Exception
+{
+    this(string msg) @safe pure nothrow
+    {
+        super(msg);
+    }
+}
+
+private void refuseOutside(string path)
+{
+    if (!path.length || path.isRooted || path.pathSplitter.any!(part => part == "..")) throw new NotBeneath("Not a path within the folder: " ~ path);
+}
+
+/**
+ * Copy a file, or a folder with all it holds, from below one folder to below another, and return the bytes
+ * copied. Folders on the way to the copy are made. Links inside the folder copied are left out, and so is
+ * whatever is neither a file nor a folder. Throws `NotBeneath` when a link stands in either path.
+ */
+long copyBeneath(string from, string source, string to, string dest)
+{
+    refuseOutside(source);
+    refuseOutside(dest);
+    version (Posix)
+    {
+        auto base = Held.folder(from), at = base.follow(source.dirOf);
+        auto item = at.open(source.lastOf);
+        auto into = Held.folder(to).follow(dest.dirOf, true);
+        return copyHeld(item, into, dest.lastOf);
+    }
+    else
+    {
+        import std.file : copy, dirEntries, getSize, isDir, isSymlink, mkdirRecurse, SpanMode;
+        import std.path : baseName, dirName;
+        import headcount.agent.profile : canonical;
+        import headcount.company.vault : within;
+
+        static void inside(string root, string path)
+        {
+            const realRoot = canonical(root), real_ = canonical(path);
+            if (!realRoot.length || !real_.length || !within(realRoot, real_)) throw new NotBeneath("A link leads out of the folder: " ~ path);
+        }
+
+        static long tree(string source, string dest)
+        {
+            if (source.isSymlink) return 0;
+            if (!source.isDir)
+            {
+                copy(source, dest);
+                return getSize(dest);
+            }
+            mkdirRecurse(dest);
+            long bytes;
+            foreach (entry; dirEntries(source, SpanMode.shallow, false)) bytes += tree(entry.name, buildPath(dest, entry.name.baseName));
+            return bytes;
+        }
+
+        const a = buildPath(from, source), b = buildPath(to, dest);
+        if (a.isSymlink) throw new NotBeneath("A link leads out of the folder: " ~ a);
+        inside(from, a);
+        inside(to, b);
+        mkdirRecurse(b.dirName);
+        return tree(a, b);
+    }
+}
+
+/**
+ * Open a file already known by its real name, to read it. Throws `NotBeneath` when that name has since come to
+ * lead to another file, and when it is no ordinary file.
+ */
+File openReal(string path)
+{
+    version (Posix)
+    {
+        import core.sys.posix.fcntl : AT_FDCWD;
+
+        auto held = Held.open(AT_FDCWD, path);
+        if (!held.isFile || held.realName != path) throw new NotBeneath("No longer the file it was: " ~ path);
+        File file;
+        file.fdopen(held.fd, "rb");
+        held.fd = -1;
+        return file;
+    }
+    else return File(path, "rb");
+}
+
+version (Posix)
+{
+    import core.stdc.errno : EEXIST, EINTR, ELOOP, ENOENT, ENOTDIR, errno;
+    import core.sys.posix.fcntl;
+    import core.sys.posix.sys.stat;
+    import core.sys.posix.unistd : close, posixRead = read, posixWrite = write;
+    import std.string : fromStringz, toStringz;
+
+    private enum LINKLESS = O_NOFOLLOW | O_CLOEXEC;
+
+    private string dirOf(string path)
+    {
+        import std.path : dirName;
+
+        const dir = path.dirName;
+        return dir == "." ? null : dir;
+    }
+
+    private string lastOf(string path)
+    {
+        import std.path : baseName;
+
+        return path.baseName;
+    }
+
+    /// A file or folder held open.
+    private struct Held
+    {
+        private int fd = -1;
+        private stat_t seen;
+
+        @disable this(this);
+
+        ~this()
+        {
+            if (fd >= 0) close(fd);
+        }
+
+        static Held taken(int fd, string name)
+        {
+            import std.exception : ErrnoException;
+
+            if (fd < 0)
+            {
+                if (errno == ELOOP || errno == ENOTDIR) throw new NotBeneath("A link stands in the way: " ~ name);
+                throw new ErrnoException("Could not open " ~ name);
+            }
+            Held h;
+            h.fd = fd;
+            if (fstat(fd, &h.seen)) throw new ErrnoException("Could not look at " ~ name);
+            return h;
+        }
+
+        /// The folder everything else is opened from. Its own name is trusted, and followed.
+        static Held folder(string path) => taken(.open(path.toStringz, O_RDONLY | O_DIRECTORY | O_CLOEXEC), path);
+
+        // Not to wait: a pipe with nobody at its other end would hold the server up.
+        static Held open(int at, string name) => taken(openat(at, name.toStringz, O_RDONLY | O_NONBLOCK | LINKLESS), name);
+
+        Held open(string name) => open(fd, name);
+
+        bool isFile() const => S_ISREG(seen.st_mode);
+        bool isFolder() const => S_ISDIR(seen.st_mode);
+
+        /// The folder a path below this one leads to, made where it is missing if asked.
+        Held follow(string path, bool make = false)
+        {
+            Held at = taken(openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC), path);
+            foreach (part; path.pathSplitter)
+            {
+                if (part == ".") continue;
+                if (make) mkdirat(at.fd, part.toStringz, octal!777);
+                auto next = taken(openat(at.fd, part.toStringz, O_RDONLY | O_DIRECTORY | LINKLESS), part);
+                swap(at, next);
+            }
+            return at;
+        }
+
+        private static void swap(ref Held a, ref Held b)
+        {
+            import std.algorithm : swap;
+
+            swap(a.fd, b.fd);
+            swap(a.seen, b.seen);
+        }
+
+        size_t read(ubyte[] into)
+        {
+            import std.exception : ErrnoException;
+
+            for (;;)
+            {
+                const n = posixRead(fd, into.ptr, into.length);
+                if (n >= 0) return n;
+                if (errno != EINTR) throw new ErrnoException("Could not read a file");
+            }
+        }
+
+        void write(const(ubyte)[] bytes)
+        {
+            import std.exception : ErrnoException;
+
+            while (bytes.length)
+            {
+                const n = posixWrite(fd, bytes.ptr, bytes.length);
+                if (n >= 0) bytes = bytes[n .. $];
+                else if (errno != EINTR) throw new ErrnoException("Could not write a file");
+            }
+        }
+
+        /// The name the system has for what is held.
+        string realName() const
+        {
+            import std.conv : to;
+            import std.file : readLink;
+
+            return readLink("/proc/self/fd/" ~ fd.to!string);
+        }
+
+        /// The names a folder holds.
+        string[] names()
+        {
+            import core.sys.posix.dirent : closedir, DIR, dirent, readdir;
+            import std.exception : ErrnoException;
+
+            auto own = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            auto dir = own < 0 ? null : fdopendir(own);
+            if (dir is null)
+            {
+                if (own >= 0) close(own);
+                throw new ErrnoException("Could not list a folder");
+            }
+            scope (exit) closedir(dir);
+            string[] all;
+            while (auto entry = readdir(dir))
+            {
+                const name = entry.d_name.ptr.fromStringz.idup;
+                if (name != "." && name != "..") all ~= name;
+            }
+            return all;
+        }
+    }
+
+    // Not in every version of the runtime's bindings.
+    private extern (C) nothrow @nogc
+    {
+        import core.sys.posix.dirent : DIR;
+
+        DIR* fdopendir(int);
+        int mkdirat(int, const char*, mode_t);
+    }
+
+    private long copyHeld(ref Held item, ref Held into, string name)
+    {
+        if (item.isFolder)
+        {
+            if (mkdirat(into.fd, name.toStringz, octal!777) && errno != EEXIST)
+            {
+                import std.exception : ErrnoException;
+
+                throw new ErrnoException("Could not make the folder " ~ name);
+            }
+            auto dest = Held.taken(openat(into.fd, name.toStringz, O_RDONLY | O_DIRECTORY | LINKLESS), name);
+            long bytes;
+            foreach (inner; item.names)
+            {
+                stat_t s;
+                if (fstatat(item.fd, inner.toStringz, &s, AT_SYMLINK_NOFOLLOW) || !(S_ISREG(s.st_mode) || S_ISDIR(s.st_mode))) continue;
+                auto next = item.open(inner);
+                if (next.isFile || next.isFolder) bytes += copyHeld(next, dest, inner);
+            }
+            return bytes;
+        }
+        if (!item.isFile) throw new NotBeneath("Neither a file nor a folder: " ~ name);
+        // An earlier copy is replaced, never written into: its name may be another file's by now.
+        unlinkat(into.fd, name.toStringz, 0);
+        auto dest = Held.taken(openat(into.fd, name.toStringz, O_WRONLY | O_CREAT | O_EXCL | LINKLESS, item.seen.st_mode & octal!777), name);
+        long bytes;
+        ubyte[65_536] part = void;
+        while (const n = item.read(part[]))
+        {
+            dest.write(part[0 .. n]);
+            bytes += n;
+        }
+        return bytes;
+    }
+
+    private import std.conv : octal;
+    private import core.sys.posix.unistd : unlinkat;
+}
+
+unittest
+{
+    import std.exception : assertThrown;
+    import std.file : exists, mkdirRecurse, readText, rmdirRecurse, tempDir, write;
+
+    import headcount.company.context : realPath;
+
+    const root = realPath(tempDir).buildPath("headcount-beneath-test");
+    if (exists(root)) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    const home = buildPath(root, "home"), kept = buildPath(root, "kept");
+    mkdirRecurse(buildPath(home, "report", "data"));
+    mkdirRecurse(kept);
+    write(buildPath(home, "report", "summary.md"), "Fast.");
+    write(buildPath(home, "report", "data", "runs.csv"), "1,2,3\n");
+    write(buildPath(root, "secret"), "Not theirs.");
+
+    assert(copyBeneath(home, "report", kept, buildPath("1", "report")) == 11 && readText(buildPath(kept, "1", "report", "data", "runs.csv")) == "1,2,3\n");
+    assert(copyBeneath(home, buildPath("report", "summary.md"), kept, "summary.md") == 5 && copyBeneath(home, buildPath("report", "summary.md"), kept, "summary.md") == 5);
+    assertThrown!NotBeneath(copyBeneath(home, buildPath("..", "secret"), kept, "x"));
+    assertThrown!NotBeneath(copyBeneath(home, buildPath(root, "secret"), kept, "x"));
+    assertThrown!NotBeneath(copyBeneath(home, "report", kept, buildPath("..", "x")));
+    assert(openReal(buildPath(root, "secret")).readln == "Not theirs.");
+
+    version (Posix)
+    {
+        import std.file : symlink;
+
+        // A link is no way out, whether it is what was named, on the way to it, or on the way to the copy.
+        symlink(root, buildPath(home, "out"));
+        symlink(buildPath(root, "secret"), buildPath(home, "report", "link"));
+        assertThrown!NotBeneath(copyBeneath(home, "out", kept, "x"));
+        assertThrown!NotBeneath(copyBeneath(home, buildPath("out", "secret"), kept, "x"));
+        assertThrown!NotBeneath(copyBeneath(home, buildPath("report", "link"), kept, "x"));
+        assertThrown!NotBeneath(copyBeneath(kept, "summary.md", home, buildPath("out", "secret")));
+        assert(copyBeneath(home, "report", kept, "again") == 11 && !buildPath(kept, "again", "link").exists && readText(buildPath(root, "secret")) == "Not theirs.");
+        // One put where the copy is to go is replaced, and not written through.
+        assert(copyBeneath(kept, "summary.md", home, buildPath("report", "link")) == 5 && readText(buildPath(root, "secret")) == "Not theirs.");
+        assertThrown!NotBeneath(openReal(buildPath(home, "out", "secret")));
+    }
+}
