@@ -2,10 +2,11 @@
 module headcount.company.vault;
 
 import std.conv : to;
-import std.file : copy, dirEntries, exists, getSize, isDir, isSymlink, mkdirRecurse, SpanMode;
+import std.file : exists, mkdirRecurse;
 import std.path : absolutePath, baseName, buildNormalizedPath, buildPath, dirName, dirSeparator, filenameCmp, isAbsolute, relativePath;
 import std.typecons : Nullable;
 
+import headcount.beneath : copyBeneath;
 import headcount.db : DB, found, now;
 import headcount.company : Company;
 import headcount.company.events : Emit;
@@ -17,6 +18,7 @@ struct Keep
     StaffId by;
     SessionId session; /// the session keeping it, zero for none
     string source; /// the file or folder, as a full path
+    string beneath; /// the folder it must lie in, no link leading out of it; empty for anywhere
     string title, description;
     string[] tags;
     Nullable!TicketId ticket;
@@ -50,23 +52,10 @@ bool within(string folder, string path)
     return target.length > root.length + 1 && !filenameCmp(target[0 .. root.length], root) && (target[root.length] == '/' || target[root.length] == '\\');
 }
 
-/**
- * Copy a file or a folder with all it holds, and return the bytes copied. Links are left out: a link need not
- * stay within what was asked for, and what it points to is not the caller's to copy by naming the link.
- */
-long copyTree(string from, string to)
+private string made(string folder)
 {
-    if (from.isSymlink) return 0;
-    if (!from.isDir)
-    {
-        mkdirRecurse(to.dirName);
-        copy(from, to);
-        return getSize(to);
-    }
-    mkdirRecurse(to);
-    long bytes;
-    foreach (entry; dirEntries(from, SpanMode.shallow, false)) bytes += copyTree(entry.name, buildPath(to, entry.name.baseName));
-    return bytes;
+    mkdirRecurse(folder);
+    return folder;
 }
 
 final class Vault
@@ -89,7 +78,8 @@ final class Vault
         const name = "V-" ~ id.to!string;
         // The stored path is written with the host's separator, as it always has been.
         const rel = id.to!string ~ dirSeparator ~ k.source.buildNormalizedPath.baseName;
-        const bytes = copyTree(k.source, buildPath(company.context.vaultDir, rel));
+        const from = k.beneath.length ? k.beneath : k.source.buildNormalizedPath.dirName;
+        const bytes = copyBeneath(from, relativePath(k.source.absolutePath.buildNormalizedPath, from.absolutePath.buildNormalizedPath), made(company.context.vaultDir), rel);
         db.run("UPDATE vault SET rel_path=?, bytes=? WHERE id=?", rel, bytes, id);
         if (k.tags.length) company.tags.set(company.refer(id), k.tags);
         if (!k.ticket.isNull) company.links.link("T-" ~ k.ticket.get.to!string, name, k.by);
@@ -135,7 +125,7 @@ final class Vault
     {
         const from = path(id);
         const dest = buildPath(home, "vault", "V-" ~ id.to!string, fileName(from));
-        copyTree(from, dest);
+        copyBeneath(from.dirName, from.baseName, made(home), relativePath(dest, home));
         return relativePath(dest, home);
     }
 
