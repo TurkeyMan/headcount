@@ -29,6 +29,7 @@ import headcount.company.events : BROADCAST_TYPE, Emit, PendingNotice;
 import headcount.company.sessions : switchState;
 import headcount.company.startup : StartupGuidanceError;
 import headcount.company.types;
+import headcount.agent.sandbox : Sight;
 import headcount.company.workdirs : Workspace;
 import headcount.db : DB, found, now;
 import headcount.host.claim : Claim, claim;
@@ -55,11 +56,14 @@ version (Windows)
 private long recordAsked(Json message)
 {
     import headcount.company.types : parseId;
+    import headcount.tools.kits : unfolded;
 
     try
     {
-        if (message["method"].opt!string != "tools/call" || message["params"]["name"].opt!string != "record_read") return 0;
-        const session = message["params"]["arguments"]["session"];
+        if (message["method"].opt!string != "tools/call") return 0;
+        auto args = message["params"]["arguments"];
+        if (unfolded(message["params"]["name"].opt!string, args) != "record_read") return 0;
+        const session = args["session"];
         return session.type == Json.Type.int_ ? session.get!long : parseId(session.get!string);
     }
     catch (Exception) return 0; // the tool says what is wrong with it
@@ -72,6 +76,8 @@ unittest
     long asked(string text) => recordAsked(parseJsonString(text));
     assert(asked(`{"method":"tools/call","params":{"name":"record_read","arguments":{"session":"S-12"}}}`) == 12);
     assert(asked(`{"method":"tools/call","params":{"name":"record_read","arguments":{"session":12}}}`) == 12);
+    assert(asked(`{"method":"tools/call","params":{"name":"session","arguments":{"action":"record_read","args":{"session":"S-12"}}}}`) == 12);
+    assert(!asked(`{"method":"tools/call","params":{"name":"session","arguments":{"action":"list","args":{"session":"S-12"}}}}`));
     assert(!asked(`{"method":"tools/call","params":{"name":"record_read","arguments":{"session":"?"}}}`));
     assert(!asked(`{"method":"tools/call","params":{"name":"record_read"}}`) && !asked(`{"method":"tools/call","params":{"name":"inbox"}}`) && !asked(`{"method":"ping"}`));
 }
@@ -155,6 +161,8 @@ final class Turns
 
     /// Told when a session's turn is over, however it ended.
     void delegate(SessionId session) ended;
+    /// The repository mirrors a session's worktrees work in.
+    string[] delegate(const Session) mirrorsFor;
     /// Whether a notice is aimed at the agent; for the record of why a turn runs.
     bool delegate(StaffId staff, const PendingNotice notice) addressed;
     /// Told why an agent's session could not start.
@@ -383,6 +391,9 @@ final class Turns
             // A session taken in from outside carries on where it was run, while that folder is its worker's.
             spec.cwd = company.workdirs.launchDir(s, c.home);
             spec.additionalDirs = w.additionalDirectories.dup;
+            if (company.workdirs.confined)
+                spec.sight = Sight(true, w.writable ~ spec.cwd ~ (mirrorsFor is null ? null : mirrorsFor(s)), company.workdirs.readable,
+                    company.workdirs.protected_ ~ company.workdirs.settingsFile);
             spec.guidance = company.startup.guidance(s, me, w);
             auto backend = agentBackend(s.runtime.get("claude"));
             const state = switchState(s);
@@ -391,9 +402,9 @@ final class Turns
             spec.model = s.model.get("");
             if (!spec.model.length && !spec.clientModel && backend !is null && backend.hostModelVariable.length)
             {
-                import std.process : environment;
+                import headcount.config : configured;
 
-                spec.model = environment.get(backend.hostModelVariable, "");
+                spec.model = configured(backend.hostModelVariable, "");
             }
             // A hold can arrive after the claim, and a switch that failed leaves the turn on the account it was leaving.
             if (!account.isNull && !company.accounts.pause(account.get, spec.model).isNull)

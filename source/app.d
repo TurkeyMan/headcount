@@ -26,11 +26,24 @@ enum USAGE = "usage: headcount <command>
                             belongs to the program that started it: it stops when it reads a line saying stop on standard
                             input or that input ends, and exits with 42 when it is to be started again; it exits with
                             43 when its port is taken, and with 44 when another server is running its company
+  service [--log <file>] [serve's flags...]
+                            keep the server of this installation running: start it again when it fails, and try an update
+                            that was put in place, going back to the version before when it does not work; it writes to
+                            headcount.log beside the program, or to standard output under systemd or with --log -
+  backup [--before <version>] [serve's flags...]
+                            copy the server's databases into a new folder in update-backups of its home, as they stand now
+  restore <folder>          put them back from such a folder, while the server is stopped; those they replace stay beside them
+  update <archive> [--sha256 <sum>]
+  update --back             put a version, or the one before, in place for the service of this installation; it is tried
+                            when the service is next started
   stop [--config <file>] [--within 60]
                             ask the server running here to stop, ending its turns so that the next one resumes them,
                             and wait for it to go
+  settle [--config <file>]  make the companies of a server's home that was copied from another machine live in it: run it
+                            once after the copy, before the server is first started
   mcp [--as <handle>]       serve the tools on standard input and output: as the session named by HARNESS_SESSION and
-                            HARNESS_TOKEN, else as that person";
+                            HARNESS_TOKEN, else as that person
+  version                   say which version this is, and which libraries it runs with";
 
 // The value of `--name value` in the arguments, removing both; null when absent.
 private string flag(ref string[] args, string name)
@@ -75,6 +88,7 @@ private auto served(out string home)
     import std.process : environment;
     import std.string : strip;
     import headcount.company.context : resolvePath;
+    import headcount.company.founding : isPlaceholder;
     import headcount.company.registry : holdHome, openAll, Opened, readRegistry;
 
     const explicit = environment.get("HARNESS_SERVE_HOME", null);
@@ -86,8 +100,33 @@ private auto served(out string home)
     // A home that has users had companies too: without its list this is a mistake, not a new home.
     if (explicit !is null && environment.get("HARNESS_HOME", null) is null && exists(buildPath(home, "auth.db")) && !exists(defaultCompany().dbPath))
         throw new HeadcountError("Provide a companies.json registry in the Serve home, or set HARNESS_HOME for single-company operation.");
+    // The empty one of a new server is the server's own, and goes once the first company is founded. One that was there is somebody's.
+    const makes = explicit !is null && environment.get("HARNESS_HOME", null) is null && !exists(defaultCompany().dbPath);
     auto company = new Company(new DB(defaultCompany()));
+    if (makes) company.isPlaceholder();
     return [Opened(company, nameOf(company))];
+}
+
+/**
+ * The databases of the server that would run with these settings, by the names they are copied under. They are not
+ * migrated; that of a server's only company is opened, to learn the company's name.
+ */
+private string[string] databasesOf(string authDb, out string home)
+{
+    import std.file : exists, readText;
+    import std.path : buildPath;
+    import std.process : environment;
+    import headcount.company.context : CompanyContext, resolvePath;
+    import headcount.company.registry : parseRegistry;
+
+    const explicit = environment.get("HARNESS_SERVE_HOME", null);
+    home = explicit.length ? resolvePath(explicit) : defaultCompany().home;
+    string[string] databases = ["auth.db": authPath(home, authDb)];
+    const list = buildPath(home, "companies.json");
+    if (exists(list))
+        foreach (c; parseRegistry(readText(list)).companies) databases[c.id ~ ".db"] = new CompanyContext(c.home, c.id).dbPath;
+    else databases[defaultCompany().id ~ ".db"] = defaultCompany().dbPath;
+    return databases;
 }
 
 // Ask the server of this home to stop and wait for it to go. Its companies are not opened: this may be another version's program.
@@ -217,7 +256,7 @@ private int run(string[] args)
         import std.conv : to;
         import std.process : environment;
         import vibe.core.core : exitEventLoop, runEventLoop, setTaskStackSize;
-        import headcount.web.api : companyRoutes, hostSharedFolders;
+        import headcount.web.api : agentReadable, agentsConfined, companyRoutes, hostSharedFolders;
         import headcount.web.files : WebFiles;
         import headcount.web.server : exactOrigin, listen, Mount, Web;
         import headcount.web.signin : rememberLifetime;
@@ -225,7 +264,9 @@ private int run(string[] args)
         import std.stdio : stdout;
         import headcount.host : HostLoop, HostOptions;
 
-        import headcount.config : ConfigError, loadConfig, truthy, wholeNumber;
+        import std.algorithm : canFind, find;
+        import headcount.config : ConfigError, defaultConfigPath, loadConfig, truthy, wholeNumber;
+        import headcount.settings : LiveSettings;
 
         // A task's stack is taken from the system whole, and there is one for every request and event stream under way and
         // for every thread that wakes this one: the library's 16 MB each came to gigabytes. Nothing here goes deep, and what
@@ -238,18 +279,28 @@ private int run(string[] args)
         try settings = loadConfig(flag(args, "config"), settingsFile);
         catch (ConfigError e) throw new HeadcountError(e.msg);
         string either(string given, string key) => given.length ? given : settings.get(key, null);
+        // Those the command line gives stay as they are whatever becomes of the file.
+        string[string] given;
+        foreach (name, key; ["port": "port", "auth-db": "auth_db", "max": "max_agents", "paused": "paused", "web-dir": "web_dir"])
+        {
+            const rest = args.find("--" ~ name);
+            if (rest.length) given[key] = key == "paused" ? "true" : rest.length > 1 ? rest[1] : "";
+        }
         const port = either(flag(args, "port"), "port"), authDb = flag(args, "auth-db"), max = either(flag(args, "max"), "max_agents");
         const noHost = toggle(args, "no-host"), attached = toggle(args, "attached");
         bool paused = toggle(args, "paused");
-        ushort listenOn;
+        ushort listenOn, pagesOn;
         size_t most = HostOptions.init.maxConcurrent;
         long slowSql;
+        bool logged;
         // All are looked at before anything is started or changed, wherever they were set.
         try
         {
             paused = paused || truthy(settings.get("paused", ""), "paused");
             listenOn = cast(ushort) wholeNumber(port.length ? port : environment.get("PORT", "4780"), "port", 0, ushort.max);
+            if (auto pages = settings.get("web_port", null)) pagesOn = cast(ushort) wholeNumber(pages, "web_port", 1, ushort.max);
             if (max.length) most = cast(size_t) wholeNumber(max, "max_agents", 1, 1000);
+            logged = truthy(environment.get("HEADCOUNT_LOG_REQUESTS", ""), "log_requests");
             if (auto slow = environment.get("HEADCOUNT_SLOW_SQL_MS", null)) slowSql = wholeNumber(slow, "slow_sql_ms", 1, int.max);
         }
         catch (ConfigError e) throw new HeadcountError((settingsFile.length ? settingsFile ~ ": " : "") ~ e.msg);
@@ -262,34 +313,46 @@ private int run(string[] args)
         scope (exit) if (again && !attached)
         {
             import std.file : thisExePath;
+            import headcount.config : forgetConfig;
             import headcount.process : Console, Piped, Proc, Start;
 
+            forgetConfig();
             Proc.start([thisExePath(), "serve"] ~ asGiven, Piped.none, Start(console: Console.detached));
         }
         string serveHome;
         auto companies = served(serveHome);
         scope (exit) foreach (c; companies) c.company.close();
         // The first is the server's own: it alone restarts the program, and a pause of all its agents holds the others' too.
+        // Of a new server it is an empty one, whose place the first that is founded takes.
         auto company = companies[0].company;
         auto store = new SignIn(authPath(serveHome, authDb));
         scope (exit) store.close();
         Mount[] mounts;
         foreach (c; companies) mounts ~= Mount(c.company.db.context.id, c.name, c.company);
-        auto web = new Web(store, mounts, new WebFiles(webDir), listenOn);
+        auto pages = new WebFiles(webDir);
+        if (pagesOn && !webDir.length) throw new HeadcountError("web_port needs a web client: set web_dir to its folder.");
+        if (pagesOn && pagesOn == listenOn) throw new HeadcountError("web_port must be another port than the server's own.");
+        auto web = new Web(store, mounts, pagesOn ? new WebFiles : pages, listenOn);
         web.routes = companyRoutes();
         web.remember = rememberLifetime(environment.get("HARNESS_REMEMBER_DAYS", "30"));
         // Diagnostics: HEADCOUNT_LOG_REQUESTS=1 reports each request's cost, HEADCOUNT_SLOW_SQL_MS=n each statement of n ms or more.
-        web.logRequests = environment.get("HEADCOUNT_LOG_REQUESTS", "") == "1";
+        web.logRequests = logged;
         if (slowSql) DB.slowMs = slowSql;
         if (auto origin = environment.get("HARNESS_PUBLIC_ORIGIN", null)) web.publicOrigin = exactOrigin(origin, "HARNESS_PUBLIC_ORIGIN");
-        if (auto origins = environment.get("HARNESS_ALLOWED_ORIGINS", null))
+        string[] originsOf(string value)
         {
             import std.algorithm : map;
             import std.array : array, split;
             import std.string : strip;
 
-            web.allowedOrigins = origins.split(",").map!(o => exactOrigin(o.strip, "HARNESS_ALLOWED_ORIGINS")).array;
+            string[] all;
+            if (value.length) all = value.split(",").map!(o => exactOrigin(o.strip, "allowed_origins")).array;
+            if (pagesOn)
+                foreach (name; ["127.0.0.1", "localhost"]) all ~= "http://" ~ name ~ ":" ~ pagesOn.to!string;
+            return all;
         }
+
+        web.allowedOrigins = originsOf(environment.get("HARNESS_ALLOWED_ORIGINS", null));
         // The port is taken before anything is changed or any agent is run: a server that cannot answer must not act on the
         // companies either. One started to take over from another that is stopping finds the port still held for a moment.
         typeof(listen(web)) listener;
@@ -314,31 +377,130 @@ private int run(string[] args)
         }
         // Given no port of its own it was handed a free one, by which it knows a request is meant for it.
         if (!web.port) web.port = listener.bindAddresses[0].port;
-        if (paused && company.sessions.hold().isNull)
-            company.sessions.holdAll(StaffId(company.db.get("SELECT owner_id FROM company")["owner_id"].get!long), true);
-        // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
-        company.workdirs.shared_ = hostSharedFolders();
+        typeof(listen(web)) pagesListener;
+        scope (exit) pagesListener.stopListening();
+        if (pagesOn)
         {
-            // Forge tokens are kept beside the sign-in database, never in a company's own.
-            import headcount.forge.tokens : TokenStore;
-            import std.path : buildPath, dirName;
+            import headcount.web.server : listenForPages;
 
-            auto tokens = new TokenStore(environment.get("HARNESS_FORGE_TOKEN_STORE", buildPath(dirName(authPath(serveHome, authDb)), "github-credentials")));
-            foreach (c; companies)
+            try pagesListener = listenForPages(pages, web.publicOrigin.length ? web.publicOrigin : "http://127.0.0.1:" ~ web.port.to!string, pagesOn);
+            catch (Exception) throw new CannotServe(CannotServe.Because.portTaken, "Port " ~ pagesOn.to!string ~ " could not be listened on for the web client. Set web_port to another.");
+        }
+        web.startsPaused = paused;
+        import core.time : seconds;
+        import headcount.company.founding : Founding, unfounded;
+        if (paused && !company.unfounded && company.sessions.hold().isNull)
+            company.sessions.holdAll(StaffId(company.db.get("SELECT owner_id FROM company")["owner_id"].get!long), true);
+        import headcount.forge.tokens : TokenStore;
+        import std.path : buildPath, dirName;
+
+        // Forge tokens are kept beside the sign-in database, never in a company's own.
+        auto tokens = new TokenStore(environment.get("HARNESS_FORGE_TOKEN_STORE", buildPath(dirName(authPath(serveHome, authDb)), "github-credentials")));
+        // What the server gives each company it answers for.
+        void furnish(Company one)
+        {
+            // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
+            if (one is company) one.workdirs.shared_ = hostSharedFolders();
+            if (agentsConfined())
             {
-                // A listing of a client's sessions that fails says where it stopped.
-                c.company.imports.log = (string line) {
-                    try stderr.writeln(line);
-                    catch (Exception) {}
-                };
-                c.company.forgeAccounts.tokens = tokens;
-                bool[string] live;
-                foreach (row; c.company.db.all("SELECT credential_ref FROM forge_accounts WHERE credential_ref IS NOT NULL")) live[row["credential_ref"].get!string] = true;
-                tokens.reconcile(c.company.db.context.id, live);
+                import headcount.agent.sandbox : installFolder;
+                import std.path : absolutePath, buildNormalizedPath;
+
+                auto dirs = one.workdirs;
+                dirs.confined = true;
+                // Nor is any agent to be given the server's own folder, where its sign-ins are.
+                dirs.peerHomes ~= serveHome;
+                if (auto installed = installFolder()) dirs.peerHomes ~= installed;
+                if (settingsFile.length) dirs.settingsFile = buildNormalizedPath(absolutePath(settingsFile));
+                auto readable = agentReadable();
+                foreach (path; readable)
+                    if (dirs.refused(path)) throw new HeadcountError("agent_readable cannot name " ~ path ~ ": the server's or a company's own data is in it.");
+                dirs.readable = readable;
             }
+            // A listing of a client's sessions that fails says where it stopped.
+            one.imports.log = (string line) {
+                try stderr.writeln(line);
+                catch (Exception) {}
+            };
+            one.forgeAccounts.tokens = tokens;
+            bool[string] live;
+            foreach (row; one.db.all("SELECT credential_ref FROM forge_accounts WHERE credential_ref IS NOT NULL")) live[row["credential_ref"].get!string] = true;
+            tokens.reconcile(one.db.context.id, live);
+        }
+
+        foreach (c; companies) furnish(c.company);
+        if (agentsConfined())
+        {
+            import headcount.agent.sandbox : sandboxTrouble;
+
+            if (auto why = sandboxTrouble()) stderr.writeln("[host] no agent can run: " ~ why);
+        }
+        if (attached)
+        {
+            import headcount.about : VERSION;
+            import headcount.forge.http : Network;
+            import headcount.service.supervisor : ROOT_VARIABLE;
+            import headcount.service.update : Updates;
+
+            // Run by the service of an installation, it can fetch the version that takes its place. What it starts has no part in that.
+            if (const root = environment.get(ROOT_VARIABLE, null))
+            {
+                environment.remove(ROOT_VARIABLE);
+                web.updates = new Updates(root, VERSION, new Network);
+            }
+        }
+        // Its settings can be changed while it runs, by its administrators or in the file.
+        auto live = new LiveSettings(settingsFile.length ? settingsFile : defaultConfigPath(), settings, given);
+        live.log = (string line) {
+            writeln(line);
+            stdout.flush();
+        };
+        live.on("log_requests", (value) {
+            const wanted = value.length && truthy(value, "log_requests");
+            return { web.logRequests = wanted; };
+        });
+        live.on("slow_sql_ms", (value) {
+            const ms = value.length ? wholeNumber(value, "slow_sql_ms", 1, int.max) : -1;
+            return { DB.slowMs = ms; };
+        });
+        live.on("remember_days", (value) {
+            const lasts = rememberLifetime(value.length ? value : "30");
+            return { web.remember = lasts; };
+        });
+        live.on("allowed_origins", (value) {
+            auto origins = originsOf(value);
+            return { web.allowedOrigins = origins; };
+        });
+        live.on("account", (value) { return { foreach (c; companies) c.company.accounts.hostAccount = value; }; });
+        foreach (key; ["model", "codex_model"])
+            live.on(key, (value) { return { foreach (c; companies) c.company.runtimes.takeHostModels(); }; });
+        live.on("worker_workdirs", (value) {
+            auto folders = hostSharedFolders(value);
+            return { company.workdirs.shared_ = folders; };
+        });
+        // What only the next start uses is looked at as it would be then, so that no change made here keeps the server from starting.
+        live.startable = (values) {
+            string of(string key) => values.get(key, null);
+            if (of("web_port").length)
+            {
+                if (!of("web_dir").length) throw new ConfigError("web_port needs a web client: set web_dir to its folder.");
+                if (of("web_port").to!long == of("port").to!long) throw new ConfigError("web_port must be another port than the server's own.");
+            }
+            try if (of("public_origin").length) exactOrigin(of("public_origin"), "public_origin");
+            catch (Exception e) throw new ConfigError(e.msg);
+        };
+        web.settings = live;
+        {
+            import core.time : seconds;
+            import vibe.core.core : setTimer;
+
+            setTimer(3.seconds, () nothrow { live.reread(); }, true);
         }
         // A host runs a company's agents. Without them the server only answers.
         HostLoop[] hosts;
+        Company[string] running; // those with one, by ID
+        void delegate(Company) employ; // starts one for a company; null when the server only answers
+        size_t delegate() places = () => most; // how many turns may run at once
         if (!noHost)
         {
             import headcount.host.dispatch : Room;
@@ -365,9 +527,13 @@ private int run(string[] args)
             }
             // All the companies' turns run in one room, so that --max is the most the machine runs.
             auto room = new Room(most);
+            places = () => room.max;
+            live.on("max_agents", (value) {
+                const most = value.length ? cast(size_t) wholeNumber(value, "max_agents", 1, 1000) : HostOptions.init.maxConcurrent;
+                return { room.max = most; };
+            });
             // Companies that run on the same sign-in share what each learns of its usage and its limits.
-            auto signIns = companies.length > 1 ? new SignIns((string line) => say(line)) : null;
-            Company[string] running;
+            auto signIns = new SignIns((string line) => say(line));
             // Each call has its own `one`, which what it makes goes on using.
             HostLoop hostOf(Company one)
             {
@@ -380,7 +546,12 @@ private int run(string[] args)
                         again = true;
                         exitEventLoop();
                     };
-                    options.halt = () => exitEventLoop();
+                    options.halt = {
+                        import headcount.service.supervisor : ASKED_TO_STOP;
+
+                        say(ASKED_TO_STOP);
+                        exitEventLoop();
+                    };
                 }
                 else
                 {
@@ -396,19 +567,48 @@ private int run(string[] args)
                 return new HostLoop(one, options);
             }
 
-            foreach (c; companies)
-            {
-                auto host = hostOf(c.company);
+            employ = (Company one) {
+                import headcount.company.presence : Presence;
+
+                one.presence.places = () => Presence.Places(room.busy, room.max);
+                auto host = hostOf(one);
                 // A company that cannot start is left unscheduled; the server and the others carry on.
                 try drive(host, &say);
                 catch (Exception e)
                 {
-                    if (c.company is company) throw cast(HeadcountError) e is null ? new HeadcountError(e.msg) : e;
-                    say("[host] " ~ c.company.db.context.id ~ " is not scheduled: " ~ e.msg);
-                    continue;
+                    if (one is company) throw cast(HeadcountError) e is null ? new HeadcountError(e.msg) : e;
+                    say("[host] " ~ one.db.context.id ~ " is not scheduled: " ~ e.msg);
+                    return;
                 }
                 hosts ~= host;
-                running[c.company.db.context.id] = c.company;
+                running[one.db.context.id] = one;
+            };
+            foreach (c; companies) employ(c.company);
+            // New versions are looked for, and restarted into, as the administrators chose.
+            if (web.updates !is null)
+            {
+                import core.time : minutes;
+                import std.datetime.systime : Clock;
+                import std.datetime.timezone : UTC;
+                import vibe.core.core : setTimer;
+
+                string wrong;
+                setTimer(1.minutes, () nothrow {
+                    try
+                    {
+                        const next = web.updates.pass(Clock.currTime(UTC()), room.busy != 0);
+                        wrong = null;
+                        if (!next.length || again) return;
+                        say("[update] restarting into version " ~ next);
+                        again = true;
+                        exitEventLoop();
+                    }
+                    catch (Exception e)
+                    {
+                        if (e.msg != wrong) say("[update] " ~ e.msg);
+                        wrong = e.msg;
+                    }
+                }, true);
             }
             // A request that waits for the host sleeps as a task, and the host goes on.
             import core.time : Duration;
@@ -435,9 +635,50 @@ private int run(string[] args)
 
             whenLetGo(() nothrow { exitEventLoop(); });
         }
-        web.settings = [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", most.to!string],
+        web.founds = (const Founding given) {
+            import headcount.company.context : companyRootKey;
+            import headcount.company.founding : establish, vacate;
+            import headcount.company.registry : addCompany, Opened;
+
+            if (company.unfounded)
+            {
+                // One that was given a home by name is founded there.
+                if (companyRootKey(company.context.home) != companyRootKey(buildPath(serveHome, "company")))
+                {
+                    const founder = company.establish(given);
+                    companies[0] = Opened(company, nameOf(company), founder);
+                    return companies[0];
+                }
+                auto first = addCompany(serveHome, null, given);
+                // The empty one made way. It has had no agents, so that its host has nothing to wait for.
+                foreach (host; hosts) host.stop(0.seconds);
+                hosts = null;
+                running = null;
+                const left = company.context.home;
+                try if (!company.vacate) stderr.writeln("[serve] ", left, " is no longer used. Not everything in it is known to be the server's own, so it stays.");
+                catch (Exception e) stderr.writeln("[serve] ", left, " is no longer used, but could not be removed: ", e.msg);
+                company = first.company;
+                companies = [first];
+            }
+            else companies ~= addCompany(serveHome, companies, given);
+            auto made = companies[$ - 1];
+            furnish(made.company);
+            // It is founded and listed by now: one whose agents cannot start yet has them when the server starts again.
+            try if (employ !is null) employ(made.company);
+            catch (Exception e) stderr.writeln("[host] ", made.company.context.id, " is not scheduled: ", e.msg);
+            return made;
+        };
+        {
+            import headcount.company.registry : noRoom;
+
+            web.noRoom = noRoom(serveHome, companies);
+        }
+        web.facts = () => [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", places().to!string],
             ["Settings file", settingsFile.length ? settingsFile : "none"], ["Web client", webDir.length ? webDir : "none"]];
-        writeln("Headcount is answering at http://127.0.0.1:", web.port, webDir is null ? " (API only: no web client directory given)" : "");
+        import headcount.service.supervisor : ANSWERING;
+
+        writeln(ANSWERING, "http://127.0.0.1:", web.port, web.publicly || pagesOn ? (web.publicly ? " (for " ~ web.publicOrigin ~ ", and only who signs in" : " (without pages")
+            ~ (pagesOn ? "; the web client is at http://127.0.0.1:" ~ pagesOn.to!string : "") ~ ")" : webDir is null ? " (API only: no web client directory given)" : "");
         stdout.flush();
         {
             import headcount.host.attached : START_AGAIN;
@@ -445,6 +686,70 @@ private int run(string[] args)
             const left = runEventLoop();
             return again && attached ? START_AGAIN : left;
         }
+    case "service":
+        import headcount.service : runService;
+
+        const log = flag(args, "log");
+        return runService(args, log);
+    case "backup":
+        import std.file : exists;
+        import std.path : buildPath;
+        import headcount.config : ConfigError, loadConfig;
+        import headcount.service.update : COPIED, copyAside;
+
+        // What else a server is started with has no bearing on where its databases are.
+        string settingsFile, home;
+        try loadConfig(flag(args, "config"), settingsFile);
+        catch (ConfigError e) throw new HeadcountError(e.msg);
+        const before = flag(args, "before");
+        auto databases = databasesOf(flag(args, "auth-db"), home);
+        foreach (name; databases.keys)
+            if (!databases[name].exists) databases.remove(name);
+        writeln(COPIED, copyAside(databases, buildPath(home, "update-backups"), before.length ? before : "now"));
+        return 0;
+    case "restore":
+        import std.path : dirName;
+        import headcount.company.context : CompanyContext;
+        import headcount.company.host : hostIn;
+        import headcount.service.update : placesOf, putBack;
+
+        if (!args.length) throw new HeadcountError(USAGE);
+        const from = args[0];
+        // One made since then is not among them, and stays.
+        foreach (name, path; placesOf(from))
+            if (const pid = hostIn(new CompanyContext(path.dirName, name))) throw new HeadcountError("The server is running (process " ~ pid.to!string ~ "). Stop it first.");
+        putBack(from);
+        writeln("The databases are again as they were copied to ", from);
+        return 0;
+    case "update":
+        import headcount.service : updateHere;
+
+        const sum = flag(args, "sha256"), back = toggle(args, "back");
+        if (args.length != (back ? 0 : 1)) throw new HeadcountError(USAGE);
+        writeln("Version ", updateHere(back ? null : args[0], sum), " is in place. Restart the service to run it.");
+        return 0;
+    case "settle":
+        import std.process : environment;
+        import headcount.company.context : resolvePath;
+        import headcount.company.moving : settleAll;
+        import headcount.config : ConfigError, loadConfig;
+
+        string settingsFile;
+        try loadConfig(flag(args, "config"), settingsFile);
+        catch (ConfigError e) throw new HeadcountError(e.msg);
+        const serveHome = environment.get("HARNESS_SERVE_HOME", null);
+        if (args.length || !serveHome.length) throw new HeadcountError(args.length ? USAGE : "Set serve_home to the folder that was copied here.");
+        foreach (m; settleAll(resolvePath(serveHome)))
+        {
+            if (!m.from.length)
+            {
+                writeln(m.id, " lives here already.");
+                continue;
+            }
+            writeln(m.id, " now lives in ", m.to, ", and no longer in ", m.from, ". Sessions: ", m.sessions, ". Worktrees: ", m.worktrees, ".");
+            foreach (folder; m.dropped) writeln("  no longer granted, as it is not here: ", folder);
+        }
+        return 0;
     case "stop":
         import std.conv : to;
         import headcount.config : ConfigError, loadConfig;
@@ -464,6 +769,17 @@ private int run(string[] args)
         // Standard output is the protocol's here: nothing else may be written to it.
         const handle = flag(args, "as");
         if (args.length) throw new HeadcountError(USAGE);
+        version (Posix)
+        {
+            import headcount.agent.toolsocket : carryTools, TOOL_SOCKET;
+
+            // Started by an agent's client: the server answers, over the socket it made for the turn.
+            if (const socket = environment.get(TOOL_SOCKET, null))
+            {
+                carryTools(socket);
+                return 0;
+            }
+        }
         auto company = new Company(new DB(defaultCompany()));
         scope (exit) company.db.close();
         Nullable!StaffId person;
@@ -474,6 +790,11 @@ private int run(string[] args)
             person = named.id;
         }
         serveStdio(new McpServer(allTools()), identify(company, environment.toAA, person));
+        return 0;
+    case "version", "--version":
+        import headcount.about : about;
+
+        writeln(about());
         return 0;
     case "help", "--help", "-h":
         writeln(USAGE);

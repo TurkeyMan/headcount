@@ -38,6 +38,7 @@ struct DefineRole
     Change!ExhaustionMigration exhaustion_migration; /// reset returns the role to the default, which is off
     Nullable!bool cross_company_send;
     Nullable!string project; /// a project slug; empty makes the role company-wide
+    Nullable!string expected; /// the `Roles.modelsVersion` it was read with, empty for no such role; anything else there refuses the change
 }
 
 /// An account and model a role's fresh workers may be given, as a caller names it.
@@ -81,9 +82,9 @@ enum MAX_FOLDERS = 64, MAX_WORKER_MODELS = 50;
 /// The host's default for how far a session's shell may reach, where a role does not say.
 CodexSandbox hostCodexSandbox()
 {
-    import std.process : environment;
+    import headcount.config : configured;
 
-    const value = environment.get("HARNESS_CODEX_SANDBOX", "");
+    const value = configured("HARNESS_CODEX_SANDBOX", "");
     if (!value.length || value == "confined") return CodexSandbox.confined;
     if (value == "full") return CodexSandbox.full;
     throw new Exception("HARNESS_CODEX_SANDBOX must be confined or full");
@@ -92,14 +93,14 @@ CodexSandbox hostCodexSandbox()
 /// What a staff member's sessions may reach: each setting is their own, or their role's where they have none.
 Access accessOf(const Staff who, const Nullable!Position role)
 {
-    import std.process : environment;
+    import headcount.config : configured;
 
     Access may;
     may.own = !who.network.isNull;
     if (may.own) may.network = who.network.get != 0;
     else if (!role.isNull && !role.get.network.isNull) may.network = role.get.network.get != 0;
     may.shell = Shell(!who.codex_sandbox.isNull || role.isNull ? who.codex_sandbox : role.get.codex_sandbox, hostCodexSandbox(),
-        environment.get("HARNESS_CODEX_NETWORK", "") != "off");
+        configured("HARNESS_CODEX_NETWORK", "") != "off");
     return may;
 }
 
@@ -149,6 +150,7 @@ final class Roles
     {
         return db.tx({
             auto existing = db.one!Position("SELECT * FROM positions WHERE slug=? AND deleted_at IS NULL", p.slug);
+            if (!p.expected.isNull) checkUnchanged(p.slug, existing, p.expected.get);
             auto role = existing.get(Position.init);
             if (existing.isNull)
             {
@@ -192,6 +194,37 @@ final class Roles
             if (!p.expertise.isNull) company.tags.set(company.refer(role.id), p.expertise.get);
             return company.org.position(role.id);
         });
+    }
+
+    /**
+     * The token a caller sends back when changing a role, to show which choice of accounts and models it read. It is
+     * made from the values themselves, so whatever changes them changes it. An account's name is left out: a new
+     * name is no other choice. The role's own ID is in, so a role made again under the same slug is another one.
+     */
+    static string modelsVersion(const Position role)
+    {
+        import std.digest.sha : LetterCase, sha256Of, toHexString;
+
+        auto pairs = role.workerPairs;
+        foreach (ref pair; pairs) pair.account = null;
+        const text = [serializeToJsonString(role.id), serializeToJsonString(role.account_id), serializeToJsonString(role.model.get("")),
+            serializeToJsonString(role.workerModels), serializeToJsonString(pairs)].join(",");
+        return toHexString!(LetterCase.lower)(sha256Of(text))[0 .. 32].idup;
+    }
+
+    private void checkUnchanged(string slug, Nullable!Position there, string expected)
+    {
+        if (!expected.length)
+        {
+            // A new role gets its slug tidied, so that is the name that must be free.
+            const taken = there.isNull ? slugify(slug) : slug;
+            if (!there.isNull || db.get("SELECT 1 FROM positions WHERE slug=? AND deleted_at IS NULL", taken).found)
+                throw new ChangedMeanwhile(`There is a role "` ~ taken ~ `" already.`);
+        }
+        // The role checked here must be the one that is changed, so only its exact slug will do.
+        else if (there.isNull) throw new ChangedMeanwhile(`There is no role "` ~ slug ~ `" now.`);
+        else if (modelsVersion(there.get) != expected)
+            throw new ChangedMeanwhile(`The accounts or models of the role "` ~ slug ~ `" were changed after they were read.`);
     }
 
     // A project chosen for a role. A complete one may stay bound but cannot be newly chosen; a paused one is fine.
@@ -430,7 +463,8 @@ final class Roles
 
 unittest
 {
-    import std.exception : collectExceptionMsg;
+    import std.array : replace;
+    import std.exception : collectException, collectExceptionMsg;
     import std.file : mkdirRecurse, rmdirRecurse, tempDir;
     import std.path : buildPath;
     import std.string : startsWith;
@@ -491,6 +525,39 @@ unittest
     assert(coder.workerPairs.length == 2 && coder.workerPairs[0].effort.get == "low" && coder.workerPairs[1].effort.isNull);
     coder = company.roles.define(DefineRole(slug: "coder", worker_model_pairs: pairs(PairChoice(claude.id, "opus-5", Change!string.reset))));
     assert(coder.workerPairs.length == 1 && coder.workerPairs[0].effort.isNull);
+
+    // A change that says which models it read is refused whole once they are others, whoever changed them and however.
+    string read() => Roles.modelsVersion(company.org.position("coder"));
+    string refused(DefineRole p) => collectException!ChangedMeanwhile(company.roles.define(p)).msg;
+    enum CHANGED = `The accounts or models of the role "coder" were changed after they were read.`;
+    auto before = read();
+    company.db.run("UPDATE accounts SET name='claude-main' WHERE id=?", claude.id);
+    company.db.run("UPDATE positions SET worker_model_pairs=replace(worker_model_pairs, '\"claude\"', '\"claude-main\"') WHERE id=?", coder.id);
+    assert(company.org.position("coder").workerPairs[0].account == "claude-main" && read() == before);
+    company.db.run("UPDATE accounts SET name='claude' WHERE id=?", claude.id);
+    company.roles.define(DefineRole(slug: "coder", description: S("Writes D"), worker_model_pairs: pairs(PairChoice(claude.id, "opus-5")), expected: S(before)));
+    assert(company.org.position("coder").description == "Writes D" && read() == before);
+    foreach (change; ["worker_models='[\"haiku-5\"]'", "account_id=1", "model='opus-5'", "worker_model_pairs=NULL",
+            `worker_model_pairs='[{"account_id":1,"account":"claude","model":"opus-5","effort":"low"}]'`])
+    {
+        before = read();
+        company.db.run("UPDATE positions SET " ~ change ~ " WHERE id=?", coder.id);
+        assert(refused(DefineRole(slug: "coder", title: S("Mine"), expertise: Nullable!(string[])(["mine"]), expected: S(before))) == CHANGED, change);
+        assert(company.org.position("coder").title == "Coder" && !company.tags.of(company.refer(coder.id)).length);
+    }
+    company.db.run("UPDATE positions SET account_id=NULL, model=NULL, worker_models=?, worker_model_pairs=? WHERE id=?", coder.worker_models, coder.worker_model_pairs, coder.id);
+
+    // An empty version says there is no such role yet. A role made again under a freed slug is not the one that was read.
+    assert(refused(DefineRole(slug: "coder", title: S("Mine"), expected: S(""))) == `There is a role "coder" already.`);
+    assert(refused(DefineRole(slug: "Coder", title: S("Mine"), expected: S(""))) == `There is a role "coder" already.`);
+    const roles = company.db.get("SELECT COUNT(*) n FROM positions")["n"].get!long;
+    assert(refused(DefineRole(slug: "Coder", title: S("Mine"), expected: S(read()))) == `There is no role "Coder" now.`);
+    assert(company.db.get("SELECT COUNT(*) n FROM positions")["n"].get!long == roles && company.org.position("coder").title == "Coder");
+    const first = Roles.modelsVersion(company.roles.define(DefineRole(slug: "brief", title: S("Brief"), expected: S(""))));
+    company.roles.remove(manu, "brief");
+    assert(refused(DefineRole(slug: "brief", title: S("Mine"), expected: S(first))) == `There is no role "brief" now.`);
+    company.roles.define(DefineRole(slug: "brief", title: S("Brief again"), expected: S("")));
+    assert(refused(DefineRole(slug: "brief", title: S("Mine"), expected: S(first))) == CHANGED.replace("coder", "brief"));
 
     // A complete project cannot be newly chosen.
     company.db.run("UPDATE projects SET status='complete'");

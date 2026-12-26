@@ -20,6 +20,7 @@ import std.typecons : Nullable;
 import vibe.data.json : Json, parseJsonString;
 
 import headcount.agent.client : Child, Heard, Inbox;
+import headcount.agent.sandbox : confined;
 import headcount.agent.session : TurnCache, TurnSpend;
 import headcount.agent.turn;
 import headcount.company.types : jsLength, jsSlice;
@@ -126,15 +127,14 @@ CodexClient codexClient(string custom, string path)
 CodexClient codexClient()
 {
     import std.process : environment;
+    import headcount.config : configured;
 
-    return codexClient(environment.get("HARNESS_CODEX_BIN", ""), environment.get("PATH", ""));
+    return codexClient(configured("HARNESS_CODEX_BIN", ""), environment.get("PATH", ""));
 }
 
 /// The client's arguments for a turn: its configuration, which is the same for every turn of the session.
 string[] codexArgs(const TurnSpec spec)
 {
-    import std.process : environment;
-
     // A JSON string or list of strings is the same value in the client's own notation.
     static string value(const string[] list) => Json(list.map!(s => Json(s)).array).toString;
     string[] config;
@@ -148,13 +148,18 @@ string[] codexArgs(const TurnSpec spec)
         config ~= server ~ `.default_tools_approval_mode="approve"`;
         config ~= server ~ ".startup_timeout_sec=60";
     }
-    config ~= `shell_environment_policy.exclude=["HARNESS_*"]`;
+    config ~= `shell_environment_policy.exclude=["HARNESS_*","HEADCOUNT_*"]`;
     // The guidance is given with the thread: the client is not to read a copy of it from the home as well.
     config ~= "project_doc_max_bytes=0";
     if (spec.confined)
     {
         // On Windows, the sandbox that needs no administrator to set it up.
-        version (Windows) config ~= "windows.sandbox=" ~ Json(environment.get("HARNESS_CODEX_WINDOWS_SANDBOX", "unelevated")).toString;
+        version (Windows)
+        {
+            import headcount.config : configured;
+
+            config ~= "windows.sandbox=" ~ Json(configured("HARNESS_CODEX_WINDOWS_SANDBOX", "unelevated")).toString;
+        }
         config ~= "sandbox_workspace_write.network_access=" ~ (spec.network ? "true" : "false");
     }
     return ["app-server"] ~ config.map!(c => ["-c", c]).join;
@@ -235,10 +240,12 @@ final class CodexTurn
             write(`{"method":"initialized"}`);
             if (aborted) throw new Exception(ABORTED);
             const transcript = open();
-            sink.started(thread, model, transcript);
+            // A confined client names the file as it sees it; the host finds it by the session instead.
+            sink.started(thread, model, spec.sight.confined ? null : transcript);
             if (aborted) throw new Exception(ABORTED);
             const others = !spec.cwd.length || spec.cwd == spec.home ? spec.additionalDirs : spec.additionalDirs ~ spec.home;
-            auto policy = spec.confined ? Json(["type": Json("workspaceWrite"), "writableRoots": Json(others.map!(d => Json(d)).array), "networkAccess": Json(spec.network)])
+            // Confined by the host already, the client needs a sandbox of its own only to take the network away.
+            auto policy = spec.confined && !(spec.sight.confined && spec.network) ? Json(["type": Json("workspaceWrite"), "writableRoots": Json(others.map!(d => Json(d)).array), "networkAccess": Json(spec.network)])
                 : Json(["type": Json("dangerFullAccess")]);
             const began = call("turn/start", Json(["threadId": Json(thread), "input": Json([Json(["type": Json("text"), "text": Json(spec.prompt)])]),
                 "effort": spec.effort.length ? Json(spec.effort) : Json(null), "sandboxPolicy": policy]));
@@ -634,7 +641,11 @@ final class CodexRun : LiveTurn
         import std.path : buildPath;
         import std.process : environment;
 
+        import headcount.agent.toolsocket : ToolSocket;
+
         Child child;
+        ToolSocket tools;
+        scope (exit) if (tools !is null) tools.close();
         auto turn = new CodexTurn(spec, sink, (line) { if (child !is null) child.write(line); }, (atMost) => inbox.take(atMost));
         // Whatever was put in and never reached the conversation is handed back with the rest.
         TurnResult end(string complaint)
@@ -653,13 +664,17 @@ final class CodexRun : LiveTurn
                 turn.failed(e.msg);
                 return end(null);
             }
+            tools = ToolSocket.serve(spec, sink);
             auto env = spec.env.length ? cast(string[string]) spec.env.dup : environment.toAA;
             foreach (name, value; client.env) env[name] = value;
             foreach (name, value; spec.toolEnv) env[name] = value;
             if (spec.profile.length) env["CODEX_HOME"] = spec.profile;
             // A confined shell cannot write the user's package cache: it is given one in the session's home.
             if ("npm_config_cache" !in env) env["npm_config_cache"] = buildPath(spec.home, ".npm-cache");
-            child = new Child([client.exe] ~ (command.length ? command[1 .. $] : null) ~ codexArgs(spec), env, spec.cwd.length ? spec.cwd : spec.home, inbox);
+            const cwd = spec.cwd.length ? spec.cwd : spec.home;
+            child = new Child(confined(spec.sight, spec.home, cwd, env, [client.exe] ~ (command.length ? command[1 .. $] : null) ~ codexArgs(spec), (ref box) {
+                if (tools !is null) box.opensAs(tools.folder, tools.SHOWN);
+            }), env, cwd, inbox);
         }
         catch (Exception e)
         {
@@ -989,7 +1004,7 @@ unittest
     auto args = codexArgs(TurnSpec(toolServer: ["C:\\bin\\headcount.exe", "mcp"], toolEnv: ["HARNESS_TOKEN": "t", "HARNESS_HOME": "h"], network: false));
     assert(args[0] == "app-server" && args.canFind(`mcp_servers.harness.command="C:\\bin\\headcount.exe"`) && args.canFind(`mcp_servers.harness.args=["mcp"]`)
         && args.canFind(`mcp_servers.harness.env_vars=["HARNESS_HOME","HARNESS_TOKEN"]`) && args.canFind("project_doc_max_bytes=0")
-        && args.canFind("sandbox_workspace_write.network_access=false") && args.canFind(`shell_environment_policy.exclude=["HARNESS_*"]`));
+        && args.canFind("sandbox_workspace_write.network_access=false") && args.canFind(`shell_environment_policy.exclude=["HARNESS_*","HEADCOUNT_*"]`));
     assert(!codexArgs(TurnSpec(confined: false)).canFind!(a => a.startsWith("sandbox_workspace_write") || a.startsWith("mcp_servers") || a.startsWith("windows.")));
 
     // Where the client is: a path given, a package's launcher given, or the first on the path.
