@@ -8,4 +8,4 @@ builds `build\sqlite3.lib` with MSVC and the options in `flags.rsp`. The `build`
 ignored by git, and the script does nothing once that version is built. CI runs it as its
 own cached step.
 
-To upgrade, change `VERSION`, `URL` and `SHA256` in `build.cmd` and run it again.
+To upgrade, change the three lines of `pin.txt` and run it again.

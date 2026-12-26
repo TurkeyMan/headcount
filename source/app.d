@@ -30,7 +30,8 @@ enum USAGE = "usage: headcount <command>
                             ask the server running here to stop, ending its turns so that the next one resumes them,
                             and wait for it to go
   mcp [--as <handle>]       serve the tools on standard input and output: as the session named by HARNESS_SESSION and
-                            HARNESS_TOKEN, else as that person";
+                            HARNESS_TOKEN, else as that person
+  version                   say which version this is, and which libraries it runs with";
 
 // The value of `--name value` in the arguments, removing both; null when absent.
 private string flag(ref string[] args, string name)
@@ -474,6 +475,11 @@ private int run(string[] args)
             person = named.id;
         }
         serveStdio(new McpServer(allTools()), identify(company, environment.toAA, person));
+        return 0;
+    case "version", "--version":
+        import headcount.about : about;
+
+        writeln(about());
         return 0;
     case "help", "--help", "-h":
         writeln(USAGE);
