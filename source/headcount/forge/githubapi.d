@@ -8,7 +8,7 @@
 module headcount.forge.githubapi;
 
 import core.time : Duration, MonoTime, seconds;
-import std.algorithm : canFind, filter, map;
+import std.algorithm : canFind, filter, map, startsWith;
 import std.array : array, join;
 import std.conv : to;
 import std.regex : ctRegex, matchFirst;
@@ -152,20 +152,41 @@ private string oneLine(string s, size_t max)
 
 /**
  * When GitHub is limiting requests, the time it asks to be left alone until, in milliseconds since 1970;
- * zero when the answer is not a limit. It says so with 429, or with 403 and either how long to wait or
- * that nothing is left of the allowance.
+ * zero when the answer is not a limit. It says so with 429, or with 403 and a reason. Any other reason is a
+ * denial, even if nothing is left of the allowance. Given none, how long to wait or an empty allowance tell.
  */
 long limitedUntil(const Answer a, long now)
 {
-    const delay = a.header("retry-after"), reset = a.header("x-ratelimit-reset");
-    if (!(a.status == 429 || (a.status == 403 && (delay.length || a.header("x-ratelimit-remaining") == "0")))) return 0;
+    if (a.status == 429) return comeBack(a, now);
+    if (a.status != 403) return 0;
+    string reason;
+    try reason = text(at(parseJsonString(a.body.length > 64 * 1024 ? null : a.body), "message"));
+    catch (Exception) {}
+    const limits = reason.length ? saysLimit(reason) : a.header("retry-after").length || a.header("x-ratelimit-remaining") == "0";
+    return limits ? comeBack(a, now) : 0;
+}
+
+// Whether GitHub's reason for a refusal is that it limits requests.
+private bool saysLimit(string message) => !message.matchFirst(ctRegex!(`\brate limit|abuse detection`, "i")).empty;
+
+// What GitHub answered to a change it accepted. When that is not what was to be expected, the change may have been made all the same.
+private T confirmed(T)(lazy T answer)
+{
+    try return answer;
+    catch (ForgeError) throw new ForgeUnsure("its answer was not the one expected");
+}
+
+// When an answer that is known to be a limit says to come back: after the time it names, or once the allowance is
+// renewed if none is left of it. Told neither, GitHub wants a minute. The renewal says nothing while some is left.
+private long comeBack(const Answer a, long now)
+{
     static long number(string s)
     {
         try return s.to!long;
         catch (Exception) return 0;
     }
 
-    const wait = now + number(delay) * 1000, until = number(reset) * 1000;
+    const wait = now + number(a.header("retry-after")) * 1000, until = a.header("x-ratelimit-remaining") == "0" ? number(a.header("x-ratelimit-reset")) * 1000 : 0;
     const retry = wait > until ? wait : until;
     return retry > now ? retry : now + 60_000;
 }
@@ -204,14 +225,19 @@ final class GitHubApi
         clock = () => Clock.currStdTime / 10_000 - 62_135_596_800_000;
     }
 
-    /// One request, answered whatever the status.
+    /// One request, answered whatever the status. One that changes something and gets no answer, or word that the forge itself failed, throws `ForgeUnsure`.
     Answer ask(string method, string path, string body = null, Duration timeout = 8.seconds, size_t limit = 2 * 1024 * 1024, string[string] more = null)
     {
         Ask a = {method: method, url: GITHUB_API ~ path, body: body, timeout: timeout, limit: limit};
         a.headers = ["Accept": "application/vnd.github+json", "Authorization": "Bearer " ~ token, "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "headcount"];
         if (body.length) a.headers["Content-Type"] = "application/json";
         foreach (name, value; more) a.headers[name] = value;
-        return wire.send(a);
+        if (method == "GET" || (path == "/graphql" && !body.startsWith(`{"query":"mutation`))) return wire.send(a);
+        Answer got;
+        try got = wire.send(a);
+        catch (ForgeError e) throw new ForgeUnsure(e.msg);
+        if (got.status >= 500) throw new ForgeUnsure("it answered " ~ got.status.to!string);
+        return got;
     }
 
     /**
@@ -273,26 +299,35 @@ final class GitHubApi
     {
         const a = ask(method, path, payload.toString);
         if (a.status < 200 || a.status > 299) throw refusal(a);
-        return parsed(a);
+        return confirmed(parsed(a));
     }
 
     /// A query or a change in GitHub's other API, which alone knows drafts and review threads.
     Json graph(string query, Json variables)
     {
-        const a = ask("POST", "/graphql", Json(["query": Json(query), "variables": variables]).toString);
+        const a = ask("POST", "/graphql", `{"query":` ~ Json(query).toString ~ `,"variables":` ~ variables.toString ~ `}`);
         if (a.status < 200 || a.status > 299) throw refusal(a);
-        const b = parsed(a);
+        const changes = query.startsWith("mutation");
+        const b = changes ? confirmed(parsed(a)) : parsed(a);
         const errors = at(b, "errors");
+        auto data = at(b, "data");
         if (errors.type == Json.Type.array && errors.length)
         {
-            import std.regex : regex;
-
+            // With an error for one part, GitHub may still have done another.
+            if (changes && data.type == Json.Type.object)
+                foreach (string field, done; data)
+                    if (done.type != Json.Type.null_) throw new ForgeUnsure("it answered with both a result and an error");
             const reason = oneLine(text(at(errors[0], "message")), 300);
+            if (text(at(errors[0], "type")) == "RATE_LIMITED" || saysLimit(reason)) throw new ForgeRefused("GitHub rate limited the request; try again later.", 200, comeBack(a, clock()));
             throw new ForgeRefused("GitHub refused the change" ~ (reason.length ? ": " ~ reason : ".")
                 ~ (!reason.matchFirst(ctRegex!(`permission|not accessible|forbidden`, "i")).empty ? " The connected token needs Pull requests: Read and write on this repository." : ""), 200);
         }
-        if (at(b, "data").type != Json.Type.object) unreadable();
-        return at(b, "data");
+        if (data.type != Json.Type.object)
+        {
+            if (changes) throw new ForgeUnsure("its answer was not the one expected");
+            unreadable();
+        }
+        return data;
     }
 
     /// Open a repository by its ID, under the name it has now.
@@ -437,8 +472,9 @@ final class GitHubRepository : Repository
 
     override Pull createPull(NewPull p)
     {
-        return view(api.change("POST", path ~ "/pulls", Json(["title": Json(p.title), "body": Json(p.body), "head": Json(checked!isRef(p.head)), "base": Json(checked!isRef(p.base)),
-            "draft": Json(p.draft), "maintainer_can_modify": Json(false)])));
+        const raw = api.change("POST", path ~ "/pulls", Json(["title": Json(p.title), "body": Json(p.body), "head": Json(checked!isRef(p.head)), "base": Json(checked!isRef(p.base)),
+            "draft": Json(p.draft), "maintainer_can_modify": Json(false)]));
+        return confirmed(view(raw));
     }
 
     override Pull editPull(long number, Nullable!string title, Nullable!string body)
@@ -446,7 +482,8 @@ final class GitHubRepository : Repository
         auto change = Json.emptyObject;
         if (!title.isNull) change["title"] = title.get;
         if (!body.isNull) change["body"] = body.get;
-        return view(api.change("PATCH", path ~ "/pulls/" ~ checked!isId(number.to!string), change), number);
+        const raw = api.change("PATCH", path ~ "/pulls/" ~ checked!isId(number.to!string), change);
+        return confirmed(view(raw, number));
     }
 
     override Pull closePull(long number)
@@ -454,8 +491,8 @@ final class GitHubRepository : Repository
         const raw = api.change("PATCH", path ~ "/pulls/" ~ checked!isId(number.to!string), Json(["state": Json("closed")]));
         const merged = at(raw, "merged");
         if (merged.type == Json.Type.bool_ && merged.get!bool) throw new ForgeError("The pull request was merged before it could be closed.");
-        if (text(at(raw, "state")) != "closed" || merged.type != Json.Type.bool_) throw new ForgeError("GitHub did not confirm that the pull request closed without merging.");
-        return view(raw, number);
+        if (text(at(raw, "state")) != "closed" || merged.type != Json.Type.bool_) throw new ForgeUnsure("it did not say that the pull request closed without merging");
+        return confirmed(view(raw, number));
     }
 
     override bool setDraft(const Pull pull, bool draft)
@@ -463,7 +500,7 @@ final class GitHubRepository : Repository
         const field = draft ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
         const data = api.graph("mutation($id:ID!){" ~ field ~ "(input:{pullRequestId:$id}){pullRequest{id isDraft}}}", Json(["id": Json(checked!isNode(pull.node))]));
         const result = at(at(data, field), "pullRequest");
-        if (text(at(result, "id")) != pull.node || at(result, "isDraft").type != Json.Type.bool_) unreadable();
+        if (text(at(result, "id")) != pull.node || at(result, "isDraft").type != Json.Type.bool_) throw new ForgeUnsure("its answer was not the one expected");
         return at(result, "isDraft").get!bool;
     }
 
@@ -473,9 +510,9 @@ final class GitHubRepository : Repository
             Json(["sha": Json(checked!isCommit(head)), "merge_method": Json(cast(string) method)]).toString);
         if (a.status == 409) throw new ForgeRefused("GitHub did not merge: the head is no longer " ~ head[0 .. 12] ~ ". Check the new head and merge again.", 409);
         if (a.status < 200 || a.status > 299) throw api.refusal(a);
-        const b = GitHubApi.parsed(a);
-        if (at(b, "merged").type != Json.Type.bool_ || !at(b, "merged").get!bool) throw new ForgeError("GitHub did not report the pull request as merged.");
-        return checked!isCommit(text(at(b, "sha")));
+        const b = confirmed(GitHubApi.parsed(a));
+        if (at(b, "merged").type != Json.Type.bool_ || !at(b, "merged").get!bool) throw new ForgeUnsure("it did not report the pull request as merged");
+        return confirmed(checked!isCommit(text(at(b, "sha"))));
     }
 
     override void deleteBranch(string branch)
@@ -659,7 +696,10 @@ final class GitHubRepository : Repository
     {
         const n = checked!isId(number.to!string);
         if (c.inReplyTo)
-            return made("review_comment", api.change("POST", path ~ "/pulls/" ~ n ~ "/comments/" ~ checked!isId(c.inReplyTo.to!string) ~ "/replies", Json(["body": Json(c.body)])), n);
+        {
+            const raw = api.change("POST", path ~ "/pulls/" ~ n ~ "/comments/" ~ checked!isId(c.inReplyTo.to!string) ~ "/replies", Json(["body": Json(c.body)]));
+            return confirmed(made("review_comment", raw, n));
+        }
         if (c.path.length)
         {
             if (c.path.length > 1024 || c.path.canFind!(ch => ch < 0x20 || ch == 0x7f)) unreadable("That is not a file path.");
@@ -669,9 +709,11 @@ final class GitHubRepository : Repository
                 payload["start_line"] = c.startLine;
                 payload["start_side"] = c.side;
             }
-            return made("review_comment", api.change("POST", path ~ "/pulls/" ~ n ~ "/comments", payload), n);
+            const raw = api.change("POST", path ~ "/pulls/" ~ n ~ "/comments", payload);
+            return confirmed(made("review_comment", raw, n));
         }
-        return made("issue_comment", api.change("POST", path ~ "/issues/" ~ n ~ "/comments", Json(["body": Json(c.body)])), n);
+        const raw = api.change("POST", path ~ "/issues/" ~ n ~ "/comments", Json(["body": Json(c.body)]));
+        return confirmed(made("issue_comment", raw, n));
     }
 
     // One reading that says "unchanged" when what the validator names still stands.
@@ -1097,7 +1139,7 @@ final class GitHubRepository : Repository
         const field = resolved ? "resolveReviewThread" : "unresolveReviewThread";
         const data = api.graph("mutation($id:ID!){" ~ field ~ "(input:{threadId:$id}){thread{id isResolved}}}", Json(["id": Json(id)]));
         const after = at(at(data, field), "thread");
-        if (text(at(after, "id")) != id || at(after, "isResolved").type != Json.Type.bool_) unreadable();
+        if (text(at(after, "id")) != id || at(after, "isResolved").type != Json.Type.bool_) throw new ForgeUnsure("its answer was not the one expected");
         return at(after, "isResolved").get!bool;
     }
 
@@ -1106,7 +1148,7 @@ final class GitHubRepository : Repository
     {
         const a = api.ask(method, path ~ rest, payload.toString);
         if (a.status < 200 || a.status > 299) throw new ForgeRefused("GitHub answered " ~ a.status.to!string ~ ".", a.status, limitedUntil(a, api.clock()));
-        return GitHubApi.parsed(a);
+        return confirmed(GitHubApi.parsed(a));
     }
 
     override Issue issue(long number)
@@ -1122,9 +1164,9 @@ final class GitHubRepository : Repository
 
         const n = checked!isId(number.to!string);
         const raw = issueChange("POST", "/issues/" ~ n ~ "/comments", Json(["body": Json(body)]));
-        auto c = made("issue_comment", raw, n);
-        if (!here(c.url, "issues") || !c.url.canFind("/issues/" ~ n ~ "#")) throw new ForgeError("GitHub returned a comment for a different issue.");
-        if (!c.updatedAt.length) unreadable();
+        auto c = confirmed(made("issue_comment", raw, n));
+        if (!here(c.url, "issues") || !c.url.canFind("/issues/" ~ n ~ "#")) throw new ForgeUnsure("it returned a comment for a different issue");
+        if (!c.updatedAt.length) throw new ForgeUnsure("its answer was not the one expected");
         c.on = number;
         return c;
     }
@@ -1176,9 +1218,10 @@ final class GitHubRepository : Repository
 
     override Issue setIssueOpen(long number, bool open, string reason = null)
     {
-        auto changed = issueOf(issueChange("PATCH", "/issues/" ~ checked!isId(number.to!string),
-            Json(["state": Json(open ? "open" : "closed"), "state_reason": Json(open ? "reopened" : reason.length ? reason : "completed")])));
-        if (changed.isNull || changed.get.number != number || changed.get.open != open) throw new ForgeError("GitHub did not confirm the issue state change.");
+        const raw = issueChange("PATCH", "/issues/" ~ checked!isId(number.to!string),
+            Json(["state": Json(open ? "open" : "closed"), "state_reason": Json(open ? "reopened" : reason.length ? reason : "completed")]));
+        auto changed = confirmed(issueOf(raw));
+        if (changed.isNull || changed.get.number != number || changed.get.open != open) throw new ForgeUnsure("it did not confirm the issue's state");
         return changed.get;
     }
 }
@@ -1224,6 +1267,14 @@ unittest
     auto limited = cast(ForgeRefused) collectException(repo.pull(10));
     assert(limited.retryAt == 2_000_000 && !limited.denied);
     assert(limitedUntil(Answer(429), 5) == 60_005 && limitedUntil(Answer(403, ["retry-after": "30"]), 1000) == 31_000 && limitedUntil(Answer(403), 5) == 0 && limitedUntil(Answer(200), 5) == 0);
+    // A limit on how fast is asked may come with a message only. When the allowance is renewed then says nothing.
+    string[string] some = ["x-ratelimit-remaining": "4000", "x-ratelimit-reset": "2000"];
+    assert(limitedUntil(Answer(403, some, `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes."}`), 5) == 60_005);
+    assert(limitedUntil(Answer(403, ["retry-after": "30", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": "2000"]), 5) == 30_005);
+    assert(limitedUntil(Answer(403, some, `{"message":"Resource not accessible by personal access token"}`), 5) == 0 && limitedUntil(Answer(403, some, "<html>"), 5) == 0);
+    // A denial stays one when it was the last request of the allowance.
+    assert(limitedUntil(Answer(403, ["x-ratelimit-remaining": "0", "x-ratelimit-reset": "2000"], `{"message":"Resource not accessible by personal access token"}`), 5) == 0);
+    assert(limitedUntil(Answer(403, ["x-ratelimit-remaining": "0", "x-ratelimit-reset": "2000"], `{"message":"API rate limit exceeded for user ID 1."}`), 5) == 2_000_000);
     canned["GET /repos/acme/site/pulls/11"] = Answer(401, null, "{}");
     assert((cast(ForgeRefused) collectException(repo.pull(11))).denied);
 
@@ -1248,6 +1299,31 @@ unittest
     assert(!repo.setDraft(p, false) && parseJsonString(wire.asked[$ - 1].body)["variables"]["id"] == "PR_x1");
     canned["POST /graphql"] = Answer(200, null, `{"errors":[{"message":"Resource not accessible by personal access token"}]}`);
     assert(collectExceptionMsg(repo.setDraft(p, true)) == "GitHub refused the change: Resource not accessible by personal access token The connected token needs Pull requests: Read and write on this repository.");
+
+    // That API says in its own way that it limits requests.
+    canned["POST /graphql"] = Answer(200, ["x-ratelimit-remaining": "0", "x-ratelimit-reset": "99999999999"], `{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`);
+    auto notNow = cast(ForgeRefused) collectException(repo.setDraft(p, true));
+    assert(notNow !is null && notNow.retryAt == 99_999_999_999_000);
+    // Of a change GitHub fails over, it is not known whether it was made. A reading is only refused.
+    foreach (how; ["PATCH /repos/acme/site/pulls/7", "POST /graphql"])
+    {
+        canned[how] = Answer(502, null, "");
+        auto unsure = how.startsWith("PATCH") ? collectException(repo.closePull(7)) : collectException(repo.setDraft(p, true));
+        assert(cast(ForgeUnsure) unsure !is null && unsure.msg == "GitHub did not confirm the change (it answered 502). It may have been made: look there before asking again.", unsure.msg);
+        // The same holds for an answer that cannot be read.
+        foreach (garbled; ["<html>", "{}"])
+        {
+            canned[how] = Answer(200, null, garbled);
+            unsure = how.startsWith("PATCH") ? collectException(repo.editPull(7, Nullable!string("New"), Nullable!string.init)) : collectException(repo.setDraft(p, true));
+            assert(cast(ForgeUnsure) unsure !is null, garbled);
+        }
+    }
+    // An error beside a result does not say that nothing was done, not even one that is a limit.
+    canned["POST /graphql"] = Answer(200, ["x-ratelimit-remaining": "0"],
+        `{"data":{"convertPullRequestToDraft":{"pullRequest":{"id":"PR_x1","isDraft":true}}},"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`);
+    assert(cast(ForgeUnsure) collectException(repo.setDraft(p, true)) !is null);
+    canned["POST /graphql"] = Answer(200, null, `{"data":{"convertPullRequestToDraft":null},"errors":[{"type":"FORBIDDEN","message":"No"}]}`);
+    assert(collectExceptionMsg(repo.setDraft(p, true)) == "GitHub refused the change: No");
 
     // A merge names the head it was checked at; a head that moved is refused by GitHub itself.
     canned["PUT /repos/acme/site/pulls/7/merge"] = Answer(200, null, `{"merged":true,"sha":"` ~ MERGED ~ `"}`);
@@ -1337,9 +1413,9 @@ unittest
     assert(reply.id == 902 && reply.inReplyTo == 901 && reply.author == "ghost" && reply.association == "NONE");
     // A comment said to be on another pull request, or linking elsewhere, is not taken.
     canned["POST /repos/acme/site/issues/7/comments"] = Answer(201, null, `{"id":903,"html_url":"https://github.com/acme/site/pull/8#issuecomment-903","issue_url":"https://api.github.com/repos/acme/site/issues/8"}`);
-    assert(collectExceptionMsg(repo.comment(7, NewComment("Done"))) == "GitHub returned feedback for a different pull request");
+    assert(cast(ForgeUnsure) collectException(repo.comment(7, NewComment("Done"))) !is null);
     canned["POST /repos/acme/site/issues/7/comments"] = Answer(201, null, `{"id":903,"html_url":"https://evil.test/x"}`);
-    assert(collectExceptionMsg(repo.comment(7, NewComment("Done"))) == "GitHub returned an unreadable answer.");
+    assert(cast(ForgeUnsure) collectException(repo.comment(7, NewComment("Done"))) !is null);
 
     // A review thread is resolved only once it is seen to be on this pull request.
     string threadOn = "7";
@@ -1367,7 +1443,7 @@ unittest
     canned["PATCH /repos/acme/site/issues/12"] = Answer(200, null, issueJson("closed", `"not_planned"`));
     const closed = repo.setIssueOpen(12, false, "not_planned");
     assert(!closed.open && closed.reason == "not_planned" && parseJsonString(wire.asked[$ - 1].body)["state_reason"] == "not_planned");
-    assert(collectExceptionMsg(repo.setIssueOpen(12, true)) == "GitHub did not confirm the issue state change.");
+    assert(cast(ForgeUnsure) collectException(repo.setIssueOpen(12, true)) !is null);
     canned["POST /repos/acme/site/issues/12/comments"] = Answer(201, null, `{"id":950,"html_url":"https://github.com/acme/site/issues/12#issuecomment-950","user":{"login":"ada"},`
         ~ `"body":"Fixed","created_at":"2026-12-03T00:00:00Z","updated_at":"2026-12-03T00:00:00Z","issue_url":"https://api.github.com/repos/acme/site/issues/12"}`);
     const note = repo.commentIssue(12, "Fixed");
