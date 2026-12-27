@@ -14,7 +14,7 @@
 module headcount.host.forgework;
 
 import core.atomic : atomicLoad, atomicStore;
-import core.time : Duration, minutes, MonoTime, seconds;
+import core.time : Duration, hours, minutes, MonoTime, seconds;
 
 import std.algorithm : all, any, canFind, filter, map, maxElement, sort;
 import std.array : array, join;
@@ -28,11 +28,11 @@ import headcount.company : Company;
 import headcount.company.forgeaccounts : RequiredCheck;
 import headcount.company.forgewatch : Landing, Merged, Target, Waiting;
 import headcount.company.forgewrites : Queued, ReadyDue;
-import headcount.company.pullactions : Action, ACTION_ATTEMPTS, ForgeUnavailable;
+import headcount.company.pullactions : Action, ACTION_ATTEMPTS, ForgeUnavailable, TicketPulls;
 import headcount.company.types;
 import headcount.forge : ForgeError;
 import headcount.forge.checks : Outcome, verdict;
-import headcount.forge.repository : Check, CheckState, Comment, ForgeRefused, MergeMethod, NewComment, NewPull, NoSuchIssue, Pull, Repository;
+import headcount.forge.repository : Check, CheckState, Comment, ForgeRefused, MergeMethod, NewComment, NewPull, NoSuchIssue, OpenPulls, Pull, Repository;
 import headcount.host.mailbox : Mailbox;
 
 /// How many queued writes, and how many signed-off heads, one cycle deals with.
@@ -65,6 +65,12 @@ enum BEHIND_EVERY = 10.minutes;
 
 /// How many pull requests one cycle measures against their base. The next cycle carries on.
 enum BEHIND_PER_CYCLE = 8;
+
+/// How long the list of a repository's open pull requests serves to measure them.
+enum LISTED_FOR = 5.minutes;
+
+/// How long a pull request found closed is taken to be closed, unless it is on the list again.
+enum CLOSED_FOR = 1.hours;
 
 /// How long a repository opened for reading is taken to have kept its name.
 enum OPEN_FOR = 10.minutes;
@@ -137,10 +143,33 @@ final class ForgeWork
     {
         TicketId ticket;
         string pr;
+        long account; // the one it waited for when it was last tried
     }
 
-    private Measured[] unmeasured; // what is left of a round
-    private string[] closed; // the pull requests closed since a sign-off's were last looked at
+    private Measured[] unmeasured; // what is left to be measured
+
+    private static struct Listed
+    {
+        OpenPulls found;
+        MonoTime until;
+        bool[string] grew; // whether the base has only grown since these commits
+    }
+
+    private Listed[string] lists; // as `readers`
+
+    // What a pull request was found to be: closed, or so many commits behind with these two commits.
+    private static struct Counted
+    {
+        MonoTime closed; /// until when it is taken to be closed
+        string head, tip;
+        long by;
+        bool atLeast; /// it may be further behind by now
+    }
+
+    private Counted[string] counted; // by pull request
+
+    private bool notingCloses; // while the heads of a sign-off are read
+    private string[] closed; // the pull requests closed meanwhile
 
     /// Told once a merge was made, on the host's thread: the repository's mirror is to be fetched at once.
     void delegate(long account, string repository) merged;
@@ -234,7 +263,7 @@ final class ForgeWork
             const q = next.get;
             Json result;
             string error;
-            if (q.kind == "pr_close") closed ~= pullKey(q.repository, q.number);
+            if (notingCloses && q.kind == "pr_close") closed ~= pullKey(q.repository, q.number);
             try result = run(q);
             catch (Exception e)
             {
@@ -711,72 +740,190 @@ final class ForgeWork
 
     /**
      * See how far each open ticket's pull requests are behind the branch they build on, and tell of those past their
-     * limit. A round over all of them begins every few minutes, once the last one has ended.
+     * limit. A round over all of them begins every few minutes, once the last one has ended. While an account is not to
+     * be read with, its pull requests stay in the round.
+     *
+     * What an account may ask of its forge is needed for more than this. So a repository's open pull requests are read
+     * as one list, and one is looked at by itself only when it or the branch has moved, and its answer could be another.
      */
     private void measureBehind()
     {
-        if (!unmeasured.length)
+        if (MonoTime.currTime >= behindAt)
         {
-            if (MonoTime.currTime < behindAt) return;
             behindAt = MonoTime.currTime + BEHIND_EVERY;
+            Measured[] round;
             string[] found;
             foreach (t; on(() => company.pullActions.ticketPulls()))
                 foreach (pr; t.pulls)
                     if (!found.canFind(pr))
                     {
                         found ~= pr;
-                        unmeasured ~= Measured(t.ticket, pr);
+                        round ~= Measured(t.ticket, pr);
                     }
             on({ company.pullActions.keepOnly(found); });
+            // What the last round left goes first. The others do not wait for it, as its account may be left alone for long.
+            auto left = unmeasured.filter!(m => found.canFind(m.pr)).array;
+            unmeasured = left ~ round.filter!(m => !left.any!(l => l.pr == m.pr)).array;
+            lists = null;
+            foreach (pr; counted.keys)
+                if (!found.canFind(pr)) counted.remove(pr);
         }
-        foreach (i; 0 .. BEHIND_PER_CYCLE)
+        Measured[] waiting;
+        bool[long] leftAlone; // accounts
+        size_t done;
+        while (unmeasured.length && done < BEHIND_PER_CYCLE)
         {
-            if (!unmeasured.length || !goOn()) return;
-            const m = unmeasured[0];
+            const skipped = (unmeasured[0].account in leftAlone) !is null;
+            if (!skipped && !goOn()) break;
+            auto m = unmeasured[0];
             unmeasured = unmeasured[1 .. $];
-            measure(m);
+            if (!skipped && measure(m)) done++;
+            else
+            {
+                leftAlone[m.account] = true;
+                waiting ~= m;
+            }
         }
+        unmeasured = waiting ~ unmeasured;
     }
 
-    private void measure(const Measured m)
+    private ref Listed listed(const Target t, Repository repository)
     {
+        const key = readerKey(t), at = MonoTime.currTime;
+        if (auto kept = key in lists)
+            if (kept.until > at) return *kept;
+        auto found = watched(t, () => repository.openPulls(), false);
+        lists[key] = Listed(found, at + LISTED_FOR);
+        return lists[key];
+    }
+
+    // Whether a repository's base has only grown since it was at a commit. Whoever lacked so many of its commits then lacks at least as many now.
+    private bool onlyGrew(const Target t, Repository repository, ref Listed list, string since)
+    {
+        if (auto known = since in list.grew) return *known;
+        bool grew;
+        try grew = watched(t, () => repository.behindBy(since, list.found.tip), false) == 0;
+        catch (ForgeRefused e)
+            if (e.status != 404) throw e; // else that commit is gone, as after a forced push
+        return list.grew[since] = grew;
+    }
+
+    // Returns false when its account is to be left alone for now, and nothing was found.
+    private bool measure(ref Measured m)
+    {
+        const pr = m.pr;
+        const ticket = m.ticket;
+        Target t = {pr: pr};
         try
         {
-            const t = on(() => company.pullActions.watching(m.ticket, m.pr));
-            if (t.isNull) return on({ company.pullActions.forget(m.pr); });
-            long number;
-            auto repository = reached(t.get.ticket, m.pr, false, number);
-            const pull = repository.pull(number);
-            if (!pull.open) return on({ company.pullActions.forget(m.pr); });
-            if (!pull.defaultBranch.length) throw new Exception("GitHub did not report the default branch");
-            const by = repository.behindBy(pull.defaultBranch, pull.head);
+            Nullable!TicketPulls asks;
             on({
-                // The ticket may have changed hands, or let go of it, while the forge was read.
-                const now = company.pullActions.watching(t.get.ticket, m.pr);
-                if (now.isNull) return company.pullActions.forget(m.pr);
-                company.pullActions.reach(now.get.ticket, m.pr, false);
-                company.pullActions.behind(now.get.ticket, now.get.assignee, m.pr, now.get.limit, by, pull.defaultBranch);
+                asks = company.pullActions.watching(ticket, pr);
+                if (asks.isNull) return company.pullActions.forget(pr);
+                const reach = company.pullActions.reach(asks.get.ticket, pr, false);
+                t.account = reach.account;
+                t.repository = reach.repository;
+                t.number = reach.number;
+                t.generation = company.forgeAccounts.generation(reach.account);
             });
+            if (asks.isNull) return true;
+            m.account = t.account;
+            auto repository = reader(t);
+            if (repository is null) return false;
+            Pull alone() => watched(t, () => repository.pull(t.number), false);
+            bool gone()
+            {
+                on({ company.pullActions.forget(pr); });
+                return true;
+            }
+
+            bool closedNow()
+            {
+                Counted closed = {closed: MonoTime.currTime + CLOSED_FOR};
+                counted[pr] = closed;
+                return gone();
+            }
+
+            auto list = &listed(t, repository);
+            const main = list.found.main, tip = list.found.tip;
+            string head;
+            bool looked; // at this one by itself
+            if (auto open = t.number in list.found.heads) head = *open;
+            auto known = counted.get(pr, Counted.init);
+            if (!head.length)
+            {
+                // The list may lack one that is open, so it is not taken at its word.
+                if (known.closed > MonoTime.currTime) return gone();
+                const pull = alone();
+                if (!pull.open) return closedNow();
+                head = pull.head;
+                looked = true;
+            }
+            void count()
+            {
+                Counted fresh = {head: head, tip: tip, by: watched(t, () => repository.behindBy(tip, head), false)};
+                counted[pr] = known = fresh;
+            }
+
+            if (known.head == head && known.tip != tip && known.by > asks.get.limit && onlyGrew(t, repository, *list, known.tip))
+            {
+                known.tip = tip;
+                known.atLeast = true;
+                counted[pr] = known;
+            }
+            if (known.head != head || known.tip != tip) count();
+            while (true)
+            {
+                bool look, recount;
+                on({
+                    // The ticket may have changed hands, its limit too, or it may have let go of this, while the forge was read.
+                    const now = company.pullActions.watching(asks.get.ticket, pr);
+                    if (now.isNull) return company.pullActions.forget(pr);
+                    company.pullActions.reach(now.get.ticket, pr, false);
+                    const past = known.by > now.get.limit, tells = past && !now.get.assignee.isNull && !company.pullActions.told(pr);
+                    // Nobody is told to rebase what was pushed or closed since the list was read, nor told less than the whole count.
+                    look = tells && !looked;
+                    recount = known.atLeast && (tells || !past);
+                    if (!look && !recount) company.pullActions.behind(now.get.ticket, now.get.assignee, pr, now.get.limit, known.by, main);
+                });
+                if (!look && !recount) return true;
+                if (look)
+                {
+                    const pull = alone();
+                    if (!pull.open) return closedNow();
+                    looked = true;
+                    if (pull.head != head)
+                    {
+                        head = pull.head;
+                        recount = true;
+                    }
+                }
+                if (recount) count();
+            }
         }
         catch (ForgeUnavailable)
         {
             // A pull request in a repository its ticket's project does not link is not this company's to watch.
-            on({ company.pullActions.forget(m.pr); });
+            on({ company.pullActions.forget(pr); });
         }
         catch (Exception e)
         {
-            if (isStopped) return;
+            if (isStopped) return true;
+            const refused = cast(ForgeRefused) e;
+            if (refused !is null && refused.retryAt) return false;
             const said = e.msg.length > 200 ? e.msg[0 .. 200] : e.msg;
-            on({ log("[pr lifecycle] behind check of " ~ m.pr ~ " failed: " ~ said); });
+            on({ log("[pr lifecycle] behind check of " ~ pr ~ " failed: " ~ said); });
         }
+        return true;
     }
 
     // ── reading ──
 
     private static string readerKey(const Target t) => t.account.to!string ~ ":" ~ t.generation.to!string ~ ":" ~ t.repository;
 
-    // One reading through an account, whose answer says how the account stands with its forge.
-    private T watched(T)(const Target t, scope T delegate() read)
+    // One reading through an account, whose answer says how the account stands with its forge. Without `denials`, one that
+    // is refused for another reason than a limit is not held against the account, which may be allowed what matters more.
+    private T watched(T)(const Target t, scope T delegate() read, bool denials = true)
     {
         try
         {
@@ -786,7 +933,7 @@ final class ForgeWork
         }
         catch (ForgeRefused e)
         {
-            on({ company.forgeAccounts.health(t.account, t.generation, e, nowMs()); });
+            if (denials || e.retryAt) on({ company.forgeAccounts.health(t.account, t.generation, e, nowMs()); });
             // A repository no longer found under its name is looked up again.
             if (e.status == 404) readers.remove(readerKey(t));
             throw e;
@@ -1071,7 +1218,12 @@ final class ForgeWork
         stall.lookDue = at + LOOK_EVERY;
         // Checks on a head count only while every pull request still points at it: a push made while they ran decides nothing.
         string[] ways;
-        closed = null;
+        notingCloses = true;
+        scope (exit)
+        {
+            notingCloses = false;
+            closed = null;
+        }
         foreach (t; w.targets)
         {
             if (!goOn()) return;
@@ -1099,7 +1251,9 @@ final class ForgeWork
     }
 }
 
+
 enum WHICH = "after";
+
 
 // Trial, not for merging: what waits, and how long, while 200 pull requests are measured. A request takes 20 ms here and about 470 ms at GitHub.
 unittest
@@ -1134,11 +1288,8 @@ unittest
         long joint, every; // how many pull requests one sign-off covers, and the milliseconds between two writes
     }
 
-    // The case that said "in order: false, not made: 0" on Linux: once as it was, then quicker.
-    foreach (step; 0 .. 5)
+    foreach (c; [Case(200, false, 5, 300), Case(60, true, 5, 300), Case(5, false, 20, 100)])
     {
-        const quick = step > 0;
-        const c = Case(5, false, 20, quick ? 5 : 100);
         const long COUNT = c.pulls;
         const flood = c.flood;
         auto company = testCompany();
@@ -1168,14 +1319,13 @@ unittest
         auto drafts = new bool[COUNT + 1000];
         drafts[] = true;
         shared bool slow;
+        shared long baseAt = 999;
         long[] posted, compared; // the working thread's, read once it rests
-        auto steady = new long[100_000]; // the same as posted, in memory that never moves or grows
-        shared size_t landed;
         auto wire = new TestWire;
         company.forgeAccounts.wire = wire;
         wire.answer = (Ask a) {
             const key = a.method ~ " " ~ a.url[GITHUB_API.length .. $];
-            if (atomicLoad(slow)) Thread.sleep(quick ? 1.msecs : 20.msecs);
+            if (atomicLoad(slow)) Thread.sleep(20.msecs);
             if (key == "GET /repositories/501") return Answer(200, null, `{"id":501,"full_name":"acme/app"}`);
             auto m = key.matchFirst(ctRegex!`^(GET|POST) /repos/acme/app/(pulls|issues)/(\d+)(/comments)?$`);
             if (!m.empty)
@@ -1183,10 +1333,7 @@ unittest
                 const n = m[3].to!long;
                 if (m[1] == "POST")
                 {
-                    const number = parseJsonString(a.body)["body"].get!string.to!long;
-                    steady[atomicLoad(landed)] = number;
-                    atomicStore(landed, atomicLoad(landed) + 1);
-                    posted ~= number;
+                    posted ~= parseJsonString(a.body)["body"].get!string.to!long;
                     return Answer(201, null, `{"id":` ~ (5000 + posted[$ - 1]).to!string ~ `,"html_url":"https://github.com/acme/app/pull/1#issuecomment-1","user":{"login":"octo"},"body":"Ours",`
                         ~ `"created_at":"2026-12-22T00:00:00Z","updated_at":"2026-12-22T00:00:00Z"}`);
                 }
@@ -1200,14 +1347,26 @@ unittest
                 drafts[node[3 .. $].to!long] = !ready;
                 return Answer(200, null, `{"data":{"` ~ (ready ? "markPullRequestReadyForReview" : "convertPullRequestToDraft") ~ `":{"pullRequest":{"id":"` ~ node ~ `","isDraft":` ~ (!ready).to!string ~ `}}}}`);
             }
-            const of = key.canFind("/commits/") ? format("%040x", 990) : null; // as in the first trial: never the commit asked about
+            const of = key.canFind("/commits/") ? key["GET /repos/acme/app/commits/".length .. $][0 .. 40] : null;
             if (key.canFind("/check-runs?")) return Answer(200, null, `{"total_count":1,"check_runs":[{"id":1,"name":"test","head_sha":"` ~ of ~ `","html_url":"https://github.com/acme/app/runs/1",`
                 ~ `"status":"completed","conclusion":"success","app":{"slug":"github-actions"},"check_suite":{"id":70}}]}`);
             if (key.canFind("/check-suites?")) return Answer(200, null, `{"total_count":1,"check_suites":[{"id":70,"head_sha":"` ~ of
                 ~ `","status":"completed","conclusion":"success","updated_at":"2026-12-22T00:00:00Z","latest_check_runs_count":1,"app":{"slug":"github-actions"}}]}`);
-            if (key.canFind("/compare/main..."))
+            if (key.canFind("/git/ref/heads/main")) return Answer(200, null, `{"object":{"sha":"` ~ format("%040x", atomicLoad(baseAt)) ~ `"}}`);
+            if (key.canFind("/pulls?state=open"))
             {
-                compared ~= key["GET /repos/acme/app/compare/main...".length .. $][0 .. 40].to!long(16);
+                string[] page;
+                const first = (key[key.length - 1 .. $].to!long - 1) * 100 + 1;
+                foreach (n; first .. first + 100)
+                    if (n <= COUNT) page ~= `{"number":` ~ n.to!string ~ `,"head":{"sha":"` ~ format("%040x", n) ~ `"},"base":{"repo":{"id":501,"default_branch":"main"}}}`;
+                return Answer(200, null, "[" ~ page.join(",") ~ "]");
+            }
+            if (key.canFind("/compare/"))
+            {
+                import std.string : indexOf;
+
+                const at = key.indexOf("...") + 3;
+                compared ~= key[at .. at + 40].to!long(16);
                 return Answer(200, null, `{"behind_by":1}`);
             }
             if (key.canFind("?per_page=50&page=")) return Answer(200, null, "[]");
@@ -1264,7 +1423,7 @@ unittest
         double action = -1, signed = -1, together = -1;
         bool asked;
         double ended = -1;
-        while (MonoTime.currTime - start < (quick ? 15 : 100).seconds)
+        while (MonoTime.currTime - start < 100.seconds)
         {
             turn();
             const at = MonoTime.currTime;
@@ -1302,49 +1461,57 @@ unittest
             if (ended < 0 && company.db.get("SELECT COUNT(*) n FROM pr_behind")["n"].get!long > COUNT) ended = since(at);
             if (ended >= 0 && !queuedAt.length && action >= 0 && signed >= 0 && together >= 0 && !work.busy) break;
         }
-        // What the first trial looked at, at the moment it stopped.
-        string look()
-        {
-            const all = posted.dup;
-            string wrong = "none out of order";
-            foreach (i, n; all)
-                if (n != i + 1)
-                {
-                    wrong = format("first out of order at %d: %s", i, all[i > 3 ? i - 3 : 0 .. i + 4 > $ ? $ : i + 4]);
-                    break;
-                }
-            return format("%d queued, %d posted, %d not recorded, %s waiting, worker %s, last posted %s, %s", queued, all.length,
-                company.db.get("SELECT COUNT(*) n FROM forge_write_ops WHERE state<>'ready'")["n"].get!long, queuedAt.length, work.busy ? "busy" : "idle", all.length ? all[$ - 1] : 0, wrong);
-        }
-
-        const atStop = look();
         // Let it finish, so that what is counted is whole.
         foreach (i; 0 .. 2000)
         {
             if (!work.busy && company.forgeWrites.pending().isNull) break;
             turn();
         }
-        const states = company.db.get("SELECT COUNT(*) n FROM forge_write_ops WHERE state<>'ready'")["n"].get!long;
-        string second = "yes";
-        const whole = steady[0 .. atomicLoad(landed)];
-        foreach (i, n; whole)
-            if (n != i + 1)
+        // What another round costs with nothing changed.
+        atomicStore(slow, false);
+        size_t inRound(size_t from)
+        {
+            size_t n;
+            foreach (a; wire.asked[from .. $])
             {
-                second = format("no, at %d of %d: %s", i, whole.length, whole[i > 3 ? i - 3 : 0 .. i + 4 > $ ? $ : i + 4]);
-                break;
+                const path = a.url[GITHUB_API.length .. $];
+                auto one = path.matchFirst(ctRegex!`^/repos/acme/app/pulls/(\d+)$`);
+                if (path.canFind("/compare/") || path.canFind("/pulls?state=open") || path.canFind("/git/ref/heads/") || path.canFind("/repositories/")
+                    || (!one.empty && (one[1].to!long <= COUNT || one[1] == "980"))) n++;
             }
-        if (posted != whole) second ~= format("; the two records differ, %d and %d long", posted.length, whole.length);
-        report ~= format("\nTRIAL %s, run %d%s, by the fixed record: %s", WHICH, step, quick ? ", quick" : "", second);
+            return n;
+        }
+
+        const firstRound = inRound(0), comparedOnce = compared.length;
+        size_t another()
+        {
+            const from = wire.asked.length;
+            work.behindAt = MonoTime.init;
+            foreach (i; 0 .. 20_000)
+            {
+                work.readyAt = MonoTime.init;
+                turn();
+                static if (__traits(hasMember, ForgeWork, "unmeasured")) const more = work.unmeasured.length != 0;
+                else const more = false;
+                if (!work.busy && !more && work.behindAt != MonoTime.init) break;
+            }
+            return inRound(from);
+        }
+
+        const same = another();
+        atomicStore(baseAt, 998);
+        const moved = another();
+        const states = company.db.get("SELECT COUNT(*) n FROM forge_write_ops WHERE state<>'ready'")["n"].get!long;
         string order;
         foreach (i, n; posted)
             if (!order.length && n != i + 1) order = format("no, at %d of %d: %s", i, posted.length, posted[i > 3 ? i - 3 : 0 .. i + 4 > $ ? $ : i + 4]);
         if (!order.length) order = posted.length == queued ? "yes" : format("yes, but %d made of %d", posted.length, queued);
         auto times = took.sort.array;
-        bool once = compared.length == COUNT + 1; // and the reviewed one
+        bool once = comparedOnce == COUNT + 1; // and the reviewed one
         report ~= format("\nTRIAL %s, %d pull requests%s: %d writes, waited median %.1f s, longest %.1f s; review action %.1f s; sign-off %.1f s; sign-off on %d together %.1f s; round %.0f s, %d measured%s; writes in order: %s; not made: %d; log: %s",
-            WHICH, COUNT, flood ? ", writes never run out" : format(", a write every %.0f s", c.every / 1000.0 * SCALE), took.length, times.length ? times[$ / 2] : 0, times.length ? times[$ - 1] : 0, action, signed, c.joint, together, ended, compared.length, once ? " once each" : "",
+            WHICH, COUNT, flood ? ", writes never run out" : format(", a write every %.0f s", c.every / 1000.0 * SCALE), took.length, times.length ? times[$ / 2] : 0, times.length ? times[$ - 1] : 0, action, signed, c.joint, together, ended, comparedOnce, once ? " once each" : "",
             order, states, said);
-        report ~= "\n  TRIAL at the stop: " ~ atStop ~ "\n  TRIAL once finished: " ~ look();
+        report ~= format("\n  TRIAL requests for the round: %d the first time (with what else asked for the repository), %d with nothing changed, %d after the base moved", firstRound, same, moved);
     }
     assert(false, report);
 }

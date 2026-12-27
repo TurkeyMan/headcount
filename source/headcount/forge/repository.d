@@ -157,6 +157,13 @@ struct Pull
     string mergedAt, mergeCommit; /// when it was merged and the commit that made, for one that was; empty when the forge did not say
 }
 
+/// The open pull requests of a repository, and the branch they are measured against, as they are at one moment.
+struct OpenPulls
+{
+    string main, tip; /// the default branch, and the commit it is at
+    string[long] heads; /// by number; one the forge described in part is left out
+}
+
 /// A pull request to open.
 struct NewPull
 {
@@ -276,6 +283,9 @@ abstract class Repository
 
     /// Delete a branch. One already gone counts as deleted.
     abstract void deleteBranch(string branch);
+
+    /// Every open pull request with its head, a hundred to a request, and where the default branch is.
+    abstract OpenPulls openPulls();
 
     /// How many commits of `base` the commit `head` lacks.
     abstract long behindBy(string base, string head);
