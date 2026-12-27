@@ -1082,686 +1082,193 @@ final class ForgeWork
     }
 }
 
+enum WHICH = "after";
+
+// Trial, not for merging: what waits, and how long, while 200 pull requests are measured. A request takes 20 ms here and about 470 ms at GitHub.
 unittest
 {
-    import std.algorithm : endsWith, startsWith;
+    import core.thread : Thread;
+    import core.time : msecs;
     import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir;
     import std.path : buildPath;
-
+    import std.format : format;
+    import std.regex : ctRegex, matchFirst;
     import vibe.data.json : parseJsonString;
-
     import headcount.company : testCompany, testPosition;
     import headcount.company.context : CompanyContext;
     import headcount.company.events : Emit;
     import headcount.company.forgeaccounts : Connection, ForgeAccess, ProjectLink, Linked = Repository, TokenOwner;
-    import headcount.company.forgewrites : CloseReason, IssueChange, Merge, OpenPull = NewPull, PullChange, PullComment;
+    import headcount.company.forgewrites : PullComment;
     import headcount.company.org : Hire;
     import headcount.company.projects : DefineProject;
-    import headcount.company.tickets : CreateTicket;
+    import headcount.company.tickets : CreateTicket, Signoff, SignoffMode;
     import headcount.db : found, now;
     import headcount.forge.githubapi : GITHUB_API;
     import headcount.forge.http : Answer, Ask, TestWire;
     import headcount.forge.tokens : newTokenRef, TokenStore;
 
-    enum HEAD = "0123456789abcdef0123456789abcdef01234567", MOVED = "1111111111abcdef0123456789abcdef01234567", MERGED = "89abcdef0123456789abcdef0123456789abcdef";
-    enum PR = "https://github.com/acme/app/pull/4", SECOND = "https://github.com/acme/app/pull/5";
-
-    auto company = testCompany();
-    scope (exit) company.close();
-    const root = buildPath(tempDir, "headcount-forgework-test");
-    if (exists(root)) rmdirRecurse(root);
-    scope (exit) if (exists(root)) rmdirRecurse(root);
-    company.db.context = new CompanyContext(root, "main");
-    const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id;
-    company.projects.define(DefineProject(by: manu, slug: "store", name: Nullable!string("Store")));
-    const role = testPosition(company, "coder", "Coder", PositionId.init, "worker");
-    company.db.run("UPDATE positions SET project_id=1 WHERE id=?", role);
-    const ada = company.org.hire(Hire(handle: "ada", kind: StaffKind.agent, position: "coder", manager: "manu")).id;
-    const kept = newTokenRef();
-    company.forgeAccounts.tokens = new TokenStore(buildPath(root, "github-credentials"));
-    company.forgeAccounts.tokens.put(company.context.id, kept, "ghp_kept");
-    company.forgeAccounts.connectToken(manu, Connection(installation: "user:42", credentialRef: kept, repositories: [Linked("acme/app", "501", "main")]), TokenOwner("42", "octo"));
-    company.forgeAccounts.link(manu, ProjectLink("store", 1, "501", Nullable!string("main")));
-    company.forgeAccounts.setAccess(manu, 1, company.forgeAccounts.generation(1), ForgeAccess.readWrite);
-    const home = buildPath(root, "homes", "S-1");
-    mkdirRecurse(home);
-    const session = SessionId(company.db.insert("INSERT INTO sessions (staff_id,position_id,status,home_dir,created_at,updated_at) VALUES (?,?,'running',?,?,?)", ada, role, home, now(), now()));
-    company.db.run("INSERT INTO managed_worktrees (staff_id,session_id,project_id,account_id,repo_id,home,path,branch,base_ref,base,pushed_branch,pushed_head,created_at) "
-        ~ "VALUES (?,?,1,1,'501',?,?,'ada/app','main','abc','ada/app',?,?)", ada, session, home, buildPath(home, "app"), HEAD, now());
-    const ticket = company.tickets.create(CreateTicket(by: manu, title: "Vacuum", assignee: "ada", project: "store"));
-
-    // A forge that keeps two pull requests and an issue, and says what it was asked.
-    static struct Kept
+    enum HEAD = "0123456789abcdef0123456789abcdef01234567";
+    enum SCALE = 23.5;
+    string report;
+    foreach (flood; [false, true])
     {
-        string head = HEAD;
-        bool open = true, merged, draft = true;
-        string title = "Vacuum the store";
-        string mergedAt, base = "main";
-    }
+        const long COUNT = flood ? 60 : 200;
+        auto company = testCompany();
+        scope (exit) company.close();
+        const root = buildPath(tempDir, "headcount-forgetrial-" ~ WHICH);
+        if (exists(root)) rmdirRecurse(root);
+        scope (exit) if (exists(root)) rmdirRecurse(root);
+        company.db.context = new CompanyContext(root, "main");
+        const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id;
+        company.projects.define(DefineProject(by: manu, slug: "store", name: Nullable!string("Store")));
+        const role = testPosition(company, "coder", "Coder", PositionId.init, "worker");
+        company.db.run("UPDATE positions SET project_id=1 WHERE id=?", role);
+        const ada = company.org.hire(Hire(handle: "ada", kind: StaffKind.agent, position: "coder", manager: "manu")).id;
+        const kept = newTokenRef();
+        company.forgeAccounts.tokens = new TokenStore(buildPath(root, "github-credentials"));
+        company.forgeAccounts.tokens.put(company.context.id, kept, "ghp_kept");
+        company.forgeAccounts.connectToken(manu, Connection(installation: "user:42", credentialRef: kept, repositories: [Linked("acme/app", "501", "main")]), TokenOwner("42", "octo"));
+        company.forgeAccounts.link(manu, ProjectLink("store", 1, "501", Nullable!string("main")));
+        company.forgeAccounts.setAccess(manu, 1, company.forgeAccounts.generation(1), ForgeAccess.readWrite);
+        company.db.run("INSERT INTO forge_ci_projects (project_id,enforced) VALUES (1,1)");
+        company.db.run("INSERT INTO forge_account_ci_requirements VALUES (1,'501','test','github-actions')");
+        const home = buildPath(root, "homes", "S-1");
+        mkdirRecurse(home);
+        const session = SessionId(company.db.insert("INSERT INTO sessions (staff_id,position_id,status,home_dir,created_at,updated_at) VALUES (?,?,'running',?,?,?)", ada, role, home, now(), now()));
 
-    Kept[long] pulls;
-    string checks = "success";
-    long checkRun = 1;
-    size_t unchanged;
-    string[string] lists;
-    bool issueOpen = true;
-    string[] asked;
-    void delegate(string) asking; // told of each request as it is made
-    string pullJson(long n)
-    {
-        const p = pulls[n];
-        return `{"number":` ~ n.to!string ~ `,"node_id":"PR_` ~ n.to!string ~ `","html_url":"https://github.com/acme/app/pull/` ~ n.to!string ~ `","state":"` ~ (p.open ? "open" : "closed")
-            ~ `","merged":` ~ p.merged.to!string ~ `,"draft":` ~ p.draft.to!string ~ `,"title":"` ~ p.title ~ `","head":{"sha":"` ~ p.head ~ `","ref":"ada/app","repo":{"id":501}},`
-            ~ `"base":{"ref":"` ~ p.base ~ `","repo":{"id":501,"default_branch":"main"}}`
-            ~ (p.mergedAt.length ? `,"merged_at":"` ~ p.mergedAt ~ `","merge_commit_sha":"` ~ MERGED ~ `"` : "") ~ `}`;
-    }
-
-    string issueJson() => `{"id":9001,"number":7,"html_url":"https://github.com/acme/app/issues/7","title":"Crash","body":"","state":"` ~ (issueOpen ? "open" : "closed")
-        ~ `","state_reason":` ~ (issueOpen ? "null" : `"not_planned"`) ~ `,"user":{"login":"octo"},"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-02T00:00:00Z"}`;
-    auto wire = new TestWire;
-    company.forgeAccounts.wire = wire;
-    wire.answer = (Ask a) {
-        const key = a.method ~ " " ~ a.url[GITHUB_API.length .. $];
-        asked ~= key;
-        if (asking !is null) asking(key);
-        foreach (n; 100L .. 120)
-        {
-            if (key == "GET /repos/acme/app/pulls/" ~ n.to!string) return Answer(200, null, pullJson(n));
-            if (key == "POST /repos/acme/app/issues/" ~ n.to!string ~ "/comments")
-                return Answer(201, null, `{"id":` ~ (1000 + n).to!string ~ `,"html_url":"https://github.com/acme/app/pull/` ~ n.to!string ~ `#issuecomment-1","user":{"login":"octo"},`
-                    ~ `"body":"Ours","created_at":"2026-12-22T00:00:00Z","updated_at":"2026-12-22T00:00:00Z"}`);
-        }
-        const sent = a.body.length ? parseJsonString(a.body) : Json.emptyObject;
-        long number;
-        foreach (n; [4L, 5L, 6L, 7L, 8L, 9L, 3L])
-            if (key.canFind("/pulls/" ~ n.to!string) || key.canFind("/issues/" ~ n.to!string ~ "/")) number = n;
-        switch (key)
-        {
-        case "GET /repositories/501":
-            return Answer(200, null, `{"id":501,"full_name":"acme/app"}`);
-        case "POST /repos/acme/app/pulls":
-            pulls[4] = Kept(draft: sent["draft"].get!bool);
-            return Answer(201, null, pullJson(4));
-        case "GET /repos/acme/app/pulls/4", "GET /repos/acme/app/pulls/5", "GET /repos/acme/app/pulls/6", "GET /repos/acme/app/pulls/7", "GET /repos/acme/app/pulls/8",
-                "GET /repos/acme/app/pulls/9", "GET /repos/acme/app/pulls/3":
-            // As GitHub does: what has not changed since it was last read is not sent again.
-            import std.digest.crc : crc32Of;
-            import std.digest : toHexString;
-
-            const etag = `"` ~ crc32Of(pullJson(number)).toHexString.idup ~ `"`;
-            if (a.headers.get("If-None-Match", null) == etag)
+        string pullOf(long n) => "https://github.com/acme/app/pull/" ~ n.to!string;
+        auto drafts = new bool[COUNT + 1000];
+        drafts[] = true;
+        shared bool slow;
+        long[] posted, compared; // the working thread's, read once it rests
+        auto wire = new TestWire;
+        company.forgeAccounts.wire = wire;
+        wire.answer = (Ask a) {
+            const key = a.method ~ " " ~ a.url[GITHUB_API.length .. $];
+            if (atomicLoad(slow)) Thread.sleep(20.msecs);
+            if (key == "GET /repositories/501") return Answer(200, null, `{"id":501,"full_name":"acme/app"}`);
+            auto m = key.matchFirst(ctRegex!`^(GET|POST) /repos/acme/app/(pulls|issues)/(\d+)(/comments)?$`);
+            if (!m.empty)
             {
-                unchanged++;
-                return Answer(304, null, "");
+                const n = m[3].to!long;
+                if (m[1] == "POST")
+                {
+                    posted ~= parseJsonString(a.body)["body"].get!string.to!long;
+                    return Answer(201, null, `{"id":` ~ (5000 + posted[$ - 1]).to!string ~ `,"html_url":"https://github.com/acme/app/pull/1#issuecomment-1","user":{"login":"octo"},"body":"Ours",`
+                        ~ `"created_at":"2026-12-22T00:00:00Z","updated_at":"2026-12-22T00:00:00Z"}`);
+                }
+                return Answer(200, null, `{"number":` ~ n.to!string ~ `,"node_id":"PR_` ~ n.to!string ~ `","html_url":"` ~ pullOf(n) ~ `","state":"open","merged":false,"draft":` ~ drafts[n].to!string
+                    ~ `,"title":"T","head":{"sha":"` ~ format("%040x", n) ~ `","ref":"ada/app","repo":{"id":501}},"base":{"ref":"main","repo":{"id":501,"default_branch":"main"}}}`);
             }
-            return Answer(200, ["etag": etag], pullJson(number));
-        case "PATCH /repos/acme/app/pulls/4", "PATCH /repos/acme/app/pulls/5":
-            if (sent["title"].type == Json.Type.string) pulls[number].title = sent["title"].get!string;
-            if (sent["state"].type == Json.Type.string) pulls[number].open = false;
-            return Answer(200, null, pullJson(number));
-        case "POST /graphql":
-            const node = sent["variables"]["id"].get!string, n = node[3 .. $].to!long, ready = sent["query"].get!string.canFind("markPullRequestReadyForReview");
-            pulls[n].draft = !ready;
-            const field = ready ? "markPullRequestReadyForReview" : "convertPullRequestToDraft";
-            return Answer(200, null, `{"data":{"` ~ field ~ `":{"pullRequest":{"id":"` ~ node ~ `","isDraft":` ~ (!ready).to!string ~ `}}}}`);
-        case "POST /repos/acme/app/pulls/4/comments":
-            return Answer(201, null, `{"id":901,"node_id":"PRRC_1","html_url":"https://github.com/acme/app/pull/4#discussion_r901","user":{"login":"octo"},"author_association":"OWNER",`
-                ~ `"body":"Here","path":"a.d","line":3,"commit_id":"` ~ HEAD ~ `","created_at":"2026-12-22T00:00:00Z"}`);
-        case "PUT /repos/acme/app/pulls/4/merge":
-            pulls[4].open = false;
-            pulls[4].merged = true;
-            return Answer(200, null, `{"merged":true,"sha":"` ~ MERGED ~ `"}`);
-        case "DELETE /repos/acme/app/git/refs/heads/ada/app":
-            return Answer(204, null, "");
-        case "GET /repos/acme/app/commits/" ~ HEAD ~ "/check-runs?filter=latest&per_page=100":
-            if (!checks.length) return Answer(200, null, `{"total_count":0,"check_runs":[]}`);
-            return Answer(200, null, `{"total_count":1,"check_runs":[{"id":` ~ checkRun.to!string ~ `,"name":"test","head_sha":"` ~ HEAD ~ `","html_url":"https://github.com/acme/app/runs/1","status":"completed",`
-                ~ `"conclusion":"` ~ checks ~ `","app":{"slug":"github-actions"},"check_suite":{"id":70}}]}`);
-        case "GET /repos/acme/app/commits/" ~ HEAD ~ "/check-suites?per_page=100":
-            return Answer(200, null, `{"total_count":1,"check_suites":[{"id":70,"head_sha":"` ~ HEAD ~ `","status":"completed","conclusion":"` ~ checks
-                ~ `","updated_at":"2026-12-22T00:00:00Z","latest_check_runs_count":1,"app":{"slug":"github-actions"}}]}`);
-        case "GET /repos/acme/app/issues/7":
-            return Answer(200, null, issueJson());
-        case "PATCH /repos/acme/app/issues/7":
-            issueOpen = sent["state"] == "open";
-            return Answer(200, null, issueJson());
-        case "POST /repos/acme/app/issues/7/comments":
-            return Answer(201, null, `{"id":950,"html_url":"https://github.com/acme/app/issues/7#issuecomment-950","user":{"login":"octo"},"body":"Not ours",`
-                ~ `"created_at":"2026-12-22T00:00:00Z","updated_at":"2026-12-22T00:00:00Z"}`);
-        default:
-            // What was said on a pull request, a page at a time.
-            if (key.canFind("?per_page=50&page=")) return Answer(200, null, lists.get(key, "[]"));
-            if (key.canFind("/compare/main...")) return Answer(200, null, `{"behind_by":9}`);
+            if (key == "POST /graphql")
+            {
+                const sent = parseJsonString(a.body);
+                const node = sent["variables"]["id"].get!string, ready = sent["query"].get!string.canFind("markPullRequestReadyForReview");
+                drafts[node[3 .. $].to!long] = !ready;
+                return Answer(200, null, `{"data":{"` ~ (ready ? "markPullRequestReadyForReview" : "convertPullRequestToDraft") ~ `":{"pullRequest":{"id":"` ~ node ~ `","isDraft":` ~ (!ready).to!string ~ `}}}}`);
+            }
+            if (key.canFind("/check-runs?")) return Answer(200, null, `{"total_count":1,"check_runs":[{"id":1,"name":"test","head_sha":"` ~ format("%040x", 990) ~ `","html_url":"https://github.com/acme/app/runs/1",`
+                ~ `"status":"completed","conclusion":"success","app":{"slug":"github-actions"},"check_suite":{"id":70}}]}`);
+            if (key.canFind("/check-suites?")) return Answer(200, null, `{"total_count":1,"check_suites":[{"id":70,"head_sha":"` ~ format("%040x", 990)
+                ~ `","status":"completed","conclusion":"success","updated_at":"2026-12-22T00:00:00Z","latest_check_runs_count":1,"app":{"slug":"github-actions"}}]}`);
+            if (key.canFind("/compare/main..."))
+            {
+                compared ~= key["GET /repos/acme/app/compare/main...".length .. $][0 .. 40].to!long(16);
+                return Answer(200, null, `{"behind_by":1}`);
+            }
+            if (key.canFind("?per_page=50&page=")) return Answer(200, null, "[]");
             return Answer(404, null, `{"message":"Not Found"}`);
-        }
-    };
-
-    auto mail = new Mailbox;
-    string[] said;
-    auto work = new ForgeWork(company, mail, (line) { said ~= line; });
-    string[] fetched;
-    work.merged = (long account, string repository) { fetched ~= account.to!string ~ ":" ~ repository; };
-    // The host's part: start what is due and attend to the working thread until it is done.
-    void settle()
-    {
-        work.readyAt = MonoTime.init;
-        work.pass();
-        while (work.busy)
-        {
-            mail.wait(1.seconds);
-            mail.drain();
-        }
-    }
-
-    Json outcome(Json queued)
-    {
-        settle();
-        return company.forgeWrites.status(queued["operation"].get!long, manu);
-    }
-
-    auto writes = company.forgeWrites;
-
-    // With nothing queued, nothing signed off and no pull request linked, the forge is not asked anything.
-    settle();
-    assert(!asked.length);
-
-    // A pull request is opened as the draft that was asked for, and put on its ticket.
-    auto opened = outcome(writes.open(ada, session, OpenPull("app", "Vacuum the store", "Why", true, Nullable!TicketId(ticket))));
-    assert(opened["status"] == "ready" && opened["pr"] == PR && opened["number"] == 4 && opened["draft"] == true && opened["linked_ticket"] == "T-1"
-        && opened["next"] == "Change it with pr_update; it is a draft.", opened.toString);
-    assert(company.codeRefs.of(ticket)[0].pr_url.get == PR && company.db.get("SELECT pr_number FROM forge_write_ops WHERE id=1")["pr_number"] == 4);
-    assert(wire.asked[0].headers["Authorization"] == "Bearer ghp_kept");
-
-    // Its title is changed and it is marked ready; with no checks required, none are read.
-    auto changed = outcome(writes.change(ada, session, PullChange(PR, Nullable!string("Vacuum it"), Nullable!string.init, Nullable!bool(false))));
-    assert(changed["status"] == "ready" && changed["title"] == "Vacuum it" && changed["draft"] == false && !asked.canFind!(k => k.canFind("check-runs")), changed.toString);
-
-    // It is shown beside its people as it was last read: a draft then, and open once read again.
-    assert(company.pullStates.of(ticket, nowMs())[0].label == "#4");
-
-    // What others say on a pull request its ticket links reaches the ticket's assignee: not what was there when it was first
-    // read, but what comes after, quoted as what an outsider said.
-    assert(company.db.get("SELECT baselined_at, state FROM forge_pr_feedback_prs WHERE repo_id='501' AND pr_number=4")["state"] == "open");
-    lists["GET /repos/acme/app/issues/4/comments?per_page=50&page=1"] = `[{"id":77,"html_url":"https://github.com/acme/app/pull/4#issuecomment-77","user":{"login":"octo"},`
-        ~ `"author_association":"MEMBER","body":"Please   rename\u202e this","created_at":"2026-12-22T01:00:00Z"}]`;
-    company.db.run("UPDATE forge_pr_feedback_prs SET due_at=0");
-    settle();
-    auto heard = company.db.get("SELECT id, summary FROM events WHERE type='ticket.pr_feedback' ORDER BY id DESC LIMIT 1");
-    assert(heard["summary"] == "T-1: 1 new GitHub feedback item on " ~ PR ~ " from @octo", heard.toString);
-    assert(company.db.get("SELECT notified_event FROM forge_pr_feedback WHERE item_id='77'")["notified_event"] == heard["id"]);
-    import headcount.company.forgewatch : feedbackNotice, plainSnippet;
-    import headcount.forge.repository : Said = Comment;
-
-    assert(plainSnippet("Please   rename\u202e this") == "Please rename this" && plainSnippet("abcdef", 3) == "abc…");
-    Said example = {kind: "review_comment", author: "octo", association: "MEMBER", body: "Use «this»", path: "a.d", line: 3, url: "https://github.com/acme/app/pull/4#discussion_r1"};
-    assert(feedbackNotice(ticket, PR, [example]).canFind("\n- Inline comment by @octo [MEMBER] on a.d:3: «Use this» https://github.com/acme/app/pull/4#discussion_r1"));
-    // Read again with nothing new, nobody is told twice.
-    company.db.run("UPDATE forge_pr_feedback_prs SET due_at=0");
-    settle();
-    assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='ticket.pr_feedback'")["n"] == 1);
-
-    // A comment on a line is made at the head as it is, and kept as the company's own.
-    auto commented = outcome(writes.comment(ada, session, PullComment(PR, "Here", Nullable!string("a.d"), Nullable!long(3))));
-    assert(commented["status"] == "ready" && commented["kind"] == "review_comment" && commented["comment_id"] == 901 && commented["commit_id"] == HEAD, commented.toString);
-    auto own = company.db.get("SELECT * FROM forge_pr_feedback WHERE repo_id='501' AND item_id='901'");
-    assert(own["self_authored"] == 1 && own["pr_number"] == 4 && own["path"] == "a.d" && own["line"] == 3 && own["association"] == "OWNER");
-
-    // Behind a gate, a draft is not marked ready until the checks pass on its head: all of them where the repository names none, else those it names.
-    // And a head that is not the one expected is not merged.
-    pulls[5] = Kept();
-    checks = "failure";
-    company.db.run("INSERT INTO forge_ci_projects (project_id,enforced) VALUES (1,1)");
-    company.db.run("INSERT INTO ticket_code_refs (ticket_id,repo_url,pr_url,added_by,added_at,updated_by,updated_at) VALUES (?,'https://github.com/acme/app',?,?,?,?,?)", ticket, SECOND, ada, now(), ada, now());
-    auto held = outcome(writes.change(ada, session, PullChange(SECOND, Nullable!string.init, Nullable!string.init, Nullable!bool(false))));
-    assert(held["status"] == "failed" && held["error"] == "The CI gate needs every GitHub check run to pass on head 0123456789ab before the PR is ready: test (failure).", held.toString);
-    company.db.run("INSERT INTO forge_account_ci_requirements VALUES (1,'501','test','github-actions')");
-    checks = "failure";
-    held = outcome(writes.change(ada, session, PullChange(SECOND, Nullable!string("Again"), Nullable!string.init, Nullable!bool(false))));
-    assert(held["error"] == "The CI gate needs every required check to pass on head 0123456789ab before the PR is ready: test (failure)." && pulls[5].draft, held.toString);
-    auto wrong = outcome(writes.merge(manu, SessionId.init, Merge(pr: Nullable!string(PR), head: Nullable!string(MOVED))));
-    assert(wrong["error"] == "The head is 0123456789ab, not the expected 1111111111ab. Check the new head and merge again.", wrong.toString);
-
-    // A signed-off ticket's draft is marked ready by the host itself, once its checks have passed: tried, then done, and said on the ticket.
-    company.db.run("UPDATE tickets SET status='signed_off' WHERE id=?", ticket);
-    company.events.emit(Emit(type: "ticket.signed_off", entity: company.refer(ticket), actor: manu, summary: "Signed off",
-        payload: Json(["signoff": Json(["mode": Json("manager"), "heads": Json([Json(["pr": Json(SECOND), "head": Json(HEAD)])])])])));
-    assert(writes.dueReady().length == 1 && writes.dueReady()[0].number == 5 && writes.dueReady()[0].actor == manu);
-    settle();
-    assert(pulls[5].draft && writes.dueReady().length == 1 && work.retries.length == 1);
-    checks = "success";
-    work.retries = null;
-    settle();
-    assert(!pulls[5].draft && !writes.dueReady().length);
-    assert(company.db.get("SELECT state, detail FROM forge_pr_ready WHERE ticket_id=? AND pr=?", ticket, SECOND)["detail"] == "Marked ready.");
-    assert(company.db.get("SELECT body FROM ticket_log WHERE ticket_id=? ORDER BY id DESC LIMIT 1", ticket)["body"].get!string
-        .startsWith("Serve marked " ~ SECOND ~ " ready for merge through the company forge account: signed off at head 0123456789ab."));
-    // A head that moved since the sign-off is held, once.
-    company.db.run("DELETE FROM forge_pr_ready");
-    pulls[5].head = MOVED;
-    settle();
-    assert(company.db.get("SELECT state, detail FROM forge_pr_ready")["detail"] == "Head 1111111111ab is not the signed-off 0123456789ab.");
-    assert(company.db.get("SELECT type FROM events ORDER BY id DESC LIMIT 1")["type"] == "pr.ready_held");
-
-    // A manager merges at the head read, with the checks passed; the branch goes, the mirror is fetched and the ticket says who merged.
-    auto merged = outcome(writes.merge(manu, SessionId.init, Merge(pr: Nullable!string(PR), ticket: Nullable!TicketId(ticket), deleteBranch: true, head: Nullable!string(HEAD))));
-    assert(merged["status"] == "ready" && merged["merged"] == true && merged["commit"] == MERGED && merged["branch"] == "ada/app" && merged["branch_deleted"] == true
-        && merged["next"] == "Serve advances its mirror now; worktree_fetch shows origin/main at the merge.", merged.toString);
-    assert(fetched == ["1:501"] && asked.canFind("DELETE /repos/acme/app/git/refs/heads/ada/app"));
-    assert(company.db.get("SELECT body FROM ticket_log WHERE ticket_id=? ORDER BY id DESC LIMIT 1", ticket)["body"].get!string
-        == "@manu merged " ~ PR ~ " at head 0123456789ab (merge) through the company forge account, with every required check green on that head. The base branch main is now 89abcdef0123. Linked: T-1 (signed off).");
-    auto news = company.db.get("SELECT e.id, e.payload FROM events e WHERE e.type='pr.merged'");
-    assert(parseJsonString(news["payload"].get!string)["source"] == "serve" && parseJsonString(news["payload"].get!string)["method"] == "merge");
-    assert(company.db.get("SELECT event_id FROM forge_pr_merges WHERE repo_id='501' AND pr_number=4")["event_id"] == news["id"]);
-    assert(company.db.get("SELECT body FROM notices WHERE event_id=? AND staff_id=?", news["id"].get!long, ada)["body"].get!string
-        .endsWith("Linked: T-1 (signed off). Ticket status is unchanged; a ticket completes when its signed-off heads merge."));
-    auto late = outcome(writes.close(manu, SessionId.init, PR));
-    assert(late["status"] == "failed" && late["error"] == "The pull request is already merged.");
-
-    // An issue is closed for its reason and told why, in one write; what the company said itself is kept as its own.
-    auto closed = outcome(writes.issue(ada, session, IssueChange("https://github.com/acme/app/issues/7", Nullable!string("Not ours"), false, Nullable!CloseReason(CloseReason.notPlanned)), true));
-    assert(closed["status"] == "ready" && closed["state"] == "closed" && closed["comment_id"] == 950 && !issueOpen, closed.toString);
-    assert(company.db.get("SELECT self_authored, issue_number FROM forge_issue_comments WHERE comment_id='950'")["issue_number"] == 7);
-    assert(parseJsonString(wire.asked.filter!(a => a.method == "PATCH" && a.url.canFind("/issues/7")).front.body)["state_reason"] == "not_planned");
-
-    // A signed-off ticket is completed once its pull request is seen merged at the signed-off head. Until then it is read
-    // again every few seconds, and what has not changed costs the account nothing.
-    void readAgain()
-    {
-        foreach (ref s; work.seen) s.due = MonoTime.init;
-        work.checksDue = null;
-        settle();
-    }
-
-    const second = company.tickets.create(CreateTicket(by: manu, title: "Sweep", assignee: "ada", project: "store"));
-    company.db.run("UPDATE tickets SET status='signed_off' WHERE id=?", second);
-    company.events.emit(Emit(type: "ticket.signed_off", entity: company.refer(second), actor: manu, summary: "Signed off",
-        payload: Json(["signoff": Json(["mode": Json("manager"), "heads": Json([Json(["pr": Json(SECOND), "head": Json(MOVED)])])])])));
-    // The first ticket records a pull request its sign-off does not cover, so no merge completes it.
-    const quiet = unchanged;
-    assert(company.forgeWatch.landings().map!(l => l.ticket).array == [second] && company.forgeWatch.landings()[0].targets[0].number == 5);
-    settle();
-    assert(company.tickets.get(second).status == TicketStatus.signedOff && work.seen.length == 1 && unchanged == quiet);
-    readAgain();
-    assert(unchanged == quiet + 1 && company.tickets.get(second).status == TicketStatus.signedOff);
-    pulls[5].open = false;
-    pulls[5].merged = true;
-    pulls[5].mergedAt = "2026-12-21T00:00:00Z";
-    readAgain();
-    assert(company.tickets.get(second).status == TicketStatus.done && fetched == ["1:501", "1:501"]);
-    const landed = parseJsonString(company.db.get("SELECT payload FROM events WHERE entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1", second)["payload"].get!string);
-    assert(landed["forge"]["merges"][0]["mergeCommit"] == MERGED && landed["forge"]["merges"][0]["key"]["repository"] == "501" && landed["forge"]["merges"][0]["key"]["change"] == "5",
-        landed.toString);
-    assert(company.db.get("SELECT state FROM forge_accounts WHERE id=1")["state"] == "ok");
-
-    // A sign-off that waits for checks: failed, the ticket goes back to its assignee; offered again, it waits for the check
-    // to run anew, and then goes through.
-    import headcount.company.tickets : Signoff, SignoffMode;
-
-    enum THIRD = "https://github.com/acme/app/pull/6";
-    pulls[6] = Kept();
-    const third = company.tickets.create(CreateTicket(by: manu, title: "Polish", assignee: "ada", project: "store"));
-    company.db.run("UPDATE tickets SET status='in_progress' WHERE id=?", third);
-    const offered = Signoff(SignoffMode.author, "Small", Json([Json(["pr": Json(THIRD), "head": Json(HEAD)])]));
-    company.reviews.offerSignoff(third, ada, offered);
-    assert(company.forgeWatch.waiting().length == 1 && company.forgeWatch.waiting()[0].required[0].length == 1);
-    checks = "failure";
-    readAgain();
-    auto told = company.db.get("SELECT type, summary FROM events WHERE entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1", third);
-    assert(told["type"] == "ticket.status" && told["summary"] == "CI failed for T-3. Address the failing checks and resubmit: https://github.com/acme/app/runs/1", told.toString);
-    assert(!company.forgeWatch.waiting().length && company.tickets.get(third).status == TicketStatus.inProgress);
-    company.reviews.offerSignoff(third, ada, offered);
-    checks = "success";
-    readAgain();
-    assert(company.forgeWatch.waiting().length == 1 && company.tickets.get(third).status == TicketStatus.inProgress);
-    // What can never pass is said once, when it has lasted: no checks at all, or a head that moved.
-    string[] stalled()
-    {
-        string[] all;
-        foreach (row; company.db.all("SELECT summary FROM events WHERE type='ticket.signoff_blocked' AND entity_id=? ORDER BY id", third)) all ~= row["summary"].get!string;
-        return all;
-    }
-    void lasting()
-    {
-        work.stalls[third.value].lookDue = MonoTime.init;
-        readAgain();
-        assert(work.stalls[third.value].ways.length == 1);
-        foreach (time; 0 .. 2)
-        {
-            work.stalls[third.value].lookDue = MonoTime.init;
-            work.stalls[third.value].since = MonoTime.currTime - STALLED_FOR;
-            readAgain();
-        }
-    }
-    checks = "";
-    lasting();
-    assert(stalled() == ["T-3 waits for CI but cannot be signed off as it is. GitHub reports no checks for " ~ THIRD ~ " at 0123456789ab, and the project's CI gate needs them. "
-        ~ "Start them, or give that repository a workflow for pull requests."], stalled().to!string);
-    checks = "success";
-    pulls[6].head = MOVED;
-    lasting();
-    assert(stalled().length == 2 && stalled()[1].endsWith(THIRD ~ " moved to 1111111111ab from 0123456789ab. Sign the ticket off again."), stalled().to!string);
-    pulls[6].head = HEAD;
-    checkRun = 2;
-    readAgain();
-    assert(company.tickets.get(third).status == TicketStatus.signedOff && !company.forgeWatch.waiting().length && !work.stalls.length);
-
-    // What a review asks of a pull request: a pass marks it ready at the head it covers, a new round returns it to draft,
-    // and a head that moved since the pass is left as it is and said so.
-    enum FOURTH = "https://github.com/acme/app/pull/7";
-    pulls[7] = Kept();
-    const fourth = company.tickets.create(CreateTicket(by: manu, title: "Review me", assignee: "ada", project: "store"));
-    const requested = company.events.emit(Emit(type: "review.requested", entity: company.refer(fourth), actor: ada, summary: "Review"));
-    const reviewCheck = company.db.insert("INSERT INTO items (owner_type,owner_id,kind,text,state,created_by,created_at,updated_at) VALUES ('ticket',?,'check','Review','done',?,?,?)",
-        fourth, ada, now(), now());
-    company.db.run("INSERT INTO review_rounds (request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,result_json,created_at) VALUES (?,?,1,?,?,?,'src',?,?,?)",
-        requested, fourth, ada, manu, reviewCheck, `{"heads":[{"pr":"` ~ FOURTH ~ `","head":"` ~ HEAD ~ `"}]}`, `{"verdict":"pass"}`, now());
-    Json asks(string action)
-    {
-        const id = company.db.insert("INSERT INTO pr_actions (ticket_id,pr,action,request_event_id,actor_id,next_at,created_at) VALUES (?,?,?,?,?,?,?)", fourth, FOURTH, action, requested, manu,
-            now(), now());
-        settle();
-        return company.db.get("SELECT state, detail FROM pr_actions WHERE id=?", id);
-    }
-
-    string lastNote() => company.db.get("SELECT body FROM ticket_log WHERE ticket_id=? ORDER BY id DESC LIMIT 1", fourth)["body"].get!string;
-    work.behindAt = MonoTime.init;
-    auto acted = asks("ready");
-    assert(acted["state"] == "done" && acted["detail"] == "Marked ready." && !pulls[7].draft, acted.toString);
-    assert(lastNote() == "Host marked " ~ FOURTH ~ " ready for merge: round 1 PASS covers head 0123456789ab.");
-    assert(company.db.get("SELECT mutating_at FROM pr_actions ORDER BY id DESC LIMIT 1")["mutating_at"].type == Json.Type.string);
-    acted = asks("draft");
-    assert(acted["detail"] == "Returned to draft." && pulls[7].draft && lastNote() == "Host returned " ~ FOURTH ~ " to draft for review round 1.");
-    pulls[7].head = MOVED;
-    acted = asks("ready");
-    assert(acted["state"] == "skipped" && acted["detail"] == "Head 1111111111ab is not the reviewed 0123456789ab." && pulls[7].draft, acted.toString);
-    assert(lastNote().startsWith(FOURTH ~ " not marked ready: its head 1111111111ab moved since the round 1 PASS (0123456789ab)."));
-    // An action whose round is gone does nothing.
-    company.db.run("UPDATE review_rounds SET superseded_at=? WHERE ticket_id=?", now(), fourth);
-    assert(asks("ready")["detail"] == "A later review round replaced this one.");
-    // A pull request far behind the branch it builds on earns its ticket's assignee one call to rebase.
-    auto fallen = company.db.get("SELECT behind_by, limit_n, nudged FROM pr_behind WHERE pr=?", FOURTH);
-    assert(fallen["behind_by"] == 9 && fallen["limit_n"] == 5 && fallen["nudged"] == 1, fallen.toString);
-    assert(company.db.get("SELECT summary FROM events WHERE type='pr.behind' ORDER BY id DESC LIMIT 1")["summary"].get!string
-        .startsWith("T-4: " ~ FOURTH ~ " is 9 commits behind main (limit 5). Rebase it onto main."));
-    work.behindAt = MonoTime.init;
-    settle();
-    assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='pr.behind'")["n"] == 1);
-
-    // Checks that passed do not sign off a ticket whose pull request is closed, targets another branch or is in a repository its
-    // project does not link. That is said once, the first two when they have lasted, and the same sign-off goes through when it is put right.
-    foreach (i, way; ["closed", "elsewhere", "unlinked"])
-    {
-        const long number = [8, 9, 3][i];
-        const pr = "https://github.com/acme/app/pull/" ~ number.to!string;
-        pulls[number] = Kept();
-        const waits = company.tickets.create(CreateTicket(by: manu, title: way, assignee: "ada", project: "store"));
-        company.db.run("UPDATE tickets SET status='in_progress' WHERE id=?", waits);
-        company.reviews.offerSignoff(waits, ada, Signoff(SignoffMode.author, "Small", Json([Json(["pr": Json(pr), "head": Json(HEAD)])])));
-        string[] notices()
-        {
-            string[] all;
-            foreach (row; company.db.all("SELECT summary FROM events WHERE type='ticket.signoff_blocked' AND entity_id=? ORDER BY id", waits)) all ~= row["summary"].get!string;
-            return all;
-        }
-        string expected = "T-" ~ waits.to!string ~ " waits for CI but cannot be signed off as it is. ";
-        if (way == "unlinked")
-        {
-            company.forgeAccounts.link(manu, ProjectLink("store", 1, "501"));
-            expected ~= "Its project does not link the repository of every pull request it is signed off on, or the GitHub account is disconnected. A manager can put that right in the project's settings.";
-        }
-        else
-        {
-            if (way == "closed") pulls[number].open = false;
-            else pulls[number].base = "next";
-            expected ~= pr ~ (way == "closed" ? " is closed. Reopen it, or offer the ticket again without it." : " targets next. The ticket is signed off once it targets main.");
-            readAgain();
-            work.stalls[waits.value].since = MonoTime.currTime - STALLED_FOR + 1.minutes;
-            readAgain();
-            assert(!notices().length);
-            work.stalls[waits.value].since -= 1.minutes;
-        }
-        readAgain();
-        readAgain();
-        assert(notices() == [expected] && company.tickets.get(waits).status == TicketStatus.inProgress, notices().to!string);
-        if (way == "closed") pulls[number].open = true;
-        else if (way == "elsewhere") pulls[number].base = "main";
-        else company.forgeAccounts.link(manu, ProjectLink("store", 1, "501", Nullable!string("main")));
-        readAgain();
-        assert(company.tickets.get(waits).status == TicketStatus.signedOff && notices().length == 1, way);
-    }
-
-    // A write is judged again when its turn comes: one queued while the account wrote is refused once it only reads, and the forge is not asked.
-    auto queued = writes.comment(ada, session, PullComment(SECOND, "Later"));
-    company.forgeAccounts.setAccess(manu, 1, company.forgeAccounts.generation(1), ForgeAccess.readOnly);
-    const before = asked.length;
-    auto revoked = outcome(queued);
-    assert(revoked["status"] == "failed" && revoked["error"] == "The forge account for this repository is read-only. A human manager allows writes in Company Settings → Forge accounts."
-        && !asked[before .. $].canFind!(k => k.canFind("/comments")), revoked.toString);
-
-    // While many pull requests are read, what is queued is made before the next one is, in the order it was queued. Tried in
-    // the reading of what was said on them, and in the round that measures them.
-    company.forgeAccounts.setAccess(manu, 1, company.forgeAccounts.generation(1), ForgeAccess.readWrite);
-    string pullOf(long n) => "https://github.com/acme/app/pull/" ~ n.to!string;
-    static long numberIn(string key)
-    {
-        import std.regex : ctRegex, matchFirst;
-
-        const m = key.matchFirst(ctRegex!`^GET /repos/acme/app/(?:pulls|issues)/(\d+)`);
-        return m.empty ? 0 : m[1].to!long;
-    }
-
-    string[] many;
-    foreach (n; 100L .. 120)
-    {
-        pulls[n] = Kept();
-        if (n > 100) many ~= pullOf(n);
-    }
-    const crowded = company.tickets.create(CreateTicket(by: manu, title: "Many", assignee: "ada", project: "store"));
-    company.db.run("UPDATE tickets SET status='in_progress', result=? WHERE id=?", many.join(" "), crowded);
-    size_t from;
-    foreach (reading; ["?per_page=50&page=", "/compare/"])
-    {
-        work.behindAt = MonoTime.currTime + 10.minutes;
-        if (reading == "/compare/")
-        {
-            foreach (i; 0 .. 10)
-                if (company.forgeWatch.feedbackDue(nowMs()).length) settle();
-            assert(!company.forgeWatch.feedbackDue(nowMs()).length);
-            work.behindAt = MonoTime.init;
-        }
-        long latest, during, next;
-        long left = -1;
-        asking = (key) {
-            const n = numberIn(key);
-            if (n) latest = n;
-            if (!during && key.canFind(reading))
-            {
-                during = latest;
-                mail.ask({
-                    writes.comment(ada, session, PullComment(pullOf(107), "One"));
-                    writes.comment(ada, session, PullComment(pullOf(103), "Two"));
-                    company.db.run("INSERT INTO pr_actions (ticket_id,pr,action,request_event_id,actor_id,next_at,created_at) VALUES (?,?,'ready',?,?,?,?)", fourth, FOURTH, requested, manu,
-                        now(), now());
-                });
-            }
-            else if (during && !next && n && n != during)
-            {
-                next = n;
-                mail.ask({
-                    left = company.db.get("SELECT (SELECT COUNT(*) FROM forge_write_ops WHERE state='pending')+(SELECT COUNT(*) FROM pr_actions WHERE state='pending') n")["n"].get!long;
-                });
-            }
         };
-        from = asked.length;
-        settle();
-        asking = null;
-        assert(next && !left, reading ~ ": " ~ left.to!string ~ " still waited");
-        const made = asked[from .. $].filter!(k => k.startsWith("POST ") && k.endsWith("/comments")).array;
-        assert(made == ["POST /repos/acme/app/issues/107/comments", "POST /repos/acme/app/issues/103/comments"], made.to!string);
-    }
 
-    // The round carries on where it was, a few in each cycle, and a sign-off is not kept waiting for its end.
-    size_t measured() => asked[from .. $].filter!(k => k.canFind("/compare/")).array.length;
-    assert(measured() <= BEHIND_PER_CYCLE && work.unmeasured.length > BEHIND_PER_CYCLE);
-    const meanwhile = company.tickets.create(CreateTicket(by: manu, title: "Meanwhile", assignee: "ada", project: "store"));
-    company.db.run("UPDATE tickets SET status='in_progress' WHERE id=?", meanwhile);
-    company.reviews.offerSignoff(meanwhile, ada, Signoff(SignoffMode.author, "Small", Json([Json(["pr": Json(pullOf(100)), "head": Json(HEAD)])])));
-    settle();
-    assert(work.unmeasured.length && company.tickets.get(meanwhile).status == TicketStatus.signedOff);
-    // It gets through every pull request, each one once, and the next round begins only when it is due.
-    foreach (i; 0 .. 10)
-        if (work.unmeasured.length) settle();
-    settle();
-    assert(!work.unmeasured.length && company.db.get("SELECT COUNT(*) n FROM pr_behind")["n"].get!long == measured());
-    foreach (pr; many) assert(company.db.get("SELECT behind_by FROM pr_behind WHERE pr=?", pr)["behind_by"] == 9, pr);
+        string[] many;
+        foreach (n; 1 .. COUNT + 1) many ~= pullOf(n);
+        const crowded = company.tickets.create(CreateTicket(by: manu, title: "Many", assignee: "ada", project: "store"));
+        company.db.run("UPDATE tickets SET status='in_progress', result=? WHERE id=?", many.join(" "), crowded);
+        const reviewed = company.tickets.create(CreateTicket(by: manu, title: "Reviewed", assignee: "ada", project: "store"));
+        const requested = company.events.emit(Emit(type: "review.requested", entity: company.refer(reviewed), actor: ada, summary: "Review"));
+        const item = company.db.insert("INSERT INTO items (owner_type,owner_id,kind,text,state,created_by,created_at,updated_at) VALUES ('ticket',?,'check','Review','done',?,?,?)", reviewed, ada, now(), now());
+        company.db.run("INSERT INTO review_rounds (request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,result_json,created_at) VALUES (?,?,1,?,?,?,'src',?,?,?)",
+            requested, reviewed, ada, manu, item, `{"heads":[{"pr":"` ~ pullOf(980) ~ `","head":"` ~ format("%040x", 980) ~ `"}]}`, `{"verdict":"pass"}`, now());
+        const waits = company.tickets.create(CreateTicket(by: manu, title: "Sign me off", assignee: "ada", project: "store"));
+        company.db.run("UPDATE tickets SET status='in_progress' WHERE id=?", waits);
 
-    // Once stopped it starts nothing.
-    writes.comment(ada, session, PullComment(SECOND, "Never"));
-    work.stop();
-    const stoppedAt = asked.length;
-    work.readyAt = MonoTime.init;
-    work.pass();
-    assert(!work.busy && asked.length == stoppedAt && !said.length, said.join("\n"));
-}
-
-// A linked issue is kept in step with its ticket.
-unittest
-{
-    import std.algorithm : startsWith;
-    import std.file : exists, rmdirRecurse, tempDir;
-    import std.path : buildPath;
-    import std.uri : decodeComponent;
-
-    import vibe.data.json : parseJsonString;
-
-    import headcount.company : testCompany, testPosition;
-    import headcount.company.context : CompanyContext;
-    import headcount.company.forgeaccounts : Connection, ForgeAccess, ProjectLink, Linked = Repository, TokenOwner;
-    import headcount.company.org : Hire;
-    import headcount.company.projects : DefineProject;
-    import headcount.company.tickets : CreateTicket;
-    import headcount.forge.githubapi : GITHUB_API;
-    import headcount.forge.http : Answer, Ask, TestWire;
-    import headcount.forge.tokens : newTokenRef, TokenStore;
-
-    auto company = testCompany();
-    scope (exit) company.close();
-    const root = buildPath(tempDir, "headcount-issuesync-test");
-    if (exists(root)) rmdirRecurse(root);
-    scope (exit) if (exists(root)) rmdirRecurse(root);
-    company.db.context = new CompanyContext(root, "main");
-    const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id;
-    company.projects.define(DefineProject(by: manu, slug: "store", name: Nullable!string("Store")));
-    testPosition(company, "coder", "Coder", PositionId.init, "worker");
-    company.org.hire(Hire(handle: "ada", kind: StaffKind.agent, position: "coder", manager: "manu"));
-    const kept = newTokenRef();
-    company.forgeAccounts.tokens = new TokenStore(buildPath(root, "github-credentials"));
-    company.forgeAccounts.tokens.put(company.context.id, kept, "ghp_kept");
-    company.forgeAccounts.connectToken(manu, Connection(installation: "user:42", credentialRef: kept, repositories: [Linked("acme/app", "501", "main")]), TokenOwner("42", "octo"));
-    company.forgeAccounts.link(manu, ProjectLink("store", 1, "501", Nullable!string("main")));
-    company.forgeAccounts.setAccess(manu, 1, company.forgeAccounts.generation(1), ForgeAccess.readWrite);
-
-    // An issue on a forge that keeps its labels and its state, and has the repository's labels to make.
-    string[] worn = ["bug", "Status:Blocked"], made;
-    bool open = true;
-    int refuse;
-    string[] changes;
-    auto wire = new TestWire;
-    company.forgeAccounts.wire = wire;
-    wire.answer = (Ask a) {
-        const key = a.method ~ " " ~ a.url[GITHUB_API.length .. $];
-        if (a.method != "GET") changes ~= decodeComponent(key);
-        string issue() => `{"id":9001,"number":12,"html_url":"https://github.com/acme/app/issues/12","title":"Crash","body":"","state":"` ~ (open ? "open" : "closed")
-            ~ `","state_reason":` ~ (open ? "null" : `"completed"`) ~ `,"labels":` ~ Json(worn.map!(l => Json(l)).array).toString
-            ~ `,"user":{"login":"octo"},"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-02T00:00:00Z"}`;
-        if (key == "GET /repositories/501") return Answer(200, null, `{"id":501,"full_name":"acme/app"}`);
-        if (refuse) return Answer(refuse, null, `{}`);
-        if (key == "GET /repos/acme/app/issues/12") return Answer(200, null, issue());
-        if (key.startsWith("GET /repos/acme/app/issues?state=open")) return Answer(200, ["date": "Wed, 02 Dec 2026 10:00:00 GMT"], "[" ~ issue() ~ "]");
-        if (key.startsWith("GET /repos/acme/app/issues")) return Answer(200, null, "[]");
-        if (key == "PATCH /repos/acme/app/issues/12")
+        auto mail = new Mailbox;
+        string[] said;
+        auto work = new ForgeWork(company, mail, (line) { said ~= line; });
+        // The host: a pass every few milliseconds, with its pauses scaled like the requests.
+        void turn()
         {
-            open = false;
-            return Answer(200, null, issue());
-        }
-        if (key.startsWith("GET /repos/acme/app/labels/")) return made.canFind(decodeComponent(key["GET /repos/acme/app/labels/".length .. $])) ? Answer(200, null, `{}`) : Answer(404, null, `{}`);
-        if (key == "POST /repos/acme/app/labels")
-        {
-            made ~= parseJsonString(a.body)["name"].get!string;
-            return Answer(201, null, `{}`);
-        }
-        if (key == "POST /repos/acme/app/issues/12/labels")
-        {
-            worn ~= parseJsonString(a.body)["labels"][0].get!string;
-            return Answer(200, null, `[]`);
-        }
-        if (key.startsWith("DELETE /repos/acme/app/issues/12/labels/"))
-        {
-            const off = decodeComponent(key["DELETE /repos/acme/app/issues/12/labels/".length .. $]);
-            worn = worn.filter!(l => l != off).array;
-            return Answer(200, null, `[]`);
-        }
-        return Answer(404, null, `{"message":"Not Found"}`);
-    };
-
-    auto mail = new Mailbox;
-    auto work = new ForgeWork(company, mail, (line) {});
-    void settle()
-    {
-        work.readyAt = MonoTime.init;
-        work.pass();
-        while (work.busy)
-        {
-            mail.wait(1.seconds);
+            const soon = MonoTime.currTime + 213.msecs;
+            if (!work.busy && work.readyAt > soon) work.readyAt = soon;
+            work.pass();
+            mail.wait(3.msecs);
             mail.drain();
         }
+
+        // What was said on them is read first, so that only the round is measured.
+        work.behindAt = MonoTime.currTime + 10.minutes;
+        while (company.forgeWatch.feedbackDue(nowMs()).length || work.busy)
+        {
+            work.readyAt = MonoTime.init;
+            turn();
+        }
+        company.db.run("UPDATE forge_pr_feedback_prs SET due_at=?", nowMs() + 3_600_000);
+        atomicStore(slow, true);
+
+        const start = MonoTime.currTime;
+        double since(MonoTime at) => (at - start).total!"msecs" / 1000.0 * SCALE;
+        work.behindAt = MonoTime.init;
+        work.readyAt = MonoTime.init;
+        long queued;
+        MonoTime[long] queuedAt;
+        double[] took;
+        MonoTime nextWrite = start + 300.msecs, askedAt;
+        double action = -1, signed = -1;
+        bool asked;
+        double ended = -1;
+        while (MonoTime.currTime - start < 100.seconds)
+        {
+            turn();
+            const at = MonoTime.currTime;
+            void write()
+            {
+                queued++;
+                const made = company.forgeWrites.comment(ada, session, PullComment(pullOf(1 + queued * 7 % COUNT), queued.to!string));
+                queuedAt[made["operation"].get!long] = at;
+            }
+            if (ended < 0 && !flood && at >= nextWrite)
+            {
+                write();
+                nextWrite = at + 300.msecs;
+            }
+            if (ended < 0 && flood)
+                while (company.db.get("SELECT COUNT(*) n FROM forge_write_ops WHERE state='pending'")["n"].get!long < 3) write();
+            if (!asked && at >= start + 1.seconds)
+            {
+                asked = true;
+                askedAt = at;
+                company.db.run("INSERT INTO pr_actions (ticket_id,pr,action,request_event_id,actor_id,next_at,created_at) VALUES (?,?,'ready',?,?,?,?)", reviewed, pullOf(980), requested, manu, now(), now());
+                company.reviews.offerSignoff(waits, ada, Signoff(SignoffMode.author, "Small", Json([Json(["pr": Json(pullOf(990)), "head": Json(format("%040x", 990))])])));
+            }
+            foreach (op; queuedAt.keys)
+                if (company.db.get("SELECT state FROM forge_write_ops WHERE id=?", op)["state"] != "pending")
+                {
+                    took ~= (at - queuedAt[op]).total!"msecs" / 1000.0 * SCALE;
+                    queuedAt.remove(op);
+                }
+            if (asked && action < 0 && company.db.get("SELECT state FROM pr_actions")["state"] != "pending") action = (at - askedAt).total!"msecs" / 1000.0 * SCALE;
+            if (asked && signed < 0 && company.tickets.get(waits).status == TicketStatus.signedOff) signed = (at - askedAt).total!"msecs" / 1000.0 * SCALE;
+            if (ended < 0 && company.db.get("SELECT COUNT(*) n FROM pr_behind")["n"].get!long > COUNT) ended = since(at);
+            if (ended >= 0 && !queuedAt.length && action >= 0 && signed >= 0 && !work.busy) break;
+        }
+        const states = company.db.get("SELECT COUNT(*) n FROM forge_write_ops WHERE state<>'ready'")["n"].get!long;
+        bool ordered = true;
+        foreach (i, n; posted) ordered = ordered && n == i + 1;
+        auto times = took.sort.array;
+        bool once = compared.length == COUNT + 1; // and the reviewed one
+        report ~= format("\nTRIAL %s, %d pull requests%s: %d writes, waited median %.1f s, longest %.1f s; review action %.1f s; sign-off %.1f s; round %.0f s, %d measured%s; writes in order: %s; not made: %d; log: %s",
+            WHICH, COUNT, flood ? ", writes never run out" : ", a write every 7 s", took.length, times.length ? times[$ / 2] : 0, times.length ? times[$ - 1] : 0, action, signed, ended, compared.length, once ? " once each" : "",
+            ordered && posted.length == queued, states, said);
     }
-
-    void move(TicketId ticket, string status)
-    {
-        company.db.run("UPDATE tickets SET status=? WHERE id=?", status, ticket);
-    }
-
-    const ticket = company.tickets.create(CreateTicket(by: manu, title: "Fix the till", assignee: "ada", project: "store", issue_url: "https://github.com/acme/app/issues/12"));
-
-    // An open ticket has no status label: the one the issue wore is taken off, and nothing else of it is touched.
-    settle();
-    assert(worn == ["bug"] && changes == ["DELETE /repos/acme/app/issues/12/labels/Status:Blocked"] && !company.ticketIssues.stale(long.max).length, changes.join("\n"));
-
-    // Work begun: the label is made in the repository once, and put on the issue.
-    move(ticket, "in_progress");
-    settle();
-    assert(worn == ["bug", "status:in-progress"] && made == ["status:in-progress"] && !company.ticketIssues.stale(long.max).length);
-    move(ticket, "review");
-    settle();
-    assert(worn == ["bug", "status:in-review"] && open);
-
-    // A refusal is told to the ticket once, and tried again later.
-    move(ticket, "blocked");
-    refuse = 403;
-    settle();
-    settle();
-    const told = company.db.all("SELECT summary FROM events WHERE type='forge.issue.sync_failed'");
-    assert(told.length == 1 && told[0]["summary"] == "T-1: GitHub refused issue sync (403). Check the issue and the token's Issues: Read and write permission.");
-    assert(company.db.get("SELECT due_at FROM ticket_forge_issues")["due_at"].get!long > nowMs() && worn == ["bug", "status:in-review"]);
-    refuse = 0;
-    company.db.run("UPDATE ticket_forge_issues SET due_at=0");
-    settle();
-    assert(worn == ["bug", "status:blocked"]);
-
-    // Done: the status label comes off and the issue is closed as completed.
-    move(ticket, "done");
-    settle();
-    assert(worn == ["bug"] && !open && changes[$ - 1] == "PATCH /repos/acme/app/issues/12" && parseJsonString(wire.asked[$ - 1].body)["state_reason"] == "completed");
-    assert(company.db.get("SELECT synced_status FROM ticket_forge_issues")["synced_status"] == "done");
-
-    // A repository someone watches has its issues read: first as they are, then for what has changed since.
-    company.forgeFeed.watch(manu, SessionId.init, "acme/app");
-    settle();
-    auto read = company.db.get("SELECT baselined_at, cursors FROM forge_issue_repos WHERE repo_id='501'");
-    assert(read["baselined_at"] == "2026-12-02T10:00:00Z" && company.db.get("SELECT title FROM forge_issues WHERE repo_id='501' AND number=12")["title"] == "Crash", read.toString);
-    company.db.run("UPDATE forge_issue_repos SET due_at=0");
-    const before = wire.asked.length;
-    settle();
-    assert(wire.asked[before .. $].any!(a => a.url.canFind("/issues/comments?sort=updated&direction=asc&since=2026-12-02T09%3A59%3A59Z")));
+    assert(false, report);
 }
