@@ -6,6 +6,10 @@
  * database belongs to the host's thread: this one reaches it only through the mailbox, between calls to the
  * forge. A write is judged again as things stand just before it is made, so that a role, a link or an
  * account taken away after it was queued refuses it before anything changes.
+ *
+ * Somebody waits for a write, and nobody for a reading. So what was queued meanwhile goes first between the
+ * readings of any two pull requests, and the long round over every open one is made a few at a time, a cycle
+ * each. Whatever was looked up before such a pause is looked up again, or checked, before it is acted on.
  */
 module headcount.host.forgework;
 
@@ -58,6 +62,9 @@ enum ACTIONS_PER_CYCLE = 20;
 enum ACTION_RETRY = 60.seconds;
 /// ditto
 enum BEHIND_EVERY = 10.minutes;
+
+/// How many pull requests one cycle measures against their base. The next cycle carries on.
+enum BEHIND_PER_CYCLE = 8;
 
 /// How long a repository opened for reading is taken to have kept its name.
 enum OPEN_FOR = 10.minutes;
@@ -125,6 +132,16 @@ final class ForgeWork
     private Stall[long] stalls; // by ticket
     private MonoTime behindAt;
 
+    // A pull request to be measured against its base, and the ticket it was first found on. Whom to tell, and when, is asked as it is measured.
+    private static struct Measured
+    {
+        TicketId ticket;
+        string pr;
+    }
+
+    private Measured[] unmeasured; // what is left of a round
+    private string[] closed; // the pull requests closed since a sign-off's were last looked at
+
     /// Told once a merge was made, on the host's thread: the repository's mirror is to be fetched at once.
     void delegate(long account, string repository) merged;
 
@@ -184,6 +201,31 @@ final class ForgeWork
 
     private void cycle()
     {
+        if (goOn()) readySignedOff();
+        if (!isStopped) watchMerges();
+        if (!isStopped) watchChecks();
+        if (!isStopped) watchFeedback();
+        if (!isStopped) watchIssues();
+        if (!isStopped) syncIssues();
+        if (!isStopped) measureBehind();
+    }
+
+    // Make what is queued, writes before review actions. Asked between the readings of any two pull requests: false once stopped.
+    private bool goOn()
+    {
+        foreach (i; 0 .. ACTIONS_PER_CYCLE)
+        {
+            makeWrites();
+            if (isStopped) return false;
+            auto next = on(() => company.pullActions.next(stamp()));
+            if (next.isNull) return true;
+            act(next.get);
+        }
+        return !isStopped;
+    }
+
+    private void makeWrites()
+    {
         foreach (i; 0 .. WRITES_PER_CYCLE)
         {
             if (isStopped) return;
@@ -192,6 +234,7 @@ final class ForgeWork
             const q = next.get;
             Json result;
             string error;
+            if (q.kind == "pr_close") closed ~= pullKey(q.repository, q.number);
             try result = run(q);
             catch (Exception e)
             {
@@ -203,19 +246,9 @@ final class ForgeWork
                 else company.forgeWrites.made(q.id, result);
             });
         }
-        if (!isStopped) reviewActions();
-        if (!isStopped) readySignedOff();
-        if (!isStopped) watchMerges();
-        if (!isStopped) watchChecks();
-        if (!isStopped) watchFeedback();
-        if (!isStopped) watchIssues();
-        if (!isStopped) syncIssues();
-        if (!isStopped && MonoTime.currTime >= behindAt)
-        {
-            behindAt = MonoTime.currTime + BEHIND_EVERY;
-            measureBehind();
-        }
     }
+
+    private static string pullKey(string repository, long number) => repository ~ "#" ~ number.to!string;
 
     // A repository opened to make one queued write, which must still be allowed as things are now.
     private Repository open(const Queued q)
@@ -480,10 +513,12 @@ final class ForgeWork
         size_t budget = READY_PER_CYCLE;
         foreach (d; on(() => company.forgeWrites.dueReady()))
         {
-            if (!budget || isStopped) return;
+            if (!budget || !goOn()) return;
             const key = d.ticket.value.to!string ~ " " ~ d.pr ~ " " ~ d.head;
             const retry = key in retries ? retries[key] : Retry.init;
             if (retry.attempts && retry.at > MonoTime.currTime) continue;
+            // The ticket may have gone back to review meanwhile.
+            if (!on(() => company.forgeWrites.dueReady().canFind(d))) continue;
             budget--;
             void record(string state, string detail)
             {
@@ -596,17 +631,6 @@ final class ForgeWork
                 "reviewed": reviewed.length ? Json(reviewed) : Json(null), "head": Json(view.head)]));
     }
 
-    private void reviewActions()
-    {
-        foreach (i; 0 .. ACTIONS_PER_CYCLE)
-        {
-            if (isStopped) return;
-            auto next = on(() => company.pullActions.next(stamp()));
-            if (next.isNull) return;
-            act(next.get);
-        }
-    }
-
     private void act(Action a)
     {
         import std.string : chomp;
@@ -685,48 +709,66 @@ final class ForgeWork
         }
     }
 
-    /// See how far each open ticket's pull requests are behind the branch they build on, and tell of those past their limit.
+    /**
+     * See how far each open ticket's pull requests are behind the branch they build on, and tell of those past their
+     * limit. A round over all of them begins every few minutes, once the last one has ended.
+     */
     private void measureBehind()
     {
-        string[] seen;
-        foreach (t; on(() => company.pullActions.ticketPulls()))
-            foreach (pr; t.pulls)
-            {
-                if (isStopped) return;
-                if (seen.canFind(pr)) continue;
-                seen ~= pr;
-                if (t.limit <= 0)
-                {
-                    on({ company.pullActions.forget(pr); });
-                    continue;
-                }
-                try
-                {
-                    long number;
-                    auto repository = reached(t.ticket, pr, false, number);
-                    const pull = repository.pull(number);
-                    if (!pull.open)
+        if (!unmeasured.length)
+        {
+            if (MonoTime.currTime < behindAt) return;
+            behindAt = MonoTime.currTime + BEHIND_EVERY;
+            string[] found;
+            foreach (t; on(() => company.pullActions.ticketPulls()))
+                foreach (pr; t.pulls)
+                    if (!found.canFind(pr))
                     {
-                        on({ company.pullActions.forget(pr); });
-                        continue;
+                        found ~= pr;
+                        unmeasured ~= Measured(t.ticket, pr);
                     }
-                    if (!pull.defaultBranch.length) throw new Exception("GitHub did not report the default branch");
-                    const by = repository.behindBy(pull.defaultBranch, pull.head);
-                    on({ company.pullActions.behind(t.ticket, t.assignee, pr, t.limit, by, pull.defaultBranch); });
-                }
-                catch (ForgeUnavailable)
-                {
-                    // A pull request in a repository its ticket's project does not link is not this company's to watch.
-                    on({ company.pullActions.forget(pr); });
-                }
-                catch (Exception e)
-                {
-                    if (isStopped) return;
-                    const said = e.msg.length > 200 ? e.msg[0 .. 200] : e.msg;
-                    on({ log("[pr lifecycle] behind check of " ~ pr ~ " failed: " ~ said); });
-                }
-            }
-        on({ company.pullActions.keepOnly(seen); });
+            on({ company.pullActions.keepOnly(found); });
+        }
+        foreach (i; 0 .. BEHIND_PER_CYCLE)
+        {
+            if (!unmeasured.length || !goOn()) return;
+            const m = unmeasured[0];
+            unmeasured = unmeasured[1 .. $];
+            measure(m);
+        }
+    }
+
+    private void measure(const Measured m)
+    {
+        try
+        {
+            const t = on(() => company.pullActions.watching(m.ticket, m.pr));
+            if (t.isNull) return on({ company.pullActions.forget(m.pr); });
+            long number;
+            auto repository = reached(t.get.ticket, m.pr, false, number);
+            const pull = repository.pull(number);
+            if (!pull.open) return on({ company.pullActions.forget(m.pr); });
+            if (!pull.defaultBranch.length) throw new Exception("GitHub did not report the default branch");
+            const by = repository.behindBy(pull.defaultBranch, pull.head);
+            on({
+                // The ticket may have changed hands, or let go of it, while the forge was read.
+                const now = company.pullActions.watching(t.get.ticket, m.pr);
+                if (now.isNull) return company.pullActions.forget(m.pr);
+                company.pullActions.reach(now.get.ticket, m.pr, false);
+                company.pullActions.behind(now.get.ticket, now.get.assignee, m.pr, now.get.limit, by, pull.defaultBranch);
+            });
+        }
+        catch (ForgeUnavailable)
+        {
+            // A pull request in a repository its ticket's project does not link is not this company's to watch.
+            on({ company.pullActions.forget(m.pr); });
+        }
+        catch (Exception e)
+        {
+            if (isStopped) return;
+            const said = e.msg.length > 200 ? e.msg[0 .. 200] : e.msg;
+            on({ log("[pr lifecycle] behind check of " ~ m.pr ~ " failed: " ~ said); });
+        }
     }
 
     // ── reading ──
@@ -797,7 +839,7 @@ final class ForgeWork
         if (due.length > READS_PER_CYCLE) due = due[0 .. READS_PER_CYCLE];
         foreach (key; due)
         {
-            if (isStopped) return;
+            if (!goOn()) return;
             const t = distinct[key];
             const previous = key in seen ? seen[key] : Seen.init;
             Seen next = {due: MonoTime.currTime + READ_EVERY};
@@ -850,7 +892,7 @@ final class ForgeWork
     {
         foreach (d; on(() => company.forgeWatch.feedbackDue(nowMs())))
         {
-            if (isStopped) return;
+            if (!goOn()) return;
             const t = d.watched.target;
             try
             {
@@ -891,7 +933,7 @@ final class ForgeWork
     {
         foreach (d; on(() => company.issueWatch.due(nowMs())))
         {
-            if (isStopped) return;
+            if (!goOn()) return;
             const t = d.target.target;
             try
             {
@@ -921,7 +963,7 @@ final class ForgeWork
 
         foreach (s; on(() => company.ticketIssues.stale(nowMs())))
         {
-            if (isStopped) return;
+            if (!goOn()) return;
             bool eligible() => !isStopped && on(() => company.ticketIssues.eligible(s));
             try
             {
@@ -976,7 +1018,7 @@ final class ForgeWork
         const companyId = due.length ? on(() => company.context.id) : null;
         foreach (w; due)
         {
-            if (isStopped) return;
+            if (!goOn()) return;
             checksDue[w.ticket.value] = MonoTime.currTime + READ_EVERY;
             // Whatever cannot be read leaves the sign-off waiting.
             try judge(w, companyId);
@@ -992,6 +1034,7 @@ final class ForgeWork
         string[] bare;
         foreach (i, t; w.targets)
         {
+            if (i && !goOn()) return;
             auto repository = reader(t);
             if (repository is null) return;
             const rollup = !w.required[i].length;
@@ -1028,8 +1071,10 @@ final class ForgeWork
         stall.lookDue = at + LOOK_EVERY;
         // Checks on a head count only while every pull request still points at it: a push made while they ran decides nothing.
         string[] ways;
+        closed = null;
         foreach (t; w.targets)
         {
+            if (!goOn()) return;
             auto repository = reader(t);
             if (repository is null) return;
             const pull = watched(t, () => repository.pull(t.number));
@@ -1039,6 +1084,8 @@ final class ForgeWork
             else if (pull.base != t.base) ways ~= t.pr ~ " targets " ~ pull.base ~ ". The ticket is signed off once it targets " ~ t.base ~ ".";
             else if (!pull.open && !pull.merged) ways ~= t.pr ~ " is closed. Reopen it, or offer the ticket again without it.";
         }
+        // One closed here after it was looked at is no longer as it was read: they are all read again when next due.
+        if (w.targets.any!(t => closed.canFind(pullKey(t.repository, t.number)))) return;
         if (decided && !ways.length)
         {
             stalls.remove(w.ticket.value);
@@ -1048,7 +1095,7 @@ final class ForgeWork
         // It may yet clear by itself: a rebase is recorded after its push, and checks start some time after theirs.
         if (!ways.length) ways = bare;
         if (stall.ways != ways) *stall = Stall(stall.lookDue, at, ways);
-        else if (ways.length && at - stall.since >= STALLED_FOR) on({ company.reviews.sayStalled(w.ticket, ways); });
+        else if (ways.length && at - stall.since >= STALLED_FOR) on({ if (company.forgeWatch.waits(w)) company.reviews.sayStalled(w.ticket, ways); });
     }
 }
 
@@ -1116,6 +1163,7 @@ unittest
     string[string] lists;
     bool issueOpen = true;
     string[] asked;
+    void delegate(string) asking; // told of each request as it is made
     string pullJson(long n)
     {
         const p = pulls[n];
@@ -1132,6 +1180,15 @@ unittest
     wire.answer = (Ask a) {
         const key = a.method ~ " " ~ a.url[GITHUB_API.length .. $];
         asked ~= key;
+        if (asking !is null) asking(key);
+        foreach (n; 100L .. 120)
+        {
+            if (key == "PATCH /repos/acme/app/pulls/" ~ n.to!string) pulls[n].open = false;
+            if (key.endsWith(" /repos/acme/app/pulls/" ~ n.to!string)) return Answer(200, null, pullJson(n));
+            if (key == "POST /repos/acme/app/issues/" ~ n.to!string ~ "/comments")
+                return Answer(201, null, `{"id":` ~ (1000 + n).to!string ~ `,"html_url":"https://github.com/acme/app/pull/` ~ n.to!string ~ `#issuecomment-1","user":{"login":"octo"},`
+                    ~ `"body":"Ours","created_at":"2026-12-22T00:00:00Z","updated_at":"2026-12-22T00:00:00Z"}`);
+        }
         const sent = a.body.length ? parseJsonString(a.body) : Json.emptyObject;
         long number;
         foreach (n; [4L, 5L, 6L, 7L, 8L, 9L, 3L])
@@ -1499,8 +1556,195 @@ unittest
     assert(revoked["status"] == "failed" && revoked["error"] == "The forge account for this repository is read-only. A human manager allows writes in Company Settings → Forge accounts."
         && !asked[before .. $].canFind!(k => k.canFind("/comments")), revoked.toString);
 
-    // Once stopped it starts nothing.
+    // While many pull requests are read, what is queued is made before the next one is, in the order it was queued. Tried in
+    // the reading of what was said on them, and in the round that measures them.
     company.forgeAccounts.setAccess(manu, 1, company.forgeAccounts.generation(1), ForgeAccess.readWrite);
+    string pullOf(long n) => "https://github.com/acme/app/pull/" ~ n.to!string;
+    static long numberIn(string key)
+    {
+        import std.regex : ctRegex, matchFirst;
+
+        const m = key.matchFirst(ctRegex!`^GET /repos/acme/app/(?:pulls|issues)/(\d+)`);
+        return m.empty ? 0 : m[1].to!long;
+    }
+
+    string[] many;
+    foreach (n; 100L .. 120)
+    {
+        pulls[n] = Kept();
+        if (n > 100) many ~= pullOf(n);
+    }
+    const crowded = company.tickets.create(CreateTicket(by: manu, title: "Many", assignee: "ada", project: "store"));
+    company.db.run("UPDATE tickets SET status='in_progress', result=? WHERE id=?", many.join(" "), crowded);
+    size_t from;
+    foreach (reading; ["?per_page=50&page=", "/compare/"])
+    {
+        work.behindAt = MonoTime.currTime + 10.minutes;
+        if (reading == "/compare/")
+        {
+            foreach (i; 0 .. 10)
+                if (company.forgeWatch.feedbackDue(nowMs()).length) settle();
+            assert(!company.forgeWatch.feedbackDue(nowMs()).length);
+            work.behindAt = MonoTime.init;
+        }
+        long latest, during, next;
+        long left = -1;
+        asking = (key) {
+            const n = numberIn(key);
+            if (n) latest = n;
+            if (!during && key.canFind(reading))
+            {
+                during = latest;
+                mail.ask({
+                    writes.comment(ada, session, PullComment(pullOf(107), "One"));
+                    writes.comment(ada, session, PullComment(pullOf(103), "Two"));
+                    company.db.run("INSERT INTO pr_actions (ticket_id,pr,action,request_event_id,actor_id,next_at,created_at) VALUES (?,?,'ready',?,?,?,?)", fourth, FOURTH, requested, manu,
+                        now(), now());
+                });
+            }
+            else if (during && !next && n && n != during)
+            {
+                next = n;
+                mail.ask({
+                    left = company.db.get("SELECT (SELECT COUNT(*) FROM forge_write_ops WHERE state='pending')+(SELECT COUNT(*) FROM pr_actions WHERE state='pending') n")["n"].get!long;
+                });
+            }
+        };
+        from = asked.length;
+        settle();
+        asking = null;
+        assert(next && !left, reading ~ ": " ~ left.to!string ~ " still waited");
+        const made = asked[from .. $].filter!(k => k.startsWith("POST ") && k.endsWith("/comments")).array;
+        assert(made == ["POST /repos/acme/app/issues/107/comments", "POST /repos/acme/app/issues/103/comments"], made.to!string);
+    }
+
+    // The round carries on where it was, a few in each cycle.
+    size_t measured() => asked[from .. $].filter!(k => k.canFind("/compare/")).array.length;
+    assert(measured() <= BEHIND_PER_CYCLE && work.unmeasured.length > BEHIND_PER_CYCLE);
+    // Each pull request is measured for the ticket that names it by then, and told of to whoever has that ticket, at the limit
+    // of that moment: one went to another ticket, one is on none, the ticket changed hands and, while 118 is read, the limit is raised.
+    const bob = company.org.hire(Hire(handle: "bob", kind: StaffKind.agent, position: "coder", manager: "manu")).id;
+    const cyd = company.org.hire(Hire(handle: "cyd", kind: StaffKind.agent, position: "coder", manager: "manu")).id;
+    foreach (n; 115L .. 120) assert(work.unmeasured.any!(m => m.pr == pullOf(n)), n.to!string);
+    const elsewhere = company.tickets.create(CreateTicket(by: manu, title: "Taken over", assignee: "cyd", project: "store"));
+    company.db.run("UPDATE tickets SET result=? WHERE id=?", pullOf(116), elsewhere);
+    company.db.run("UPDATE tickets SET assignee_id=?, result=? WHERE id=?", bob, many.filter!(pr => pr != pullOf(116) && pr != pullOf(117)).join(" "), crowded);
+    long reading;
+    asking = (key) {
+        if (numberIn(key)) reading = numberIn(key);
+        if (reading == 118 && key.canFind("/compare/")) mail.ask({ company.db.run("UPDATE projects SET rebase_behind_limit=20 WHERE id=1"); });
+    };
+    // A sign-off is not kept waiting for the end of the round.
+    const meanwhile = company.tickets.create(CreateTicket(by: manu, title: "Meanwhile", assignee: "ada", project: "store"));
+    company.db.run("UPDATE tickets SET status='in_progress' WHERE id=?", meanwhile);
+    company.reviews.offerSignoff(meanwhile, ada, Signoff(SignoffMode.author, "Small", Json([Json(["pr": Json(pullOf(100)), "head": Json(HEAD)])])));
+    settle();
+    assert(work.unmeasured.length && company.tickets.get(meanwhile).status == TicketStatus.signedOff);
+    // It gets through every pull request, each one once, and the next round begins only when it is due.
+    foreach (i; 0 .. 10)
+        if (work.unmeasured.length) settle();
+    settle();
+    asking = null;
+    assert(!work.unmeasured.length && company.db.get("SELECT COUNT(*) n FROM pr_behind")["n"].get!long == measured());
+    foreach (pr; many)
+        if (pr != pullOf(117)) assert(company.db.get("SELECT behind_by FROM pr_behind WHERE pr=?", pr)["behind_by"] == 9, pr);
+    // Who was told that a pull request fell behind, and for which ticket.
+    string[] toldOf(long n)
+    {
+        string[] all;
+        foreach (row; company.db.all("SELECT n.staff_id, e.entity_id FROM events e JOIN notices n ON n.event_id=e.id WHERE e.type='pr.behind' AND json_extract(e.payload,'$.pr')=?", pullOf(n)))
+            all ~= row["staff_id"].get!long.to!string ~ " T-" ~ row["entity_id"].get!long.to!string;
+        return all;
+    }
+    assert(toldOf(115) == [bob.value.to!string ~ " T-" ~ crowded.value.to!string] && toldOf(116) == [cyd.value.to!string ~ " T-" ~ elsewhere.value.to!string],
+        toldOf(115).to!string ~ toldOf(116).to!string);
+    assert(!company.db.get("SELECT 1 FROM pr_behind WHERE pr=?", pullOf(117)).found && !toldOf(117).length);
+    foreach (n; [118L, 119])
+        assert(!toldOf(n).length && company.db.get("SELECT limit_n FROM pr_behind WHERE pr=?", pullOf(n))["limit_n"] == 20, n.to!string);
+
+    // A sign-off on several pull requests is read the same way: what is queued while one is read is made before the next, both
+    // when their checks are read and when their heads are.
+    TicketId waitingFor(string title, const long[] numbers)
+    {
+        const id = company.tickets.create(CreateTicket(by: manu, title: title, assignee: "ada", project: "store"));
+        company.db.run("UPDATE tickets SET status='in_progress' WHERE id=?", id);
+        company.reviews.offerSignoff(id, ada, Signoff(SignoffMode.author, "Small", Json(numbers.map!(n => Json(["pr": Json(pullOf(n)), "head": Json(HEAD)])).array)));
+        return id;
+    }
+
+    // It was signed off, and is out of the way of the next.
+    void passed(TicketId id)
+    {
+        assert(company.tickets.get(id).status == TicketStatus.signedOff, company.tickets.get(id).title);
+        company.db.run("UPDATE tickets SET status='done' WHERE id=?", id);
+    }
+
+    // Do something once, as the forge is asked for this.
+    void during(string request, void delegate() job)
+    {
+        bool begun;
+        asking = (key) {
+            if (begun || !key.startsWith(request)) return;
+            begun = true;
+            mail.ask(job);
+        };
+        from = asked.length;
+        readAgain();
+        asking = null;
+        assert(begun, request);
+    }
+
+    enum CHECKS = "GET /repos/acme/app/commits/" ~ HEAD ~ "/check-runs", READ = "GET /repos/acme/app/pulls/";
+    foreach (first; [CHECKS, READ ~ "118"])
+    {
+        const several = waitingFor("Several", [118, 119]);
+        during(first, { writes.comment(ada, session, PullComment(pullOf(105), "During " ~ first)); });
+        enum A = READ ~ "118", B = READ ~ "119", WROTE = "POST /repos/acme/app/issues/105/comments";
+        const order = asked[from .. $].map!(k => k.startsWith(CHECKS) ? CHECKS : k).filter!(k => [CHECKS, A, B, WROTE].canFind(k)).array;
+        const expected = first == CHECKS ? [CHECKS, WROTE, CHECKS, A, B] : [CHECKS, CHECKS, A, WROTE, B];
+        assert(order.length >= 5 && order[0 .. 5] == expected, order.to!string);
+        passed(several);
+    }
+    // One closed after it was looked at keeps its ticket from being signed off until it is open again.
+    const shut = waitingFor("Shut", [118, 119]);
+    during(READ ~ "118", { writes.close(manu, SessionId.init, pullOf(118)); });
+    assert(!pulls[118].open && company.tickets.get(shut).status == TicketStatus.inProgress);
+    readAgain();
+    assert(company.tickets.get(shut).status == TicketStatus.inProgress);
+    pulls[118].open = true;
+    readAgain();
+    passed(shut);
+    // What is found of a request is not said of the one that replaced it meanwhile.
+    const again = waitingFor("Again", [118, 119]);
+    pulls[119].open = false;
+    readAgain();
+    work.stalls[again.value].lookDue = MonoTime.init;
+    work.stalls[again.value].since = MonoTime.currTime - STALLED_FOR;
+    during(READ ~ "118", {
+        company.reviews.offerSignoff(again, ada, Signoff(SignoffMode.author, "Smaller", Json([Json(["pr": Json(pullOf(118)), "head": Json(HEAD)])])));
+    });
+    assert(!company.db.get("SELECT 1 FROM events WHERE type='ticket.signoff_blocked' AND entity_id=?", again).found && company.tickets.get(again).status == TicketStatus.inProgress);
+    readAgain();
+    passed(again);
+    pulls[119].open = true;
+
+    // A signed-off ticket that goes back to review while another's pull request is marked ready keeps its own a draft.
+    foreach (i; 0 .. 10)
+        if (writes.dueReady().length) settle();
+    TicketId[2] signed;
+    foreach (i, ref id; signed)
+    {
+        id = company.tickets.create(CreateTicket(by: manu, title: "Signed", assignee: "ada", project: "store"));
+        pulls[118 + i].draft = true;
+        company.db.run("UPDATE tickets SET status='signed_off' WHERE id=?", id);
+        company.events.emit(Emit(type: "ticket.signed_off", entity: company.refer(id), actor: manu, summary: "Signed off",
+            payload: Json(["signoff": Json(["mode": Json("manager"), "heads": Json([Json(["pr": Json(pullOf(118 + i)), "head": Json(HEAD)])])])])));
+    }
+    assert(writes.dueReady().length == 2);
+    during(READ ~ "118", { company.db.run("UPDATE tickets SET status='review' WHERE id=?", signed[1]); });
+    assert(!pulls[118].draft && pulls[119].draft);
+
+    // Once stopped it starts nothing.
     writes.comment(ada, session, PullComment(SECOND, "Never"));
     work.stop();
     const stoppedAt = asked.length;
