@@ -179,11 +179,11 @@ final class PullActions
 
     // ── falling behind ──
 
-    /// The pull requests of every open ticket: those its latest review round covers, and any its result names.
-    TicketPulls[] ticketPulls()
+    /// The pull requests of every open ticket, or of one if it is open: those its latest review round covers, and any its result names.
+    TicketPulls[] ticketPulls(TicketId only = TicketId.init)
     {
         TicketPulls[] all;
-        foreach (row; db.all("SELECT id, assignee_id, result, project_id FROM tickets WHERE status IN ('open','in_progress','blocked','review','signed_off')"))
+        foreach (row; db.all("SELECT id, assignee_id, result, project_id FROM tickets WHERE status IN ('open','in_progress','blocked','review','signed_off') AND (?1=0 OR id=?1)", only))
         {
             const ticket = TicketId(row["id"].get!long);
             string[] pulls;
@@ -207,6 +207,24 @@ final class PullActions
             all ~= t;
         }
         return all;
+    }
+
+    /**
+     * The open ticket a pull request is measured for, as things stand: the one given while it still names it,
+     * else the first that does. Null when none does, or its limit is off.
+     */
+    Nullable!TicketPulls watching(TicketId ticket, string pr)
+    {
+        foreach (all; [ticket, TicketId.init])
+            foreach (t; ticketPulls(all))
+                if (t.pulls.canFind(pr)) return t.limit > 0 ? Nullable!TicketPulls(t) : Nullable!TicketPulls.init;
+        return Nullable!TicketPulls.init;
+    }
+
+    /// Whether somebody was told that a pull request is past its limit, and it has not come back since.
+    bool told(string pr)
+    {
+        return db.get("SELECT 1 FROM pr_behind WHERE pr=? AND nudged<>0", pr).found;
     }
 
     /// A pull request is no longer watched: it closed, its limit is off, or its ticket's project does not reach it.
