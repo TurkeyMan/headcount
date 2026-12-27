@@ -489,6 +489,30 @@ final class GitHubRepository : Repository
         throw refused;
     }
 
+    override OpenPulls openPulls()
+    {
+        import std.array : split;
+        import std.uri : encodeComponent;
+
+        enum PER = 100, PAGES = 20;
+        OpenPulls all;
+        foreach (page; 1 .. PAGES + 1)
+        {
+            auto list = api.read(path ~ "/pulls?state=open&sort=created&direction=asc&per_page=" ~ PER.to!string ~ "&page=" ~ page.to!string, 30.seconds, 24 * 1024 * 1024);
+            if (list.type != Json.Type.array) unreadable();
+            foreach (one; list)
+            {
+                const number = idOf(at(one, "number")), head = text(at(at(one, "head"), "sha"));
+                if (isId(number) && isCommit(head)) all.heads[number.to!long] = head;
+                if (!all.main.length) all.main = text(at(at(at(one, "base"), "repo"), "default_branch"));
+            }
+            if (list.length < PER) break;
+        }
+        if (!all.main.length) all.main = text(at(api.read(path), "default_branch"));
+        all.tip = checked!isCommit(text(at(at(api.read(path ~ "/git/ref/heads/" ~ checked!isRef(all.main).split("/").map!(part => encodeComponent(part)).join("/")), "object"), "sha")));
+        return all;
+    }
+
     override long behindBy(string base, string head)
     {
         import std.uri : encodeComponent;
@@ -1238,6 +1262,25 @@ unittest
 
     canned["GET /repos/acme/site/compare/master..." ~ HEAD ~ "?per_page=1"] = Answer(200, null, `{"behind_by":3}`);
     assert(repo.behindBy("master", HEAD) == 3);
+
+    // The open pull requests, a page at a time until one is not full. One that is not understood is left out.
+    {
+        enum LIST = "GET /repos/acme/site/pulls?state=open&sort=created&direction=asc&per_page=100&page=", TIP = "GET /repos/acme/site/git/ref/heads/master";
+        static string openJson(long n) => `{"number":` ~ n.to!string ~ `,"head":{"sha":"` ~ (n == 50 ? "?" : HEAD) ~ `"},"base":{"repo":{"id":501,"default_branch":"master"}}}`;
+        import std.range : iota;
+
+        canned[LIST ~ "1"] = Answer(200, null, "[" ~ iota(1L, 101).map!openJson.join(",") ~ "]");
+        canned[LIST ~ "2"] = Answer(200, null, "[" ~ openJson(101) ~ "]");
+        canned[TIP] = Answer(200, null, `{"ref":"refs/heads/master","object":{"type":"commit","sha":"` ~ MERGED ~ `"}}`);
+        const before = wire.asked.length;
+        const open = repo.openPulls();
+        assert(open.main == "master" && open.tip == MERGED && open.heads.length == 100 && open.heads[101] == HEAD && 50 !in open.heads && wire.asked.length == before + 3);
+        // With none open, the repository says which its default branch is.
+        canned[LIST ~ "1"] = Answer(200, null, "[]");
+        canned["GET /repos/acme/site"] = Answer(200, null, `{"id":501,"default_branch":"master"}`);
+        const none = repo.openPulls();
+        assert(none.main == "master" && none.tip == MERGED && !none.heads.length);
+    }
 
     // Read again with what GitHub gave the last reading, a pull request that has not changed is not sent again.
     string validator;

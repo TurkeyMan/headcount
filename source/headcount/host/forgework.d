@@ -14,7 +14,7 @@
 module headcount.host.forgework;
 
 import core.atomic : atomicLoad, atomicStore;
-import core.time : Duration, minutes, MonoTime, seconds;
+import core.time : Duration, hours, minutes, MonoTime, seconds;
 
 import std.algorithm : all, any, canFind, filter, map, maxElement, sort;
 import std.array : array, join;
@@ -28,11 +28,11 @@ import headcount.company : Company;
 import headcount.company.forgeaccounts : RequiredCheck;
 import headcount.company.forgewatch : Landing, Merged, Target, Waiting;
 import headcount.company.forgewrites : Queued, ReadyDue;
-import headcount.company.pullactions : Action, ACTION_ATTEMPTS, ForgeUnavailable;
+import headcount.company.pullactions : Action, ACTION_ATTEMPTS, ForgeUnavailable, TicketPulls;
 import headcount.company.types;
 import headcount.forge : ForgeError;
 import headcount.forge.checks : Outcome, verdict;
-import headcount.forge.repository : Check, CheckState, Comment, ForgeRefused, MergeMethod, NewComment, NewPull, NoSuchIssue, Pull, Repository;
+import headcount.forge.repository : Check, CheckState, Comment, ForgeRefused, MergeMethod, NewComment, NewPull, NoSuchIssue, OpenPulls, Pull, Repository;
 import headcount.host.mailbox : Mailbox;
 
 /// How many queued writes, and how many signed-off heads, one cycle deals with.
@@ -65,6 +65,12 @@ enum BEHIND_EVERY = 10.minutes;
 
 /// How many pull requests one cycle measures against their base. The next cycle carries on.
 enum BEHIND_PER_CYCLE = 8;
+
+/// How long the list of a repository's open pull requests serves to measure them.
+enum LISTED_FOR = 5.minutes;
+
+/// How long a pull request found closed is taken to be closed, unless it is on the list again.
+enum CLOSED_FOR = 1.hours;
 
 /// How long a repository opened for reading is taken to have kept its name.
 enum OPEN_FOR = 10.minutes;
@@ -137,9 +143,31 @@ final class ForgeWork
     {
         TicketId ticket;
         string pr;
+        long account; // the one it waited for when it was last tried
     }
 
-    private Measured[] unmeasured; // what is left of a round
+    private Measured[] unmeasured; // what is left to be measured
+
+    private static struct Listed
+    {
+        OpenPulls found;
+        MonoTime until;
+        bool[string] grew; // whether the base has only grown since these commits
+    }
+
+    private Listed[string] lists; // as `readers`
+
+    // What a pull request was found to be: closed, or so many commits behind with these two commits.
+    private static struct Counted
+    {
+        MonoTime closed; /// until when it is taken to be closed
+        string head, tip;
+        long by;
+        bool atLeast; /// it may be further behind by now
+    }
+
+    private Counted[string] counted; // by pull request
+
     private bool notingCloses; // while the heads of a sign-off are read
     private string[] closed; // the pull requests closed meanwhile
 
@@ -712,72 +740,190 @@ final class ForgeWork
 
     /**
      * See how far each open ticket's pull requests are behind the branch they build on, and tell of those past their
-     * limit. A round over all of them begins every few minutes, once the last one has ended.
+     * limit. A round over all of them begins every few minutes, once the last one has ended. While an account is not to
+     * be read with, its pull requests stay in the round.
+     *
+     * What an account may ask of its forge is needed for more than this. So a repository's open pull requests are read
+     * as one list, and one is looked at by itself only when it or the branch has moved, and its answer could be another.
      */
     private void measureBehind()
     {
-        if (!unmeasured.length)
+        if (MonoTime.currTime >= behindAt)
         {
-            if (MonoTime.currTime < behindAt) return;
             behindAt = MonoTime.currTime + BEHIND_EVERY;
+            Measured[] round;
             string[] found;
             foreach (t; on(() => company.pullActions.ticketPulls()))
                 foreach (pr; t.pulls)
                     if (!found.canFind(pr))
                     {
                         found ~= pr;
-                        unmeasured ~= Measured(t.ticket, pr);
+                        round ~= Measured(t.ticket, pr);
                     }
             on({ company.pullActions.keepOnly(found); });
+            // What the last round left goes first. The others do not wait for it, as its account may be left alone for long.
+            auto left = unmeasured.filter!(m => found.canFind(m.pr)).array;
+            unmeasured = left ~ round.filter!(m => !left.any!(l => l.pr == m.pr)).array;
+            lists = null;
+            foreach (pr; counted.keys)
+                if (!found.canFind(pr)) counted.remove(pr);
         }
-        foreach (i; 0 .. BEHIND_PER_CYCLE)
+        Measured[] waiting;
+        bool[long] leftAlone; // accounts
+        size_t done;
+        while (unmeasured.length && done < BEHIND_PER_CYCLE)
         {
-            if (!unmeasured.length || !goOn()) return;
-            const m = unmeasured[0];
+            const skipped = (unmeasured[0].account in leftAlone) !is null;
+            if (!skipped && !goOn()) break;
+            auto m = unmeasured[0];
             unmeasured = unmeasured[1 .. $];
-            measure(m);
+            if (!skipped && measure(m)) done++;
+            else
+            {
+                leftAlone[m.account] = true;
+                waiting ~= m;
+            }
         }
+        unmeasured = waiting ~ unmeasured;
     }
 
-    private void measure(const Measured m)
+    private ref Listed listed(const Target t, Repository repository)
     {
+        const key = readerKey(t), at = MonoTime.currTime;
+        if (auto kept = key in lists)
+            if (kept.until > at) return *kept;
+        auto found = watched(t, () => repository.openPulls(), false);
+        lists[key] = Listed(found, at + LISTED_FOR);
+        return lists[key];
+    }
+
+    // Whether a repository's base has only grown since it was at a commit. Whoever lacked so many of its commits then lacks at least as many now.
+    private bool onlyGrew(const Target t, Repository repository, ref Listed list, string since)
+    {
+        if (auto known = since in list.grew) return *known;
+        bool grew;
+        try grew = watched(t, () => repository.behindBy(since, list.found.tip), false) == 0;
+        catch (ForgeRefused e)
+            if (e.status != 404) throw e; // else that commit is gone, as after a forced push
+        return list.grew[since] = grew;
+    }
+
+    // Returns false when its account is to be left alone for now, and nothing was found.
+    private bool measure(ref Measured m)
+    {
+        const pr = m.pr;
+        const ticket = m.ticket;
+        Target t = {pr: pr};
         try
         {
-            const t = on(() => company.pullActions.watching(m.ticket, m.pr));
-            if (t.isNull) return on({ company.pullActions.forget(m.pr); });
-            long number;
-            auto repository = reached(t.get.ticket, m.pr, false, number);
-            const pull = repository.pull(number);
-            if (!pull.open) return on({ company.pullActions.forget(m.pr); });
-            if (!pull.defaultBranch.length) throw new Exception("GitHub did not report the default branch");
-            const by = repository.behindBy(pull.defaultBranch, pull.head);
+            Nullable!TicketPulls asks;
             on({
-                // The ticket may have changed hands, or let go of it, while the forge was read.
-                const now = company.pullActions.watching(t.get.ticket, m.pr);
-                if (now.isNull) return company.pullActions.forget(m.pr);
-                company.pullActions.reach(now.get.ticket, m.pr, false);
-                company.pullActions.behind(now.get.ticket, now.get.assignee, m.pr, now.get.limit, by, pull.defaultBranch);
+                asks = company.pullActions.watching(ticket, pr);
+                if (asks.isNull) return company.pullActions.forget(pr);
+                const reach = company.pullActions.reach(asks.get.ticket, pr, false);
+                t.account = reach.account;
+                t.repository = reach.repository;
+                t.number = reach.number;
+                t.generation = company.forgeAccounts.generation(reach.account);
             });
+            if (asks.isNull) return true;
+            m.account = t.account;
+            auto repository = reader(t);
+            if (repository is null) return false;
+            Pull alone() => watched(t, () => repository.pull(t.number), false);
+            bool gone()
+            {
+                on({ company.pullActions.forget(pr); });
+                return true;
+            }
+
+            bool closedNow()
+            {
+                Counted closed = {closed: MonoTime.currTime + CLOSED_FOR};
+                counted[pr] = closed;
+                return gone();
+            }
+
+            auto list = &listed(t, repository);
+            const main = list.found.main, tip = list.found.tip;
+            string head;
+            bool looked; // at this one by itself
+            if (auto open = t.number in list.found.heads) head = *open;
+            auto known = counted.get(pr, Counted.init);
+            if (!head.length)
+            {
+                // The list may lack one that is open, so it is not taken at its word.
+                if (known.closed > MonoTime.currTime) return gone();
+                const pull = alone();
+                if (!pull.open) return closedNow();
+                head = pull.head;
+                looked = true;
+            }
+            void count()
+            {
+                Counted fresh = {head: head, tip: tip, by: watched(t, () => repository.behindBy(tip, head), false)};
+                counted[pr] = known = fresh;
+            }
+
+            if (known.head == head && known.tip != tip && known.by > asks.get.limit && onlyGrew(t, repository, *list, known.tip))
+            {
+                known.tip = tip;
+                known.atLeast = true;
+                counted[pr] = known;
+            }
+            if (known.head != head || known.tip != tip) count();
+            while (true)
+            {
+                bool look, recount;
+                on({
+                    // The ticket may have changed hands, its limit too, or it may have let go of this, while the forge was read.
+                    const now = company.pullActions.watching(asks.get.ticket, pr);
+                    if (now.isNull) return company.pullActions.forget(pr);
+                    company.pullActions.reach(now.get.ticket, pr, false);
+                    const past = known.by > now.get.limit, tells = past && !now.get.assignee.isNull && !company.pullActions.told(pr);
+                    // Nobody is told to rebase what was pushed or closed since the list was read, nor told less than the whole count.
+                    look = tells && !looked;
+                    recount = known.atLeast && (tells || !past);
+                    if (!look && !recount) company.pullActions.behind(now.get.ticket, now.get.assignee, pr, now.get.limit, known.by, main);
+                });
+                if (!look && !recount) return true;
+                if (look)
+                {
+                    const pull = alone();
+                    if (!pull.open) return closedNow();
+                    looked = true;
+                    if (pull.head != head)
+                    {
+                        head = pull.head;
+                        recount = true;
+                    }
+                }
+                if (recount) count();
+            }
         }
         catch (ForgeUnavailable)
         {
             // A pull request in a repository its ticket's project does not link is not this company's to watch.
-            on({ company.pullActions.forget(m.pr); });
+            on({ company.pullActions.forget(pr); });
         }
         catch (Exception e)
         {
-            if (isStopped) return;
+            if (isStopped) return true;
+            const refused = cast(ForgeRefused) e;
+            if (refused !is null && refused.retryAt) return false;
             const said = e.msg.length > 200 ? e.msg[0 .. 200] : e.msg;
-            on({ log("[pr lifecycle] behind check of " ~ m.pr ~ " failed: " ~ said); });
+            on({ log("[pr lifecycle] behind check of " ~ pr ~ " failed: " ~ said); });
         }
+        return true;
     }
 
     // ── reading ──
 
     private static string readerKey(const Target t) => t.account.to!string ~ ":" ~ t.generation.to!string ~ ":" ~ t.repository;
 
-    // One reading through an account, whose answer says how the account stands with its forge.
-    private T watched(T)(const Target t, scope T delegate() read)
+    // One reading through an account, whose answer says how the account stands with its forge. Without `denials`, one that
+    // is refused for another reason than a limit is not held against the account, which may be allowed what matters more.
+    private T watched(T)(const Target t, scope T delegate() read, bool denials = true)
     {
         try
         {
@@ -787,7 +933,7 @@ final class ForgeWork
         }
         catch (ForgeRefused e)
         {
-            on({ company.forgeAccounts.health(t.account, t.generation, e, nowMs()); });
+            if (denials || e.retryAt) on({ company.forgeAccounts.health(t.account, t.generation, e, nowMs()); });
             // A repository no longer found under its name is looked up again.
             if (e.status == 404) readers.remove(readerKey(t));
             throw e;
@@ -1127,6 +1273,8 @@ unittest
     import headcount.forge.tokens : newTokenRef, TokenStore;
 
     enum HEAD = "0123456789abcdef0123456789abcdef01234567", MOVED = "1111111111abcdef0123456789abcdef01234567", MERGED = "89abcdef0123456789abcdef0123456789abcdef";
+    enum BASE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; // and two digits: a commit of the base, which has those of a lower number before it
+    enum LIST = "GET /repos/acme/app/pulls?state=open&sort=created&direction=asc&per_page=100&page=1";
     enum PR = "https://github.com/acme/app/pull/4", SECOND = "https://github.com/acme/app/pull/5";
 
     auto company = testCompany();
@@ -1170,6 +1318,10 @@ unittest
     bool issueOpen = true;
     string[] asked;
     void delegate(string) asking; // told of each request as it is made
+    string tip = MERGED, farTip; // of the base, here and in another repository
+    long[string] lacking; // how many commits of the base a head lacks, by either; else 9
+    long unlisted; // an open pull request the list leaves out
+    long allowed = -1; // how many more comparisons before the account's limit is reached
     string pullJson(long n)
     {
         const p = pulls[n];
@@ -1255,7 +1407,29 @@ unittest
         default:
             // What was said on a pull request, a page at a time.
             if (key.canFind("?per_page=50&page=")) return Answer(200, null, lists.get(key, "[]"));
-            if (key.canFind("/compare/main...")) return Answer(200, null, `{"behind_by":9}`);
+            if (key.canFind("/compare/"))
+            {
+                import std.array : split;
+
+                const near = key.startsWith("GET /repos/acme/app/");
+                if (near && allowed == 0) return Answer(403, ["retry-after": "30"], "");
+                if (near && allowed > 0) allowed--;
+                const two = key.split("/compare/")[1].split("?")[0].split("...");
+                const by = two[1].startsWith(BASE) ? (two[0] > two[1]) : lacking.get(two[1], lacking.get(two[0], 9));
+                return Answer(200, null, `{"behind_by":` ~ by.to!string ~ `}`);
+            }
+            if (key == "GET /repos/acme/app/git/ref/heads/main") return Answer(200, null, `{"object":{"sha":"` ~ tip ~ `"}}`);
+            if (key == LIST) return Answer(200, null, "[" ~ pulls.keys.filter!(n => pulls[n].open && n != unlisted).map!(n => pullJson(n)).join(",") ~ "]");
+            if (key.canFind("/repos/acme/other/") || key == "GET /repositories/502")
+            {
+                import std.array : replace;
+
+                const far = pullJson(100).replace("acme/app/pull/100", "acme/other/pull/7").replace(`"number":100`, `"number":7`).replace(`"id":501`, `"id":502`);
+                if (key == "GET /repositories/502") return Answer(200, null, `{"id":502,"full_name":"acme/other"}`);
+                if (key.endsWith("/pulls/7")) return Answer(200, null, far);
+                if (key.endsWith("/git/ref/heads/main")) return Answer(200, null, `{"object":{"sha":"` ~ farTip ~ `"}}`);
+                if (key == LIST.replace("acme/app", "acme/other")) return Answer(200, null, "[" ~ far ~ "]");
+            }
             return Answer(404, null, `{"message":"Not Found"}`);
         }
     };
@@ -1570,14 +1744,15 @@ unittest
     {
         import std.regex : ctRegex, matchFirst;
 
-        const m = key.matchFirst(ctRegex!`^GET /repos/acme/app/(?:pulls|issues)/(\d+)`);
-        return m.empty ? 0 : m[1].to!long;
+        const m = key.matchFirst(ctRegex!`^GET /repos/acme/app/(?:(?:pulls|issues)/(\d+)|compare/\w+\.\.\.(0{30})?(\w+))`);
+        return m.empty ? 0 : m[1].length ? m[1].to!long : m[2].length ? m[3].to!long : 1;
     }
 
     string[] many;
     foreach (n; 100L .. 120)
     {
         pulls[n] = Kept();
+        if (n > 100 && n < 118) pulls[n].head = "0000000000000000000000000000000000000" ~ n.to!string;
         if (n > 100) many ~= pullOf(n);
     }
     const crowded = company.tickets.create(CreateTicket(by: manu, title: "Many", assignee: "ada", project: "store"));
@@ -1635,10 +1810,8 @@ unittest
     const elsewhere = company.tickets.create(CreateTicket(by: manu, title: "Taken over", assignee: "cyd", project: "store"));
     company.db.run("UPDATE tickets SET result=? WHERE id=?", pullOf(116), elsewhere);
     company.db.run("UPDATE tickets SET assignee_id=?, result=? WHERE id=?", bob, many.filter!(pr => pr != pullOf(116) && pr != pullOf(117)).join(" "), crowded);
-    long reading;
     asking = (key) {
-        if (numberIn(key)) reading = numberIn(key);
-        if (reading == 118 && key.canFind("/compare/")) mail.ask({ company.db.run("UPDATE projects SET rebase_behind_limit=20 WHERE id=1"); });
+        if (key == "GET /repos/acme/app/pulls/118") mail.ask({ company.db.run("UPDATE projects SET rebase_behind_limit=20 WHERE id=1"); });
     };
     // A sign-off is not kept waiting for the end of the round.
     const meanwhile = company.tickets.create(CreateTicket(by: manu, title: "Meanwhile", assignee: "ada", project: "store"));
@@ -1651,7 +1824,8 @@ unittest
         if (work.unmeasured.length) settle();
     settle();
     asking = null;
-    assert(!work.unmeasured.length && company.db.get("SELECT COUNT(*) n FROM pr_behind")["n"].get!long == measured());
+    // The reviewed one was past its limit already, and is not asked about again until it is pushed to.
+    assert(!work.unmeasured.length && company.db.get("SELECT COUNT(*) n FROM pr_behind")["n"].get!long == measured() + 1);
     foreach (pr; many)
         if (pr != pullOf(117)) assert(company.db.get("SELECT behind_by FROM pr_behind WHERE pr=?", pr)["behind_by"] == 9, pr);
     // Who was told that a pull request fell behind, and for which ticket.
@@ -1736,6 +1910,173 @@ unittest
     readAgain();
     passed(again);
     pulls[119].open = true;
+
+    // What a round costs, and that it finds the same as if each pull request were asked about. With nothing changed it is two
+    // requests, however many there are: which are open and at what head, and where the base is.
+    enum TIP = "GET /repos/acme/app/git/ref/heads/main";
+    string[] round()
+    {
+        from = asked.length;
+        work.behindAt = MonoTime.init;
+        do settle();
+        while (work.unmeasured.length && company.forgeAccounts.anyReady(nowMs()));
+        return asked[from .. $].filter!(k => k == LIST || k == TIP || k.canFind("/compare/") || (k.startsWith(READ) && many.canFind(pullOf(numberIn(k))) && !k.canFind("comments") && !k.canFind("reviews"))).array;
+    }
+
+    company.db.run("UPDATE forge_pr_feedback_prs SET due_at=?", nowMs() + 3_600_000);
+    size_t compares(const string[] keys) => keys.filter!(k => k.canFind("/compare/")).array.length;
+    long[2] behindOf(long n)
+    {
+        auto row = company.db.get("SELECT behind_by, limit_n FROM pr_behind WHERE pr=?", pullOf(n));
+        return [row["behind_by"].get!long, row["limit_n"].get!long];
+    }
+
+    size_t nudges() => cast(size_t) company.db.get("SELECT COUNT(*) n FROM events WHERE type='pr.behind'")["n"].get!long;
+    const rows = cast(size_t) company.db.get("SELECT COUNT(*) n FROM pr_behind")["n"].get!long;
+    assert(rows == many.length); // the reviewed one, and all but the one no ticket names
+    round();
+    auto cost = round();
+    assert(cost == [LIST, TIP], cost.to!string);
+    // One is pushed to: it alone is asked about.
+    string versus(string base, string head) => "GET /repos/acme/app/compare/" ~ base ~ "..." ~ head ~ "?per_page=1";
+    pulls[103].head = "ffffffffffffffffffffffffffffffffffffffff";
+    lacking[pulls[103].head] = 3;
+    cost = round();
+    assert(cost == [LIST, TIP, versus(MERGED, pulls[103].head)] && behindOf(103) == [3L, 20L] && behindOf(104) == [9L, 20L], cost.to!string);
+    lacking.remove(pulls[103].head);
+    // The base moves: each is asked about, once. It moves again while they are, and the next round finds that.
+    tip = BASE ~ "11";
+    lacking[BASE ~ "11"] = 12;
+    lacking[BASE ~ "12"] = 13;
+    asking = (key) { if (key.canFind("/compare/")) tip = BASE ~ "12"; };
+    cost = round();
+    asking = null;
+    assert(cost.length == rows + 2 && compares(cost) == rows && behindOf(103) == [12L, 20L] && behindOf(119) == [12L, 20L], cost.to!string);
+    cost = round();
+    assert(cost.length == rows + 2 && compares(cost) == rows && behindOf(103) == [13L, 20L] && behindOf(119) == [13L, 20L], cost.to!string);
+    // It moves past their limit. Each that somebody is told about is looked at once more first; one closed or pushed since the list was read is not told of as it was.
+    size_t toldBefore = nudges();
+    tip = BASE ~ "13";
+    lacking[tip] = 25;
+    asking = (key) {
+        if (key != TIP) return; // the list was answered just before
+        pulls[104].open = false;
+        pulls[105].head = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    };
+    cost = round();
+    asking = null;
+    assert(!company.db.get("SELECT 1 FROM pr_behind WHERE pr=?", pullOf(104)).found && cost.canFind(versus(tip, pulls[105].head)), cost.to!string);
+    assert(behindOf(105) == [25L, 20L] && behindOf(119) == [25L, 20L]);
+    // Those told of at the lower limit are told of again, as they had come back under the higher one.
+    assert(nudges() == toldBefore + rows - 1, (nudges() - toldBefore).to!string);
+    // It moves on. As it only grew they are past their limit still, which one request tells for all, and nobody is told twice.
+    tip = BASE ~ "14";
+    lacking[tip] = 30;
+    cost = round();
+    assert(cost == [LIST, TIP, versus(BASE ~ "13", BASE ~ "14")] && nudges() == toldBefore + rows - 1, cost.to!string);
+    cost = round();
+    assert(cost == [LIST, TIP], cost.to!string);
+    // Unless the limit is raised over what was last counted.
+    company.db.run("UPDATE projects SET rebase_behind_limit=28 WHERE id=1");
+    cost = round();
+    assert(compares(cost) == rows - 1 && behindOf(119) == [30L, 28L] && nudges() == toldBefore + rows - 1, cost.to!string);
+    // It is put back to where it was long before: each is asked about, and comes back under its limit. When it is past it again, they are told again.
+    tip = BASE ~ "10";
+    lacking[tip] = 4;
+    cost = round();
+    assert(compares(cost) == rows && behindOf(119) == [4L, 28L] && nudges() == toldBefore + rows - 1, cost.to!string);
+    tip = BASE ~ "15";
+    lacking[tip] = 40;
+    cost = round();
+    assert(compares(cost) == rows - 1 && behindOf(119) == [40L, 28L] && nudges() == toldBefore + 2 * (rows - 1), cost.to!string);
+
+    // The limit is lowered while one is compared, and it closes: nobody is told of it.
+    void limited(long limit) { company.db.run("UPDATE projects SET rebase_behind_limit=? WHERE id=1", limit); }
+    limited(100);
+    round();
+    assert(behindOf(107) == [40L, 100L] && behindOf(108) == [40L, 100L]);
+    pulls[107].head = "cccccccccccccccccccccccccccccccccccccccc";
+    size_t heardOf = toldOf(107).length;
+    asking = (key) {
+        if (!key.canFind("..." ~ pulls[107].head)) return;
+        mail.ask({ limited(30); });
+        pulls[107].open = false;
+    };
+    round();
+    asking = null;
+    assert(toldOf(107).length == heardOf && !company.db.get("SELECT 1 FROM pr_behind WHERE pr=?", pullOf(107)).found);
+    // The ticket is given to somebody while one is compared, and it is pushed to: it is told of as it is by then, which is not at all.
+    pulls[107].open = true;
+    limited(100);
+    round();
+    limited(30);
+    company.db.run("UPDATE tickets SET assignee_id=NULL WHERE id=?", crowded);
+    pulls[108].head = "dddddddddddddddddddddddddddddddddddddddd";
+    enum PUSHED = "abababababababababababababababababababab";
+    lacking[PUSHED] = 2;
+    heardOf = toldOf(108).length;
+    asking = (key) {
+        if (!key.canFind("..." ~ "dddddddd")) return;
+        mail.ask({ company.db.run("UPDATE tickets SET assignee_id=? WHERE id=?", bob, crowded); });
+        pulls[108].head = PUSHED;
+    };
+    round();
+    asking = null;
+    assert(toldOf(108).length == heardOf && behindOf(108) == [2L, 30L] && behindOf(107) == [40L, 30L], behindOf(108).to!string);
+    lacking.remove(PUSHED);
+
+    // One that was closed is open again, and the list leaves it out: it is not asked about at once, but found in time.
+    pulls[104].open = true;
+    unlisted = 104;
+    cost = round();
+    assert(!cost.canFind(READ ~ "104") && !company.db.get("SELECT 1 FROM pr_behind WHERE pr=?", pullOf(104)).found, cost.to!string);
+    work.counted[pullOf(104)].closed = MonoTime.init;
+    round();
+    assert(behindOf(104) == [40L, 30L]);
+    unlisted = 0;
+
+    // The account reaches its limit in the middle of a round: nothing more is asked of the forge until it may be, and then
+    // the round goes on with what it had not found out.
+    limited(100);
+    round();
+    tip = BASE ~ "16";
+    lacking[tip] = 41;
+    allowed = 5;
+    cost = round();
+    assert(compares(cost) == 6 && work.unmeasured.length == rows - 5, compares(cost).to!string ~ " " ~ work.unmeasured.length.to!string);
+    assert(company.db.get("SELECT state FROM forge_accounts WHERE id=1")["state"] == "rate_limited");
+    from = asked.length;
+    foreach (i; 0 .. 3) settle();
+    assert(asked.length == from && work.unmeasured.length == rows - 5);
+    // Meanwhile the rounds of another account go on.
+    const other = newTokenRef();
+    company.forgeAccounts.tokens.put(company.context.id, other, "ghp_other");
+    company.forgeAccounts.connectToken(manu, Connection(installation: "user:43", credentialRef: other, repositories: [Linked("acme/other", "502", "main")]), TokenOwner("43", "cat"));
+    const theirs = company.db.get("SELECT id FROM forge_accounts WHERE installation_id='user:43'")["id"].get!long;
+    company.forgeAccounts.link(manu, ProjectLink("store", theirs, "502", Nullable!string("main")));
+    const away = company.tickets.create(CreateTicket(by: manu, title: "Elsewhere", assignee: "cyd", project: "store"));
+    enum FAR = "https://github.com/acme/other/pull/7";
+    company.db.run("UPDATE tickets SET result=? WHERE id=?", FAR, away);
+    foreach (n; 1L .. 3)
+    {
+        farTip = BASE ~ (20 + n).to!string;
+        lacking[farTip] = n;
+        work.behindAt = MonoTime.init;
+        foreach (i; 0 .. 3) settle();
+        auto row = company.db.get("SELECT behind_by FROM pr_behind WHERE pr=?", FAR);
+        assert(row.found && row["behind_by"] == n && work.unmeasured.length == rows, row.toString);
+    }
+    assert(!asked[from .. $].canFind!(k => k.canFind("/acme/app/")));
+    // When the first may be asked again, only what it had not found out is.
+    allowed = -1;
+    from = asked.length;
+    company.db.run("UPDATE forge_accounts SET paused_until=0 WHERE id=1");
+    foreach (i; 0 .. 10)
+        if (work.unmeasured.length) settle();
+    assert(!work.unmeasured.length && compares(asked[from .. $]) == rows - 5);
+    foreach (pr; many)
+        if (pr != pullOf(117)) assert(company.db.get("SELECT behind_by FROM pr_behind WHERE pr=?", pr)["behind_by"] == 41, pr);
+    company.db.run("UPDATE tickets SET status='cancelled' WHERE id=?", away);
 
     // A signed-off ticket that goes back to review while another's pull request is marked ready keeps its own a draft.
     foreach (i; 0 .. 10)
