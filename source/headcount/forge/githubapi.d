@@ -8,7 +8,7 @@
 module headcount.forge.githubapi;
 
 import core.time : Duration, MonoTime, seconds;
-import std.algorithm : canFind, filter, map;
+import std.algorithm : canFind, filter, map, startsWith;
 import std.array : array, join;
 import std.conv : to;
 import std.regex : ctRegex, matchFirst;
@@ -152,20 +152,32 @@ private string oneLine(string s, size_t max)
 
 /**
  * When GitHub is limiting requests, the time it asks to be left alone until, in milliseconds since 1970;
- * zero when the answer is not a limit. It says so with 429, or with 403 and either how long to wait or
- * that nothing is left of the allowance.
+ * zero when the answer is not a limit. It says so with 429, or with 403 and either how long to wait, that
+ * nothing is left of the allowance, or no more than a message.
  */
 long limitedUntil(const Answer a, long now)
 {
-    const delay = a.header("retry-after"), reset = a.header("x-ratelimit-reset");
-    if (!(a.status == 429 || (a.status == 403 && (delay.length || a.header("x-ratelimit-remaining") == "0")))) return 0;
+    if (a.status == 429) return comeBack(a, now);
+    if (a.status != 403) return 0;
+    if (a.header("retry-after").length || a.header("x-ratelimit-remaining") == "0") return comeBack(a, now);
+    try return saysLimit(text(at(parseJsonString(a.body.length > 64 * 1024 ? null : a.body), "message"))) ? comeBack(a, now) : 0;
+    catch (Exception) return 0;
+}
+
+// Whether GitHub's reason for a refusal is that it limits requests.
+private bool saysLimit(string message) => message.startsWith("API rate limit exceeded", "You have exceeded a secondary rate limit") != 0;
+
+// When an answer that is known to be a limit says to come back: after the time it names, or once the allowance is
+// renewed if none is left of it. Told neither, GitHub wants a minute. The renewal says nothing while some is left.
+private long comeBack(const Answer a, long now)
+{
     static long number(string s)
     {
         try return s.to!long;
         catch (Exception) return 0;
     }
 
-    const wait = now + number(delay) * 1000, until = number(reset) * 1000;
+    const wait = now + number(a.header("retry-after")) * 1000, until = a.header("x-ratelimit-remaining") == "0" ? number(a.header("x-ratelimit-reset")) * 1000 : 0;
     const retry = wait > until ? wait : until;
     return retry > now ? retry : now + 60_000;
 }
@@ -204,14 +216,19 @@ final class GitHubApi
         clock = () => Clock.currStdTime / 10_000 - 62_135_596_800_000;
     }
 
-    /// One request, answered whatever the status.
+    /// One request, answered whatever the status. One that changes something and gets no answer, or word that the forge itself failed, throws `ForgeUnsure`.
     Answer ask(string method, string path, string body = null, Duration timeout = 8.seconds, size_t limit = 2 * 1024 * 1024, string[string] more = null)
     {
         Ask a = {method: method, url: GITHUB_API ~ path, body: body, timeout: timeout, limit: limit};
         a.headers = ["Accept": "application/vnd.github+json", "Authorization": "Bearer " ~ token, "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "headcount"];
         if (body.length) a.headers["Content-Type"] = "application/json";
         foreach (name, value; more) a.headers[name] = value;
-        return wire.send(a);
+        if (method == "GET" || (path == "/graphql" && !body.startsWith(`{"query":"mutation`))) return wire.send(a);
+        Answer got;
+        try got = wire.send(a);
+        catch (ForgeError e) throw new ForgeUnsure(e.msg);
+        if (got.status >= 500) throw new ForgeUnsure("it answered " ~ got.status.to!string);
+        return got;
     }
 
     /**
@@ -279,7 +296,7 @@ final class GitHubApi
     /// A query or a change in GitHub's other API, which alone knows drafts and review threads.
     Json graph(string query, Json variables)
     {
-        const a = ask("POST", "/graphql", Json(["query": Json(query), "variables": variables]).toString);
+        const a = ask("POST", "/graphql", `{"query":` ~ Json(query).toString ~ `,"variables":` ~ variables.toString ~ `}`);
         if (a.status < 200 || a.status > 299) throw refusal(a);
         const b = parsed(a);
         const errors = at(b, "errors");
@@ -288,6 +305,7 @@ final class GitHubApi
             import std.regex : regex;
 
             const reason = oneLine(text(at(errors[0], "message")), 300);
+            if (text(at(errors[0], "type")) == "RATE_LIMITED" || saysLimit(reason)) throw new ForgeRefused("GitHub rate limited the request; try again later.", 200, comeBack(a, clock()));
             throw new ForgeRefused("GitHub refused the change" ~ (reason.length ? ": " ~ reason : ".")
                 ~ (!reason.matchFirst(ctRegex!(`permission|not accessible|forbidden`, "i")).empty ? " The connected token needs Pull requests: Read and write on this repository." : ""), 200);
         }
@@ -1224,6 +1242,11 @@ unittest
     auto limited = cast(ForgeRefused) collectException(repo.pull(10));
     assert(limited.retryAt == 2_000_000 && !limited.denied);
     assert(limitedUntil(Answer(429), 5) == 60_005 && limitedUntil(Answer(403, ["retry-after": "30"]), 1000) == 31_000 && limitedUntil(Answer(403), 5) == 0 && limitedUntil(Answer(200), 5) == 0);
+    // A limit on how fast is asked may come with a message only. When the allowance is renewed then says nothing.
+    string[string] some = ["x-ratelimit-remaining": "4000", "x-ratelimit-reset": "2000"];
+    assert(limitedUntil(Answer(403, some, `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes."}`), 5) == 60_005);
+    assert(limitedUntil(Answer(403, ["retry-after": "30", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": "2000"]), 5) == 30_005);
+    assert(limitedUntil(Answer(403, some, `{"message":"Resource not accessible by personal access token"}`), 5) == 0 && limitedUntil(Answer(403, some, "<html>"), 5) == 0);
     canned["GET /repos/acme/site/pulls/11"] = Answer(401, null, "{}");
     assert((cast(ForgeRefused) collectException(repo.pull(11))).denied);
 
@@ -1248,6 +1271,18 @@ unittest
     assert(!repo.setDraft(p, false) && parseJsonString(wire.asked[$ - 1].body)["variables"]["id"] == "PR_x1");
     canned["POST /graphql"] = Answer(200, null, `{"errors":[{"message":"Resource not accessible by personal access token"}]}`);
     assert(collectExceptionMsg(repo.setDraft(p, true)) == "GitHub refused the change: Resource not accessible by personal access token The connected token needs Pull requests: Read and write on this repository.");
+
+    // That API says in its own way that it limits requests.
+    canned["POST /graphql"] = Answer(200, ["x-ratelimit-remaining": "0", "x-ratelimit-reset": "99999999999"], `{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`);
+    auto notNow = cast(ForgeRefused) collectException(repo.setDraft(p, true));
+    assert(notNow !is null && notNow.retryAt == 99_999_999_999_000);
+    // Of a change GitHub fails over, it is not known whether it was made. A reading is only refused.
+    foreach (how; ["PATCH /repos/acme/site/pulls/7", "POST /graphql"])
+    {
+        canned[how] = Answer(502, null, "");
+        auto unsure = how.startsWith("PATCH") ? collectException(repo.closePull(7)) : collectException(repo.setDraft(p, true));
+        assert(cast(ForgeUnsure) unsure !is null && unsure.msg == "GitHub did not confirm the change (it answered 502). It may have been made: look there before asking again.", unsure.msg);
+    }
 
     // A merge names the head it was checked at; a head that moved is refused by GitHub itself.
     canned["PUT /repos/acme/site/pulls/7/merge"] = Answer(200, null, `{"merged":true,"sha":"` ~ MERGED ~ `"}`);

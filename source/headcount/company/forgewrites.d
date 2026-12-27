@@ -5,6 +5,9 @@
  * Nothing here calls a forge. A write is checked against what its requester may do and queued; the host,
  * which alone holds credentials, runs it and records the answer, which is read back by its number. The same
  * request made again while it waits is the same write, so a retried call never posts twice.
+ *
+ * While the forge limits an account, its writes wait in their order and are made once it may be asked again.
+ * A merge waits only if it names the head it is for: else what is merged later may not be what was meant.
  */
 module headcount.company.forgewrites;
 
@@ -117,6 +120,27 @@ struct ReadyDue
     long account;
     string repository;
     long number;
+}
+
+/// A write that took longer than this has kept its requester waiting, who is then told what became of it.
+enum long SLOW_MS = 60_000;
+
+// The time now, in milliseconds since 1970.
+private long nowMs()
+{
+    import std.datetime.systime : Clock;
+
+    return Clock.currStdTime / 10_000 - 62_135_596_800_000;
+}
+
+// A moment given so, as people and programs read it.
+private string moment(long ms)
+{
+    import core.time : msecs;
+    import std.datetime : SysTime, unixTimeToStdTime, UTC;
+    import headcount.db : timestamp;
+
+    return timestamp(SysTime(unixTimeToStdTime(0), UTC()) + ms.msecs);
 }
 
 // A JSON object written part by part, in the order given, leaving out what has no value.
@@ -295,8 +319,20 @@ final class ForgeWrites
         const id = pending.found ? pending["id"].get!long
             : db.insert("INSERT INTO forge_write_ops (op,staff_id,session_id,project_id,ticket_id,account_id,repo_id,worktree_id,pr_number,args,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 o.op, o.staff, o.session, o.project, o.ticket, o.account, o.repository, o.worktree, o.pull, o.args, now());
-        return Json(["operation": Json(id), "status": Json("pending"),
-            "next": Json("Serve runs this within seconds. Read the result with forge_op_status(operation=" ~ id.to!string ~ ").")]);
+        auto asked = Json(["operation": Json(id), "status": Json("pending")]);
+        if (o.op == "push" || !waits(o.account, asked))
+            asked["next"] = "Serve runs this within seconds. Read the result with forge_op_status(operation=" ~ id.to!string ~ ").";
+        return asked;
+    }
+
+    // Say of a pending write that it waits for its account's limit to end, if it does.
+    private bool waits(long account, ref Json pending)
+    {
+        const until = company.forgeAccounts.limitedUntil(account, nowMs());
+        if (!until) return false;
+        pending["waits_until"] = moment(until);
+        pending["next"] = "GitHub limits this account until " ~ moment(until) ~ ". Serve keeps this write and makes it then. Do not ask for it again. If it takes more than a minute you are told what became of it.";
+        return true;
     }
 
     private static Nullable!SessionId from(SessionId session) => session ? Nullable!SessionId(session) : Nullable!SessionId.init;
@@ -504,6 +540,7 @@ final class ForgeWrites
         result["op"] = row["op"];
         result["status"] = state;
         if (state == "failed") result["error"] = row["error"];
+        if (state == "pending" && row["op"].get!string != "push") waits(row["account_id"].get!long, result);
         return result;
     }
 
@@ -557,10 +594,14 @@ final class ForgeWrites
 
     // ── for whoever carries the writes out ──
 
-    /// The next write waiting to be made through a forge's API. A push is made by whoever keeps the mirrors.
+    /**
+     * The next write to be made through a forge's API. Those of an account the forge limits are left out, but
+     * for a merge that names no head, which `lost` then says why it is not made. A push is made by whoever keeps the mirrors.
+     */
     Nullable!Queued pending()
     {
-        auto op = db.get("SELECT * FROM forge_write_ops WHERE state='pending' AND op<>'push' ORDER BY id LIMIT 1");
+        auto op = db.get("SELECT o.* FROM forge_write_ops o WHERE o.state='pending' AND o.op<>'push' AND ((o.op='pr_merge' AND json_extract(o.args,'$.head') IS NULL) "
+            ~ "OR NOT EXISTS (SELECT 1 FROM forge_accounts a WHERE a.id=o.account_id AND a.state='rate_limited' AND a.paused_until>?)) ORDER BY o.id LIMIT 1", nowMs());
         if (!op.found) return Nullable!Queued.init;
         static long whole(const Json j) => j.type == Json.Type.int_ ? j.get!long : 0;
         Queued q = {id: op["id"].get!long, kind: op["op"].get!string, by: StaffId(op["staff_id"].get!long), project: ProjectId(op["project_id"].get!long),
@@ -570,18 +611,48 @@ final class ForgeWrites
         return Nullable!Queued(q);
     }
 
+    /// Why a write cannot be made now that `pending` gave; null when it can.
+    string lost(const Queued q)
+    {
+        if (q.kind != "pr_merge" || q.args["head"].type == Json.Type.string) return null;
+        const until = company.forgeAccounts.limitedUntil(q.account, nowMs());
+        return until ? "GitHub limits this account until " ~ moment(until) ~ ", so nothing was merged. Merge it then, or give the head it is to be merged at, and the merge waits by itself." : null;
+    }
+
+    // Tell whoever asked for a write what became of it, if that took so long that they no longer look.
+    private void tellLate(long operation, string what)
+    {
+        import std.datetime.systime : SysTime;
+        import headcount.company.events : Emit;
+
+        auto op = db.get("SELECT op, staff_id, args, created_at FROM forge_write_ops WHERE id=?", operation);
+        if (!op.found) return;
+        if (nowMs() - (SysTime.fromISOExtString(op["created_at"].get!string).stdTime / 10_000 - 62_135_596_800_000) < SLOW_MS) return;
+        const by = StaffId(op["staff_id"].get!long);
+        const url = parseJsonString(op["args"].get!string)["url"];
+        company.events.emit(Emit(type: "forge.write_settled", entity: company.refer(by), notify: [by], explicitOnly: true,
+            summary: "GitHub write " ~ operation.to!string ~ " (" ~ op["op"].get!string ~ (url.type == Json.Type.string ? ", " ~ url.get!string : "") ~ "), which had to wait, " ~ what,
+            payload: Json(["operation": Json(operation)])));
+    }
+
     /// Record that a write was made, with what it answers its requester.
     void made(long operation, Json result)
     {
         Nullable!long number;
         if (result["number"].type == Json.Type.int_) number = result["number"].get!long;
-        db.run("UPDATE forge_write_ops SET state='ready', result=?, pr_number=coalesce(pr_number, ?), finished_at=? WHERE id=? AND state='pending'", result.toString, number, now(), operation);
+        db.tx({
+            db.run("UPDATE forge_write_ops SET state='ready', result=?, pr_number=coalesce(pr_number, ?), finished_at=? WHERE id=? AND state='pending'", result.toString, number, now(), operation);
+            tellLate(operation, "was made. Read its result with forge_op_status(operation=" ~ operation.to!string ~ ").");
+        });
     }
 
     /// Record that a write was not made, and why.
     void refused(long operation, string why)
     {
-        db.run("UPDATE forge_write_ops SET state='failed', error=?, finished_at=? WHERE id=? AND state='pending'", why.length > 2000 ? why[0 .. 2000] : why, now(), operation);
+        db.tx({
+            db.run("UPDATE forge_write_ops SET state='failed', error=?, finished_at=? WHERE id=? AND state='pending'", why.length > 2000 ? why[0 .. 2000] : why, now(), operation);
+            tellLate(operation, "was not made: " ~ (why.length > 300 ? why[0 .. 300] : why));
+        });
     }
 
     /// Whether a project that links a repository holds its pull requests to their required checks.
