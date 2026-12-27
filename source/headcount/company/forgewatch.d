@@ -484,6 +484,13 @@ final class ForgeWatch
         return all;
     }
 
+    /// Whether a sign-off still waits as it did when it was given out: the same request, for the same heads and checks.
+    bool waits(const Waiting w)
+    {
+        auto current = waitingOn(w.ticket);
+        return !current.isNull && current.get.candidate == w.candidate && current.get.targets == w.targets && current.get.required == w.required;
+    }
+
     /**
      * Apply what the checks came to: passed, the sign-off goes through; failed, the ticket goes back to its
      * assignee with the checks to address. Nothing is done unless the sign-off still waits as it did. Returns
@@ -495,8 +502,7 @@ final class ForgeWatch
         import headcount.company.tickets : Signoff, TicketPatch;
 
         return db.tx({
-            auto current = waitingOn(w.ticket);
-            if (current.isNull || current.get.candidate != w.candidate || current.get.targets != w.targets || current.get.required != w.required) return false;
+            if (!waits(w)) return false;
             auto ci = Json(["state": Json(passed ? "pass" : "fail"), "checks": checks, "candidateId": Json(w.candidate.value)]);
             const held = company.reviews.heldSignoff(w.ticket).get;
             const t = company.tickets.get(w.ticket);
