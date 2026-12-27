@@ -534,6 +534,13 @@ final class ForgeAccounts
             account, generation, at).found;
     }
 
+    /// Until when the forge limits an account, in milliseconds since 1970; zero when it does not at the moment given.
+    long limitedUntil(long account, long at)
+    {
+        auto row = db.get("SELECT paused_until FROM forge_accounts WHERE id=? AND state='rate_limited' AND paused_until>?", account, at);
+        return row.found ? row["paused_until"].get!long : 0;
+    }
+
     /// How long an account is left alone after the forge turned it away without saying for how long.
     enum BACKOFF_MS = 60_000;
 

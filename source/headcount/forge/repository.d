@@ -114,6 +114,15 @@ class ForgeRefused : ForgeError
     bool denied() const => !retryAt && (status == 401 || status == 403);
 }
 
+/// No clear answer came to a change: the forge may have made it. Asking again unseen could make it twice.
+class ForgeUnsure : ForgeError
+{
+    this(string what, string file = __FILE__, size_t line = __LINE__)
+    {
+        super("GitHub did not confirm the change (" ~ what ~ "). It may have been made: look there before asking again.", file, line);
+    }
+}
+
 /**
  * What changed among a repository's issues since they were last read: the issues and the comments on them,
  * the oldest change first, and where to read on from next time. Everything in it is an outsider's.
