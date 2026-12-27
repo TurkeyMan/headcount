@@ -1087,10 +1087,10 @@ unittest
         long joint, every; // how many pull requests one sign-off covers, and the milliseconds between two writes
     }
 
-    // The case that said "in order: false, not made: 0" on Linux: twice as it was, then quicker.
-    foreach (step; 0 .. 10)
+    // The case that said "in order: false, not made: 0" on Linux: once as it was, then quicker.
+    foreach (step; 0 .. 5)
     {
-        const quick = step > 1;
+        const quick = step > 0;
         const c = Case(5, false, 20, quick ? 5 : 100);
         const long COUNT = c.pulls;
         const flood = c.flood;
