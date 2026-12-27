@@ -1122,7 +1122,7 @@ unittest
         drafts[] = true;
         shared bool slow;
         long[] posted, compared; // the working thread's, read once it rests
-        auto kept = new long[100_000]; // the same as posted, in memory that never moves or grows
+        auto steady = new long[100_000]; // the same as posted, in memory that never moves or grows
         shared size_t landed;
         auto wire = new TestWire;
         company.forgeAccounts.wire = wire;
@@ -1137,7 +1137,7 @@ unittest
                 if (m[1] == "POST")
                 {
                     const number = parseJsonString(a.body)["body"].get!string.to!long;
-                    kept[atomicLoad(landed)] = number;
+                    steady[atomicLoad(landed)] = number;
                     atomicStore(landed, atomicLoad(landed) + 1);
                     posted ~= number;
                     return Answer(201, null, `{"id":` ~ (5000 + posted[$ - 1]).to!string ~ `,"html_url":"https://github.com/acme/app/pull/1#issuecomment-1","user":{"login":"octo"},"body":"Ours",`
@@ -1279,7 +1279,7 @@ unittest
         }
         const states = company.db.get("SELECT COUNT(*) n FROM forge_write_ops WHERE state<>'ready'")["n"].get!long;
         string second = "yes";
-        const whole = kept[0 .. atomicLoad(landed)];
+        const whole = steady[0 .. atomicLoad(landed)];
         foreach (i, n; whole)
             if (n != i + 1)
             {
