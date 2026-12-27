@@ -221,12 +221,6 @@ final class PullActions
         return Nullable!TicketPulls.init;
     }
 
-    /// Whether somebody was told that a pull request is past its limit, and it has not come back since.
-    bool told(string pr)
-    {
-        return db.get("SELECT 1 FROM pr_behind WHERE pr=? AND nudged<>0", pr).found;
-    }
-
     /// A pull request is no longer watched: it closed, its limit is off, or its ticket's project does not reach it.
     void forget(string pr)
     {

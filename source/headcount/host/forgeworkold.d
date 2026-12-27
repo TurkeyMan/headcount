@@ -1052,7 +1052,6 @@ final class ForgeWork
     }
 }
 
-
 enum WHICH = "before";
 
 // Trial, not for merging: what waits, and how long, while 200 pull requests are measured. A request takes 20 ms here and about 470 ms at GitHub.
@@ -1088,8 +1087,11 @@ unittest
         long joint, every; // how many pull requests one sign-off covers, and the milliseconds between two writes
     }
 
-    foreach (c; [Case(200, false, 5, 300), Case(60, true, 5, 300), Case(5, false, 20, 100)])
+    // The case that said "in order: false, not made: 0" on Linux: twice as it was, then quicker.
+    foreach (step; 0 .. 10)
     {
+        const quick = step > 1;
+        const c = Case(5, false, 20, quick ? 5 : 100);
         const long COUNT = c.pulls;
         const flood = c.flood;
         auto company = testCompany();
@@ -1120,11 +1122,13 @@ unittest
         drafts[] = true;
         shared bool slow;
         long[] posted, compared; // the working thread's, read once it rests
+        auto kept = new long[100_000]; // the same as posted, in memory that never moves or grows
+        shared size_t landed;
         auto wire = new TestWire;
         company.forgeAccounts.wire = wire;
         wire.answer = (Ask a) {
             const key = a.method ~ " " ~ a.url[GITHUB_API.length .. $];
-            if (atomicLoad(slow)) Thread.sleep(20.msecs);
+            if (atomicLoad(slow)) Thread.sleep(quick ? 1.msecs : 20.msecs);
             if (key == "GET /repositories/501") return Answer(200, null, `{"id":501,"full_name":"acme/app"}`);
             auto m = key.matchFirst(ctRegex!`^(GET|POST) /repos/acme/app/(pulls|issues)/(\d+)(/comments)?$`);
             if (!m.empty)
@@ -1132,7 +1136,10 @@ unittest
                 const n = m[3].to!long;
                 if (m[1] == "POST")
                 {
-                    posted ~= parseJsonString(a.body)["body"].get!string.to!long;
+                    const number = parseJsonString(a.body)["body"].get!string.to!long;
+                    kept[atomicLoad(landed)] = number;
+                    atomicStore(landed, atomicLoad(landed) + 1);
+                    posted ~= number;
                     return Answer(201, null, `{"id":` ~ (5000 + posted[$ - 1]).to!string ~ `,"html_url":"https://github.com/acme/app/pull/1#issuecomment-1","user":{"login":"octo"},"body":"Ours",`
                         ~ `"created_at":"2026-12-22T00:00:00Z","updated_at":"2026-12-22T00:00:00Z"}`);
                 }
@@ -1146,20 +1153,11 @@ unittest
                 drafts[node[3 .. $].to!long] = !ready;
                 return Answer(200, null, `{"data":{"` ~ (ready ? "markPullRequestReadyForReview" : "convertPullRequestToDraft") ~ `":{"pullRequest":{"id":"` ~ node ~ `","isDraft":` ~ (!ready).to!string ~ `}}}}`);
             }
-            const of = key.canFind("/commits/") ? key["GET /repos/acme/app/commits/".length .. $][0 .. 40] : null;
+            const of = key.canFind("/commits/") ? format("%040x", 990) : null; // as in the first trial: never the commit asked about
             if (key.canFind("/check-runs?")) return Answer(200, null, `{"total_count":1,"check_runs":[{"id":1,"name":"test","head_sha":"` ~ of ~ `","html_url":"https://github.com/acme/app/runs/1",`
                 ~ `"status":"completed","conclusion":"success","app":{"slug":"github-actions"},"check_suite":{"id":70}}]}`);
             if (key.canFind("/check-suites?")) return Answer(200, null, `{"total_count":1,"check_suites":[{"id":70,"head_sha":"` ~ of
                 ~ `","status":"completed","conclusion":"success","updated_at":"2026-12-22T00:00:00Z","latest_check_runs_count":1,"app":{"slug":"github-actions"}}]}`);
-            if (key.canFind("/git/ref/heads/main")) return Answer(200, null, `{"object":{"sha":"` ~ format("%040x", 999) ~ `"}}`);
-            if (key.canFind("/pulls?state=open"))
-            {
-                string[] page;
-                const first = (key[key.length - 1 .. $].to!long - 1) * 100 + 1;
-                foreach (n; first .. first + 100)
-                    if (n <= COUNT) page ~= `{"number":` ~ n.to!string ~ `,"head":{"sha":"` ~ format("%040x", n) ~ `"},"base":{"repo":{"id":501,"default_branch":"main"}}}`;
-                return Answer(200, null, "[" ~ page.join(",") ~ "]");
-            }
             if (key.canFind("/compare/main..."))
             {
                 compared ~= key["GET /repos/acme/app/compare/main...".length .. $][0 .. 40].to!long(16);
@@ -1219,7 +1217,7 @@ unittest
         double action = -1, signed = -1, together = -1;
         bool asked;
         double ended = -1;
-        while (MonoTime.currTime - start < 100.seconds)
+        while (MonoTime.currTime - start < (quick ? 15 : 100).seconds)
         {
             turn();
             const at = MonoTime.currTime;
@@ -1257,48 +1255,49 @@ unittest
             if (ended < 0 && company.db.get("SELECT COUNT(*) n FROM pr_behind")["n"].get!long > COUNT) ended = since(at);
             if (ended >= 0 && !queuedAt.length && action >= 0 && signed >= 0 && together >= 0 && !work.busy) break;
         }
+        // What the first trial looked at, at the moment it stopped.
+        string look()
+        {
+            const all = posted.dup;
+            string wrong = "none out of order";
+            foreach (i, n; all)
+                if (n != i + 1)
+                {
+                    wrong = format("first out of order at %d: %s", i, all[i > 3 ? i - 3 : 0 .. i + 4 > $ ? $ : i + 4]);
+                    break;
+                }
+            return format("%d queued, %d posted, %d not recorded, %s waiting, worker %s, last posted %s, %s", queued, all.length,
+                company.db.get("SELECT COUNT(*) n FROM forge_write_ops WHERE state<>'ready'")["n"].get!long, queuedAt.length, work.busy ? "busy" : "idle", all.length ? all[$ - 1] : 0, wrong);
+        }
+
+        const atStop = look();
         // Let it finish, so that what is counted is whole.
         foreach (i; 0 .. 2000)
         {
             if (!work.busy && company.forgeWrites.pending().isNull) break;
             turn();
         }
-        // What another round costs with nothing changed.
-        atomicStore(slow, false);
-        size_t inRound(size_t from)
-        {
-            size_t n;
-            foreach (a; wire.asked[from .. $])
-            {
-                const path = a.url[GITHUB_API.length .. $];
-                auto one = path.matchFirst(ctRegex!`^/repos/acme/app/pulls/(\d+)$`);
-                if (path.canFind("/compare/") || path.canFind("/pulls?state=open") || path.canFind("/git/ref/heads/") || path.canFind("/repositories/")
-                    || (!one.empty && (one[1].to!long <= COUNT || one[1] == "980"))) n++;
-            }
-            return n;
-        }
-
-        const firstRound = inRound(0), comparedOnce = compared.length, roundFrom = wire.asked.length;
-        work.behindAt = MonoTime.init;
-        foreach (i; 0 .. 20_000)
-        {
-            work.readyAt = MonoTime.init;
-            turn();
-            static if (__traits(hasMember, ForgeWork, "unmeasured")) const more = work.unmeasured.length != 0;
-            else const more = false;
-            if (!work.busy && !more && work.behindAt != MonoTime.init) break;
-        }
         const states = company.db.get("SELECT COUNT(*) n FROM forge_write_ops WHERE state<>'ready'")["n"].get!long;
+        string second = "yes";
+        const whole = kept[0 .. atomicLoad(landed)];
+        foreach (i, n; whole)
+            if (n != i + 1)
+            {
+                second = format("no, at %d of %d: %s", i, whole.length, whole[i > 3 ? i - 3 : 0 .. i + 4 > $ ? $ : i + 4]);
+                break;
+            }
+        if (posted != whole) second ~= format("; the two records differ, %d and %d long", posted.length, whole.length);
+        report ~= format("\nTRIAL %s, run %d%s, by the fixed record: %s", WHICH, step, quick ? ", quick" : "", second);
         string order;
         foreach (i, n; posted)
             if (!order.length && n != i + 1) order = format("no, at %d of %d: %s", i, posted.length, posted[i > 3 ? i - 3 : 0 .. i + 4 > $ ? $ : i + 4]);
         if (!order.length) order = posted.length == queued ? "yes" : format("yes, but %d made of %d", posted.length, queued);
         auto times = took.sort.array;
-        bool once = comparedOnce == COUNT + 1; // and the reviewed one
+        bool once = compared.length == COUNT + 1; // and the reviewed one
         report ~= format("\nTRIAL %s, %d pull requests%s: %d writes, waited median %.1f s, longest %.1f s; review action %.1f s; sign-off %.1f s; sign-off on %d together %.1f s; round %.0f s, %d measured%s; writes in order: %s; not made: %d; log: %s",
-            WHICH, COUNT, flood ? ", writes never run out" : format(", a write every %.0f s", c.every / 1000.0 * SCALE), took.length, times.length ? times[$ / 2] : 0, times.length ? times[$ - 1] : 0, action, signed, c.joint, together, ended, comparedOnce, once ? " once each" : "",
+            WHICH, COUNT, flood ? ", writes never run out" : format(", a write every %.0f s", c.every / 1000.0 * SCALE), took.length, times.length ? times[$ / 2] : 0, times.length ? times[$ - 1] : 0, action, signed, c.joint, together, ended, compared.length, once ? " once each" : "",
             order, states, said);
-        report ~= format("\n  TRIAL requests for the round: %d the first time (with what else asked for the repository), %d with nothing changed", firstRound, inRound(roundFrom));
+        report ~= "\n  TRIAL at the stop: " ~ atStop ~ "\n  TRIAL once finished: " ~ look();
     }
     assert(false, report);
 }
