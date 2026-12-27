@@ -10,11 +10,15 @@
  * Somebody waits for a write, and nobody for a reading. So what was queued meanwhile goes first between the
  * readings of any two pull requests, and the long round over every open one is made a few at a time, a cycle
  * each. Whatever was looked up before such a pause is looked up again, or checked, before it is acted on.
+ *
+ * A change the forge refuses because it limits the account was not made. It waits until the limit ends and is
+ * then begun anew, but for the steps it had taken by then. One refused for any other reason, or of which it is not
+ * known whether it was made, is never repeated.
  */
 module headcount.host.forgework;
 
 import core.atomic : atomicLoad, atomicStore;
-import core.time : Duration, hours, minutes, MonoTime, seconds;
+import core.time : Duration, hours, minutes, MonoTime, msecs, seconds;
 
 import std.algorithm : all, any, canFind, filter, map, maxElement, sort;
 import std.array : array, join;
@@ -32,7 +36,7 @@ import headcount.company.pullactions : Action, ACTION_ATTEMPTS, ForgeUnavailable
 import headcount.company.types;
 import headcount.forge : ForgeError;
 import headcount.forge.checks : Outcome, verdict;
-import headcount.forge.repository : Check, CheckState, Comment, ForgeRefused, MergeMethod, NewComment, NewPull, NoSuchIssue, OpenPulls, Pull, Repository;
+import headcount.forge.repository : Check, CheckState, Comment, ForgeRefused, ForgeUnsure, MergeMethod, NewComment, NewPull, NoSuchIssue, OpenPulls, Pull, Repository;
 import headcount.host.mailbox : Mailbox;
 
 /// How many queued writes, and how many signed-off heads, one cycle deals with.
@@ -103,6 +107,7 @@ final class ForgeWork
     {
         int attempts;
         MonoTime at;
+        bool marked; // it was marked ready, or may have been
     }
 
     // Signed-off heads whose marking failed, by ticket, pull request and head. Kept by the working thread alone, as is all that follows.
@@ -262,19 +267,37 @@ final class ForgeWork
             if (next.isNull) break;
             const q = next.get;
             Json result;
-            string error;
+            ForgeRefused limit;
+            string error = on(() => company.forgeWrites.lost(q));
             if (notingCloses && q.kind == "pr_close") closed ~= pullKey(q.repository, q.number);
-            try result = run(q);
+            try
+                if (!error.length) result = run(q);
             catch (Exception e)
             {
                 if (isStopped) return;
                 error = e.msg;
+                limit = limitIn(e);
             }
             on({
-                if (error.length) company.forgeWrites.refused(q.id, error);
+                // It stays queued, and is not given again before the limit ends.
+                if (limit !is null) holdAccount(q.account, limit);
+                else if (error.length) company.forgeWrites.refused(q.id, error);
                 else company.forgeWrites.made(q.id, result);
             });
         }
+    }
+
+    // The refusal, if that is what something failed of and the forge only limits the account.
+    private static ForgeRefused limitIn(Exception e)
+    {
+        auto refused = cast(ForgeRefused) e;
+        return refused !is null && refused.retryAt ? refused : null;
+    }
+
+    // On the host's thread: leave an account alone for as long as the forge asked.
+    private void holdAccount(long account, const ForgeRefused limit)
+    {
+        company.forgeAccounts.health(account, company.forgeAccounts.generation(account), limit, nowMs());
     }
 
     private static string pullKey(string repository, long number) => repository ~ "#" ~ number.to!string;
@@ -330,21 +353,24 @@ final class ForgeWork
     private Json issue(const Queued q, Repository repo)
     {
         const number = whole(q.args["number"]);
-        bool changed;
+        bool changed = yes(q.done["moved"]);
         try
         {
             recheck(q);
             const found = repo.issue(number);
             recheck(q);
             bool open = found.open;
-            if (q.kind == "issue_close")
+            if (q.kind == "issue_close" && !changed)
             {
                 const wanted = yes(q.args["reopen"]), reason = text(q.args["reason"]).length ? text(q.args["reason"]) : "completed";
                 if (open != wanted || (!wanted && found.reason != reason))
                 {
                     open = repo.setIssueOpen(number, wanted, wanted ? null : reason).open;
                     changed = true;
-                    on({ company.forgeFeed.issueMoved(q.repository, number, open, open ? "reopened" : reason); });
+                    on({
+                        company.forgeWrites.took(q.id, "moved");
+                        company.forgeFeed.issueMoved(q.repository, number, open, open ? "reopened" : reason);
+                    });
                 }
             }
             auto result = Json(["issue": Json(found.url), "state": Json(open ? "open" : "closed")]);
@@ -360,6 +386,8 @@ final class ForgeWork
         }
         catch (ForgeRefused e)
         {
+            // Begun anew, it leaves the state as it is by then if it had changed it, and goes on with the comment.
+            if (e.retryAt) throw e;
             fail((changed ? "The issue state changed, but Serve could not confirm the comment. " : "") ~ "GitHub refused the issue request (" ~ e.status.to!string ~ ")."
                 ~ ([401, 403, 404].canFind(e.status) ? " Check the issue and the token’s Issues: Read and write permission." : ""));
         }
@@ -407,9 +435,13 @@ final class ForgeWork
         auto pull = repo.pull(q.number);
         if (!pull.open) fail("The pull request is " ~ (pull.merged ? "merged" : "closed") ~ ".");
         const title = q.args["title"], body = q.args["body"], draft = q.args["draft"];
-        if (title.type == Json.Type.string || body.type == Json.Type.string)
+        // Once made, an edit is not made again after a wait: someone else may have edited it since.
+        if ((title.type == Json.Type.string || body.type == Json.Type.string) && !yes(q.done["edited"]))
+        {
             pull = repo.editPull(q.number, title.type == Json.Type.string ? Nullable!string(title.get!string) : Nullable!string.init,
                 body.type == Json.Type.string ? Nullable!string(body.get!string) : Nullable!string.init);
+            on({ company.forgeWrites.took(q.id, "edited"); });
+        }
         if (draft.type == Json.Type.bool_)
         {
             if (draft.get!bool && !pull.draft) pull.draft = repo.setDraft(pull, true);
@@ -440,10 +472,14 @@ final class ForgeWork
         if (gate)
         {
             // A forge cannot mark a pull request ready only at one head: a push made meanwhile is found afterwards.
-            const after = repo.pull(pull.number);
+            // Begun anew this would find it ready and look no further, so a limit does not put off either step.
+            Pull after;
+            try after = repo.pull(pull.number);
+            catch (ForgeError e) fail("The PR was marked ready at " ~ brief(pull.head) ~ ", but its head could not be checked afterwards: " ~ e.msg ~ " Check that it has not moved, or return it to draft.");
             if (after.head != pull.head)
             {
-                repo.setDraft(pull, true);
+                try repo.setDraft(pull, true);
+                catch (ForgeError e) fail("The head moved to " ~ brief(after.head) ~ " while the PR was marked ready, and it could not be returned to draft: " ~ e.msg ~ " Return it to draft.");
                 fail("The head moved to " ~ brief(after.head) ~ " while the PR was marked ready, so it is a draft again. Wait for CI on the new head and retry.");
             }
         }
@@ -545,7 +581,7 @@ final class ForgeWork
             if (!budget || !goOn()) return;
             const key = d.ticket.value.to!string ~ " " ~ d.pr ~ " " ~ d.head;
             const retry = key in retries ? retries[key] : Retry.init;
-            if (retry.attempts && retry.at > MonoTime.currTime) continue;
+            if (retry.at > MonoTime.currTime) continue;
             // The ticket may have gone back to review meanwhile.
             if (!on(() => company.forgeWrites.dueReady().canFind(d))) continue;
             budget--;
@@ -560,6 +596,7 @@ final class ForgeWork
                 on({ company.forgeWrites.transition(d.ticket, d.actor, type, summary, payload); });
             }
 
+            bool marked = retry.marked;
             try
             {
                 auto opening = on(() {
@@ -571,6 +608,8 @@ final class ForgeWork
                 if (!pull.open) record("skipped", "The PR is " ~ (pull.merged ? "merged" : "closed") ~ ".");
                 else if (pull.head != d.head)
                 {
+                    // Marked before the head was seen to have moved.
+                    if (marked && !pull.draft) repo.setDraft(pull, true);
                     record("held", "Head " ~ brief(pull.head) ~ " is not the signed-off " ~ brief(d.head) ~ ".");
                     tell("pr.ready_held", d.pr ~ " not marked ready: its head " ~ brief(pull.head) ~ " moved since sign-off at " ~ brief(d.head)
                         ~ ". After a trivial rebase, review_rebase records the new head; otherwise request a review round.",
@@ -580,7 +619,14 @@ final class ForgeWork
                 else
                 {
                     if (on(() => company.forgeWrites.gated(d.repository))) requireGreen(d.account, d.repository, repo, pull, "is ready");
-                    repo.setDraft(pull, false);
+                    // A refusal says that it was not marked; no clear answer does not.
+                    try repo.setDraft(pull, false);
+                    catch (ForgeUnsure e)
+                    {
+                        marked = true;
+                        throw e;
+                    }
+                    marked = true;
                     const after = repo.pull(pull.number);
                     if (after.head != d.head)
                     {
@@ -598,12 +644,19 @@ final class ForgeWork
             catch (Exception e)
             {
                 if (isStopped) return;
+                if (auto limit = limitIn(e))
+                {
+                    on({ holdAccount(d.account, limit); });
+                    retries[key] = Retry(retry.attempts, MonoTime.currTime + (limit.retryAt - nowMs()).msecs, marked);
+                    continue;
+                }
                 const attempts = retry.attempts + 1, reason = e.msg.length > 300 ? e.msg[0 .. 300] : e.msg;
-                if (attempts < READY_ATTEMPTS) retries[key] = Retry(attempts, MonoTime.currTime + READY_RETRY * attempts);
+                if (attempts < READY_ATTEMPTS) retries[key] = Retry(attempts, MonoTime.currTime + READY_RETRY * attempts, marked);
                 else
                 {
                     record("failed", reason);
-                    tell("pr.action_failed", "Serve could not mark " ~ d.pr ~ " ready for merge: " ~ reason, Json(["pr": Json(d.pr), "head": Json(d.head), "error": Json(reason)]));
+                    tell("pr.action_failed", marked ? "Serve may have marked " ~ d.pr ~ " ready for merge but could not confirm or undo it: " ~ reason ~ " Unless its head is the signed-off "
+                        ~ brief(d.head) ~ ", return it to draft." : "Serve could not mark " ~ d.pr ~ " ready for merge: " ~ reason, Json(["pr": Json(d.pr), "head": Json(d.head), "error": Json(reason)]));
                 }
             }
         }
@@ -702,9 +755,11 @@ final class ForgeWork
             if (view.draft != a.ready) return finish(a, "done", "Already " ~ (a.ready ? "ready" : "a draft") ~ ".");
             if (a.ready) on({ company.pullActions.uncertain(a, true); });
             try draft(a, !a.ready);
-            catch (ForgeUnavailable e)
+            catch (Exception e)
             {
-                if (a.ready && !wasUncertain) on({ company.pullActions.uncertain(a, false); });
+                // Refused, or never asked for, it was not made.
+                const unmade = cast(ForgeUnavailable) e !is null || cast(ForgeRefused) e !is null;
+                if (unmade && a.ready && !wasUncertain && !isStopped) on({ company.pullActions.uncertain(a, false); });
                 throw e;
             }
             if (a.ready)
@@ -726,6 +781,8 @@ final class ForgeWork
             // Stopped, it stays as it is, marked if the change had begun, for the next host.
             if (isStopped) return;
             const reason = e.msg.length > 200 ? e.msg[0 .. 200] : e.msg;
+            // A limit costs it no attempt.
+            if (auto limit = limitIn(e)) return on({ company.pullActions.retry(a, reason, stamp((limit.retryAt - nowMs()).msecs)); });
             a.attempts++;
             if (a.attempts < ACTION_ATTEMPTS && cast(ForgeUnavailable) e is null) return on({ company.pullActions.retry(a, reason, stamp(ACTION_RETRY * a.attempts)); });
             finish(a, "failed", reason);
@@ -1253,7 +1310,7 @@ final class ForgeWork
 
 unittest
 {
-    import std.algorithm : endsWith, startsWith;
+    import std.algorithm : count, endsWith, startsWith;
     import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir;
     import std.path : buildPath;
 
@@ -1318,6 +1375,7 @@ unittest
     bool issueOpen = true;
     string[] asked;
     void delegate(string) asking; // told of each request as it is made
+    string[string] failing; // how a request fails: "limited", "denied", "broken" or "lost"
     string tip = MERGED, farTip; // of the base, here and in another repository
     long[string] lacking; // how many commits of the base a head lacks, by either; else 9
     long unlisted; // an open pull request the list leaves out
@@ -1339,6 +1397,16 @@ unittest
         const key = a.method ~ " " ~ a.url[GITHUB_API.length .. $];
         asked ~= key;
         if (asking !is null) asking(key);
+        switch (failing.get(key, null))
+        {
+        case "limited": return Answer(403, ["retry-after": "30"], `{"message":"You have exceeded a secondary rate limit"}`);
+        case "denied": return Answer(403, null, `{"message":"Resource not accessible"}`);
+        case "spent": return Answer(403, ["x-ratelimit-remaining": "0", "x-ratelimit-reset": "99999999999"], `{"message":"Resource not accessible"}`);
+        case "garbled": return Answer(201, null, "<html>");
+        case "broken": return Answer(502, null, "");
+        case "lost": throw new ForgeError("no answer from api.github.com");
+        default: break;
+        }
         foreach (n; 100L .. 120)
         {
             if (key == "PATCH /repos/acme/app/pulls/" ~ n.to!string) pulls[n].open = false;
@@ -2093,6 +2161,158 @@ unittest
     assert(writes.dueReady().length == 2);
     during(READ ~ "118", { company.db.run("UPDATE tickets SET status='review' WHERE id=?", signed[1]); });
     assert(!pulls[118].draft && pulls[119].draft);
+
+    // A write the forge refuses because it limits the account stays queued, with those behind it. Nothing more is asked meanwhile.
+    enum ONE = "POST /repos/acme/app/issues/101/comments", TWO = "POST /repos/acme/app/issues/102/comments";
+    string[] posted() => asked[from .. $].filter!(k => k == ONE || k == TWO).array;
+    Json statusOf(Json queued) => writes.status(queued["operation"].get!long, manu);
+    from = asked.length;
+    pulls[103].draft = false;
+    failing[ONE] = "limited";
+    auto one = writes.comment(ada, session, PullComment(pullOf(101), "First"));
+    auto behindIt = writes.comment(ada, session, PullComment(pullOf(102), "Second"));
+    auto pinned = writes.merge(manu, SessionId.init, Merge(pr: Nullable!string(pullOf(103)), head: Nullable!string(MOVED)));
+    // A merge that names no head could be of another one by then, so it does not wait.
+    auto loose = writes.merge(manu, SessionId.init, Merge(pr: Nullable!string(pullOf(103))));
+    foreach (i; 0 .. 3) settle();
+    foreach (stays; [one, behindIt, pinned])
+    {
+        const its = statusOf(stays);
+        assert(its["status"] == "pending" && its["waits_until"].get!string.endsWith("Z") && its["next"].get!string.startsWith("GitHub limits this account until "), its.toString);
+    }
+    const unmerged = statusOf(loose);
+    assert(unmerged["status"] == "failed" && unmerged["error"].get!string.canFind("nothing was merged"), unmerged.toString);
+    assert(posted() == [ONE] && !asked[from .. $].canFind(READ ~ "103"), asked[from .. $].to!string);
+    // Asked for again it is the same write, and says that it waits.
+    const again2 = writes.comment(ada, session, PullComment(pullOf(101), "First"));
+    assert(again2["operation"] == one["operation"] && again2["waits_until"].type == Json.Type.string);
+    // Once the limit ends they are made in their order, each once, and whoever waited long is told.
+    failing = null;
+    company.db.run("UPDATE forge_accounts SET paused_until=0 WHERE id=1");
+    company.db.run("UPDATE forge_write_ops SET created_at='2026-01-01T00:00:00.000Z' WHERE id IN (?,?)", one["operation"].get!long, pinned["operation"].get!long);
+    foreach (i; 0 .. 2) settle();
+    assert(posted() == [ONE, ONE, TWO] && statusOf(one)["status"] == "ready" && statusOf(behindIt)["status"] == "ready", posted().to!string);
+    assert(statusOf(pinned)["error"].get!string.canFind("not the expected"), statusOf(pinned).toString);
+    auto toldLate = company.db.all("SELECT e.summary, n.staff_id FROM events e JOIN notices n ON n.event_id=e.id WHERE e.type='forge.write_settled' ORDER BY e.id");
+    assert(toldLate.length == 2 && toldLate[0]["staff_id"] == ada.value && toldLate[0]["summary"].get!string.canFind("was made") && toldLate[1]["staff_id"] == manu.value
+        && toldLate[1]["summary"].get!string.canFind("failed: The head is "), toldLate.to!string);
+    // One that is denied fails at once. One of which it is not known whether it was made says so. Neither is made again.
+    foreach (how, says; ["denied": "Resource not accessible", "spent": "Resource not accessible", "garbled": "It may have been made", "broken": "It may have been made", "lost": "It may have been made"])
+    {
+        from = asked.length;
+        failing = [ONE: how];
+        const its = outcome(writes.comment(ada, session, PullComment(pullOf(101), how)));
+        failing = null;
+        foreach (i; 0 .. 2) settle();
+        assert(its["status"] == "failed" && its["error"].get!string.canFind(says) && posted() == [ONE], how ~ its.toString);
+    }
+    // What the server does by itself waits as well, and is not given up however often it finds the limit.
+    const signedNow = company.tickets.create(CreateTicket(by: manu, title: "Signed while limited", assignee: "ada", project: "store"));
+    pulls[110].head = HEAD;
+    pulls[110].draft = true;
+    pulls[7] = Kept(draft: false);
+    company.db.run("UPDATE review_rounds SET superseded_at=NULL WHERE ticket_id=?", fourth);
+    company.db.run("UPDATE tickets SET status='signed_off' WHERE id=?", signedNow);
+    company.events.emit(Emit(type: "ticket.signed_off", entity: company.refer(signedNow), actor: manu, summary: "Signed off",
+        payload: Json(["signoff": Json(["mode": Json("manager"), "heads": Json([Json(["pr": Json(pullOf(110)), "head": Json(HEAD)])])])])));
+    company.db.run("INSERT INTO pr_actions (ticket_id,pr,action,request_event_id,actor_id,next_at,created_at) VALUES (?,?,'draft',?,?,?,?)", fourth, FOURTH, requested, manu, now(), now());
+    const acts = READ ~ FOURTH["https://github.com/acme/app/pull/".length .. $];
+    failing = [READ ~ "110": "limited", acts: "limited"];
+    from = asked.length;
+    foreach (i; 0 .. READY_ATTEMPTS + 1)
+    {
+        settle();
+        work.retries = null;
+        company.db.run("UPDATE forge_accounts SET paused_until=0 WHERE id=1");
+        auto action = company.db.get("SELECT state, attempts FROM pr_actions ORDER BY id DESC LIMIT 1");
+        assert(action["state"] == "pending" && action["attempts"] == 0, action.toString);
+        company.db.run("UPDATE pr_actions SET next_at=? WHERE state='pending'", now());
+    }
+    assert(asked[from .. $].count(READ ~ "110") == READY_ATTEMPTS + 1 && asked[from .. $].count(acts) == READY_ATTEMPTS + 1 && pulls[110].draft && !pulls[7].draft, asked[from .. $].to!string);
+    failing = null;
+    foreach (i; 0 .. 2) settle();
+    assert(!pulls[110].draft && pulls[7].draft && company.db.get("SELECT COUNT(*) n FROM pr_actions WHERE state='pending'")["n"] == 0);
+
+    // The head moves while one is marked ready, and a limit keeps it from being looked at or undone at once. It does not stay ready.
+    bool marking;
+    company.db.run("DELETE FROM forge_pr_ready WHERE ticket_id=?", signedNow);
+    pulls[110].draft = true;
+    asking = (key) {
+        if (key == "POST /graphql") marking = true;
+        if (!marking || key != READ ~ "110") return;
+        pulls[110].head = MOVED;
+        failing = [key: "limited"];
+    };
+    settle();
+    assert(marking && !pulls[110].draft && work.retries.length == 1);
+    asking = null;
+    failing = null;
+    foreach (ref r; work.retries) r.at = MonoTime.init;
+    company.db.run("UPDATE forge_accounts SET paused_until=0 WHERE id=1");
+    settle();
+    assert(pulls[110].draft && company.db.get("SELECT detail FROM forge_pr_ready WHERE ticket_id=?", signedNow)["detail"] == "Head 1111111111ab is not the signed-off 0123456789ab.");
+    // Whoever asks for it is told at once that it may be ready.
+    marking = false;
+    pulls[5] = Kept();
+    asking = (key) {
+        if (key == "POST /graphql") marking = true;
+        if (!marking || key != READ ~ "5") return;
+        pulls[5].head = MOVED;
+        failing = ["POST /graphql": "limited"];
+    };
+    const halfway = outcome(writes.change(manu, SessionId.init, PullChange(SECOND, Nullable!string.init, Nullable!string.init, Nullable!bool(false))));
+    asking = null;
+    failing = null;
+    assert(halfway["status"] == "failed" && halfway["error"].get!string.startsWith("The head moved to 1111111111ab while the PR was marked ready, and it could not be returned to draft: "), halfway.toString);
+
+    // A limit that comes after the first of two steps does not repeat that step, whatever others did meanwhile.
+    void renewed()
+    {
+        failing = null;
+        company.db.run("UPDATE forge_accounts SET paused_until=0 WHERE id=1");
+        company.db.run("UPDATE pr_actions SET next_at=? WHERE state='pending'", now());
+        foreach (ref r; work.retries) r.at = MonoTime.init;
+    }
+
+    foreach (step; ["POST /graphql", "GET /repos/acme/app/commits/" ~ HEAD ~ "/check-runs?filter=latest&per_page=100"])
+    {
+        from = asked.length;
+        pulls[5] = Kept();
+        failing = [step: "limited"];
+        auto twofold = writes.change(manu, SessionId.init, PullChange(SECOND, Nullable!string("Mine"), Nullable!string.init, Nullable!bool(false)));
+        foreach (i; 0 .. 2) settle();
+        assert(statusOf(twofold)["status"] == "pending" && pulls[5].title == "Mine" && pulls[5].draft, statusOf(twofold).toString);
+        pulls[5].title = "Theirs";
+        renewed();
+        settle();
+        assert(statusOf(twofold)["status"] == "ready" && pulls[5].title == "Theirs" && !pulls[5].draft, statusOf(twofold).toString);
+        assert(asked[from .. $].count("PATCH /repos/acme/app/pulls/5") == 1, asked[from .. $].to!string);
+    }
+    from = asked.length;
+    issueOpen = true;
+    failing = ["POST /repos/acme/app/issues/7/comments": "limited"];
+    auto closing = writes.issue(manu, SessionId.init, IssueChange("https://github.com/acme/app/issues/7", Nullable!string("Still not ours"), false, Nullable!CloseReason(CloseReason.notPlanned)), true);
+    foreach (i; 0 .. 2) settle();
+    assert(statusOf(closing)["status"] == "pending" && !issueOpen, statusOf(closing).toString);
+    issueOpen = true;
+    renewed();
+    settle();
+    assert(statusOf(closing)["status"] == "ready" && statusOf(closing)["state"] == "open" && issueOpen, statusOf(closing).toString);
+    assert(asked[from .. $].count("PATCH /repos/acme/app/issues/7") == 1 && asked[from .. $].count("POST /repos/acme/app/issues/7/comments") == 2, asked[from .. $].to!string);
+    // Where a limit refused to mark it ready, the server did not. What a person marks ready meanwhile, at another head, stays so.
+    company.db.run("DELETE FROM forge_pr_ready WHERE ticket_id=?", signedNow);
+    company.db.run("INSERT INTO pr_actions (ticket_id,pr,action,request_event_id,actor_id,next_at,created_at) VALUES (?,?,'ready',?,?,?,?)", fourth, FOURTH, requested, manu, now(), now());
+    pulls[7] = Kept();
+    pulls[110] = Kept();
+    failing = ["POST /graphql": "limited"];
+    settle();
+    assert(work.retries.length == 1 && company.db.get("SELECT 1 FROM pr_actions WHERE state='pending' AND mutating_at IS NULL").found);
+    foreach (n; [7L, 110L]) pulls[n] = Kept(head: MOVED, draft: false);
+    renewed();
+    from = asked.length;
+    settle();
+    assert(!pulls[7].draft && !pulls[110].draft && !asked[from .. $].canFind("POST /graphql"), asked[from .. $].to!string);
+    assert(!work.retries.length && company.db.get("SELECT state FROM pr_actions ORDER BY id DESC LIMIT 1")["state"] == "skipped");
 
     // Once stopped it starts nothing.
     writes.comment(ada, session, PullComment(SECOND, "Never"));
