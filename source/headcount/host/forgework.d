@@ -140,7 +140,8 @@ final class ForgeWork
     }
 
     private Measured[] unmeasured; // what is left of a round
-    private string[] closed; // the pull requests closed since a sign-off's were last looked at
+    private bool notingCloses; // while the heads of a sign-off are read
+    private string[] closed; // the pull requests closed meanwhile
 
     /// Told once a merge was made, on the host's thread: the repository's mirror is to be fetched at once.
     void delegate(long account, string repository) merged;
@@ -234,7 +235,7 @@ final class ForgeWork
             const q = next.get;
             Json result;
             string error;
-            if (q.kind == "pr_close") closed ~= pullKey(q.repository, q.number);
+            if (notingCloses && q.kind == "pr_close") closed ~= pullKey(q.repository, q.number);
             try result = run(q);
             catch (Exception e)
             {
@@ -1071,7 +1072,12 @@ final class ForgeWork
         stall.lookDue = at + LOOK_EVERY;
         // Checks on a head count only while every pull request still points at it: a push made while they ran decides nothing.
         string[] ways;
-        closed = null;
+        notingCloses = true;
+        scope (exit)
+        {
+            notingCloses = false;
+            closed = null;
+        }
         foreach (t; w.targets)
         {
             if (!goOn()) return;
@@ -1708,12 +1714,15 @@ unittest
     // One closed after it was looked at keeps its ticket from being signed off until it is open again.
     const shut = waitingFor("Shut", [118, 119]);
     during(READ ~ "118", { writes.close(manu, SessionId.init, pullOf(118)); });
-    assert(!pulls[118].open && company.tickets.get(shut).status == TicketStatus.inProgress);
+    assert(!pulls[118].open && company.tickets.get(shut).status == TicketStatus.inProgress && !work.closed.length);
     readAgain();
     assert(company.tickets.get(shut).status == TicketStatus.inProgress);
     pulls[118].open = true;
     readAgain();
     passed(shut);
+    // It is remembered only that long: a close made at any other time leaves nothing behind.
+    assert(outcome(writes.close(manu, SessionId.init, pullOf(118)))["status"] == "ready" && !pulls[118].open && !work.closed.length);
+    pulls[118].open = true;
     // What is found of a request is not said of the one that replaced it meanwhile.
     const again = waitingFor("Again", [118, 119]);
     pulls[119].open = false;
