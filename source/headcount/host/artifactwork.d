@@ -20,7 +20,7 @@ import headcount.background : background;
 import headcount.company : Company;
 import headcount.company.forgeartifacts : ArtifactOp, MAX_PAGE, Queued, READ_WITHIN, READS_AT_ONCE;
 import headcount.company.types : fail, HeadcountError;
-import headcount.forge.repository : ArtifactQuery, Download, DownloadKind, JobQuery, LogQuery, ReleaseQuery, Repository, RunQuery, TookTooLong, Unavailable;
+import headcount.forge.repository : ArtifactQuery, Download, DownloadKind, JobQuery, LogQuery, PullQuery, PullView, ReleaseQuery, Repository, RunQuery, TookTooLong, Unavailable;
 import headcount.host.downloads : downloadFolder, downloadName, FileId, identity, place, placed, stagingFolder;
 import headcount.host.mailbox : Mailbox;
 
@@ -133,6 +133,12 @@ final class ArtifactWork
         final switch (q.op)
         {
         case ArtifactOp.runs:
+            // What a pull request says is kept among these too: the kinds a database holds are fixed when it is made.
+            if (const view = text(a["view"]))
+            {
+                result = repository.shown(PullQuery(number(a["pr"]), view.to!PullView, text(a["file"]), number(a["page"]), number(a["per_page"])), until);
+                break;
+            }
             const run = number(a["run"]), attempt = number(a["attempt"]), job = number(a["job"]);
             result = job ? repository.jobLog(LogQuery(run, attempt, job, number(a["step"]), number(a["from_line"]), number(a["lines"])), until)
                 : run ? repository.jobs(JobQuery(run, attempt, number(a["page"]), number(a["per_page"])), until)
@@ -388,6 +394,12 @@ unittest
     assert(shut["state"] == "closed" && shut["closed_at"] == "2026-12-23T00:00:00Z" && shut["merge_commit"].type == Json.Type.undefined, shut.toString);
     auto open = asked(pullJson("open", "false", "null"))["pull_request"];
     assert(open["state"] == "open" && open["merge_commit"].type == Json.Type.undefined && open["closed_at"].type == Json.Type.undefined, open.toString);
+    // It can be shown itself, asked for by its number too.
+    pull6 = pullJson("open", "false", "null");
+    auto asker = Caller(company, ada, session);
+    const own = outcome(allTools().call(asker, "pr_get", Json(["pr": Json(6)])).value);
+    assert(own["status"] == "ready" && own["pull_request"]["number"] == 6 && own["pull_request"]["state"] == "open" && own["runs"].type == Json.Type.undefined, own.toString);
+    assert(collectExceptionMsg(allTools().call(asker, "pr_get", Json(["pr": Json("https://github.com/acme/app/pull/6"), "file": Json("a.d")]))) == "Give file with show files, to read the changes to that one.");
     // An answer that does not say whether it was merged, or says both, tells nothing; nor does one that did not come.
     import std.array : replace;
 

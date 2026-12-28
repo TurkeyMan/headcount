@@ -14,6 +14,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json;
 
+import headcount.agent.sandbox : Sight;
 import headcount.agent.session : Totals, TurnCache, TurnSpend;
 
 /// What a backend is given to run one turn.
@@ -41,6 +42,7 @@ struct TurnSpec
      */
     string[] history;
     string forks; /// a session of the client's own to copy and carry on in, for one taken in from outside; without it, or when that fails, `history` is given
+    Sight sight; /// what its processes may see of this machine, where the host confines them
     string[] tools; /// the names of the tools the session's tool server serves it, for a client that asks leave for each call
 }
 

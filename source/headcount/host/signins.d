@@ -75,6 +75,15 @@ final class SignIns
         members ~= Member(company, read);
     }
 
+    /// Its agents no longer run here.
+    void leave(Company company)
+    {
+        import std.algorithm : filter;
+        import std.array : array;
+
+        members = members.filter!(m => m.company !is company).array;
+    }
+
     // Every enabled account, by its sign-in, in the order the companies joined.
     private Held[][string] bySignIn()
     {
