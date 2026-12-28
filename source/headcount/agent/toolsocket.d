@@ -9,7 +9,7 @@
  */
 module headcount.agent.toolsocket;
 
-import headcount.agent.turn : TurnSink, TurnSpec;
+import headcount.agent.turn : ModelChange, TurnSink, TurnSpec;
 
 /// The variable that names the socket to the tool server's command.
 enum TOOL_SOCKET = "HEADCOUNT_TOOLS";
@@ -222,6 +222,7 @@ version (Posix) unittest
         bool held() => false;
         bool keepsBack() => false;
         void usageMoved() {}
+        void modelMoved(const ModelChange change) {}
         void received(long, string) {}
     }
 
