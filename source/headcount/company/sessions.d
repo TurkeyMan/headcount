@@ -1,7 +1,7 @@
 /// Agent sessions: one run of a staff member, from queued to ended.
 module headcount.company.sessions;
 
-import std.algorithm : all, among, map;
+import std.algorithm : all, among, filter, map;
 import std.array : array, join;
 import std.conv : to;
 import std.math : round;
@@ -45,6 +45,55 @@ struct Switching
     Nullable!string from, to;
 }
 
+/// A model that a backend's client moved a session to by itself, for good.
+struct ModelMove
+{
+    string from, to;
+    string by; /// the backend
+    string reason; /// as `ModelChange` gives it
+    string text; /// the change and its reason in a sentence
+    Nullable!string detail; /// the client's own words
+    string at, session;
+}
+
+/// The move a session still stands by. None once another model was asked for.
+Nullable!ModelMove modelMove(const Session x)
+{
+    const state = switchState(x), move = state["moved"], pending = state["pending"];
+    if (move.type != Json.Type.object || (pending.type == Json.Type.object && pending["model"].type != Json.Type.undefined)) return Nullable!ModelMove.init;
+    string said(string key) => move[key].type == Json.Type.string ? move[key].get!string : null;
+    ModelMove m = {from: said("from"), to: said("to"), by: said("by"), reason: said("reason"), text: said("text"), at: said("at"), session: "S-" ~ x.id.to!string};
+    if (said("detail").length) m.detail = said("detail");
+    return m.to.length && m.to == x.model.get("") ? Nullable!ModelMove(m) : Nullable!ModelMove.init;
+}
+
+/// What the safeguards of a model's provider stopped a session for.
+struct ProviderStop
+{
+    string provider; /// who runs the model, such as "OpenAI"
+    string kind; /// what they took it for, such as "cyber"; "other" when they did not say
+    string message; /// their words
+    Nullable!string link; /// where they say more
+    string at;
+    Nullable!string doing; /// the ticket it was on, by its number and title
+    string session;
+}
+
+/// The stop a session stands under: nothing runs in it until a person lets it go on. One that failed on such a stop, before they were kept apart, has it too.
+Nullable!ProviderStop providerStop(const Session x)
+{
+    import headcount.agent : agentBackend, isSafetyStop, linkIn;
+
+    const name = "S-" ~ x.id.to!string;
+    Nullable!string some(string v) => v.length ? Nullable!string(v) : Nullable!string.init;
+    if (x.status == SessionStatus.failed && isSafetyStop(x.error.get("")))
+        return Nullable!ProviderStop(ProviderStop(agentBackend(x.runtime.get("claude")).maker, "other", x.error.get, some(linkIn(x.error.get)), x.ended_at.get(x.updated_at), Nullable!string.init, name));
+    const stop = switchState(x)["provider_stop"];
+    if (stop.type != Json.Type.object || !x.status.among(SessionStatus.queued, SessionStatus.running, SessionStatus.idle)) return Nullable!ProviderStop.init;
+    string said(string key) => stop[key].type == Json.Type.string ? stop[key].get!string : null;
+    return Nullable!ProviderStop(ProviderStop(said("provider"), said("kind"), said("message"), some(said("link")), said("at"), some(said("doing")), name));
+}
+
 /// A session as lists and pages show it.
 struct SessionView
 {
@@ -62,6 +111,8 @@ struct SessionView
     Nullable!string summary, error;
     bool interrupting, imported;
     Switching switching;
+    Nullable!ModelMove model_moved;
+    Nullable!ProviderStop provider_stop;
     long record_bytes;
 }
 
@@ -248,14 +299,12 @@ final class Sessions
     string[] writableDirs(SessionId id)
     {
         import std.algorithm : canFind;
-        import vibe.data.json : deserializeJson;
 
         const x = get(id);
         string[] dirs;
         if (x.home_dir.get("").length) dirs ~= x.home_dir.get;
-        foreach (row; db.all("SELECT workdirs FROM tickets WHERE assignee_id=? AND status NOT IN ('done','cancelled')", x.staff_id))
-            foreach (dir; deserializeJson!(string[])(row["workdirs"].get!string))
-                if (!dirs.canFind(dir)) dirs ~= dir;
+        foreach (dir; company.workdirs.ofTickets(x.staff_id))
+            if (!dirs.canFind(dir)) dirs ~= dir;
         return dirs;
     }
 
@@ -410,6 +459,8 @@ final class Sessions
         }
         if (!x.account_id.isNull) v.account = company.accounts.get(x.account_id.get).name;
         const state = switchState(x);
+        v.model_moved = modelMove(x);
+        v.provider_stop = providerStop(x);
         v.switching = Switching(target(state["pending"]), target(state["handover"]), session(state["from_session"]), session(state["to_session"]));
         return v;
     }
@@ -534,7 +585,7 @@ final class Sessions
      * The idle sessions of temporary workers that have gone without work for `idle` and are to be ended: an
      * agent with a manager whose seats are all in worker pools. Never one who is paused, who waits on someone
      * (a ticket in review or blocked or behind another, or an open request), or who has a notice of work
-     * still to be delivered. Notices that are only for awareness hold no session back.
+     * still to be delivered, nor one stopped by its provider's safeguards. Notices that are only for awareness hold no session back.
      */
     Session[] sweepable(Duration idle, SysTime at = Clock.currTime(UTC()))
     {
@@ -551,7 +602,7 @@ final class Sessions
               AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.asker_id=s.id AND r.status='open')
               AND NOT EXISTS (SELECT 1 FROM notices n JOIN events e ON e.id=n.event_id WHERE n.staff_id=s.id AND n.delivered_at IS NULL
                               AND NOT " ~ awarenessNoticeSql(QUIET_TYPES ~ BROADCAST_TYPE) ~ ")
-            ORDER BY x.id", (at - idle).timestamp, at.timestamp, at.timestamp);
+            ORDER BY x.id", (at - idle).timestamp, at.timestamp, at.timestamp).filter!(x => providerStop(x).isNull).array;
     }
 
     /// Whether a live session is at rest: idle, with no prompt, stop, move or handover waiting on it.

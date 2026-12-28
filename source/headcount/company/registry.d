@@ -2,8 +2,8 @@
  * The companies one server answers for.
  *
  * A server that runs more than one company is told of them by `companies.json` in its own home: each
- * company's ID, the folder it lives in, and the person there who operates it. Nothing in a request can add to
- * that list. Before any of them is served, every folder must be a company's own and none inside another, and
+ * company's ID, the folder it lives in, and the person there who operates it. A request can add to that list only
+ * by founding a company, in a folder the server chooses. Before any of them is served, every folder must be a company's own and none inside another, and
  * every database must say it is the company the list names.
  */
 module headcount.company.registry;
@@ -17,6 +17,7 @@ import std.string : strip;
 import vibe.data.json : Json, parseJsonString;
 
 import headcount.company : Company;
+import headcount.company.founding : Founding;
 import headcount.company.context : CompanyContext, companyRootKey, realPath, resolvePath;
 import headcount.company.types;
 import headcount.db : DB, found;
@@ -143,6 +144,138 @@ Opened[] openAll(const Registry r)
         foreach (other; opened)
             if (other.company !is o.company) o.company.workdirs.peerHomes ~= other.company.context.home;
     return opened;
+}
+
+// Who the list says operates a company that ran without one: its owner, or else the first person there.
+private string operatorOf(Company company)
+{
+    auto row = company.db.get("SELECT handle FROM staff WHERE kind='human' AND status='active' ORDER BY id=(SELECT owner_id FROM company) DESC, id LIMIT 1");
+    if (!row.found) fail("Company " ~ company.context.id ~ " has no active local human");
+    return row["handle"].get!string;
+}
+
+/// Why no company can be added in a server's home, or null when one can: a company's own folder holds no other.
+string noRoom(string serveHome, Opened[] running)
+{
+    const home = companyRootKey(realPath(serveHome));
+    return running.any!(r => within(companyRootKey(r.company.context.home), home))
+        ? "The home of this server is a company's own folder, which can hold no other. Give the server a home of its own first, with serve_home." : null;
+}
+
+/**
+ * Found a company in a server's home, in a folder of its own that is named by its ID, and add it to the list there.
+ * One whose ID is taken, by a company or a folder, gets a number after it. `running` are the companies the server
+ * answers for already: the first list a home gets names them too. The new one is in the list last of all, and only
+ * once that list is one the server will start with. When any of it is refused, nothing of it is left.
+ */
+Opened addCompany(string serveHome, Opened[] running, const Founding given)
+{
+    import std.conv : to;
+    import std.file : mkdir, rmdirRecurse, write;
+    import std.string : toLower;
+    import std.uuid : randomUUID;
+
+    import headcount.company.founding : establish, idFor;
+    import headcount.company.moving : discard, exchange, freshOf;
+
+    serveHome = realPath(serveHome);
+    if (auto why = noRoom(serveHome, running)) fail(why);
+    const list = buildPath(serveHome, "companies.json"), base = idFor(given.company);
+    Registered[] listed;
+    if (list.exists) listed = readRegistry(list).companies;
+    else foreach (r; running) listed ~= Registered(r.company.context.id, r.company.context.home, operatorOf(r.company));
+
+    string id = base;
+    for (auto n = 2; listed.any!(c => c.id.toLower == id) || buildPath(serveHome, id).exists; n++) id = base ~ "-" ~ n.to!string;
+    const home = buildPath(serveHome, id);
+    mkdir(home);
+    Opened made;
+    scope (failure)
+    {
+        if (made.company !is null) made.company.close();
+        rmdirRecurse(home);
+        discard(freshOf(list));
+    }
+    made.company = new Company(new DB(new CompanyContext(home, id)));
+    made.operator = made.company.establish(given, id);
+    made.name = given.company.strip;
+    listed ~= Registered(id, home, operatorOf(made.company));
+
+    Json[] entries;
+    foreach (c; listed) entries ~= Json(["id": Json(c.id), "home": Json(c.home), "operator": Json(c.operator)]);
+    const text = Json(["version": Json(2), "revision": Json(randomUUID().toString), "companies": Json(entries)]).toPrettyString;
+    const next = settled(parseRegistry(text));
+    foreach (r; running ~ made)
+        foreach (c; next.companies)
+            if (c.id == r.company.context.id)
+            {
+                nameIn(r.company, c);
+                operatorIn(r.company, c);
+            }
+    exchange(list, (fresh) { write(fresh, text ~ "\n"); });
+    foreach (r; running)
+    {
+        r.company.workdirs.peerHomes ~= home;
+        made.company.workdirs.peerHomes ~= r.company.context.home;
+    }
+    return made;
+}
+
+unittest
+{
+    import std.exception : collectExceptionMsg;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir;
+    import std.uuid : randomUUID;
+
+    import headcount.company.founding : establish;
+
+    const root = buildPath(realPath(tempDir), "headcount-adding-" ~ randomUUID().toString), list = buildPath(root, "companies.json");
+    mkdirRecurse(root);
+    scope (exit) if (exists(root)) rmdirRecurse(root);
+    Opened[] running;
+    scope (exit) foreach (o; running) o.company.close();
+
+    // The first company of a home, and one more: each in a folder named by its ID.
+    running ~= addCompany(root, null, Founding("Acme Ltd", "ada", "Ada"));
+    running ~= addCompany(root, running, Founding("Bolt", "ada", "Ada"));
+    assert(running[1].name == "Bolt" && running[1].company.context.home == buildPath(root, "bolt") && running[0].company.workdirs.refused(buildPath(root, "bolt", "homes"))
+        && running[1].company.workdirs.refused(buildPath(root, "acme-ltd")));
+    // A name that is there already, as a company or as any folder, gets another ID.
+    mkdirRecurse(buildPath(root, "bolt-2"));
+    running ~= addCompany(root, running, Founding("BOLT", "bob", "Bob"));
+    assert(running[2].company.context.id == "bolt-3");
+    // One that is refused leaves nothing.
+    const before = readText(list);
+    assert(collectExceptionMsg(addCompany(root, running, Founding("Cog", "B.b", "Bob"))) == "Handle must be lowercase letters, digits, - or _");
+    assert(!buildPath(root, "cog").exists && readText(list) == before);
+    // So does one that fails with its new list written but not yet in place.
+    {
+        import headcount.company.moving : cutShort, freshOf;
+
+        cutShort = (what) { assert(what == list && freshOf(list).exists); throw new Exception("cut short"); };
+        scope (exit) cutShort = null;
+        assert(collectExceptionMsg(addCompany(root, running, Founding("Cog", "ada", "Ada"))) == "cut short");
+        assert(!buildPath(root, "cog").exists && !freshOf(list).exists && readText(list) == before);
+    }
+    // The server starts with all of them.
+    foreach (o; running) o.company.close();
+    running = openAll(readRegistry(list));
+    assert(running.length == 3 && running[0].name == "Acme Ltd" && running[2].company.context.id == "bolt-3" && running[2].operator.value > 0);
+
+    // A server that ran one company without a list gets one that names it, wherever that company is kept.
+    const other = buildPath(root, "other"), kept = buildPath(root, "kept");
+    foreach (folder; [other, kept]) mkdirRecurse(folder);
+    auto alone = Opened(new Company(new DB(new CompanyContext(kept))));
+    scope (exit) alone.company.close();
+    assert(collectExceptionMsg(addCompany(other, [alone], Founding("Cog", "ada", "Ada"))).startsWith("Company home-") && !buildPath(other, "companies.json").exists);
+    alone.company.establish(Founding("Kept", "kim", "Kim"));
+    auto cog = addCompany(other, [alone], Founding("Cog", "ada", "Ada"));
+    scope (exit) cog.company.close();
+    const both = readRegistry(buildPath(other, "companies.json"));
+    assert(both.companies == [Registered("kept", kept, "kim"), Registered("cog", buildPath(other, "cog"), "ada")]);
+    // One that lives in the server's own home leaves no room for another.
+    assert(noRoom(other, [alone]) is null && noRoom(kept, [alone]).startsWith("The home of this server is a company's own folder")
+        && collectExceptionMsg(addCompany(kept, [alone], Founding("Cog", "ada", "Ada"))) == noRoom(kept, [alone]));
 }
 
 unittest

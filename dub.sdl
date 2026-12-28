@@ -5,7 +5,8 @@ targetType "executable"
 targetName "headcount"
 targetPath "bin"
 mainSourceFile "source/app.d"
-stringImportPaths "sql" "src/startup" "source/headcount/testdata"
+# The guidance for agents: what is not in the first folder is in the second, which the Node server reads as well.
+stringImportPaths "packaging" "sql" "source/headcount/guidance" "src/startup" "source/headcount/testdata"
 
 dependency "vibe-d:http" version="~>0.10.0"
 dependency "d2sqlite3" version="~>1.0.0"
@@ -18,3 +19,8 @@ sourceFiles "third_party/sqlite/build/sqlite3.lib" platform="windows"
 // Link the system library, or on Windows the one third_party/zstd/build.cmd builds.
 libs "zstd" platform="posix"
 sourceFiles "third_party/zstd/build/zstd.lib" platform="windows"
+// What people run. An index out of range must stay an error there: the default would let it write over memory.
+buildType "release" {
+    buildOptions "releaseMode" "optimize" "inline"
+    dflags "-boundscheck=on"
+}

@@ -12,7 +12,7 @@
 module headcount.host.run;
 
 import core.thread : Thread;
-import std.algorithm : any, canFind, filter, map, startsWith;
+import std.algorithm : any, canFind, count, filter, map, startsWith;
 import std.array : array, join;
 import std.conv : to;
 import std.string : strip;
@@ -22,13 +22,14 @@ import vibe.data.json : Json, parseJsonString, serializeToJsonString;
 
 import headcount.agent.record : Turnlet;
 import headcount.background : background;
-import headcount.agent : Account, AccountKind, AgentBackend, agentBackend, LiveTurn, nativeProfile, NetworkAccess, Sending, WakeCause, profileDir, TurnResult, TurnSink, TurnSpec, Unanswered;
+import headcount.agent : Account, AccountKind, AgentBackend, agentBackend, LiveTurn, ModelChange, nativeProfile, NetworkAccess, Sending, WakeCause, profileDir, TurnResult, TurnSink, TurnSpec, Unanswered;
 import core.time : Duration, MonoTime, seconds;
 import headcount.company : Company;
 import headcount.company.events : BROADCAST_TYPE, Emit, PendingNotice;
 import headcount.company.sessions : switchState;
 import headcount.company.startup : StartupGuidanceError;
 import headcount.company.types;
+import headcount.agent.sandbox : Sight;
 import headcount.company.workdirs : Workspace;
 import headcount.db : DB, found, now;
 import headcount.host.claim : Claim, claim;
@@ -55,11 +56,14 @@ version (Windows)
 private long recordAsked(Json message)
 {
     import headcount.company.types : parseId;
+    import headcount.tools.kits : unfolded;
 
     try
     {
-        if (message["method"].opt!string != "tools/call" || message["params"]["name"].opt!string != "record_read") return 0;
-        const session = message["params"]["arguments"]["session"];
+        if (message["method"].opt!string != "tools/call") return 0;
+        auto args = message["params"]["arguments"];
+        if (unfolded(message["params"]["name"].opt!string, args) != "record_read") return 0;
+        const session = args["session"];
         return session.type == Json.Type.int_ ? session.get!long : parseId(session.get!string);
     }
     catch (Exception) return 0; // the tool says what is wrong with it
@@ -72,6 +76,8 @@ unittest
     long asked(string text) => recordAsked(parseJsonString(text));
     assert(asked(`{"method":"tools/call","params":{"name":"record_read","arguments":{"session":"S-12"}}}`) == 12);
     assert(asked(`{"method":"tools/call","params":{"name":"record_read","arguments":{"session":12}}}`) == 12);
+    assert(asked(`{"method":"tools/call","params":{"name":"session","arguments":{"action":"record_read","args":{"session":"S-12"}}}}`) == 12);
+    assert(!asked(`{"method":"tools/call","params":{"name":"session","arguments":{"action":"list","args":{"session":"S-12"}}}}`));
     assert(!asked(`{"method":"tools/call","params":{"name":"record_read","arguments":{"session":"?"}}}`));
     assert(!asked(`{"method":"tools/call","params":{"name":"record_read"}}`) && !asked(`{"method":"tools/call","params":{"name":"inbox"}}`) && !asked(`{"method":"ping"}`));
 }
@@ -127,6 +133,8 @@ final class Turns
         MonoTime followDue; // when its transcript is next looked at
         ulong followed; // the size the transcript had when it was last taken into the record
         bool following; // it is being taken now, on another thread
+        string movedTo; // the model its client put in the place of the one it was started with
+        bool[string] moves; // the changes of model for this turn alone that were told
         long cluster; // the turns whose use of a plan is measured together with its own; 0 for none
     }
 
@@ -155,6 +163,8 @@ final class Turns
 
     /// Told when a session's turn is over, however it ended.
     void delegate(SessionId session) ended;
+    /// The repository mirrors a session's worktrees work in.
+    string[] delegate(const Session) mirrorsFor;
     /// Whether a notice is aimed at the agent; for the record of why a turn runs.
     bool delegate(StaffId staff, const PendingNotice notice) addressed;
     /// Told why an agent's session could not start.
@@ -383,6 +393,9 @@ final class Turns
             // A session taken in from outside carries on where it was run, while that folder is its worker's.
             spec.cwd = company.workdirs.launchDir(s, c.home);
             spec.additionalDirs = w.additionalDirectories.dup;
+            if (company.workdirs.confined)
+                spec.sight = Sight(true, w.writable ~ spec.cwd ~ (mirrorsFor is null ? null : mirrorsFor(s)), company.workdirs.readable,
+                    company.workdirs.protected_ ~ company.workdirs.settingsFile);
             spec.guidance = company.startup.guidance(s, me, w);
             auto backend = agentBackend(s.runtime.get("claude"));
             const state = switchState(s);
@@ -391,9 +404,9 @@ final class Turns
             spec.model = s.model.get("");
             if (!spec.model.length && !spec.clientModel && backend !is null && backend.hostModelVariable.length)
             {
-                import std.process : environment;
+                import headcount.config : configured;
 
-                spec.model = environment.get(backend.hostModelVariable, "");
+                spec.model = configured(backend.hostModelVariable, "");
             }
             // A hold can arrive after the claim, and a switch that failed leaves the turn on the account it was leaving.
             if (!account.isNull && !company.accounts.pause(account.get, spec.model).isNull)
@@ -512,9 +525,11 @@ final class Turns
 
     /**
      * Hand a message to a session's turn in progress. `asPrompt` is how it reads as a prompt of its own. False when
-     * no turn is there to take it.
+     * no turn is there to take it. It cancels nothing the agent has under way.
      */
-    bool steer(SessionId id, string text, bool urgent, string asPrompt, ConversationId[] chats, const NoticeId[] carried = null)
+    bool steer(SessionId id, string text, string asPrompt, ConversationId[] chats, const NoticeId[] carried = null) => put(id, text, false, asPrompt, chats, carried);
+
+    private bool put(SessionId id, string text, bool urgent, string asPrompt, ConversationId[] chats, const NoticeId[] carried)
     {
         auto l = id in live;
         if (l is null || l.turn is null) return false;
@@ -585,7 +600,7 @@ final class Turns
     // Ask a running agent to pause. False when its turn takes no messages: then there is only stopping it.
     private bool askToPause(SessionId id, Live l)
     {
-        if (pausePatience <= Duration.zero || l.turn is null || !steer(id, PAUSE_ASK, true, PAUSE_ASK, null)) return false;
+        if (pausePatience <= Duration.zero || l.turn is null || !put(id, PAUSE_ASK, true, PAUSE_ASK, null, null)) return false;
         l.asked = true;
         l.pauseBy = MonoTime.currTime + pausePatience;
         return true;
@@ -654,6 +669,30 @@ final class Turns
         }
         catch (Exception) {}
         if (l !is null && l.seedKind.length) note(id, "SEEDED the new thread with " ~ l.seeded.to!string ~ " item(s) of history (" ~ l.seedKind ~ ")");
+    }
+
+    // The backend's client put another model in the place of the one it was given. Returns the change as the record is to show it; null for none.
+    private string modelMoved(SessionId id, const ModelChange change)
+    {
+        auto l = id in live;
+        if (l is null) return null;
+        try
+        {
+            // A client may say it at every request of the turn that meets the same outage.
+            const which = change.from ~ " " ~ change.to, again = !change.lasts && (which in (*l).moves) !is null;
+            const moved = again ? Json.undefined : company.control.movedByClient(id, change);
+            if (again || moved.type == Json.Type.object) (*l).movedTo = change.to;
+            if (moved.type != Json.Type.object) return null;
+            if (!change.lasts) (*l).moves[which] = true;
+            note(id, "MODEL " ~ moved["text"].get!string);
+            log("[S-" ~ id.to!string ~ "] " ~ moved["text"].get!string);
+            return moved.toString;
+        }
+        catch (Exception e)
+        {
+            log("[S-" ~ id.to!string ~ "] could not take up its change of model: " ~ e.msg);
+            return null;
+        }
     }
 
     // What the record holds now, to say later where a text sent now stands in it. `fresh`: first take in what the client has written.
@@ -845,7 +884,12 @@ final class Turns
         Nullable!long ledger;
         try
         {
-            try capture(company.sessions.get(id));
+            try
+            {
+                const s = company.sessions.get(id);
+                capture(s);
+                if (s.sdk_session_id.get("").length) company.records.turnEnded(id.value, s.sdk_session_id.get);
+            }
             catch (Exception e) log("[" ~ name ~ "] could not take its transcript into the record: " ~ e.msg);
 
             Outcome o;
@@ -869,6 +913,8 @@ final class Turns
             o.totals = r.totals;
             o.spend = r.spend;
             o.cache = r.cache;
+            o.model = l.movedTo;
+            o.stop = r.stop;
             Stopped stopped = {hostStopping: stopping, forPause: l.forPause, asked: l.asked, interruptedBy: l.interruptedBy, carried: l.carried, promptReceived: l.promptReceived};
             // A backend that cannot say when it took the prompt in has it once the turn ends without handing it back.
             if (auto prompt = 0L in l.awaited)
@@ -983,6 +1029,20 @@ final class Turns
             turns.mail.send({ if (turns.usageMoved !is null) turns.usageMoved(); });
         }
 
+        void modelMoved(const ModelChange change)
+        {
+            string marker;
+            turns.mail.ask({ marker = turns.modelMoved(session, change); });
+            if (!marker.length) return;
+            // It names the entry it stands before, whichever of the two the record gets first.
+            try turns.company.records.mark(session.value, marker);
+            catch (Exception e)
+            {
+                const why = e.msg;
+                turns.mail.send({ turns.log("[S-" ~ session.to!string ~ "] its change of model is missing from its record: " ~ why); });
+            }
+        }
+
         void received(long receipt, string mark)
         {
             turns.mail.send({ turns.received(session, receipt, mark); });
@@ -1027,11 +1087,13 @@ unittest
         TurnResult delegate(Play) script;
         shared bool aborted;
         string[] steered;
+        size_t urgent; // how many of those might cut in
         TurnResult run() => script(this);
         long[] receipts;
         bool steer(string text, bool urgent, string asPrompt, long[] chats, long receipt)
         {
             steered ~= text;
+            this.urgent += urgent;
             receipts ~= receipt;
             return true;
         }
@@ -1127,8 +1189,8 @@ unittest
     // Two messages are put in, each with a notice the delivery pass claimed for the session. The backend takes the first.
     const took = tell("Taken."), left = tell("Left.");
     company.db.run("UPDATE notices SET claimed_session=? WHERE id IN (?,?)", first, took, left);
-    assert(turns.steer(first, "[taken]", false, "Taken, as a prompt.", null, [took]));
-    assert(turns.steer(first, "[notice]", false, "As a prompt.", [ConversationId(7)], [left]) && last.steered == ["[taken]", "[notice]"] && !turns.steer(SessionId(999), "x", false, "x", null));
+    assert(turns.steer(first, "[taken]", "Taken, as a prompt.", null, [took]));
+    assert(turns.steer(first, "[notice]", "As a prompt.", [ConversationId(7)], [left]) && last.steered == ["[taken]", "[notice]"] && !last.urgent && !turns.steer(SessionId(999), "x", "x", null));
     atomicStore(go, true);
     serve();
     s = row(first);
@@ -1195,7 +1257,7 @@ unittest
     pausing(PauseAsk.ask);
     serve();
     s = row(first);
-    assert(last.steered == [PAUSE_ASK] && !atomicLoad(last.aborted));
+    assert(last.steered == [PAUSE_ASK] && last.urgent == 1 && !atomicLoad(last.aborted));
     assert(s.status == SessionStatus.queued && s.prompt.get == PAUSED_RESUME && !s.pause_now && s.error.get("") == "" && s.prompt_wake.canFind("pause_resume"));
 
     // One that does not end its turn is left to it, unless the turn is to be stopped: then it is, once it has had its while.
@@ -1219,6 +1281,39 @@ unittest
     assert(atomicLoad(last.aborted) && s.status == SessionStatus.queued && s.prompt.get.startsWith(PAUSE_RESUME));
     turns.pausePatience = 30.seconds;
     company.db.run("UPDATE sessions SET status='idle', prompt=NULL, prompt_convs='[]', prompt_wake='[]' WHERE id=?", first);
+
+    // Its client moves it to another model: the turn is charged to that one, the record says where it happened, and the next turn asks for it.
+    void carryOn()
+    {
+        company.db.run("UPDATE sessions SET prompt='Go on.', status='queued' WHERE id=?", first);
+        turns.launch(first);
+        serve();
+        s = row(first);
+    }
+
+    script = (Play p) {
+        p.sink.modelMoved(ModelChange("opus", "sonnet", "safeguards", null, true));
+        TurnResult r = {completed: true};
+        return r;
+    };
+    carryOn();
+    assert(last.spec.model == "opus" && s.model.get == "sonnet" && notes.canFind("MODEL Moved from opus to sonnet: Anthropic's safeguards flagged a request."));
+    auto chargedTo() => company.db.get("SELECT model FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1", first)["model"].get!string;
+    assert(chargedTo() == "sonnet" && company.records.lines(first.value)[$ - 1].e["type"].str == "model_moved");
+    // One for a turn alone is charged to the model that answered, and the session keeps its own.
+    script = (Play p) {
+        foreach (request; 0 .. 2) p.sink.modelMoved(ModelChange("sonnet", "haiku", "overload"));
+        TurnResult r = {completed: true};
+        return r;
+    };
+    // Said twice in one turn it is told once; the next turn may tell it again.
+    foreach (nth; 1 .. 3)
+    {
+        carryOn();
+        assert(last.spec.model == "sonnet" && s.model.get == "sonnet" && chargedTo() == "haiku");
+        assert(company.records.lines(first.value).count!(l => l.e["type"].str == "model_moved" && l.e["to"].str == "haiku") == nth);
+        assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='session.model_moved' AND entity_id=?", first)["n"] == 1 + nth);
+    }
 
     // A backend that cannot take the turn fails the session, which keeps what it was given.
     const second = queue("Do the other thing.");

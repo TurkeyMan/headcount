@@ -229,18 +229,38 @@ final class DB
      */
     DB copyToMemory()
     {
-        import d2sqlite3.sqlite3 : sqlite3_backup_init, sqlite3_backup_step, sqlite3_backup_finish, SQLITE_DONE, SQLITE_OK;
-
         auto copy = new DB(Database(":memory:"), context);
         scope (failure) copy.close();
-        auto backup = sqlite3_backup_init(copy.raw.handle, "main", raw.handle, "main");
-        if (backup is null) throw new Exception("Cannot start copying the database");
-        const stepped = sqlite3_backup_step(backup, -1);
-        const finished = sqlite3_backup_finish(backup);
-        if (stepped != SQLITE_DONE || finished != SQLITE_OK) throw new Exception("Copying the database failed");
+        copyPages(raw, copy.raw);
         copy.configure();
         copy.remembering = true;
         return copy;
+    }
+
+    /// Write a copy of a database file as it stands now, on a connection of its own: others go on using it meanwhile. May run on any thread.
+    static void copyFile(string path, string to)
+    {
+        import d2sqlite3.sqlite3 : SQLITE_OPEN_READONLY;
+
+        auto source = Database(path, SQLITE_OPEN_READONLY);
+        scope (exit) source.close();
+        source.run("PRAGMA busy_timeout = 5000");
+        auto copy = Database(to);
+        scope (exit) copy.close();
+        copyPages(source, copy);
+    }
+
+    // Page by page, so that no function a schema uses has to be known.
+    private static void copyPages(Database from, Database to)
+    {
+        import d2sqlite3.sqlite3 : sqlite3_backup_init, sqlite3_backup_step, sqlite3_backup_finish, sqlite3_errmsg, SQLITE_DONE, SQLITE_OK;
+        import std.string : fromStringz;
+
+        auto backup = sqlite3_backup_init(to.handle, "main", from.handle, "main");
+        if (backup is null) throw new Exception("The database could not be copied: " ~ sqlite3_errmsg(to.handle).fromStringz.idup);
+        const stepped = sqlite3_backup_step(backup, -1);
+        const finished = sqlite3_backup_finish(backup);
+        if (stepped != SQLITE_DONE || finished != SQLITE_OK) throw new Exception("The database could not be copied: " ~ sqlite3_errmsg(to.handle).fromStringz.idup);
     }
 
     void close()

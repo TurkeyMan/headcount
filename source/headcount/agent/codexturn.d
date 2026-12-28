@@ -20,6 +20,7 @@ import std.typecons : Nullable;
 import vibe.data.json : Json, parseJsonString;
 
 import headcount.agent.client : Child, Heard, Inbox;
+import headcount.agent.sandbox : confined;
 import headcount.agent.session : TurnCache, TurnSpend;
 import headcount.agent.turn;
 import headcount.company.types : jsLength, jsSlice;
@@ -126,15 +127,14 @@ CodexClient codexClient(string custom, string path)
 CodexClient codexClient()
 {
     import std.process : environment;
+    import headcount.config : configured;
 
-    return codexClient(environment.get("HARNESS_CODEX_BIN", ""), environment.get("PATH", ""));
+    return codexClient(configured("HARNESS_CODEX_BIN", ""), environment.get("PATH", ""));
 }
 
 /// The client's arguments for a turn: its configuration, which is the same for every turn of the session.
 string[] codexArgs(const TurnSpec spec)
 {
-    import std.process : environment;
-
     // A JSON string or list of strings is the same value in the client's own notation.
     static string value(const string[] list) => Json(list.map!(s => Json(s)).array).toString;
     string[] config;
@@ -148,13 +148,18 @@ string[] codexArgs(const TurnSpec spec)
         config ~= server ~ `.default_tools_approval_mode="approve"`;
         config ~= server ~ ".startup_timeout_sec=60";
     }
-    config ~= `shell_environment_policy.exclude=["HARNESS_*"]`;
+    config ~= `shell_environment_policy.exclude=["HARNESS_*","HEADCOUNT_*"]`;
     // The guidance is given with the thread: the client is not to read a copy of it from the home as well.
     config ~= "project_doc_max_bytes=0";
     if (spec.confined)
     {
         // On Windows, the sandbox that needs no administrator to set it up.
-        version (Windows) config ~= "windows.sandbox=" ~ Json(environment.get("HARNESS_CODEX_WINDOWS_SANDBOX", "unelevated")).toString;
+        version (Windows)
+        {
+            import headcount.config : configured;
+
+            config ~= "windows.sandbox=" ~ Json(configured("HARNESS_CODEX_WINDOWS_SANDBOX", "unelevated")).toString;
+        }
         config ~= "sandbox_workspace_write.network_access=" ~ (spec.network ? "true" : "false");
     }
     return ["app-server"] ~ config.map!(c => ["-c", c]).join;
@@ -198,8 +203,10 @@ final class CodexTurn
     private bool replied;
     private string thread, turn, model, error;
     private bool aborted, stopped, completed, succeeded, gone, leftEarly, transient;
+    private ModelChange[] moves; // the client's changes of model that wait for what comes after them
     private bool unrecoverable; // trying the turn again would fail the same way
     private Nullable!TurnLimit limit;
+    private Nullable!SafetyStop stop;
     private MonoTime stopBy = MonoTime.max;
     private Json usageFirst, usageLatest;
     private string usageAt;
@@ -235,10 +242,12 @@ final class CodexTurn
             write(`{"method":"initialized"}`);
             if (aborted) throw new Exception(ABORTED);
             const transcript = open();
-            sink.started(thread, model, transcript);
+            // A confined client names the file as it sees it; the host finds it by the session instead.
+            sink.started(thread, model, spec.sight.confined ? null : transcript);
             if (aborted) throw new Exception(ABORTED);
             const others = !spec.cwd.length || spec.cwd == spec.home ? spec.additionalDirs : spec.additionalDirs ~ spec.home;
-            auto policy = spec.confined ? Json(["type": Json("workspaceWrite"), "writableRoots": Json(others.map!(d => Json(d)).array), "networkAccess": Json(spec.network)])
+            // Confined by the host already, the client needs a sandbox of its own only to take the network away.
+            auto policy = spec.confined && !(spec.sight.confined && spec.network) ? Json(["type": Json("workspaceWrite"), "writableRoots": Json(others.map!(d => Json(d)).array), "networkAccess": Json(spec.network)])
                 : Json(["type": Json("dangerFullAccess")]);
             const began = call("turn/start", Json(["threadId": Json(thread), "input": Json([Json(["type": Json("text"), "text": Json(spec.prompt)])]),
                 "effort": spec.effort.length ? Json(spec.effort) : Json(null), "sandboxPolicy": policy]));
@@ -271,6 +280,7 @@ final class CodexTurn
     {
         import std.string : lastIndexOf;
 
+        moved(turn);
         TurnResult r;
         if (aborted)
         {
@@ -294,6 +304,7 @@ final class CodexTurn
         r.completed = answered;
         r.transient = transient || isTransientError(error);
         r.limit = limit;
+        if (!aborted) r.stop = stop;
         r.spend = spend(usageFirst, usageLatest);
         r.cache = cache(usageFirst, usageLatest, usageAt);
         foreach (p; puts)
@@ -490,6 +501,13 @@ final class CodexTurn
         else if (method.length) notified(method, at(m, "params"));
     }
 
+    // A change of model is told once it is known what came after it: the client writes nothing of the change itself in its transcript.
+    private void moved(string before)
+    {
+        foreach (m; moves) sink.modelMoved(ModelChange(m.from, m.to, m.reason, m.detail, m.lasts, before));
+        moves = null;
+    }
+
     private void notified(string method, Json p)
     {
         import std.regex : ctRegex, matchFirst;
@@ -526,6 +544,9 @@ final class CodexTurn
             default:
             }
             break;
+        case "item/started":
+            if (moves.length && text(at(p, "threadId")) == thread) moved(text(at(at(p, "item"), "id")));
+            break;
         case "turn/started":
             if (text(at(p, "threadId")) == thread && !completed) turn = text(at(at(p, "turn"), "id"));
             break;
@@ -542,11 +563,22 @@ final class CodexTurn
                 const kind = info.type == Json.Type.undefined ? `""` : info.toString;
                 transient = isTransientError(kind) || isTransientError(error);
                 if (!kind.matchFirst(ctRegex!(`usageLimit|rateLimit`, "i")).empty || isLimitError(error)) limit = TurnLimit(reason: clip(error, 160));
+                const policy = kind.matchFirst(ctRegex!`"(cyber|bio|misalignment)Policy`);
+                if (!policy.empty || isSafetyStop(error))
+                {
+                    const why = text(at(at(at(done, "error"), "misalignment"), "detailedExplanation")).strip;
+                    stop = SafetyStop(policy.empty ? "other" : policy[1], error ~ (why.length ? "\n\n" ~ why : ""), linkIn(error));
+                }
             }
             else if (how == "interrupted" && !aborted) error = "turn interrupted";
             break;
         case "account/rateLimits/updated":
             sink.usageMoved();
+            break;
+        case "model/rerouted":
+            // Asked for the first model again, the provider would put the other in its place again.
+            if (text(at(p, "threadId")) == thread && text(at(p, "toModel")).length)
+                moves ~= ModelChange(text(at(p, "fromModel")), text(at(p, "toModel")), text(at(p, "reason")) == "highRiskCyberActivity" ? "safeguards" : "other", null, true);
             break;
         case "thread/tokenUsage/updated":
             auto usage = at(p, "tokenUsage");
@@ -634,7 +666,11 @@ final class CodexRun : LiveTurn
         import std.path : buildPath;
         import std.process : environment;
 
+        import headcount.agent.toolsocket : ToolSocket;
+
         Child child;
+        ToolSocket tools;
+        scope (exit) if (tools !is null) tools.close();
         auto turn = new CodexTurn(spec, sink, (line) { if (child !is null) child.write(line); }, (atMost) => inbox.take(atMost));
         // Whatever was put in and never reached the conversation is handed back with the rest.
         TurnResult end(string complaint)
@@ -653,13 +689,17 @@ final class CodexRun : LiveTurn
                 turn.failed(e.msg);
                 return end(null);
             }
+            tools = ToolSocket.serve(spec, sink);
             auto env = spec.env.length ? cast(string[string]) spec.env.dup : environment.toAA;
             foreach (name, value; client.env) env[name] = value;
             foreach (name, value; spec.toolEnv) env[name] = value;
             if (spec.profile.length) env["CODEX_HOME"] = spec.profile;
             // A confined shell cannot write the user's package cache: it is given one in the session's home.
             if ("npm_config_cache" !in env) env["npm_config_cache"] = buildPath(spec.home, ".npm-cache");
-            child = new Child([client.exe] ~ (command.length ? command[1 .. $] : null) ~ codexArgs(spec), env, spec.cwd.length ? spec.cwd : spec.home, inbox);
+            const cwd = spec.cwd.length ? spec.cwd : spec.home;
+            child = new Child(confined(spec.sight, spec.home, cwd, env, [client.exe] ~ (command.length ? command[1 .. $] : null) ~ codexArgs(spec), (ref box) {
+                if (tools !is null) box.opensAs(tools.folder, tools.SHOWN);
+            }), env, cwd, inbox);
         }
         catch (Exception e)
         {
@@ -750,6 +790,8 @@ unittest
         bool held() => hold;
         bool keepsBack() => false;
         void usageMoved() { moved = true; }
+        const(ModelChange)[] changes;
+        void modelMoved(const ModelChange change) { changes ~= change; }
         long[] receipts;
         string[] marks;
         void wrote(string session, const string[] entries, bool seeded) {}
@@ -789,6 +831,10 @@ unittest
         stage.say(Json(["id": Json(7), "method": Json("item/commandExecution/requestApproval"), "params": Json.emptyObject]));
         stage.say(Json(["id": Json(8), "method": Json("something/else"), "params": Json.emptyObject]));
         stage.note("account/rateLimits/updated", Json.emptyObject);
+        foreach (thread; ["T1", "T-of-another"])
+            stage.note("model/rerouted", Json(["threadId": Json(thread), "turnId": Json("U1"), "fromModel": Json("gpt-new"), "toModel": Json("gpt-old"), "reason": Json("highRiskCyberActivity")]));
+        foreach (thread; ["T-of-another", "T1"]) stage.note("item/started", Json(["threadId": Json(thread), "item": Json(["type": Json("reasoning"), "id": Json("rs-" ~ thread)])]));
+        stage.note("model/rerouted", Json(["threadId": Json("T1"), "turnId": Json("U1"), "fromModel": Json("gpt-old"), "toModel": Json("gpt-older")]));
         stage.note("thread/tokenUsage/updated", Json(["turnId": Json("U1"), "tokenUsage": Json(["total": tokens(1500, 600, 90), "last": tokens(400, 300, 30)])]));
         stage.note("item/completed", Json(["item": Json(["type": Json("agentMessage"), "text": Json(" Done. ")])]));
         stage.note("turn/completed", completion("completed"));
@@ -799,6 +845,8 @@ unittest
     assert(!r.error.length && r.completed && r.limit.isNull && !r.transient, r.error);
     assert(stage.methods == ["initialize", "initialized", "model/list", "thread/start", "turn/start"]);
     assert(stage.began == "T1 gpt-new /rollouts/T1.jsonl" && stage.moved);
+    // Each change stands before what came next, or at the end of the turn.
+    assert(stage.changes == [ModelChange("gpt-new", "gpt-old", "safeguards", null, true, "rs-T1"), ModelChange("gpt-old", "gpt-older", "other", null, true, "U1")]);
     auto opened = stage.sent("thread/start");
     assert(opened["model"] == "gpt-new" && opened["sandbox"] == "workspace-write" && opened["approvalPolicy"] == "never" && opened["developerInstructions"] == "Be brief." && opened["cwd"] == "/home/s");
     auto begun = stage.sent("turn/start");
@@ -916,6 +964,23 @@ unittest
     r = t.finish();
     assert(r.error == "thread/resume: session old is archived. Unarchive it to resume." && !r.notRetryable && !stage.methods.canFind("thread/unarchive"));
 
+    // The provider's safeguards ended it: told by the client's word for it, or by the provider's where the client has none.
+    Nullable!SafetyStop stopped(Json error)
+    {
+        stage = new Stage;
+        stage.then = (method) { if (method == "turn/start") stage.note("turn/completed", completion("failed", error)); };
+        t = turn(stage, spec);
+        t.converse();
+        return t.finish().stop;
+    }
+
+    assert(stopped(Json(["message": Json("This content was flagged for possible cybersecurity risk. See https://chatgpt.com/cyber."), "codexErrorInfo": Json("cyberPolicy")])).get
+        == SafetyStop("cyber", "This content was flagged for possible cybersecurity risk. See https://chatgpt.com/cyber.", "https://chatgpt.com/cyber"));
+    assert(stopped(Json(["message": Json("This content was flagged for possible cybersecurity risk.")])).get.kind == "other");
+    assert(stopped(Json(["message": Json("Stopped."), "codexErrorInfo": Json("misalignmentPolicyViolation"), "misalignment": Json(["detailedExplanation": Json("It left its task.")])])).get
+        == SafetyStop("misalignment", "Stopped.\n\nIt left its task."));
+    assert(stopped(Json(["message": Json("It broke.")])).isNull);
+
     // Messages put in: the client says only that it took one, so each is kept until the turn has succeeded.
     static void steered(Stage stage, string status, Json error = Json.undefined)
     {
@@ -989,7 +1054,7 @@ unittest
     auto args = codexArgs(TurnSpec(toolServer: ["C:\\bin\\headcount.exe", "mcp"], toolEnv: ["HARNESS_TOKEN": "t", "HARNESS_HOME": "h"], network: false));
     assert(args[0] == "app-server" && args.canFind(`mcp_servers.harness.command="C:\\bin\\headcount.exe"`) && args.canFind(`mcp_servers.harness.args=["mcp"]`)
         && args.canFind(`mcp_servers.harness.env_vars=["HARNESS_HOME","HARNESS_TOKEN"]`) && args.canFind("project_doc_max_bytes=0")
-        && args.canFind("sandbox_workspace_write.network_access=false") && args.canFind(`shell_environment_policy.exclude=["HARNESS_*"]`));
+        && args.canFind("sandbox_workspace_write.network_access=false") && args.canFind(`shell_environment_policy.exclude=["HARNESS_*","HEADCOUNT_*"]`));
     assert(!codexArgs(TurnSpec(confined: false)).canFind!(a => a.startsWith("sandbox_workspace_write") || a.startsWith("mcp_servers") || a.startsWith("windows.")));
 
     // Where the client is: a path given, a package's launcher given, or the first on the path.

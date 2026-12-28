@@ -2,7 +2,7 @@
  * Starting queued sessions.
  *
  * A session queued for a turn starts as soon as there is room for it and nothing says to wait. It waits
- * while its agent is paused, while an outage it hit backs off, and while the account it would run on has no
+ * while its agent is paused, while a provider's safety stop waits for a person, while an outage it hit backs off, and while the account it would run on has no
  * quota left; in that last case its role may move it to another account, or hand its work to a fresh session.
  * Nothing here runs a turn: that is the launcher's business, and it says when the turn has ended.
  */
@@ -19,7 +19,7 @@ import headcount.background : background;
 import headcount.company : Company;
 import headcount.company.events : Emit;
 import headcount.company.handover : Exhausted, Handovers;
-import headcount.company.sessions : switchState;
+import headcount.company.sessions : providerStop, switchState;
 import headcount.company.types;
 import headcount.db : DB, parseTime;
 
@@ -45,12 +45,12 @@ Duration outageDelay(SessionId session, long attempts)
 final class Room
 {
     /// How many turns may run at once.
-    size_t max = 4;
+    size_t max;
 
     private size_t taken;
     private Object[] waiting; // in the order they began to wait
 
-    this(size_t max = 4)
+    this(size_t max = 100)
     {
         this.max = max;
     }
@@ -241,7 +241,7 @@ final class Dispatch
         // A paused agent's queued session waits, a worker's first one too.
         foreach (s; db.list!Session("SELECT x.* FROM sessions x JOIN staff st ON st.id=x.staff_id WHERE x.status='queued' AND st.status<>'paused' ORDER BY x.updated_at"))
         {
-            if (s.id in running) continue;
+            if (s.id in running || !providerStop(s).isNull) continue;
             if (!room.open(this)) return true;
             if (s.error.get("").length)
             {
@@ -367,4 +367,11 @@ unittest
     room.leave();
     room.leave();
     assert(room.busy == 0 && room.open(b));
+
+    // Raising the limit lets in who waited for a place.
+    room.max = 1;
+    room.enter(b);
+    assert(!room.open(a));
+    room.max = 2;
+    assert(room.open(a));
 }

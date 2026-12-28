@@ -14,7 +14,7 @@ import std.string : strip;
 import headcount.company.handover : LIMIT_RESUME;
 import std.typecons : Nullable;
 
-import headcount.agent : Totals, TurnCache, TurnLimit, TurnSpend;
+import headcount.agent : SafetyStop, Totals, TurnCache, TurnLimit, TurnSpend;
 public import headcount.agent : isLimitError, isTransientError;
 import headcount.company.types : ConversationId, SessionStatus;
 import headcount.host.dispatch : OUTAGE_BACKOFF;
@@ -35,7 +35,7 @@ enum RESTART_RESUME = "The host restarted while you were mid-turn. " ~ HOST_STOP
 enum PAUSE_ASK = "The host is asking you to pause. Stop where you are: start nothing new, do not tidy up or hand over, and end your turn now. "
     ~ "Nothing is wrong with your work, and you will be told when to carry on from this point.";
 /// What a session that paused when asked is told when it may carry on.
-enum PAUSED_RESUME = "You paused when the host asked you to, and can carry on now from where you stopped. Things may have changed meanwhile: check anything you were waiting for.";
+enum PAUSED_RESUME = "You paused when the host asked you to, and can carry on now from where you stopped. " ~ HOST_STOP_NOTE ~ " Things may have changed meanwhile: check anything you were waiting for.";
 /// What a session is told when the host stopped its turn for any other reason.
 enum HOST_STOP_RESUME = "Your last turn was interrupted when the host stopped. " ~ HOST_STOP_NOTE ~ " Check where things stand, then carry on.";
 /// What a session is told when someone stopped its turn and something was waiting for it.
@@ -64,10 +64,12 @@ struct Outcome
     Nullable!Totals totals; /// the backend's running totals, where it reports those
     TurnSpend spend; /// what this turn used, where the backend reports that
     TurnCache cache;
+    string model; /// the model that answered, where the backend's client put another in the place of the session's
     bool paused; /// the host stopped it for a pause
     bool restarting; /// the host stopped it to stop itself
     bool interrupted; /// someone asked for it to be stopped
     bool complied; /// asked to pause, it ended the turn itself: nothing was cut short
+    Nullable!SafetyStop stop; /// the provider's safeguards ended it
 }
 
 /// What a session is when its turn ended, as far as the decision needs.
@@ -82,7 +84,7 @@ struct Before
 /// What a finished turn does to its session.
 struct Decision
 {
-    enum Kind { requeue, interrupted, limited, hold, retry, fail, finish, idle }
+    enum Kind { requeue, interrupted, limited, stopped, hold, retry, fail, finish, idle }
 
     Kind kind;
     SessionStatus status;
@@ -93,7 +95,8 @@ struct Decision
 /**
  * Decide what a finished turn does to its session. In order: a stop someone asked for leaves it idle, keeping
  * whatever was queued for its next message; a stop by the host queues it again; a limit queues it to wait for
- * its account; an outage backs off a few times and then fails; any other error is tried once more where the
+ * its account; a stop by the provider's safeguards leaves it idle until a person lets it go on, after one more
+ * try where the client made none; an outage backs off a few times and then fails; any other error is tried once more where the
  * session can be resumed, and fails otherwise; a session asked to end finishes; and the rest go idle, or
  * queued when something is waiting. There is no cap on turns. Messages the turn never answered go ahead of
  * what was queued since, having arrived first.
@@ -112,6 +115,8 @@ Decision afterTurn(Outcome o, Before s, long attempts = 0, bool awaitingSeed = f
         return Decision(Kind.requeue, SessionStatus.queued, after(o.complied ? PAUSED_RESUME : o.paused ? PAUSE_RESUME : o.restarting ? RESTART_RESUME : HOST_STOP_RESUME), s.error);
     // A limit is the account's state, not the session's: the session waits in the queue for the reset, then carries on.
     if (o.limited) return Decision(Kind.limited, SessionStatus.queued, after(LIMIT_RESUME));
+    if (!o.stop.isNull && !s.endRequested && (o.stop.get.tried || o.notRetryable || s.error.length || !(s.resumable || awaitingSeed)))
+        return Decision(Kind.stopped, SessionStatus.idle, prompt, o.error);
     if (o.error.length && o.transient && !o.notRetryable && !s.endRequested)
     {
         const again = attempts < OUTAGE_BACKOFF.length;
@@ -156,6 +161,13 @@ unittest
     assert(afterTurn(Outcome(error: "usage limit", limited: true), Before.init) == Decision(Kind.limited, SessionStatus.queued, LIMIT_RESUME));
     assert(afterTurn(Outcome(error: "503", transient: true), Before.init, 2) == Decision(Kind.hold, SessionStatus.queued, OUTAGE_RESUME, "503"));
     assert(afterTurn(Outcome(error: "503", transient: true), Before.init, 3) == Decision(Kind.fail, SessionStatus.failed, OUTAGE_RESUME, "503"));
+
+    // The provider's safeguards: tried once more where the client has not, and then left for a person, with what was waiting.
+    const flagged = Nullable!SafetyStop(SafetyStop("cyber", "Flagged.")), refused = Nullable!SafetyStop(SafetyStop("cyber", "Flagged.", null, true));
+    assert(afterTurn(Outcome(error: "Flagged.", stop: flagged), Before(resumable: true)).kind == Kind.retry);
+    assert(afterTurn(Outcome(error: "Flagged.", stop: flagged), Before(resumable: true, error: "Flagged.", prompt: "Later.")) == Decision(Kind.stopped, SessionStatus.idle, "Later.", "Flagged."));
+    assert(afterTurn(Outcome(error: "Flagged.", stop: refused), Before(resumable: true)) == Decision(Kind.stopped, SessionStatus.idle, null, "Flagged."));
+    assert(afterTurn(Outcome(error: "Flagged.", stop: refused), Before(resumable: true, endRequested: true)).kind == Kind.fail);
 
     // Any other error is tried once more where there is a session to resume; a second in a row, or none to resume, fails.
     auto retried = afterTurn(Outcome(error: "boom"), Before(resumable: true));

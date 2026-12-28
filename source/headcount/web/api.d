@@ -7,7 +7,7 @@
  */
 module headcount.web.api;
 
-import std.algorithm : any, canFind, filter, map, min;
+import std.algorithm : among, any, canFind, filter, map, min;
 import std.array : array;
 import std.conv : to;
 import std.regex : ctRegex, matchFirst, Regex;
@@ -25,6 +25,7 @@ import headcount.company.presence : Person;
 import headcount.company.roles : accessOf, hostCodexSandbox, ModelChoices, RoleFolder, Roles;
 import headcount.company.workdirs : WorkdirList, WorkdirScope;
 import headcount.company.runtimes : RuntimeExplanation;
+import headcount.company.sessions : providerStop;
 import headcount.company.tickets : Blocker, TicketPage, TicketQuery;
 import headcount.company.types;
 import headcount.db : enumOf, isSafeInteger, now;
@@ -149,16 +150,50 @@ private Json folderList(WorkdirList list)
 /// The folders the host grants every worker.
 string[] hostSharedFolders()
 {
-    import std.process : environment;
+    import headcount.config : configured;
+
+    return hostSharedFolders(configured("HARNESS_WORKER_WORKDIRS"));
+}
+
+/// ditto, as a setting gives them
+string[] hostSharedFolders(string raw)
+{
     import vibe.data.json : deserializeJson, parseJsonString;
     import headcount.company.roles : grantedFolders;
 
-    const raw = environment.get("HARNESS_WORKER_WORKDIRS", null);
     if (raw is null) return null;
     string[] paths;
     try paths = deserializeJson!(string[])(parseJsonString(raw));
-    catch (Exception) throw new Exception("HARNESS_WORKER_WORKDIRS must be a JSON array of absolute directory paths.");
+    catch (Exception) throw new Exception("worker_workdirs must be a JSON list of absolute folder paths.");
     return grantedFolders(paths);
+}
+
+/// Whether agents' processes are confined to their folders: on Linux, unless the operator turned it off.
+bool agentsConfined()
+{
+    import std.process : environment;
+
+    const asked = environment.get("HEADCOUNT_AGENT_ISOLATION", "");
+    if (asked.length && asked != "on" && asked != "off") throw new Exception("agent_isolation must be on or off.");
+    version (linux) return asked != "off";
+    else return false;
+}
+
+/// What confined agents may read besides the system.
+string[] agentReadable()
+{
+    import std.path : isAbsolute;
+    import std.process : environment;
+    import vibe.data.json : deserializeJson, parseJsonString;
+
+    const raw = environment.get("HEADCOUNT_AGENT_READABLE", "");
+    if (!raw.length) return null;
+    string[] paths;
+    try paths = deserializeJson!(string[])(parseJsonString(raw));
+    catch (Exception) throw new Exception("agent_readable must be a JSON list of absolute paths.");
+    foreach (path; paths)
+        if (!path.isAbsolute) throw new Exception("agent_readable must be a JSON list of absolute paths.");
+    return paths;
 }
 
 private FolderView folderView(RoleFolder[] granted, Nullable!CodexSandbox role)
@@ -362,6 +397,21 @@ Json personPage(Company company, StaffId viewer, string handle)
             w.ticket_id.isNull ? Nullable!string.init : Nullable!string("T-" ~ w.ticket_id.get.to!string), w.base_ref, w.base, "S-" ~ w.session_id.to!string,
             w.removing ? "removing" : "active", w.created_at)).array);
     return page;
+}
+
+// The sessions that a provider's safety stop holds and whose agents answer to this person, directly or through others.
+private Json stopsFor(Company company, const Staff me)
+{
+    auto stops = Json.emptyArray;
+    foreach (s; company.db.list!Session(`SELECT * FROM sessions WHERE status IN ('idle','queued') AND switch_json LIKE '%"provider_stop"%' ORDER BY id`))
+    {
+        const stop = providerStop(s), who = company.org.staff(s.staff_id), person = company.org.nearestHuman(who);
+        if (stop.isNull || person.isNull || person.get.id != me.id) continue;
+        auto row = toWire(stop.get);
+        row["staff"] = who.handle;
+        stops ~= row;
+    }
+    return stops;
 }
 
 TicketSummary summaryOf(Company company, const Ticket t) => summariesOf(company, [t])[0];
@@ -632,10 +682,13 @@ Route[] companyRoutes()
             state["waiting_on_host"] = company.db.get(`SELECT (SELECT COUNT(*) FROM notices n JOIN events e ON e.id=n.event_id
                 WHERE n.delivered_at IS NULL AND e.type<>? AND n.staff_id IN (SELECT id FROM staff WHERE kind='agent' AND status='active'))
                 + (SELECT COUNT(*) FROM sessions WHERE status='queued') AS n`, BROADCAST_TYPE)["n"];
+            // A queued agent waits for a place when none is free, and otherwise is about to start.
+            state["places"] = company.presence.places is null ? Json(null) : toWire(company.presence.places());
             state["me"] = me.handle;
             state["server_admin"] = call.principal.is_server_admin;
             state["unread"] = company.events.inbox(call.staff).length;
             state["decisions"] = toWire(company.requests.list(RequestFilter(to: call.staff)));
+            state["provider_stops"] = stopsFor(company, me);
             state["accounts"] = Json(company.accounts.all.map!((a) {
                 const view = company.accounts.view(a);
                 const held = company.accounts.pause(a);
@@ -774,6 +827,12 @@ Route[] companyRoutes()
             }
             return toWire(call.company.sessions.log(SessionId(call.captures[0].to!long), tail));
         }),
+        // A person lets a session go on that a safety stop holds, or that failed: as it was, or on the model and account they name.
+        writing(ctRegex!`^/api/session/S?-?(\d+)/continue$`, (ref Call call) {
+            const sent = call.body;
+            Nullable!string named(string key) => sent.type == Json.Type.object && sent[key].type == Json.Type.string ? Nullable!string(sent[key].get!string) : Nullable!string.init;
+            return Json(["told": Json(call.company.control.carryOn(call.staff, SessionId(call.captures[0].to!long), named("model"), named("account"), named("effort")))]);
+        }),
         // What a session's record shows, newest last. A turn in progress is in it: the host takes in what the turn writes as it goes.
         reading(ctRegex!`^/api/session/S?-?(\d+)/record$`, (ref Call call) {
             const session = call.company.sessions.get(SessionId(call.captures[0].to!long));
@@ -787,8 +846,16 @@ Route[] companyRoutes()
             const shown = call.company.records.recent(session.id.value, most);
             auto entries = Json.emptyArray;
             foreach (i, t; shown.entries)
-                entries ~= Json(["n": Json(shown.total - shown.entries.length + i + 1), "kind": Json(t.kind.to!string), "role": Json(t.role),
-                    "name": t.kind == Turnlet.Kind.text ? Json(null) : Json(t.name), "text": Json(t.content)]);
+            {
+                const marker = t.kind == Turnlet.Kind.marker;
+                auto entry = Json(["n": Json(shown.total - shown.entries.length + i + 1), "kind": Json(marker ? t.name : t.kind.to!string), "role": Json(t.role),
+                    "name": t.kind == Turnlet.Kind.text ? Json(null) : Json(t.name), "text": Json(t.text)]);
+                // What the host did is told in full, so that a page can word it its own way. One that knows no markers takes it for a tool's result, and needs its name.
+                if (marker)
+                    foreach (string key, value; parseJsonString(t.content))
+                        if (!key.among("type", "nid", "before")) entry[key] = value;
+                entries ~= entry;
+            }
             return Json(["total": Json(shown.total), "version": Json(version_), "entries": entries, "live": Json(null)]);
         }),
         // A session's notices as the asker may see them: those waiting, and those its backend received, each placed in the record once it is there.
@@ -1367,6 +1434,25 @@ unittest
         assert(record["total"] == 3 && record["entries"].length == 2 && record["entries"][0]["n"] == 2 && record["entries"][0]["kind"] == "call" && record["entries"][0]["name"] == "read");
         assert(record["entries"][1]["text"] == "Done" && record["entries"][1]["name"].type == Json.Type.null_ && record["live"].type == Json.Type.null_);
         assert(ask("GET", "/api/session/" ~ run ~ "/record", manu, Json.undefined, ["since": record["version"].get!string])["unchanged"] == true);
+
+        company.records.mark(run.to!long, `{"type":"model_moved","nid":"g-1","from":"a","to":"b","text":"Moved."}`);
+        record = ask("GET", "/api/session/S-" ~ run ~ "/record", manu, Json.undefined, ["tail": "1"]);
+        assert(record["total"] == 4 && record["entries"][0] == Json(["n": Json(4), "kind": Json("model_moved"), "role": Json("host"), "name": Json("model_moved"), "text": Json("Moved."),
+            "from": Json("a"), "to": Json("b")]));
+
+        // Stopped by its provider's safeguards, it is among what waits for the person its agent answers to, until they let it go on.
+        {
+            import headcount.agent : SafetyStop;
+
+            const was = company.db.get("SELECT status, prompt, prompt_wake, switch_json FROM sessions WHERE id=?", run.to!long);
+            company.db.run("UPDATE sessions SET status='idle' WHERE id=?", run.to!long);
+            company.control.stoppedByProvider(SessionId(run.to!long), SafetyStop("cyber", "Flagged.", null, true));
+            auto waiting = ask("GET", "/api/state", manu)["provider_stops"];
+            assert(waiting.length == 1 && waiting[0]["session"] == "S-" ~ run && waiting[0]["staff"] == "ada" && waiting[0]["message"] == "Flagged." && waiting[0]["link"].type == Json.Type.null_);
+            assert(ask("GET", "/api/session/" ~ run, manu)["provider_stop"]["provider"] == "Anthropic");
+            assert(ask("POST", "/api/session/S-" ~ run ~ "/continue", manu)["told"] == "S-" ~ run ~ " goes on with its next turn." && !ask("GET", "/api/state", manu)["provider_stops"].length);
+            company.db.run("UPDATE sessions SET status=?, prompt=?, prompt_wake=?, switch_json=? WHERE id=?", was["status"], was["prompt"], was["prompt_wake"], was["switch_json"], run.to!long);
+        }
 
         // Its notices: one its backend received, placed at the entry that carried it, and one still waiting.
         import std.algorithm : all;

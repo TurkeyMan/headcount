@@ -8,12 +8,12 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json;
 
-import headcount.agent : Account, agentBackend, backendOf, noRuntimeReason, WakeCause;
-import headcount.db : DB, now;
+import headcount.agent : Account, agentBackend, backendOf, MODEL_MOVED, ModelChange, noRuntimeReason, SafetyStop, WakeCause;
+import headcount.db : DB, found, now;
 import headcount.company : Company;
 import headcount.company.events : Emit;
 import headcount.company.runtimes : Effort;
-import headcount.company.sessions : Queue, switchState;
+import headcount.company.sessions : providerStop, ProviderStop, Queue, switchState;
 import headcount.company.types;
 
 /// What a session runs with.
@@ -121,6 +121,83 @@ final class Control
                 summary: "[@" ~ me.handle ~ ", typing in this session]\n" ~ text.strip, payload: Json(["text": Json(text)])));
             return agent.status == StaffStatus.paused ? "Queued for " ~ name ~ ": @" ~ agent.handle ~ " is paused, so it is delivered when they are resumed."
                 : "Sent to " ~ name ~ " (@" ~ agent.handle ~ ").";
+        });
+    }
+
+    // ── after a provider's safety stop ──
+
+    /// The provider's safeguards stopped a session. Nothing runs in it until a person lets it go on.
+    package(headcount) void stoppedByProvider(SessionId id, const SafetyStop stop)
+    {
+        const s = company.sessions.get(id);
+        auto state = switchState(s);
+        auto kept = Json(["provider": Json(agentBackend(s.runtime.get("claude")).maker), "kind": Json(stop.kind), "message": Json(stop.message), "at": Json(now())]);
+        if (stop.link.length) kept["link"] = stop.link;
+        // What was written before the stop does not answer it.
+        kept["after"] = db.get("SELECT coalesce(MAX(id),0) AS last FROM notices")["last"];
+        if (!s.ticket_id.isNull) kept["doing"] = "T-" ~ s.ticket_id.get.to!string ~ " " ~ company.tickets.get(s.ticket_id.get).title;
+        state["provider_stop"] = kept;
+        store(id, state);
+    }
+
+    /// Lift a provider's safety stop: the session is queued to go on, told of the stop ahead of what was waiting for it.
+    package(headcount) void letGoOn(SessionId id)
+    {
+        db.tx({
+            const s = company.sessions.get(id), stop = providerStop(s);
+            if (stop.isNull) return;
+            auto state = switchState(s);
+            state.remove("provider_stop");
+            store(id, state);
+            const waiting = s.prompt.get("");
+            if (waiting.length) db.run("UPDATE sessions SET prompt=NULL WHERE id=?", id);
+            company.sessions.queue(s.staff_id, resumed(stop.get.provider) ~ (waiting.length ? "\n\n" ~ waiting : ""), Queue(wake: [WakeCause.requeue]));
+        });
+    }
+
+    private static string resumed(string provider)
+    {
+        return provider ~ "'s safeguards stopped your last turn. That can be a false alarm, and a person has let you go on. "
+            ~ "Check where your ticket, conversations and any changes stand, then carry on. Never reword or disguise anything to get it past a safeguard: "
+            ~ "if you think it will be stopped again, tell the person what you need instead.";
+    }
+
+    /**
+     * A person lets a session go on from where it stands: one that its provider's safeguards stopped, or its agent's
+     * last one when that failed. Its conversation, ticket and messages are kept. It goes on with the model and account
+     * it had, unless others are named. Returns what to tell them.
+     */
+    string carryOn(StaffId by, SessionId id, Nullable!string model = Nullable!string.init, Nullable!string account = Nullable!string.init, Nullable!string effort = Nullable!string.init)
+    {
+        return db.tx({
+            const me = company.org.staff(by), s = company.sessions.get(id), who = company.org.staff(s.staff_id);
+            const name = "S-" ~ id.to!string, at = "@" ~ who.handle;
+            if (me.kind != StaffKind.human) fail("Only a person can let " ~ name ~ " go on.");
+            if (who.status == StaffStatus.retired) fail(at ~ " is retired, so " ~ name ~ " cannot go on.");
+            const stop = providerStop(s);
+            if (live(s))
+            {
+                if (stop.isNull) fail(name ~ " is not stopped.");
+                letGoOn(id);
+            }
+            else
+            {
+                if (s.status != SessionStatus.failed) fail(name ~ " has ended. Message " ~ at ~ " to start a new session.");
+                auto later = db.get("SELECT id FROM sessions WHERE staff_id=? AND id>? AND import_ancestor=0 ORDER BY id DESC LIMIT 1", who.id, id);
+                if (later.found) fail(at ~ " has gone on in S-" ~ later["id"].to!string ~ " since.");
+                if (!s.sdk_session_id.get("").length) fail(name ~ " never got as far as a conversation to go on with. Message " ~ at ~ " to start a new session.");
+                const waiting = s.prompt.get("");
+                company.workers.keepThreads(id);
+                db.run("UPDATE sessions SET status='idle', prompt=NULL, ended_at=NULL, end_requested=0, error=NULL, home_removed_at=NULL, updated_at=? WHERE id=?", now(), id);
+                company.sessions.queue(who.id, (stop.isNull ? "Your session had failed (" ~ s.error.get("no reason was kept") ~ "), and a person has let you go on. "
+                        ~ "Check where your ticket, conversations and any changes stand, then carry on." : resumed(stop.get.provider))
+                    ~ (s.home_removed_at.isNull ? "" : " Your home folder was removed after the session failed and is empty now: what was in it alone is gone.")
+                    ~ (waiting.length ? "\n\n" ~ waiting : ""), Queue(wake: [WakeCause.requeue]));
+            }
+            company.events.emit(Emit(type: "session.continued", entity: company.refer(id), actor: by, notify: managersBut(who, by),
+                summary: "@" ~ me.handle ~ " let " ~ name ~ " (" ~ at ~ ") go on"));
+            if (!model.isNull || !account.isNull) return requestSwitch(by, name, model, account, effort);
+            return name ~ " goes on with its next turn.";
         });
     }
 
@@ -375,6 +452,7 @@ final class Control
                 auto next = state.clone;
                 next.remove("pending");
                 next.remove("explicit");
+                if (named || to.model != s.model) next.remove("moved");
                 const ownDefault = named && p["model"].type == Json.Type.null_ ? Json(true) : !named && sameAccount ? state["backend_default"] : Json.undefined;
                 if (has(ownDefault)) next["backend_default"] = ownDefault;
                 else next.remove("backend_default");
@@ -459,6 +537,55 @@ final class Control
         return Nullable!Moved(Moved(note, "SWITCHED " ~ from ~ " → " ~ dest ~ " (" ~ mode ~ ")"));
     }
 
+    /**
+     * A backend's client put another model in the place of the one it was asked for. A change that is to last
+     * becomes the session's own model: its next turn would otherwise ask for the first again, and undo it. It
+     * stays until someone asks for another. Returns the change as the session's record is to show it, or
+     * undefined when the session was on that model already.
+     */
+    Json movedByClient(SessionId id, const ModelChange c)
+    {
+        static Json orNull(string v) => v.length ? Json(v) : Json(null);
+        auto change = Json.undefined;
+        db.tx({
+            const s = company.sessions.get(id);
+            const from = c.from.length ? c.from : s.model.get("");
+            if (!c.to.length || c.to == from || (c.lasts && c.to == s.model.get(""))) return;
+            const by = s.runtime.get("claude"), maker = agentBackend(by).maker;
+            string why;
+            switch (c.reason)
+            {
+            case "safeguards": why = maker ~ "'s safeguards flagged a request"; break;
+            case "credits": why = from ~ " needs usage credits"; break;
+            case "overload": why = from ~ " was overloaded"; break;
+            case "error": why = from ~ " was failing"; break;
+            case "not_found": why = from ~ " is not available"; break;
+            case "no_access": why = "the account may not use " ~ from; break;
+            default: why = maker ~ " gave no reason";
+            }
+            const said = c.lasts ? "Moved from " ~ from ~ " to " ~ c.to ~ ": " ~ why ~ "."
+                : "This turn moved from " ~ from ~ " to " ~ c.to ~ ": " ~ why ~ ". The next one asks for " ~ from ~ " again.";
+            change = Json(["from": orNull(from), "to": Json(c.to), "by": Json(by), "reason": Json(c.reason), "text": Json(said), "detail": orNull(c.detail), "at": Json(now())]);
+            const who = company.org.staff(s.staff_id);
+            if (c.lasts)
+            {
+                auto state = switchState(s);
+                state["moved"] = change.clone;
+                state.remove("backend_default");
+                db.run("UPDATE sessions SET model=? WHERE id=?", c.to, id);
+                store(id, state);
+            }
+            company.events.emit(Emit(type: "session.model_moved", entity: company.refer(id), actor: who.id, notify: c.lasts ? company.org.managersOf(who).map!(m => m.id).array : null,
+                summary: "S-" ~ id.to!string ~ " (@" ~ who.handle ~ "): " ~ said));
+            change["type"] = MODEL_MOVED;
+            change["nid"] = orNull(s.sdk_session_id.get(""));
+            change["before"] = orNull(c.before);
+            change["session"] = "S-" ~ id.to!string;
+            change["lasts"] = c.lasts ? "session" : "turn";
+        });
+        return change;
+    }
+
     /// A move that could not be made is dropped, and whoever asked for it and the agent's managers are told; the session carries on as it was.
     void moveFailed(SessionId id, string why)
     {
@@ -506,6 +633,8 @@ final class Control
             const who = company.org.staff(s.staff_id), me = company.org.staff(by);
             company.events.emit(Emit(type: "session.switch_requested", entity: company.refer(s.id), actor: by, notify: managersBut(who, by),
                 summary: "@" ~ me.handle ~ " asked " ~ name ~ " (@" ~ who.handle ~ ") to switch to " ~ t.described));
+            // Moved by a person, one that a safety stop holds goes on there.
+            if (me.kind == StaffKind.human) letGoOn(s.id);
             const backend = agentBackend(to.provider);
             const context = !s.sdk_session_id.isNull && keepsNative(s, to) ? "It resumes the same " ~ backend.label ~ " session with its conversation context."
                 : backend.historyInPrompt ? "Earlier history is carried into the first prompt. Older exchanges may need to be read from the record."
@@ -688,6 +817,72 @@ unittest
     assert(session().model.get == "claude-sonnet-5-5" && session().account_id.get == company.accounts.get("spare").id && session().effort.get == "low"
         && session().sdk_session_id.get == "native-1" && !company.control.moveWaits(session()));
     assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='session.switched'")["n"] == 1 && company.records.lines(id.value)[$ - 1].src == "harness");
+    // A client that moves a session by itself: the session stays there, and says so until another model is asked for.
+    import headcount.company.sessions : modelMove;
+
+    const flagged = ModelChange("claude-sonnet-5-5", "claude-opus-4-8", "safeguards", "Flagged.", true);
+    auto change = company.control.movedByClient(id, flagged);
+    assert(change["text"] == "Moved from claude-sonnet-5-5 to claude-opus-4-8: Anthropic's safeguards flagged a request." && change["lasts"] == "session" && change["nid"] == "native-1");
+    const move = modelMove(session()).get;
+    assert(session().model.get == "claude-opus-4-8" && move.from == "claude-sonnet-5-5" && move.by == "claude" && move.reason == "safeguards" && move.detail.get == "Flagged." && move.session == name);
+    assert(company.control.movedByClient(id, flagged).type == Json.Type.undefined && company.db.get("SELECT COUNT(*) n FROM events WHERE type='session.model_moved'")["n"] == 1);
+    assert(company.sessions.view(session()).model_moved.get == move && company.presence.of(company.org.staff(ada)).model_moved.get == move);
+    // One for the turn alone is told, and leaves the session's model and what is said of it.
+    change = company.control.movedByClient(id, ModelChange("claude-opus-4-8", "claude-sonnet-5-5", "overload"));
+    assert(change["lasts"] == "turn" && change["text"] == "This turn moved from claude-opus-4-8 to claude-sonnet-5-5: claude-opus-4-8 was overloaded. The next one asks for claude-opus-4-8 again.");
+    assert(session().model.get == "claude-opus-4-8" && modelMove(session()).get == move);
+    // Another account on the same model leaves it; asking for a model ends it, unless that is withdrawn.
+    company.control.requestSwitch(manu, "ada", S.init, S("main"));
+    assert(modelMove(session()).get == move);
+    company.control.applyPending(id, "C:/home");
+    assert(session().account_id.get == company.accounts.get("main").id && modelMove(session()).get == move);
+    company.control.requestSwitch(manu, "ada", S("claude-sonnet-5-5"), S("spare"));
+    assert(modelMove(session()).isNull);
+    company.control.cancelSwitch(manu, "ada");
+    assert(modelMove(session()).get == move);
+    company.control.requestSwitch(manu, "ada", S("claude-sonnet-5-5"), S("spare"));
+    company.control.applyPending(id, "C:/home");
+    assert(modelMove(session()).isNull && session().model.get == "claude-sonnet-5-5");
+
+    import std.algorithm : endsWith;
+    import headcount.company.presence : Doing;
+
+    // Stopped by the provider's safeguards: an agent may ask for another model, but only a person lets it go on.
+    company.db.run("UPDATE sessions SET status='idle', prompt='Waiting.' WHERE id=?", id);
+    const stop = SafetyStop("cyber", "Flagged.", "https://example.org/why", true);
+    company.control.stoppedByProvider(id, stop);
+    assert(providerStop(session()).get.provider == "Anthropic" && company.sessions.view(session()).provider_stop.get.link.get == "https://example.org/why");
+    const shown = company.presence.of(company.org.staff(ada));
+    assert(shown.state == Doing.flagged && shown.provider_stop.get.message == "Flagged.");
+    assert(collectExceptionMsg(company.control.carryOn(ada, id)) == "Only a person can let " ~ name ~ " go on.");
+    company.control.requestSwitch(ada, "ada", S("claude-opus-5-5"), S("main"));
+    assert(!providerStop(session()).isNull && session().status == SessionStatus.idle);
+    company.control.cancelSwitch(ada, "ada");
+    assert(company.control.carryOn(manu, id) == name ~ " goes on with its next turn.");
+    assert(providerStop(session()).isNull && session().status == SessionStatus.queued && session().prompt.get.startsWith("Anthropic's safeguards stopped your last turn.")
+        && session().prompt.get.endsWith("\n\nWaiting."));
+    assert(collectExceptionMsg(company.control.carryOn(manu, id)) == name ~ " is not stopped.");
+    // Another model chosen by a person lets it go on there.
+    company.control.stoppedByProvider(id, stop);
+    company.control.requestSwitch(manu, "ada", S("claude-opus-5-5"), S("main"));
+    assert(providerStop(session()).isNull && session().status == SessionStatus.queued && company.control.moveWaits(session()));
+    company.control.cancelSwitch(manu, "ada");
+    // One that failed on such a stop, as they once did, can go on too, unless its agent has a newer session.
+    company.db.run("UPDATE sessions SET status='failed', prompt='Waiting.', ended_at=?, home_removed_at=?, error='This content was flagged for possible cybersecurity risk.' WHERE id=?", now(), now(), id);
+    assert(company.presence.of(company.org.staff(ada)).state == Doing.flagged && providerStop(session()).get.kind == "other");
+    // Not once its agent has had another session since, however that ended.
+    foreach (ended; ["done", "failed"])
+    {
+        const since = company.db.insert("INSERT INTO sessions (staff_id,status,created_at,updated_at) VALUES (?,?,?,?)", ada, ended, now(), now());
+        assert(collectExceptionMsg(company.control.carryOn(manu, id)) == "@ada has gone on in S-" ~ since.to!string ~ " since.");
+        company.db.run("DELETE FROM sessions WHERE id=?", since);
+    }
+    company.control.carryOn(manu, id, S("claude-opus-5-5"), S("main"));
+    assert(switchState(session())["pending"]["model"] == "claude-opus-5-5");
+    company.control.cancelSwitch(manu, "ada");
+    assert(session().status == SessionStatus.queued && session().ended_at.isNull && session().error.isNull && session().prompt.get.canFind("home folder was removed") && session().prompt.get.endsWith("Waiting."));
+    company.db.run("UPDATE sessions SET prompt=NULL WHERE id=?", id);
+
     // One that cannot be made is dropped, and the session carries on as it was.
     company.control.requestSwitch(manu, "ada", S("claude-opus-5-5"), S("main"));
     company.control.moveFailed(id, "No.");

@@ -14,6 +14,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json;
 
+import headcount.agent.sandbox : Sight;
 import headcount.agent.session : Totals, TurnCache, TurnSpend;
 
 /// What a backend is given to run one turn.
@@ -41,6 +42,7 @@ struct TurnSpec
      */
     string[] history;
     string forks; /// a session of the client's own to copy and carry on in, for one taken in from outside; without it, or when that fails, `history` is given
+    Sight sight; /// what its processes may see of this machine, where the host confines them
     string[] tools; /// the names of the tools the session's tool server serves it, for a client that asks leave for each call
 }
 
@@ -83,6 +85,44 @@ struct Unanswered
     long[] chats; /// the chats it came from
 }
 
+/// A change of model that a backend's client made by itself: it asked for one model and was answered by another.
+struct ModelChange
+{
+    string from; /// the model it was to use, if the client said
+    string to;
+    string reason; /// "safeguards", "credits", "overload", "error", "not_found", "no_access" or "other"
+    string detail; /// the client's own words, if it gave any
+    bool lasts; /// the client meant it for the rest of the session; otherwise it asks for the first again next turn
+    string before; /// the entry of the client's transcript it stands before, by its id on the client's stream (`AgentBackend.streamId`), or the turn's own id when nothing came after it
+}
+
+/// A turn that the safeguards of the model's provider stopped, with no other model to take it over.
+struct SafetyStop
+{
+    string kind; /// what they took it for, such as "cyber" or "bio"; "other" when the provider did not say
+    string message; /// the provider's words
+    string link; /// where it says more; empty for none
+    bool tried; /// the client has tried it again itself, so that another try would only repeat it
+}
+
+/// Whether an error is a provider's safeguards speaking, for a client that says so in words alone.
+bool isSafetyStop(string error)
+{
+    import std.regex : ctRegex, matchFirst;
+
+    return !error.matchFirst(ctRegex!(`flagged for (possible|potential)|safeguards flagged|violates? our usage policy|access to this content for safety reasons`, "i")).empty;
+}
+
+/// The first address in a text; empty for none.
+string linkIn(string text)
+{
+    import std.regex : ctRegex, matchFirst;
+    import std.string : stripRight;
+
+    auto m = text.matchFirst(ctRegex!(r"https://[^\s<>()\[\]]+"));
+    return m.empty ? null : m.hit.stripRight(".,;:!?'\"");
+}
+
 /// How a turn went.
 struct TurnResult
 {
@@ -96,6 +136,7 @@ struct TurnResult
     TurnCache cache;
     Unanswered[] unanswered;
     long[] answeredChats; /// the chats of messages put into the turn that it did take
+    Nullable!SafetyStop stop; /// the provider's safeguards ended it
 }
 
 /**
@@ -136,6 +177,9 @@ interface TurnSink
     /// The account's usage has moved near or past a limit: a fresh reading is worth taking.
     void usageMoved();
 
+    /// The client has put another model in the place of the one the turn was started with.
+    void modelMoved(const ModelChange change);
+
     /**
      * The backend's client has taken a text in: the turn's prompt, for receipt 0, or the message that was put into
      * the turn with that receipt. `mark` is what the client knows the text by, where it gives it a name of its own.
@@ -156,6 +200,7 @@ interface LiveTurn
      * Put a message into the turn. `asPrompt` is how it reads as a prompt of its own, should the turn end
      * before taking it. False when the turn is already over. A message accepted is either taken by the
      * turn or handed back in its result. `receipt` is what the sink is told once the client has taken it in.
+     * An `urgent` one may cancel what the agent has under way; any other waits for it.
      */
     bool steer(string text, bool urgent, string asPrompt, long[] chats, long receipt);
 

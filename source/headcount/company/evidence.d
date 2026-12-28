@@ -7,7 +7,7 @@
 module headcount.company.evidence;
 
 import std.conv : to;
-import std.file : exists, getSize, isFile, mkdirRecurse, read, rename, rmdir, rmdirRecurse, write;
+import std.file : exists, isFile, mkdirRecurse, read, rename, rmdir, rmdirRecurse, write;
 import std.path : buildPath, dirSeparator;
 import std.typecons : Nullable;
 
@@ -78,11 +78,11 @@ Capped capped(const(ubyte)[] output)
 /// What is kept of an output in a file, however long the file: only its two ends are read.
 Capped cappedFile(string path)
 {
-    import std.stdio : File;
+    import headcount.beneath : openReal;
 
-    const size = getSize(path);
-    if (size <= LOG_CAP) return capped(cast(const(ubyte)[]) read(path));
-    auto file = File(path, "rb");
+    auto file = openReal(path);
+    const size = file.size;
+    if (size <= LOG_CAP) return capped(size ? file.rawRead(new ubyte[cast(size_t) size]) : null);
     auto head = file.rawRead(new ubyte[HALF]);
     file.seek(size - HALF);
     auto tail = file.rawRead(new ubyte[HALF]);

@@ -98,11 +98,11 @@ final class Accounts
 
     this(Company company)
     {
-        import std.process : environment;
+        import headcount.config : configured;
 
         this.company = company;
         db = company.db;
-        hostAccount = environment.get("HARNESS_ACCOUNT", "");
+        hostAccount = configured("HARNESS_ACCOUNT", "");
     }
 
     // ── lookup ──

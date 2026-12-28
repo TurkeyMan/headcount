@@ -21,10 +21,10 @@ final class Links
         db = company.db;
     }
 
-    /// The entity a written reference names: "T-12", "C-5", "V-3", "S-2", "kb:slug" or "P:slug". A ticket, conversation, article or project must exist.
+    /// The entity a written reference names: "T-12", "C-5", "V-3", "S-2", "kb:slug" or "P:slug". A ticket, conversation, article or project must exist. A post, "C-5:812", stands for its conversation.
     Ref resolve(string reference)
     {
-        auto m = reference.strip.matchFirst(ctRegex!(`^([TCVS])-?(\d+)$`, "i"));
+        auto m = reference.strip.replaceFirst(ctRegex!(`^(C-?\d+):\d+$`, "i"), "$1").matchFirst(ctRegex!(`^([TCVS])-?(\d+)$`, "i"));
         if (!m.empty)
         {
             const id = m[2].to!long;
@@ -109,6 +109,7 @@ final class Links
 
 unittest
 {
+    import std.algorithm : startsWith;
     import std.exception : collectExceptionMsg;
 
     import headcount.db : now;
@@ -123,11 +124,12 @@ unittest
     auto a = ArticleId(company.db.insert("INSERT INTO kb_articles (slug,title,body,created_by,updated_by,created_at,updated_at) VALUES ('how-to','How to','b',?,?,?,?)",
         me, me, now(), now()));
 
-    assert(company.links.resolve(" t-1 ") == company.refer(t) && company.links.resolve("C1") == company.refer(c));
+    assert(company.links.resolve(" t-1 ") == company.refer(t) && company.links.resolve("C1") == company.refer(c) && company.links.resolve("C-1:12") == company.refer(c));
     assert(company.links.resolve("V-9") == company.refer(VaultId(9)) && company.links.resolve("S-4") == company.refer(SessionId(4)));
     assert(company.links.resolve("KB:how-to") == company.refer(a));
     assert(company.links.resolve("P:server") == company.refer(p) && company.links.resolve("project:server") == company.refer(p));
     assert(collectExceptionMsg(company.links.resolve("T-99")) == "No such ticket: T-99");
+    assert(collectExceptionMsg(company.links.resolve("T-1:12")).startsWith("Bad reference"));
     assert(collectExceptionMsg(company.links.resolve("nope")) == `Bad reference "nope". Use T-12 (ticket), C-5 (conversation), kb:slug (article), P:slug (project), V-3 (vault).`);
 
     assert(company.links.label(company.refer(a)) == "kb:how-to" && company.links.label(company.refer(ArticleId(77))) == "kb:77");

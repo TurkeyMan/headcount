@@ -23,7 +23,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json, parseJsonString;
 
-import headcount.agent : Account, mergeWake, parseWake, QuotaHold, Totals, turnSpend, TurnSpend, WakeCause;
+import headcount.agent : Account, agentBackend, mergeWake, parseWake, QuotaHold, Totals, turnSpend, TurnSpend, WakeCause;
 import headcount.agent.selection : freshReading;
 import headcount.company : Company;
 import headcount.company.events : Emit;
@@ -193,6 +193,7 @@ final class Settle
         const state = switchState(row());
         const awaitingSeed = state["seed"].type != Json.Type.undefined && state["seed"].type != Json.Type.null_;
         if (!o.interrupted && !carried && o.error.length && awaitingSeed) carry(dispatch, true);
+        if (!o.stop.isNull && !o.interrupted && !carried && !resumable()) carry(dispatch, true);
         // A saved session does not prove that the model read its input.
         if (!carried && o.transient && o.error != ABORTED && !o.limited) carry(dispatch, false);
         const firstPromptState = claim.firstPromptState == 1 && !carried ? 2 : claim.firstPromptState;
@@ -206,7 +207,8 @@ final class Settle
         // The spend goes on the ledger whatever becomes of the session. A failure here is said and changes nothing else.
         try
         {
-            const current = row();
+            auto current = row();
+            if (o.model.length) current.model = o.model;
             auto mark = Totals.read(current.usage_mark.get(""));
             TurnSpend spent = o.totals.isNull ? o.spend : turnSpend(o.totals, mark, current.cost_usd);
             result.cost = spent.cost_usd.get(0);
@@ -275,6 +277,7 @@ final class Settle
             }
             else if (!carried && !stopped.promptReceived) company.events.receive(claim.notices, id, stopped.promptPlace);
             if (decision.prompt.length) db.run("UPDATE notices SET carried_session=? WHERE claimed_session=? AND received_at IS NULL", id, id);
+            if (decision.kind == Kind.stopped) company.control.stoppedByProvider(id, o.stop.get);
             db.run("UPDATE notices SET delivered_at=?, read_at=?, claimed_session=NULL WHERE claimed_session=?", stamp, stamp, id);
             // An agent in a standing role is never left without a session: what a failed one was holding goes to its successor.
             if (decision.kind == Kind.fail && decision.prompt.length && company.org.seatsOf(me.id).canFind!(p => p.kind == PositionKind.standing))
@@ -340,6 +343,23 @@ final class Settle
             case Kind.limited:
                 note(id, "HELD the account reached its usage limit: " ~ o.limit.reason);
                 log(tag ~ "held: account at its usage limit");
+                break;
+            case Kind.stopped:
+                const maker = agentBackend(s.runtime.get("claude")).maker, stop = o.stop.get;
+                auto told = company.org.managersOf(me).map!(m => m.id).array;
+                const person = company.org.nearestHuman(me);
+                if (!person.isNull && !told.canFind(person.get.id)) told ~= person.get.id;
+                company.events.emit(Emit(type: "session.stopped", entity: company.refer(id), actor: me.id, urgent: true, notify: told,
+                    summary: name ~ " (@" ~ me.handle ~ (s.ticket_id.isNull ? "" : ", T-" ~ s.ticket_id.get.to!string) ~ ") was stopped by " ~ maker
+                        ~ "'s safeguards, which can be a false alarm. It keeps its work and its messages, and waits for a person to let it try again, move it to another model or write to it. "
+                        ~ maker ~ " said: " ~ stop.message));
+                if (!s.ticket_id.isNull)
+                {
+                    const line = "Session " ~ name ~ " was stopped by " ~ maker ~ "'s safeguards and waits for a person: " ~ stop.message;
+                    company.tickets.note(s.ticket_id.get, me.id, line.jsLength > 240 ? line.jsSlice(240) : line);
+                }
+                note(id, "STOPPED by " ~ maker ~ "'s safeguards (" ~ stop.kind ~ "): " ~ stop.message);
+                log(tag ~ "stopped by " ~ maker ~ "'s safeguards; waits for a person: " ~ stop.message);
                 break;
             case Kind.fail:
                 const on = s.ticket_id.isNull ? "" : ", T-" ~ s.ticket_id.get.to!string;
@@ -462,6 +482,18 @@ unittest
     s = company.sessions.get(third);
     assert(s.status == SessionStatus.failed && !s.ended_at.isNull);
     assert(company.db.get("SELECT summary FROM events WHERE type='session.failed'")["summary"] == "S-" ~ third.to!string ~ " (@ada) failed: boom");
+
+    // The provider's safeguards stop it: it stays live and idle, says so, and the person it answers to is told.
+    import headcount.agent : SafetyStop;
+    import headcount.company.sessions : providerStop;
+
+    const flagged = running("n-3b", "Later.");
+    Outcome refused = {error: "Flagged.", stop: Nullable!SafetyStop(SafetyStop("cyber", "Flagged.", "https://example.org/why", true))};
+    assert(settle.settle(flagged, ada, claim, refused, Stopped.init, null).decision.kind == Kind.stopped);
+    s = company.sessions.get(flagged);
+    const why = providerStop(s).get;
+    assert(s.status == SessionStatus.idle && s.ended_at.isNull && s.prompt.get == "Later." && why.provider == "Anthropic" && why.kind == "cyber" && why.message == "Flagged." && why.link.get == "https://example.org/why");
+    assert(company.db.get("SELECT 1 FROM events e JOIN notices n ON n.event_id=e.id WHERE e.type='session.stopped' AND e.entity_id=? AND n.staff_id=?", flagged, manu).type != Json.Type.undefined);
 
     // A stop by the host before the backend had a session gives the prompt back, told why.
     const fourth = running(null);
