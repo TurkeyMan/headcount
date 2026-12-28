@@ -198,6 +198,7 @@ final class CodexTurn
     private bool replied;
     private string thread, turn, model, error;
     private bool aborted, stopped, completed, succeeded, gone, leftEarly, transient;
+    private ModelChange[] moves; // the client's changes of model that wait for what comes after them
     private bool unrecoverable; // trying the turn again would fail the same way
     private Nullable!TurnLimit limit;
     private MonoTime stopBy = MonoTime.max;
@@ -271,6 +272,7 @@ final class CodexTurn
     {
         import std.string : lastIndexOf;
 
+        moved(turn);
         TurnResult r;
         if (aborted)
         {
@@ -490,6 +492,13 @@ final class CodexTurn
         else if (method.length) notified(method, at(m, "params"));
     }
 
+    // A change of model is told once it is known what came after it: the client writes nothing of the change itself in its transcript.
+    private void moved(string before)
+    {
+        foreach (m; moves) sink.modelMoved(ModelChange(m.from, m.to, m.reason, m.detail, m.lasts, before));
+        moves = null;
+    }
+
     private void notified(string method, Json p)
     {
         import std.regex : ctRegex, matchFirst;
@@ -526,6 +535,9 @@ final class CodexTurn
             default:
             }
             break;
+        case "item/started":
+            if (moves.length && text(at(p, "threadId")) == thread) moved(text(at(at(p, "item"), "id")));
+            break;
         case "turn/started":
             if (text(at(p, "threadId")) == thread && !completed) turn = text(at(at(p, "turn"), "id"));
             break;
@@ -547,6 +559,11 @@ final class CodexTurn
             break;
         case "account/rateLimits/updated":
             sink.usageMoved();
+            break;
+        case "model/rerouted":
+            // Asked for the first model again, the provider would put the other in its place again.
+            if (text(at(p, "threadId")) == thread && text(at(p, "toModel")).length)
+                moves ~= ModelChange(text(at(p, "fromModel")), text(at(p, "toModel")), text(at(p, "reason")) == "highRiskCyberActivity" ? "safeguards" : "other", null, true);
             break;
         case "thread/tokenUsage/updated":
             auto usage = at(p, "tokenUsage");
@@ -750,6 +767,8 @@ unittest
         bool held() => hold;
         bool keepsBack() => false;
         void usageMoved() { moved = true; }
+        const(ModelChange)[] changes;
+        void modelMoved(const ModelChange change) { changes ~= change; }
         long[] receipts;
         string[] marks;
         void wrote(string session, const string[] entries, bool seeded) {}
@@ -789,6 +808,10 @@ unittest
         stage.say(Json(["id": Json(7), "method": Json("item/commandExecution/requestApproval"), "params": Json.emptyObject]));
         stage.say(Json(["id": Json(8), "method": Json("something/else"), "params": Json.emptyObject]));
         stage.note("account/rateLimits/updated", Json.emptyObject);
+        foreach (thread; ["T1", "T-of-another"])
+            stage.note("model/rerouted", Json(["threadId": Json(thread), "turnId": Json("U1"), "fromModel": Json("gpt-new"), "toModel": Json("gpt-old"), "reason": Json("highRiskCyberActivity")]));
+        foreach (thread; ["T-of-another", "T1"]) stage.note("item/started", Json(["threadId": Json(thread), "item": Json(["type": Json("reasoning"), "id": Json("rs-" ~ thread)])]));
+        stage.note("model/rerouted", Json(["threadId": Json("T1"), "turnId": Json("U1"), "fromModel": Json("gpt-old"), "toModel": Json("gpt-older")]));
         stage.note("thread/tokenUsage/updated", Json(["turnId": Json("U1"), "tokenUsage": Json(["total": tokens(1500, 600, 90), "last": tokens(400, 300, 30)])]));
         stage.note("item/completed", Json(["item": Json(["type": Json("agentMessage"), "text": Json(" Done. ")])]));
         stage.note("turn/completed", completion("completed"));
@@ -799,6 +822,8 @@ unittest
     assert(!r.error.length && r.completed && r.limit.isNull && !r.transient, r.error);
     assert(stage.methods == ["initialize", "initialized", "model/list", "thread/start", "turn/start"]);
     assert(stage.began == "T1 gpt-new /rollouts/T1.jsonl" && stage.moved);
+    // Each change stands before what came next, or at the end of the turn.
+    assert(stage.changes == [ModelChange("gpt-new", "gpt-old", "safeguards", null, true, "rs-T1"), ModelChange("gpt-old", "gpt-older", "other", null, true, "U1")]);
     auto opened = stage.sent("thread/start");
     assert(opened["model"] == "gpt-new" && opened["sandbox"] == "workspace-write" && opened["approvalPolicy"] == "never" && opened["developerInstructions"] == "Be brief." && opened["cwd"] == "/home/s");
     auto begun = stage.sent("turn/start");

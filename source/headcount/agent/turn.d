@@ -83,6 +83,17 @@ struct Unanswered
     long[] chats; /// the chats it came from
 }
 
+/// A change of model that a backend's client made by itself: it asked for one model and was answered by another.
+struct ModelChange
+{
+    string from; /// the model it was to use, if the client said
+    string to;
+    string reason; /// "safeguards", "credits", "overload", "error", "not_found", "no_access" or "other"
+    string detail; /// the client's own words, if it gave any
+    bool lasts; /// the client meant it for the rest of the session; otherwise it asks for the first again next turn
+    string before; /// the entry of the client's transcript it stands before, by its id on the client's stream (`AgentBackend.streamId`), or the turn's own id when nothing came after it
+}
+
 /// How a turn went.
 struct TurnResult
 {
@@ -135,6 +146,9 @@ interface TurnSink
 
     /// The account's usage has moved near or past a limit: a fresh reading is worth taking.
     void usageMoved();
+
+    /// The client has put another model in the place of the one the turn was started with.
+    void modelMoved(const ModelChange change);
 
     /**
      * The backend's client has taken a text in: the turn's prompt, for receipt 0, or the message that was put into

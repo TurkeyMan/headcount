@@ -24,6 +24,7 @@ import headcount.agent : Access, Account, agentBackend, backendOf, Turn, Warmth;
 import headcount.company : Company;
 import headcount.company.roles : accessOf;
 import headcount.company.runtimes : Effort, RuntimeExplanation;
+import headcount.company.sessions : ModelMove, modelMove;
 import headcount.company.types;
 import headcount.db : DB, found, parseTime, timestamp;
 
@@ -105,6 +106,7 @@ struct Person
     Nullable!string held_until, since, finished_at, session, ticket, ticket_label, ticket_title;
     string now;
     Nullable!ModelInUse model;
+    Nullable!ModelMove model_moved; /// its live session's client moved it to that model by itself
     Nullable!string account, effort, default_effort;
     Wait[] waiting;
     Nullable!Rest rest;
@@ -595,6 +597,7 @@ final class Presence
         Nullable!RuntimeExplanation preview;
         if (held is null) preview = company.runtimes.explain(Nullable!Staff(cast() p));
         row.model = !preview.isNull ? ModelInUse(preview.get.model, Nullable!string(preview.get.provider), "default") : ModelInUse(held.model, held.runtime, "session");
+        if (live !is null) row.model_moved = modelMove(*live);
         auto role = held !is null && !held.position_id.isNull ? Nullable!Position(s.positions[held.position_id.get])
             : seats.length ? Nullable!Position(s.positions[seats[0]]) : Nullable!Position.init;
         if (badge)

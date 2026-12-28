@@ -45,6 +45,28 @@ struct Switching
     Nullable!string from, to;
 }
 
+/// A model that a backend's client moved a session to by itself, for good.
+struct ModelMove
+{
+    string from, to;
+    string by; /// the backend
+    string reason; /// as `ModelChange` gives it
+    string text; /// the change and its reason in a sentence
+    Nullable!string detail; /// the client's own words
+    string at, session;
+}
+
+/// The move a session still stands by. None once another model was asked for.
+Nullable!ModelMove modelMove(const Session x)
+{
+    const state = switchState(x), move = state["moved"], pending = state["pending"];
+    if (move.type != Json.Type.object || (pending.type == Json.Type.object && pending["model"].type != Json.Type.undefined)) return Nullable!ModelMove.init;
+    string said(string key) => move[key].type == Json.Type.string ? move[key].get!string : null;
+    ModelMove m = {from: said("from"), to: said("to"), by: said("by"), reason: said("reason"), text: said("text"), at: said("at"), session: "S-" ~ x.id.to!string};
+    if (said("detail").length) m.detail = said("detail");
+    return m.to.length && m.to == x.model.get("") ? Nullable!ModelMove(m) : Nullable!ModelMove.init;
+}
+
 /// A session as lists and pages show it.
 struct SessionView
 {
@@ -62,6 +84,7 @@ struct SessionView
     Nullable!string summary, error;
     bool interrupting, imported;
     Switching switching;
+    Nullable!ModelMove model_moved;
     long record_bytes;
 }
 
@@ -410,6 +433,7 @@ final class Sessions
         }
         if (!x.account_id.isNull) v.account = company.accounts.get(x.account_id.get).name;
         const state = switchState(x);
+        v.model_moved = modelMove(x);
         v.switching = Switching(target(state["pending"]), target(state["handover"]), session(state["from_session"]), session(state["to_session"]));
         return v;
     }

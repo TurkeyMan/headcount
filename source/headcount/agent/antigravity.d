@@ -43,6 +43,11 @@ final class Antigravity : AgentBackend
         return "Gemini";
     }
 
+    override string maker() const
+    {
+        return "Google";
+    }
+
     override Warmth cacheWarmth(const Turn[] calls, AccountKind kind, SysTime now) const
     {
         return observed(calls, "Gemini (Antigravity): cache retention is unpublished; no warmth is estimated.");
