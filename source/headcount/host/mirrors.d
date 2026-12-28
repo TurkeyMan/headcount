@@ -9,8 +9,8 @@
  * A worktree shares its mirror's metadata, so a worker can write the mirror's config. A credential therefore
  * never goes near it. The host fetches from the forge into a staging repository of its own,
  * `<root>/.serve/<folder>.git`, which no worktree links to, and whose config it writes afresh just before
- * each such fetch. The mirror then fetches from staging with no credential, borrowing its objects, and must
- * end at the same base.
+ * each such fetch, and which nobody else may reach. The mirror then fetches from staging with no credential,
+ * borrowing its objects, and must end at the same base.
  *
  * One piece of work is done at a time, on a thread of its own. It reads and writes the company only through
  * the host's mailbox, and what was interrupted by a stop stays queued for the next start.
@@ -219,7 +219,7 @@ final class Mirrors
             foreach (pair; repositories)
             {
                 tidy(pair[0], () => checkMirror(pair[0], tidier));
-                tidy(pair[1], () => plainDirectory(pair[1]));
+                tidy(pair[1], () => secured(pair[1]));
             }
             mail.send({ tidying = false; });
         });
@@ -507,21 +507,67 @@ final class Mirrors
         return actual;
     }
 
+    // Staging as it is used: nobody else can reach it, and nothing in it points Git elsewhere.
+    private string secured(string staging)
+    {
+        synchronized (this)
+        {
+            isolate(buildPath(root, ".serve"));
+            return trustStaging(staging);
+        }
+    }
+
     /**
      * Keep the host's staging folder to the host's own account. On POSIX it is the host's with no access for
      * others; on Windows it carries one entry, for the host's account alone, with nothing inherited, which
      * also shuts out a worker run on a restricted token.
+     *
+     * At the first use after a start, and whenever it is found open, everything in it is looked at before it is
+     * shut. Where others could change something it is refused and left as it is, for shutting it would hide that.
      */
     private void isolate(string serve)
     {
-        const actual = plainDirectory(serve);
-        version (Windows) windowsAcl(actual);
-        else
-        {
-            import std.file : getAttributes, setAttributes;
+        import headcount.host.ownfolder : checkOwner, openToOthers, readByOthers;
 
-            if (getAttributes(actual) & 0x3f) setAttributes(actual, 448); // 0700
-            if (getAttributes(actual) & 0x3f) fail("Serve will not fetch with credentials: " ~ actual ~ " must be owned by Serve's user with mode 0700.");
+        const actual = plainDirectory(serve);
+        synchronized (this)
+        {
+            bool known;
+            try
+            {
+                checkOwner(actual);
+                known = isolated.canFind(actual) && !openToOthers(actual);
+                if (!known)
+                {
+                    isolated = null;
+                    readByOthers(actual);
+                }
+            }
+            catch (Exception e)
+                fail("Serve will not fetch with credentials: " ~ e.msg ~ ", so what is in " ~ actual ~ " may not be what Serve put there. Nothing was changed. A person looks at it, and moves it away or makes it Serve's own again.");
+            version (Windows) windowsAcl(actual);
+            else
+            {
+                import std.file : getAttributes, setAttributes;
+
+                if (getAttributes(actual) & 0x3f) setAttributes(actual, 448); // 0700
+                if (getAttributes(actual) & 0x3f) fail("Serve will not fetch with credentials: " ~ actual ~ " must be owned by Serve's user with mode 0700.");
+            }
+            if (known) return;
+            // Once more now that nobody else gets in. On Windows what others were let into directly is still open to them.
+            isolated = null;
+            try
+                foreach (path; readByOthers(actual))
+                {
+                    version (Windows)
+                    {
+                        import headcount.host.ownfolder : shutToOthers;
+
+                        shutToOthers(path);
+                    }
+                }
+            catch (Exception e) fail("Serve will not fetch with credentials: " ~ e.msg ~ ".");
+            isolated ~= actual;
         }
     }
 
@@ -639,16 +685,18 @@ final class Mirrors
     // Every remote branch is fetched into staging with the forge's credential, then into the mirror from staging.
     private Synced sync(long account, string id, Nullable!ProjectId project)
     {
+        import headcount.host.ownfolder : makeOwnFolder;
+
         const repo = repository(account, id, project);
         const serve = buildPath(root, ".serve");
-        mkdirRecurse(serve);
+        mkdirRecurse(root);
+        makeOwnFolder(serve);
         isolate(serve);
         mkdirRecurse(dirName(repo.staging));
         if (!repo.staging.exists) initBare(repo.staging, serve, (partial) {});
         const token = on(() => company.forgeAccounts.token(account, id));
         // After the wait for the credential, so that nothing written to staging meanwhile reaches the fetch. The source and what is fetched are spelled out.
-        isolate(serve);
-        const trusted = trustStaging(repo.staging);
+        const trusted = secured(repo.staging);
         git.must(["--git-dir=" ~ trusted, "fetch", "--quiet", "--prune", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--end-of-options",
             remoteUrl(repo.name), "+refs/heads/*:refs/remotes/origin/*"], GitCall(token: token, timeout: FETCH_TIMEOUT));
         auto branches = git.must(["--git-dir=" ~ trusted, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin/"]).split("\n").map!(l => l.strip).filter!(l => l.length > 0).array;
@@ -810,8 +858,7 @@ final class Mirrors
             company.forgeWrites.authorize(id);
             return company.forgeAccounts.token(row.account_id, row.repo_id, true);
         });
-        isolate(buildPath(root, ".serve"));
-        const trusted = trustStaging(synced.staging);
+        const trusted = secured(synced.staging);
         git.must(["--git-dir=" ~ trusted, "push", "--quiet", "--no-verify"] ~ (force ? ["--force-with-lease=refs/heads/" ~ branch ~ ":" ~ previous] : null)
             ~ ["--end-of-options", remoteUrl(synced.repo.name), head ~ ":refs/heads/" ~ branch], GitCall(token: token, push: true, timeout: FETCH_TIMEOUT));
         git.must(["--git-dir=" ~ trusted, "update-ref", "refs/remotes/origin/" ~ branch, head]);
@@ -1169,6 +1216,40 @@ unittest
         return parseJsonString(row["result"].get!string);
     }
 
+    // A staging folder that is there already, empty and open to others, is made anew. Something put into it just before that keeps it as
+    // it is: it is refused, now and later, before the credential is asked for or Git is given the forge's address.
+    {
+        import headcount.host.ownfolder : meanwhile;
+        import headcount.process : program_ = run;
+        import std.file : remove, rmdir;
+
+        const serve = buildPath(root, "mirrors", ".serve"), put = buildPath(serve, "put");
+        mkdirRecurse(serve);
+        version (Windows) assert(program_(["icacls", serve, "/grant", "*S-1-5-32-545:(OI)(CI)M"]).status == 0);
+        else
+        {
+            import std.file : setAttributes;
+
+            setAttributes(serve, 511); // 0777
+        }
+        auto address = mirrors.remoteUrl;
+        size_t used;
+        mirrors.remoteUrl = (string name) { ++used; return address(name); };
+        meanwhile = (step, path) { if (step == "replace" && path == serve) write(put, "x"); };
+        scope (exit) meanwhile = null;
+        foreach (_; 0 .. 2)
+        {
+            const op = company.worktrees.create(ada, session, WorktreeSource(), "adopted", "ada/adopted")["operation"].get!long;
+            while (company.db.get("SELECT 1 FROM managed_worktree_ops WHERE state='pending' AND id=?", op).found) work();
+            const error = company.db.get("SELECT error FROM managed_worktree_ops WHERE id=?", op)["error"].get!string;
+            assert(error.startsWith("Serve will not fetch with credentials: other accounts can change " ~ serve ~ ", "), error);
+            assert(!mirrors.isolated.length && !used && readText(put) == "x" && !buildPath(serve, "acme").exists);
+            meanwhile = null;
+        }
+        mirrors.remoteUrl = address;
+        remove(put);
+    }
+
     // Where the staging folder cannot be shut to others, nothing is put into it, and so no credential is asked for either.
     version (Windows)
     {
@@ -1324,6 +1405,130 @@ unittest
     }
 
     bool loose(string where, string id) => buildPath(where, "objects", id[0 .. 2], id[2 .. $]).exists;
+
+    // What was in the staging folder before is looked at before anything there is used: at the start of a fetch, and again once the
+    // credential has been read. Git is not given the forge's address then, nothing there is changed, and it is refused each time.
+    {
+        import headcount.process : program_ = run;
+
+        const serve = buildPath(root, "mirrors", ".serve"), inner = buildPath(staging, "refs");
+        const link = buildPath(serve, "acme", "elsewhere"), before = tool.must(["--git-dir=" ~ staging, "for-each-ref"]);
+        auto address = mirrors.remoteUrl;
+        scope (exit) mirrors.remoteUrl = address;
+        size_t used;
+        mirrors.remoteUrl = (string name) { ++used; return address(name); };
+        string refetch(scope void delegate() between = null)
+        {
+            const op = company.worktrees.fetch(ada, session, WorktreeSource(), "site")["operation"].get!long;
+            mirrors.isolated = null;
+            mirrors.pass();
+            while (mirrors.busy)
+            {
+                const waiting = mail.wait(5.seconds);
+                // The first look is done and the credential is what is being asked for.
+                if (waiting && between !is null && mirrors.isolated.length)
+                {
+                    between();
+                    between = null;
+                }
+                mail.drain();
+            }
+            assert(between is null);
+            auto row = company.db.get("SELECT state, error FROM managed_worktree_ops WHERE id=?", op);
+            return row["state"] == "ready" ? "" : row["error"].get!string;
+        }
+
+        // Others may change what is in there, or only read it.
+        void open(bool change)
+        {
+            version (Windows)
+            {
+                assert(program_(["icacls", inner, "/grant", "*S-1-5-32-545:(OI)(CI)" ~ (change ? "M" : "RX")]).status == 0);
+                assert(program_(["icacls", serve, "/grant", "*S-1-5-32-545:(OI)(CI)RX"]).status == 0);
+            }
+            else
+            {
+                import std.file : setAttributes;
+
+                setAttributes(serve, 493); // 0755
+                setAttributes(inner, change ? 511 : 493); // 0777
+            }
+        }
+
+        void restore()
+        {
+            version (Windows)
+            {
+                assert(program_(["icacls", inner, "/reset"]).status == 0);
+                assert(program_(["icacls", serve, "/remove", "*S-1-5-32-545"]).status == 0);
+            }
+            else
+            {
+                import std.file : setAttributes;
+
+                setAttributes(serve, 448);
+                setAttributes(inner, 493);
+            }
+        }
+
+        const refusal = "Serve will not fetch with credentials: other accounts can change " ~ inner ~ ", ";
+        open(true);
+        foreach (_; 0 .. 2)
+        {
+            const told = refetch();
+            assert(told.startsWith(refusal), told);
+        }
+        // Nor is it packed.
+        mirrors.tidied = null;
+        const limit = mirrors.looseLimit;
+        mirrors.looseLimit = 0;
+        piled(staging, "refused");
+        mirrors.isolated = null;
+        mirrors.tidyAt = MonoTime.init;
+        work();
+        assert(Mirrors.filesIn(buildPath(staging, "objects", "17"), "*") >= 2 && said.canFind!(l => l.canFind(refusal)), said.to!string);
+        mirrors.looseLimit = limit;
+        mirrors.tidied = null;
+        restore();
+        assert(refetch() == "" && used == 1);
+        const late = refetch({ open(true); });
+        assert(late.startsWith(refusal) && used == 1, late);
+        restore();
+
+        // A link is refused at either look too.
+        void lead()
+        {
+            version (Windows) assert(program_(["cmd", "/c", "mklink", "/J", link, seed]).status == 0);
+            else
+            {
+                import std.file : symlink;
+
+                symlink(seed, link);
+            }
+        }
+
+        lead();
+        const led = refetch();
+        assert(led.startsWith("Serve will not fetch with credentials: " ~ link ~ " is a link, ") && used == 1, led);
+        unlinkLinksWithin(serve);
+        assert(tool.must(["--git-dir=" ~ staging, "for-each-ref"]) == before);
+
+        // Where they could only read, it is shut to them, and used.
+        open(false);
+        assert(refetch() == "" && used == 2);
+        version (Windows)
+            foreach (path; [serve, inner])
+            {
+                const listed = program_(["icacls", path]).output;
+                assert(listed.split("\n").filter!(l => l.canFind(":(")).array.length == 1, listed);
+            }
+        else
+        {
+            import std.file : getAttributes;
+
+            assert((getAttributes(serve) & 0x1ff) == 448);
+        }
+    }
 
     auto unreached = piled(mirror, "a") ~ piled(staging, "b") ~ large(mirror, 1) ~ large(staging, 2);
     tool.must(["--git-dir=" ~ mirror, "config", "gc.auto", "1"]);
