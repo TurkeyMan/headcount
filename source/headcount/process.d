@@ -32,6 +32,7 @@ struct Start
     bool wholeEnv; /// `env` is its whole environment, not an addition to this process's
     string cwd;
     Console console;
+    bool leads; /// on POSIX, it leads a process group of its own, so that all it starts can be stopped with it
 }
 
 /// What a finished program left.
@@ -125,9 +126,17 @@ final class Proc
             // On POSIX the standard library closes every other descriptor in the child.
             auto config = with_.wholeEnv ? Config.newEnv : Config.none;
             if (with_.console == Console.detached) config |= Config.detached;
+            if (with_.leads) config.preExecFunction = &lead;
             pid = spawnProcess(command, input, output, errors, with_.env, config, with_.cwd.length ? with_.cwd : null);
             id_ = pid.processID;
         }
+    }
+
+    version (Posix) private static bool lead() nothrow @nogc @trusted
+    {
+        import core.sys.posix.unistd : setpgid;
+
+        return setpgid(0, 0) == 0;
     }
 
     private static void shut(File*[] files) nothrow
