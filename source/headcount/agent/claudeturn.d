@@ -215,10 +215,7 @@ final class ClaudeTurn
             // An interrupt the client refused will not end the turn: stop waiting for it.
             if (stopping && m.at("response").at("request_id") == stopRequest && m.at("response").at("subtype") == "error") closed = true;
             return;
-        case "system":
-            if (m["subtype"] == "init" && m["session_id"].type == Json.Type.string)
-                sink.started(m["session_id"].get!string, m["model"].type == Json.Type.string ? m["model"].get!string : null, null);
-            return;
+        case "system": return told(m);
         case "user":
             // The echo of a message says the client has taken it in. It keeps the id it was given as the id of its own entry.
             if (m["isReplay"].type != Json.Type.bool_ || !m["isReplay"].get!bool || m["uuid"].type != Json.Type.string) return;
@@ -243,6 +240,40 @@ final class ClaudeTurn
             return;
         case "assistant": return said(m);
         case "result": return result(m);
+        default: return;
+        }
+    }
+
+    // What the client says of itself: that it has begun, or that it was refused a model and uses another.
+    private void told(Json m)
+    {
+        static string str(Json v) => v.type == Json.Type.string ? v.get!string : null;
+        void changed(string reason, bool lasts)
+        {
+            // A change for a subagent or a side question alone is its own. The client says nothing of the first here, and marks the second.
+            if (m["scope"] == "local" || str(m["parent_tool_use_id"]).length) return;
+            const to = str(m["fallback_model"]);
+            if (to.length) sink.modelMoved(ModelChange(str(m["original_model"]), to, reason, str(m["content"]).strip, lasts, str(m["uuid"])));
+        }
+
+        switch (str(m["subtype"]))
+        {
+        case "init":
+            if (m["session_id"].type == Json.Type.string) sink.started(m["session_id"].get!string, str(m["model"]), null);
+            return;
+        // The client goes on with the other model, but only until it is started with the first one again.
+        case "model_refusal_fallback": return changed("safeguards", true);
+        case "model_consent_fallback": return changed("credits", true);
+        // For this turn: it asks for the first model again in the next.
+        case "model_fallback":
+            switch (str(m["trigger"]))
+            {
+            case "overloaded": return changed("overload", false);
+            case "server_error", "last_resort": return changed("error", false);
+            case "model_not_found": return changed("not_found", false);
+            case "permission_denied", "model_blocked": return changed("no_access", false);
+            default: return changed("other", false);
+            }
         default: return;
         }
     }
@@ -509,6 +540,8 @@ unittest
         bool held() => paused;
         bool keepsBack() => false;
         void usageMoved() { moved = true; }
+        const(ModelChange)[] changes;
+        void modelMoved(const ModelChange change) { changes ~= change; }
         long[] receipts;
         string[] marks;
         void wrote(string session, const string[] entries, bool seeded) {}
@@ -632,6 +665,25 @@ unittest
     cut["terminal_reason"] = "aborted_streaming";
     say(t, cut);
     assert(!t.closed && host.notes[$ - 1] == "INTERRUPTED by an urgent message; the turn continues on it");
+
+    // Another model put in the place of the one asked for: for good after a refusal, for the turn after an outage. A side question's is not the session's.
+    t = turn();
+    Json fallback(string kind, string key, string value) => Json(["type": Json("system"), "subtype": Json(kind), key: Json(value),
+        "original_model": Json("claude-fable-5-2"), "fallback_model": Json("claude-opus-4-8"), "content": Json("Flagged. ")]);
+    say(t, fallback("model_refusal_fallback", "scope", "session"));
+    foreach (kind; ["model_refusal_fallback", "model_consent_fallback", "model_fallback"])
+    {
+        say(t, fallback(kind, "scope", "local"));
+        say(t, fallback(kind, "parent_tool_use_id", "toolu_1"));
+    }
+    say(t, fallback("model_refusal_fallback", "direction", "retry"));
+    say(t, fallback("model_consent_fallback", "uuid", "f-1"));
+    foreach (trigger; ["overloaded", "model_not_found", "server_error", "permission_denied", "new_one"]) say(t, fallback("model_fallback", "trigger", trigger));
+    say(t, Json(["type": Json("system"), "subtype": Json("model_fallback"), "trigger": Json("overloaded")]));
+    assert(host.changes[0] == ModelChange("claude-fable-5-2", "claude-opus-4-8", "safeguards", "Flagged.", true));
+    assert(host.changes[2].before == "f-1");
+    assert(host.changes.map!(c => c.reason).array == ["safeguards", "safeguards", "credits", "overload", "not_found", "error", "no_access", "other"]
+        && host.changes.map!(c => c.lasts).array == [true, true, true, false, false, false, false, false]);
 
     // A limit the client refused for is reported with its window and reset, and that the prompt never got through.
     t = turn();
@@ -783,6 +835,7 @@ unittest
         bool held() => false;
         bool keepsBack() => false;
         void usageMoved() {}
+        void modelMoved(const ModelChange change) {}
             void wrote(string session, const string[] entries, bool seeded) {}
 
             void received(long receipt, string mark) {}
@@ -844,6 +897,7 @@ unittest
             bool held() => false;
             bool keepsBack() => false;
             void usageMoved() {}
+            void modelMoved(const ModelChange change) {}
             void wrote(string session, const string[] entries, bool seeded) {}
 
             void received(long receipt, string mark) {}
