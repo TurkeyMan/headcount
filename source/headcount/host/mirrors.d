@@ -14,10 +14,13 @@
  *
  * One piece of work is done at a time, on a thread of its own. It reads and writes the company only through
  * the host's mailbox, and what was interrupted by a stop stays queued for the next start.
+ *
+ * What piles up in the repositories is packed beside that work and never holds it up. Nothing is dropped from them, however
+ * old: a worker's own Git can take up an object again at any moment, and the mirror borrows from staging.
  */
 module headcount.host.mirrors;
 
-import core.time : minutes, MonoTime;
+import core.time : days, minutes, MonoTime;
 import std.algorithm : canFind, endsWith, filter, map, startsWith;
 import std.array : array, split;
 import std.conv : to;
@@ -41,6 +44,10 @@ import headcount.host.mailbox : Mailbox;
 private enum STAGING_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n[gc]\n\tauto = 0\n";
 
 private enum PRUNE_EVERY = 1.minutes, CLONE_RETRY = 5.minutes;
+/// How often the repositories are looked at for what has piled up, and how long one that was packed is left alone.
+private enum TIDY_EVERY = 10.minutes, TIDY_AGAIN = 1.days, TIDY_TIMEOUT = 60.minutes;
+/// How many packs a repository may have. It is Git's own limit, and so is the one for loose objects.
+private enum PACKS = 50;
 
 private bool isRepositoryId(string s)
 {
@@ -63,7 +70,7 @@ private bool unsafeSetting(string key)
     import std.regex : ctRegex, matchFirst;
 
     return !key.toLower.matchFirst(ctRegex!(`^(?:url\.|https?\.|credential\.|include\.|includeif\.|protocol\.|filter\.|uploadpack\.|transfer\.|fetch\.|remote\.|alias\.|pager\.|`
-        ~ `core\.(?:sshcommand|askpass|gitproxy|hookspath|fsmonitor|alternaterefscommand|attributesfile|worktree|excludesfile|editor|pager)$|extensions\.|gpg\.|diff\.|merge\.)`)).empty;
+        ~ `core\.(?:sshcommand|askpass|gitproxy|hookspath|fsmonitor|alternaterefscommand|attributesfile|worktree|excludesfile|editor|pager)$|extensions\.|gpg\.|diff\.|merge\.|gc\.recentobjectshook$)`)).empty;
 }
 
 private bool deviceName(string part)
@@ -95,7 +102,10 @@ final class Mirrors
     private void delegate(string) log;
     private bool busy_;
     private bool[string] stale, pruneDue;
-    private MonoTime pruneAt;
+    private MonoTime pruneAt, tidyAt;
+    private bool tidying;
+    private MonoTime[string] tidied; // when each repository was last packed; used on the tidying thread alone
+    private size_t looseLimit = 6700;
     private string[] isolated;
 
     /// Where the mirrors are kept.
@@ -103,6 +113,7 @@ final class Mirrors
 
     /// Git, as it is run here.
     Git git;
+    private Git tidier; // its calls run beside those of the queue
 
     /// Where a repository is fetched from and pushed to, by its name. Tests put a local one here.
     string delegate(string name) remoteUrl;
@@ -116,16 +127,19 @@ final class Mirrors
         if (!isAbsolute(this.root)) throw new Exception("The mirror root must be an absolute directory");
         if (samePlace(company.context.homesDir, this.root) || insidePlace(company.context.homesDir, this.root)) throw new Exception("Mirrors must be outside worker homes");
         git = new Git;
+        tidier = new Git;
+        tidyAt = MonoTime.currTime + TIDY_EVERY;
         remoteUrl = (string name) => "https://github.com/" ~ name ~ ".git";
     }
 
     /// Whether a piece of work is in progress.
-    bool busy() const => busy_;
+    bool busy() const => busy_ || tidying;
 
     /// Stop the call in progress. What it was doing stays queued and is done after the next start.
     void stop()
     {
         git.stop();
+        tidier.stop();
     }
 
     // ── on the host's thread ──
@@ -167,7 +181,9 @@ final class Mirrors
     /// Start the next piece of work, if none is in progress. Called every pass of the host.
     void pass()
     {
-        if (busy_ || git.isStopped || !due()) return;
+        if (git.isStopped) return;
+        if (!tidying && MonoTime.currTime >= tidyAt) tidy();
+        if (busy_ || !due()) return;
         busy_ = true;
         background({
             try cycle();
@@ -186,6 +202,76 @@ final class Mirrors
         if (company.db.get("SELECT 1 FROM managed_worktree_ops WHERE state='pending' LIMIT 1").found) return true;
         if (company.db.get("SELECT 1 FROM forge_write_ops WHERE state='pending' AND op='push' LIMIT 1").found) return true;
         return cloneDue().found;
+    }
+
+    // ── beside the queue ──
+
+    // Look through the repositories and pack those where much has piled up.
+    private void tidy()
+    {
+        tidyAt = MonoTime.currTime + TIDY_EVERY;
+        string[2][] repositories;
+        foreach (row; company.db.all("SELECT DISTINCT repo_id FROM forge_project_repositories"))
+            repositories ~= [mirrorPath(row["repo_id"].get!string), stagingPath(row["repo_id"].get!string)];
+        if (!repositories.length) return;
+        tidying = true;
+        background({
+            foreach (pair; repositories)
+            {
+                tidy(pair[0], () => checkMirror(pair[0], tidier));
+                tidy(pair[1], () => plainDirectory(pair[1]));
+            }
+            mail.send({ tidying = false; });
+        });
+    }
+
+    // Pack one repository. What nothing reaches goes into a pack of its own, so that no pile of it is left to look at again.
+    // The old packs go once the new ones stand, so calls of the queue and of workers can run meanwhile, and a stop loses nothing.
+    private void tidy(string repository, scope string delegate() checked)
+    {
+        const last = tidied.get(repository, MonoTime.init);
+        if (tidier.isStopped || (last != MonoTime.init && MonoTime.currTime - last < TIDY_AGAIN)) return;
+        try
+        {
+            if (!repository.exists || !untidy(repository)) return;
+            const began = tidied[repository] = MonoTime.currTime;
+            const actual = checked();
+            discardUnfinished(buildPath(actual, "objects", "pack"));
+            tidier.must(["-c", "pack.threads=2", "--git-dir=" ~ actual, "repack", "-d", "-l", "--quiet", "--cruft"], GitCall(timeout: TIDY_TIMEOUT));
+            say("[worktrees] packed " ~ actual ~ " in " ~ (MonoTime.currTime - began).total!"seconds".to!string ~ " s");
+        }
+        catch (Exception e)
+        {
+            if (!tidier.isStopped) say("[worktrees] could not pack " ~ repository ~ ": " ~ short_(e.msg));
+        }
+    }
+
+    // Loose objects are spread evenly over 256 folders by their names, so one folder tells how many there are.
+    private bool untidy(string repository)
+    {
+        return filesIn(buildPath(repository, "objects", "17"), "*") * 256 > looseLimit || filesIn(buildPath(repository, "objects", "pack"), "*.pack") > PACKS;
+    }
+
+    private static size_t filesIn(string folder, string pattern)
+    {
+        import std.file : dirEntries, SpanMode;
+        import std.range : walkLength;
+
+        return folder.exists ? dirEntries(folder, pattern, SpanMode.shallow).walkLength : 0;
+    }
+
+    // A call that was stopped leaves the pack it was writing.
+    private static void discardUnfinished(string packs)
+    {
+        import std.datetime.systime : Clock;
+        import std.file : dirEntries, remove, SpanMode;
+
+        foreach (e; dirEntries(packs, SpanMode.shallow).array)
+            if ((e.name.baseName.startsWith("tmp_") || e.name.baseName.startsWith(".tmp-")) && Clock.currTime - e.timeLastModified > 1.days)
+            {
+                try remove(e.name);
+                catch (Exception) {}
+            }
     }
 
     // ── on the worker thread: the company is reached only through `on` ──
@@ -400,7 +486,7 @@ final class Mirrors
      */
     private string trustStaging(string staging)
     {
-        import std.file : isDir, remove, rename, rmdirRecurse, write;
+        import std.file : getSize, isDir, isFile, readText, remove, rename, rmdirRecurse, write;
         import std.process : thisProcessID;
 
         const actual = plainDirectory(staging);
@@ -412,8 +498,12 @@ final class Mirrors
             else remove(path);
         }
         const config = buildPath(actual, "config"), temporary = config ~ ".serve-" ~ thisProcessID.to!string;
-        write(temporary, STAGING_CONFIG);
-        rename(temporary, config);
+        // Left alone where it is right already: a call packing staging may be reading it.
+        if (!config.exists || !config.isFile || getSize(config) != STAGING_CONFIG.length || readText(config) != STAGING_CONFIG)
+        {
+            write(temporary, STAGING_CONFIG);
+            rename(temporary, config);
+        }
         return actual;
     }
 
@@ -509,7 +599,7 @@ final class Mirrors
     }
 
     // A mirror's config, which a worker can write, must not send the host's fetch from staging elsewhere or run a command in the host's calls.
-    private string checkMirror(string mirror)
+    private string checkMirror(string mirror, Git by = null)
     {
         import std.algorithm : sort, uniq;
         import std.array : join;
@@ -520,10 +610,14 @@ final class Mirrors
         if (!config.exists || !config.isFile || getSize(config) > 256 * 1024) fail("The repository mirror config is not a plain file.");
         foreach (extra; ["config.worktree", "commondir"])
             if (buildPath(actual, extra).exists) fail("The repository mirror has unexpected Git metadata: " ~ extra);
-        auto keys = git.must(["config", "--file", config, "--null", "--name-only", "--list"]).split("\0").filter!(k => k.length > 0).array;
-        auto unsafe = keys.filter!(k => unsafeSetting(k)).array;
+        // Each setting by its name, and after a line's end its value.
+        auto settings = (by is null ? git : by).must(["config", "--file", config, "--null", "--list"]).split("\0").filter!(s => s.length > 0).array;
+        auto unsafe = settings.map!(s => s.split("\n")[0]).filter!(k => unsafeSetting(k)).array;
         if (unsafe.length)
             fail("The repository mirror config has settings Serve will not fetch through: " ~ unsafe.sort.uniq.join(", ") ~ ". A manager removes them from " ~ config ~ ".");
+        // A worker's own commit does not stop to tidy it either.
+        if (by is null && settings.filter!(s => s.split("\n")[0] == "maintenance.auto").array != ["maintenance.auto\nfalse"])
+            git.must(["config", "--file", config, "--replace-all", "maintenance.auto", "false"]);
         return actual;
     }
 
@@ -910,6 +1004,80 @@ unittest
     const forced = result("forge_write_ops", forcing);
     assert(forced["forced"] == true && forced["previous"] == second && tool.must(["--git-dir=" ~ remote, "rev-parse", "refs/heads/ada/login"]).strip == amended);
 
+    // Much has piled up: a fetch does not stop to tidy, even where the mirror's own config asks for it.
+    const mirror = buildPath(root, "mirrors", "acme", "site.git"), staging = buildPath(root, "mirrors", ".serve", "acme", "site.git");
+    string[] piled(string where, string salt)
+    {
+        import std.digest : LetterCase, toHexString;
+        import std.digest.sha : sha1Of;
+
+        // Two objects nothing reaches, in the folder that is counted.
+        string[] ids;
+        for (long i; ids.length < 2; ++i)
+        {
+            const text = salt ~ i.to!string, id = sha1Of("blob " ~ text.length.to!string ~ "\0" ~ text).toHexString!(LetterCase.lower).idup;
+            if (!id.startsWith("17")) continue;
+            write(buildPath(root, "object"), text);
+            assert(tool.must(["--git-dir=" ~ where, "hash-object", "-w", "--no-filters", buildPath(root, "object")]).strip == id);
+            ids ~= id;
+        }
+        return ids;
+    }
+
+    // As if nobody had touched them for a year.
+    static void age(string objects)
+    {
+        import std.datetime.systime : Clock;
+        import std.file : dirEntries, getAttributes, setAttributes, setTimes, SpanMode;
+
+        const then = Clock.currTime - 365.days;
+        foreach (e; dirEntries(objects, SpanMode.depth).array)
+        {
+            if (!e.isFile) continue;
+            // Git's own files are read-only, and on Windows such a file's time cannot be set.
+            const was = getAttributes(e.name);
+            version (Windows) setAttributes(e.name, was & ~1);
+            setTimes(e.name, then, then);
+            version (Windows) setAttributes(e.name, was);
+        }
+    }
+
+    auto unreached = piled(mirror, "a") ~ piled(staging, "b");
+    tool.must(["--git-dir=" ~ mirror, "config", "gc.auto", "1"]);
+    foreach (_; 0 .. 2) tool.must(["--git-dir=" ~ mirror, "config", "--add", "maintenance.auto", "true"]);
+    const beside = company.worktrees.fetch(ada, session, WorktreeSource(), "site")["operation"].get!long;
+    work();
+    result("managed_worktree_ops", beside);
+    assert(Mirrors.filesIn(buildPath(mirror, "objects", "17"), "*") >= 2 && Mirrors.filesIn(buildPath(staging, "objects", "17"), "*") >= 2);
+    // Nor does a worker's own Git, whatever the mirror was set to before.
+    import headcount.process : execute = run;
+
+    assert(execute(["git", "-C", tree, "config", "--type=bool", "maintenance.auto"]).output == "false\n");
+    // It is packed on the side, while a fetch goes on. All that was there still is, however old, reached or not or only by
+    // the mirror's own branch, and the worktree is as it was.
+    tool.must(["--git-dir=" ~ mirror, "branch", "borrowing", third]);
+    tool.must(["--git-dir=" ~ staging, "update-ref", "-d", "refs/remotes/origin/master"]);
+    foreach (where; [mirror, staging]) age(buildPath(where, "objects"));
+    mirrors.looseLimit = 0;
+    mirrors.tidyAt = MonoTime.init;
+    const meanwhile = company.worktrees.fetch(ada, session, WorktreeSource(), "site")["operation"].get!long;
+    work();
+    result("managed_worktree_ops", meanwhile);
+    foreach (where; [mirror, staging])
+    {
+        assert(!Mirrors.filesIn(buildPath(where, "objects", "17"), "*") && Mirrors.filesIn(buildPath(where, "objects", "pack"), "*.pack"), said.to!string);
+        tool.must(["--git-dir=" ~ where, "fsck", "--connectivity-only"]);
+    }
+    assert(tool.must(["--git-dir=" ~ mirror, "ls-tree", "-r", "--name-only", "borrowing"]).canFind("a.txt"));
+    foreach (id; unreached ~ [second, amended, third]) tool.must(["--git-dir=" ~ mirror, "cat-file", "-e", id]);
+    assert(tool.must(["-C", tree, "status", "--porcelain"]) == "" && tool.must(["-C", tree, "rev-parse", "HEAD"]).strip == amended);
+    // One just packed is left alone for a while, whatever is in it.
+    piled(mirror, "c");
+    mirrors.tidyAt = MonoTime.init;
+    work();
+    assert(Mirrors.filesIn(buildPath(mirror, "objects", "17"), "*") == 2);
+    assert(unsafeSetting("gc.recentObjectsHook") && !unsafeSetting("gc.auto"));
+
     // A worktree with work not committed is kept unless forced; removed, its folder and its branch go.
     write(buildPath(tree, "d.txt"), "loose\n");
     const keeping = company.worktrees.remove(ada, session, "site")["operation"].get!long;
@@ -920,6 +1088,23 @@ unittest
     const removed = result("managed_worktree_ops", removing);
     assert(removed["removed"] == true && removed["branch_deleted"] == true && !tree.exists);
     assert(company.db.get("SELECT removed_at FROM managed_worktrees WHERE path=?", made["path"].get!string)["removed_at"].type == Json.Type.string);
+
+    // Stopped as it packs, it leaves repositories that the next start goes on with, and what it could not finish is done then.
+    mirrors.tidied = null;
+    piled(staging, "d");
+    mirrors.tidyAt = MonoTime.init;
+    mirrors.pass();
+    mirrors.stop();
+    work();
+    mirrors = new Mirrors(company, mail, (line) { said ~= line; }, buildPath(root, "mirrors"));
+    mirrors.remoteUrl = (string name) => buildPath(root, "forge", name ~ ".git");
+    mirrors.git.protocols = ["file"];
+    mirrors.looseLimit = 0;
+    mirrors.tidyAt = MonoTime.init;
+    const restarted = company.worktrees.create(ada, session, WorktreeSource(), "site3", "ada/after")["operation"].get!long;
+    work();
+    result("managed_worktree_ops", restarted);
+    assert(!Mirrors.filesIn(buildPath(mirror, "objects", "17"), "*") && !Mirrors.filesIn(buildPath(staging, "objects", "17"), "*"), said.to!string);
 
     // A setting in the mirror that could send the host's fetch elsewhere stops the fetch, and says which.
     tool.must(["--git-dir=" ~ buildPath(root, "mirrors", "acme", "site.git"), "config", "url.https://evil.test/.insteadOf", "https://github.com/"]);

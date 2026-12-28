@@ -11,7 +11,7 @@ module headcount.host.git;
 import core.atomic : atomicLoad, atomicStore;
 import core.thread : Thread;
 import core.time : Duration, minutes, MonoTime, msecs;
-import std.algorithm : canFind, filter, startsWith;
+import std.algorithm : canFind, endsWith, filter, startsWith;
 import std.array : array, join, replace;
 import std.path : absolutePath, buildNormalizedPath, buildPath, dirName;
 import std.string : strip;
@@ -173,17 +173,23 @@ final class Git
 
     bool isStopped() const => atomicLoad(stopped);
 
+    // A call and all it started, such as the program that writes a pack.
     private static void killTree(int pid) nothrow
     {
-        try
+        version (Windows)
         {
             import std.conv : to;
             import headcount.process : run;
 
-            version (Windows) run(["taskkill", "/pid", pid.to!string, "/t", "/f"]);
-            else run(["kill", "-9", pid.to!string]);
+            try run(["taskkill", "/pid", pid.to!string, "/t", "/f"]);
+            catch (Exception) {}
         }
-        catch (Exception) {}
+        else
+        {
+            import core.sys.posix.signal : kill, SIGKILL;
+
+            kill(-pid, SIGKILL);
+        }
     }
 
     /// The environment of a call: this process's, without what could steer Git, and with what keeps it from being steered.
@@ -244,8 +250,8 @@ final class Git
         if (isStopped) throw new Exception("stopped");
         const fixed = ["git", "-c", "core.hooksPath=" ~ NULL_DEVICE, "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", "-c", "credential.helper=",
             "-c", "http.followRedirects=false", "-c", "core.longpaths=true",
-            // Housekeeping stays in the foreground: a detached one outlives the call holding the files it writes to.
-            "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"];
+            // No call tidies the repository on the way. Git would do it again at every call where what has piled up is too new to remove.
+            "-c", "gc.auto=0", "-c", "maintenance.auto=false"];
         const allowed = call.protocols.length ? call.protocols : call.token.length ? protocols : null;
         // What it says goes to files of its own: nothing is left waiting on a pipe nobody reads.
         const stem = buildPath(tempDir, "headcount-git-" ~ randomUUID().toString);
@@ -254,13 +260,18 @@ final class Git
         {
             auto output = File(stem ~ ".out", "wb"), errors = File(stem ~ ".err", "wb");
             auto input = File(NULL_DEVICE, "rb");
-            auto pid = Proc.start(fixed ~ args, input, output, errors, Start(env: environment(allowed, call.token), wholeEnv: true, cwd: call.cwd));
+            auto pid = Proc.start(fixed ~ args, input, output, errors, Start(env: environment(allowed, call.token), wholeEnv: true, cwd: call.cwd, leads: true));
             atomicStore(running, pid.id);
             scope (exit) atomicStore(running, 0);
             const until = MonoTime.currTime + call.timeout;
             for (;;)
             {
-                if (pid.tryWait(status)) break;
+                if (pid.tryWait(status))
+                {
+                    // Ended by the stop itself, it did not fail.
+                    if (status != 0 && isStopped) throw new Exception("stopped");
+                    break;
+                }
                 if (isStopped || MonoTime.currTime > until)
                 {
                     killTree(pid.id);
@@ -338,6 +349,31 @@ unittest
     assert(!refused.canFind("ghp_secret") || refused.canFind("refs/heads/"), refused);
     // Over a protocol it is not allowed, nothing is fetched.
     assert(collectExceptionMsg(git.must(["--git-dir=" ~ bare, "fetch", "--quiet", seed, "master"])).startsWith("Git fetch "));
+    // Stopped in the middle of a call, all that the call had started ends with it.
+    version (Posix)
+    {
+        import core.sys.posix.signal : kill;
+        import std.conv : to;
+        import std.file : readText;
+
+        auto stopping = new Git;
+        const note = buildPath(root, "started");
+        string ended;
+        auto caller = new Thread({ ended = collectExceptionMsg(stopping.run(["-c", "alias.hang=!sleep 60 & echo $! > '" ~ note ~ "'; wait", "hang"])); });
+        caller.start();
+        while (caller.isRunning && !(note.exists && readText(note).endsWith("\n"))) Thread.sleep(5.msecs);
+        const started = readText(note).strip.to!int;
+        assert(kill(started, 0) == 0);
+        stopping.stop();
+        caller.join();
+        foreach (attempt; 0 .. 500)
+        {
+            if (kill(started, 0) != 0) break;
+            Thread.sleep(10.msecs);
+        }
+        assert(ended == "stopped", ended);
+        assert(kill(started, 0) != 0);
+    }
     // Once stopped it makes no more calls.
     git.stop();
     assert(collectExceptionMsg(git.run(["--version"])) == "stopped");
