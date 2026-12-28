@@ -35,12 +35,13 @@ struct Turnlet
         text,
         call,
         result,
+        marker, /// something the host did, shown where it happened; never part of what a model is given
     }
 
-    string role; /// "user" or "assistant" for text, "assistant" for a call, "tool" for a result
+    string role; /// "user" or "assistant" for text, "assistant" for a call, "tool" for a result, "host" for a marker
     Kind kind;
-    string id, name; /// of a call and its result
-    string content; /// the text said, the call's input, or the result's output
+    string id, name; /// of a call and its result; a marker's name is its type
+    string content; /// the text said, the call's input, the result's output, or the marker as its entry holds it
     /// Which entry of the record it was read from, where a text given to the backend can later be looked for; empty for the rest. Not part of what the step is.
     string origin;
 
@@ -53,6 +54,10 @@ struct Turnlet
     static Turnlet said(string role, string text) => Turnlet(role, Kind.text, null, null, text);
     static Turnlet call(string id, string name, string input) => Turnlet("assistant", Kind.call, id, name, input);
     static Turnlet result(string id, string name, string output) => Turnlet("tool", Kind.result, id, name, output);
+    static Turnlet marker(const Raw entry) => Turnlet("host", Kind.marker, null, entry["type"].str, entry.text);
+
+    /// What a reader is shown of the step.
+    string text() const => kind == Kind.marker ? Raw.parse(content)["text"].str : content;
 
     /// The step as a record line's entry holds it.
     string json() const
@@ -62,9 +67,16 @@ struct Turnlet
         case Kind.text: return `{"role":` ~ quoted(role) ~ `,"kind":"text","text":` ~ quoted(content) ~ "}";
         case Kind.call: return `{"role":"assistant","kind":"call","id":` ~ quoted(id) ~ `,"name":` ~ quoted(name) ~ `,"input":` ~ quoted(content) ~ "}";
         case Kind.result: return `{"role":"tool","kind":"result","id":` ~ quoted(id) ~ `,"name":` ~ quoted(name) ~ `,"output":` ~ quoted(content) ~ "}";
+        case Kind.marker: return content;
         }
     }
 }
+
+/// The marker that says a backend's client changed the model of a session by itself.
+enum MODEL_MOVED = "model_moved";
+
+/// The backend session among whose entries a marker of the host's own is shown; null for any other line.
+string shownIn(const RecordLine l) => l.src == "harness" && l.e["type"].str == MODEL_MOVED && l.e["nid"].str.length ? l.e["nid"].str : null;
 
 /**
  * What the host knew of a session's record when it sent its backend a text: the backend's own session, how many of
@@ -159,6 +171,7 @@ Spoken[] asDialogue(const Turnlet[] history)
         case Turnlet.Kind.text: say(t.role, t.content); break;
         case Turnlet.Kind.call: say("assistant", "[called " ~ t.name ~ " " ~ cappedInside(t.content, 4000) ~ "]"); break;
         case Turnlet.Kind.result: say("user", "[result of " ~ t.name ~ "]\n" ~ cappedInside(t.content)); break;
+        case Turnlet.Kind.marker: break;
         }
     if (said.length && said[0].role == "assistant") said = Spoken("user", "(Earlier history begins here.)") ~ said;
     return said;
@@ -259,6 +272,7 @@ Page page(const Turnlet[] history, long offset = -1, size_t limit = 40, string f
         case Turnlet.Kind.text: p.lines ~= number ~ t.role ~ ": " ~ capped(t.content, width); break;
         case Turnlet.Kind.call: p.lines ~= number ~ "call " ~ t.name ~ " " ~ capped(t.content, width); break;
         case Turnlet.Kind.result: p.lines ~= number ~ "result " ~ t.name ~ ": " ~ capped(t.content, width); break;
+        case Turnlet.Kind.marker: p.lines ~= number ~ "[Host] " ~ capped(t.text, width); break;
         }
     }
     return p;
@@ -283,6 +297,9 @@ unittest
     // Even one message longer than all there is room for is carried in part.
     cut = fitted([Spoken("user", "B"), Spoken("assistant", "abcdefghijklmnop")], 9);
     assert(cut == [Spoken("user", "B"), Spoken("assistant", "abcd\n[… 8 characters from here not carried over …]\nmnop")]);
+    // A marker is shown to a reader and is no part of the dialogue.
+    const moved = Turnlet.marker(Raw.parse(`{"type":"model_moved","nid":"n","text":"Moved."}`));
+    assert(moved.name == MODEL_MOVED && moved.text == "Moved." && !asDialogue([moved]).length && page([moved]).lines == ["#1 [Host] Moved."]);
     assert(Turnlet.call("t1", "Bash", `{"a":1}`).json == `{"role":"assistant","kind":"call","id":"t1","name":"Bash","input":"{\"a\":1}"}`);
     assert(asDialogue([Turnlet.said("assistant", "Hi"), Turnlet.call("1", "ls", "{}"), Turnlet.result("1", "ls", "a")])
         == [Spoken("user", "(Earlier history begins here.)"), Spoken("assistant", "Hi\n\n[called ls {}]"), Spoken("user", "[result of ls]\na")]);

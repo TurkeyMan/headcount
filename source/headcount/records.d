@@ -21,7 +21,7 @@ import std.conv : to;
 import std.file : append, exists, getSize, mkdirRecurse, read, readText, remove, rename, write;
 import std.path : buildPath;
 
-import headcount.agent : AgentBackend, agentBackend, agentBackends, RecordLine, Turnlet;
+import headcount.agent : AgentBackend, agentBackend, agentBackends, RecordLine, shownIn, Turnlet;
 import headcount.rawjson : quoted, Raw;
 import headcount.zstd : decompress, pack, unpackFile;
 import std.typecons : Nullable;
@@ -197,7 +197,7 @@ Segment[] segments(const RecordLine[] lines)
 /// What can be seen of one segment's lines: its backend reads them.
 Turnlet[] visible(const RecordLine[] segment, bool seeded = true, bool whole = false)
 {
-    auto own = segment.filter!(l => !l.sub.length && l.src != "harness").array;
+    auto own = segment.filter!(l => !l.sub.length && (l.src != "harness" || shownIn(l).length)).array;
     if (!own.length) return null;
     foreach (b; agentBackends)
         if (b.id == own[0].src) return b.visible(own, seeded, whole);
@@ -208,7 +208,14 @@ Turnlet[] visible(const RecordLine[] segment, bool seeded = true, bool whole = f
 Turnlet[] fullHistory(const RecordLine[] lines)
 {
     Turnlet[] all;
-    foreach (s; segments(lines)) all ~= visible(lines.filter!(l => l.nid == s.nid).array, false, true);
+    foreach (s; segments(lines))
+    {
+        // The session's own lines, and from its first one on what the host did in it.
+        const(RecordLine)[] own;
+        foreach (l; lines)
+            if (l.nid == s.nid ? !l.sub.length : own.length && shownIn(l) == s.nid) own ~= l;
+        all ~= visible(own, false, true);
+    }
     return all;
 }
 
@@ -250,6 +257,11 @@ private final class Digest
                 last = null;
                 at = null;
             }
+            show(seen);
+        }
+
+        void show(Turnlet[] seen)
+        {
             foreach (t; seen)
             {
                 ++total;
@@ -316,6 +328,10 @@ private final class Digest
 
     private void read(const RecordLine l)
     {
+        const place = shownIn(l);
+        if (place.length)
+            foreach (p; parts)
+                if (p.nid == place) return p.show([Turnlet.marker(l.e)]);
         if (!l.nid.length) return;
         auto backend = agentBackend(l.src);
         const key = backend is null ? null : backend.entryKey(l.e.text);
@@ -1215,6 +1231,17 @@ unittest
     records.addEntries(1, "claude", "c-2", [queued("q1", "sent-1", "prompt"), queued("q2", "sent-2", "task-notification"), said("assistant", "a3", "stopped")]);
     assert(records.history(1)[$ - 2] == Turnlet.said("user", "stop there") && records.history(1).length == 5 && records.history(1) == fullHistory(records.lines(1)));
     assert(records.landings(1, [Records.Delivery(1, `{"runtime":"claude","uuid":"sent-1"}`)])[1].entry == 4);
+
+    // A change of model stands where it was made, for readers only, and what comes after it is counted from there. It is no entry of the backend's.
+    const held = records.held(1, "c-2");
+    records.mark(1, `{"type":"model_moved","nid":"c-2","text":"Moved."}`);
+    records.mark(1, `{"type":"model_moved","nid":"c-9","text":"Moved in a session that wrote nothing."}`);
+    records.addEntries(1, "claude", "c-2", [said("user", "u4", "after")]);
+    const shown = records.history(1);
+    assert(shown.length == 7 && shown[5].kind == Turnlet.Kind.marker && shown[5].text == "Moved." && shown == fullHistory(records.lines(1)));
+    assert(records.recent(1, 2).entries == shown[$ - 2 .. $] && records.recent(1, 2).total == 7);
+    assert(records.landings(1, [Records.Delivery(1, `{"runtime":"claude","uuid":"u4"}`)])[1].entry == 7);
+    assert(records.history(1, "c-2").length == 4 && records.held(1, "c-2") == held);
 }
 
 // A long record is read once, and after that only what was added to it, whatever is asked of it.

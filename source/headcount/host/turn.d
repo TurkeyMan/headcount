@@ -64,6 +64,7 @@ struct Outcome
     Nullable!Totals totals; /// the backend's running totals, where it reports those
     TurnSpend spend; /// what this turn used, where the backend reports that
     TurnCache cache;
+    string model; /// the model that answered, where the backend's client put another in the place of the session's
     bool paused; /// the host stopped it for a pause
     bool restarting; /// the host stopped it to stop itself
     bool interrupted; /// someone asked for it to be stopped

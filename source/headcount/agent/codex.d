@@ -22,6 +22,11 @@ final class Codex : AgentBackend
         return "Codex";
     }
 
+    override string maker() const
+    {
+        return "OpenAI";
+    }
+
     override string defaultProfileDir() const
     {
         import std.path : buildPath;

@@ -555,6 +555,11 @@ final class CodexTurn
         case "account/rateLimits/updated":
             sink.usageMoved();
             break;
+        case "model/rerouted":
+            // Asked for the first model again, the provider would put the other in its place again.
+            if (text(at(p, "threadId")) == thread && text(at(p, "toModel")).length)
+                sink.modelMoved(ModelChange(text(at(p, "fromModel")), text(at(p, "toModel")), text(at(p, "reason")) == "highRiskCyberActivity" ? "safeguards" : "other", null, true));
+            break;
         case "thread/tokenUsage/updated":
             auto usage = at(p, "tokenUsage");
             if (at(usage, "total").type != Json.Type.object || !turn.length || text(at(p, "turnId")) != turn) return;
@@ -765,6 +770,8 @@ unittest
         bool held() => hold;
         bool keepsBack() => false;
         void usageMoved() { moved = true; }
+        const(ModelChange)[] changes;
+        void modelMoved(const ModelChange change) { changes ~= change; }
         long[] receipts;
         string[] marks;
         void wrote(string session, const string[] entries, bool seeded) {}
@@ -804,6 +811,8 @@ unittest
         stage.say(Json(["id": Json(7), "method": Json("item/commandExecution/requestApproval"), "params": Json.emptyObject]));
         stage.say(Json(["id": Json(8), "method": Json("something/else"), "params": Json.emptyObject]));
         stage.note("account/rateLimits/updated", Json.emptyObject);
+        foreach (thread; ["T1", "T-of-another"])
+            stage.note("model/rerouted", Json(["threadId": Json(thread), "turnId": Json("U1"), "fromModel": Json("gpt-new"), "toModel": Json("gpt-old"), "reason": Json("highRiskCyberActivity")]));
         stage.note("thread/tokenUsage/updated", Json(["turnId": Json("U1"), "tokenUsage": Json(["total": tokens(1500, 600, 90), "last": tokens(400, 300, 30)])]));
         stage.note("item/completed", Json(["item": Json(["type": Json("agentMessage"), "text": Json(" Done. ")])]));
         stage.note("turn/completed", completion("completed"));
@@ -814,6 +823,7 @@ unittest
     assert(!r.error.length && r.completed && r.limit.isNull && !r.transient, r.error);
     assert(stage.methods == ["initialize", "initialized", "model/list", "thread/start", "turn/start"]);
     assert(stage.began == "T1 gpt-new /rollouts/T1.jsonl" && stage.moved);
+    assert(stage.changes.length == 1 && stage.changes[0] == ModelChange("gpt-new", "gpt-old", "safeguards", null, true));
     auto opened = stage.sent("thread/start");
     assert(opened["model"] == "gpt-new" && opened["sandbox"] == "workspace-write" && opened["approvalPolicy"] == "never" && opened["developerInstructions"] == "Be brief." && opened["cwd"] == "/home/s");
     auto begun = stage.sent("turn/start");

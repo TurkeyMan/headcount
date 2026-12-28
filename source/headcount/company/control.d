@@ -8,7 +8,7 @@ import std.typecons : Nullable;
 
 import vibe.data.json : Json;
 
-import headcount.agent : Account, agentBackend, backendOf, noRuntimeReason, WakeCause;
+import headcount.agent : Account, agentBackend, backendOf, MODEL_MOVED, ModelChange, noRuntimeReason, WakeCause;
 import headcount.db : DB, now;
 import headcount.company : Company;
 import headcount.company.events : Emit;
@@ -375,6 +375,7 @@ final class Control
                 auto next = state.clone;
                 next.remove("pending");
                 next.remove("explicit");
+                if (named || to.model != s.model) next.remove("moved");
                 const ownDefault = named && p["model"].type == Json.Type.null_ ? Json(true) : !named && sameAccount ? state["backend_default"] : Json.undefined;
                 if (has(ownDefault)) next["backend_default"] = ownDefault;
                 else next.remove("backend_default");
@@ -457,6 +458,54 @@ final class Control
             summary: "S-" ~ id.to!string ~ " (@" ~ who.handle ~ ") moved from " ~ from ~ " to " ~ dest ~ (mode == "translated" ? " (history translated)" : "")
                 ~ (automatic ? " because " ~ p["auto"]["from"].get!string ~ " ran out" : "")));
         return Nullable!Moved(Moved(note, "SWITCHED " ~ from ~ " → " ~ dest ~ " (" ~ mode ~ ")"));
+    }
+
+    /**
+     * A backend's client put another model in the place of the one it was asked for. A change that is to last
+     * becomes the session's own model: its next turn would otherwise ask for the first again, and undo it. It
+     * stays until someone asks for another. Returns the change as the session's record is to show it, or
+     * undefined when the session was on that model already.
+     */
+    Json movedByClient(SessionId id, const ModelChange c)
+    {
+        static Json orNull(string v) => v.length ? Json(v) : Json(null);
+        auto change = Json.undefined;
+        db.tx({
+            const s = company.sessions.get(id);
+            const from = c.from.length ? c.from : s.model.get("");
+            if (!c.to.length || c.to == from || (c.lasts && c.to == s.model.get(""))) return;
+            const by = s.runtime.get("claude"), maker = agentBackend(by).maker;
+            string why;
+            switch (c.reason)
+            {
+            case "safeguards": why = maker ~ "'s safeguards flagged a request"; break;
+            case "credits": why = from ~ " needs usage credits"; break;
+            case "overload": why = from ~ " was overloaded"; break;
+            case "error": why = from ~ " was failing"; break;
+            case "not_found": why = from ~ " is not available"; break;
+            case "no_access": why = "the account may not use " ~ from; break;
+            default: why = maker ~ " gave no reason";
+            }
+            const said = c.lasts ? "Moved from " ~ from ~ " to " ~ c.to ~ ": " ~ why ~ "."
+                : "This turn moved from " ~ from ~ " to " ~ c.to ~ ": " ~ why ~ ". The next one asks for " ~ from ~ " again.";
+            change = Json(["from": orNull(from), "to": Json(c.to), "by": Json(by), "reason": Json(c.reason), "text": Json(said), "detail": orNull(c.detail), "at": Json(now())]);
+            const who = company.org.staff(s.staff_id);
+            if (c.lasts)
+            {
+                auto state = switchState(s);
+                state["moved"] = change.clone;
+                state.remove("backend_default");
+                db.run("UPDATE sessions SET model=? WHERE id=?", c.to, id);
+                store(id, state);
+            }
+            company.events.emit(Emit(type: "session.model_moved", entity: company.refer(id), actor: who.id, notify: c.lasts ? company.org.managersOf(who).map!(m => m.id).array : null,
+                summary: "S-" ~ id.to!string ~ " (@" ~ who.handle ~ "): " ~ said));
+            change["type"] = MODEL_MOVED;
+            change["nid"] = orNull(s.sdk_session_id.get(""));
+            change["session"] = "S-" ~ id.to!string;
+            change["lasts"] = c.lasts ? "session" : "turn";
+        });
+        return change;
     }
 
     /// A move that could not be made is dropped, and whoever asked for it and the agent's managers are told; the session carries on as it was.
@@ -688,6 +737,33 @@ unittest
     assert(session().model.get == "claude-sonnet-5-5" && session().account_id.get == company.accounts.get("spare").id && session().effort.get == "low"
         && session().sdk_session_id.get == "native-1" && !company.control.moveWaits(session()));
     assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='session.switched'")["n"] == 1 && company.records.lines(id.value)[$ - 1].src == "harness");
+    // A client that moves a session by itself: the session stays there, and says so until another model is asked for.
+    import headcount.company.sessions : modelMove;
+
+    const flagged = ModelChange("claude-sonnet-5-5", "claude-opus-4-8", "safeguards", "Flagged.", true);
+    auto change = company.control.movedByClient(id, flagged);
+    assert(change["text"] == "Moved from claude-sonnet-5-5 to claude-opus-4-8: Anthropic's safeguards flagged a request." && change["lasts"] == "session" && change["nid"] == "native-1");
+    const move = modelMove(session()).get;
+    assert(session().model.get == "claude-opus-4-8" && move.from == "claude-sonnet-5-5" && move.by == "claude" && move.reason == "safeguards" && move.detail.get == "Flagged." && move.session == name);
+    assert(company.control.movedByClient(id, flagged).type == Json.Type.undefined && company.db.get("SELECT COUNT(*) n FROM events WHERE type='session.model_moved'")["n"] == 1);
+    assert(company.sessions.view(session()).model_moved.get == move && company.presence.of(company.org.staff(ada)).model_moved.get == move);
+    // One for the turn alone is told, and leaves the session's model and what is said of it.
+    change = company.control.movedByClient(id, ModelChange("claude-opus-4-8", "claude-sonnet-5-5", "overload"));
+    assert(change["lasts"] == "turn" && change["text"] == "This turn moved from claude-opus-4-8 to claude-sonnet-5-5: claude-opus-4-8 was overloaded. The next one asks for claude-opus-4-8 again.");
+    assert(session().model.get == "claude-opus-4-8" && modelMove(session()).get == move);
+    // Another account on the same model leaves it; asking for a model ends it, unless that is withdrawn.
+    company.control.requestSwitch(manu, "ada", S.init, S("main"));
+    assert(modelMove(session()).get == move);
+    company.control.applyPending(id, "C:/home");
+    assert(session().account_id.get == company.accounts.get("main").id && modelMove(session()).get == move);
+    company.control.requestSwitch(manu, "ada", S("claude-sonnet-5-5"), S("spare"));
+    assert(modelMove(session()).isNull);
+    company.control.cancelSwitch(manu, "ada");
+    assert(modelMove(session()).get == move);
+    company.control.requestSwitch(manu, "ada", S("claude-sonnet-5-5"), S("spare"));
+    company.control.applyPending(id, "C:/home");
+    assert(modelMove(session()).isNull && session().model.get == "claude-sonnet-5-5");
+
     // One that cannot be made is dropped, and the session carries on as it was.
     company.control.requestSwitch(manu, "ada", S("claude-opus-5-5"), S("main"));
     company.control.moveFailed(id, "No.");

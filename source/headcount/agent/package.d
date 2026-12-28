@@ -12,7 +12,7 @@ public import headcount.agent.account;
 public import headcount.agent.externals : External;
 import headcount.agent.planuse : WeeklyRead;
 public import headcount.agent.profile : nativeProfile, profileDir;
-public import headcount.agent.record : RecordLine, Sending, Turnlet;
+public import headcount.agent.record : MODEL_MOVED, RecordLine, Sending, shownIn, Turnlet;
 public import headcount.agent.session;
 public import headcount.agent.turn;
 import headcount.db : DB;
@@ -25,6 +25,9 @@ abstract class AgentBackend
 
     /// The backend's name as shown to people.
     abstract string label() const;
+
+    /// Who runs its models, and so whose rules a request can fall foul of.
+    abstract string maker() const;
 
     // ── sign-ins ──
 
@@ -555,6 +558,11 @@ abstract class AgentBackend
         if (by !is null)
             foreach (l; lines)
             {
+                if (shownIn(l).length)
+                {
+                    all ~= Turnlet.marker(l.e);
+                    continue;
+                }
                 Turnlet[] seen;
                 if (by.read(l, seen)) all = seen;
                 else all ~= seen;

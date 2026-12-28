@@ -22,8 +22,8 @@ import vibe.data.json : Json, parseJsonString, serializeToJsonString;
 
 import headcount.agent.record : Turnlet;
 import headcount.background : background;
-import headcount.agent : Account, AccountKind, AgentBackend, agentBackend, LiveTurn, nativeProfile, NetworkAccess, Sending, WakeCause, profileDir, TurnResult, TurnSink, TurnSpec, Unanswered;
-import core.time : Duration, MonoTime, seconds;
+import headcount.agent : Account, AccountKind, AgentBackend, agentBackend, LiveTurn, ModelChange, nativeProfile, NetworkAccess, Sending, WakeCause, profileDir, TurnResult, TurnSink, TurnSpec, Unanswered;
+import core.time : Duration, MonoTime, msecs, seconds;
 import headcount.company : Company;
 import headcount.company.events : BROADCAST_TYPE, Emit, PendingNotice;
 import headcount.company.sessions : switchState;
@@ -133,6 +133,7 @@ final class Turns
         MonoTime followDue; // when its transcript is next looked at
         ulong followed; // the size the transcript had when it was last taken into the record
         bool following; // it is being taken now, on another thread
+        string movedTo; // the model its client put in the place of the one it was started with
         long cluster; // the turns whose use of a plan is measured together with its own; 0 for none
     }
 
@@ -667,6 +668,27 @@ final class Turns
         if (l !is null && l.seedKind.length) note(id, "SEEDED the new thread with " ~ l.seeded.to!string ~ " item(s) of history (" ~ l.seedKind ~ ")");
     }
 
+    // The backend's client put another model in the place of the one it was given. Returns the change as the record is to show it; null for none.
+    private string modelMoved(SessionId id, const ModelChange change)
+    {
+        auto l = id in live;
+        if (l is null) return null;
+        try
+        {
+            const moved = company.control.movedByClient(id, change);
+            if (moved.type != Json.Type.object) return null;
+            (*l).movedTo = change.to;
+            note(id, "MODEL " ~ moved["text"].get!string);
+            log("[S-" ~ id.to!string ~ "] " ~ moved["text"].get!string);
+            return moved.toString;
+        }
+        catch (Exception e)
+        {
+            log("[S-" ~ id.to!string ~ "] could not take up its change of model: " ~ e.msg);
+            return null;
+        }
+    }
+
     // What the record holds now, to say later where a text sent now stands in it. `fresh`: first take in what the client has written.
     private Sending sending(const Session s, string text, bool fresh = false)
     {
@@ -880,6 +902,7 @@ final class Turns
             o.totals = r.totals;
             o.spend = r.spend;
             o.cache = r.cache;
+            o.model = l.movedTo;
             Stopped stopped = {hostStopping: stopping, forPause: l.forPause, asked: l.asked, interruptedBy: l.interruptedBy, carried: l.carried, promptReceived: l.promptReceived};
             // A backend that cannot say when it took the prompt in has it once the turn ends without handing it back.
             if (auto prompt = 0L in l.awaited)
@@ -992,6 +1015,32 @@ final class Turns
         void usageMoved()
         {
             turns.mail.send({ if (turns.usageMoved !is null) turns.usageMoved(); });
+        }
+
+        void modelMoved(const ModelChange change)
+        {
+            string marker;
+            turns.mail.ask({ marker = turns.modelMoved(session, change); });
+            if (!marker.length) return;
+            // Clients write their transcripts in batches, less than a tenth of a second apart. What came before the change is let in first, to stand before it.
+            Thread.sleep(200.msecs);
+            try
+            {
+                Session s;
+                string file;
+                turns.mail.ask({
+                    s = turns.company.sessions.get(session);
+                    file = turns.transcriptOf(s);
+                });
+                if (file.length) turns.company.records.capture(session.value, agentBackend(s.runtime.get("claude")), s.sdk_session_id.get, file);
+            }
+            catch (Exception) {} // it is taken in later, and stands after the change
+            try turns.company.records.mark(session.value, marker);
+            catch (Exception e)
+            {
+                const why = e.msg;
+                turns.mail.send({ turns.log("[S-" ~ session.to!string ~ "] its change of model is missing from its record: " ~ why); });
+            }
         }
 
         void received(long receipt, string mark)
@@ -1230,6 +1279,33 @@ unittest
     assert(atomicLoad(last.aborted) && s.status == SessionStatus.queued && s.prompt.get.startsWith(PAUSE_RESUME));
     turns.pausePatience = 30.seconds;
     company.db.run("UPDATE sessions SET status='idle', prompt=NULL, prompt_convs='[]', prompt_wake='[]' WHERE id=?", first);
+
+    // Its client moves it to another model: the turn is charged to that one, the record says where it happened, and the next turn asks for it.
+    void carryOn()
+    {
+        company.db.run("UPDATE sessions SET prompt='Go on.', status='queued' WHERE id=?", first);
+        turns.launch(first);
+        serve();
+        s = row(first);
+    }
+
+    script = (Play p) {
+        p.sink.modelMoved(ModelChange("opus", "sonnet", "safeguards", null, true));
+        TurnResult r = {completed: true};
+        return r;
+    };
+    carryOn();
+    assert(last.spec.model == "opus" && s.model.get == "sonnet" && notes.canFind("MODEL Moved from opus to sonnet: Anthropic's safeguards flagged a request."));
+    auto chargedTo() => company.db.get("SELECT model FROM ledger WHERE session_id=? ORDER BY id DESC LIMIT 1", first)["model"].get!string;
+    assert(chargedTo() == "sonnet" && company.records.lines(first.value)[$ - 1].e["type"].str == "model_moved");
+    // One for a turn alone is charged to the model that answered, and the session keeps its own.
+    script = (Play p) {
+        p.sink.modelMoved(ModelChange("sonnet", "haiku", "overload"));
+        TurnResult r = {completed: true};
+        return r;
+    };
+    carryOn();
+    assert(last.spec.model == "sonnet" && s.model.get == "sonnet" && chargedTo() == "haiku");
 
     // A backend that cannot take the turn fails the session, which keeps what it was given.
     const second = queue("Do the other thing.");

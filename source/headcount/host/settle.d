@@ -206,7 +206,8 @@ final class Settle
         // The spend goes on the ledger whatever becomes of the session. A failure here is said and changes nothing else.
         try
         {
-            const current = row();
+            auto current = row();
+            if (o.model.length) current.model = o.model;
             auto mark = Totals.read(current.usage_mark.get(""));
             TurnSpend spent = o.totals.isNull ? o.spend : turnSpend(o.totals, mark, current.cost_usd);
             result.cost = spent.cost_usd.get(0);

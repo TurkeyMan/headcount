@@ -823,8 +823,16 @@ Route[] companyRoutes()
             const shown = call.company.records.recent(session.id.value, most);
             auto entries = Json.emptyArray;
             foreach (i, t; shown.entries)
-                entries ~= Json(["n": Json(shown.total - shown.entries.length + i + 1), "kind": Json(t.kind.to!string), "role": Json(t.role),
-                    "name": t.kind == Turnlet.Kind.text ? Json(null) : Json(t.name), "text": Json(t.content)]);
+            {
+                const marker = t.kind == Turnlet.Kind.marker;
+                auto entry = Json(["n": Json(shown.total - shown.entries.length + i + 1), "kind": Json(marker ? t.name : t.kind.to!string), "role": Json(t.role),
+                    "name": t.kind == Turnlet.Kind.text ? Json(null) : Json(t.name), "text": Json(t.text)]);
+                // What the host did is told in full, so that a page can word it its own way. One that knows no markers takes it for a tool's result, and needs its name.
+                if (marker)
+                    foreach (string key, value; parseJsonString(t.content))
+                        if (key != "type" && key != "nid") entry[key] = value;
+                entries ~= entry;
+            }
             return Json(["total": Json(shown.total), "version": Json(version_), "entries": entries, "live": Json(null)]);
         }),
         // A session's notices as the asker may see them: those waiting, and those its backend received, each placed in the record once it is there.
@@ -1403,6 +1411,11 @@ unittest
         assert(record["total"] == 3 && record["entries"].length == 2 && record["entries"][0]["n"] == 2 && record["entries"][0]["kind"] == "call" && record["entries"][0]["name"] == "read");
         assert(record["entries"][1]["text"] == "Done" && record["entries"][1]["name"].type == Json.Type.null_ && record["live"].type == Json.Type.null_);
         assert(ask("GET", "/api/session/" ~ run ~ "/record", manu, Json.undefined, ["since": record["version"].get!string])["unchanged"] == true);
+
+        company.records.mark(run.to!long, `{"type":"model_moved","nid":"g-1","from":"a","to":"b","text":"Moved."}`);
+        record = ask("GET", "/api/session/S-" ~ run ~ "/record", manu, Json.undefined, ["tail": "1"]);
+        assert(record["total"] == 4 && record["entries"][0] == Json(["n": Json(4), "kind": Json("model_moved"), "role": Json("host"), "name": Json("model_moved"), "text": Json("Moved."),
+            "from": Json("a"), "to": Json("b")]));
 
         // Its notices: one its backend received, placed at the entry that carried it, and one still waiting.
         import std.algorithm : all;

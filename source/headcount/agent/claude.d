@@ -21,6 +21,11 @@ final class Claude : AgentBackend
         return "Claude Code";
     }
 
+    override string maker() const
+    {
+        return "Anthropic";
+    }
+
     override string defaultProfileDir() const
     {
         import std.path : buildPath;
