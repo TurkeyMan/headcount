@@ -368,7 +368,7 @@ final class Workers
     }
 
     /// A session that a revival continues keeps its threads until the worker retires again.
-    private void keepThreads(SessionId session)
+    package void keepThreads(SessionId session)
     {
         db.run("UPDATE native_threads SET archive=NULL, generation=generation+1, next_at=NULL, error=NULL WHERE session_id=? AND archive='pending'", session);
     }

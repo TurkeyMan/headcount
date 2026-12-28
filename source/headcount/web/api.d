@@ -25,6 +25,7 @@ import headcount.company.presence : Person;
 import headcount.company.roles : accessOf, hostCodexSandbox, ModelChoices, RoleFolder, Roles;
 import headcount.company.workdirs : WorkdirList, WorkdirScope;
 import headcount.company.runtimes : RuntimeExplanation;
+import headcount.company.sessions : providerStop;
 import headcount.company.tickets : Blocker, TicketPage, TicketQuery;
 import headcount.company.types;
 import headcount.db : enumOf, isSafeInteger, now;
@@ -364,6 +365,21 @@ Json personPage(Company company, StaffId viewer, string handle)
     return page;
 }
 
+// The sessions that a provider's safety stop holds and whose agents answer to this person, directly or through others.
+private Json stopsFor(Company company, const Staff me)
+{
+    auto stops = Json.emptyArray;
+    foreach (s; company.db.list!Session(`SELECT * FROM sessions WHERE status IN ('idle','queued') AND switch_json LIKE '%"provider_stop"%' ORDER BY id`))
+    {
+        const stop = providerStop(s), who = company.org.staff(s.staff_id), person = company.org.nearestHuman(who);
+        if (stop.isNull || person.isNull || person.get.id != me.id) continue;
+        auto row = toWire(stop.get);
+        row["staff"] = who.handle;
+        stops ~= row;
+    }
+    return stops;
+}
+
 TicketSummary summaryOf(Company company, const Ticket t) => summariesOf(company, [t])[0];
 
 /// Summaries of many tickets. What they need from other tables is read once for all of them, not once each.
@@ -636,6 +652,7 @@ Route[] companyRoutes()
             state["server_admin"] = call.principal.is_server_admin;
             state["unread"] = company.events.inbox(call.staff).length;
             state["decisions"] = toWire(company.requests.list(RequestFilter(to: call.staff)));
+            state["provider_stops"] = stopsFor(company, me);
             state["accounts"] = Json(company.accounts.all.map!((a) {
                 const view = company.accounts.view(a);
                 const held = company.accounts.pause(a);
@@ -773,6 +790,12 @@ Route[] companyRoutes()
             {
             }
             return toWire(call.company.sessions.log(SessionId(call.captures[0].to!long), tail));
+        }),
+        // A person lets a session go on that a safety stop holds, or that failed: as it was, or on the model and account they name.
+        writing(ctRegex!`^/api/session/S?-?(\d+)/continue$`, (ref Call call) {
+            const sent = call.body;
+            Nullable!string named(string key) => sent.type == Json.Type.object && sent[key].type == Json.Type.string ? Nullable!string(sent[key].get!string) : Nullable!string.init;
+            return Json(["told": Json(call.company.control.carryOn(call.staff, SessionId(call.captures[0].to!long), named("model"), named("account"), named("effort")))]);
         }),
         // What a session's record shows, newest last. A turn in progress is in it: the host takes in what the turn writes as it goes.
         reading(ctRegex!`^/api/session/S?-?(\d+)/record$`, (ref Call call) {
@@ -1380,6 +1403,20 @@ unittest
         record = ask("GET", "/api/session/S-" ~ run ~ "/record", manu, Json.undefined, ["tail": "1"]);
         assert(record["total"] == 4 && record["entries"][0] == Json(["n": Json(4), "kind": Json("model_moved"), "role": Json("host"), "name": Json("model_moved"), "text": Json("Moved."),
             "from": Json("a"), "to": Json("b")]));
+
+        // Stopped by its provider's safeguards, it is among what waits for the person its agent answers to, until they let it go on.
+        {
+            import headcount.agent : SafetyStop;
+
+            const was = company.db.get("SELECT status, prompt, prompt_wake, switch_json FROM sessions WHERE id=?", run.to!long);
+            company.db.run("UPDATE sessions SET status='idle' WHERE id=?", run.to!long);
+            company.control.stoppedByProvider(SessionId(run.to!long), SafetyStop("cyber", "Flagged.", null, true));
+            auto waiting = ask("GET", "/api/state", manu)["provider_stops"];
+            assert(waiting.length == 1 && waiting[0]["session"] == "S-" ~ run && waiting[0]["staff"] == "ada" && waiting[0]["message"] == "Flagged." && waiting[0]["link"].type == Json.Type.null_);
+            assert(ask("GET", "/api/session/" ~ run, manu)["provider_stop"]["provider"] == "Anthropic");
+            assert(ask("POST", "/api/session/S-" ~ run ~ "/continue", manu)["told"] == "S-" ~ run ~ " goes on with its next turn." && !ask("GET", "/api/state", manu)["provider_stops"].length);
+            company.db.run("UPDATE sessions SET status=?, prompt=?, prompt_wake=?, switch_json=? WHERE id=?", was["status"], was["prompt"], was["prompt_wake"], was["switch_json"], run.to!long);
+        }
 
         // Its notices: one its backend received, placed at the entry that carried it, and one still waiting.
         import std.algorithm : all;
