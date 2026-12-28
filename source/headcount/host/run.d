@@ -912,6 +912,7 @@ final class Turns
             o.spend = r.spend;
             o.cache = r.cache;
             o.model = l.movedTo;
+            o.stop = r.stop;
             Stopped stopped = {hostStopping: stopping, forPause: l.forPause, asked: l.asked, interruptedBy: l.interruptedBy, carried: l.carried, promptReceived: l.promptReceived};
             // A backend that cannot say when it took the prompt in has it once the turn ends without handing it back.
             if (auto prompt = 0L in l.awaited)

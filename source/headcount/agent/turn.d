@@ -96,6 +96,33 @@ struct ModelChange
     string before; /// the entry of the client's transcript it stands before, by its id on the client's stream (`AgentBackend.streamId`), or the turn's own id when nothing came after it
 }
 
+/// A turn that the safeguards of the model's provider stopped, with no other model to take it over.
+struct SafetyStop
+{
+    string kind; /// what they took it for, such as "cyber" or "bio"; "other" when the provider did not say
+    string message; /// the provider's words
+    string link; /// where it says more; empty for none
+    bool tried; /// the client has tried it again itself, so that another try would only repeat it
+}
+
+/// Whether an error is a provider's safeguards speaking, for a client that says so in words alone.
+bool isSafetyStop(string error)
+{
+    import std.regex : ctRegex, matchFirst;
+
+    return !error.matchFirst(ctRegex!(`flagged for (possible|potential)|safeguards flagged|violates? our usage policy|access to this content for safety reasons`, "i")).empty;
+}
+
+/// The first address in a text; empty for none.
+string linkIn(string text)
+{
+    import std.regex : ctRegex, matchFirst;
+    import std.string : stripRight;
+
+    auto m = text.matchFirst(ctRegex!(r"https://[^\s<>()\[\]]+"));
+    return m.empty ? null : m.hit.stripRight(".,;:!?'\"");
+}
+
 /// How a turn went.
 struct TurnResult
 {
@@ -109,6 +136,7 @@ struct TurnResult
     TurnCache cache;
     Unanswered[] unanswered;
     long[] answeredChats; /// the chats of messages put into the turn that it did take
+    Nullable!SafetyStop stop; /// the provider's safeguards ended it
 }
 
 /**
