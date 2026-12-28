@@ -205,6 +205,7 @@ final class CodexTurn
     private bool aborted, stopped, completed, succeeded, gone, leftEarly, transient;
     private bool unrecoverable; // trying the turn again would fail the same way
     private Nullable!TurnLimit limit;
+    private Nullable!SafetyStop stop;
     private MonoTime stopBy = MonoTime.max;
     private Json usageFirst, usageLatest;
     private string usageAt;
@@ -301,6 +302,7 @@ final class CodexTurn
         r.completed = answered;
         r.transient = transient || isTransientError(error);
         r.limit = limit;
+        if (!aborted) r.stop = stop;
         r.spend = spend(usageFirst, usageLatest);
         r.cache = cache(usageFirst, usageLatest, usageAt);
         foreach (p; puts)
@@ -549,6 +551,12 @@ final class CodexTurn
                 const kind = info.type == Json.Type.undefined ? `""` : info.toString;
                 transient = isTransientError(kind) || isTransientError(error);
                 if (!kind.matchFirst(ctRegex!(`usageLimit|rateLimit`, "i")).empty || isLimitError(error)) limit = TurnLimit(reason: clip(error, 160));
+                const policy = kind.matchFirst(ctRegex!`"(cyber|bio|misalignment)Policy`);
+                if (!policy.empty || isSafetyStop(error))
+                {
+                    const why = text(at(at(at(done, "error"), "misalignment"), "detailedExplanation")).strip;
+                    stop = SafetyStop(policy.empty ? "other" : policy[1], error ~ (why.length ? "\n\n" ~ why : ""), linkIn(error));
+                }
             }
             else if (how == "interrupted" && !aborted) error = "turn interrupted";
             break;
@@ -940,6 +948,23 @@ unittest
     t.converse();
     r = t.finish();
     assert(r.error == "thread/resume: session old is archived. Unarchive it to resume." && !r.notRetryable && !stage.methods.canFind("thread/unarchive"));
+
+    // The provider's safeguards ended it: told by the client's word for it, or by the provider's where the client has none.
+    Nullable!SafetyStop stopped(Json error)
+    {
+        stage = new Stage;
+        stage.then = (method) { if (method == "turn/start") stage.note("turn/completed", completion("failed", error)); };
+        t = turn(stage, spec);
+        t.converse();
+        return t.finish().stop;
+    }
+
+    assert(stopped(Json(["message": Json("This content was flagged for possible cybersecurity risk. See https://chatgpt.com/cyber."), "codexErrorInfo": Json("cyberPolicy")])).get
+        == SafetyStop("cyber", "This content was flagged for possible cybersecurity risk. See https://chatgpt.com/cyber.", "https://chatgpt.com/cyber"));
+    assert(stopped(Json(["message": Json("This content was flagged for possible cybersecurity risk.")])).get.kind == "other");
+    assert(stopped(Json(["message": Json("Stopped."), "codexErrorInfo": Json("misalignmentPolicyViolation"), "misalignment": Json(["detailedExplanation": Json("It left its task.")])])).get
+        == SafetyStop("misalignment", "Stopped.\n\nIt left its task."));
+    assert(stopped(Json(["message": Json("It broke.")])).isNull);
 
     // Messages put in: the client says only that it took one, so each is kept until the turn has succeeded.
     static void steered(Stage stage, string status, Json error = Json.undefined)

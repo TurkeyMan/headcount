@@ -21,7 +21,7 @@ import headcount.agent : WakeCause;
 import headcount.company : Company;
 import headcount.company.events : BROADCAST_TYPE, PendingNotice;
 import headcount.company.runtimes : RoleAccountUnavailable;
-import headcount.company.sessions : Queue;
+import headcount.company.sessions : providerStop, Queue;
 import headcount.company.types;
 import headcount.db : DB, found, now, timestamp;
 import headcount.notices : awarenessNoticeSql, batchedNoticeSql, QUIET_TYPES;
@@ -162,6 +162,13 @@ final class Delivery
         return !text.matchFirst(regex("@" ~ company.org.staff(staff).handle ~ "(?![a-z0-9_-])")).empty;
     }
 
+    // Whether a person has written to this agent: that lets one go on that its provider's safeguards stopped. What agents send it waits.
+    private bool written(StaffId staff)
+    {
+        return company.events.peekNotices(staff).any!(n => !n.actor_id.isNull && company.org.staff(n.actor_id.get).kind == StaffKind.human
+            && (n.type == "session.input" || (["message.posted", "message.mentioned", "conversation.opened"].canFind(n.type) && addressed(staff, n))));
+    }
+
     /// A line naming the group chats with messages this person was not woken for. It rides on a wake that is happening anyway.
     string unreadLine(StaffId staff)
     {
@@ -210,6 +217,12 @@ final class Delivery
             const due = p["oldest_batch"].type == Json.Type.string && p["oldest_batch"].get!string <= batchCutoff;
             if (!urgent && !due && (p["newest"].type != Json.Type.string || p["newest"].get!string > cutoff)) continue;
             auto live = company.sessions.active(staff);
+            if (!live.isNull && !providerStop(live.get).isNull)
+            {
+                // Its notices join the turn when it is claimed.
+                if (written(staff)) company.control.letGoOn(live.get.id);
+                continue;
+            }
             // What may be batched or only informs joins a queued turn when it is claimed.
             if (!live.isNull && live.get.status == SessionStatus.queued) continue;
             if (!live.isNull && live.get.status == SessionStatus.running)
@@ -316,7 +329,7 @@ final class Delivery
                 const recipient = company.org.staff(staff);
                 Nullable!Session live;
                 if (recipient.kind == StaffKind.agent && recipient.status == StaffStatus.active) live = company.sessions.active(staff);
-                if (!live.isNull && live.get.status == SessionStatus.idle && !live.get.end_requested)
+                if (!live.isNull && live.get.status == SessionStatus.idle && !live.get.end_requested && providerStop(live.get).isNull)
                 {
                     auto notices = db.all(`SELECT n.id, n.body FROM notices n JOIN events e ON e.id=n.event_id
                         WHERE n.staff_id=? AND n.broadcast_pending=1 AND (json_extract(e.payload, '$.delivery')='wake_all_idle' OR ?=1 OR EXISTS (
@@ -401,6 +414,22 @@ unittest
     delivery.pass(later + 1.hours);
     auto started = company.sessions.active(bob).get;
     assert(started.prompt.get.canFind("[Harness notices: 2 new]") && started.prompt_wake == `["start","addressed","notice"]` && started.prompt_convs == "[9]");
+
+    // One that its provider's safeguards stopped is not woken by an agent's message; a person's lets it go on.
+    import headcount.agent : SafetyStop;
+
+    company.db.run("UPDATE sessions SET status='idle', prompt=NULL, prompt_wake='[]' WHERE staff_id=?", ada);
+    company.control.stoppedByProvider(woken.id, SafetyStop("cyber", "Flagged."));
+    Emit word = {type: "message.mentioned", entity: company.refer(Entity.conversation, 9), actor: bob, summary: "@bob mentioned you.", notify: [ada]};
+    company.events.emit(word);
+    delivery.pass(later + 1.hours);
+    assert(company.sessions.active(ada).get.status == SessionStatus.idle && company.db.get("SELECT 1 FROM notices WHERE staff_id=? AND delivered_at IS NULL", ada).found);
+    word.actor = manu;
+    company.events.emit(word);
+    delivery.pass(later + 1.hours);
+    woken = company.sessions.active(ada).get;
+    assert(woken.status == SessionStatus.queued && providerStop(woken).isNull && woken.prompt.get.canFind("Anthropic's safeguards"));
+    company.db.run("UPDATE notices SET delivered_at=created_at WHERE staff_id=?", ada);
 
     // Nothing is delivered while all agents are paused.
     company.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE staff_id=?", ada);
