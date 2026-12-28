@@ -81,6 +81,7 @@ private string searched(const Turnlet t)
     case Turnlet.Kind.text: return t.content;
     case Turnlet.Kind.call: return t.name ~ " " ~ t.content;
     case Turnlet.Kind.result: return t.name ~ ": " ~ t.content;
+    case Turnlet.Kind.marker: return t.text;
     }
 }
 

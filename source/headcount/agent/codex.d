@@ -22,6 +22,11 @@ final class Codex : AgentBackend
         return "Codex";
     }
 
+    override string maker() const
+    {
+        return "OpenAI";
+    }
+
     override string defaultProfileDir() const
     {
         import std.path : buildPath;
@@ -426,6 +431,14 @@ final class Codex : AgentBackend
             kept ~= i.text;
         }
         return kept;
+    }
+
+    /// A call is known by its own id and the rest of what the model gave by the item's, which its completion bears too, and may bear first.
+    override string streamId(const Raw entry) const
+    {
+        const p = entry["payload"];
+        if (entry["type"].str == "response_item") return p["call_id"].isString ? p["call_id"].str : p["id"].str;
+        return p["type"].str == "item_completed" ? p["item"]["id"].str : null;
     }
 
     override string[] retold(const Turnlet[] history) const

@@ -21,7 +21,7 @@ import std.conv : to;
 import std.file : append, exists, getSize, mkdirRecurse, read, readText, remove, rename, write;
 import std.path : buildPath;
 
-import headcount.agent : AgentBackend, agentBackend, agentBackends, RecordLine, Turnlet;
+import headcount.agent : AgentBackend, agentBackend, RecordLine, shownIn, TURN_ENDED, Turnlet;
 import headcount.rawjson : quoted, Raw;
 import headcount.zstd : decompress, pack, unpackFile;
 import std.typecons : Nullable;
@@ -174,41 +174,71 @@ unittest
     assert(provenance(null, null, null, Nullable!string.init) == Provenance.init);
 }
 
-/// The backend sessions a record ran as, in the order each first appears.
-Segment[] segments(const RecordLine[] lines)
-{
-    Segment[] found;
-    foreach (l; lines)
-    {
-        if (l.src == "harness" || !l.nid.length || l.sub.length) continue;
-        bool known;
-        foreach (ref s; found)
-            if (s.nid == l.nid)
-            {
-                s.lines++;
-                known = true;
-                break;
-            }
-        if (!known) found ~= Segment(l.src, l.nid, 1);
-    }
-    return found;
-}
-
 /// What can be seen of one segment's lines: its backend reads them.
 Turnlet[] visible(const RecordLine[] segment, bool seeded = true, bool whole = false)
 {
-    auto own = segment.filter!(l => !l.sub.length && l.src != "harness").array;
-    if (!own.length) return null;
-    foreach (b; agentBackends)
-        if (b.id == own[0].src) return b.visible(own, seeded, whole);
-    return null;
+    auto own = segment.filter!(l => !l.sub.length && (l.src != "harness" || shownIn(l).length)).array;
+    foreach (l; own)
+        if (l.src != "harness")
+        {
+            auto backend = agentBackend(l.src);
+            return backend is null ? null : backend.visible(own, seeded, whole);
+        }
+    return own.map!(l => Turnlet.marker(l.e)).array;
+}
+
+// One backend session's own lines and the host's markers shown among them, each marker before the entry it names. One
+// whose entry has not come stands last, and stays where its turn ended if it never does. `Digest` does the same as lines come.
+private const(RecordLine)[] placed(const RecordLine[] lines, string nid)
+{
+    import std.algorithm : countUntil;
+
+    static string idOf(const RecordLine l)
+    {
+        auto backend = agentBackend(l.src);
+        return backend is null ? null : backend.streamId(l.e);
+    }
+
+    const(RecordLine)[] own, waiting;
+    foreach (l; lines)
+    {
+        if (shownIn(l) == nid)
+        {
+            const before = l.e["before"].str;
+            const ptrdiff_t at = before.length ? own.countUntil!(x => idOf(x) == before) : cast(ptrdiff_t) own.length;
+            if (at < 0) waiting ~= l;
+            else own = own[0 .. at] ~ l ~ own[at .. $];
+        }
+        else if (l.src == "harness" && l.e["type"].str == TURN_ENDED && l.e["nid"].str == nid)
+        {
+            own ~= waiting;
+            waiting = null;
+        }
+        else if (l.nid == nid && !l.sub.length)
+        {
+            if (waiting.length)
+            {
+                const id = idOf(l);
+                own ~= waiting.filter!(w => w.e["before"].str == id).array;
+                waiting = waiting.filter!(w => w.e["before"].str != id).array;
+            }
+            own ~= l;
+        }
+    }
+    return own ~ waiting;
 }
 
 /// The whole visible history of a record, segment after segment. History seeded into a later segment appears once, where it ran.
 Turnlet[] fullHistory(const RecordLine[] lines)
 {
+    string[] nids;
+    foreach (l; lines)
+    {
+        const nid = l.src == "harness" ? shownIn(l) : l.sub.length ? null : l.nid;
+        if (nid.length && !nids.canFind(nid)) nids ~= nid;
+    }
     Turnlet[] all;
-    foreach (s; segments(lines)) all ~= visible(lines.filter!(l => l.nid == s.nid).array, false, true);
+    foreach (nid; nids) all ~= visible(placed(lines, nid), false, true);
     return all;
 }
 
@@ -239,17 +269,83 @@ private final class Digest
         Turnlet[] last; // the end of them
         size_t owned; // how many of those hold copies of their own
         size_t[string] at; // by origin, the first entry read from there, counted from 1
+        // A marker of the host's own whose entry has not come. It is shown last until then.
+        static struct Waiting
+        {
+            string before;
+            Turnlet marker;
+        }
 
-        void read(const RecordLine line)
+        Waiting[] waiting;
+        // Every line its client gives an id on its stream, and how many entries were shown before it: a marker can come long
+        // after its entry. A record has many of them, so of the id only a hash is kept.
+        static struct Place
+        {
+            ulong id;
+            size_t shown;
+        }
+
+        Place[] places;
+        size_t gone; // how many of those are of lines before the history began anew, where nothing is shown any more
+
+        static ulong hashed(string id) => (cast(ulong) cast(uint) hashOf(id) << 32) | cast(uint) hashOf(id, 1);
+
+        void read(const RecordLine line, string id)
         {
             if (reader is null) return;
+            if (id.length && waiting.length)
+            {
+                show(waiting.filter!(w => w.before == id).map!(w => w.marker).array);
+                waiting = waiting.filter!(w => w.before != id).array;
+            }
+            if (id.length) places ~= Place(hashed(id), total);
             Turnlet[] seen;
             if (reader.read(line, seen))
             {
                 total = owned = 0;
                 last = null;
                 at = null;
+                gone = places.length;
             }
+            show(seen);
+        }
+
+        // Show a marker before the entry it names.
+        void mark(string before, Turnlet marker)
+        {
+            import std.array : insertInPlace;
+
+            if (!before.length) return show([marker]);
+            const id = hashed(before);
+            foreach (i, p; places)
+            {
+                if (p.id != id) continue;
+                if (i < gone) return;
+                const behind = total - p.shown;
+                ++total;
+                foreach (ref n; at)
+                    if (n > p.shown) ++n;
+                foreach (ref later; places[i .. $]) ++later.shown;
+                if (behind > last.length) return;
+                const here = last.length - behind;
+                last.insertInPlace(here, marker);
+                owned = min(owned, here);
+                return;
+            }
+            waiting ~= Waiting(before.idup, copied(marker));
+        }
+
+        // The turn is over, and all its client wrote was read: what waits for an entry that never came stays here.
+        void turnEnded()
+        {
+            show(waiting.map!(w => w.marker).array);
+            waiting = null;
+        }
+
+        static Turnlet copied(const Turnlet t) => Turnlet(t.role.idup, t.kind, t.id.idup, t.name.idup, t.content.idup, t.origin.idup);
+
+        void show(Turnlet[] seen)
+        {
             foreach (t; seen)
             {
                 ++total;
@@ -268,7 +364,7 @@ private final class Digest
         // Give the entries read last copies of their own, so that they do not keep the text they were read from.
         void settle()
         {
-            foreach (ref t; last[owned .. $]) t = Turnlet(t.role.idup, t.kind, t.id.idup, t.name.idup, t.content.idup, t.origin.idup);
+            foreach (ref t; last[owned .. $]) t = copied(t);
             owned = last.length;
         }
     }
@@ -316,6 +412,9 @@ private final class Digest
 
     private void read(const RecordLine l)
     {
+        const place = shownIn(l);
+        if (place.length) return partOf(place).mark(l.e["before"].str, Turnlet.marker(l.e));
+        if (l.src == "harness" && l.e["type"].str == TURN_ENDED) return partOf(l.e["nid"].str).turnEnded();
         if (!l.nid.length) return;
         auto backend = agentBackend(l.src);
         const key = backend is null ? null : backend.entryKey(l.e.text);
@@ -331,14 +430,20 @@ private final class Digest
             if (backend.landable(l, landing[backend.id], one)) landable ~= AgentBackend.Landable(one.src.idup, one.origin.idup, one.nid.idup, one.sha.idup, one.at);
         }
         if (l.sub.length) return;
-        foreach (p; parts)
-            if (p.nid == l.nid) return p.read(l);
-        auto part = new Part;
-        part.nid = l.nid.idup;
+        auto part = partOf(l.nid);
         // History seeded into a later session appears once, where it ran.
-        if (backend !is null) part.reader = backend.reader(false, true);
+        if (part.reader is null && backend !is null) part.reader = backend.reader(false, true);
+        part.read(l, backend is null ? null : backend.streamId(l.e));
+    }
+
+    private Part partOf(string nid)
+    {
+        foreach (p; parts)
+            if (p.nid == nid) return p;
+        auto part = new Part;
+        part.nid = nid.idup;
         parts ~= part;
-        part.read(l);
+        return part;
     }
 
     // The last entries of the whole record: those of its last session, and before them those of the ones before.
@@ -347,7 +452,9 @@ private final class Digest
         Recent found;
         foreach_reverse (p; parts)
         {
-            found.total += p.total;
+            found.total += p.total + p.waiting.length;
+            foreach_reverse (w; p.waiting)
+                if (found.entries.length < most) found.entries = w.marker ~ found.entries;
             const room = most - found.entries.length;
             if (room) found.entries = p.last[$ - min(room, $) .. $] ~ found.entries;
         }
@@ -361,7 +468,7 @@ private final class Digest
         foreach (p; parts)
         {
             if (auto n = origin in p.at) return before + *n;
-            before += p.total;
+            before += p.total + p.waiting.length;
         }
         return 0;
     }
@@ -660,6 +767,15 @@ final class Records
     void mark(long session, string marker)
     {
         add(session, [Entry("harness", null, null, marker)]);
+    }
+
+    /// A turn of a backend session is over, and what its client wrote was taken in: a marker whose entry is not there stays where the record ends now.
+    void turnEnded(long session, string nid)
+    {
+        with_(session, (Digest d) {
+            if (d.parts.canFind!(p => p.nid == nid && p.waiting.length)) mark(session, `{"type":"` ~ TURN_ENDED ~ `","nid":` ~ quoted(nid) ~ "}");
+            return 0;
+        });
     }
 
     private static string entryKey(string src, string entry)
@@ -1083,7 +1199,6 @@ unittest
     const expected = Raw.parse(import("record.expected.json"));
     const lines = parseRecord(fixture);
     assert(lines.length == 35 && lines[0].src == "harness" && lines[1].nid == "c-1" && lines[10].sub == "subagents/a1");
-    assert(segments(lines) == [Segment("claude", "c-1", 11), Segment("codex", "x-1", 15), Segment("gemini", "g-1", 6)]);
     const full = fullHistory(lines);
     const wanted = expected["full"].array;
     assert(full.length == wanted.length);
@@ -1191,7 +1306,9 @@ unittest
 // A record read as it grows shows what reading it whole shows, across a compaction.
 unittest
 {
+    import std.array : replace;
     import std.file : mkdirRecurse, rmdirRecurse, tempDir;
+    import std.range : iota;
     import std.uuid : randomUUID;
 
     const dir = buildPath(tempDir, "headcount-records-grow-" ~ randomUUID().toString[0 .. 8]);
@@ -1215,6 +1332,69 @@ unittest
     records.addEntries(1, "claude", "c-2", [queued("q1", "sent-1", "prompt"), queued("q2", "sent-2", "task-notification"), said("assistant", "a3", "stopped")]);
     assert(records.history(1)[$ - 2] == Turnlet.said("user", "stop there") && records.history(1).length == 5 && records.history(1) == fullHistory(records.lines(1)));
     assert(records.landings(1, [Records.Delivery(1, `{"runtime":"claude","uuid":"sent-1"}`)])[1].entry == 4);
+
+    // A change of model stands where it was made, for readers only, and what comes after it is counted from there. It is no entry of the backend's.
+    const held = records.held(1, "c-2");
+    records.mark(1, `{"type":"model_moved","nid":"c-2","text":"Moved."}`);
+    records.mark(1, `{"type":"model_moved","nid":"c-9","text":"Moved in a session that has written nothing."}`);
+    records.addEntries(1, "claude", "c-2", [said("user", "u4", "after")]);
+    const shown = records.history(1);
+    assert(shown.length == 8 && shown[5].kind == Turnlet.Kind.marker && shown[5].text == "Moved." && shown == fullHistory(records.lines(1)));
+    assert(records.recent(1, 2).entries == shown[$ - 2 .. $] && records.recent(1, 2).total == 8);
+    assert(records.landings(1, [Records.Delivery(1, `{"runtime":"claude","uuid":"u4"}`)])[1].entry == 7);
+    assert(records.history(1, "c-2").length == 4 && records.held(1, "c-2") == held);
+
+    // One that names an entry stands before it, whichever of the two the record gets first.
+    static string moved(string before, string text) => `{"type":"model_moved","nid":"c-3","before":"` ~ before ~ `","text":"` ~ text ~ `"}`;
+    string[] shows()
+    {
+        const all = fullHistory(records.lines(2));
+        // Read as it grew, read anew, and read whole, it is the same.
+        foreach (r; [records, new Records(dir)])
+            foreach (most; [size_t(1), 3, 100])
+                assert(r.recent(2, most).total == all.length && r.recent(2, most).entries == all[$ - min(most, $) .. $]);
+        return all.map!(t => t.text).array;
+    }
+
+    // The client has written nothing yet.
+    records.mark(2, moved("f1", "M1"));
+    assert(shows() == ["M1"]);
+    records.addEntries(2, "claude", "c-3", [said("user", "u1", "ask")]);
+    assert(shows() == ["ask", "M1"]);
+    records.addEntries(2, "claude", "c-3", [`{"type":"system","subtype":"model_refusal_fallback","uuid":"f1"}`, said("assistant", "a1", "answer")]);
+    assert(shows() == ["ask", "M1", "answer"]);
+    // The answer is there already.
+    records.addEntries(2, "claude", "c-3", [said("user", "u2", "ask again"), said("assistant", "a2", "answer again"), said("user", "u3", "thanks")]);
+    records.mark(2, moved("a2", "M2"));
+    records.mark(2, moved("a2", "M3"));
+    assert(shows() == ["ask", "M1", "answer", "ask again", "M2", "M3", "answer again", "thanks"]);
+    assert(records.landings(2, [Records.Delivery(1, `{"runtime":"claude","uuid":"u3"}`)])[1].entry == 8);
+    // However long its entry has been there, and not at all where the client has since begun the history anew.
+    records.addEntries(2, "claude", "c-3", iota(900).map!(i => said("assistant", "n" ~ i.to!string, "more")).array);
+    records.mark(2, moved("a2", "M5"));
+    assert(shows()[4 .. 8] == ["M2", "M3", "M5", "answer again"]);
+    assert(records.landings(2, [Records.Delivery(1, `{"runtime":"claude","uuid":"u3"}`)])[1].entry == 9);
+    records.addEntries(2, "claude", "c-3", [`{"type":"system","subtype":"compact_boundary","uuid":"b1"}`, said("user", "u5", "thanks")]);
+    records.mark(2, moved("a2", "M6"));
+    assert(shows() == ["thanks"]);
+    // Its entry never comes: it stays where the turn ended.
+    records.mark(2, moved("lost", "M4"));
+    records.turnEnded(2, "c-3");
+    records.addEntries(2, "claude", "c-3", [said("user", "u4", "next")]);
+    assert(shows()[$ - 3 .. $] == ["thanks", "M4", "next"]);
+    // Nothing is noted at the end of a turn that left none waiting.
+    const lines = records.lines(2).length;
+    records.turnEnded(2, "c-3");
+    assert(records.lines(2).length == lines);
+
+    // Codex: before what the model gave next, be it a call or a message, which its completion may announce first.
+    static string item(string payload) => `{"type":"response_item","payload":` ~ payload ~ "}";
+    static string completed(string id) => `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"` ~ id ~ `"}}}`;
+    records.addEntries(3, "codex", "x-1", [item(`{"type":"message","role":"user","content":[{"type":"input_text","text":"ask"}]}`),
+        item(`{"type":"function_call","id":"fc-1","call_id":"call-1","name":"shell","arguments":"ls"}`), completed("call-1"), item(`{"type":"function_call_output","call_id":"call-1","output":"a.d"}`),
+        completed("m-1"), item(`{"type":"message","id":"m-1","role":"assistant","content":[{"type":"output_text","text":"answer"}]}`)]);
+    foreach (before; ["call-1", "m-1"]) records.mark(3, moved(before, "M").replace("c-3", "x-1"));
+    assert(records.recent(3, 9).entries.map!(t => t.text).array == ["ask", "M", "ls", "a.d", "M", "answer"] && records.recent(3, 9).entries == fullHistory(records.lines(3)));
 }
 
 // A long record is read once, and after that only what was added to it, whatever is asked of it.

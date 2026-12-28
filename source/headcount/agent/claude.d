@@ -21,6 +21,11 @@ final class Claude : AgentBackend
         return "Claude Code";
     }
 
+    override string maker() const
+    {
+        return "Anthropic";
+    }
+
     override string defaultProfileDir() const
     {
         import std.path : buildPath;
@@ -188,6 +193,8 @@ final class Claude : AgentBackend
             foreach (path; files.sort) addedTo(path, read, take, "subagents/" ~ path.baseName.stripExtension);
         }
     }
+
+    override string streamId(const Raw entry) const => entry["uuid"].str;
 
     /// An entry's uuid, or for the few without one its content.
     override string entryKey(string entry) const

@@ -746,6 +746,7 @@ unittest
         int back; // how many more times the prompt is kept back
         bool keepsBack() => back > 0 && back--;
         void usageMoved() { events ~= "usage"; }
+        void modelMoved(const ModelChange change) {}
         void received(long receipt, string mark)
         {
             events ~= "received";
