@@ -113,7 +113,7 @@ final class Delivery
      * came from; false when the turn ended first. Null until turns are run by this host, and a running session's
      * notices then wait for its turn to end.
      */
-    bool delegate(SessionId session, string text, bool urgent, string asPrompt, ConversationId[] chats, const NoticeId[] carried) steer;
+    bool delegate(SessionId session, string text, string asPrompt, ConversationId[] chats, const NoticeId[] carried) steer;
 
     // For each agent with no session, the newest waiting notice already found not to start it. Its backlog stays waiting and is not looked at again until a newer one arrives.
     private long[StaffId] parked;
@@ -228,7 +228,7 @@ final class Delivery
             if (!live.isNull && live.get.status == SessionStatus.queued) continue;
             if (!live.isNull && live.get.status == SessionStatus.running)
             {
-                steerInto(staff, live.get, urgent);
+                steerInto(staff, live.get);
                 continue;
             }
             // Only what is addressed to it starts an agent that has no session and no standing role. The rest stays
@@ -286,8 +286,10 @@ final class Delivery
         broadcasts();
     }
 
-    // Notices for a session in the middle of a turn go into that turn when the host can reach it.
-    private void steerInto(StaffId staff, const Session live, bool urgent)
+    // Notices for a session in the middle of a turn go into that turn when the host can reach it. They cancel nothing the
+    // agent has under way, however urgent, and nor does what a person types: Claude words a call cancelled for a message
+    // as a person's refusal, tells the agent to wait for that person, and the agent does.
+    private void steerInto(StaffId staff, const Session live)
     {
         // Fresh messages should wake the idle session once a stop that was asked for has happened.
         if (steer is null || !live.interrupt_by.isNull) return;
@@ -310,7 +312,7 @@ final class Delivery
         // Claimed is not received. The notices wait until the backend takes the message in, and stay this session's
         // until its turn is settled; a message the turn never took comes back from it as a prompt.
         const carried = carriedOf(notices, session);
-        if (steer(live.id, text, urgent, asPrompt, chatsOf(notices), carried)) return;
+        if (steer(live.id, text, asPrompt, chatsOf(notices), carried)) return;
         // The turn ended first: the same notices become its next prompt.
         db.tx({
             const next = company.sessions.queue(staff, asPrompt, Queue(conversations: chatsOf(notices), wake: noticeWake(notices, session, n => addressed(staff, n))));
@@ -450,7 +452,7 @@ unittest
     string steered;
     bool takes = true;
     NoticeId[] given;
-    delivery.steer = (SessionId s, string t, bool urgent, string asPrompt, ConversationId[] chats, const NoticeId[] carried) { steered = t; given = carried.dup; return takes; };
+    delivery.steer = (SessionId s, string t, string asPrompt, ConversationId[] chats, const NoticeId[] carried) { steered = t; given = carried.dup; return takes; };
     delivery.pass(later + 2.hours);
     // Put into the turn, they stay the session's own and undelivered until the turn is settled.
     const running = company.sessions.active(ada).get.id;

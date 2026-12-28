@@ -35,7 +35,7 @@ enum RESTART_RESUME = "The host restarted while you were mid-turn. " ~ HOST_STOP
 enum PAUSE_ASK = "The host is asking you to pause. Stop where you are: start nothing new, do not tidy up or hand over, and end your turn now. "
     ~ "Nothing is wrong with your work, and you will be told when to carry on from this point.";
 /// What a session that paused when asked is told when it may carry on.
-enum PAUSED_RESUME = "You paused when the host asked you to, and can carry on now from where you stopped. Things may have changed meanwhile: check anything you were waiting for.";
+enum PAUSED_RESUME = "You paused when the host asked you to, and can carry on now from where you stopped. " ~ HOST_STOP_NOTE ~ " Things may have changed meanwhile: check anything you were waiting for.";
 /// What a session is told when the host stopped its turn for any other reason.
 enum HOST_STOP_RESUME = "Your last turn was interrupted when the host stopped. " ~ HOST_STOP_NOTE ~ " Check where things stand, then carry on.";
 /// What a session is told when someone stopped its turn and something was waiting for it.

@@ -514,9 +514,11 @@ final class Turns
 
     /**
      * Hand a message to a session's turn in progress. `asPrompt` is how it reads as a prompt of its own. False when
-     * no turn is there to take it.
+     * no turn is there to take it. It cancels nothing the agent has under way.
      */
-    bool steer(SessionId id, string text, bool urgent, string asPrompt, ConversationId[] chats, const NoticeId[] carried = null)
+    bool steer(SessionId id, string text, string asPrompt, ConversationId[] chats, const NoticeId[] carried = null) => put(id, text, false, asPrompt, chats, carried);
+
+    private bool put(SessionId id, string text, bool urgent, string asPrompt, ConversationId[] chats, const NoticeId[] carried)
     {
         auto l = id in live;
         if (l is null || l.turn is null) return false;
@@ -587,7 +589,7 @@ final class Turns
     // Ask a running agent to pause. False when its turn takes no messages: then there is only stopping it.
     private bool askToPause(SessionId id, Live l)
     {
-        if (pausePatience <= Duration.zero || l.turn is null || !steer(id, PAUSE_ASK, true, PAUSE_ASK, null)) return false;
+        if (pausePatience <= Duration.zero || l.turn is null || !put(id, PAUSE_ASK, true, PAUSE_ASK, null, null)) return false;
         l.asked = true;
         l.pauseBy = MonoTime.currTime + pausePatience;
         return true;
@@ -1074,11 +1076,13 @@ unittest
         TurnResult delegate(Play) script;
         shared bool aborted;
         string[] steered;
+        size_t urgent; // how many of those might cut in
         TurnResult run() => script(this);
         long[] receipts;
         bool steer(string text, bool urgent, string asPrompt, long[] chats, long receipt)
         {
             steered ~= text;
+            this.urgent += urgent;
             receipts ~= receipt;
             return true;
         }
@@ -1174,8 +1178,8 @@ unittest
     // Two messages are put in, each with a notice the delivery pass claimed for the session. The backend takes the first.
     const took = tell("Taken."), left = tell("Left.");
     company.db.run("UPDATE notices SET claimed_session=? WHERE id IN (?,?)", first, took, left);
-    assert(turns.steer(first, "[taken]", false, "Taken, as a prompt.", null, [took]));
-    assert(turns.steer(first, "[notice]", false, "As a prompt.", [ConversationId(7)], [left]) && last.steered == ["[taken]", "[notice]"] && !turns.steer(SessionId(999), "x", false, "x", null));
+    assert(turns.steer(first, "[taken]", "Taken, as a prompt.", null, [took]));
+    assert(turns.steer(first, "[notice]", "As a prompt.", [ConversationId(7)], [left]) && last.steered == ["[taken]", "[notice]"] && !last.urgent && !turns.steer(SessionId(999), "x", "x", null));
     atomicStore(go, true);
     serve();
     s = row(first);
@@ -1242,7 +1246,7 @@ unittest
     pausing(PauseAsk.ask);
     serve();
     s = row(first);
-    assert(last.steered == [PAUSE_ASK] && !atomicLoad(last.aborted));
+    assert(last.steered == [PAUSE_ASK] && last.urgent == 1 && !atomicLoad(last.aborted));
     assert(s.status == SessionStatus.queued && s.prompt.get == PAUSED_RESUME && !s.pause_now && s.error.get("") == "" && s.prompt_wake.canFind("pause_resume"));
 
     // One that does not end its turn is left to it, unless the turn is to be stopped: then it is, once it has had its while.

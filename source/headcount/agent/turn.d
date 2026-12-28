@@ -198,6 +198,7 @@ interface LiveTurn
      * Put a message into the turn. `asPrompt` is how it reads as a prompt of its own, should the turn end
      * before taking it. False when the turn is already over. A message accepted is either taken by the
      * turn or handed back in its result. `receipt` is what the sink is told once the client has taken it in.
+     * An `urgent` one may cancel what the agent has under way; any other waits for it.
      */
     bool steer(string text, bool urgent, string asPrompt, long[] chats, long receipt);
 
