@@ -883,9 +883,175 @@ final class Mirrors
     }
 }
 
+// Hold a process and all it started where they are. Says whether every one of them is known to stand still; if not, all go on again.
+version (unittest) private bool hold(int pid)
+{
+    version (Windows)
+    {
+        held = null;
+        // Until a whole look at the processes shows none that is not held: one that was not may have started another meanwhile.
+        for (uint[] tree; processTree(pid, tree);)
+        {
+            auto more = tree.filter!(id => !held.canFind(id)).array;
+            if (!more.length) return true;
+            foreach (id; more)
+            {
+                if (!change("NtSuspendProcess", id))
+                {
+                    letGo(pid);
+                    return false;
+                }
+                held ~= id;
+            }
+        }
+        letGo(pid);
+        return false;
+    }
+    else
+    {
+        import core.sys.posix.signal : kill, SIGSTOP;
+        import core.thread : Thread;
+        import core.time : msecs, seconds;
+        import std.algorithm : all;
+
+        if (kill(-pid, SIGSTOP) != 0) return false;
+        const until = MonoTime.currTime + 5.seconds;
+        while (MonoTime.currTime < until)
+        {
+            auto group = processGroup(pid);
+            if (group.length && group.all!(p => p.state == 'T')) return true;
+            Thread.sleep(1.msecs);
+        }
+        letGo(pid);
+        return false;
+    }
+}
+
+version (unittest) private void letGo(int pid)
+{
+    version (Windows)
+    {
+        foreach (id; held) change("NtResumeProcess", id);
+        held = null;
+    }
+    else
+    {
+        import core.sys.posix.signal : kill, SIGCONT;
+
+        kill(-pid, SIGCONT);
+    }
+}
+
+// Whether a program is still there with this file open, the one that is writing it.
+version (unittest) private bool isWriting(int pid, string file)
+{
+    version (Windows)
+    {
+        import core.sys.windows.winbase : CloseHandle, CreateFileW, GetLastError, INVALID_HANDLE_VALUE, OPEN_EXISTING;
+        import core.sys.windows.winerror : ERROR_SHARING_VIOLATION;
+        import core.sys.windows.winnt : GENERIC_READ;
+        import std.utf : toUTF16z;
+
+        // Nobody can have it to himself while another has it open.
+        auto alone = CreateFileW(file.toUTF16z, GENERIC_READ, 0, null, OPEN_EXISTING, 0, null);
+        if (alone == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_SHARING_VIOLATION;
+        CloseHandle(alone);
+        return false;
+    }
+    else
+    {
+        import std.file : dirEntries, readLink, SpanMode;
+
+        foreach (p; processGroup(pid))
+        {
+            try
+                foreach (e; dirEntries("/proc/" ~ p.id.to!string ~ "/fd", SpanMode.shallow, false))
+                    if (readLink(e.name) == file) return true;
+            catch (Exception) {}
+        }
+        return false;
+    }
+}
+
+version (unittest)
+{
+    version (Windows)
+    {
+        private uint[] held; // the processes the last hold stopped
+
+        // A process and all it started. Says whether that is the whole of it: not when the look failed or broke off, or the process is gone.
+        private bool processTree(uint pid, out uint[] tree)
+        {
+            import core.sys.windows.tlhelp32 : CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS;
+            import core.sys.windows.winbase : CloseHandle, GetLastError, INVALID_HANDLE_VALUE;
+            import core.sys.windows.winerror : ERROR_NO_MORE_FILES;
+
+            auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snapshot == INVALID_HANDLE_VALUE) return false;
+            scope (exit) CloseHandle(snapshot);
+            uint[2][] all;
+            PROCESSENTRY32W entry;
+            entry.dwSize = PROCESSENTRY32W.sizeof;
+            for (auto more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry))
+                all ~= [entry.th32ProcessID, entry.th32ParentProcessID];
+            if (GetLastError() != ERROR_NO_MORE_FILES || !all.canFind!(p => p[0] == pid)) return false;
+            tree = [pid];
+            for (size_t i; i < tree.length; ++i)
+                foreach (p; all)
+                    if (p[1] == tree[i] && !tree.canFind(p[0])) tree ~= p[0];
+            return true;
+        }
+
+        private bool change(string how, uint pid)
+        {
+            import core.sys.windows.winbase : CloseHandle, GetModuleHandleA, GetProcAddress, OpenProcess;
+            import core.sys.windows.windef : HANDLE;
+            import std.string : toStringz;
+
+            enum PROCESS_SUSPEND_RESUME = 0x0800;
+            auto process = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+            if (process is null) return false;
+            scope (exit) CloseHandle(process);
+            alias Change = extern (Windows) int function(HANDLE) nothrow @nogc;
+            return (cast(Change) GetProcAddress(GetModuleHandleA("ntdll.dll"), how.toStringz))(process) >= 0;
+        }
+    }
+    else
+    {
+        private struct Member
+        {
+            int id;
+            char state; // T: stopped
+        }
+
+        // The processes of a group, those that ended and only wait to be counted left out.
+        private Member[] processGroup(int group)
+        {
+            import std.file : dirEntries, readText, SpanMode;
+            import std.string : isNumeric, lastIndexOf;
+
+            Member[] found;
+            foreach (e; dirEntries("/proc", SpanMode.shallow))
+            {
+                if (!e.name.baseName.isNumeric) continue;
+                try
+                {
+                    // After the name, which can hold anything: the state, the parent and the group.
+                    const stat = readText(buildPath(e.name, "stat"));
+                    auto fields = stat[stat.lastIndexOf(')') + 2 .. $].split(" ");
+                    if (fields[2] == group.to!string && fields[0] != "Z") found ~= Member(e.name.baseName.to!int, fields[0][0]);
+                }
+                catch (Exception) {}
+            }
+            return found;
+        }
+    }
+}
+
 unittest
 {
-    import core.time : seconds;
+    import core.time : msecs, seconds;
+    import std.algorithm : all;
     import std.exception : collectExceptionMsg;
     import std.file : readText, tempDir, write;
 
@@ -957,6 +1123,43 @@ unittest
             mail.wait(5.seconds);
             mail.drain();
         }
+    }
+
+    // This operation of the queue, whatever else it had to finish before and whatever is being packed beside it.
+    void workBeside(long operation)
+    {
+        const until = MonoTime.currTime + 60.seconds;
+        while (mirrors.busy_ || company.db.get("SELECT 1 FROM managed_worktree_ops WHERE state='pending' AND id=?", operation).found)
+        {
+            assert(MonoTime.currTime < until, "never done beside a packing " ~ said.to!string);
+            mirrors.pass();
+            if (mail.wait(5.seconds)) mail.drain();
+        }
+    }
+
+    string[] halfWritten(string repository)
+    {
+        import std.file : dirEntries, SpanMode;
+
+        return dirEntries(buildPath(repository, "objects", "pack"), "tmp_pack_*", SpanMode.shallow).map!(e => e.name).array;
+    }
+
+    // Wait until this repository is being packed, and hold that where it is, with the new pack half written.
+    int heldPacking(string repository)
+    {
+        const until = MonoTime.currTime + 30.seconds;
+        while (MonoTime.currTime < until)
+        {
+            const pid = mirrors.tidier.inProgress;
+            if (pid && halfWritten(repository).length && hold(pid))
+            {
+                if (halfWritten(repository).canFind!(pack => isWriting(pid, pack)) && mirrors.tidier.inProgress == pid) return pid;
+                letGo(pid);
+            }
+            // Between two repositories it tells the host what it did, and waits until that is read.
+            if (mail.wait(1.msecs)) mail.drain();
+        }
+        assert(0, "never seen packing: " ~ repository ~ " " ~ said.to!string);
     }
 
     Json result(string table, long id)
@@ -1104,7 +1307,25 @@ unittest
         }
     }
 
-    auto unreached = piled(mirror, "a") ~ piled(staging, "b");
+    // One that takes a while to pack, for it does not compress.
+    string large(string where, uint salt)
+    {
+        import std.random : Mt19937;
+
+        auto random = Mt19937(salt);
+        auto words = new uint[](2 * 1024 * 1024);
+        foreach (ref w; words)
+        {
+            w = random.front;
+            random.popFront();
+        }
+        write(buildPath(root, "object"), words);
+        return tool.must(["--git-dir=" ~ where, "hash-object", "-w", "--no-filters", buildPath(root, "object")]).strip;
+    }
+
+    bool loose(string where, string id) => buildPath(where, "objects", id[0 .. 2], id[2 .. $]).exists;
+
+    auto unreached = piled(mirror, "a") ~ piled(staging, "b") ~ large(mirror, 1) ~ large(staging, 2);
     tool.must(["--git-dir=" ~ mirror, "config", "gc.auto", "1"]);
     foreach (_; 0 .. 2) tool.must(["--git-dir=" ~ mirror, "config", "--add", "maintenance.auto", "true"]);
     const beside = company.worktrees.fetch(ada, session, WorktreeSource(), "site")["operation"].get!long;
@@ -1115,29 +1336,54 @@ unittest
     import headcount.process : execute = run;
 
     assert(execute(["git", "-C", tree, "config", "--type=bool", "maintenance.auto"]).output == "false\n");
-    // It is packed on the side, while a fetch goes on. All that was there still is, however old, reached or not or only by
-    // the mirror's own branch, and the worktree is as it was.
-    tool.must(["--git-dir=" ~ mirror, "branch", "borrowing", third]);
-    tool.must(["--git-dir=" ~ staging, "update-ref", "-d", "refs/remotes/origin/master"]);
+    // A commit that is in staging alone, with nothing there that reaches it, and is on a branch of the mirror's own.
+    tool.must(["-C", seed, "checkout", "--quiet", "-b", "alone"]);
+    write(buildPath(seed, "alone.txt"), "alone\n");
+    tool.must(["-C", seed, "add", "alone.txt"]);
+    tool.must(["-C", seed] ~ commit ~ ["Alone"]);
+    const alone = tool.must(["-C", seed, "rev-parse", "HEAD"]).strip;
+    tool.must(["-C", seed, "checkout", "--quiet", "master"]);
+    tool.must(["--git-dir=" ~ staging, "fetch", "--quiet", "--no-tags", seed, "alone"], GitCall(protocols: ["file"]));
+    tool.must(["--git-dir=" ~ mirror, "branch", "borrowing", alone]);
+    string reaching(string where) => tool.must(["--git-dir=" ~ where, "for-each-ref", "--contains", alone, "--format=%(refname)"]).strip;
+    assert(reaching(staging) == "" && reaching(mirror) == "refs/heads/borrowing");
+    assert(loose(staging, alone) && !loose(mirror, alone));
+    // It is packed on the side. A fetch that brings something begins and ends while the packing of the mirror stands still in
+    // the middle, and another in the middle of staging's.
     foreach (where; [mirror, staging]) age(buildPath(where, "objects"));
     mirrors.looseLimit = 0;
     mirrors.tidyAt = MonoTime.init;
-    const meanwhile = company.worktrees.fetch(ada, session, WorktreeSource(), "site")["operation"].get!long;
-    work();
-    result("managed_worktree_ops", meanwhile);
+    mirrors.pass();
+    string[] brought;
     foreach (where; [mirror, staging])
     {
-        assert(!Mirrors.filesIn(buildPath(where, "objects", "17"), "*") && Mirrors.filesIn(buildPath(where, "objects", "pack"), "*.pack"), said.to!string);
+        const packing = heldPacking(where), held = halfWritten(where);
+        write(buildPath(seed, "more.txt"), where);
+        tool.must(["-C", seed, "add", "more.txt"]);
+        tool.must(["-C", seed] ~ commit ~ ["More"]);
+        tool.must(["-C", seed, "push", "--quiet", remote, "master"], GitCall(protocols: ["file"]));
+        brought ~= tool.must(["-C", seed, "rev-parse", "HEAD"]).strip;
+        const meanwhile = company.worktrees.fetch(ada, session, WorktreeSource(), "site")["operation"].get!long;
+        workBeside(meanwhile);
+        assert(result("managed_worktree_ops", meanwhile)["base"] == brought[$ - 1] && mirrors.tidier.inProgress == packing);
+        assert(halfWritten(where) == held && held.canFind!(pack => isWriting(packing, pack)));
+        letGo(packing);
+    }
+    work();
+    // All that was there still is, however old, reached or not or only by the mirror's own branch, and the worktree is as it was.
+    foreach (where; [mirror, staging])
+    {
+        assert(!unreached.canFind!(id => loose(where, id)) && !loose(where, alone), said.to!string);
         tool.must(["--git-dir=" ~ where, "fsck", "--connectivity-only"]);
     }
-    assert(tool.must(["--git-dir=" ~ mirror, "ls-tree", "-r", "--name-only", "borrowing"]).canFind("a.txt"));
-    foreach (id; unreached ~ [second, amended, third]) tool.must(["--git-dir=" ~ mirror, "cat-file", "-e", id]);
+    assert(reaching(staging) == "" && tool.must(["--git-dir=" ~ mirror, "show", "borrowing:alone.txt"]) == "alone\n");
+    foreach (id; unreached ~ brought ~ [second, amended, third]) tool.must(["--git-dir=" ~ mirror, "cat-file", "-e", id]);
     assert(tool.must(["-C", tree, "status", "--porcelain"]) == "" && tool.must(["-C", tree, "rev-parse", "HEAD"]).strip == amended);
     // One just packed is left alone for a while, whatever is in it.
-    piled(mirror, "c");
+    const later = piled(mirror, "c");
     mirrors.tidyAt = MonoTime.init;
     work();
-    assert(Mirrors.filesIn(buildPath(mirror, "objects", "17"), "*") == 2);
+    assert(later.all!(id => loose(mirror, id)));
     assert(unsafeSetting("gc.recentObjectsHook") && !unsafeSetting("gc.auto"));
 
     // A worktree with work not committed is kept unless forced; removed, its folder and its branch go.
@@ -1153,11 +1399,13 @@ unittest
 
     // Stopped as it packs, it leaves repositories that the next start goes on with, and what it could not finish is done then.
     mirrors.tidied = null;
-    piled(staging, "d");
+    auto unfinished = piled(staging, "d") ~ large(staging, 3);
     mirrors.tidyAt = MonoTime.init;
     mirrors.pass();
+    heldPacking(staging);
     mirrors.stop();
     work();
+    assert(!mirrors.tidier.inProgress && unfinished.all!(id => loose(staging, id)));
     mirrors = new Mirrors(company, mail, (line) { said ~= line; }, buildPath(root, "mirrors"));
     mirrors.remoteUrl = (string name) => buildPath(root, "forge", name ~ ".git");
     mirrors.git.protocols = ["file"];
@@ -1167,6 +1415,9 @@ unittest
     work();
     result("managed_worktree_ops", restarted);
     assert(!Mirrors.filesIn(buildPath(mirror, "objects", "17"), "*") && !Mirrors.filesIn(buildPath(staging, "objects", "17"), "*"), said.to!string);
+    assert(!unfinished.canFind!(id => loose(staging, id)));
+    foreach (id; unreached ~ unfinished ~ alone) tool.must(["--git-dir=" ~ mirror, "cat-file", "-e", id]);
+    foreach (where; [mirror, staging]) tool.must(["--git-dir=" ~ where, "fsck", "--connectivity-only"]);
 
     // A setting in the mirror that could send the host's fetch elsewhere stops the fetch, and says which.
     tool.must(["--git-dir=" ~ buildPath(root, "mirrors", "acme", "site.git"), "config", "url.https://evil.test/.insteadOf", "https://github.com/"]);
