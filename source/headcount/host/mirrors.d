@@ -572,9 +572,10 @@ final class Mirrors
             // One entry: the host's own account, with full control, passed down to everything inside.
             bool alone(string[] found) => found.length == 1 && own(found[0]) && found[0][found[0].indexOf(":(") + 1 .. $] == "(OI)(CI)(F)";
             if (isolated.canFind(dir) && alone(entries())) return;
+            // Its own access is given before any is taken away: a call packing staging, or a worktree borrowing from it, may be reading there.
+            string[] mine = ["/grant:r", "*" ~ owner[1] ~ ":(OI)(CI)F", "/q"];
+            run("icacls", [dir] ~ mine);
             run("icacls", [dir, "/inheritance:r", "/q"]);
-            run("icacls", [dir, "/remove", "*" ~ owner[1], "/q"]);
-            run("icacls", [dir, "/grant:r", "*" ~ owner[1] ~ ":(OI)(CI)F", "/q"]);
             foreach (entry; entries())
                 if (!own(entry))
                 {
@@ -582,6 +583,13 @@ final class Mirrors
                     catch (Exception) {}
                 }
             auto left = entries();
+            if (!alone(left))
+            {
+                // Another entry of its own stood there, and stays beside the new one. It starts from nothing then.
+                run("icacls", [dir, "/remove", "*" ~ owner[1], "/q"]);
+                run("icacls", [dir] ~ mine);
+                left = entries();
+            }
             if (!alone(left))
             {
                 import std.array : join;
@@ -958,6 +966,22 @@ unittest
         return parseJsonString(row["result"].get!string);
     }
 
+    // Where the staging folder cannot be shut to others, nothing is put into it, and so no credential is asked for either.
+    version (Windows)
+    {
+        import std.file : dirEntries, SpanMode;
+        import std.process : environment;
+
+        const system = environment["SystemRoot"];
+        const early = company.worktrees.create(ada, session, WorktreeSource(), "early", "ada/early")["operation"].get!long;
+        environment["SystemRoot"] = root;
+        while (company.db.get("SELECT 1 FROM managed_worktree_ops WHERE state='pending' AND id=?", early).found) work();
+        environment["SystemRoot"] = system;
+        const why = company.db.get("SELECT error FROM managed_worktree_ops WHERE id=?", early)["error"].get!string;
+        assert(why.startsWith("Serve will not fetch with credentials: it could not restrict "), why);
+        assert(dirEntries(buildPath(root, "mirrors", ".serve"), SpanMode.shallow).empty);
+    }
+
     // A worktree is made in the session's home, on a branch of the worker's own, from the base as the forge has it.
     const asked = company.worktrees.create(ada, session, WorktreeSource(), "site", "ada/login")["operation"].get!long;
     work();
@@ -965,6 +989,44 @@ unittest
     const tree = buildPath(home, "site");
     assert(made["branch"] == "ada/login" && made["base"] == first && made["head"] == first && made["base_ref"] == "origin/master" && made["existing_branch"] == false);
     assert(readText(buildPath(tree, "a.txt")) == "one\n" && samePlace(made["path"].get!string, tree));
+    // At each start the staging folder is shut to others again. The host never loses its own access to it.
+    {
+        import core.thread : Thread;
+
+        const serve = buildPath(root, "mirrors", ".serve"), config = buildPath(serve, "acme", "site.git", "config");
+        version (Windows)
+        {
+            import headcount.process : program = run;
+
+            // Who may do what there: one entry for the host, and nothing but that one passed down.
+            string[] entries(string path) => program(["icacls", path]).output.split("\n").filter!(l => l.canFind(":(")).map!(l => l.strip.idup).array;
+            bool shut() => entries(serve).length == 1 && entries(serve)[0].endsWith(":(OI)(CI)(F)") && entries(config).length == 1 && entries(config)[0].endsWith(":(I)(F)");
+            assert(shut, entries(serve).to!string ~ entries(config).to!string);
+            // Somebody lets all users in.
+            assert(program(["icacls", serve, "/grant", "*S-1-5-32-545:(OI)(CI)RX"]).status == 0 && !shut);
+        }
+        mirrors.isolated = null;
+        string failure;
+        size_t refusals;
+        auto isolating = new Thread({
+            try mirrors.isolate(serve);
+            catch (Exception e) failure = e.msg;
+        });
+        isolating.start();
+        while (isolating.isRunning)
+            try readText(config);
+            catch (Exception) ++refusals;
+        isolating.join();
+        assert(!failure.length && !refusals, failure ~ " " ~ refusals.to!string);
+        version (Windows)
+        {
+            assert(shut, entries(serve).to!string ~ entries(config).to!string);
+            // A narrower entry of the host's own beside the full one goes too.
+            assert(program(["icacls", serve, "/grant", "*" ~ mirrors.owner[1] ~ ":M"]).status == 0 && !shut);
+            mirrors.isolate(serve);
+            assert(shut, entries(serve).to!string ~ entries(config).to!string);
+        }
+    }
     // The mirror is named after the repository; the host's own staging is beside it, and holds no credential.
     assert(buildPath(root, "mirrors", "acme", "site.git").exists && buildPath(root, "mirrors", ".serve", "acme", "site.git").exists);
     assert(readText(buildPath(root, "mirrors", ".serve", "acme", "site.git", "config")) == STAGING_CONFIG);
