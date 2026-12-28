@@ -94,6 +94,8 @@ final class ClaudeTurn
     private bool settled; // a result arrived while messages were still unread
     private bool completed, aborted;
     private string error;
+    private string flagged; // what a request was refused for, once no model is left to give it to
+    private Nullable!SafetyStop stop;
     private Json rejected; // a limit the client said it refused this turn for
     private Nullable!Totals totals;
     private long controlId;
@@ -263,6 +265,9 @@ final class ClaudeTurn
             return;
         // The client goes on with the other model, but only until it is started with the first one again.
         case "model_refusal_fallback": return changed("safeguards", true);
+        case "model_refusal_no_fallback":
+            flagged = str(m["api_refusal_category"]);
+            return;
         case "model_consent_fallback": return changed("credits", true);
         // For this turn: it asks for the first model again in the next.
         case "model_fallback":
@@ -311,6 +316,8 @@ final class ClaudeTurn
 
     private void result(Json m)
     {
+        import std.regex : ctRegex, replaceFirst;
+
         const made = m.at("usage").at("cache_creation");
         if (made.type == Json.Type.object)
         {
@@ -357,6 +364,10 @@ final class ClaudeTurn
             {
                 const text = m["result"].type == Json.Type.string ? m["result"].get!string : m["result"].toString;
                 error = text[0 .. text.length > 500 ? 500 : $];
+                // It has gone through the models it may use by now.
+                if (m["stop_reason"] == "refusal" || isSafetyStop(text))
+                    stop = SafetyStop(flagged.length ? flagged : "other", text.replaceFirst(ctRegex!`^API Error: `, "").replaceFirst(ctRegex!(`\n\n(Details|Request ID): .*`, "s"), "").strip,
+                        linkIn(text), true);
             }
             else
             {
@@ -461,6 +472,7 @@ final class ClaudeTurn
         // The client may report something useful and then die with nothing to say; its own report is kept.
         r.error = aborted ? "aborted by host" : error.length ? error : completed ? null : failure;
         r.completed = completed;
+        if (!aborted && error.length) r.stop = stop;
         r.totals = totals;
         r.cache.cache_write_5m = wrote5m;
         r.cache.cache_write_1h = wrote1h;
@@ -684,6 +696,18 @@ unittest
     assert(host.changes[2].before == "f-1");
     assert(host.changes.map!(c => c.reason).array == ["safeguards", "safeguards", "credits", "overload", "not_found", "error", "no_access", "other"]
         && host.changes.map!(c => c.lasts).array == [true, true, true, false, false, false, false, false]);
+
+    // A refusal with no model left to answer: the provider's words apart from the client's, and what it was taken for.
+    t = turn();
+    say(t, Json(["type": Json("system"), "subtype": Json("model_refusal_no_fallback"), "original_model": Json("claude-opus-4-8"), "api_refusal_category": Json("cyber")]));
+    auto refusedResult = done([wrote[1]["uuid"].get!string]);
+    refusedResult["is_error"] = true;
+    refusedResult["stop_reason"] = "refusal";
+    refusedResult["result"] = "API Error: Opus 4.8's safeguards flagged this message. Learn more: https://support.claude.com/en/articles/14604842.\n\nDetails: `[cyber]`\n\nRequest ID: req_1";
+    say(t, refusedResult);
+    r = t.finish();
+    assert(r.stop.get == SafetyStop("cyber", "Opus 4.8's safeguards flagged this message. Learn more: https://support.claude.com/en/articles/14604842.",
+        "https://support.claude.com/en/articles/14604842", true) && r.error.startsWith("API Error: ") && !r.completed);
 
     // A limit the client refused for is reported with its window and reset, and that the prompt never got through.
     t = turn();

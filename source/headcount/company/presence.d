@@ -24,7 +24,7 @@ import headcount.agent : Access, Account, agentBackend, backendOf, Turn, Warmth;
 import headcount.company : Company;
 import headcount.company.roles : accessOf;
 import headcount.company.runtimes : Effort, RuntimeExplanation;
-import headcount.company.sessions : ModelMove, modelMove;
+import headcount.company.sessions : ModelMove, modelMove, ProviderStop, providerStop;
 import headcount.company.types;
 import headcount.db : DB, found, parseTime, timestamp;
 
@@ -38,6 +38,7 @@ enum Doing : string
     working = "working", /// mid-turn
     held = "held", /// has work queued, but its account is out of quota
     queued = "queued", /// about to start
+    flagged = "flagged", /// stopped by its provider's safeguards, and waiting for a person to let it go on
     needsInput = "needs_input", /// has asked someone and is waiting on the answer
     failed = "failed", /// its last session failed and nothing has replaced it
     stopped = "stopped", /// finished a turn recently; wakes on the next notice
@@ -107,6 +108,7 @@ struct Person
     string now;
     Nullable!ModelInUse model;
     Nullable!ModelMove model_moved; /// its live session's client moved it to that model by itself
+    Nullable!ProviderStop provider_stop; /// why its session is flagged
     Nullable!string account, effort, default_effort;
     Wait[] waiting;
     Nullable!Rest rest;
@@ -566,9 +568,11 @@ final class Presence
         }
         const asking = s.asks.get(p.id, null).length > 0;
         const running = live !is null && live.status == SessionStatus.running;
+        if (!retired && last !is null) row.provider_stop = providerStop(live !is null ? *live : *last);
         row.state = retired ? Doing.retired
             : p.status == StaffStatus.paused ? (running ? Doing.pausing : Doing.paused)
             : running ? Doing.working
+            : !row.provider_stop.isNull ? Doing.flagged
             : waits ? Doing.held
             : live !is null && live.status == SessionStatus.queued ? Doing.queued
             : asking ? Doing.needsInput
@@ -766,6 +770,7 @@ final class Presence
                               AND NOT " ~ awarenessNoticeSql(QUIET_TYPES ~ BROADCAST_TYPE) ~ ")
             ORDER BY x.id", (at - idle).timestamp, only.value, only.value, at.timestamp, at.timestamp))
         {
+            if (!providerStop(x).isNull) continue; // it waits for a person
             auto own = db.all("SELECT t.id FROM tickets t WHERE t.assignee_id=? AND t.status='in_progress' AND NOT " ~ UNFINISHED_DEPENDENCY ~ " ORDER BY t.id", x.staff_id)
                 .map!(row => TicketId(row["id"].get!long)).array;
             found ~= Nudgeable(x, !x.ticket_id.isNull && own.canFind(x.ticket_id.get) ? x.ticket_id.get : own[0]);
