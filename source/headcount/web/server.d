@@ -21,6 +21,7 @@ import vibe.data.json : Json, parseJsonString, serializeToJson;
 import headcount.company : Company;
 import headcount.company.founding : establish, Founding, unfounded;
 import headcount.company.types : ChangedMeanwhile, HeadcountError, Staff, StaffId, StaffKind, StaffStatus;
+import headcount.pairs : PAIR, PAIR_REFUSED, Pairs, PeerAnswer, PROOF;
 import records = headcount.records;
 import takingIn = headcount.company.imports;
 import headcount.records : Records;
@@ -193,6 +194,7 @@ final class Web
     string[2][] settings; /// what the server runs with, for its administrators: each a name and a value
     string serverId; /// what this server is known by for good, wherever it is reached
     string serverName; /// what its people call it; may be changed, and may be the same as another server's
+    Pairs pairs; /// what other servers are answered from; null when no company here can be paired
     private Stream[] streams;
     private bool restarting;
 
@@ -414,6 +416,8 @@ final class Web
 
     private Reply answer(Request req, string origin, string pathname, bool isApi, Nullable!string webPath, out bool credentialExchange)
     {
+        // Another server signs in as nobody: it shows a key of its pair with each request, or is refused.
+        if (pathname.startsWith("/api/peer/")) return peer(req, pathname["/api/peer/".length .. $]);
         const serverApi = pathname == "/api/serve" || pathname.startsWith("/api/serve/");
         credentialExchange = req.method == "POST" && (pathname == "/api/auth/login" || pathname == "/api/auth/refresh" || pathname == "/api/auth/setup");
         const hasAuthorization = req.has("authorization");
@@ -554,6 +558,25 @@ final class Web
         }
         auto file = files.file("index.html");
         return file.isNull ? missingFile() : webFile(file.get);
+    }
+
+    // What another server asks for a company it is paired with. Whatever is wrong, the refusal is the same.
+    private Reply peer(Request req, string what)
+    {
+        // Much is read only from a server that has just shown its key; from anyone else, a few lines.
+        enum SHORT = 16 * 1024, LONGEST = 4 * 1024 * 1024;
+        auto said = PeerAnswer(403, PAIR_REFUSED);
+        if (pairs !is null && req.method == "POST" && req.read !is null && req.header(PROOF.toLower).length == 64)
+        {
+            string asked;
+            try asked = req.read(what == "exchange" && pairs.expecting(req.header(PAIR.toLower)) ? LONGEST : SHORT);
+            catch (Exception) asked = null;
+            if (asked.length) said = pairs.answer(what, asked, req.header(PROOF.toLower));
+        }
+        auto reply = Reply(said.status);
+        reply.content = cast(const(ubyte)[]) said.text;
+        if (said.proof.length) reply.headers[PROOF] = said.proof;
+        return reply;
     }
 
     private Reply companyRoute(Request req, string method, string path, const Principal who, Mount mount, StaffId staff)
@@ -1426,4 +1449,137 @@ auto listen(Web web, string address = "127.0.0.1")
             // The client went away, or the store could not be read: either way the stream is over.
         }
     });
+}
+
+// Whoever manages a company pairs it with another, signed in at a browser. Another server is answered only for a key.
+unittest
+{
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+
+    import headcount.company : testCompany;
+    import headcount.company.org : Hire;
+    import headcount.pairs : Party;
+    import headcount.web.api : companyRoutes;
+
+    const dir = buildPath(tempDir, "headcount-pairs-web-test-" ~ thisProcessID.to!string);
+    mkdirRecurse(dir);
+    write(buildPath(dir, "index.html"), "<p>app");
+    scope (exit) rmdirRecurse(dir);
+    auto main = testCompany(), other = testCompany();
+    scope (exit)
+    {
+        main.db.close();
+        other.db.close();
+    }
+    const here = main.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id, there = other.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id;
+    main.db.run("INSERT INTO company (singleton,id,name,home,owner_id) VALUES (1,'main','Main',?,?)", dir, here.value);
+    other.db.run("INSERT INTO company (singleton,id,name,home,owner_id) VALUES (1,'other','Other',?,?)", dir, there.value);
+    auto store = new SignIn(buildPath(dir, "auth.db"));
+    scope (exit) store.close();
+    store.hasher = (string password, const ubyte[] salt) {
+        import std.digest.sha : sha256Of;
+
+        return sha256Of(cast(const(ubyte)[]) password ~ salt).dup;
+    };
+    store.createUser(Registration("manu", Nullable!string.init, "Manu", "correct horse battery"), Nullable!(Grant[])([Grant(0, "main", here.value), Grant(0, "other", there.value)]));
+    auto web = new Web(store, [Mount("main", "Main", main), Mount("other", "Other", other)], new WebFiles(dir));
+    web.serverId = "s-9";
+    web.routes = companyRoutes();
+    auto pairs = new Pairs(buildPath(dir, "pairs.db"), web.serverId);
+    scope (exit) pairs.close();
+    pairs.party = (string uid) {
+        foreach (m; web.mounts)
+            if (m.company.uid == uid) return Party(web.serverId, uid, m.id, m.name);
+        return Party.init;
+    };
+    pairs.address = "https://here.example";
+    web.pairs = pairs;
+    main.pairs = pairs;
+    other.pairs = pairs;
+    Json reply(Reply r) => parseJsonString(r.text);
+
+    // Nobody signed in sees a company's pairs; its manager does, signed in at a browser; the same person's access token does not.
+    assert(web.serve(testRequest("GET", "/api/company/main/pairs")).status == 401);
+    auto signedIn = web.serve(testRequest("POST", "/api/auth/login", null, `{"login":"manu","password":"correct horse battery"}`));
+    const cookie = signedIn.headers["Set-Cookie"]["headcount_session=".length .. $].split(";")[0];
+    auto none = reply(web.serve(testRequest("GET", "/api/company/main/pairs", cookie)));
+    assert(none["server"] == "s-9" && none["company"] == main.uid && none["operations"][0] == "chat" && none["pairs"].length == 0);
+    const token = reply(web.serve(testRequest("POST", "/api/auth/tokens", cookie, `{"label":"script","scope":"read_write"}`)))["token"].get!string;
+    Request scripted(string method, string target, string body = null)
+    {
+        auto req = testRequest(method, target, null, body);
+        req.headers.remove("origin");
+        req.headers["authorization"] = ["Bearer " ~ token];
+        return req;
+    }
+
+    const wanted = `{"company":"` ~ other.uid ~ `"}`;
+    assert(web.serve(scripted("GET", "/api/company/main/pairs")).status == 403);
+    assert(reply(web.serve(scripted("POST", "/api/company/main/pairs/invite", wanted)))["error"] == "Interactive sign-in as a company manager required");
+
+    // An invitation is for the company it names, and is taken up by whoever manages that one.
+    auto invited = reply(web.serve(testRequest("POST", "/api/company/main/pairs/invite", cookie, wanted)));
+    const invitation = invited["invitation"].get!string;
+    assert(invitation.startsWith("hc_pair_") && invited["pair"].get!string.length == 36 && invited["until"].type == Json.Type.string);
+    const taken = `{"invitation":"` ~ invitation ~ `","name":"main"}`;
+    assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/accept", cookie, taken)))["error"] == "This invitation is for another company.");
+    assert(web.serve(scripted("POST", "/api/company/other/pairs/accept", taken)).status == 403);
+    // Whoever manages one company is nobody in the other: its pairs are not theirs to see, make, take up, confirm or end, however often they try.
+    const hers = main.org.hire(Hire(handle: "mona", kind: StaffKind.human)).id;
+    store.setGrant(store.createUser(Registration("mona", Nullable!string.init, "Mona", "correct horse battery")), "main", Nullable!long(hers.value));
+    auto monaIn = web.serve(testRequest("POST", "/api/auth/login", null, `{"login":"mona","password":"correct horse battery"}`));
+    const mona = monaIn.headers["Set-Cookie"]["headcount_session=".length .. $].split(";")[0];
+    foreach (attempt; 0 .. 2)
+    {
+        assert(web.serve(testRequest("GET", "/api/company/other/pairs", mona)).status == 404);
+        foreach (what; ["invite", "accept", "confirm", "end"])
+            assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/" ~ what, mona, taken)))["error"] == "Unknown company");
+        assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/accept", mona, taken)))["error"] == "This invitation is for another company.");
+    }
+    assert(reply(web.serve(testRequest("GET", "/api/company/other/pairs", cookie)))["pairs"].length == 0);
+    auto made = reply(web.serve(testRequest("POST", "/api/company/other/pairs/accept", cookie, taken)))["pair"];
+    assert(made["state"] == "active" && made["name"] == "main" && made["local"] == true && made["peer"]["id"] == "main" && made["peer"]["company"] == main.uid);
+    // What a manager is shown of a pair holds no key.
+    auto shown = web.serve(testRequest("GET", "/api/company/main/pairs", cookie));
+    assert(reply(shown)["pairs"][0]["state"] == "active" && reply(shown)["pairs"][0]["name"] == "other" && reply(shown)["pairs"][0].length == 12
+        && reply(shown)["pairs"][0]["code"].type == Json.Type.null_);
+    // Two companies of one server are known to it, and need no confirming; nor can an access token confirm anything.
+    const ending = `{"pair":"` ~ invited["pair"].get!string ~ `"}`;
+    assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/confirm", cookie, ending)))["error"] == "No acceptance of that pair waits to be confirmed here.");
+    assert(web.serve(scripted("POST", "/api/company/main/pairs/confirm", ending)).status == 403);
+    // Once they are a pair it is no different: tried again by an access token, or by the other company's manager, it is refused as before.
+    assert(web.serve(scripted("POST", "/api/company/other/pairs/accept", taken)).status == 403);
+    assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/end", mona, ending)))["error"] == "Unknown company");
+    assert(reply(web.serve(testRequest("GET", "/api/company/main/pairs", cookie)))["pairs"][0]["state"] == "active");
+
+    // Another server signs in as nobody and is answered only for a key; a sign-in is no key, and every refusal reads the same.
+    foreach (asked; [testRequest("POST", "/api/peer/hello", null, `{"pair":"` ~ invited["pair"].get!string ~ `","word":"x"}`),
+            testRequest("POST", "/api/peer/accept", cookie, `{"pair":"` ~ invited["pair"].get!string ~ `"}`), testRequest("POST", "/api/peer/exchange", null, "not json"),
+            testRequest("POST", "/api/peer/nonsense", null, "{}"), testRequest("GET", "/api/peer/hello")])
+    {
+        asked.headers["x-headcount-proof"] = ["00000000000000000000000000000000000000000000000000000000000000ff"];
+        auto refused = web.serve(asked);
+        assert(refused.status == 403 && refused.text == PAIR_REFUSED && "X-Headcount-Proof" !in refused.headers);
+    }
+
+    // Either side's manager ends it.
+    assert(web.serve(scripted("POST", "/api/company/other/pairs/end", ending)).status == 403);
+    assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/end", cookie, ending)))["pair"]["state"] == "ended");
+    assert(reply(web.serve(testRequest("GET", "/api/company/main/pairs", cookie)))["pairs"][0]["state"] == "ended");
+
+    // A pair with a company of another server is made, and confirmed, by the same people and nobody else: that is settled here, before anything is sent anywhere.
+    const far = `{"server":"s-far","company":"uid-far","name":"far"}`;
+    assert(web.serve(scripted("POST", "/api/company/main/pairs/invite", far)).status == 403);
+    assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/invite", mona, far)))["error"] == "Unknown company");
+    auto farther = reply(web.serve(testRequest("POST", "/api/company/main/pairs/invite", mona, far)));
+    assert(farther["invitation"].get!string.startsWith("hc_pair_"));
+    const confirming = `{"pair":"` ~ farther["pair"].get!string ~ `","code":"AAAA-BBBB-CCCC"}`;
+    foreach (attempt; 0 .. 2)
+    {
+        assert(web.serve(scripted("POST", "/api/company/main/pairs/confirm", confirming)).status == 403);
+        assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/confirm", mona, confirming)))["error"] == "Unknown company");
+        assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/confirm", mona, confirming)))["error"] == "No acceptance of that pair waits to be confirmed here.");
+    }
 }
