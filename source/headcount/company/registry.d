@@ -142,6 +142,11 @@ Opened[] openAll(const Registry r)
     foreach (o; opened)
         foreach (other; opened)
             if (other.company !is o.company) o.company.workdirs.peerHomes ~= other.company.context.home;
+    // One company's records in two homes would be one company to every other server.
+    foreach (i, o; opened)
+        foreach (j, other; opened[0 .. i])
+            if (other.company.uid == o.company.uid)
+                fail("Companies " ~ r.companies[j].id ~ " and " ~ r.companies[i].id ~ " hold the records of one company: one is a copy of the other.");
     return opened;
 }
 
@@ -205,8 +210,18 @@ unittest
     assert(collectExceptionMsg(openAll(list)) == "Company bolt record names a different company");
     record("UPDATE company SET id='bolt'");
     assert(collectExceptionMsg(openAll(settled(parseRegistry(listOf(["acme", acme, "manu"], ["bolt", bolt, "ada"]))))) == "Company bolt has no active local human @ada");
+    // Each is known for good by something of its own, and a copy of one's records is not taken for another company.
+    record("UPDATE company SET uid='one'");
+    {
+        auto first = new DB(new CompanyContext(acme, "acme"));
+        scope (exit) first.close();
+        first.run("UPDATE company SET uid='one'");
+    }
+    assert(collectExceptionMsg(openAll(list)) == "Companies acme and bolt hold the records of one company: one is a copy of the other.");
+    record("UPDATE company SET uid=NULL");
     auto opened = openAll(list);
     scope (exit) foreach (o; opened) o.company.close();
+    assert(opened[0].company.uid == "one" && opened[1].company.uid.length == 36 && opened[1].company.uid == opened[1].company.uid);
     assert(opened.length == 2 && opened[0].name == "The acme" && opened[1].company.context.id == "bolt" && opened[1].operator.value > 0);
     assert(opened[0].company.workdirs.peerHomes == [opened[1].company.context.home] && opened[0].company.workdirs.refused(buildPath(bolt, "homes")));
 }
