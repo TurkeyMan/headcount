@@ -714,7 +714,7 @@ tool('milestone_set', 'Add a milestone to a project (omit id), or update one (ti
   project: z.string(), id: z.number().optional(), title: z.string().optional(), due_at: z.string().optional().describe('ISO date'), status: z.enum(['open', 'done', 'dropped']).optional(),
 }, (c, a) => c.h.setMilestone({ ...a, by: c.staffId }));
 
-tool('status_update', 'Record a short factual progress or focus change in your activity stream. Use only for meaningful changes; avoid secrets, private conversation text and repetitive updates. Does not change ticket now/status/log or replace rest_note. Identical immediate repeats within 60 seconds return recorded=false; explicit subscribers may receive notices.', {
+tool('status_update', 'When work starts or changes, tell a manager what you are doing in one plain line. Aim for under 100 characters. Skip repeats, IDs, secrets and private chat text. Does not change ticket now/status/log or replace rest_note. Identical immediate repeats within 60 seconds return recorded=false; explicit subscribers may receive notices.', {
   text: z.string().describe('One concise factual line, max 240 characters'),
   ticket: id('Your currently assigned open ticket; defaults to a still-authorized current session ticket').optional(),
 }, (c, a) => c.h.statusUpdate({ by: c.staffId, session_id: c.sessionId, ticket_id: a.ticket !== undefined ? parseId(a.ticket) : undefined, text: a.text }));
@@ -744,7 +744,7 @@ tool('ask_assistance', 'Ask a human for a one-off action only they can do: plug 
   refs: z.array(z.string()).optional().describe('Things worth opening first: tickets (T-12), conversations (C-5), articles (kb:slug), vault items (V-3)'),
   to: z.string().optional().describe('"human" (default: the nearest human), "manager", or a handle'), ticket: id('Related ticket').optional(),
 }, (c, a) => c.h.askAssistance({ by: c.staffId, to: a.to, working_on: a.working_on, summary: a.summary, instructions: a.instructions, outcomes: a.outcomes, refs: a.refs, ticket_id: a.ticket ? parseId(a.ticket) : undefined, session_id: c.sessionId }));
-tool('rest_note', `Before ending a turn with work still open, record why you are stopping. It shows on your waiting card until you next work, and it stops the host nudging you. Categories: ${Object.entries(REST_CATEGORIES).map(([k, v]) => `${k} (${v.help})`).join('; ')}.`, {
+tool('rest_note', `When stopping with work open, say what you need next in plain words. Aim for under 100 characters including the waiting prefix. Leave progress reports and IDs out of the reason. This updates your waiting card and stops nudges. Categories: ${Object.entries(REST_CATEGORIES).map(([k, v]) => `${k} (${v.help})`).join('; ')}.`, {
   category: z.enum(Object.keys(REST_CATEGORIES) as [string, ...string[]]),
   reason: z.string().optional().describe('One line: why. Required for blocked, needs-human and other'),
   on: z.string().optional().describe('Who or what you wait on: @handle, D-n, T-n or C-n. Required for waiting (@handle, review T-n or decision D-n); for blocked, who can resolve it (@handle)'),
