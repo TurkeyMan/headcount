@@ -1569,3 +1569,196 @@ unittest
     assert(collectExceptionMsg(ask("GET", "/api/conversation/1", manu, Json.undefined, ["before_id": "x"])) == "Invalid before_id");
     assert(collectExceptionMsg(ask("GET", "/api/conversation/1", manu, Json.undefined, ["after": "2"])) == "before and after counts need around_id");
 }
+
+// "Check now", pressed in each of two companies of one server that share a sign-in. The route answers when what was
+// found is in the company that asked, and the accounts list then shows it there: the time and the outcome, and of the
+// reason only what is that company's to read.
+unittest
+{
+    import core.atomic : atomicLoad, atomicOp;
+    import core.time : MonoTime, msecs, seconds;
+    import std.digest.sha : sha256Of;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+    import std.uuid : randomUUID;
+
+    import vibe.core.core : setTimer;
+
+    import headcount.agent : AccountKind, UsageReading;
+    import headcount.company : testCompany;
+    import headcount.company.accounts : AccountSpec;
+    import headcount.company.host : Host, HostState;
+    import headcount.company.org : Hire;
+    import headcount.host.mailbox : Mailbox;
+    import headcount.host.signins : FAILED_ELSEWHERE, SignIns;
+    import headcount.host.usage : UsageWatch;
+    import headcount.web.files : WebFiles;
+    import headcount.web.server : Mount, testRequest, Web;
+    import headcount.web.signin : Grant, Registration, SignIn;
+
+    // A host as far as the route knows one: asked for a new reading, it asks its company's usage watch, as the real one does.
+    static final class Reads : Host
+    {
+        UsageWatch watch;
+
+        this(UsageWatch watch)
+        {
+            this.watch = watch;
+        }
+
+        HostState state() => HostState(1, "2026-01-01T00:00:00.000Z", true);
+        void restart(StaffId by) {}
+        void refreshUsage(string account = null)
+        {
+            watch.refresh(account, true);
+        }
+
+        size_t usagePending() => watch.pending;
+    }
+
+    const dir = buildPath(tempDir, "headcount-check-now-" ~ randomUUID().toString);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    write(buildPath(dir, "index.html"), "<p>app");
+    auto acme = testCompany(), bolt = testCompany();
+    scope (exit) acme.close();
+    scope (exit) bolt.close();
+    auto store = new SignIn(buildPath(dir, "auth.db"));
+    scope (exit) store.close();
+    store.hasher = (string password, const ubyte[] salt) => sha256Of(cast(const(ubyte)[]) password ~ salt).dup;
+    Grant[] grants;
+    foreach (i, company; [acme, bolt])
+    {
+        AccountSpec spec = {name: "main", provider: "claude", kind: AccountKind.profile, value: "C:/profiles/main"};
+        company.accounts.define(spec);
+        grants ~= Grant(0, i ? "bolt" : "acme", company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id.value);
+    }
+    store.createUser(Registration("manu", Nullable!string.init, "Manu", "correct horse battery"), Nullable!(Grant[])(grants));
+
+    static struct Answer
+    {
+        string plan, error;
+    }
+
+    // What the client says next, and how often each company's host started it. A reading runs on a thread of its own:
+    // the answer is changed only while none is running.
+    Answer next;
+    shared int[2] started;
+    string[] said;
+    auto signIns = new SignIns((line) { said ~= line; }, ["USERPROFILE": "C:/Users/op"]);
+    auto mail = new Mailbox;
+    UsageWatch watching(Company company, size_t which)
+    {
+        auto watch = new UsageWatch(company, mail, (line) { said ~= line; });
+        watch.read = (const Account a, string[string] env, string cwd) {
+            atomicOp!"+="(started[which], 1);
+            UsageReading r;
+            r.checked_at = now();
+            r.ok = !next.error.length;
+            if (r.ok) r.plan = next.plan;
+            else r.error = next.error;
+            return r;
+        };
+        // As a host joins: host/package.d.
+        signIns.join(company, (string account) { watch.refresh(account); });
+        watch.elsewhere = (const Account a, bool asked) => signIns.readElsewhere(company, a, asked);
+        company.host.running = new Reads(watch);
+        return watch;
+    }
+
+    auto watches = [watching(acme, 0), watching(bolt, 1)];
+
+    // The hosts' passes, on the server's loop while the route waits: what the readers found is stored, and what the
+    // companies have is compared. A real host compares every few seconds; here every pass does.
+    string[] failures;
+    long passes;
+    void delegate() turn = {
+        try
+        {
+            mail.drain();
+            signIns.pass(MonoTime.currTime + (++passes * 10).seconds);
+        }
+        catch (Exception e) failures ~= e.msg;
+    };
+    auto ticking = setTimer(20.msecs, turn, true);
+    scope (exit) ticking.stop();
+
+    auto web = new Web(store, [Mount("acme", "Acme", acme), Mount("bolt", "Bolt", bolt)], new WebFiles(dir));
+    web.routes = companyRoutes();
+    const signedIn = web.serve(testRequest("POST", "/api/auth/login", null, `{"login":"manu","password":"correct horse battery"}`));
+    const cookie = signedIn.headers["Set-Cookie"].matchFirst(ctRegex!`=([^;]+)`)[1].idup;
+
+    // A company's accounts as the page reads them, and the line of `main` among them.
+    string listed(string company)
+    {
+        const got = web.serve(testRequest("GET", "/api/company/" ~ company ~ "/accounts", cookie));
+        assert(got.status == 200, got.text);
+        return got.text.idup;
+    }
+
+    Json row(string company) => parseJsonString(listed(company))["accounts"][].filter!(r => r["name"] == "main").front;
+
+    // Check now, pressed in a company: what the route answers, long before it would give up, and with no reading left running.
+    string asked;
+    Json checkNow(string company, int status)
+    {
+        asked = now();
+        const from = MonoTime.currTime;
+        const got = web.serve(testRequest("POST", "/api/company/" ~ company ~ "/accounts/refresh", cookie, `{"name":"main"}`));
+        assert(got.status == status, got.text);
+        assert(MonoTime.currTime - from < 30.seconds && !watches[0].pending && !watches[1].pending);
+        return parseJsonString(got.text.idup);
+    }
+
+    bool since(Json at) => at.type == Json.Type.string && at.get!string >= asked;
+    enum PRIVATE = "Claude Code could not be started: C:/companies/acme/tools/claude.cmd is not there";
+
+    // Nobody is signed in, and no reading was ever taken. Pressed in the second company: the first reads, once, and
+    // the route answers when the second has what it found. Both lists show it, with the time it was tried.
+    next = Answer(null, "Not signed in");
+    assert(checkNow("bolt", 400)["error"] == "The usage of main could not be read: Not signed in.");
+    foreach (company; ["acme", "bolt"])
+    {
+        auto r = row(company);
+        assert(r["usage"]["ok"] == false && r["usage"]["error"] == "Not signed in" && since(r["usage"]["checked_at"]) && since(r["checked_at"]), r.toString);
+    }
+    assert(row("acme")["usage"]["checked_at"] == row("bolt")["usage"]["checked_at"] && atomicLoad(started[0]) == 1 && atomicLoad(started[1]) == 0);
+
+    // A reason that belongs to the company that read. Its own list has it; the other's says only that the reading
+    // failed there; and whoever presses is answered in the words of their own company.
+    next = Answer(null, PRIVATE);
+    assert(checkNow("bolt", 400)["error"] == "The usage of main could not be read: " ~ FAILED_ELSEWHERE ~ ".");
+    assert(row("bolt")["usage"]["error"] == FAILED_ELSEWHERE && since(row("bolt")["usage"]["checked_at"]) && row("acme")["usage"]["error"] == PRIVATE);
+    assert(!listed("bolt").canFind("C:/companies") && !listed("bolt").canFind("could not be started"));
+    assert(checkNow("acme", 400)["error"] == "The usage of main could not be read: " ~ PRIVATE ~ ".");
+    assert(row("bolt")["usage"]["error"] == FAILED_ELSEWHERE && since(row("bolt")["usage"]["checked_at"]) && since(row("bolt")["checked_at"]));
+    assert(!listed("bolt").canFind("C:/companies") && !listed("bolt").canFind("could not be started"));
+
+    // Signed in again. Pressed in the second company, both have the new reading, and nothing of the failures.
+    next = Answer("max", null);
+    assert(checkNow("bolt", 200)["ok"] == true);
+    foreach (company; ["acme", "bolt"])
+    {
+        auto r = row(company);
+        assert(r["usage"]["ok"] == true && r["usage"]["plan"] == "max" && since(r["usage"]["checked_at"]) && since(r["checked_at"]), r.toString);
+        assert(r["usage"]["failed_probe"].type != Json.Type.object, r.toString);
+    }
+    const good = row("acme")["usage"]["checked_at"].get!string;
+    assert(row("bolt")["usage"]["checked_at"] == good);
+
+    // A reading that fails after a good one. The figures stay in both, and the failure is noted beside them, with its
+    // time, in each company's own words; the one who pressed is told so, and when what is shown was read.
+    next = Answer(null, PRIVATE);
+    assert(checkNow("bolt", 400)["error"] == "The usage of main could not be read: " ~ FAILED_ELSEWHERE ~ ". What is shown was read at " ~ good ~ ".");
+    foreach (company; ["acme", "bolt"])
+    {
+        auto r = row(company);
+        assert(r["usage"]["ok"] == true && r["usage"]["plan"] == "max" && r["usage"]["checked_at"] == good && since(r["checked_at"]), r.toString);
+        assert(since(r["usage"]["failed_probe"]["at"]) && r["usage"]["failed_probe"]["error"] == (company == "acme" ? PRIVATE : FAILED_ELSEWHERE), r.toString);
+    }
+    assert(!listed("bolt").canFind("C:/companies") && !listed("bolt").canFind("could not be started"));
+
+    // Every reading was taken by the first company, one for each time it was asked; none failed to be stored.
+    assert(atomicLoad(started[0]) == 5 && atomicLoad(started[1]) == 0 && !failures.length, failures.to!string);
+    assert(!said.any!(line => line.canFind("not stored")), said.to!string);
+}

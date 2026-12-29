@@ -112,8 +112,6 @@ final class HostLoop : Host
         settle.limited = (const Account a) { usage.soon(); };
         if (auto signIns = options.signIns)
         {
-            // A reading that fails here must not hide a good one another company gave.
-            company.accounts.keepSuccessfulUsage = true;
             signIns.join(company, (string account) { usage.refresh(account); });
             usage.elsewhere = (const Account a, bool asked) => signIns.readElsewhere(company, a, asked);
             settle.limited = (const Account a) {
