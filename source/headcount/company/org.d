@@ -387,6 +387,12 @@ final class Org
         return s.kind == StaffKind.human || seatsOf(s.id).any!(p => p.can_manage);
     }
 
+    /// Whether this person may merge pull requests now.
+    bool mayMerge(const Staff s)
+    {
+        return s.status == StaffStatus.active && canManage(s);
+    }
+
     /// Shell access can grant the host's OS privileges, so it takes a human in a managing role.
     bool canManageCodexSandbox(const Staff s)
     {

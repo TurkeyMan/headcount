@@ -65,12 +65,13 @@ struct ProjectDefine
     @doc("One line: where the project is at") Nullable!string now;
     Nullable!Health health;
     Nullable!ProjectStatus status;
+    @doc("Who merges its pull requests, if a manager: told of their sign-offs at once. Empty clears it. Grants no rights.") Nullable!string merger;
 }
 
 @tool("project_define", "Create a project, or update its at-a-glance state. Project managers keep `now` (one line) and `health` current. Use item_add with on \"P:slug\" for project-level scope and risks, and a KB article (linked with link_add) for a durable charter. Status lives in now, health and items, not in KB articles.")
 string projectDefine(ref Caller c, ProjectDefine a)
 {
-    return c.company.tickets.renderProject(c.company.projects.define(DefineProject(c.staff, a.slug, a.name, a.description, a.lead, a.now, a.health, a.status)).slug);
+    return c.company.tickets.renderProject(c.company.projects.define(DefineProject(c.staff, a.slug, a.name, a.description, a.lead, a.now, a.health, a.status, a.merger)).slug);
 }
 
 struct MilestoneSet

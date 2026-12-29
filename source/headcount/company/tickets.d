@@ -616,6 +616,7 @@ final class Tickets
                     transitioned && !parent.isNull ? parent.get.assignee_id.get(StaffId.init) : StaffId.init,
                     exception && !parent.isNull ? parent.get.owner_id.get(StaffId.init) : StaffId.init,
                 ],
+                nextUp: signedOff ? finishers(after, signoff.get) : null,
                 fyiNotify: landed ? landingExperts(after, by) ~ reviewersOf(id) : null, summary: summary));
             // A prerequisite closing, or the explicit blocker clearing, may free work: its assignee is told.
             if (!closed(before.status) && closed(after.status))
@@ -864,6 +865,25 @@ final class Tickets
         return found;
     }
 
+    /**
+     * Whose step a sign-off is. With a pull request to merge it is that of whoever is recorded as merging in the ticket's
+     * project: nothing else says who does, so with none recorded, or one who may not merge, it is nobody's in particular and all
+     * are told as usual. With none it is the owner's, who closes the ticket.
+     */
+    private StaffId[] finishers(const Ticket t, const Signoff signoff)
+    {
+        StaffId[] next;
+        if (!company.reviews.leavesPull(t, signoff)) next ~= t.owner_id.get(StaffId.init);
+        else if (!t.project_id.isNull)
+        {
+            const merger = company.projects.get(t.project_id.get).merger_id;
+            if (!merger.isNull && company.org.mayMerge(company.org.staff(merger.get))) next ~= merger.get;
+        }
+        // An owner who is also the assignee hears of a verdict only through this.
+        if (signoff.mode == SignoffMode.review && t.assignee_id == t.owner_id) next ~= t.owner_id.get(StaffId.init);
+        return next;
+    }
+
     private void tellUnblocked(const Ticket t, Nullable!Ticket prerequisite)
     {
         if (closed(t.status) || blockers(t).length) return;
@@ -875,8 +895,8 @@ final class Tickets
             payload["prerequisite_id"] = prerequisite.get.id.toJson;
             payload["prerequisite_status"] = prerequisite.get.status;
         }
-        company.events.emit(Emit(type: "ticket.unblocked", entity: company.refer(t.id), notify: [t.assignee_id.get(StaffId.init)], project_id: t.project_id,
-            tags: company.tags.of(company.refer(t.id)), delivery: Delivery.batched, urgent: t.priority == Priority.urgent, payload: payload,
+        company.events.emit(Emit(type: "ticket.unblocked", entity: company.refer(t.id), nextUp: [t.assignee_id.get(StaffId.init)], project_id: t.project_id,
+            tags: company.tags.of(company.refer(t.id)), delivery: Delivery.batched, payload: payload,
             summary: "T-" ~ t.id.to!string ~ ` "` ~ t.title ~ `" is unblocked because ` ~ reason ~ "."));
     }
 
@@ -1008,7 +1028,8 @@ final class Tickets
     {
         auto p = company.projects.get(reference);
         auto lead = company.org.handleOf(p.lead_id);
-        string[] lines = ["P:" ~ p.slug ~ " " ~ p.name ~ " — " ~ p.health ~ (p.status != ProjectStatus.active ? " · " ~ p.status : "") ~ " · lead " ~ (lead.length ? lead : "none")];
+        string[] lines = ["P:" ~ p.slug ~ " " ~ p.name ~ " — " ~ p.health ~ (p.status != ProjectStatus.active ? " · " ~ p.status : "") ~ " · lead " ~ (lead.length ? lead : "none")
+            ~ (p.merger_id.isNull ? "" : " · merges " ~ company.org.handleOf(p.merger_id))];
         if (p.now.length) lines ~= "Now: " ~ p.now;
         if (p.description.length) lines ~= excerpt(p.description, 400);
         auto milestones = db.list!Milestone("SELECT * FROM milestones WHERE project_id=? ORDER BY due_at IS NULL, due_at, id", p.id);
@@ -1298,8 +1319,10 @@ unittest
     auto company = testCompany();
     const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id;
     company.org.hire(Hire(handle: "ada", kind: StaffKind.agent));
+    const bob = company.org.hire(Hire(handle: "bob", kind: StaffKind.agent)).id;
+    company.db.run("INSERT INTO subscriptions (staff_id,target_type,target,created_at) VALUES (?,'event_type','ticket.unblocked',?)", bob, now());
     const first = company.tickets.create(CreateTicket(by: manu, title: "Lay the pipe"));
-    const second = company.tickets.create(CreateTicket(by: manu, title: "Turn it on", assignee: "ada", depends_on: [first]));
+    const second = company.tickets.create(CreateTicket(by: manu, title: "Turn it on", assignee: "ada", depends_on: [first], priority: Priority.urgent));
     auto waiting = company.tickets.get(second);
     assert(company.tickets.dependencies(second).length == 1 && company.tickets.blockers(waiting) == [Blocker(kind: BlockerKind.dependency,
         ref_: Nullable!string("T-1"), title: Nullable!string("Lay the pipe"), status: Nullable!TicketStatus(company.tickets.get(first).status))]);
@@ -1310,5 +1333,8 @@ unittest
     assert(!company.tickets.blockers(waiting).length && !company.tickets.ticketLine(waiting).canFind("blocked by"));
     const told = company.db.get("SELECT summary, payload FROM events WHERE type='ticket.unblocked'");
     assert(told["summary"] == `T-2 "Turn it on" is unblocked because T-1 was cancelled.` && told["payload"].get!string.canFind(`"prerequisite_status":"cancelled"`));
+    // It goes out at once to the assignee alone, however urgent the ticket is.
+    assert(company.db.all("SELECT s.handle, n.urgent FROM notices n JOIN staff s ON s.id=n.staff_id JOIN events e ON e.id=n.event_id WHERE e.type='ticket.unblocked' ORDER BY n.id")
+        .map!(n => n["handle"].get!string ~ n["urgent"].get!long.to!string).array == ["ada1", "bob0"]);
     assert(!company.tickets.blockers(company.tickets.get(first)).length); // closed: blocked by nothing
 }

@@ -375,6 +375,7 @@ final class DB
             ensureColumn(table, "workdirs_version", "INTEGER NOT NULL DEFAULT 0");
         }
         ensureColumn("sessions", "role_workdir_ids", "TEXT NOT NULL DEFAULT '[]'");
+        ensureColumn("projects", "merger_id", "INTEGER REFERENCES staff(id)"); // who merges its pull requests and is told of their sign-offs at once
         ensureColumn("projects", "startup_guidance", "TEXT NOT NULL DEFAULT ''");
         ensureColumn("startup_guidance", "review_criteria", "TEXT NOT NULL DEFAULT '[]'"); // ordered [{id,text}] every review must answer
         ensureColumn("projects", "review_criteria", "TEXT NOT NULL DEFAULT '[]'");

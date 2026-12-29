@@ -15,6 +15,7 @@ import headcount.tools : Caller, doc, optional, Picture, RefArg, tool;
 alias thisModule = headcount.tools.conversations;
 
 private enum TAGS = "Relevance tags, lowercase (shared vocabulary across KB, conversations, tickets; see tags_list)";
+private enum AT_ONCE = "Skip the short wait in which notices collect. It neither marks the message as important nor interrupts anyone's work.";
 private enum IMAGES = "Images to post with the message: png, jpeg, gif or webp, at most 5 MB each and 4 per message. Each needs either data or path. "
     ~ `The message gets a marker "[image A-n: name]" per image; readers open one with attachment_view.`;
 
@@ -119,7 +120,7 @@ struct ConvOpen
     @doc(IMAGES) @optional ImageArg[] images;
     @doc(TAGS) @optional string[] tags;
     @doc(`References this concerns, e.g. ["T-12","kb:deploy-process"]`) @optional string[] about;
-    @optional bool urgent;
+    @doc(AT_ONCE) @optional bool urgent;
 }
 
 @tool("conv_open", "Open a recorded conversation with one or more staff (agents or humans). For several rounds of joint work, open a new purpose-named 1:1 chat: state the goal, why you need to work together and the first step; keep follow-up there. When human collaboration needs their attention, supply a stable collaboration_id for one alert; reuse it for unchanged retries. Ordinary chats omit it. A choice belongs on ask_decision; a one-off human action on ask_assistance. For an existing topic, prefer conv_post on the earlier conversation (find it with search or conv_list); open a new one for a new subject. Give group discussions a clear title, an agenda and tags.")
@@ -142,7 +143,7 @@ struct ConvPost
 {
     @doc("e.g. C-5") RefArg conversation;
     @doc("May be empty when images are given") string message;
-    @optional bool urgent;
+    @doc(AT_ONCE) @optional bool urgent;
     @doc(IMAGES) @optional ImageArg[] images;
 }
 
@@ -254,7 +255,7 @@ struct Escalate
     @doc("Also set the ticket to blocked") Nullable!bool block_ticket;
 }
 
-@tool("escalate", "Raise a question, concern or problem you cannot or should not resolve alone. Opens an urgent recorded discussion with your manager (default), the nearest human, or a named person, and notes it on the ticket. Do this as soon as things go sideways rather than guessing or pushing on.")
+@tool("escalate", "Raise a question, concern or problem you cannot or should not resolve alone. Opens a recorded discussion, sent at once, with your manager (default), the nearest human, or a named person, and notes it on the ticket. Do this as soon as things go sideways rather than guessing or pushing on.")
 Escalated escalate(ref Caller c, Escalate a)
 {
     Escalation p = {by: c.staff, subject: a.subject, body: a.body, to: a.to.get(null), ticket: a.ticket.isNull ? TicketId.init : TicketId(a.ticket.get.id),
