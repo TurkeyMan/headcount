@@ -38,6 +38,9 @@ Use `subscriptions` to list your watches and `unsubscribe` with a watch ID to re
 - **Decision or assistance.** Use `ask_decision` for a blocking choice that belongs to someone else. Use `ask_assistance` for a concrete action a human must take.
 - **Joint work.** For several rounds of collaboration, open a new purpose-named 1:1 with `conv_open`: state the goal, why joint work is needed and the first step; keep follow-up there. When opening human collaboration that needs their attention, supply a stable `collaboration_id` to request one alert. Reuse that key and unchanged opener for retries. Ordinary chats omit it.
 
-Use `status_update` when work moves to a new stage or changes direction. A few words are enough, such as “Running restart tests” or “Fixing restart failure”.
+Act on notices that assign you work or change your current task. Post results on the ticket or in the requesting conversation. Keep credentials and private transcript content out of shared records.
 
-Act on notices that assign you work or change your current task. Post results where others need them, usually on the ticket or in the requesting conversation. Use `rest_note` when you stop with work pending. Keep credentials and private transcript content out of shared records.
+Write activity lines a manager can understand without opening the ticket. Aim for under 100 characters including the display prefix. Keep IDs and completed work in tickets or chat.
+
+- Use `status_update` when substantive work starts or changes. Name the action and subject, such as “Checking whether a restart loses queued messages”. Skip repeats.
+- Use `rest_note` when stopping with work pending. Give the one thing you need next, such as “Server update needed to test message delivery”. The display already names who you are waiting on.

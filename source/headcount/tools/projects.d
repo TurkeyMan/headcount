@@ -95,7 +95,7 @@ struct StatusUpdateArgs
     @doc("Your currently assigned open ticket; defaults to a still-authorized current session ticket") Nullable!RefArg ticket;
 }
 
-@tool("status_update", "Record a short factual progress or focus change in your activity stream. Use only for meaningful changes; avoid secrets, private conversation text and repetitive updates. Does not change ticket now/status/log or replace rest_note. Identical immediate repeats within 60 seconds return recorded=false; explicit subscribers may receive notices.")
+@tool("status_update", "When work starts or changes, tell a manager what you are doing in one plain line. Aim for under 100 characters. Skip repeats, IDs, secrets and private chat text. Does not change ticket now/status/log or replace rest_note. Identical immediate repeats within 60 seconds return recorded=false; explicit subscribers may receive notices.")
 auto statusUpdate(ref Caller c, StatusUpdateArgs a)
 {
     StatusUpdate p = {by: c.staff, session_id: c.session ? Nullable!SessionId(c.session) : Nullable!SessionId.init,
@@ -133,7 +133,7 @@ private string restCategories()
     return text;
 }
 
-@tool("rest_note", "Before ending a turn with work still open, record why you are stopping. It shows on your waiting card until you next work, and it stops the host nudging you. Categories: " ~ restCategories() ~ ".")
+@tool("rest_note", "When stopping with work open, say what you need next in plain words. Aim for under 100 characters including the waiting prefix. Leave progress reports and IDs out of the reason. This updates your waiting card and stops nudges. Categories: " ~ restCategories() ~ ".")
 string restNote(ref Caller c, RestNote a)
 {
     Stopping p = {by: c.staff, session: c.session, category: cast(string) a.category, reason: a.reason.get(null), on: a.on.get(null),
