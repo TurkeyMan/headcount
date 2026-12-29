@@ -246,7 +246,7 @@ private int run(string[] args)
         import vibe.core.core : exitEventLoop, runEventLoop, setTaskStackSize;
         import headcount.web.api : companyRoutes, hostSharedFolders;
         import headcount.web.files : WebFiles;
-        import headcount.pairs : Pairs, Party;
+        import headcount.pairs : Pairs, PairUser, Party;
         import headcount.web.server : exactOrigin, listen, Mount, Web;
         import headcount.web.signin : rememberLifetime;
 
@@ -383,6 +383,19 @@ private int run(string[] args)
             };
             web.pairs = pairs;
             foreach (c; companies) c.company.pairs = pairs;
+            // Chats between companies go over their pairs. One begun before there were pairs names the other company by its ID here.
+            pairs.find = (string uid, string operation) {
+                if (operation == "chat")
+                    foreach (m; mounts)
+                        if (m.company.uid == uid) return cast(PairUser) m.company.peerChats;
+                return cast(PairUser) null;
+            };
+            foreach (c; companies)
+                c.company.peerChats.known = (string id) {
+                    foreach (m; mounts)
+                        if (m.id == id && m.company.uid.length) return Party(web.serverId, m.company.uid, m.id, m.name);
+                    return Party.init;
+                };
         }
         if (paused && company.sessions.hold().isNull)
             company.sessions.holdAll(StaffId(company.db.get("SELECT owner_id FROM company")["owner_id"].get!long), true);
@@ -437,7 +450,6 @@ private int run(string[] args)
             auto room = new Room(most);
             // Companies that run on the same sign-in share what each learns of its usage and its limits.
             auto signIns = companies.length > 1 ? new SignIns((string line) => say(line)) : null;
-            Company[string] running;
             // Each call has its own `one`, which what it makes goes on using.
             HostLoop hostOf(Company one)
             {
@@ -458,11 +470,6 @@ private int run(string[] args)
                     options.serveCompany = company.db.context.id;
                     options.held = () => !company.sessions.hold().isNull;
                 }
-                // Chats between companies are carried only to one whose agents run here.
-                one.peerChats.route = (string there) {
-                    auto peer = there in running;
-                    return peer is null || *peer is one ? null : *peer;
-                };
                 return new HostLoop(one, options);
             }
 
@@ -478,7 +485,6 @@ private int run(string[] args)
                     continue;
                 }
                 hosts ~= host;
-                running[c.company.db.context.id] = c.company;
             }
             // A request that waits for the host sleeps as a task, and the host goes on.
             import core.time : Duration;

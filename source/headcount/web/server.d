@@ -1582,4 +1582,21 @@ unittest
         assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/confirm", mona, confirming)))["error"] == "Unknown company");
         assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/confirm", mona, confirming)))["error"] == "No acceptance of that pair waits to be confirmed here.");
     }
+
+    // A manager sees which companies the chats of theirs are with, by what IDs to pair with them and how much waits, and may give up what waits. Nobody else.
+    const chat = main.db.insert("INSERT INTO conversations (title,kind,created_by,created_at,updated_at) VALUES ('Across','chat',?,'2026-12-29T00:00:00.000Z','2026-12-29T00:00:00.000Z')", here);
+    main.db.run("INSERT INTO peer_chats (conversation_id,link,local_staff,peer_company,peer_staff,peer_handle,peer_server,peer_uid) VALUES (?,'link-1',?,'other',0,'manu','s-9',?)", chat, here, other.uid);
+    main.db.run("INSERT INTO peer_chat_outbox (delivery,conversation_id,message_id,opening,urgent) VALUES ('d-1',?,NULL,1,0)", chat);
+    auto withOther = reply(web.serve(testRequest("GET", "/api/company/main/pairs", cookie)))["chats"];
+    assert(withOther.length == 1 && withOther[0].length == 7 && withOther[0]["name"] == "other" && withOther[0]["server"] == "s-9" && withOther[0]["company"] == other.uid
+        && withOther[0]["paired"] == false && withOther[0]["chats"] == 1 && withOther[0]["waiting"] == 1 && withOther[0]["since"] == "2026-12-29T00:00:00.000Z");
+    const giving = `{"name":"other","server":"s-9","company":"` ~ other.uid ~ `"}`;
+    foreach (attempt; 0 .. 2)
+    {
+        assert(web.serve(scripted("POST", "/api/company/main/pairs/drop", giving)).status == 403);
+        assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/drop", mona, giving)))["error"] == "Unknown company");
+    }
+    assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/drop", cookie, giving)))["dropped"] == 1);
+    assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/drop", cookie, giving)))["dropped"] == 0);
+    assert(reply(web.serve(testRequest("GET", "/api/company/main/pairs", cookie)))["chats"][0]["waiting"] == 0);
 }

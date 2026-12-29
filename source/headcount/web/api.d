@@ -934,9 +934,14 @@ Route[] companyRoutes()
             Json[] list, kinds;
             foreach (p; pairs.list(us)) list ~= pairJson(p);
             foreach (o; OPERATIONS) kinds ~= Json(o);
-            return Json(["server": Json(pairs.serverId), "company": Json(us), "operations": Json(kinds), "pairs": Json(list)]);
+            // The other companies this one has chats with, paired or not, and how much waits to go to each: never whose chats or what is in them.
+            Json[] chats;
+            foreach (p; call.company.peerChats.peers())
+                chats ~= Json(["name": Json(p.name), "server": p.server.isNull ? Json(null) : Json(p.server.get), "company": p.company.isNull ? Json(null) : Json(p.company.get),
+                    "paired": Json(p.paired), "chats": Json(p.chats), "waiting": Json(p.waiting), "since": p.since.isNull ? Json(null) : Json(p.since.get)]);
+            return Json(["server": Json(pairs.serverId), "company": Json(us), "operations": Json(kinds), "pairs": Json(list), "chats": Json(chats)]);
         }, 0, null, true),
-        Route("POST", cast(Regex!char) ctRegex!`^/api/pairs/(invite|accept|confirm|end)$`, (ref Call call) {
+        Route("POST", cast(Regex!char) ctRegex!`^/api/pairs/(invite|accept|confirm|end|drop)$`, (ref Call call) {
             auto pairs = pairsOf(call);
             const us = call.company.uid, by = call.company.org.staff(call.staff).handle;
             auto b = call.body;
@@ -952,6 +957,7 @@ Route[] companyRoutes()
             }
             if (call.captures[0] == "accept") return Json(["pair": pairJson(pairs.accept(us, by, said("invitation"), said("name")))]);
             if (call.captures[0] == "confirm") return Json(["pair": pairJson(pairs.confirm(us, said("pair"), said("code"), by))]);
+            if (call.captures[0] == "drop") return Json(["dropped": Json(call.company.peerChats.drop(said("name"), said("server"), said("company"), call.staff))]);
             return Json(["pair": pairJson(pairs.end(us, said("pair"), by))]);
         }, 16_384, null, true),
         reading(ctRegex!`^/api/forge/accounts$`, (ref Call call) {
