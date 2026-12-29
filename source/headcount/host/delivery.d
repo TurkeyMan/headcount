@@ -34,7 +34,7 @@ private immutable TICKET_STARTS = ["ticket.unblocked", "ticket.assigned", "ticke
 private string noticeText(const PendingNotice[] notices, bool midTurn)
 {
     string lines;
-    foreach (i, n; notices) lines ~= (i ? "\n" : "") ~ (i + 1).to!string ~ ". " ~ (n.urgent ? "(URGENT) " : "") ~ n.body;
+    foreach (i, n; notices) lines ~= (i ? "\n" : "") ~ (i + 1).to!string ~ ". " ~ (n.urgent ? "(sent at once) " : "") ~ n.body;
     return "[Harness notices" ~ (midTurn ? " arriving while you work" : "") ~ ": " ~ notices.length.to!string ~ " new]\n" ~ lines ~ "\n\n"
         ~ "These are automated notices from the harness, not a person speaking in this session. "
         ~ (midTurn ? "Take them into account now: if they change what you are doing, adjust; if they need an action, do it through the harness tools; then carry on with your work."
@@ -355,12 +355,12 @@ final class Delivery
 
 unittest
 {
-    import core.time : hours;
+    import core.time : hours, minutes;
     import std.datetime.systime : Clock;
     import std.datetime.timezone : UTC;
 
     import headcount.company : testCompany, testPosition;
-    import headcount.company.events : Emit;
+    import headcount.company.events : Emit, Manner = Delivery;
     import headcount.company.org : Hire;
 
     import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir;
@@ -398,7 +398,7 @@ unittest
     const told = PendingNotice(NoticeId(2), true, "T-1 changed.", "", "ticket.updated", Entity.ticket, 1);
     const five = Nullable!SessionId(SessionId(5));
     const text = deliveryText([typed, told], false, five);
-    assert(text.canFind("Look at this.\n\n[Harness notices: 1 new]\n1. (URGENT) T-1 changed.\n\nThese are automated notices") && deliveryText([typed], false, Nullable!SessionId.init) == "");
+    assert(text.canFind("Look at this.\n\n[Harness notices: 1 new]\n1. (sent at once) T-1 changed.\n\nThese are automated notices") && deliveryText([typed], false, Nullable!SessionId.init) == "");
     assert(deliveryText([told], true, five).canFind("[Harness notices arriving while you work: 1 new]"));
     assert(noticeWake([typed, told], five, n => false) == [WakeCause.typed, WakeCause.notice] && noticeWake(null, five, n => true) == [WakeCause.notice]);
 
@@ -464,4 +464,26 @@ unittest
     delivery.pass(later + 2.hours);
     assert(company.sessions.active(ada).get.prompt.get("").canFind("1. Again.") && company.events.carriedBy(running).canFind(given[0]));
     assert(!company.db.get("SELECT 1 FROM notices WHERE staff_id=? AND delivered_at IS NULL", ada).found);
+
+    // Whose step is next hears of it at the next pass, idle or working, and once; whoever else hears of it is woken when the batch is due.
+    testPosition(company, "desk", "Desk", PositionId.init, "standing");
+    const cy = company.org.hire(Hire(handle: "cy", kind: StaffKind.agent, position: "desk", manager: "manu")).id;
+    company.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE staff_id=?", ada);
+    const start = Clock.currTime(UTC());
+    Emit step = {type: "ticket.signed_off", entity: company.refer(Entity.ticket, 1), actor: manu, summary: "Signed off.", notify: [cy], nextUp: [ada], delivery: Manner.batched};
+    company.events.emit(step);
+    delivery.pass(start);
+    assert(company.sessions.active(ada).get.prompt.get("").canFind("[Harness notices: 1 new]\n1. (sent at once) Signed off.") && company.sessions.active(cy).isNull);
+    company.db.run("UPDATE sessions SET status='running', prompt=NULL WHERE staff_id=?", ada);
+    takes = true;
+    steered = null;
+    delivery.pass(start);
+    assert(steered is null);
+    step.summary = "Signed off too.";
+    company.events.emit(step);
+    delivery.pass(start);
+    assert(steered.canFind("arriving while you work: 1 new]\n1. (sent at once) Signed off too.") && company.sessions.active(cy).isNull);
+    steered = null;
+    delivery.pass(start + 6.minutes);
+    assert(steered is null && company.sessions.active(cy).get.prompt.get.canFind("[Harness notices: 2 new]\n1. Signed off.\n2. Signed off too."));
 }
