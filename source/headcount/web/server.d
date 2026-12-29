@@ -191,6 +191,8 @@ final class Web
     void delegate(Duration) pause; /// how a request waits for the host's part of it; null when no host runs
     Duration remember;
     string[2][] settings; /// what the server runs with, for its administrators: each a name and a value
+    string serverId; /// what this server is known by for good, wherever it is reached
+    string serverName; /// what its people call it; may be changed, and may be the same as another server's
     private Stream[] streams;
     private bool restarting;
 
@@ -333,12 +335,13 @@ final class Web
 
     private Mount[] visible(const Principal who) => mounts.filter!(m => !staffOf(who, m).isNull).array;
 
-    private static Json named(const Mount[] list)
+    private static Json named(Mount[] list)
     {
         return Json(list.map!((m) {
             auto j = Json.emptyObject;
             j["id"] = m.id;
             j["name"] = m.name;
+            j["uid"] = m.company.uid;
             return j;
         }).array);
     }
@@ -755,6 +758,7 @@ final class Web
             me["display_name"] = who.display_name;
             me["is_server_admin"] = who.is_server_admin ? 1 : 0;
             me["session_id"] = who.session_id;
+            me["server"] = Json(["id": Json(serverId), "name": Json(serverName)]);
             return json(200, me);
         }
         if (path == "/api/auth/sessions" && req.method == "GET")
@@ -825,9 +829,11 @@ final class Web
         return json(404, refusal("Not found"));
     }
 
-    private static Json issuedJson(const Issued issued)
+    // What a client that signs in by itself is given: its credentials, and which server issued them.
+    private Json issuedJson(const Issued issued)
     {
         auto j = Json.emptyObject;
+        j["server_id"] = serverId;
         j["token"] = issued.token;
         j["expires_at"] = issued.expires_at;
         if (!issued.refresh_token.isNull)
@@ -1079,6 +1085,7 @@ unittest
         return sha256Of(cast(const(ubyte)[]) password ~ salt).dup;
     };
     auto web = new Web(store, [Mount(company.context.id, "Headcount", company)], new WebFiles(dir));
+    web.serverId = "s-1";
     Json reply(Reply r) => parseJsonString(r.text);
     Json status(string[string] headers = null)
     {
@@ -1109,7 +1116,8 @@ unittest
     auto mine = testRequest("GET", "/api/companies");
     mine.headers["authorization"] = ["Bearer " ~ answer["token"].get!string];
     const list = reply(web.serve(mine))["companies"];
-    assert(list.length == 1 && list[0]["id"] == "acme-ltd" && list[0]["name"] == "Acme Ltd");
+    assert(list.length == 1 && list[0]["id"] == "acme-ltd" && list[0]["name"] == "Acme Ltd" && list[0]["uid"].get!string.length == 36);
+    assert(answer["server_id"] == "s-1" && reply(web.serve(mine))["companies"][0]["uid"] == list[0]["uid"]);
     assert(store.users.length == 1 && store.users[0].is_server_admin);
     assert(status["setup"] == false && status["bootstrapped"] == true && web.serve(ask()).status == 409);
 }
@@ -1150,6 +1158,8 @@ unittest
         return sha256Of(cast(const(ubyte)[]) password ~ salt).dup;
     };
     auto web = new Web(store, [Mount("main", "Main", company)], new WebFiles(dir));
+    web.serverId = "s-2";
+    web.serverName = "PC";
     web.routes = [Route("GET", cast(Regex!char) ctRegex!`^/api/whoami$`, (ref Call call) {
         auto j = Json.emptyObject;
         j["handle"] = call.company.org.staff(call.staff).handle;
@@ -1194,7 +1204,7 @@ unittest
     assert(signedIn.status == 200 && signedIn.headers["Set-Cookie"].startsWith("headcount_session="));
     const cookie = signedIn.headers["Set-Cookie"]["headcount_session=".length .. $].split(";")[0];
     auto me = reply(web.serve(testRequest("GET", "/api/auth/me", cookie)));
-    assert(me["username"] == "manu" && me["is_server_admin"] == 1 && me["session_id"] == 1);
+    assert(me["username"] == "manu" && me["is_server_admin"] == 1 && me["session_id"] == 1 && me["server"]["id"] == "s-2" && me["server"]["name"] == "PC");
 
     // Signed in: companies, pages, assets, and the company's API by either address.
     assert(reply(web.serve(testRequest("GET", "/api/companies", cookie)))["companies"][0]["name"] == "Main");

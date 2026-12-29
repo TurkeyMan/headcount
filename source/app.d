@@ -276,6 +276,21 @@ private int run(string[] args)
         Mount[] mounts;
         foreach (c; companies) mounts ~= Mount(c.company.db.context.id, c.name, c.company);
         auto web = new Web(store, mounts, new WebFiles(webDir), listenOn);
+        {
+            import std.algorithm : any;
+            import std.string : strip;
+            import std.uni : isControl;
+
+            import headcount.machine : machineId;
+
+            const installed = store.installation(machineId());
+            if (installed.renewed) writeln("The sign-in database was made for another place, so this is a new server with a new ID. Everyone signs in again.");
+            if (installed.late)
+                writeln("This server now has an ID of its own. What was signed in before it had one could not be told from a copy's, so everyone signs in again, once, and access tokens are made anew.");
+            web.serverId = installed.id;
+            web.serverName = environment.get("HARNESS_SERVER_NAME", "").strip;
+            if (web.serverName.length > 64 || web.serverName.any!(c => isControl(c))) throw new HeadcountError("A server name is at most 64 characters, on one line.");
+        }
         web.routes = companyRoutes();
         web.remember = rememberLifetime(environment.get("HARNESS_REMEMBER_DAYS", "30"));
         // Diagnostics: HEADCOUNT_LOG_REQUESTS=1 reports each request's cost, HEADCOUNT_SLOW_SQL_MS=n each statement of n ms or more.
@@ -435,7 +450,8 @@ private int run(string[] args)
 
             whenLetGo(() nothrow { exitEventLoop(); });
         }
-        web.settings = [["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", most.to!string],
+        web.settings = [["Server ID", web.serverId], ["Server name", web.serverName.length ? web.serverName : "none"],
+            ["Serve home", serveHome], ["Loopback port", web.port.to!string], ["Concurrent turns", most.to!string],
             ["Settings file", settingsFile.length ? settingsFile : "none"], ["Web client", webDir.length ? webDir : "none"]];
         writeln("Headcount is answering at http://127.0.0.1:", web.port, webDir is null ? " (API only: no web client directory given)" : "");
         stdout.flush();

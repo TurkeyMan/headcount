@@ -119,6 +119,14 @@ struct Device
     bool remembered;
 }
 
+/// The ID a server is known by, and whether those signed in to its store were signed out to give it one.
+struct Installation
+{
+    string id;
+    bool renewed; /// the store was made for another place: the ID is new, and nobody is signed in any more
+    bool late; /// the store was in use before it had an ID: nobody is signed in any more
+}
+
 /// Who a request comes from, and by which credential: a session, or an access token.
 struct Principal
 {
@@ -203,6 +211,7 @@ Duration rememberLifetime(string value = "30")
 final class SignIn
 {
     private Database db;
+    private string file;
     private int checking;
     private SysTime[] attempts;
     private SysTime[][string] failures;
@@ -216,6 +225,7 @@ final class SignIn
 
         hasher = toDelegate(&passwordHash);
         makePrivate(path);
+        file = path;
         db = Database(path);
         scope (failure) db.close();
         db.run("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
@@ -228,6 +238,7 @@ final class SignIn
             if (db.execute("SELECT 1 FROM pragma_table_info('browser_sessions') WHERE name='remembered_until'").empty)
                 db.run("ALTER TABLE browser_sessions ADD COLUMN remembered_until TEXT");
             db.run(import("signin-refresh.sql"));
+            db.run(import("signin-installation.sql"));
         });
     }
 
@@ -266,6 +277,77 @@ final class SignIn
             open_ = (attributes & octal!77) != 0;
         }
         if (!attrIsFile(attributes) || open_) throw new SignInError("Serve auth database must be a regular private file (0600 on POSIX).");
+    }
+
+    /**
+     * The ID this server is known by, to those who sign in to it and to other servers.
+     *
+     * It is made once, and kept with the place it was made for: the machine, where that can be told, and the file.
+     * A store put back where it was is the same server. One found on another machine or in another file is a copy,
+     * and a copy is a server of its own: it gets a new ID, and every session, renewal and access token of the
+     * original ends in it. Its users and their passwords stay.
+     *
+     * A store that was in use before it had an ID may have been copied in that time, and nothing in it tells the
+     * copy from the original. So neither keeps what it had issued: sessions, renewals and access tokens end in a
+     * store the first time it is given an ID, once.
+     */
+    Installation installation(string machine)
+    {
+        import std.uuid : randomUUID;
+
+        auto mark = machine.length ? Nullable!string(digest("headcount on " ~ machine)) : Nullable!string.init;
+        const place = placeOf(file);
+        return transaction({
+            auto kept = db.execute("SELECT server_id,machine,place FROM installation WHERE singleton=1");
+            if (kept.empty)
+            {
+                const id = randomUUID().toString, at = clock.timestamp;
+                db.execute("INSERT INTO installation (singleton,server_id,machine,place,made_at) VALUES (1,?,?,?,?)", id, mark, place, at);
+                return Installation(id, false, signOut(at, "issued before the server had an ID, when a copy of it could not be told from it"));
+            }
+            const id = kept.front.peek!string(0), where = kept.front.peek!string(2);
+            const on = kept.front.peek!(Nullable!string)(1);
+            kept = ResultRange.init;
+            // A machine that cannot be told, now or when the ID was made, is not taken for another one.
+            if (where == place && (on.isNull || mark.isNull || on.get == mark.get))
+            {
+                if (on.isNull && !mark.isNull) db.execute("UPDATE installation SET machine=? WHERE singleton=1", mark);
+                return Installation(id);
+            }
+            const fresh = randomUUID().toString, at = clock.timestamp;
+            db.execute("UPDATE installation SET server_id=?, machine=?, place=?, made_at=? WHERE singleton=1", fresh, mark, place, at);
+            signOut(at, "issued by the server this one is a copy of");
+            return Installation(fresh, true);
+        });
+    }
+
+    // End every session, with its renewal, and every access token. Says whether there was any.
+    private bool signOut(string at, string why)
+    {
+        db.execute("UPDATE browser_sessions SET revoked_at=? WHERE revoked_at IS NULL", at);
+        const sessions = db.changes;
+        long[2][] live;
+        foreach (row; db.execute("SELECT id,user_id FROM personal_access_tokens WHERE revoked_at IS NULL")) live ~= [row.peek!long(0), row.peek!long(1)];
+        foreach (token; live)
+        {
+            db.execute("UPDATE personal_access_tokens SET revoked_at=? WHERE id=?", at, token[0]);
+            audit(token[0], token[1], "revoked", Json(["reason": Json(why)]));
+        }
+        return sessions > 0 || live.length > 0;
+    }
+
+    // Where a store's file is, written one way however it was reached.
+    private static string placeOf(string path)
+    {
+        import std.path : absolutePath, buildNormalizedPath;
+
+        import headcount.company.context : realPath;
+
+        string full;
+        try full = realPath(path);
+        catch (Exception) full = buildNormalizedPath(absolutePath(path));
+        version (Windows) return full.toLower;
+        else return full;
     }
 
     private T transaction(T)(scope T delegate() work)
@@ -745,7 +827,85 @@ unittest
     assert(rememberLifetime("0") == Duration.zero && rememberLifetime() == 30.days && collectException(rememberLifetime("-1")) !is null);
 
     // Reopening keeps everything; a different SQLite application's file is refused.
+    auto cheap = store.hasher;
     store.close();
     store = new SignIn(path);
+    store.hasher = cheap;
     assert(store.users.length == 3);
+
+    // A store that was in use before servers had IDs, and a copy made of it in that time: nothing tells one from
+    // the other, so what was issued until then ends in both when each is given its ID. Passwords stay.
+    import std.file : copy;
+
+    void private_(string file)
+    {
+        version (Posix)
+        {
+            import std.conv : octal;
+            import std.file : setAttributes;
+
+            setAttributes(file, octal!600);
+        }
+    }
+
+    const before = store.signIn(Credentials("bob", "correct horse battery", SignInMode.token, true), "", "5.5.5.5", 30.days).get;
+    const browsing = store.signIn(Credentials("bob", "correct horse battery"), "", "5.5.5.5", 30.days).get;
+    long old;
+    const script = store.createToken(bob, NewAccessToken("old", TokenScope.read), old);
+    assert(!store.client(before.token).isNull && !store.browser(browsing.token).isNull && !store.accessToken(script).isNull);
+    const earlier = path ~ ".earlier";
+    store.close();
+    copy(path, earlier);
+    scope (exit) remove(earlier);
+    private_(earlier);
+    store = new SignIn(path);
+    store.hasher = cheap;
+    const first = store.installation("m1");
+    assert(first.id.length == 36 && !first.renewed && first.late);
+    auto legacy = new SignIn(earlier);
+    legacy.hasher = cheap;
+    const other = legacy.installation("m1");
+    assert(other.late && !other.renewed && other.id != first.id);
+    foreach (one; [store, legacy])
+    {
+        assert(one.client(before.token).isNull && one.refresh(before.refresh_token.get).isNull && one.browser(browsing.token).isNull && one.accessToken(script).isNull);
+        assert(one.db.execute("SELECT detail FROM pat_audit ORDER BY id DESC LIMIT 1").oneValue!string
+            == `{"reason":"issued before the server had an ID, when a copy of it could not be told from it"}`);
+        assert(!one.signIn(Credentials("bob", "correct horse battery"), "", "5.5.5.5", 30.days).isNull);
+    }
+    legacy.close();
+    // That happens once: what is issued from then on is kept. A store nobody had signed in to loses nothing.
+    const untouched = path ~ ".new";
+    auto blank = new SignIn(untouched);
+    scope (exit) remove(untouched);
+    assert(blank.installation("m1") == Installation(blank.installation("m1").id));
+    blank.close();
+
+    // The server's ID is made once and stays: over a restart, and on a machine that cannot be told from another.
+    assert(store.installation("m1") == Installation(first.id) && store.installation("") == Installation(first.id));
+    const signedIn = store.signIn(Credentials("bob", "correct horse battery", SignInMode.token, true), "", "5.5.5.5", 30.days).get;
+    long kept;
+    const access = store.createToken(bob, NewAccessToken("ci", TokenScope.read), kept);
+    store.close();
+    store = new SignIn(path);
+    assert(store.installation("m1") == Installation(first.id) && !store.client(signedIn.token).isNull && !store.accessToken(access).isNull);
+    // A copy of the store is another server: a new ID, and nothing the original issued works in it. Passwords stay.
+    const elsewhere = path ~ ".copy";
+    store.close();
+    copy(path, elsewhere);
+    scope (exit) remove(elsewhere);
+    private_(elsewhere);
+    auto copied = new SignIn(elsewhere);
+    copied.hasher = cheap;
+    const second = copied.installation("m1");
+    assert(second.renewed && second.id != first.id && copied.installation("m1") == Installation(second.id));
+    assert(copied.client(signedIn.token).isNull && copied.refresh(signedIn.refresh_token.get).isNull && copied.accessToken(access).isNull);
+    assert(copied.db.execute("SELECT detail FROM pat_audit ORDER BY id DESC LIMIT 1").oneValue!string == `{"reason":"issued by the server this one is a copy of"}`);
+    assert(!copied.signIn(Credentials("bob", "correct horse battery"), "", "5.5.5.5", 30.days).isNull);
+    copied.close();
+    // The original is untouched by it, and is a copy itself once it is found on another machine.
+    store = new SignIn(path);
+    assert(store.installation("m1") == Installation(first.id) && !store.client(signedIn.token).isNull);
+    const third = store.installation("m2");
+    assert(third.renewed && third.id != first.id && third.id != second.id && store.client(signedIn.token).isNull && store.installation("m2").id == third.id);
 }

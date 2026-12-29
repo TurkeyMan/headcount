@@ -451,6 +451,7 @@ final class DB
         ensureColumn("ledger", "context_tokens", "INTEGER"); // the last main-thread call's whole prompt + output
         ensureColumn("ledger", "last_call_at", "TEXT"); // when the last main-thread model response arrived
         ensureColumn("sessions", "prompt_wake", "TEXT NOT NULL DEFAULT '[]'"); // wake causes of the pending prompt
+        ensureColumn("company", "uid", "TEXT"); // what the company is known by for good; made when first asked for
         // Early usage tables required account_id. Archive detachment needs NULL; SQLite cannot relax a column in place.
         foreach (table; ["usage_samples", "usage_resets"])
         {
