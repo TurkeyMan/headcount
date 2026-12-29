@@ -29,6 +29,7 @@ import headcount.company.sessions : providerStop;
 import headcount.company.tickets : Blocker, TicketPage, TicketQuery;
 import headcount.company.types;
 import headcount.db : enumOf, isSafeInteger, now;
+import headcount.pairs : OPERATIONS, Pair, Pairs, Party;
 import headcount.tools : allTools, Caller;
 import headcount.web.server : Call, FileReply, Route;
 import headcount.wire : toWire;
@@ -74,6 +75,32 @@ private string[] noteKeys(const Json keys, string otherwise)
 private void managersOnly(ref Call call, string what)
 {
     if (!call.company.org.canManage(call.company.org.staff(call.staff))) fail("Only a manager can " ~ what);
+}
+
+private Pairs pairsOf(ref Call call)
+{
+    if (call.company.pairs is null) fail("This server keeps no pairs of companies.");
+    return call.company.pairs;
+}
+
+// One side of a pair as its company's managers see it. Its keys are never part of that.
+private Json pairJson(const Pair p)
+{
+    Json[] allowed;
+    foreach (o; p.operations) allowed ~= Json(o);
+    auto j = Json.emptyObject;
+    j["pair"] = p.pair;
+    j["name"] = p.name;
+    j["state"] = p.state;
+    j["operations"] = Json(allowed);
+    j["peer"] = Json(["server": Json(p.peer.server), "company": Json(p.peer.company), "id": Json(p.peer.id), "title": Json(p.peer.title)]);
+    j["local"] = p.local;
+    j["dials"] = p.dials;
+    j["made_at"] = p.made_at;
+    j["accepted_at"] = p.accepted_at.isNull ? Json(null) : Json(p.accepted_at.get);
+    j["ended_at"] = p.ended_at.isNull ? Json(null) : Json(p.ended_at.get);
+    j["trouble"] = p.trouble.length ? Json(p.trouble) : Json(null);
+    return j;
 }
 
 private Json done()
@@ -897,6 +924,33 @@ Route[] companyRoutes()
             done["folder"] = folder;
             return done;
         }),
+        // The companies this one is paired with. Whoever manages it, signed in at a browser, makes and ends pairs: an
+        // agent cannot, nor can an access token.
+        Route("GET", cast(Regex!char) ctRegex!`^/api/pairs$`, (ref Call call) {
+            auto pairs = pairsOf(call);
+            const us = call.company.uid;
+            Json[] list, kinds;
+            foreach (p; pairs.list(us)) list ~= pairJson(p);
+            foreach (o; OPERATIONS) kinds ~= Json(o);
+            return Json(["server": Json(pairs.serverId), "company": Json(us), "operations": Json(kinds), "pairs": Json(list)]);
+        }, 0, null, true),
+        Route("POST", cast(Regex!char) ctRegex!`^/api/pairs/(invite|accept|end)$`, (ref Call call) {
+            auto pairs = pairsOf(call);
+            const us = call.company.uid, by = call.company.org.staff(call.staff).handle;
+            auto b = call.body;
+            if (b.type != Json.Type.object) fail("Say what to do with the pair.");
+            string said(string key) => b[key].type == Json.Type.string ? b[key].get!string : null;
+            if (call.captures[0] == "invite")
+            {
+                string[] wanted;
+                if (b["operations"].type == Json.Type.array)
+                    foreach (o; b["operations"]) wanted ~= o.type == Json.Type.string ? o.get!string : "";
+                const made = pairs.invite(us, by, Party(said("server"), said("company")), said("name"), wanted);
+                return Json(["pair": Json(made.pair), "invitation": Json(made.text), "until": Json(made.until)]);
+            }
+            if (call.captures[0] == "accept") return Json(["pair": pairJson(pairs.accept(us, by, said("invitation"), said("name")))]);
+            return Json(["pair": pairJson(pairs.end(us, said("pair"), by))]);
+        }, 16_384, null, true),
         reading(ctRegex!`^/api/forge/accounts$`, (ref Call call) {
             managersOnly(call, "administer forge accounts");
             const forge = call.company.forgeAccounts;
