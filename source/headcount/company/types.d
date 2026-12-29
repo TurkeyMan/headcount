@@ -365,7 +365,7 @@ struct Position
     Nullable!long network; /// NULL inherits (on), 0 off, 1 on
     Nullable!CodexSandbox codex_sandbox; /// NULL inherits the host default
     Nullable!ExhaustionMigration exhaustion_migration; /// NULL is off
-    bool cross_company_send; /// its agents may write to people in other companies on this host
+    bool cross_company_send; /// its agents may write to people in the companies this one is paired with
 
     /// Models a fresh worker in this role may be given, on whichever account offers them.
     string[] workerModels() const
