@@ -239,6 +239,8 @@ final class Pairs
     SysTime delegate() clock;
     /// How work that waits for another server is done apart from the caller. Done in place when null.
     void delegate(void delegate() work) aside;
+    /// What takes and sends the commands of an operation for a company that `use` was not told of: one founded since, say. May be null.
+    PairUser delegate(string company, string operation) find;
 
     private Database db;
     private bool closed;
@@ -306,6 +308,13 @@ final class Pairs
     void use(string company, string operation, PairUser user)
     {
         users[company ~ "\n" ~ operation] = user;
+    }
+
+    /// The pair in use between a company and one other, if there is one.
+    Nullable!Pair between(string company, string peerServer, string peerCompany)
+    {
+        auto found = rows("company=?2 AND peer_server=?3 AND peer_company=?4 AND state='active'", company, peerServer, peerCompany);
+        return found.length ? Nullable!Pair(view(found[0])) : Nullable!Pair.init;
     }
 
     // ── what is kept ──
@@ -795,7 +804,8 @@ final class Pairs
     private PairUser user(string company, string operation)
     {
         auto found = (company ~ "\n" ~ operation) in users;
-        return found is null ? null : *found;
+        if (found !is null) return *found;
+        return find is null ? null : find(company, operation);
     }
 
     private Command[] waiting(const Pair side)
@@ -935,7 +945,9 @@ final class Pairs
         }
         const ending = row.state == "ended" && !row.told;
         if (row.address.isNull || wire is null || row.ours.isNull || row.theirs.isNull || (row.state != "active" && row.state != "unconfirmed" && !ending)) return false;
-        next[row.id] = Next(clock() + AFTER_FAILURE, true, "The other server does not answer.");
+        // Until this has gone through it counts as not having, so that one that stops half-way is not hurried. Nothing is called wrong before it is.
+        auto last = row.id in next;
+        next[row.id] = Next(clock() + AFTER_FAILURE, true, last is null ? null : last.trouble);
 
         // Greet: nothing of the company's goes to a server that has not just shown it holds the key.
         const word = secret();
@@ -1008,7 +1020,11 @@ final class Pairs
     private bool ask(const Row row, string what, string body, string answerKind, string word, out Answer answer)
     {
         try answer = wire.send(Ask("POST", row.address.get ~ "/api/peer/" ~ what, ["Content-Type": "application/json", PAIR: row.pair, PROOF: proofOf(row.theirs.get, what, body)], body));
-        catch (Exception) return false;
+        catch (Exception)
+        {
+            next[row.id] = Next(clock() + AFTER_FAILURE, true, "The other server does not answer.");
+            return false;
+        }
         if (answer.status == 200 && same(answer.header(PROOF.toLower), proofOf(row.ours.get, answerKind, word, answer.body))) return true;
         next[row.id] = Next(clock() + AFTER_FAILURE, true,
             "The server at that address does not answer for this pair. If the other server was moved or copied, end this pair and make a new one.");
@@ -1019,7 +1035,7 @@ final class Pairs
 version (unittest)
 {
     // A line between test servers: each is reached at its address, unless the line is down or an answer is lost.
-    private final class Line : Wire
+    package(headcount) final class Line : Wire
     {
         Pairs[string] at;
         Ask[] asked;

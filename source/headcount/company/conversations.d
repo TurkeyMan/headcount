@@ -21,7 +21,7 @@ import vibe.data.serialization : embedNullable, optional;
 import headcount.db : DB, found, ftsQuery, isSafeInteger, now, P;
 import headcount.company : Company;
 import headcount.company.events : Emit;
-import headcount.company.peerchats : PeerChats, PeerDelivery, reader, VISIBLE;
+import headcount.company.peerchats : PeerChats, PeerDelivery, PeerSending, reader, VISIBLE;
 import headcount.company.requests : Request;
 import headcount.company.types;
 
@@ -115,6 +115,10 @@ struct Transcript
     @optional @embedNullable Nullable!Window window; /// only when the read was centred on a message
     @optional @embedNullable Nullable!bool cross_company; /// only on a chat with someone in another company
     @optional @embedNullable Nullable!PeerDelivery delivery; /// ditto: how far its newest message has got
+    @optional @embedNullable Nullable!PeerSending sending; /// ditto: whether more can be written in it now
+    @optional @embedNullable Nullable!string refused; /// ditto: why no more can ever be written in it, when that is so
+    @optional @embedNullable Nullable!long waiting; /// ditto: how many of its messages have yet to arrive
+    @optional @embedNullable Nullable!bool certain; /// ditto: false when nobody can say any more which company it is with
 }
 
 /// A conversation as an index lists it.
@@ -740,6 +744,7 @@ final class Conversations
             company.tags.of(company.refer(c.id)), null, company.links.of(company.refer(c.id)),
             db.get("SELECT COUNT(*) n FROM messages WHERE conversation_id=?", c.id)["n"].get!long);
         result.members = membership(c.id, result.cross_company, result.delivery);
+        company.peerChats.state(c.id, result.sending, result.refused, result.waiting, result.certain);
         return result;
     }
 
