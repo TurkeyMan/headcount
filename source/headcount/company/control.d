@@ -331,7 +331,7 @@ final class Control
     {
         // A turn in progress can still write the record before the move applies; the host looks again then.
         if (s.runtime.isNull || !agentBackend(s.runtime.get).historyInPrompt || s.sdk_session_id.isNull || s.status == SessionStatus.running || keepsNative(s, to)) return null;
-        return company.records.history(s.id.value, s.sdk_session_id.get).length ? null
+        return company.records.hasHistory(s.id.value, s.sdk_session_id.get) ? null
             : "this " ~ agentBackend(s.runtime.get).label ~ " session has no recorded history to carry over; use session_handover to continue from a brief";
     }
 
@@ -726,7 +726,7 @@ unittest
     import std.datetime.timezone : UTC;
     import std.exception : collectExceptionMsg;
 
-    import headcount.agent : AccountKind, Model, UsageReading, UsageWindow, WEEK_MS;
+    import headcount.agent : AccountKind, Model, Turnlet, UsageReading, UsageWindow, WEEK_MS;
     import headcount.company : testCompany, testPosition;
     import headcount.company.accounts : AccountSpec;
     import headcount.company.org : Hire;
@@ -780,24 +780,34 @@ unittest
     assert(company.control.setEffort(ada, "ada", Nullable!string.init).value.isNull && session().effort.isNull);
 
     // Moving: the target is checked now and applied by the host at the next turn.
+    import headcount.company.presence : ModelWaiting;
+
     alias S = Nullable!string;
+    auto inUse() => company.presence.of(company.org.staff(ada)).model.get;
     assert(collectExceptionMsg(company.control.requestSwitch(manu, "ada", S.init, S.init)) == "Name a model, an account, or both.");
     assert(collectExceptionMsg(company.control.requestSwitch(manu, "ada", S("mystery-9"), S.init)) == "The provider for mystery-9 is unknown; name an account explicitly.");
     assert(collectExceptionMsg(company.control.requestSwitch(manu, "ada", S("claude-sonnet-5-5"), S.init, S("high"))) == `Effort "high" is not reported for claude-sonnet-5-5 on main.`);
+    assert(inUse.name.get == "claude-opus-5-5" && inUse.pending.isNull);
     assert(company.control.requestSwitch(manu, "ada", S("claude-sonnet-5-5"), S("spare"), S("low")) == name
         ~ " switches to claude-sonnet-5-5 on spare when its next turn starts (the turn in progress finishes first). Its history goes with it. The first turn on the new model may need to read that history uncached.");
     auto pending = switchState(session())["pending"];
     assert(pending["model"] == "claude-sonnet-5-5" && pending["account_id"] == company.accounts.get("spare").id.value && pending["effort"] == "low" && pending["by"] == manu.value);
+    // The team list tells what the next turn runs on, beside what the session runs on now, while the switch waits.
+    assert(inUse.name.get == "claude-opus-5-5" && inUse.pending.get == ModelWaiting(S("claude-sonnet-5-5"), S("claude"), S("spare"), S("low")));
     assert(collectExceptionMsg(company.control.setEffort(manu, "ada", S("low"))) == name ~ " already has a pending model swap. Set effort on the new model after the swap applies.");
 
     // Asking for what the session runs now withdraws the move; so does cancelling.
     assert(company.control.requestSwitch(manu, "ada", S("claude-opus-5-5"), S("main")) == name ~ " already runs on claude-opus-5-5 on main. Cancelled " ~ name
         ~ "'s pending swap to claude-sonnet-5-5 on spare; its next turn runs on the model and account it uses now.");
-    assert(switchState(session())["pending"].type == Json.Type.undefined);
+    assert(switchState(session())["pending"].type == Json.Type.undefined && inUse.pending.isNull);
+    // Moved to another account alone, it keeps its model there.
+    company.control.requestSwitch(manu, "ada", S.init, S("spare"));
+    assert(inUse.pending.get == ModelWaiting(S("claude-opus-5-5"), S("claude"), S("spare"), S.init));
+    company.control.cancelSwitch(manu, "ada");
     assert(company.control.requestSwitch(ada, "ada", S("default"), S.init).startsWith(name ~ " switches to the account default model when its next turn starts"));
     assert(company.control.cancelSwitch(manu, "ada") == "Cancelled " ~ name ~ "'s pending swap to the account default model; its next turn runs on the model and account it uses now.");
     assert(collectExceptionMsg(company.control.cancelSwitch(manu, "ada")) == name ~ " has no pending model swap or handover to cancel.");
-    assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='session.switch_cancelled'")["n"] == 2);
+    assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='session.switch_cancelled'")["n"] == 3);
 
     // A move is applied before the session's next turn. Within one backend whose sessions any account can read, the history stays as it is.
     import std.file : exists, rmdirRecurse, tempDir;
@@ -816,7 +826,20 @@ unittest
         && moved.line == "SWITCHED claude-opus-5-5 (claude, account main) → claude-sonnet-5-5 (claude, account spare) (resume)");
     assert(session().model.get == "claude-sonnet-5-5" && session().account_id.get == company.accounts.get("spare").id && session().effort.get == "low"
         && session().sdk_session_id.get == "native-1" && !company.control.moveWaits(session()));
+    assert(inUse.name.get == "claude-sonnet-5-5" && inUse.pending.isNull);
     assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='session.switched'")["n"] == 1 && company.records.lines(id.value)[$ - 1].src == "harness");
+    // A switch that needs the history from the record waits while the turn may still write it. Nothing is said to wait once the turn has ended without, for the host will refuse it.
+    AccountSpec google = {name: "google", provider: "gemini", kind: AccountKind.machine};
+    const carried = SessionId(company.db.insert("INSERT INTO sessions (staff_id,status,runtime,model,account_id,sdk_session_id,created_at,updated_at) VALUES (?,'running','gemini','gemini-4-pro',?,'g-1',?,?)",
+        bea, company.accounts.define(google).id, now(), now()));
+    auto theirs() => company.presence.of(company.org.staff(bea)).model.get;
+    company.control.requestSwitch(manu, "bea", S("claude-sonnet-5-5"), S("main"));
+    assert(theirs.name.get == "gemini-4-pro" && theirs.pending.get.name.get == "claude-sonnet-5-5" && theirs.pending.get.account.get == "main");
+    company.db.run("UPDATE sessions SET status='idle' WHERE id=?", carried);
+    assert(theirs.name.get == "gemini-4-pro" && theirs.pending.isNull && company.control.moveWaits(company.sessions.get(carried)));
+    assert(company.handovers.dispatchTarget(company.sessions.get(carried)).account.get.name == "main");
+    company.records.addGemini(carried.value, "g-1", [Turnlet.said("user", "Read the notes")]);
+    assert(theirs.pending.get.name.get == "claude-sonnet-5-5");
     // A client that moves a session by itself: the session stays there, and says so until another model is asked for.
     import headcount.company.sessions : modelMove;
 
@@ -884,8 +907,11 @@ unittest
     company.db.run("UPDATE sessions SET prompt=NULL WHERE id=?", id);
 
     // One that cannot be made is dropped, and the session carries on as it was.
-    company.control.requestSwitch(manu, "ada", S("claude-opus-5-5"), S("main"));
+    company.control.setEffort(manu, "ada", S("low"));
+    company.control.requestSwitch(manu, "ada", S("claude-opus-5-5"), S("main"), S("high"));
+    assert(inUse.name.get == "claude-sonnet-5-5" && inUse.pending.get == ModelWaiting(S("claude-opus-5-5"), S("claude"), S("main"), S("high")));
     company.control.moveFailed(id, "No.");
-    assert(!company.control.moveWaits(session()) && session().model.get == "claude-sonnet-5-5"
+    assert(!company.control.moveWaits(session()) && inUse.pending.isNull && inUse.name.get == "claude-sonnet-5-5"
+        && session().account_id.get == company.accounts.get("spare").id && session().effort.get == "low"
         && company.db.get("SELECT summary FROM events WHERE type='session.switch_failed'")["summary"] == name ~ " (@ada) could not switch and carries on as it was: No.");
 }

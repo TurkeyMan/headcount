@@ -502,8 +502,17 @@ final class Records
     }
 
     private Whole whole;
+    // Whether a record showed anything of a backend session when it had this size.
+    private static struct Answered
+    {
+        string nid;
+        ulong size;
+        bool any;
+    }
+
+    private Answered[long] answered;
     private MonoTime tidied;
-    private Mutex lock; // held only to look at the two above
+    private Mutex lock; // held only to look at what is kept above
     // A record's archive and its plain part are read as one: the sweep puts the one in the other's place in between.
     private ReadWriteMutex swapping;
     version (unittest) private void delegate() betweenParts; // called by a reader that has read the first and not the second
@@ -730,8 +739,16 @@ final class Records
         synchronized (lock)
         {
             whole = Whole.init;
-            if (session) digests.remove(session);
-            else digests = null;
+            if (session)
+            {
+                digests.remove(session);
+                answered.remove(session);
+            }
+            else
+            {
+                digests = null;
+                answered = null;
+            }
         }
     }
 
@@ -867,6 +884,18 @@ final class Records
     Turnlet[] history(long session, string nid, bool seeded = true, bool ancestors = false) const
     {
         return visible(ancestors ? lineage(session, nid) : lines(session).filter!(l => l.nid == nid).array, seeded);
+    }
+
+    /// Whether `history` shows anything of a backend session. The answer is kept while the record stays as it is, for the team list asks each time it is read.
+    bool hasHistory(long session, string nid)
+    {
+        const now = size(session);
+        synchronized (lock)
+            if (const kept = session in answered)
+                if (kept.nid == nid && kept.size == now) return kept.any;
+        const any = history(session, nid).length > 0;
+        synchronized (lock) answered[session] = Answered(nid, now, any);
+        return any;
     }
 
     /// The marker that names the sessions whose records hold the history a session taken in began with.
@@ -1227,8 +1256,14 @@ unittest
     const user = `{"type":"user","uuid":"u1","message":{"role":"user","content":"Write the store"}}`, title = `{"type":"summary","summary":"x"}`;
     assert(records.addEntries(1, "claude", "c-1", [user, title]) == 2 && records.addEntries(1, "claude", "c-1", [user, title]) == 0);
     assert(records.addEntries(1, "claude", "c-1", [`{"type":"assistant","uuid":"s1","message":{"content":[{"type":"text","text":"sub"}]}}`], "subagents/a1") == 1);
+    assert(!records.hasHistory(1, "g-1"));
     records.addGemini(1, "g-1", [Turnlet.said("user", "old")], true);
+    assert(records.hasHistory(1, "g-1") && !records.hasHistory(1, "x-1") && records.hasHistory(1, "g-1"));
+    // The answer is kept, right or wrong, until the record grows.
+    records.answered[1].any = false;
+    assert(!records.hasHistory(1, "g-1"));
     records.addGemini(1, "g-1", [Turnlet.said("assistant", "Done")]);
+    assert(records.hasHistory(1, "g-1"));
     assert(records.hasSegment(1, "c-1") && records.hasSegment(1, "g-1") && !records.hasSegment(1, "x-1"));
     auto stored = records.lines(1);
     assert(stored.length == 6 && stored[5].seq == 6 && stored[1].raw.startsWith(`{"seq":2,"at":"`) && stored[1].raw[38 .. $] == `Z","src":"claude","nid":"c-1","e":` ~ user ~ "}", stored[1].raw);

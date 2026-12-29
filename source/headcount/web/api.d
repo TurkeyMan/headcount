@@ -1283,7 +1283,7 @@ unittest
     assert(state["me"] == "manu" && state["host"] == false && state["running_turns"] == 0 && state["retired"] == 0 && state["stopped"] == 0 && state["host_paused"].type == Json.Type.null_);
     auto people = state["staff"][].array;
     assert(people.length == 2 && people[1]["handle"] == "ada" && people[1]["state"] == "sleeping" && people[1]["positions"][0]["slug"] == "coder"
-        && people[1]["model"]["name"] == "opus-5" && people[1]["pr_links"].length == 0 && people[0]["state"] == "human" && people[0]["model"].type == Json.Type.null_);
+        && people[1]["model"]["name"] == "opus-5" && people[1]["model"]["pending"].type == Json.Type.null_ && people[1]["pr_links"].length == 0 && people[0]["state"] == "human" && people[0]["model"].type == Json.Type.null_);
     assert(state["org"][].filter!(r => r["slug"] == "coder").front["reports_to"] == "lead" && state["accounts"][0]["windows"].type == Json.Type.array
         && state["decisions"].length == 0 && state["unread"] == 0);
     // Those who have retired are among the staff unless they are left out, and can be asked for alone.
