@@ -513,6 +513,8 @@ final class HostLoop : Host
                 });
             company.peerChats.drain();
         });
+        // What this company and those it is paired with have for each other is carried: here at once, to another server apart from this pass.
+        if (company.pairs !is null) duty("company pairs", { company.pairs.turn(company.uid); });
         if (mirrors !is null) duty("mirrors", { mirrors.pass(); });
         if (forge !is null) duty("forge writes", { forge.pass(); });
         // Apart from the forge's cycle, and each kind in slots of its own: a long fetch keeps nothing else waiting.

@@ -26,6 +26,10 @@ enum USAGE = "usage: headcount <command>
                             belongs to the program that started it: it stops when it reads a line saying stop on standard
                             input or that input ends, and exits with 42 when it is to be started again; it exits with
                             43 when its port is taken, and with 44 when another server is running its company
+  new-server [--config <file>] [--auth-db <file>]
+                            make the stopped server here a server of its own, for a copy that could not tell it was
+                            one: it gets a new server ID, everyone signs in again and access tokens are made anew,
+                            and the pairs its companies had with others are forgotten here
   stop [--config <file>] [--within 60]
                             ask the server running here to stop, ending its turns so that the next one resumes them,
                             and wait for it to go
@@ -213,12 +217,36 @@ private int run(string[] args)
         catch (SignInError e) throw new HeadcountError(e.msg);
         writeln("Administrator created. Sign in at /login.");
         return 0;
+    case "new-server":
+        import std.path : buildPath, dirName;
+
+        import headcount.config : ConfigError, loadConfig;
+        import headcount.machine : machineId;
+        import headcount.pairs : Pairs;
+
+        string settingsFile;
+        try loadConfig(flag(args, "config"), settingsFile);
+        catch (ConfigError e) throw new HeadcountError(e.msg);
+        const authDb = flag(args, "auth-db");
+        if (args.length) throw new HeadcountError(USAGE);
+        // Its companies are opened as a server would open them: that fails while one is running here.
+        string serveHome;
+        auto companies = served(serveHome);
+        scope (exit) foreach (c; companies) c.company.close();
+        auto store = new SignIn(authPath(serveHome, authDb));
+        scope (exit) store.close();
+        const made = store.installation(machineId(), true);
+        // The pairs of the server this was are no pairs of this one's.
+        new Pairs(buildPath(dirName(authPath(serveHome, authDb)), "pairs.db"), made.id).close();
+        writeln("This is now a server of its own, with the ID ", made.id, ". Everyone signs in again and access tokens are made anew. The pairs its companies had with others are forgotten here: end them on the other side and make them again.");
+        return 0;
     case "serve":
         import std.conv : to;
         import std.process : environment;
         import vibe.core.core : exitEventLoop, runEventLoop, setTaskStackSize;
         import headcount.web.api : companyRoutes, hostSharedFolders;
         import headcount.web.files : WebFiles;
+        import headcount.pairs : Pairs, Party;
         import headcount.web.server : exactOrigin, listen, Mount, Web;
         import headcount.web.signin : rememberLifetime;
 
@@ -329,6 +357,33 @@ private int run(string[] args)
         }
         // Given no port of its own it was handed a free one, by which it knows a request is meant for it.
         if (!web.port) web.port = listener.bindAddresses[0].port;
+        // What the companies here have agreed with others, here or on other servers, is kept beside the sign-in database.
+        Pairs pairs;
+        scope (exit) if (pairs !is null) pairs.close();
+        {
+            import std.path : buildPath, dirName;
+            import vibe.core.core : runTask;
+
+            import headcount.forge.http : Network;
+
+            pairs = new Pairs(buildPath(dirName(authPath(serveHome, authDb)), "pairs.db"), web.serverId);
+            pairs.wire = new Network;
+            pairs.address = web.publicOrigin.length ? web.publicOrigin : "http://127.0.0.1:" ~ web.port.to!string;
+            pairs.party = (string uid) {
+                foreach (m; mounts)
+                    if (m.company.uid == uid) return Party(web.serverId, uid, m.id, m.name);
+                return Party.init;
+            };
+            // Another server may be slow or away: asking it keeps neither a company's host nor a request waiting.
+            pairs.aside = (void delegate() work) {
+                runTask(() nothrow {
+                    try work();
+                    catch (Exception) {}
+                });
+            };
+            web.pairs = pairs;
+            foreach (c; companies) c.company.pairs = pairs;
+        }
         if (paused && company.sessions.hold().isNull)
             company.sessions.holdAll(StaffId(company.db.get("SELECT owner_id FROM company")["owner_id"].get!long), true);
         // The folders the server's operator shares are for the server's own company; the others have only what they grant themselves.
