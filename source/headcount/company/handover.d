@@ -245,27 +245,35 @@ final class Handovers
     /// The account and model a session's next turn would use, a switch waiting on it included.
     Execution dispatchTarget(const Session s)
     {
-        const state = switchState(s);
-        const pending = state["pending"];
-        const ownDefault = has(state["backend_default"]) && state["backend_default"].get!bool;
-        if (has(pending))
-        {
-            // A target that cannot be resolved is reported when the turn starts and the switch is applied.
-            try
-            {
-                const named = pending["model"].type != Json.Type.undefined;
-                auto to = company.control.resolve(s, named, pending["model"].type == Json.Type.string ? Nullable!string(pending["model"].get!string) : Nullable!string.init,
-                    pending["account_id"].type == Json.Type.int_ ? Nullable!AccountId(AccountId(pending["account_id"].get!long)) : Nullable!AccountId.init);
-                const same = !to.account.isNull && !s.account_id.isNull && to.account.get.id == s.account_id.get;
-                to.model = quotaModel(to.provider, to.model, (named && pending["model"].type == Json.Type.null_) || (!named && same && ownDefault));
-                return to;
-            }
-            catch (HeadcountError) {}
-        }
+        auto waiting = waitingTarget(s);
+        if (!waiting.isNull) return waiting.get;
         auto source = company.control.execution(s);
         if (source.account.isNull) source.account = company.accounts.fallback();
-        source.model = quotaModel(source.provider, source.model, ownDefault);
+        source.model = quotaModel(source.provider, source.model, ownDefault(switchState(s)));
         return source;
+    }
+
+    private static bool ownDefault(const Json state) => has(state["backend_default"]) && state["backend_default"].get!bool;
+
+    /**
+     * The account and model a switch that waits on a session would give its next turn. Null when none waits, and
+     * for a target that cannot be resolved: that is reported when the turn starts and the switch is applied.
+     */
+    Nullable!Execution waitingTarget(const Session s)
+    {
+        const state = switchState(s);
+        const pending = state["pending"];
+        if (!has(pending)) return Nullable!Execution.init;
+        try
+        {
+            const named = pending["model"].type != Json.Type.undefined;
+            auto to = company.control.resolve(s, named, pending["model"].type == Json.Type.string ? Nullable!string(pending["model"].get!string) : Nullable!string.init,
+                pending["account_id"].type == Json.Type.int_ ? Nullable!AccountId(AccountId(pending["account_id"].get!long)) : Nullable!AccountId.init);
+            const same = !to.account.isNull && !s.account_id.isNull && to.account.get.id == s.account_id.get;
+            to.model = quotaModel(to.provider, to.model, (named && pending["model"].type == Json.Type.null_) || (!named && same && ownDefault(state)));
+            return Nullable!Execution(to);
+        }
+        catch (HeadcountError) return Nullable!Execution.init;
     }
 
     /// Carry out a handover that was asked for when the session cannot write its brief, its account having no quota left. Returns the new session.
