@@ -1058,6 +1058,7 @@ final class Tickets
         import std.base64 : Base64URLNoPadding;
         import std.digest.sha : sha256Of, toHexString;
         import headcount.db : isSafeInteger;
+        import headcount.wire : fromBase64Url;
 
         enum RANK = "CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END";
         company.org.staff(p.reader);
@@ -1098,7 +1099,7 @@ final class Tickets
             enum INVALID = "Invalid or obsolete Tickets cursor; refresh results.";
             if (p.cursor.length > 2048) fail(INVALID);
             Json c;
-            try c = parseJsonString(cast(string) Base64URLNoPadding.decode(p.cursor));
+            try c = parseJsonString(cast(string) fromBase64Url(p.cursor));
             catch (Exception) fail(INVALID);
             if (c.type != Json.Type.object || c["v"] != 1 || c["query"] != query || c["after"].type != Json.Type.array || c["after"].length != 4) fail(INVALID);
             auto after = c["after"];
