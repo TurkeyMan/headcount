@@ -19,6 +19,7 @@ import vibe.data.json : Json, parseJsonString, serializeToJson;
 import vibe.data.serialization : embedNullable, optional;
 
 import headcount.db : DB, found, ftsQuery, isSafeInteger, now, P;
+import headcount.wire : fromBase64Url;
 import headcount.company : Company;
 import headcount.company.events : Emit;
 import headcount.company.peerchats : PeerChats, PeerDelivery, reader, VISIBLE;
@@ -841,7 +842,7 @@ final class Conversations
         {
             if (opts.cursor.length > 2000) fail("Invalid conversation cursor");
             Json cursor;
-            try cursor = parseJsonString(cast(string) Base64URLNoPadding.decode(opts.cursor.stripRight("=")));
+            try cursor = parseJsonString(cast(string) fromBase64Url(opts.cursor.stripRight("=")));
             catch (Exception) fail("Invalid conversation cursor");
             if (cursor.type != Json.Type.object || cursor["scope"] != bound || cursor["at"].type != Json.Type.string
                 || cursor["at"].get!string.matchFirst(ctRegex!`^\d{4}-\d\d-\d\dT`).empty || cursor["id"].type != Json.Type.int_
@@ -1040,6 +1041,11 @@ unittest
     assert(p2.rows.length == 2 && p2.hasMore == false && p2.nextCursor.isNull && p2.rows[1].id == "C-1");
     assert(collectExceptionMsg(company.conversations.page(ConversationPage(member: bob, limit: 2, cursor: p1.nextCursor.get))) == "Invalid conversation cursor");
     assert(collectExceptionMsg(company.conversations.page(ConversationPage(member: ada, cursor: "!!"))) == "Invalid conversation cursor");
+    // One of a length no cursor has is refused like any other that was not issued here, padded or not.
+    const issued = p1.nextCursor.get;
+    foreach (bad; ["x", "x=", "abcde", issued[0 .. (issued.length - 1) / 4 * 4 + 1], issued[0 .. $ - 4]])
+        assert(collectExceptionMsg(company.conversations.page(ConversationPage(member: ada, limit: 2, cursor: bad))) == "Invalid conversation cursor", bad);
+    assert(company.conversations.page(ConversationPage(member: ada, limit: 2, cursor: issued ~ "=")).rows[1].id == "C-1");
     // The cursor is the Node backend's: base64url of {"scope","at","id"} with the scope as a JSON string.
     import std.base64 : Base64URLNoPadding;
     assert((cast(string) Base64URLNoPadding.decode(p1.nextCursor.get)).startsWith(`{"scope":"[\"mine\",` ~ ada.to!string ~ `,\"\",\"\"]","at":"20`));

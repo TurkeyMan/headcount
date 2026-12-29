@@ -100,6 +100,8 @@ final class KnowledgeSearch
         import std.digest.sha : sha256Of;
         import std.string : indexOf, strip;
 
+        import headcount.wire : fromBase64Url;
+
         company.org.staff(by);
         auto kinds = KINDS.filter!(k => !q.types.length || q.types.canFind(k.type)).array;
         const tags = Tags.unique(q.tags);
@@ -118,7 +120,7 @@ final class KnowledgeSearch
             {
                 const dot = q.continuation.indexOf('.');
                 if (dot < 0 || q.continuation[dot + 1 .. $] != sign(q.continuation[0 .. dot])) throw new Exception("Invalid signature");
-                cursor = parseJsonString(cast(string) Base64URLNoPadding.decode(q.continuation[0 .. dot]));
+                cursor = parseJsonString(cast(string) fromBase64Url(q.continuation[0 .. dot]));
             }
             catch (Exception) fail("Invalid Knowledge Base continuation. Start a new search.");
             if (cursor["key"].get!string != key) fail("Search filters changed. Start a new search.");
@@ -231,6 +233,11 @@ unittest
     assert(collectExceptionMsg(knowledge.search(manu, KnowledgeQuery([KnowledgeType.tickets], null, "parser", next[0 .. $ - 1] ~ (next[$ - 1] == '0' ? "1" : "0"))))
         == "Invalid Knowledge Base continuation. Start a new search.");
     assert(collectExceptionMsg(knowledge.search(manu, KnowledgeQuery([KnowledgeType.tickets], null, "parser", "nonsense"))) == "Invalid Knowledge Base continuation. Start a new search.");
+    // What carries this server's signature is decoded. Signed text of a length no continuation has is refused there, like any other that is not one.
+    foreach (bad; ["x", "abcde", "!!"])
+        assert(collectExceptionMsg(knowledge.search(manu, KnowledgeQuery([KnowledgeType.tickets], null, "parser", bad ~ "." ~ knowledge.sign(bad))))
+            == "Invalid Knowledge Base continuation. Start a new search.", bad);
+    assert(knowledge.search(manu, KnowledgeQuery([KnowledgeType.tickets], null, "parser", next))["tickets"].length == 5);
     company.tickets.create(CreateTicket(by: manu, title: "One more"));
     assert(collectExceptionMsg(knowledge.search(manu, KnowledgeQuery([KnowledgeType.tickets], null, "parser", next))) == "Knowledge changed during this search. Start a new search.");
 }

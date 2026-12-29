@@ -1361,6 +1361,11 @@ unittest
     auto tagged = pageOf(["filters": ["1"], "tag": ["edge"], "state": ["open", "backlog", "open"]]);
     assert(tagged["total"] == 2 && tagged["tags"][0] == "edge" && tagged["states"].length == 2 && tagged["states"][0] == "backlog");
     assert(collectExceptionMsg(pageOf(["filters": ["1"], "limit": ["3"], "cursor": [page["next_cursor"].get!string]])) == "Invalid or obsolete Tickets cursor; refresh results.");
+    // One of a length no cursor has is refused like any other that was not issued here, and the next request is answered as ever.
+    const issued = page["next_cursor"].get!string;
+    foreach (bad; ["x", "abcde", issued[0 .. (issued.length - 1) / 4 * 4 + 1], issued[0 .. $ - 4], "!!"])
+        assert(collectExceptionMsg(pageOf(["filters": ["1"], "limit": ["2"], "cursor": [bad]])) == "Invalid or obsolete Tickets cursor; refresh results.", bad);
+    assert(pageOf(["filters": ["1"], "limit": ["2"], "cursor": [issued]])["tickets"][0]["ref"] == "T-3");
     assert(collectExceptionMsg(pageOf(["filters": ["1"], "state": ["nope"]])) == "Unsupported ticket state.");
     assert(collectExceptionMsg(pageOf(["filters": ["1"], "limit": ["0"]])) == "Ticket page limit must be an integer from 1 to 200.");
 
