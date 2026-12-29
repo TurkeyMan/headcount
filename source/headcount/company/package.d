@@ -70,7 +70,7 @@ final class Company
     Events events; /// what happened, and who is told
     Memories memories; /// side-context kept for a person, a role or a project
     Conversations conversations;
-    PeerChats peerChats; /// private chats with people in other companies on this host
+    PeerChats peerChats; /// private chats with people in the companies this one is paired with
     Pairs pairs; /// the companies this one has agreed to take commands from, kept by the server; null where it keeps none
     Requests requests; /// decisions and assistance asked of someone
     Kb kb; /// the knowledge base, and search across everything
