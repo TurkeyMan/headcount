@@ -118,7 +118,7 @@ struct PositionDefine
     Change!bool network;
     @doc(`Slug of the project this role works in: its guidance is the default prompt context and the default project for tickets its agents file. "" makes the role company-wide.`)
     Nullable!string project;
-    @doc("Allow agents working in this role to send and reply to same-Serve peer chats. Defaults to false, including on clones.") Nullable!bool cross_company_send;
+    @doc("Allow agents working in this role to send and reply in chats with companies this one is paired with. Defaults to false, including on clones.") Nullable!bool cross_company_send;
     @doc("Shell access for native Codex and Gemini. null inherits the Codex default. Gemini approves native tool requests only when set to full. Human managers only. Applies on the next turn.")
     Change!CodexSandbox codex_sandbox;
     @doc("What happens to an agent's waiting work when its account runs out of quota. off or null (the default): it waits for the account. swap: the same session moves to another eligible account/model from this role, keeping its history. handover: a fresh session of the same agent starts there from a host-written brief. Agents whose own account is set, or whose account and model are pinned, always wait. Not applied in a company whose turns run through a coordinated provider.")

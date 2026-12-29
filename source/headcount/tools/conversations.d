@@ -99,6 +99,8 @@ private string sent(ref Caller c, ConversationId id, string said)
     {
     case PeerDelivery.failed: return said ~ ". Delivery failed. Serve will retry.";
     case PeerDelivery.queued: return said ~ ". Queued for delivery.";
+    case PeerDelivery.held: return said ~ ". Held: the two companies are not paired at present.";
+    case PeerDelivery.refused: return said ~ ". Not delivered: " ~ c.company.peerChats.refusal(id);
     case PeerDelivery.delivered: return said;
     }
 }
@@ -111,7 +113,7 @@ private string withWarning(ref Caller c, string said, string message)
 
 struct ConvOpen
 {
-    @doc("Local handles, or one @company:handle on this Serve for a private text chat. Agents need role permission to open and reply. Omit images, tags, about and collaboration_id for peer chats.") string[] members;
+    @doc("Local handles, or one @company:handle for a private text chat with someone in a company yours is paired with, called by the name the pair has here. Agents need role permission to open and reply. Omit images, tags, about and collaboration_id for peer chats.") string[] members;
     @doc("Optional; an untitled chat is named after the people in it") Nullable!string title;
     @doc("Explicitly request one human collaboration alert for a new purpose-named 1:1. Supply a stable retry key; identical retries return the original chat, changed intent is refused. Dedup lasts while its event exists. Requires an active agent, one active human, title and opening message.")
     Nullable!string collaboration_id;
@@ -336,16 +338,16 @@ unittest
     assert(text(asManu, "conv_post", Json(["conversation": Json("C-1"), "message": Json("@bob are you there?")])) == "Posted\n@bob is retired; ask a manager to reassign or revive.");
 }
 
-// Chats between two companies on one host, through the tools.
+// Chats between two companies, on one server and on two, through the tools.
 unittest
 {
-    import std.algorithm : canFind;
+    import std.algorithm : canFind, startsWith;
     import std.exception : collectExceptionMsg;
     import std.file : rmdirRecurse;
-    import std.path : dirName;
+    import std.path : buildPath, dirName;
 
     import core.time : seconds;
-    import std.datetime : Clock, UTC;
+    import std.datetime : Clock, DateTime, SysTime, UTC;
     import std.uuid : randomUUID;
 
     import vibe.data.json : Json, parseJsonString;
@@ -353,39 +355,76 @@ unittest
     import headcount.company : Company, testCompany, testPosition;
     import headcount.company.context : CompanyContext;
     import headcount.company.conversations : ConversationPage, IndexMode, ReadOptions;
-    import headcount.company.peerchats : PeerChats, PeerDelivery, REFUSED;
+    import headcount.company.peerchats : APART, PeerChats, PeerDelivery, PeerLink, PeerSending, REFUSED, UNTIED;
     import headcount.company.knowledgequery : KnowledgeQuery;
     import headcount.company.org : Hire;
     import headcount.db : now, tempDbPath, timestamp;
+    import headcount.forge.http : Ask;
+    import headcount.pairs : Line, Pairs, Party;
     import headcount.tools : allTools, Caller;
 
-    // Two companies on one host, each with an agent called alex, a person and a bystander.
-    Company[string] running;
-    Company set(string id)
+    // Companies, each with an agent called alex, a person and a bystander. Two of them may have one ID, on different servers.
+    Company[] every;
+    Company set(string id, string tag)
     {
         auto c = testCompany();
-        c.db.context = new CompanyContext(dirName(tempDbPath("peer-" ~ id)), id);
+        c.db.context = new CompanyContext(dirName(tempDbPath("peer-" ~ tag)), id);
         c.testPosition("worker", "Worker");
-        c.org.hire(Hire(handle: "boss", kind: StaffKind.human));
+        const boss = c.org.hire(Hire(handle: "boss", kind: StaffKind.human)).id;
         c.org.hire(Hire(handle: "alex", kind: StaffKind.agent, position: "worker"));
         c.org.hire(Hire(handle: "outsider", kind: StaffKind.agent));
-        running[id] = c;
+        c.db.run("INSERT INTO company (singleton,id,name,home,owner_id) VALUES (1,?,?,?,?)", id, id, c.context.home, boss.value);
+        every ~= c;
         return c;
     }
 
-    auto alpha = set("alpha"), beta = set("beta");
+    // Servers, each keeping the pairs of its companies; and the line between them.
+    const kept = dirName(tempDbPath("peer-pairs"));
+    auto clock = SysTime(DateTime(2026, 12, 29, 10, 0, 0), UTC());
+    auto line = new Line;
+    Pairs[] opened;
+    Pairs server(string id, string address, Company[] here)
+    {
+        auto pairs = new Pairs(buildPath(kept, id ~ ".db"), id);
+        opened ~= pairs;
+        pairs.clock = () => clock;
+        pairs.wire = line;
+        pairs.address = address;
+        pairs.party = (string uid) {
+            foreach (c; here)
+                if (c.uid == uid) return Party(id, uid, c.context.id, c.context.id);
+            return Party.init;
+        };
+        if (address.length) line.at[address] = pairs;
+        foreach (c; here)
+            (Company me) {
+                me.pairs = pairs;
+                pairs.use(me.uid, "chat", me.peerChats);
+                me.peerChats.known = (const PeerLink chat) {
+                    foreach (other; here)
+                        if (other !is me && other.context.id == chat.peer_company && other.peerChats.ends(chat.link, chat.peer_staff, chat.local_staff.value))
+                            return Party(id, other.uid, chat.peer_company, chat.peer_company);
+                    return Party.init;
+                };
+            }(c);
+        return pairs;
+    }
+
+    auto alpha = set("alpha", "alpha"), beta = set("beta", "beta"), gamma = set("gamma", "gamma"), delta = set("delta", "delta");
+    auto eps = set("eps", "eps"), zeta = set("zeta", "zeta"), second = set("zeta", "zeta-second"); // two companies that have the ID zeta, one after the other
+    auto hl = set("headcount", "hc-linux"), hp = set("headcount", "hc-pc");
     scope (exit)
-        foreach (c; [alpha, beta])
+    {
+        foreach (pairs; opened) pairs.close();
+        foreach (c; every)
         {
             const home = c.context.home;
             c.close();
             rmdirRecurse(home);
         }
-    bool cut; // the host cannot reach the other company
-    foreach (c; [alpha, beta])
-        (Company me) {
-            me.peerChats.route = (string id) => cut || id == me.context.id ? null : running.get(id, null);
-        }(c);
+        rmdirRecurse(kept);
+    }
+    auto s = server("S", null, [alpha, beta, gamma, delta]);
     auto tools = allTools();
     string as(Company c, string who, string tool, Json args)
     {
@@ -398,19 +437,35 @@ unittest
     string post(Company c, string who, long conversation, string message) =>
         as(c, who, "conv_post", Json(["conversation": Json(conversation), "message": Json(message)]));
     void allow(Company c, bool yes) { c.db.run("UPDATE positions SET cross_company_send=? WHERE slug='worker'", yes); }
+    long count(Company c, string table) => c.db.get("SELECT COUNT(*) n FROM " ~ table)["n"].get!long;
+    string lastNotice(Company c) => c.db.get("SELECT body FROM notices ORDER BY id DESC LIMIT 1")["body"].get!string;
+    void queued(Company c, string message) // written and waiting, with nothing yet carried
+    {
+        c.peerChats.post(c.peerChats.link(ConversationId(c is alpha || c is gamma ? 1 : 2)).get, c.org.staff("alex").id, message, false, SessionId.init);
+    }
 
     // An ordinary chat in beta first, so the two sides number their conversations differently.
     assert(as(beta, "outsider", "conv_open", Json(["members": Json([Json("boss")]), "message": Json("Ordinary local post")])) == "Opened C-1");
 
-    // An agent needs its role's leave; the address must name someone a company on this host has.
+    // An agent needs its role's leave. With that leave on both sides, two companies of one server are still nothing to each other.
     assert(collectExceptionMsg(open(alpha, "@beta:alex")) == "Your current role does not allow cross-company sends.");
     allow(alpha, true);
-    assert(collectExceptionMsg(open(alpha, "@gamma:alex")) == "Cross-company recipient unavailable.");
-    assert(collectExceptionMsg(open(alpha, "@beta:nobody")) == "Cross-company recipient unavailable.");
+    allow(beta, true);
+    enum NOT_PAIRED = ". A manager of each company has to agree to it first.";
+    assert(collectExceptionMsg(open(alpha, "@beta:alex")) == "Your company is not paired with one it calls beta" ~ NOT_PAIRED);
+    // One company's manager asking is not both agreeing.
+    const invited = s.invite(alpha.uid, "boss", Party(null, beta.uid), null, null);
+    assert(collectExceptionMsg(open(alpha, "@beta:alex")) == "Your company is not paired with one it calls beta" ~ NOT_PAIRED);
+    assert(collectExceptionMsg(open(beta, "@alpha:alex")) == "Your company is not paired with one it calls alpha" ~ NOT_PAIRED);
+    assert(count(alpha, "conversations") == 0 && count(beta, "conversations") == 1 && count(alpha, "peer_chat_outbox") == 0);
+    s.accept(beta.uid, "boss", invited.text, null);
+
+    // Paired, the address must name a company this one is paired with, and not itself.
+    assert(collectExceptionMsg(open(alpha, "@gamma:alex")) == "Your company is not paired with one it calls gamma" ~ NOT_PAIRED);
     assert(collectExceptionMsg(open(alpha, "@alpha:boss")) == "Use a plain @handle in your own company.");
     assert(collectExceptionMsg(as(alpha, "alex", "conv_open", Json(["members": Json([Json("@beta:alex")]), "tags": Json([Json("x")]), "message": Json("hi")])))
         == "Use one @company:handle with text only. Peer chats do not accept tags, links or collaboration alerts.");
-    assert(alpha.db.get("SELECT COUNT(*) n FROM conversations")["n"] == 0);
+    assert(count(alpha, "conversations") == 0);
 
     // Opened and delivered at once: each side has its own conversation and message numbers, and the other is told.
     assert(open(alpha, "@beta:alex") == "Opened C-1");
@@ -418,22 +473,38 @@ unittest
     auto there = beta.conversations.view(ConversationId(2), alexB, ReadOptions(limit: Nullable!long(5)));
     assert(there.title == "Privatetopic" && there.members == ["@alex", "@alpha:alex"] && there.cross_company.get && there.delivery.get == PeerDelivery.delivered);
     assert(there.messages.length == 1 && there.messages[0].author == "@alpha:alex" && there.messages[0].body == "Hiddenpayload hello");
+    // Whoever reads it is told that more can be written in it, and that nothing of it is still to arrive. A chat inside the company says nothing of the kind.
+    assert(there.sending.get == PeerSending.open && there.waiting.get == 0 && there.refused.isNull && there.certain.get
+        && beta.conversations.view(ConversationId(1), beta.org.staff("outsider").id, ReadOptions(limit: Nullable!long(1))).sending.isNull);
     auto told = beta.db.get("SELECT n.body, n.staff_id, e.type, e.summary FROM notices n JOIN events e ON e.id=n.event_id ORDER BY n.id DESC LIMIT 1");
     assert(told["staff_id"] == alexB.value && told["type"] == "message.posted" && told["summary"] == "Cross-company chat"
         && told["body"] == "@alpha:alex in C-2:" ~ there.messages[0].id.to!string ~ " (cross-company, references belong to alpha): Hiddenpayload hello");
     auto inbox = beta.events.inbox(alexB);
     assert(inbox[0].cross_company && inbox[0].origin == beta.refer(ConversationId(2)));
-    assert(alpha.db.get("SELECT COUNT(*) n FROM peer_chat_outbox")["n"] == 0 && beta.db.get("SELECT COUNT(*) n FROM peer_chat_received")["n"] == 1);
+    assert(count(alpha, "peer_chat_outbox") == 0 && count(beta, "peer_chat_received") == 1);
 
-    // The reply needs leave on its own side, and comes back under the other company's name.
+    // The reply comes back under the other company's name, from the one person it was opened with; leave is needed on that side too.
+    allow(beta, false);
     assert(collectExceptionMsg(post(beta, "alex", 2, "no leave")) == "Your current role does not allow cross-company sends.");
     allow(beta, true);
     assert(post(beta, "alex", 2, "Reply") == "Posted");
     auto here = alpha.conversations.view(ConversationId(1), alexA, ReadOptions(limit: Nullable!long(5)));
     assert(here.messages.length == 2 && here.messages[1].author == "@beta:alex" && here.messages[1].body == "Reply" && here.members == ["@alex", "@beta:alex"]);
+    assert(alpha.db.get("SELECT peer_staff FROM peer_chats WHERE conversation_id=1")["peer_staff"] == alexB.value);
     assert(collectExceptionMsg(as(beta, "alex", "conv_post", Json(["conversation": Json(2), "message": Json(""), "images": Json([Json(["data": Json("AAAA")])])])))
         == "Peer chats support text only.");
     assert(collectExceptionMsg(post(beta, "alex", 2, "  ")) == "A peer message needs text.");
+
+    // Whether the other company has such a person is for it to say. It has not: the chat is refused there, and its author is told here.
+    assert(open(alpha, "@beta:nobody", "Anyone there?") == "Opened C-2. Not delivered: Cross-company recipient unavailable.");
+    assert(alpha.peerChats.delivery(ConversationId(2)) == PeerDelivery.refused && count(beta, "conversations") == 2
+        && lastNotice(alpha) == "@beta:nobody was not sent what you wrote in C-2: their company did not accept it. Cross-company recipient unavailable.");
+    assert(collectExceptionMsg(post(alpha, "alex", 2, "Hello?")) == "The other company did not accept this chat: Cross-company recipient unavailable.");
+    auto shut = alpha.conversations.view(ConversationId(2), alexA, ReadOptions(limit: Nullable!long(5)));
+    assert(shut.sending.get == PeerSending.closed && shut.refused.get == "Cross-company recipient unavailable." && shut.waiting.get == 0 && shut.delivery.get == PeerDelivery.refused);
+    // People write to each other the same way, with no role to ask.
+    assert(as(alpha, "boss", "conv_open", Json(["members": Json([Json("@beta:boss")]), "message": Json("From a person")])) == "Opened C-3");
+    assert(beta.conversations.view(ConversationId(3), beta.org.staff("boss").id, ReadOptions(limit: Nullable!long(5))).messages[0].author == "@alpha:boss");
 
     // Nobody else in the company can read it, find it, list it, link to it or change it.
     foreach (viewer; ["outsider", "boss"])
@@ -456,28 +527,58 @@ unittest
     assert(beta.knowledgeSearch.search(alexB, KnowledgeQuery(query: "Privatetopic"))["counts"]["conversations"] == 1);
     assert(beta.conversations.view(ConversationId(1), beta.org.staff("outsider").id, ReadOptions(limit: Nullable!long(1))).messages[0].body == "Ordinary local post");
 
-    // While the other company cannot be reached a message waits, in order, and a reply the other way waits for it.
-    cut = true;
-    assert(collectExceptionMsg(post(alpha, "alex", 1, "unreachable")) == "Cross-company recipient unavailable.");
-    cut = false;
-    beta.db.run("UPDATE staff SET handle='alexander' WHERE handle='alex'"); // the person written to is no longer who they were
-    assert(post(alpha, "alex", 1, "oldest") == "Posted. Delivery failed. Serve will retry.");
-    assert(alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.failed);
-    beta.db.run("UPDATE staff SET handle='alex' WHERE handle='alexander'");
-    assert(collectExceptionMsg(post(beta, "alex", 2, "out of order")) == "An incoming message is still in transit. Try your reply again after delivery.");
-    assert(post(alpha, "alex", 1, "newest") == "Posted. Delivery failed. Serve will retry.");
-    alpha.db.run("UPDATE peer_chat_outbox SET retry_at='2000-01-01T00:00:00.000Z'");
-    alpha.peerChats.drain(); // one chat's messages go one at a time, oldest first
+    // ── a pair is ended, and made again ──
+    // A message is written and waiting when beta's manager ends the pair. It stays where it is: nothing is delivered, and nobody is woken.
+    queued(alpha, "Written before the end");
+    const messagesB = count(beta, "messages"), noticesB = count(beta, "notices");
+    assert(s.end(beta.uid, invited.pair, "boss").state == "ended");
     alpha.peerChats.drain();
-    there = beta.conversations.view(ConversationId(2), alexB, ReadOptions(limit: Nullable!long(2)));
-    assert(there.messages[0].body == "oldest" && there.messages[1].body == "newest" && alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered);
+    beta.peerChats.drain();
+    assert(alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.held && count(beta, "messages") == messagesB && count(beta, "notices") == noticesB);
+    // Having written to each other gives no leave to go on: not to an agent, not to a person, not to answer and not to begin anew.
+    assert(collectExceptionMsg(post(alpha, "alex", 1, "more")) == APART && collectExceptionMsg(post(beta, "alex", 2, "more")) == APART);
+    assert(collectExceptionMsg(post(beta, "boss", 3, "A person answers")) == APART && collectExceptionMsg(open(alpha, "@beta:alex")).canFind("is not paired"));
+    // Each still has all that was written, under the names it was written under.
+    here = alpha.conversations.view(ConversationId(1), alexA, ReadOptions(limit: Nullable!long(5)));
+    assert(here.messages.length == 3 && here.messages[1].author == "@beta:alex" && here.members == ["@alex", "@beta:alex"] && here.delivery.get == PeerDelivery.held);
+    assert(here.sending.get == PeerSending.apart && here.waiting.get == 1 && here.refused.isNull && here.certain.get); // and says, before anybody writes, that no more can be written for now
+    // A manager sees with which company chats are held, how much waits and by what IDs to pair with it: not whose chats, nor a word of them.
+    auto seen = alpha.peerChats.peers();
+    assert(seen.length == 1 && seen[0].name == "beta" && seen[0].server.get == "S" && seen[0].company.get == beta.uid && !seen[0].paired && seen[0].chats == 3
+        && seen[0].waiting == 1 && !seen[0].since.isNull);
+    // The server starts again, and one manager asks anew: it is held still.
+    s.close();
+    s = server("S", null, [alpha, beta, gamma, delta]);
+    alpha.peerChats.drain();
+    const again = s.invite(beta.uid, "boss", Party(null, alpha.uid), null, null);
+    alpha.peerChats.drain();
+    beta.peerChats.drain();
+    assert(alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.held && count(beta, "messages") == messagesB && count(beta, "notices") == noticesB);
+    // Both having agreed again, what waited goes, once.
+    s.accept(alpha.uid, "boss", again.text, null);
+    alpha.peerChats.drain();
+    alpha.peerChats.drain();
+    assert(alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered && count(beta, "messages") == messagesB + 1 && count(beta, "notices") == noticesB + 1
+        && alpha.peerChats.peers()[0].paired && alpha.peerChats.peers()[0].waiting == 0);
 
-    // A delivery whose acknowledgement was lost is not written twice.
-    const before = beta.db.get("SELECT COUNT(*) n FROM messages")["n"].get!long;
-    const again = beta.db.get("SELECT delivery FROM peer_chat_received ORDER BY rowid DESC LIMIT 1")["delivery"].get!string;
-    alpha.db.run("INSERT INTO peer_chat_outbox (delivery,conversation_id,message_id,opening,urgent) VALUES (?,1,NULL,0,0)", again);
+    // A delivery whose acknowledgement was lost is not written twice, and wakes nobody twice.
+    const before = count(beta, "messages");
+    const repeated = beta.db.get("SELECT delivery FROM peer_chat_received ORDER BY rowid DESC LIMIT 1")["delivery"].get!string;
+    alpha.db.run("INSERT INTO peer_chat_outbox (delivery,conversation_id,message_id,opening,urgent) VALUES (?,1,NULL,0,0)", repeated);
     alpha.peerChats.drain();
-    assert(beta.db.get("SELECT COUNT(*) n FROM messages")["n"] == before && alpha.db.get("SELECT COUNT(*) n FROM peer_chat_outbox")["n"] == 0);
+    assert(count(beta, "messages") == before && count(beta, "notices") == noticesB + 1 && alpha.db.get("SELECT COUNT(*) n FROM peer_chat_outbox WHERE refused IS NULL")["n"] == 0);
+
+    // What waits for a company this one is no longer paired with can be given up by a manager: its author is told, and it never arrives.
+    const bossA = alpha.org.staff("boss").id;
+    queued(alpha, "Never to arrive");
+    assert(collectExceptionMsg(alpha.peerChats.drop("beta", "S", beta.uid, bossA)) == "These two companies are paired: what waits is on its way.");
+    s.end(alpha.uid, again.pair, "boss");
+    assert(alpha.peerChats.drop("beta", "S", beta.uid, bossA) == 1 && alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered);
+    assert(lastNotice(alpha) == "@beta:alex was not sent the last message you wrote in C-1: the two companies were not paired, and @boss gave up what was waiting.");
+    const third = s.invite(alpha.uid, "boss", Party(null, beta.uid), null, null);
+    s.accept(beta.uid, "boss", third.text, null);
+    alpha.peerChats.drain();
+    assert(count(beta, "messages") == before);
 
     // A tool server in another process leaves its send for the host, signed with its session's token.
     const session = SessionId(alpha.db.insert("INSERT INTO sessions (staff_id,status,token,created_at,updated_at) VALUES (?,'running','s3cret',?,?)", alexA, now(), now()));
@@ -508,4 +609,177 @@ unittest
     alpha.db.run("UPDATE peer_chat_requests SET expires_at='2000-01-01T00:00:00.000Z'");
     alpha.peerChats.serveRequests((StaffId staff, SessionId s, string name, Json a) => "");
     assert(alpha.db.get("SELECT COUNT(*) n FROM peer_chat_requests")["n"] == 0);
+
+    // ── chats from before companies were paired ──
+    // Two companies wrote to each other under the program that asked for no pair, and one message is still on its way.
+    allow(gamma, true);
+    allow(delta, true);
+    const early = s.invite(gamma.uid, "boss", Party(null, delta.uid), null, null);
+    s.accept(delta.uid, "boss", early.text, null);
+    assert(open(gamma, "@delta:alex", "Old hello") == "Opened C-1" && post(delta, "alex", 1, "Old reply") == "Posted");
+    const alexG = gamma.org.staff("alex").id;
+    queued(gamma, "Old and still on its way");
+    s.end(gamma.uid, early.pair, "boss");
+    // As that program left them: each chat names the other company by its ID on this server, and by nothing else.
+    foreach (c; [gamma, delta]) c.db.run("UPDATE peer_chats SET peer_server=NULL, peer_uid=NULL");
+    const messagesD = count(delta, "messages"), noticesD = count(delta, "notices");
+    gamma.peerChats.drain();
+    delta.peerChats.drain();
+    // Nobody has agreed to anything: what was on its way is held, and neither may write more. What they had, they keep.
+    assert(gamma.peerChats.delivery(ConversationId(1)) == PeerDelivery.held && count(delta, "messages") == messagesD && count(delta, "notices") == noticesD);
+    assert(collectExceptionMsg(post(gamma, "alex", 1, "more")) == APART && collectExceptionMsg(post(delta, "alex", 1, "more")) == APART);
+    auto old = gamma.conversations.view(ConversationId(1), alexG, ReadOptions(limit: Nullable!long(5)));
+    assert(old.messages.length == 3 && old.messages[1].author == "@delta:alex" && old.members == ["@alex", "@delta:alex"]);
+    // The other end was found in Delta's records, so the chat is known for what it is: paused until the managers agree, not shut.
+    assert(old.sending.get == PeerSending.apart && old.refused.isNull && old.certain.get && old.waiting.get == 1);
+    // Its manager finds the company such chats are with, and by what IDs to pair with it.
+    auto found = gamma.peerChats.peers();
+    assert(found.length == 1 && found[0].name == "delta" && found[0].server.get == "S" && found[0].company.get == delta.uid && !found[0].paired && found[0].chats == 1
+        && found[0].waiting == 1);
+    // Both agree: the chat goes on where it stopped, under the same names, and what was held arrives once.
+    const later = s.invite(delta.uid, "boss", Party(null, gamma.uid), null, null);
+    s.accept(gamma.uid, "boss", later.text, null);
+    gamma.peerChats.drain();
+    gamma.peerChats.drain();
+    assert(count(delta, "messages") == messagesD + 1 && count(delta, "notices") == noticesD + 1 && gamma.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered);
+    assert(post(delta, "alex", 1, "Answered after both agreed") == "Posted");
+    old = gamma.conversations.view(ConversationId(1), alexG, ReadOptions(limit: Nullable!long(5)));
+    assert(old.messages.length == 4 && old.messages[3].author == "@delta:alex" && old.messages[3].body == "Answered after both agreed");
+    // Where the managers had agreed before the chats were first looked at, nothing is held at all.
+    queued(gamma, "Old, with the pair already made");
+    foreach (c; [gamma, delta]) c.db.run("UPDATE peer_chats SET peer_server=NULL, peer_uid=NULL");
+    gamma.peerChats.drain();
+    assert(count(delta, "messages") == messagesD + 3 && gamma.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered);
+
+    // ── a chat from before pairs, whose company has gone, and another has its ID ──
+    // Eps and Zeta wrote to each other. A message is still on its way, and so is a chat that Zeta never had word of.
+    allow(eps, true);
+    allow(zeta, true);
+    allow(second, true);
+    s.close();
+    s = server("S", null, [alpha, beta, gamma, delta, eps, zeta]);
+    const once = s.invite(eps.uid, "boss", Party(null, zeta.uid), null, null);
+    s.accept(zeta.uid, "boss", once.text, null);
+    assert(open(eps, "@zeta:alex", "Meant for the first Zeta") == "Opened C-1" && post(zeta, "alex", 1, "From the first Zeta") == "Posted");
+    const alexE = eps.org.staff("alex").id;
+    eps.peerChats.post(eps.peerChats.link(ConversationId(1)).get, alexE, "Still on its way to the first Zeta", false, SessionId.init);
+    OpenConversation never = {by: alexE, members: ["@zeta:boss"], message: "A chat the first Zeta never had word of"};
+    assert(eps.peerChats.open(never) == ConversationId(2));
+    s.end(eps.uid, once.pair, "boss");
+    foreach (c; [eps, zeta]) c.db.run("UPDATE peer_chats SET peer_server=NULL, peer_uid=NULL");
+    // Zeta is gone from the server, or goes by another ID now. Nobody holds the other end: the chats are tied to nobody.
+    s.close();
+    s = server("S", null, [alpha, beta, gamma, delta, eps]);
+    eps.peerChats.drain();
+    auto lost = eps.peerChats.peers();
+    assert(lost.length == 1 && lost[0].name == "zeta" && lost[0].server.isNull && lost[0].company.isNull && !lost[0].paired && lost[0].chats == 2 && lost[0].waiting == 2);
+    assert(collectExceptionMsg(post(eps, "alex", 1, "more")) == UNTIED && eps.peerChats.delivery(ConversationId(1)) == PeerDelivery.held);
+    // Another company has the ID zeta now. Its having the name makes it nobody's correspondent.
+    s.close();
+    s = server("S", null, [alpha, beta, gamma, delta, eps, second]);
+    eps.peerChats.drain();
+    assert(eps.peerChats.peers().length == 1 && eps.peerChats.peers()[0].company.isNull && collectExceptionMsg(post(eps, "alex", 1, "more")) == UNTIED);
+    // The two are paired, by both managers. What was written to the first Zeta does not go to this one: neither the message nor the chat that never began.
+    const hadChats = count(second, "conversations"), hadMessages = count(second, "messages"), hadNotices = count(second, "notices");
+    const anew = s.invite(eps.uid, "boss", Party(null, second.uid), null, null);
+    s.accept(second.uid, "boss", anew.text, null);
+    eps.peerChats.drain();
+    eps.peerChats.drain();
+    second.peerChats.drain();
+    assert(count(second, "conversations") == hadChats && count(second, "messages") == hadMessages && count(second, "notices") == hadNotices && count(second, "peer_chat_received") == 0);
+    assert(eps.peerChats.delivery(ConversationId(1)) == PeerDelivery.held && eps.peerChats.delivery(ConversationId(2)) == PeerDelivery.held
+        && collectExceptionMsg(post(eps, "alex", 1, "more")) == UNTIED && collectExceptionMsg(post(eps, "alex", 2, "more")) == UNTIED);
+    // A chat begun now is with the company that has the name now, and is a chat of its own. What Eps has of the first Zeta it keeps.
+    assert(open(eps, "@zeta:alex", "Meant for the second Zeta") == "Opened C-3" && count(second, "conversations") == hadChats + 1 && count(second, "messages") == hadMessages + 1);
+    auto both = eps.peerChats.peers();
+    assert(both.length == 2 && both[0].company.isNull && both[0].chats == 2 && both[0].waiting == 2 && !both[0].paired
+        && both[1].company.get == second.uid && both[1].chats == 1 && both[1].waiting == 0 && both[1].paired);
+    auto whole = eps.conversations.view(ConversationId(1), alexE, ReadOptions(limit: Nullable!long(5)));
+    assert(whole.messages.length == 3 && whole.messages[1].author == "@zeta:alex" && whole.messages[1].body == "From the first Zeta"
+        && whole.waiting.get == 1 && whole.delivery.get == PeerDelivery.held);
+    // Whoever reads the old chat is told it is shut for good, and why. That the two are paired now changes nothing: it is not waiting for them.
+    assert(whole.sending.get == PeerSending.closed && whole.refused.get == UNTIED && !whole.certain.get && eps.peerChats.peers()[1].paired);
+    const fresh = eps.conversations.view(ConversationId(3), alexE, ReadOptions(limit: Nullable!long(1)));
+    assert(fresh.sending.get == PeerSending.open && fresh.refused.isNull && fresh.certain.get);
+    // Its manager gives up what waits for nobody; the chat with the second Zeta is not touched by that.
+    assert(eps.peerChats.drop("zeta", null, null, eps.org.staff("boss").id) == 2 && eps.peerChats.peers()[0].waiting == 0
+        && post(eps, "alex", 3, "And more for the second") == "Posted" && count(second, "messages") == hadMessages + 2);
+
+    // ── two servers, each with a company called headcount ──
+    // The same company ID, the same handles and the same staff numbers on both; and each has a conversation of its own already.
+    auto linux = server("L", "https://linux.example", [hl]), pcs = server("P", null, [hp]);
+    foreach (c; [hl, hp])
+    {
+        allow(c, true);
+        assert(as(c, "outsider", "conv_open", Json(["members": Json([Json("boss")]), "message": Json("Ordinary local post")])) == "Opened C-1");
+    }
+    const alexL = hl.org.staff("alex").id, alexP = hp.org.staff("alex").id;
+    assert(alexL == alexP && hl.context.id == hp.context.id && hl.uid != hp.uid);
+    assert(collectExceptionMsg(open(hp, "@linux:alex")).canFind("is not paired"));
+    // Invited and accepted is not yet paired: Linux's manager has still to confirm who accepted.
+    const offer = linux.invite(hl.uid, "boss", Party("P", hp.uid), "pc", null);
+    const mine = pcs.accept(hp.uid, "boss", offer.text, "linux");
+    pcs.turn(hp.uid);
+    assert(mine.state == "unconfirmed" && collectExceptionMsg(open(hp, "@linux:alex")).canFind("is not paired") && collectExceptionMsg(open(hl, "@pc:alex")).canFind("is not paired"));
+    assert(count(hl, "conversations") == 1 && count(hp, "conversations") == 1);
+    assert(linux.confirm(hl.uid, offer.pair, mine.code, "boss").state == "active");
+    clock += 11.seconds;
+    pcs.turn(hp.uid);
+
+    // The PC, which does the connecting, delivers at once. Each calls the other by the name it gave the pair.
+    // While it is connecting nothing is said to be wrong: whoever asks in that moment is told the message waits, not that it failed.
+    string during = "not asked";
+    line.instead = (Ask ask) {
+        during = pcs.named(hp.uid, "linux").get.trouble;
+        line.instead = null;
+        return line.send(ask);
+    };
+    assert(open(hp, "@linux:alex", "PRIVATE hello") == "Opened C-2" && !during.length);
+    auto far = hl.conversations.view(ConversationId(2), alexL, ReadOptions(limit: Nullable!long(5)));
+    assert(far.members == ["@alex", "@pc:alex"] && far.messages.length == 1 && far.messages[0].author == "@pc:alex" && far.messages[0].body == "PRIVATE hello");
+    assert(lastNotice(hl).startsWith("@pc:alex in C-2:") && lastNotice(hl).canFind("references belong to pc"));
+    // Linux waits to be asked: its reply goes the next time the PC connects.
+    assert(post(hl, "alex", 2, "PRIVATE reply") == "Posted. Queued for delivery.");
+    clock += 4.seconds;
+    pcs.turn(hp.uid);
+    auto near = hp.conversations.view(ConversationId(2), alexP, ReadOptions(limit: Nullable!long(5)));
+    assert(near.members == ["@alex", "@linux:alex"] && near.messages.length == 2 && near.messages[1].author == "@linux:alex" && near.messages[0].author != near.messages[1].author
+        && near.messages[1].body == "PRIVATE reply" && hl.peerChats.delivery(ConversationId(2)) == PeerDelivery.delivered);
+    // The person over there has the same staff number as the one here, and is somebody else: known by the pair, not by the number.
+    assert(hp.db.get("SELECT peer_staff FROM peer_chats")["peer_staff"] == alexP.value && hp.db.get("SELECT COUNT(*) n FROM messages WHERE conversation_id=2 AND author_id IS NULL")["n"] == 1);
+
+    // Linux is away: what is written waits. Then an answer is lost after Linux took it: it is sent again, and Linux has it once and is told once.
+    line.down = true;
+    assert(post(hp, "alex", 2, "PRIVATE while away") == "Posted. Delivery failed. Serve will retry.");
+    line.down = false;
+    const messagesL = count(hl, "messages"), noticesL = count(hl, "notices");
+    clock += 11.seconds;
+    line.lose = "exchange";
+    pcs.turn(hp.uid);
+    assert(count(hl, "messages") == messagesL + 1 && count(hl, "notices") == noticesL + 1 && hp.peerChats.delivery(ConversationId(2)) == PeerDelivery.failed);
+    clock += 11.seconds;
+    pcs.turn(hp.uid);
+    assert(count(hl, "messages") == messagesL + 1 && count(hl, "notices") == noticesL + 1 && hp.peerChats.delivery(ConversationId(2)) == PeerDelivery.delivered);
+    // Leave to send is still the role's to give, on each server.
+    allow(hp, false);
+    assert(collectExceptionMsg(post(hp, "alex", 2, "no leave")) == "Your current role does not allow cross-company sends.");
+    allow(hp, true);
+
+    // Linux's manager ends the pair. Linux sends nothing more at once. The PC learns of it when it next connects, and sends nothing of what it has.
+    assert(linux.end(hl.uid, offer.pair, "boss").state == "ended" && collectExceptionMsg(post(hl, "alex", 2, "more")) == APART);
+    line.asked = null;
+    assert(post(hp, "alex", 2, "PRIVATE after the end") == "Posted. Held: the two companies are not paired at present.");
+    assert(line.asked.length == 1 && !line.asked[0].body.canFind("PRIVATE") && count(hl, "messages") == messagesL + 1 && count(hl, "notices") == noticesL + 1);
+    assert(collectExceptionMsg(post(hp, "alex", 2, "more")) == APART);
+    // Paired anew, and confirmed, the chat goes on and what was held arrives once.
+    const offer2 = linux.invite(hl.uid, "boss", Party("P", hp.uid), "pc", null);
+    const mine2 = pcs.accept(hp.uid, "boss", offer2.text, "linux");
+    pcs.turn(hp.uid);
+    assert(count(hl, "messages") == messagesL + 1 && hp.peerChats.delivery(ConversationId(2)) == PeerDelivery.held);
+    assert(linux.confirm(hl.uid, offer2.pair, mine2.code, "boss").state == "active");
+    clock += 11.seconds;
+    pcs.turn(hp.uid);
+    pcs.turn(hp.uid);
+    assert(count(hl, "messages") == messagesL + 2 && count(hl, "notices") == noticesL + 2 && hp.peerChats.delivery(ConversationId(2)) == PeerDelivery.delivered);
+    assert(post(hl, "alex", 2, "PRIVATE together again") == "Posted. Queued for delivery.");
 }
