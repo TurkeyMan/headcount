@@ -532,13 +532,20 @@ private int run(string[] args)
                 const most = value.length ? cast(size_t) wholeNumber(value, "max_agents", 1, 1000) : HostOptions.init.maxConcurrent;
                 return { room.max = most; };
             });
+            import headcount.host.clauderetry : ClaudeRetry;
+            web.retry = new ClaudeRetry;
+            web.retry.members = {
+                ClaudeRetry.Member[] all;
+                foreach (m; web.mounts) all ~= ClaudeRetry.Member(m.id, m.company);
+                return all;
+            };
             // Companies that run on the same sign-in share what each learns of its usage and its limits.
             auto signIns = new SignIns((string line) => say(line));
             // Each call has its own `one`, which what it makes goes on using.
             HostLoop hostOf(Company one)
             {
                 const id = one.db.context.id;
-                HostOptions options = {tools: new McpServer(allTools()), room: room, signIns: signIns};
+                HostOptions options = {tools: new McpServer(allTools()), room: room, signIns: signIns, retry: web.retry};
                 if (one is company)
                 {
                     options.log = (string line) => say(line);

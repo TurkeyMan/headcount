@@ -98,7 +98,7 @@ final class Settle
         const provisional = reset.isNull || reset.get <= at;
         const until = timestamp(provisional ? at + 15.minutes : reset.get);
         QuotaHold.Quota quota = {since: at.toUnixTime!long * 1000 + at.fracSecs.total!"msecs", provisional: provisional};
-        if (!limit.windowKnown)
+        if (!limit.windowKnown && a.provider != "claude")
         {
             auto fresh = freshReading(current, at);
             if (!fresh.isNull) quota.keys = fresh.get.exhaustedKeys(at);
