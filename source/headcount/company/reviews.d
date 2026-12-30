@@ -376,6 +376,7 @@ struct ReviewView
     @embedNullable Nullable!(Rebase[]) rebases;
     @embedNullable Nullable!(PinnedHead[]) current_heads;
     string outcome; /// the verdict as text, or "pending"
+    @embedNullable Nullable!string signoff_status; /// the disposition of this round's PASS
     string report_link;
     string retention = "retained; no automatic expiry";
     bool superseded; /// a later request replaced this round
@@ -428,6 +429,8 @@ final class Reviews
             outcome: result.isNull ? "pending" : result.get.text(ticket, r.round, criteria), report_link: reportLink(ticket, r.round),
             superseded: !r.superseded_at.isNull || !latest.found || latest["id"].get!long != r.request_event_id.value, submitted_at: r.submitted_at,
         };
+        if (!result.isNull && result.get.verdict == VerdictKind.pass)
+            v.signoff_status = disposition(r, v.superseded);
         auto heads = headsOf(r);
         if (heads.heads.length)
         {
@@ -1164,11 +1167,77 @@ final class Reviews
         return offer(ticketId, by, signoff);
     }
 
-    // What an author's sign-off was made of: if any of it changes while the checks run, the sign-off no longer stands.
+    // The snapshot binds an author. For a reviewer it records the context of the approved heads.
     private string signoffBinding(const Ticket t)
     {
         return "[" ~ (t.assignee_id.isNull ? "null" : t.assignee_id.get.to!string) ~ "," ~ (t.project_id.isNull ? "null" : t.project_id.get.to!string) ~ ","
             ~ (t.result.isNull ? "null" : quoted(t.result.get)) ~ ",[" ~ company.codeRefs.of(t.id).map!(r => "[" ~ r.id.to!string ~ "," ~ r.version_.to!string ~ "]").join(",") ~ "]]";
+    }
+
+    // Compare only what the original pending event actually retained. Never copy a result,
+    // checklist text or the contents of a code reference into the comparison.
+    package string reviewAudit(const Ticket t, const HeldSignoff held)
+    {
+        enum unknown = "Comparison with the pending sign-off is unavailable.";
+        Json before;
+        try before = parseJsonString(held.binding);
+        catch (Exception) return unknown;
+        if (before.type != Json.Type.array || before.length != 4 || before[3].type != Json.Type.array
+            || (before[2].type != Json.Type.string && before[2].type != Json.Type.null_)) return unknown;
+        foreach (i; 0 .. 2)
+            if (before[i].type != Json.Type.int_ && before[i].type != Json.Type.null_) return unknown;
+        long[long] versions;
+        foreach (row; before[3])
+        {
+            if (row.type != Json.Type.array || row.length != 2 || row[0].type != Json.Type.int_ || row[1].type != Json.Type.int_) return unknown;
+            const id = row[0].get!long;
+            if (id <= 0 || id in versions || row[1].get!long <= 0) return unknown;
+            versions[id] = row[1].get!long;
+        }
+        auto current = parseJsonString(signoffBinding(t));
+        string[] changes;
+        if (before[0] != current[0]) changes ~= "assignee changed";
+        if (before[1] != current[1]) changes ~= "project changed";
+        if (before[2] != current[2]) changes ~= before[2].type == Json.Type.null_ ? "result added" : current[2].type == Json.Type.null_ ? "result removed" : "result changed";
+        foreach (row; current[3])
+        {
+            const id = row[0].get!long;
+            const label = "ref " ~ id.to!string;
+            auto previous = id in versions;
+            if (!previous) changes ~= label ~ " added";
+            else if (*previous != row[1].get!long) changes ~= label ~ " revised";
+            versions.remove(id);
+        }
+        foreach (row; before[3])
+            if (row[0].get!long in versions) changes ~= "ref " ~ row[0].get!long.to!string ~ " removed";
+        return "Compared with pending event " ~ held.event.to!string ~ ", "
+            ~ (changes.length ? changes.join(", ") : "no differences in the saved fields")
+            ~ ". Checklist comparison unavailable. The PASS covers the reviewed heads only. Later text is outside that review.";
+    }
+
+    private string disposition(const Round r, bool superseded)
+    {
+        if (superseded) return "This review was superseded. Its PASS no longer waits for sign-off.";
+        if (r.result_event_id.isNull) return "No recorded PASS event. Sign-off comparison unavailable.";
+        const t = company.tickets.get(r.ticket_id);
+        auto signed = db.get(`SELECT json_extract(payload,'$.ci.reviewAudit') audit FROM events
+            WHERE entity_type='ticket' AND entity_id=? AND type='ticket.signed_off'
+            AND json_extract(payload,'$.signoff.review_event_id')=? ORDER BY id DESC LIMIT 1`, r.ticket_id, r.result_event_id.get);
+        if (signed.found) return "This PASS completed sign-off." ~ (signed["audit"].type == Json.Type.string ? " " ~ signed["audit"].get!string : "");
+        auto pending = latestHeld(r.ticket_id);
+        if (pending.isNull || pending.get.signoff.mode != SignoffMode.review || pending.get.signoff.review_event_id != r.result_event_id)
+            return "No pending sign-off for this PASS. Check the latest round and ticket history.";
+        const held = pending.get;
+        if (!waitsOn(r.ticket_id, held)) return "The ticket moved on after this PASS. Check its status and CI history.";
+        string why;
+        auto eligible = standing(r.ticket_id, held, true, true, &why);
+        if (!eligible.isNull)
+        {
+            if (eligible.get.signoff.heads != held.signoff.heads) why = "Waiting for the host to check the recorded rebase.";
+            else if (company.forgeWatch.waitingOn(r.ticket_id).isNull) why = "Cannot read the reviewed heads. Ask a manager to check repository links and forge access.";
+            else why = "Waiting for required CI on the reviewed heads. Sign-off is automatic when the checks pass.";
+        }
+        return why ~ " " ~ reviewAudit(t, held);
     }
 
     /// A sign-off held for the checks a project requires.
@@ -1210,14 +1279,22 @@ final class Reviews
      * a change of anything else, but the ticket may record no other pull request. With `carry`, a review's pass that was since carried over trivial rebases stands
      * at the heads it was carried to, and the sign-off comes back at those.
      */
-    private Nullable!HeldSignoff standing(TicketId ticketId, const HeldSignoff held, bool gated, bool carry = false)
+    private Nullable!HeldSignoff standing(TicketId ticketId, const HeldSignoff held, bool gated, bool carry = false, string* why = null)
     {
         enum None = Nullable!HeldSignoff.init;
+        Nullable!HeldSignoff blocked(string reason)
+        {
+            if (why !is null) *why = reason;
+            return None;
+        }
         auto same = Nullable!HeldSignoff(cast() held);
         const t = company.tickets.get(ticketId);
-        if (gated && !isGated(t)) return None;
+        if (gated && !isGated(t)) return blocked("No active project CI gate. Ask a manager to check the project settings.");
         if (held.signoff.mode != SignoffMode.review && signoffBinding(t) != held.binding) return None;
-        if (openItems(ticketId).length || notAmong(t, held.pulls).length) return None;
+        auto open = openItems(ticketId);
+        if (open.length) return blocked("Resolve open items " ~ open.map!(i => "#" ~ i.id.to!string).join(", ") ~ " before sign-off.");
+        if (notAmong(t, held.pulls).length)
+            return blocked("Unreviewed pull requests in the code references or result. Check the links against the packet and have any additional work reviewed.");
         auto round = db.one!Round("SELECT * FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1", ticketId);
         bool asked(string verdict) => !round.get.result_json.isNull && parseJsonString(round.get.result_json.get)["verdict"] == Json(verdict);
         const actor = company.org.staff(held.by);
@@ -1225,13 +1302,16 @@ final class Reviews
             return actor.status == StaffStatus.active && t.assignee_id == Nullable!StaffId(held.by)
                 && (round.isNull || (!round.get.superseded_at.isNull && !asked("changes_requested"))) ? same : None;
         if (held.signoff.mode != SignoffMode.review || round.isNull || !round.get.superseded_at.isNull || round.get.result_event_id != held.signoff.review_event_id || !asked("pass"))
-            return None;
+            return blocked("No matching current PASS. Check the latest review.");
         const r = round.get;
         auto latest = db.get("SELECT id FROM events WHERE type='review.requested' AND entity_type='ticket' AND entity_id=? ORDER BY id DESC LIMIT 1", ticketId);
         auto item = db.get("SELECT state, reviewer_id FROM items WHERE id=?", r.item_id);
         // The pass was given by a reviewer then active. Finishing with it gives them no new work, so they may have been paused or retired since.
-        if (!latest.found || latest["id"].get!long != r.request_event_id.value || !item.found || item["state"] != Json("done") || item["reviewer_id"] != Json(r.reviewer_id.value)
-            || actor.id != r.reviewer_id || Nullable!StaffId(actor.id) == t.owner_id || Nullable!StaffId(actor.id) == t.assignee_id || !actor.deleted_at.isNull) return None;
+        if (!latest.found || latest["id"].get!long != r.request_event_id.value) return blocked("A different review is current. Check the latest round.");
+        if (!item.found || item["state"] != Json("done") || item["reviewer_id"] != Json(r.reviewer_id.value))
+            return blocked("Review check #" ~ r.item_id.to!string ~ " is missing, incomplete or reassigned. Check its history.");
+        if (actor.id != r.reviewer_id || Nullable!StaffId(actor.id) == t.owner_id || Nullable!StaffId(actor.id) == t.assignee_id || !actor.deleted_at.isNull)
+            return blocked("The reviewer no longer qualifies as independent. Ask the owner to check the assignments.");
         auto heads = headsOf(r);
         if (headsJson(heads.current_heads) == held.signoff.heads) return same;
         if (carry && heads.heads.length && held.signoff.heads.type == Json.Type.array && held.signoff.heads.length && carriedFrom(r, held, heads))
@@ -1239,7 +1319,7 @@ final class Reviews
             same.get.signoff.heads = headsJson(heads.current_heads);
             return same;
         }
-        return None;
+        return blocked("The pending heads do not match this PASS or a verified rebase. Check the review history.");
     }
 
     // Whether a round's recorded rebases lead from its pinned heads through those a sign-off was held at, all of them after its verdict and at least one after the hold.
@@ -1625,6 +1705,7 @@ unittest
     assert(company.reviews.request(ada, ticket, "Mind the locks", with_(byLink)).now.startsWith("Review round 2 of T-1 → @reviewer-t1 (reviewer of this ticket). Source " ~ source.id));
     assert(collectExceptionMsg(company.reviews.submit(reviewer.id, ticket, 1, source.id, pass)) == "This review round is superseded or rerouted. Read the latest packet.");
     assert(company.reviews.submit(reviewer.id, ticket, 2, source.id, pass).startsWith("T-1 review round 2: PASS — Good"));
+    assert(company.reviews.get(ticket).signoff_status.get.canFind("completed sign-off"));
     reviewCheck = company.db.one!Item("SELECT * FROM items WHERE id=?", reviewCheck.id).get;
     assert(reviewCheck.state == ItemState.done && reviewCheck.outcome.get == "PASS: Good" && company.tickets.get(ticket).status == TicketStatus.signedOff);
     assert(company.db.get("SELECT action FROM pr_actions WHERE state='pending' ORDER BY id DESC LIMIT 1")["action"] == "ready");
@@ -1718,6 +1799,9 @@ unittest
     company.reviews.request(ada, noted, null, with_(byLink)).now;
     company.reviews.submit(company.org.staff(company.reviews.get(noted).reviewer[1 .. $]).id, noted, 1, company.reviews.get(noted).source_id, pass);
     assert(!company.reviews.heldSignoff(noted).isNull && !blocked(noted));
+    auto unverifiable = company.reviews.heldSignoff(noted).get;
+    unverifiable.binding = "[]";
+    assert(company.reviews.reviewAudit(company.tickets.get(noted), unverifiable).canFind("unavailable"));
     result("Swept, and told Manu.");
     company.db.run("UPDATE staff SET status='paused' WHERE id=(SELECT reviewer_id FROM review_rounds WHERE ticket_id=? ORDER BY round DESC LIMIT 1)", noted);
     assert(company.reviews.renewHeld(noted) && !company.reviews.heldSignoff(noted).isNull && !blocked(noted));

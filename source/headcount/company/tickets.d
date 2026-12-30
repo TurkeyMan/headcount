@@ -952,6 +952,7 @@ final class Tickets
             o ~= "Review: round " ~ r.round.to!string ~ (r.superseded ? " (superseded)" : "") ~ ", " ~ r.reviewer ~ ", source " ~ r.source_id ~ "; review_get(ticket=T-"
                 ~ id.to!string ~ ", round=" ~ r.round.to!string ~ ")";
             o ~= r.result.isNull ? "Review verdict pending." : r.outcome;
+            if (!r.signoff_status.isNull) o ~= r.signoff_status.get;
         }
         auto links = company.links.of(self);
         if (links.length) o ~= "Linked: " ~ links.join("; ");

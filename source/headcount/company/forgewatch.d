@@ -507,7 +507,10 @@ final class ForgeWatch
             const held = company.reviews.heldSignoff(w.ticket).get;
             const t = company.tickets.get(w.ticket);
             if (passed)
+            {
+                if (held.signoff.mode == SignoffMode.review) ci["reviewAudit"] = company.reviews.reviewAudit(t, held);
                 company.tickets.apply(w.ticket, held.by, TicketPatch(status: Nullable!TicketStatus(TicketStatus.signedOff)), Nullable!Signoff(cast() held.signoff), Json.undefined, ci);
+            }
             else if (t.status == TicketStatus.inProgress)
             {
                 // A sign-off by its author waited with the ticket in progress, so handing it back is said here.
