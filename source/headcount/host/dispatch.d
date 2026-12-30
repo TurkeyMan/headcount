@@ -100,8 +100,6 @@ final class Dispatch
 
     /// The room its turns run in: its own, unless it is given one to share.
     Room room;
-    import headcount.host.clauderetry : ClaudeRetry;
-    ClaudeRetry retry;
 
     /// How many turns may run at once, in the room it has.
     size_t maxConcurrent() const => room.max;
@@ -193,7 +191,6 @@ final class Dispatch
         const state = switchState(s);
         // A limit the account ran into holds everything on it that the limit covers.
         auto hold = company.accounts.pause(a, model, at);
-        if (!hold.isNull && retry !is null && retry.permits(company, s.id, a.id, model, false)) return false;
         if (!hold.isNull)
         {
             if (!has(state, "pending")) onExhausted(s, a, Exhausted(hold.get.reason, hold.get.until));

@@ -184,8 +184,6 @@ final class Web
     SignIn store;
     Mount[] mounts; /// the first is the one a bare `/api/...` path means
     WebFiles files;
-    import headcount.host.clauderetry : ClaudeRetry;
-    ClaudeRetry retry;
     Route[] routes; /// the API every company answers
     ushort port;
     string publicOrigin; /// the origin browsers reach this server at, when it is not this machine
@@ -890,13 +888,6 @@ final class Web
     private Reply adminRoute(Request req, string path)
     {
         const method = req.method;
-        if (path == "/api/serve/admin/claude-retry" && method == "POST")
-        {
-            const admin = requireAdmin(req);
-            if (retry is null) return json(409, refusal("The server is not running agents."));
-            auto input = strict(body(req, 4096), "company", "session", "confirm");
-            return json(200, retry.request(admin.id, field!string(input, "company"), field!long(input, "session"), field!string(input, "confirm", "")));
-        }
         if (path == "/api/serve/admin" && (method == "GET" || method == "POST"))
         {
             auto view = Json.emptyObject;
@@ -1294,10 +1285,8 @@ unittest
     auto bob = web.serve(testRequest("POST", "/api/auth/login", null, `{"login":"bob","password":"correct horse battery"}`));
     const bobCookie = bob.headers["Set-Cookie"]["headcount_session=".length .. $].split(";")[0];
     assert(web.serve(testRequest("POST", "/api/serve/admin", bobCookie, "{}")).status == 403);
-    enum retryPath = "/api/serve/admin/claude-retry";
-    assert(web.serve(testRequest("POST", retryPath, bobCookie, "{}")).status == 403);
-    assert(web.serve(withToken("POST", retryPath, "{}")).status == 403);
-    assert(web.serve(testRequest("POST", retryPath, cookie, "{}")).status == 409);
+
+    assert(web.serve(testRequest("POST", "/api/serve/admin/claude-retry", cookie, "{}")).status == 404);
 
     // An administrator pauses and restarts the server itself, once it runs agents.
     Json control(string what, string body = "{}") => reply(web.serve(testRequest("POST", "/api/serve/" ~ what, cookie, body)));

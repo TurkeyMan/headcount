@@ -454,20 +454,13 @@ private int run(string[] args)
             }
             // All the companies' turns run in one room, so that --max is the most the machine runs.
             auto room = new Room(most);
-            import headcount.host.clauderetry : ClaudeRetry;
-            web.retry = new ClaudeRetry;
-            web.retry.members = {
-                ClaudeRetry.Member[] all;
-                foreach (m; web.mounts) all ~= ClaudeRetry.Member(m.id, m.company);
-                return all;
-            };
             // Companies that run on the same sign-in share what each learns of its usage and its limits.
             auto signIns = companies.length > 1 ? new SignIns((string line) => say(line)) : null;
             // Each call has its own `one`, which what it makes goes on using.
             HostLoop hostOf(Company one)
             {
                 const id = one.db.context.id;
-                HostOptions options = {tools: new McpServer(allTools()), room: room, signIns: signIns, retry: web.retry};
+                HostOptions options = {tools: new McpServer(allTools()), room: room, signIns: signIns};
                 if (one is company)
                 {
                     options.log = (string line) => say(line);

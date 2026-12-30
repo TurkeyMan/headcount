@@ -214,9 +214,8 @@ struct UsageReading
     @optional QuotaGroup[] quota_groups;
     @optional @embedNullable Nullable!string paused_until, paused_reason; /// the longest hold, for readers that know only one
     @optional QuotaHold[] quota_holds;
-    // This additional limit constrains the retry, without changing ordinary model selection or plan estimates.
+    // Keep the OAuth apps limit separate from the plan windows used for model selection and estimates.
     @optional @embedNullable Nullable!UsageWindow seven_day_oauth_apps;
-    @optional bool retry_capacity; /// Claude supplied intact plan limits with paid extra usage explicitly off
     @optional @embedNullable Nullable!FailedProbe failed_probe;
 
     string toJson() const
