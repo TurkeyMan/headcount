@@ -80,21 +80,6 @@ UsageReading claudeReading(const Json opened, const Json usage)
         const extra = at(limits, "extra_usage");
         if (at(extra, "is_enabled").type == Json.Type.bool_ && at(extra, "is_enabled").get!bool) add("Extra usage", extra, "extra_usage");
     }
-    // A missing or malformed row must not disappear into an apparently complete reading.
-    const scopedRows = at(limits, "model_scoped");
-    r.retry_capacity = at(usage, "rate_limits_available") == Json(true)
-        && at(at(limits, "extra_usage"), "is_enabled") == Json(false) && !text(at(account, "apiKeySource")).length
-        && scopedRows.type == Json.Type.array && scopedRows.length > 0;
-    if (r.retry_capacity)
-    {
-        foreach (m; scopedRows)
-            if (number(at(m, "utilization")).isNull) r.retry_capacity = false;
-        foreach (key; ["seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps"])
-        {
-            const w = at(limits, key);
-            if (w.type != Json.Type.undefined && w.type != Json.Type.null_ && number(at(w, "utilization")).isNull) r.retry_capacity = false;
-        }
-    }
     auto models = at(opened, "models");
     if (models.type == Json.Type.array)
         foreach (m; models)
@@ -673,10 +658,13 @@ unittest
         {"value":"haiku","displayName":"Haiku","supportsEffort":false,"supportedEffortLevels":["low"]}]}`);
     auto usage = parseJsonString(`{"subscription_type":"max","rate_limits_available":true,"rate_limits":{
         "five_hour":{"utilization":16,"utilization_precise":15.2,"resets_at":"2026-12-22T12:10:00+00:00"},"seven_day":{"utilization":72,"resets_at":null},"seven_day_opus":null,
+        "seven_day_oauth_apps":{"utilization":100,"utilization_precise":99.9},
         "model_scoped":[{"display_name":"Fable","model":"claude-fable-5-2","utilization":3}],"extra_usage":{"is_enabled":true,"utilization":50}}}`);
     auto r = claudeReading(opened, usage);
     assert(r.ok && r.identity.get == "a@example.com" && r.plan.get == "max" && r.default_model.get == "claude-opus-5-5" && r.note.isNull && r.checked_at.length);
     assert(r.windows.map!(w => w.key.get).array == ["claude:five_hour", "claude:seven_day", "claude:model:claude-fable-5-2", "claude:extra_usage"]);
+    assert(r.windows[0].utilization.get == 16);
+    assert(r.seven_day_oauth_apps.get.utilization.get == 100 && r.seven_day_oauth_apps.get.used_pct.get == 99.9);
     assert(r.windows[0].used_pct.get == 15.2 && r.windows[0].duration_ms.get == 18_000_000 && r.windows[0].resets_at.get == "2026-12-22T12:10:00+00:00" && r.windows[0].label == "5-hour");
     assert(r.windows[1].used_pct.get == 72 && r.windows[1].weekly && r.windows[1].resets_at.isNull && r.windows[2].duration_ms.isNull && r.windows[2].label == "Fable");
     assert(r.models.map!(m => m.id).array == ["claude-opus-5-5", "haiku"] && r.models[0].effort_levels == ["low", "high"] && r.models[0].name.get == "Opus 5.5" && !r.models[1].effort_levels.length);

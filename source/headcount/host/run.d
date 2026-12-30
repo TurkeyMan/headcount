@@ -127,8 +127,6 @@ final class Turns
         MonoTime followDue; // when its transcript is next looked at
         ulong followed; // the size the transcript had when it was last taken into the record
         bool following; // it is being taken now, on another thread
-        string reportedModel;
-        bool conflictingModels;
         string movedTo; // the model its client put in the place of the one it was started with
         bool[string] moves; // the changes of model for this turn alone that were told
         long cluster; // the turns whose use of a plan is measured together with its own; 0 for none
@@ -159,8 +157,6 @@ final class Turns
 
     /// Told when a session's turn is over, however it ended.
     void delegate(SessionId session) ended;
-    import headcount.host.clauderetry : ClaudeRetry;
-    ClaudeRetry retry;
     /// Whether a notice is aimed at the agent; for the record of why a turn runs.
     bool delegate(StaffId staff, const PendingNotice notice) addressed;
     /// Told why an agent's session could not start.
@@ -402,8 +398,7 @@ final class Turns
                 spec.model = environment.get(backend.hostModelVariable, "");
             }
             // A hold can arrive after the claim, and a switch that failed leaves the turn on the account it was leaving.
-            if (!account.isNull && !company.accounts.pause(account.get, spec.model).isNull
-                && (retry is null || !retry.permits(company, id, account.get.id, spec.model, true)))
+            if (!account.isNull && !company.accounts.pause(account.get, spec.model).isNull)
             {
                 l.carried = true;
                 TurnResult waits = {error: "aborted by host", unanswered: [Unanswered(c.prompt, c.chats.map!(chat => chat.value).array)]};
@@ -629,11 +624,6 @@ final class Turns
     {
         const s = company.sessions.get(id);
         auto l = id in live;
-        if (l !is null)
-        {
-            if (!model.length || (l.reportedModel.length && l.reportedModel != model)) l.conflictingModels = true;
-            l.reportedModel = model;
-        }
         if (transcript.length) transcripts[native] = transcript;
         // The prompt goes to this session of the backend, after whatever of it the record already holds.
         if (l !is null)
@@ -929,8 +919,6 @@ final class Turns
             }
             auto settled = settle.settle(id, company.org.staff(l.staff), l.claim, o, stopped, l.chats);
             ledger = settled.ledger;
-            if (retry !is null) retry.finish(company, id, r.completed && !r.error.length && r.limit.isNull && r.stop.isNull
-                && !r.unanswered.length && !l.movedTo.length && !stopping && !l.asked && !l.forPause && !l.interruptedBy.length && !l.conflictingModels, l.reportedModel);
             if (settled.home.length)
             {
                 try

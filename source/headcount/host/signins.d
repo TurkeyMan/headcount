@@ -229,26 +229,6 @@ final class SignIns
                     if (own.isNull || own.get.at < latest.get.at) note(h, latest.get);
                 }
 
-            // Each company records the exact holds before a retry can start.
-            // A committed success on any copy completes that same decision
-            // after a restart, even if another company still has its old holds.
-            bool released(Held owner, const QuotaHold hold)
-            {
-                import headcount.db : found;
-                if (owner.account.provider != "claude" || hold.reason != "weekly limit" || hold.quota.isNull
-                    || !hold.quota.get.unclassified || hold.quota.get.provisional || hold.quota.get.keys.length) return false;
-                auto receipt = owner.member.company.db.get(`SELECT json_extract(payload,'$.attempt') attempt FROM events
-                    WHERE type='account.retry_spent' AND entity_type='account' AND entity_id=?
-                    AND json_extract(payload,'$.since')=? AND json_extract(payload,'$.until')=? ORDER BY id DESC LIMIT 1`,
-                    owner.account.id, hold.quota.get.since, hold.until);
-                if (!receipt.found) return false;
-                foreach (h; list)
-                    if (h.member.company.db.get(`SELECT 1 FROM events WHERE type='account.retry_finished'
-                        AND entity_type='account' AND entity_id=? AND json_extract(payload,'$.released')=1
-                        AND json_extract(payload,'$.attempt')=? LIMIT 1`, h.account.id, receipt["attempt"].get!string).found) return true;
-                return false;
-            }
-
             QuotaHold[][] holds;
             QuotaHold[] kept;
             void keep(QuotaHold hold)
@@ -261,7 +241,7 @@ final class SignIns
             foreach (h; list)
             {
                 holds ~= h.member.company.accounts.holds(h.member.company.accounts.get(h.account.id));
-                foreach (hold; holds[$ - 1]) if (!released(h, hold)) keep(hold);
+                foreach (hold; holds[$ - 1]) keep(hold);
             }
             const last = longest(kept);
             foreach (i, h; list)
