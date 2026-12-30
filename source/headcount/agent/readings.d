@@ -75,6 +75,21 @@ UsageReading claudeReading(const Json opened, const Json usage)
         const extra = at(limits, "extra_usage");
         if (at(extra, "is_enabled").type == Json.Type.bool_ && at(extra, "is_enabled").get!bool) add("Extra usage", extra, "extra_usage");
     }
+    // A missing or malformed row must not disappear into an apparently complete reading.
+    const scopedRows = at(limits, "model_scoped");
+    r.retry_capacity = at(usage, "rate_limits_available") == Json(true)
+        && at(at(limits, "extra_usage"), "is_enabled") == Json(false) && !text(at(account, "apiKeySource")).length
+        && scopedRows.type == Json.Type.array && scopedRows.length > 0;
+    if (r.retry_capacity)
+    {
+        foreach (m; scopedRows)
+            if (number(at(m, "utilization")).isNull) r.retry_capacity = false;
+        foreach (key; ["seven_day_opus", "seven_day_sonnet"])
+        {
+            const w = at(limits, key);
+            if (w.type != Json.Type.undefined && w.type != Json.Type.null_ && number(at(w, "utilization")).isNull) r.retry_capacity = false;
+        }
+    }
     auto models = at(opened, "models");
     if (models.type == Json.Type.array)
         foreach (m; models)
