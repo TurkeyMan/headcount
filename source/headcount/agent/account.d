@@ -216,6 +216,7 @@ struct UsageReading
     @optional QuotaHold[] quota_holds;
     // This additional limit constrains the retry, without changing ordinary model selection or plan estimates.
     @optional @embedNullable Nullable!UsageWindow seven_day_oauth_apps;
+    @optional bool five_hour_absent; /// this Claude report omitted the window or returned null
     @optional bool retry_capacity; /// Claude supplied intact plan limits with paid extra usage explicitly off
     @optional @embedNullable Nullable!FailedProbe failed_probe;
 

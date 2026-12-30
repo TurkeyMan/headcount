@@ -11,7 +11,7 @@ import std.conv : to;
 import std.datetime : Clock, SysTime, UTC;
 import std.typecons : Nullable;
 import std.uuid : randomUUID;
-import vibe.data.json : Json, serializeToJsonString;
+import vibe.data.json : Json, serializeToJson, serializeToJsonString;
 
 import headcount.agent : Account, AccountKind, QuotaHold, UsageReading, UsageWindow;
 import headcount.company : Company;
@@ -28,7 +28,7 @@ private void require(bool ok, string why)
 
 // A reset need not move the provider's deadline. Neither the model of a waiting
 // session nor an earlier full window identifies what the provider refused.
-private void capacity(const UsageReading r, SysTime at)
+private string[] capacity(const UsageReading r, SysTime at)
 {
     require(r.ok && !r.checked.isNull && r.checked.get <= at && at - r.checked.get < 5.minutes && r.failed_probe.isNull,
         "Refresh Claude usage first. A fresh successful reading is required in every company.");
@@ -47,8 +47,10 @@ private void capacity(const UsageReading r, SysTime at)
     }
     foreach (w; r.windows) check(w);
     if (!r.seven_day_oauth_apps.isNull) check(r.seven_day_oauth_apps.get);
-    require(fable && seen.canFind("claude:five_hour") && seen.canFind("claude:seven_day"),
-        "Claude must report the five-hour, weekly and Fable limits before a retry.");
+    require(fable && seen.canFind("claude:seven_day"), "Claude must report weekly and Fable limits before a retry.");
+    require(r.five_hour_absent != seen.canFind("claude:five_hour"),
+        "Refresh Claude usage first. Cannot tell whether the five-hour limit was reported.");
+    return seen;
 }
 
 final class ClaudeRetry
@@ -64,6 +66,7 @@ final class ClaudeRetry
     {
         Member member;
         AccountId account;
+        string[] windows;
     }
     private struct Attempt
     {
@@ -111,7 +114,7 @@ final class ClaudeRetry
                 require(!other.disabled && m.company.accounts.holds(other, at) == p.holds,
                     "The companies do not have the same active holds. Wait for sharing and check again.");
                 auto reading = other.usage.get(UsageReading.init);
-                capacity(reading, at);
+                auto windows = capacity(reading, at);
                 p.readings ~= reading.checked_at ~ serializeToJsonString(reading.windows)
                     ~ (reading.seven_day_oauth_apps.isNull ? "" : serializeToJsonString(reading.seven_day_oauth_apps.get));
                 if (!p.identity.length) p.identity = reading.identity.get;
@@ -125,7 +128,7 @@ final class ClaudeRetry
                             other.id, h.quota.get.since).found, "A retry has already been spent. Wait for expiry or use an independent account.");
                 }
                 if (m.company is c && other.id == a.id) included = true;
-                p.affected ~= Affected(m, other.id);
+                p.affected ~= Affected(m, other.id, windows);
             }
         require(included, "The selected company is no longer served.");
         return p;
@@ -147,7 +150,9 @@ final class ClaudeRetry
             confirmation = randomUUID().toString;
             expires = at + 2.minutes;
             Json[] accounts, holds;
-            foreach (a; p.affected) accounts ~= Json(["company": Json(a.member.id), "account_id": Json(a.account.value)]);
+            foreach (a; p.affected)
+                accounts ~= Json(["company": Json(a.member.id), "account_id": Json(a.account.value),
+                    "reported_windows": serializeToJson(a.windows), "five_hour_reported": Json(a.windows.canFind("claude:five_hour"))]);
             foreach (h; p.holds) holds ~= Json(["since_ms": Json(h.quota.get.since), "until": Json(h.until)]);
             return Json(["identity": Json(p.identity), "accounts": Json(accounts), "holds": Json(holds), "session": Json(session),
                 "company": Json(companyId), "model": Json(p.model), "confirm": Json(confirmation),
@@ -179,9 +184,9 @@ final class ClaudeRetry
         {
             auto p = inspect(active.admin, active.company, active.session, Clock.currTime(UTC()), queued);
             if (!queued) p.revision = active.revision;
-            // A later successful poll is fine after confirmation. Its identity, holds
-            // and capacity have all been checked again above.
-            p.readings = active.readings;
+            // Until launch, even a change between two valid readings cancels consent.
+            // During the turn usage can advance. Settlement still checks every limit.
+            if (running) p.readings = active.readings;
             return p == active;
         }
         catch (Exception) return false;
@@ -264,7 +269,7 @@ unittest
         void abort() {}
     }
 
-    foreach (scenario; ["success", "refusal", "restart", "changed", "missing", "mismatch", "interrupted"])
+    foreach (scenario; ["success", "refusal", "restart", "changed", "missing", "mismatch", "interrupted", "absent", "returns", "disappears", "changes"])
     {
         const root = buildPath(tempDir, "retry-" ~ randomUUID().toString);
         scope (exit) if (exists(root)) rmdirRecurse(root);
@@ -278,6 +283,8 @@ unittest
         const previous = (at - 1.hours).toUnixTime!long * 1000;
         auto limits = parseJsonString(`{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":0},"seven_day":{"utilization":1},"model_scoped":[{"display_name":"Fable","utilization":0}],"extra_usage":{"is_enabled":false}}}`);
         auto opened = parseJsonString(`{"account":{"email":"synthetic@example.invalid","subscriptionType":"max"},"models":[{"value":"claude-fable-5-2"}]}`);
+        const omitted = scenario == "absent" || scenario == "returns";
+        if (omitted) limits["rate_limits"].remove("five_hour");
         auto read = claudeReading(opened, limits);
         foreach (ref w; read.windows) w.resets_at = until;
         if (scenario == "success")
@@ -332,7 +339,19 @@ unittest
             }
             auto missing = sample();
             missing["rate_limits"].remove("five_hour");
-            assert(collectExceptionMsg(capacity(measured(missing), Clock.currTime(UTC()))).canFind("five-hour"));
+            auto noFive = measured(missing);
+            assert(noFive.five_hour_absent && !capacity(noFive, Clock.currTime(UTC())).canFind("claude:five_hour"));
+            noFive.five_hour_absent = false; // earlier parsers could silently discard a broken row
+            assert(collectExceptionMsg(capacity(noFive, Clock.currTime(UTC()))).canFind("Refresh"));
+            missing["rate_limits"]["five_hour"] = Json(null);
+            capacity(measured(missing), Clock.currTime(UTC()));
+            foreach (bad; [Json("bad"), Json.emptyObject, parseJsonString(`{"utilization":"1"}`),
+                    parseJsonString(`{"utilization":1,"resets_at":null}`), parseJsonString(`{"utilization":1,"resets_at":"bad"}`),
+                    parseJsonString(`{"utilization":1,"resets_at":"2000-01-01T00:00:00Z"}`)])
+            {
+                missing["rate_limits"]["five_hour"] = bad;
+                assert(collectExceptionMsg(capacity(measured(missing), Clock.currTime(UTC()))).length);
+            }
         }
         auto paid = limits;
         paid["rate_limits"]["extra_usage"]["is_enabled"] = true;
@@ -346,7 +365,7 @@ unittest
         stale.checked_at = (at - 1.hours).timestamp;
         assert(collectExceptionMsg(capacity(stale, at)).length);
         auto partial = read;
-        partial.windows = read.windows[0 .. 2];
+        partial.windows = read.windows[0 .. $ - 1];
         assert(collectExceptionMsg(capacity(partial, Clock.currTime(UTC()))).length);
 
         QuotaHold[] holds;
@@ -432,8 +451,43 @@ unittest
             pass();
             assert(!delivered.length);
         }
+        void changeFive()
+        {
+            auto other = members[1].company;
+            auto current = other.accounts.get(accounts[1]).usage.get;
+            if (omitted)
+            {
+                current.windows ~= UsageWindow(Nullable!string("claude:five_hour"), Nullable!long(18_000_000), "5-hour",
+                    Nullable!double(1), Nullable!string(until), Nullable!double(1));
+                current.five_hour_absent = false;
+            }
+            else if (scenario == "disappears")
+            {
+                current.windows = current.windows[1 .. $];
+                current.five_hour_absent = true;
+            }
+            else current.windows[0].utilization = 2.0;
+            capacity(current, Clock.currTime(UTC()));
+            other.db.run("UPDATE accounts SET usage_json=? WHERE id=?", current.toJson, accounts[1]);
+        }
         auto view = ask();
         assert(view["accounts"].length == 3 && view["holds"].length == 2);
+        foreach (row; view["accounts"])
+            assert(row["five_hour_reported"] == Json(!omitted) && row["reported_windows"].toString.canFind("claude:five_hour") == !omitted);
+        if (scenario == "returns" || scenario == "disappears" || scenario == "changes")
+        {
+            const original = members[1].company.accounts.get(accounts[1]).usage_json.get;
+            changeFive();
+            assert(collectExceptionMsg(ask(view["confirm"].get!string)).canFind("changed"));
+            members[1].company.db.run("UPDATE accounts SET usage_json=? WHERE id=?", original, accounts[1]);
+            assert(ask(ask()["confirm"].get!string)["reserved"] == true);
+            changeFive();
+            pass();
+            pass();
+            assert(!delivered.length);
+            foreach (i, m; members) assert(m.company.accounts.holds(m.company.accounts.get(accounts[i])) == holds);
+            continue;
+        }
         const old = view["confirm"].get!string;
         auto changed = first.accounts.get(accounts[0]).usage.get;
         changed.windows[0].used_pct = 2.0;

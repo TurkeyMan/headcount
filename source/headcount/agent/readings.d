@@ -81,6 +81,9 @@ UsageReading claudeReading(const Json opened, const Json usage)
         if (at(extra, "is_enabled").type == Json.Type.bool_ && at(extra, "is_enabled").get!bool) add("Extra usage", extra, "extra_usage");
     }
     // A missing or malformed row must not disappear into an apparently complete reading.
+    // Older readings also dropped malformed five-hour rows. Only the parser can attest absence.
+    const five = at(limits, "five_hour");
+    r.five_hour_absent = five.type == Json.Type.undefined || five.type == Json.Type.null_;
     const scopedRows = at(limits, "model_scoped");
     r.retry_capacity = at(usage, "rate_limits_available") == Json(true)
         && at(at(limits, "extra_usage"), "is_enabled") == Json(false) && !text(at(account, "apiKeySource")).length
@@ -89,7 +92,7 @@ UsageReading claudeReading(const Json opened, const Json usage)
     {
         foreach (m; scopedRows)
             if (number(at(m, "utilization")).isNull) r.retry_capacity = false;
-        foreach (key; ["seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps"])
+        foreach (key; ["five_hour", "seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps"])
         {
             const w = at(limits, key);
             if (w.type != Json.Type.undefined && w.type != Json.Type.null_ && number(at(w, "utilization")).isNull) r.retry_capacity = false;
