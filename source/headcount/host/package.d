@@ -67,6 +67,8 @@ struct HostOptions
     size_t maxConcurrent = 4; /// how many turns run at once
     Room room; /// the room its turns run in, when it shares one with other hosts; `maxConcurrent` is then the room's
     bool delegate() held; /// whether the server it runs inside has paused every company; never, when null
+    import headcount.host.clauderetry : ClaudeRetry;
+    ClaudeRetry retry;
     SignIns signIns; /// what it shares with the other hosts of its server about the sign-ins they all use; null when it runs alone
     UsageReading delegate(const Account, string[string] env, string cwd) readUsage; /// reads an account's usage; its backend does when null
 }
@@ -128,7 +130,11 @@ final class HostLoop : Host
             forge.merged = &mirrors.advance;
             artifacts = new ArtifactWork(company, turns.mail, &log);
         }
-        turns.ended = &dispatch.ended;
+        turns.retry = dispatch.retry = options.retry;
+        turns.ended = (SessionId id) {
+            if (options.retry !is null) options.retry.finish(company, id, false);
+            dispatch.ended(id);
+        };
         turns.addressed = &delivery.addressed;
         turns.startFailure = &delivery.reportStartFailure;
         dispatch.launch = &turns.launch;

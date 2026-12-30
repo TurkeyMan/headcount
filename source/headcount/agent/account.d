@@ -213,6 +213,7 @@ struct UsageReading
     @optional QuotaGroup[] quota_groups;
     @optional @embedNullable Nullable!string paused_until, paused_reason; /// the longest hold, for readers that know only one
     @optional QuotaHold[] quota_holds;
+    @optional bool retry_capacity; /// Claude supplied intact plan limits with paid extra usage explicitly off
     @optional @embedNullable Nullable!FailedProbe failed_probe;
 
     string toJson() const
