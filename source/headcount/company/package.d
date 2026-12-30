@@ -210,29 +210,6 @@ final class Company
         return kept;
     }
 
-    /**
-     * What this company is known by for good, here and to other servers. Its ID is a name: it can be changed, and
-     * taken by another company afterwards. This is made once and never changes. Null before the company is founded.
-     */
-    string uid()
-    {
-        import std.uuid : randomUUID;
-
-        import vibe.data.json : Json;
-
-        import headcount.db : found;
-
-        string read()
-        {
-            auto row = db.get("SELECT uid FROM company WHERE singleton=1");
-            return row.found && row["uid"].type == Json.Type.string ? row["uid"].get!string : null;
-        }
-
-        if (auto known = read()) return known;
-        db.run("UPDATE company SET uid=? WHERE singleton=1 AND uid IS NULL", randomUUID().toString);
-        return read();
-    }
-
     /// Close the company's database and give its slot back.
     void close()
     {

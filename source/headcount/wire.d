@@ -71,37 +71,6 @@ Json toWire(T)(auto ref const T value)
     else static assert(0, "No wire form for " ~ T.stringof);
 }
 
-/**
- * The bytes of unpadded base64url text that came from outside, such as a cursor a client hands back.
- *
- * No such text is one character over a multiple of four, and for one that is the library's decoder reads a
- * character past its end and writes a byte past the buffer it made: with a text of one character that buffer
- * is empty. Such a text is refused here, as the library refuses any other that is not base64.
- */
-ubyte[] fromBase64Url(const(char)[] text)
-{
-    import std.base64 : Base64Exception, Base64URLNoPadding;
-
-    if (text.length % 4 == 1) throw new Base64Exception("Invalid length of encoded data");
-    return Base64URLNoPadding.decode(text);
-}
-
-unittest
-{
-    import std.base64 : Base64Exception, Base64URLNoPadding;
-    import std.exception : assertThrown;
-
-    // Whatever was encoded comes back, at every length an encoder makes.
-    foreach (n; 0 .. 10)
-    {
-        ubyte[] bytes;
-        foreach (i; 0 .. n) bytes ~= cast(ubyte)(i * 37 + 200);
-        assert(fromBase64Url(Base64URLNoPadding.encode(bytes)) == bytes);
-    }
-    // A length no encoder makes is refused before anything is decoded, and so is what is not base64 at all.
-    foreach (bad; ["x", "abcde", "abcdefghi", "!!", "a b"]) assertThrown!Base64Exception(fromBase64Url(bad));
-}
-
 unittest
 {
     import vibe.data.serialization : embedNullable, ignore, name;

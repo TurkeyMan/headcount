@@ -504,7 +504,6 @@ struct Project
     Health health;
     string startup_guidance;
     string review_criteria = "[]"; /// JSON list of what every review of this project's work checks
-    Nullable!StaffId merger_id; /// who merges its pull requests, where someone is recorded as doing so
 }
 
 struct KbArticle

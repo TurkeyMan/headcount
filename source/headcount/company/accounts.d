@@ -14,7 +14,7 @@ import vibe.data.json : Json, serializeToJson, serializeToJsonString;
 
 import headcount.agent;
 import headcount.agent.history : recordUsage;
-import headcount.db : DB, found, now, parseTime;
+import headcount.db : DB, found, now;
 import headcount.company : Company;
 import headcount.company.events : Emit;
 import headcount.company.types : AccountId, Entity, Position, StaffId, StaffKind, WorkerModelPair, fail, slugify;
@@ -98,11 +98,11 @@ final class Accounts
 
     this(Company company)
     {
-        import std.process : environment;
+        import headcount.config : configured;
 
         this.company = company;
         db = company.db;
-        hostAccount = environment.get("HARNESS_ACCOUNT", "");
+        hostAccount = configured("HARNESS_ACCOUNT", "");
     }
 
     // ── lookup ──
@@ -517,24 +517,6 @@ final class Accounts
             auto holds = before.holds;
             // An older successful reading must not release a hold a newer one confirmed.
             if (holds.length && reading.ok && before.ok && !reading.checked.isNull && !before.checked.isNull && reading.checked.get < before.checked.get) return;
-            // Nor does a failure that comes late say anything of a reading, or of a failure, that is newer than it.
-            if (!reading.ok && !reading.checked.isNull)
-            {
-                const noted = before.failed_probe.isNull ? Nullable!SysTime.init : parseTime(before.failed_probe.get.at);
-                if ((!before.checked.isNull && reading.checked.get < before.checked.get) || (!noted.isNull && reading.checked.get < noted.get)) return;
-            }
-            // And a good reading that comes late, from before a failure the account already has, does not hide that failure: it
-            // stays noted beside the reading, in the words the account had it in. Whoever stores a reading, the account's own
-            // host or what shares one company's reading with another, goes through here.
-            if (reading.ok)
-            {
-                Nullable!FailedProbe had;
-                if (!before.ok && before.checked_at.length) had = FailedProbe(before.checked_at, before.error.get("probe failed"));
-                else if (before.ok && !before.failed_probe.isNull) had = FailedProbe(before.failed_probe.get.at, before.failed_probe.get.error);
-                const tried = had.isNull ? Nullable!SysTime.init : parseTime(had.get.at);
-                if (tried.isNull || reading.checked.isNull || tried.get <= reading.checked.get) had.nullify();
-                reading.failed_probe = had;
-            }
             holds = holds.map!(hold => reconcile(hold, previous, reading)).filter!(hold => !hold.isNull).map!(hold => hold.get).array;
 
             if (keepSuccessfulUsage && !reading.ok && before.ok)
@@ -932,32 +914,9 @@ unittest
     accounts.setUsage(claude, failed);
     auto kept = accounts.usage(accounts.get(claude)).get;
     assert(kept.ok && kept.failed_probe.get.error == "timeout" && kept.models.length == 2);
-    // A failure that comes late changes nothing: one from before the good reading, or from before the failure already noted.
-    const stored = accounts.get(claude).usage_json;
-    failed.error = "late";
-    foreach (when; [kept.checked.get - 1.minutes, kept.checked.get + 1.minutes / 2])
-    {
-        failed.checked_at = when.timestamp;
-        accounts.setUsage(claude, failed);
-        assert(accounts.get(claude).usage_json == stored);
-    }
-    // A newer one is noted in its place, with the time it was tried.
-    failed.checked_at = (at + 1.hours).timestamp;
-    accounts.setUsage(claude, failed);
-    kept = accounts.usage(accounts.get(claude)).get;
-    assert(kept.ok && kept.failed_probe.get.error == "late" && kept.failed_probe.get.at == failed.checked_at);
     accounts.keepSuccessfulUsage = false;
     accounts.setUsage(claude, failed);
     assert(!accounts.usage(accounts.get(claude)).get.ok);
-    // A good reading that comes late, from before that failure, does not hide it: the failure stays noted beside it.
-    auto slow = reading(["opus-5", "fable-5"]);
-    accounts.setUsage(claude, slow);
-    kept = accounts.usage(accounts.get(claude)).get;
-    assert(kept.ok && kept.checked_at == slow.checked_at && kept.failed_probe.get == FailedProbe(failed.checked_at, "late"));
-    // One taken after the failure has nothing to keep.
-    slow.checked_at = (at + 2.hours).timestamp;
-    accounts.setUsage(claude, slow);
-    assert(accounts.usage(accounts.get(claude)).get.ok && accounts.usage(accounts.get(claude)).get.failed_probe.isNull);
 
     // Removing an account detaches its history and clears every setting that named it.
     company.db.run("UPDATE staff SET account_id=? WHERE id=?", claude, ada);

@@ -971,7 +971,6 @@ final class Reviews
                 "criteria": parseJsonString(result.storedCriteria), "report": Json(link)]);
             // On a pass the owner hears of the sign-off, so is not told of the verdict as well.
             const event = company.events.emit(Emit(type: "review.completed", entity: company.refer(ticketId), actor: by, notify: told,
-                nextUp: [t.assignee_id.get(r.requester_id)],
                 excludeNoticeFor: passed ? t.owner_id : Nullable!StaffId.init, explicitOnly: true, delivery: Delivery.batched, summary: text, payload: payload));
             db.run("UPDATE review_rounds SET result_json=?, result_event_id=?, submitted_at=? WHERE request_event_id=?", json, event, now(), r.request_event_id);
             company.tickets.log(ticketId, by, "note", "Review round " ~ round.to!string ~ ": " ~ outcome ~ "; report " ~ link);
@@ -1146,12 +1145,6 @@ final class Reviews
         string[] links = company.codeRefs.of(t.id).filter!(r => r.pr_url.get("").length).map!(r => r.pr_url.get).array;
         foreach (forge; company.forges) links ~= forge.pullsIn(t.result.get(""));
         return links;
-    }
-
-    /// Whether a sign-off leaves a pull request to be merged: one it covers, or one the ticket records. An assessment only cites them.
-    bool leavesPull(const Ticket t, const Signoff signoff)
-    {
-        return !signoff.assessment && ((signoff.heads.type == Json.Type.array && signoff.heads.length) || recordedPulls(t).length);
     }
 
     /**
@@ -1396,7 +1389,8 @@ final class Reviews
 
         const t = company.tickets.get(ticketId);
         const gated = isGated(t);
-        if (!gated || !leavesPull(t, signoff)) return company.tickets.update(ticketId, by, TicketPatch(status: Nullable!TicketStatus(TicketStatus.signedOff)), Nullable!Signoff(signoff));
+        const hasPull = !signoff.assessment && ((signoff.heads.type == Json.Type.array && signoff.heads.length) || recordedPulls(t).length);
+        if (!gated || !hasPull) return company.tickets.update(ticketId, by, TicketPatch(status: Nullable!TicketStatus(TicketStatus.signedOff)), Nullable!Signoff(signoff));
 
         const binding = signoffBinding(t);
         void wait(Json retryAfter = Json.undefined)
@@ -1746,64 +1740,4 @@ unittest
     CodeTarget code = {repo_url: Nullable!string("https://forge.test/store"), pr_url: Nullable!string("https://forge.test/store/pull/4")};
     company.codeRefs.add(built, ada, code);
     assert(collectExceptionMsg(company.reviews.signOffByAuthor(ada, built, "Assessed", null, Nullable!SessionId.init, true)).canFind("names https://forge.test/store/pull/4 as its own"));
-
-    // A verdict goes at once to the assignee and a sign-off to whoever merges; the rest hear of them as usual. Nobody hears twice.
-    company.db.run("DELETE FROM forge_ci_projects");
-    testPosition(company, "boss", "Boss", PositionId.init, "worker", true);
-    StaffId agent(string handle, string position) => company.org.hire(Hire(handle: handle, kind: StaffKind.agent, position: position, manager: "manu")).id;
-    const owns = agent("owns", "boss"), merges = agent("merges", "boss"), looks = agent("looks", "coder");
-    company.db.run("INSERT INTO subscriptions (staff_id,target_type,target,created_at) VALUES (?,'event_type','ticket.signed_off',?)", looks, now());
-    TicketId begun(string assignee)
-    {
-        const id = company.tickets.create(CreateTicket(by: owns, title: "Paint the store", assignee: assignee, project: "store"));
-        company.tickets.update(id, company.org.staff(assignee).id, TicketPatch(status: Nullable!TicketStatus(TicketStatus.inProgress)));
-        return id;
-    }
-
-    // Who was told of the ticket's last event of a type, by name, with a "!" where at once.
-    string heard(TicketId id, string type)
-    {
-        return company.db.all("SELECT s.handle, n.urgent FROM notices n JOIN staff s ON s.id=n.staff_id WHERE n.event_id=(SELECT MAX(id) FROM events WHERE type=? AND entity_type='ticket' AND entity_id=?) ORDER BY s.handle",
-            type, id).map!(n => n["handle"].get!string ~ (n["urgent"].get!long ? "!" : "")).join(" ");
-    }
-
-    string signedOff(bool pull = true)
-    {
-        const id = begun("ada");
-        company.reviews.signOffByAuthor(ada, id, "Small", pull ? ["https://forge.test/store/pull/4"] : null).now;
-        return heard(id, "ticket.signed_off");
-    }
-
-    void merging(string who) { company.projects.define(DefineProject(by: manu, slug: "store", merger: Nullable!string(who))); }
-    assert(signedOff() == "looks owns", signedOff());
-    merging("@merges");
-    assert(signedOff() == "looks merges! owns", signedOff());
-    company.db.run("INSERT INTO subscriptions (staff_id,target_type,target,created_at) VALUES (?,'event_type','ticket.signed_off',?)", merges, now());
-    assert(signedOff() == "looks merges! owns", signedOff());
-    // With nothing to merge it is the owner's to close.
-    assert(signedOff(false) == "looks merges owns!", signedOff(false));
-    // One who may not merge just now is told like anyone who watches.
-    company.db.run("UPDATE staff SET status='paused' WHERE id=?", merges);
-    assert(signedOff() == "looks merges owns", signedOff());
-    merging("@owns");
-    assert(signedOff() == "looks merges owns!", signedOff());
-    company.db.run("UPDATE staff SET status='active' WHERE id=?", merges);
-    merging("@merges");
-    void judged(TicketId id, StaffId asks, Verdict verdict)
-    {
-        company.reviews.request(asks, id, null, with_(byLink)).now;
-        const view = company.reviews.get(id);
-        company.reviews.submit(company.org.staff(view.reviewer[1 .. $]).id, id, view.round, view.source_id, verdict);
-    }
-
-    const passes = begun("ada");
-    judged(passes, owns, changes);
-    assert(heard(passes, "review.completed") == "ada! owns", heard(passes, "review.completed"));
-    company.tickets.update(passes, ada, TicketPatch(status: Nullable!TicketStatus(TicketStatus.inProgress)));
-    judged(passes, ada, pass);
-    assert(heard(passes, "review.completed") == "ada!" && heard(passes, "ticket.signed_off") == "ada looks merges! owns", heard(passes, "ticket.signed_off"));
-    // An owner who does the work hears of a pass through the sign-off alone, so that is at once.
-    const own = begun("owns");
-    judged(own, owns, pass);
-    assert(heard(own, "review.completed") == "" && heard(own, "ticket.signed_off") == "looks merges! owns!", heard(own, "ticket.signed_off"));
 }

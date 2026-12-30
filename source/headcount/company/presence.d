@@ -24,7 +24,7 @@ import headcount.agent : Access, Account, agentBackend, backendOf, Turn, Warmth;
 import headcount.company : Company;
 import headcount.company.roles : accessOf;
 import headcount.company.runtimes : Effort, RuntimeExplanation;
-import headcount.company.sessions : ModelMove, modelMove, ProviderStop, providerStop, switchState;
+import headcount.company.sessions : ModelMove, modelMove, ProviderStop, providerStop;
 import headcount.company.types;
 import headcount.db : DB, found, parseTime, timestamp;
 
@@ -84,12 +84,6 @@ struct ModelInUse
 {
     Nullable!string name, runtime;
     string source; /// "session" once a session holds it, "default" before
-    Nullable!ModelWaiting pending; /// what the next turn runs on, while a switch waits for it
-}
-
-struct ModelWaiting
-{
-    Nullable!string name, runtime, account, effort;
 }
 
 struct StartError
@@ -610,7 +604,6 @@ final class Presence
         if (live !is null) row.model_moved = modelMove(*live);
         auto role = held !is null && !held.position_id.isNull ? Nullable!Position(s.positions[held.position_id.get])
             : seats.length ? Nullable!Position(s.positions[seats[0]]) : Nullable!Position.init;
-        if (live !is null) row.model.get.pending = waitingModel(p, *live, role);
         if (badge)
         {
             row.account = held !is null && !held.account_id.isNull && held.account_id.get in s.accounts ? Nullable!string(s.accounts[held.account_id.get].name)
@@ -678,20 +671,6 @@ final class Presence
         }
         auto account = !x.account_id.isNull && x.account_id.get in s.accounts ? Nullable!Account(s.accounts[x.account_id.get]) : Nullable!Account.init;
         return company.runtimes.effort(p, role, account, x.model, x.runtime.get("claude"), x.effort, backendDefault);
-    }
-
-    // What a session's next turn runs on once the switch that waits for it is made. Null where the host would refuse it.
-    private Nullable!ModelWaiting waitingModel(const Staff p, const Session x, Nullable!Position role)
-    {
-        auto to = company.handovers.waitingTarget(x);
-        if (to.isNull || company.control.swapRefusal(x, to.get).length) return Nullable!ModelWaiting.init;
-        const asked = switchState(x)["pending"]["effort"];
-        auto effort = company.runtimes.effort(p, role, to.get.account, to.get.model, to.get.provider,
-            asked.type == Json.Type.string ? Nullable!string(asked.get!string) : Nullable!string.init, to.get.model.isNull);
-        ModelWaiting next = {name: to.get.model, runtime: Nullable!string(to.get.provider),
-            account: to.get.account.isNull ? Nullable!string.init : Nullable!string(to.get.account.get.name),
-            effort: effort.value.isNull ? effort.default_effort : effort.value};
-        return Nullable!ModelWaiting(next);
     }
 
     private static string networkLabel(Nullable!string runtime, const Access may)
@@ -1163,6 +1142,15 @@ final class Presence
         s.silents = tally("staff.silent");
         return s;
     }
+
+    /// How many of the places for running turns are taken, and how many there are. All companies on a server share them.
+    static struct Places
+    {
+        size_t taken, of;
+    }
+
+    /// Where the host says that; null where none runs in this process.
+    Places delegate() places;
 
     /// Whether a host process is running this company's agents right now: it leaves a heartbeat every few seconds.
     bool hostAlive()

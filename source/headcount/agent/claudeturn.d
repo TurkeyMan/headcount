@@ -26,6 +26,7 @@ import std.typecons : Nullable;
 import vibe.data.json : Json, parseJsonString;
 
 import headcount.agent.client : Child, Heard, Inbox;
+import headcount.agent.sandbox : confined;
 import headcount.agent.session : Totals, TurnCache;
 import headcount.agent.turn;
 
@@ -512,13 +513,21 @@ final class ClaudeTurn
                 limit.reason = cut[0 .. cut.length > 160 ? 160 : $];
             }
             else limit.reason = "usage limit reached";
+            // Never attribute an ambiguous refusal to whatever happened to be full at the last poll.
+            limit.windowKnown = true;
             if (refused)
             {
-                limit.windowKnown = true;
-                const scoped = rejected["limitScope"].type == Json.Type.string && rejected["limitScope"].get!string.length;
-                if (!scoped && rejected["errorCode"] != "credits_required" && !kind.matchFirst(ctRegex!`^(five_hour|seven_day(?:_opus|_sonnet)?)$`).empty)
+                const scope_ = rejected["limitScope"], code = rejected["errorCode"];
+                bool absent(const Json j) => j.type == Json.Type.undefined || j.type == Json.Type.null_ || j == "";
+                if (!absent(code)) limit.reason = code == "credits_required" ? "Claude credits required" : "Claude refusal of unknown scope";
+                else if (absent(scope_) && ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"].canFind(kind))
                     limit.window = "claude:" ~ kind;
+                else if (kind == "seven_day" && scope_ == "model:Fable")
+                    limit.window = "claude:model:Fable";
+                else if (limit.reason == "weekly limit") limit.reason = "Claude weekly refusal of unknown scope";
             }
+            else if (r.error == "You've hit your Fable limit" || r.error.startsWith("You've hit your Fable limit · resets "))
+                limit.window = "claude:model:Fable";
             limit.initialUnanswered = initial !in answered;
             r.limit = limit;
         }
@@ -719,7 +728,21 @@ unittest
     // One known only from the error is a limit of no known window.
     t = turn();
     r = t.finish("Claude exited: You've hit your usage limit for the week");
-    assert(r.limit.get.reason == "You've hit your usage limit for the week" && !r.limit.get.windowKnown);
+    assert(r.limit.get.reason == "You've hit your usage limit for the week" && r.limit.get.windowKnown && !r.limit.get.window.length);
+    t = turn();
+    r = t.finish("You've hit your Fable limit");
+    assert(r.limit.get.window == "claude:model:Fable");
+    foreach (scope_; [Json("model:Fable"), Json("unrecognized"), Json.emptyObject])
+    {
+        t = turn();
+        say(t, Json(["type": Json("rate_limit_event"), "rate_limit_info": Json(["status": Json("rejected"), "rateLimitType": Json("seven_day"), "limitScope": scope_])]));
+        r = t.finish();
+        assert(r.limit.get.windowKnown && r.limit.get.window == (scope_ == "model:Fable" ? "claude:model:Fable" : ""));
+    }
+    t = turn();
+    say(t, parseJsonString(`{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","errorCode":"credits_required"}}`));
+    r = t.finish();
+    assert(!r.limit.get.window.length && r.limit.get.reason == "Claude credits required");
 
     // A turn the host stops is stopped, whatever the client reported last.
     t = turn();
@@ -794,7 +817,8 @@ final class ClaudeRun : LiveTurn
         auto env = spec.env.length ? cast(string[string]) spec.env.dup : environment.toAA;
         env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-ts";
         if (spec.profile.length) env["CLAUDE_CONFIG_DIR"] = spec.profile;
-        try child = new Child(command ~ claudeArgs(spec), env, spec.cwd.length ? spec.cwd : spec.home, inbox);
+        const cwd = spec.cwd.length ? spec.cwd : spec.home;
+        try child = new Child(confined(spec.sight, spec.home, cwd, env, command ~ claudeArgs(spec)), env, cwd, inbox);
         catch (Exception e) return end("Claude Code could not be started: " ~ e.msg);
 
         turn.begin();

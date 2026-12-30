@@ -32,7 +32,7 @@ struct Emit
     StaffId actor; /// acting staff ID, zero for none; never notified of their own event
     string summary;
     StaffId[] notify; /// explicit recipients; zeroes are skipped
-    bool urgent; /// every notice of it goes out at once instead of waiting for others to join it; no more than that
+    bool urgent;
     string[] tags;
     Nullable!ProjectId project_id;
     Json payload = Json.emptyObject;
@@ -43,7 +43,6 @@ struct Emit
     string[StaffId] noticeBodyFor; /// per-recipient notice text
     Delivery delivery;
     StaffId[] fyiNotify; /// recipients who only need awareness
-    StaffId[] nextUp; /// recipients whose step is next: agents among them are told at once, whoever else hears of it
     bool statusTransition; /// also reaches watchers of "ticket.status"
 }
 
@@ -107,7 +106,6 @@ struct PendingNotice
     Entity entity_type; /// what the event is about, as the event stores it: a kind and a row
     long entity_id;
     Nullable!StaffId actor_id;
-    bool next_up; /// the event says the recipient's step is next
 }
 
 /// One line of the event record.
@@ -158,7 +156,7 @@ final class Events
             if (id && !recipients.canFind(id)) recipients ~= id;
         }
 
-        foreach (id; e.notify ~ e.nextUp) add(id);
+        foreach (id; e.notify) add(id);
         if (!e.explicitOnly)
         {
             static struct Target
@@ -205,8 +203,6 @@ final class Events
         payload["tags"] = serializeToJson(e.tags);
         if (e.delivery != Delivery.asUsual) payload["delivery"] = cast(string) e.delivery;
         if (lazyFor.length) payload["lazyFor"] = serializeToJson(lazyFor);
-        const nextUp = recipients.filter!(id => e.nextUp.canFind(id)).array;
-        if (nextUp.length) payload["nextUp"] = serializeToJson(nextUp);
         const eventId = EventId(db.insert("INSERT INTO events (type,entity_type,entity_id,actor_id,summary,payload,created_at) VALUES (?,?,?,?,?,?,?)",
             e.type, e.entity.kind, e.entity.row, e.actor ? Nullable!StaffId(e.actor) : Nullable!StaffId.init, e.summary, payload.toString(), now()));
 
@@ -215,12 +211,10 @@ final class Events
         foreach (id; recipients)
         {
             // A paused agent's notices wait for them; a retired one gets none.
-            auto row = db.get("SELECT status, kind FROM staff WHERE id=?", id);
+            auto row = db.get("SELECT status FROM staff WHERE id=?", id);
             if (row.found && row["status"] == "retired") continue;
             const body = id in e.noticeBodyFor ? e.noticeBodyFor[id] : e.noticeBody.length ? e.noticeBody : e.summary;
-            // Only an agent's notices ever wait, so a person's is not marked.
-            const atOnce = e.urgent || (nextUp.canFind(id) && row.found && row["kind"] == cast(string) StaffKind.agent);
-            db.run("INSERT INTO notices (staff_id,event_id,urgent,body,created_at,broadcast_pending) VALUES (?,?,?,?,?,?)", id, eventId, atOnce, body, now(), wakes);
+            db.run("INSERT INTO notices (staff_id,event_id,urgent,body,created_at,broadcast_pending) VALUES (?,?,?,?,?,?)", id, eventId, e.urgent, body, now(), wakes);
         }
         return eventId;
     }
@@ -424,8 +418,7 @@ final class Events
     /// A staff member's undelivered, unclaimed notices, urgent first, without marking anything. Broadcasts are delivered separately.
     PendingNotice[] peekNotices(StaffId staffId, bool ridingAlong = false)
     {
-        return db.list!PendingNotice(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id, e.actor_id,
-                EXISTS (SELECT 1 FROM json_each(e.payload, '$.nextUp') WHERE value=n.staff_id) AS next_up
+        return db.list!PendingNotice(`SELECT n.id, n.urgent, n.body, n.created_at, e.type, e.entity_type, e.entity_id, e.actor_id
             FROM notices n JOIN events e ON e.id=n.event_id
             WHERE n.staff_id=? AND n.delivered_at IS NULL AND n.claimed_session IS NULL AND e.type<>? ` ~ deliverable(ridingAlong)
             ~ ` ORDER BY n.urgent DESC, n.id`, staffId, BROADCAST_TYPE);
@@ -657,14 +650,6 @@ unittest
         noticeBodyFor: [bob: "for bob"]));
     auto notices = company.db.all("SELECT staff_id, body, urgent FROM notices WHERE event_id=? ORDER BY id", direct);
     assert(notices.length == 2 && notices[0]["body"] == "for bob" && notices[1]["body"] == "body" && notices[1]["urgent"] == 1);
-
-    // Whose step is next is told at once and once, also when nothing else names them. The others' notices wait as usual, and a person's is not marked.
-    company.db.run("INSERT INTO subscriptions (staff_id,target_type,target,created_at) VALUES (?,'event_type','step.taken',?)", bob, now());
-    auto step = company.events.emit(Emit(type: "step.taken", entity: company.refer(bob), summary: "s", notify: [manu], nextUp: [ada, manu, StaffId.init], delivery: Delivery.batched));
-    assert(company.db.all("SELECT staff_id, urgent FROM notices WHERE event_id=? ORDER BY id", step).map!(n => [n["staff_id"].get!long, n["urgent"].get!long]).array
-        == [[manu.value, 0], [ada.value, 1], [bob.value, 0]]);
-    company.db.run("DELETE FROM subscriptions WHERE target='step.taken'");
-    company.db.run("DELETE FROM notices WHERE event_id=?", step);
 
     // Awareness-only recipients and managers are recorded as lazy in the payload.
     auto lazily = company.events.emit(Emit(type: "worker.note", entity: company.refer(ada), actor: ada, summary: "s", notify: [bob, manu],

@@ -173,9 +173,6 @@ final class Git
 
     bool isStopped() const => atomicLoad(stopped);
 
-    /// The process of the call in progress, or zero.
-    int inProgress() const => atomicLoad(running);
-
     // A call and all it started, such as the program that writes a pack.
     private static void killTree(int pid) nothrow
     {
