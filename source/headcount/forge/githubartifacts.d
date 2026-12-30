@@ -1,5 +1,5 @@
 /**
- * GitHub's workflow runs, what they kept, and what releases carry.
+ * GitHub's pull requests, workflow runs, what those kept, and what releases carry.
  *
  * Lists come back as bounded pages of plain data, with every text GitHub gave cut and cleaned: it is theirs,
  * not ours. A download is settled here. GitHub answers with the file itself or sends the request on to
@@ -19,7 +19,7 @@ import vibe.data.json : Json, parseJsonString;
 import headcount.forge : PullHead, PullState;
 import headcount.forge.githubapi : GitHubApi, GITHUB_API;
 import headcount.forge.http : Answer;
-import headcount.forge.repository : ArtifactQuery, Download, DownloadKind, JobQuery, LogQuery, ReleaseQuery, RunQuery, TookTooLong, Unavailable;
+import headcount.forge.repository : ArtifactQuery, Download, DownloadKind, JobQuery, LogQuery, PullQuery, PullView, ReleaseQuery, RunQuery, TookTooLong, Unavailable;
 
 /// How many of a release's files are listed with it; one with more says how the rest are read.
 enum RELEASE_ASSETS = 100;
@@ -184,6 +184,129 @@ private Json standing(const Json pull, string repository, long number)
     }
     else if (state == Json("closed")) told["closed_at"] = time(at(pull, "closed_at"));
     return told;
+}
+
+// How much is given of a description, of the changes to one file among others, of those to a file asked for alone, and of all on a page.
+private enum BODY = 16_000, PATCH = 6_000, WHOLE_PATCH = 100_000, PAGE_PATCHES = 60_000;
+
+// A text of several lines as it is, with a word where it is cut.
+private Json prose(const Json j, size_t limit)
+{
+    import std.utf : stride;
+
+    if (j.type != Json.Type.string) return Json(null);
+    const whole = j.get!string;
+    if (whole.length <= limit) return Json(whole);
+    size_t end;
+    while (end + whole.stride(end) <= limit) end += whole.stride(end);
+    return Json(whole[0 .. end] ~ "\n[… cut: " ~ end.to!string ~ " of " ~ whole.length.to!string ~ " bytes shown]");
+}
+
+/**
+ * One pull request of a repository: what it says of itself and how it stands, one page of what it changes, or one
+ * page of its commits.
+ *
+ * GitHub gives changes and commits as they are at the moment, and does not say of which revisions. So the pull
+ * request is read once more after them. When its head or its base moved in between, all is read again, and refused
+ * if one moved again: a push to the base can take a commit out of what the pull request changes.
+ */
+Json shown(GitHubApi api, string path, string repository, PullQuery q, MonoTime until)
+{
+    const base = path ~ "/pulls/" ~ q.number.to!string;
+    foreach (attempt; 0 .. 2)
+    {
+        const pull = get(api, base, until, PULLS).body;
+        auto result = shownOf(api, base, pull, repository, q, until);
+        if (q.view != PullView.details)
+        {
+            const after = get(api, base, until, PULLS).body;
+            static bool same(const Json a, const Json b, string end) => at(at(a, end), "sha") == at(at(b, end), "sha") && at(at(a, end), "ref") == at(at(b, end), "ref");
+            if (!same(pull, after, "head") || !same(pull, after, "base")) continue;
+        }
+        const given = result;
+        if (q.file.length && given["files"].type != Json.Type.array)
+            throw new Unavailable("The pull request does not change " ~ q.file ~ ". List what it changes without naming a file.");
+        return result;
+    }
+    throw new Unavailable("The pull request or its base was pushed to while it was being read. Ask again.");
+}
+
+private Json shownOf(GitHubApi api, string base, const Json pull, string repository, PullQuery q, MonoTime until)
+{
+    auto result = Json(["pull_request": standing(pull, repository, q.number)]);
+    static Json changes(const Json f, size_t limit)
+    {
+        auto said = Json(["path": text(at(f, "filename"), 1000), "status": text(at(f, "status"), 40), "additions": count(at(f, "additions")), "deletions": count(at(f, "deletions"))]);
+        if (at(f, "previous_filename").type == Json.Type.string) said["was"] = text(at(f, "previous_filename"), 1000);
+        // GitHub gives no patch of a binary file, nor of one that changed very much.
+        if (at(f, "patch").type != Json.Type.string) said["note"] = "GitHub gives no diff of this file: it is binary, only renamed, or changed too much.";
+        else if (limit) said["patch"] = prose(at(f, "patch"), limit);
+        else said["note"] = "Left out for length. Name this file to read its changes.";
+        return said;
+    }
+
+    final switch (q.view)
+    {
+    case PullView.details:
+        auto told = result["pull_request"];
+        told["title"] = text(at(pull, "title"), 1000);
+        told["author"] = text(at(at(pull, "user"), "login"), 60);
+        told["body"] = prose(at(pull, "body"), BODY);
+        foreach (key; ["commits", "changed_files", "additions", "deletions"]) told[key] = count(at(pull, key));
+        told["mergeable"] = at(pull, "mergeable").type == Json.Type.bool_ ? cast() at(pull, "mergeable") : Json(null);
+        foreach (key; ["created_at", "updated_at"]) told[key] = time(at(pull, key));
+        Json[] labels, asked;
+        if (at(pull, "labels").type == Json.Type.array) foreach (l; at(pull, "labels")) labels ~= text(at(l, "name"), 60);
+        if (at(pull, "requested_reviewers").type == Json.Type.array) foreach (r; at(pull, "requested_reviewers")) asked ~= text(at(r, "login"), 60);
+        told["labels"] = Json(labels);
+        told["requested_reviewers"] = Json(asked);
+        return result;
+    case PullView.files:
+        if (q.file.length)
+        {
+            // GitHub lists at most 3000 files of a pull request, and cannot be asked for one.
+            foreach (page; 1 .. 31)
+            {
+                const read = get(api, base ~ "/files?" ~ paging(100, page), until, PULLS);
+                if (read.body.type != Json.Type.array) unreadable();
+                foreach (f; read.body)
+                    if (at(f, "filename") == Json(q.file) || at(f, "previous_filename") == Json(q.file))
+                    {
+                        result["files"] = Json([changes(f, WHOLE_PATCH)]);
+                        return result;
+                    }
+                if (!read.more) break;
+            }
+            return result;
+        }
+        const read = get(api, base ~ "/files?" ~ paging(q.perPage, q.page), until, PULLS);
+        if (read.body.type != Json.Type.array || read.body.length > q.perPage) unreadable();
+        Json[] files;
+        size_t given;
+        foreach (f; read.body)
+        {
+            files ~= changes(f, given < PAGE_PATCHES ? PATCH : 0);
+            if (files[$ - 1]["patch"].type == Json.Type.string) given += files[$ - 1]["patch"].get!string.length;
+        }
+        result["page"] = q.page;
+        result["next_page"] = read.more ? Json(q.page + 1) : Json(null);
+        result["files"] = Json(files);
+        return result;
+    case PullView.commits:
+        const read = get(api, base ~ "/commits?" ~ paging(q.perPage, q.page), until, PULLS);
+        if (read.body.type != Json.Type.array || read.body.length > q.perPage) unreadable();
+        Json[] commits;
+        foreach (raw; read.body)
+        {
+            if (!isCommit(at(raw, "sha"))) unreadable();
+            const c = at(raw, "commit");
+            commits ~= Json(["sha": cast() at(raw, "sha"), "message": prose(at(c, "message"), 4000), "author": text(at(at(c, "author"), "name"), 100), "date": time(at(at(c, "author"), "date"))]);
+        }
+        result["page"] = q.page;
+        result["next_page"] = read.more ? Json(q.page + 1) : Json(null);
+        result["commits"] = Json(commits);
+        return result;
+    }
 }
 
 /// One page of a repository's workflow runs; those of a pull request come with how it stands.
@@ -480,6 +603,7 @@ unittest
 unittest
 {
     import core.time : minutes;
+    import std.array : replicate;
     import std.exception : collectExceptionMsg;
     import std.range : iota;
 
@@ -501,6 +625,59 @@ unittest
     auto kept = artifacts(api, "/repos/acme/app", "501", ArtifactQuery(77, "build logs"), until);
     assert(kept["artifacts"][0]["artifact_id"] == 9 && kept["artifacts"][0]["run_id"] == 77 && kept["artifacts"][0]["size_bytes"] == 12 && kept["next_page"].type == Json.Type.null_);
     assert(collectExceptionMsg(artifacts(api, "/repos/acme/app", "502", ArtifactQuery(77, "build logs"), until)) == "GitHub returned an unreadable answer.");
+
+    // A pull request: what it says, what it changes, and its commits. Long changes are cut, and said to be; those of one file are given alone.
+    enum HEAD = "0123456789abcdef0123456789abcdef01234567", PULL = "/repos/acme/app/pulls/4";
+    canned[PULL] = Answer(200, null, `{"number":4,"html_url":"https://github.com/acme/app/pull/4","title":"Say more","body":"First.\n\nSecond.","user":{"login":"octo"},"state":"open","merged":false,`
+        ~ `"merged_at":null,"draft":true,"mergeable":true,"commits":1,"changed_files":3,"additions":9,"deletions":2,"labels":[{"name":"bug"}],"head":{"sha":"` ~ HEAD ~ `","ref":"ada/app"},`
+        ~ `"base":{"ref":"main","sha":"` ~ HEAD ~ `","repo":{"id":501}}}`);
+    canned[PULL ~ "/files?per_page=20&page=1"] = canned[PULL ~ "/files?per_page=100&page=1"] = Answer(200, null, `[{"filename":"a.d","status":"modified","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-a\n+b"},`
+        ~ `{"filename":"b.d","previous_filename":"c.d","status":"renamed","additions":8,"deletions":1,"patch":"` ~ "x".replicate(PATCH + 1) ~ `"},{"filename":"d.png","status":"added","additions":0,"deletions":0}]`);
+    canned[PULL ~ "/commits?per_page=20&page=1"] = Answer(200, null, `[{"sha":"` ~ HEAD ~ `","commit":{"message":"Say more\n\nMuch more.","author":{"name":"Octo","date":"2026-12-22T00:00:00Z"}}}]`);
+    Json pull(PullQuery q) => shown(api, "/repos/acme/app", "501", q, until);
+    const about = pull(PullQuery(4))["pull_request"];
+    assert(about["title"] == "Say more" && about["body"] == "First.\n\nSecond." && about["author"] == "octo" && about["state"] == "open" && about["changed_files"] == 3 && about["labels"][0] == "bug");
+    const changed = pull(PullQuery(4, PullView.files))["files"];
+    assert(changed.length == 3 && changed[0]["patch"] == "@@ -1 +1 @@\n-a\n+b" && changed[1]["was"] == "c.d" && changed[1]["patch"].get!string.canFind("[… cut: 6000 of 6001") && changed[2]["note"].type == Json.Type.string);
+    assert(pull(PullQuery(4, PullView.files, "b.d"))["files"][0]["patch"].get!string.length == PATCH + 1);
+    assert(collectExceptionMsg(pull(PullQuery(4, PullView.files, "z.d"))).startsWith("The pull request does not change z.d."));
+    assert(pull(PullQuery(4, PullView.commits))["commits"][0]["message"] == "Say more\n\nMuch more.");
+    assert(collectExceptionMsg(shown(api, "/repos/acme/app", "502", PullQuery(4), until)) == "GitHub returned an unreadable answer.");
+
+    // One pushed to while its changes are read is read again, so that what is given is of the head given with it.
+    import std.array : replace;
+
+    enum LATER = "89abcdef0123456789abcdef0123456789abcdef";
+    size_t reads, pushes;
+    auto still = wire.answer;
+    wire.answer = (Ask a) {
+        const answer = still(a);
+        if (a.url[GITHUB_API.length .. $] == PULL) return Answer(200, null, reads++ < pushes ? answer.body : answer.body.replace(HEAD, LATER));
+        return a.url.canFind("/files?") && reads > pushes ? Answer(200, null, answer.body.replace("a.d", "later.d")) : Answer(answer.status, null, answer.body);
+    };
+    pushes = 1;
+    const moved = pull(PullQuery(4, PullView.files));
+    assert(moved["pull_request"]["head_sha"] == LATER && moved["files"][0]["path"] == "later.d" && reads == 4, moved.toString);
+    // Even a file that it seemed not to change.
+    reads = 0;
+    assert(pull(PullQuery(4, PullView.files, "later.d"))["pull_request"]["head_sha"] == LATER && reads == 4);
+    // One that never stands still is refused, and not given as what it is no longer.
+    wire.answer = (Ask a) {
+        const answer = still(a);
+        return Answer(answer.status, null, a.url[GITHUB_API.length .. $] == PULL && reads++ % 2 ? answer.body.replace(HEAD, LATER) : answer.body);
+    };
+    foreach (view; [PullView.files, PullView.commits])
+        assert(collectExceptionMsg(pull(PullQuery(4, view))) == "The pull request or its base was pushed to while it was being read. Ask again.");
+    // So is one whose base was pushed to: its head is the same, and what it changes may not be.
+    enum BASE = `"base":{"ref":"main","sha":"`;
+    reads = 0;
+    wire.answer = (Ask a) {
+        const answer = still(a);
+        if (a.url[GITHUB_API.length .. $] == PULL) return Answer(200, null, reads++ ? answer.body.replace(BASE ~ HEAD, BASE ~ LATER) : answer.body);
+        return a.url.canFind("/commits?") && reads == 1 ? Answer(200, null, answer.body.replace("Much more.", "Merged since.")) : Answer(answer.status, null, answer.body);
+    };
+    assert(pull(PullQuery(4, PullView.commits))["commits"][0]["message"] == "Say more\n\nMuch more." && reads == 4);
+    wire.answer = still;
 
     // Releases: each with its first hundred files and how the rest are read; one by its tag; the files of one, page by page.
     string many;

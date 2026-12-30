@@ -45,12 +45,12 @@ Duration outageDelay(SessionId session, long attempts)
 final class Room
 {
     /// How many turns may run at once.
-    size_t max = 4;
+    size_t max;
 
     private size_t taken;
     private Object[] waiting; // in the order they began to wait
 
-    this(size_t max = 4)
+    this(size_t max = 100)
     {
         this.max = max;
     }
@@ -100,8 +100,6 @@ final class Dispatch
 
     /// The room its turns run in: its own, unless it is given one to share.
     Room room;
-    import headcount.host.clauderetry : ClaudeRetry;
-    ClaudeRetry retry;
 
     /// How many turns may run at once, in the room it has.
     size_t maxConcurrent() const => room.max;
@@ -193,7 +191,6 @@ final class Dispatch
         const state = switchState(s);
         // A limit the account ran into holds everything on it that the limit covers.
         auto hold = company.accounts.pause(a, model, at);
-        if (!hold.isNull && retry !is null && retry.permits(company, s.id, a.id, model, false)) return false;
         if (!hold.isNull)
         {
             if (!has(state, "pending")) onExhausted(s, a, Exhausted(hold.get.reason, hold.get.until));
@@ -370,4 +367,11 @@ unittest
     room.leave();
     room.leave();
     assert(room.busy == 0 && room.open(b));
+
+    // Raising the limit lets in who waited for a place.
+    room.max = 1;
+    room.enter(b);
+    assert(!room.open(a));
+    room.max = 2;
+    assert(room.open(a));
 }

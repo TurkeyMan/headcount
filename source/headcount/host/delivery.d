@@ -34,7 +34,7 @@ private immutable TICKET_STARTS = ["ticket.unblocked", "ticket.assigned", "ticke
 private string noticeText(const PendingNotice[] notices, bool midTurn)
 {
     string lines;
-    foreach (i, n; notices) lines ~= (i ? "\n" : "") ~ (i + 1).to!string ~ ". " ~ (n.urgent ? "(sent at once) " : "") ~ n.body;
+    foreach (i, n; notices) lines ~= (i ? "\n" : "") ~ (i + 1).to!string ~ ". " ~ (n.urgent ? "(URGENT) " : "") ~ n.body;
     return "[Harness notices" ~ (midTurn ? " arriving while you work" : "") ~ ": " ~ notices.length.to!string ~ " new]\n" ~ lines ~ "\n\n"
         ~ "These are automated notices from the harness, not a person speaking in this session. "
         ~ (midTurn ? "Take them into account now: if they change what you are doing, adjust; if they need an action, do it through the harness tools; then carry on with your work."
@@ -128,8 +128,7 @@ final class Delivery
 
     /**
      * Whether a notice is aimed at this agent: a post in a chat of two it is in, a mention by a human or a
-     * manager, a request it is to answer or the answer to one it asked, a ticket it can now take up, or an open
-     * ticket on which its step is next.
+     * manager, a request it is to answer or the answer to one it asked, or a ticket it can now take up.
      * A plain agent's mention is not: it must not start a paid session.
      */
     bool addressed(StaffId staff, const PendingNotice n)
@@ -141,11 +140,6 @@ final class Delivery
         {
             const t = company.tickets.get(TicketId(n.entity_id));
             return t.assignee_id.get(StaffId.init) == staff && t.status != TicketStatus.done && t.status != TicketStatus.cancelled && !company.tickets.blockers(t).length;
-        }
-        if (n.next_up && n.entity_type == Entity.ticket)
-        {
-            const status = company.tickets.get(TicketId(n.entity_id)).status;
-            return status != TicketStatus.done && status != TicketStatus.cancelled;
         }
         // Subscribers to the actor or the kind of event get these notices too: only the one asked, or the asker, is addressed.
         if (["decision.requested", "decision.answered", "assistance.requested", "assistance.answered"].canFind(n.type))
@@ -274,11 +268,10 @@ final class Delivery
                     const text = deliveryText(notices, false, session);
                     if (!text.length) return;
                     Queue opts = {conversations: chatsOf(notices), wake: noticeWake(notices, session, n => addressed(staff, n))};
-                    // A new session works on the ticket of its own that started it.
+                    // A ticket it can now take up is the one a new session works on.
                     if (live.isNull)
                         foreach (n; notices)
-                            if (n.entity_type == Entity.ticket && addressed(staff, n) && company.tickets.get(TicketId(n.entity_id)).assignee_id == Nullable!StaffId(staff))
-                                opts.ticket = TicketId(n.entity_id);
+                            if (TICKET_STARTS.canFind(n.type) && addressed(staff, n)) opts.ticket = TicketId(n.entity_id);
                     const queued = company.sessions.queue(staff, text ~ more ~ unreadLine(staff), opts);
                     company.events.carry(carriedOf(notices, session), queued);
                 });
@@ -362,14 +355,13 @@ final class Delivery
 
 unittest
 {
-    import core.time : hours, minutes;
+    import core.time : hours;
     import std.datetime.systime : Clock;
     import std.datetime.timezone : UTC;
 
     import headcount.company : testCompany, testPosition;
-    import headcount.company.events : Emit, Manner = Delivery;
+    import headcount.company.events : Emit;
     import headcount.company.org : Hire;
-    import headcount.company.tickets : CreateTicket;
 
     import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir;
     import std.path : buildPath;
@@ -406,7 +398,7 @@ unittest
     const told = PendingNotice(NoticeId(2), true, "T-1 changed.", "", "ticket.updated", Entity.ticket, 1);
     const five = Nullable!SessionId(SessionId(5));
     const text = deliveryText([typed, told], false, five);
-    assert(text.canFind("Look at this.\n\n[Harness notices: 1 new]\n1. (sent at once) T-1 changed.\n\nThese are automated notices") && deliveryText([typed], false, Nullable!SessionId.init) == "");
+    assert(text.canFind("Look at this.\n\n[Harness notices: 1 new]\n1. (URGENT) T-1 changed.\n\nThese are automated notices") && deliveryText([typed], false, Nullable!SessionId.init) == "");
     assert(deliveryText([told], true, five).canFind("[Harness notices arriving while you work: 1 new]"));
     assert(noticeWake([typed, told], five, n => false) == [WakeCause.typed, WakeCause.notice] && noticeWake(null, five, n => true) == [WakeCause.notice]);
 
@@ -472,52 +464,4 @@ unittest
     delivery.pass(later + 2.hours);
     assert(company.sessions.active(ada).get.prompt.get("").canFind("1. Again.") && company.events.carriedBy(running).canFind(given[0]));
     assert(!company.db.get("SELECT 1 FROM notices WHERE staff_id=? AND delivered_at IS NULL", ada).found);
-
-    // Whose step is next hears of it at the next pass, idle or working, and once; whoever else hears of it is woken when the batch is due.
-    testPosition(company, "desk", "Desk", PositionId.init, "standing");
-    const cy = company.org.hire(Hire(handle: "cy", kind: StaffKind.agent, position: "desk", manager: "manu")).id;
-    company.db.run("UPDATE sessions SET status='idle', prompt=NULL WHERE staff_id=?", ada);
-    const paint = company.tickets.create(CreateTicket(by: manu, title: "Paint the store", assignee: "bob"));
-    company.db.run("UPDATE notices SET delivered_at=created_at");
-    const start = Clock.currTime(UTC());
-    Emit step = {type: "ticket.signed_off", entity: company.refer(paint), actor: manu, summary: "Signed off.", notify: [cy], nextUp: [ada], delivery: Manner.batched};
-    company.events.emit(step);
-    delivery.pass(start);
-    assert(company.sessions.active(ada).get.prompt.get("").canFind("[Harness notices: 1 new]\n1. (sent at once) Signed off.") && company.sessions.active(cy).isNull);
-    company.db.run("UPDATE sessions SET status='running', prompt=NULL WHERE staff_id=?", ada);
-    takes = true;
-    steered = null;
-    delivery.pass(start);
-    assert(steered is null);
-    step.summary = "Signed off too.";
-    company.events.emit(step);
-    delivery.pass(start);
-    assert(steered.canFind("arriving while you work: 1 new]\n1. (sent at once) Signed off too.") && company.sessions.active(cy).isNull);
-    steered = null;
-    delivery.pass(start + 6.minutes);
-    assert(steered is null && company.sessions.active(cy).get.prompt.get.canFind("[Harness notices: 2 new]\n1. Signed off.\n2. Signed off too."));
-
-    // It starts whoever has neither a session nor a standing role, on the ticket if that is theirs. Anyone else who hears of it is not started, however long it waits.
-    const dan = company.org.hire(Hire(handle: "dan", kind: StaffKind.agent, position: "coder", manager: "manu")).id;
-    const eve = company.org.hire(Hire(handle: "eve", kind: StaffKind.agent, position: "coder", manager: "manu")).id;
-    company.db.run("UPDATE sessions SET status='done', prompt=NULL");
-    company.db.run("INSERT INTO subscriptions (staff_id,target_type,target,created_at) VALUES (?,'event_type','ticket.signed_off',?)", eve, now());
-    Emit verdict = {type: "review.completed", entity: company.refer(paint), actor: manu, summary: "PASS.", notify: [bob, eve], nextUp: [bob], explicitOnly: true, delivery: Manner.batched};
-    company.events.emit(verdict);
-    step.notify = null;
-    step.nextUp = [dan];
-    company.events.emit(step);
-    const resumed = Clock.currTime(UTC());
-    delivery.pass(resumed);
-    const reads = company.sessions.active(bob).get, lands = company.sessions.active(dan).get;
-    assert(reads.prompt.get.canFind("1. (sent at once) PASS.") && reads.ticket_id == Nullable!TicketId(paint) && reads.prompt_wake == `["start","addressed"]`);
-    assert(lands.prompt.get.canFind("[Harness notices: 1 new]\n1. (sent at once) Signed off too.") && lands.ticket_id.isNull);
-    delivery.pass(resumed + 1.hours);
-    assert(company.sessions.active(eve).isNull && company.db.get("SELECT COUNT(*) n FROM notices WHERE staff_id=? AND delivered_at IS NULL", eve)["n"] == 2);
-    // Nor is anyone once the ticket is closed.
-    company.db.run("UPDATE sessions SET status='done', prompt=NULL");
-    company.db.run("UPDATE tickets SET status='done' WHERE id=?", paint);
-    company.events.emit(step);
-    delivery.pass(resumed + 1.hours);
-    assert(company.sessions.active(dan).isNull);
 }

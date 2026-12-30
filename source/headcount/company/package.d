@@ -20,7 +20,6 @@ import headcount.company.links : Links;
 import headcount.company.memories : Memories;
 import headcount.company.org : Org;
 import headcount.company.peerchats : PeerChats;
-import headcount.pairs : Pairs;
 import headcount.company.presence : Presence;
 import headcount.company.projects : Projects;
 import headcount.company.requests : Requests;
@@ -71,7 +70,6 @@ final class Company
     Memories memories; /// side-context kept for a person, a role or a project
     Conversations conversations;
     PeerChats peerChats; /// private chats with people in other companies on this host
-    Pairs pairs; /// the companies this one has agreed to take commands from, kept by the server; null where it keeps none
     Requests requests; /// decisions and assistance asked of someone
     Kb kb; /// the knowledge base, and search across everything
     Startup startup; /// what a session is told when it starts
@@ -210,29 +208,6 @@ final class Company
     {
         if (kept is null) kept = new Records(context.recordsDir);
         return kept;
-    }
-
-    /**
-     * What this company is known by for good, here and to other servers. Its ID is a name: it can be changed, and
-     * taken by another company afterwards. This is made once and never changes. Null before the company is founded.
-     */
-    string uid()
-    {
-        import std.uuid : randomUUID;
-
-        import vibe.data.json : Json;
-
-        import headcount.db : found;
-
-        string read()
-        {
-            auto row = db.get("SELECT uid FROM company WHERE singleton=1");
-            return row.found && row["uid"].type == Json.Type.string ? row["uid"].get!string : null;
-        }
-
-        if (auto known = read()) return known;
-        db.run("UPDATE company SET uid=? WHERE singleton=1 AND uid IS NULL", randomUUID().toString);
-        return read();
     }
 
     /// Close the company's database and give its slot back.

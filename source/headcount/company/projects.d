@@ -24,7 +24,6 @@ struct DefineProject
     Nullable!string now; /// one line: where the project stands
     Nullable!Health health;
     Nullable!ProjectStatus status;
-    Nullable!string merger; /// who merges its pull requests; empty for nobody in particular
 }
 
 enum MilestoneStatus : string
@@ -108,37 +107,24 @@ final class Projects
 
     /**
      * Create a project or change one. Its creator leads it unless someone else is named. A change to its health or
-     * to the line saying where it stands is told to its lead, urgently when the health turns red. Only a manager says who
-     * merges its pull requests, and only of someone who may; it gives nobody that right.
+     * to the line saying where it stands is told to its lead, urgently when the health turns red.
      */
     Project define(DefineProject p)
     {
         const slug = slugify(p.slug.replaceFirst(ctRegex!(`^(p|project):`, "i"), ""));
         const lead = p.lead.get("").length ? Nullable!StaffId(company.org.staff(p.lead.get).id) : Nullable!StaffId.init;
-        Nullable!StaffId merger;
-        if (!p.merger.isNull)
-        {
-            if (!company.org.canManage(company.org.staff(p.by))) fail("Only a manager can say who merges a project's pull requests.");
-            if (p.merger.get.length)
-            {
-                const who = company.org.staff(p.merger.get);
-                if (!company.org.mayMerge(who)) fail("@" ~ who.handle ~ " may not merge pull requests: that takes an active manager.");
-                merger = who.id;
-            }
-        }
         const line = p.now.isNull ? p.now : p.now.get.length ? Nullable!string(terse(p.now.get, LINE, "now")) : Nullable!string("");
         auto existing = db.one!Project("SELECT * FROM projects WHERE slug=?", slug);
         if (existing.isNull)
         {
             if (!p.name.get("").length) fail("A new project needs a name");
-            db.run("INSERT INTO projects (slug,name,description,lead_id,merger_id,now,health,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                slug, p.name.get, p.description.get(""), lead.get(p.by), merger, line.get(""), p.health.get(Health.green), now(), now());
+            db.run("INSERT INTO projects (slug,name,description,lead_id,now,health,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                slug, p.name.get, p.description.get(""), lead.get(p.by), line.get(""), p.health.get(Health.green), now(), now());
             return get(slug);
         }
         const was = existing.get, health = p.health.get(was.health), stands = line.get(was.now);
-        if (p.merger.isNull) merger = was.merger_id;
-        db.run("UPDATE projects SET name=?, description=?, lead_id=?, merger_id=?, now=?, health=?, status=?, updated_at=? WHERE id=?", p.name.get(was.name),
-            p.description.get(was.description), lead.isNull ? was.lead_id : lead, merger, stands, health, p.status.get(was.status), now(), was.id);
+        db.run("UPDATE projects SET name=?, description=?, lead_id=?, now=?, health=?, status=?, updated_at=? WHERE id=?", p.name.get(was.name),
+            p.description.get(was.description), lead.isNull ? was.lead_id : lead, stands, health, p.status.get(was.status), now(), was.id);
         if (health != was.health || stands != was.now)
             company.events.emit(Emit(type: "project.status", entity: company.refer(was.id), actor: p.by, project_id: Nullable!ProjectId(was.id),
                 notify: [was.lead_id.get(StaffId.init)], urgent: !p.health.isNull && health == Health.red, summary: "P:" ~ slug ~ " is " ~ health ~ ": " ~ stands));
@@ -228,7 +214,6 @@ final class Projects
 
 unittest
 {
-    import std.algorithm : startsWith;
     import std.exception : collectExceptionMsg;
     import std.string : startsWith;
     import std.typecons : Nullable;
@@ -247,14 +232,6 @@ unittest
     auto server = company.projects.define(DefineProject(by: manu, slug: "P:Server", name: S("Server"), now: S(" porting \n to D ")));
     assert(server.slug == "server" && server.lead_id.get == manu && server.now == "porting to D" && server.health == Health.green);
     assert(company.projects.define(DefineProject(by: manu, slug: "web", name: S("Web"), lead: S("@ada"))).lead_id.get == ada);
-
-    // A manager says who merges, of someone who may. It stays through other edits until it is cleared.
-    assert(server.merger_id.isNull && company.projects.define(DefineProject(by: manu, slug: "server", merger: S("@manu"))).merger_id.get == manu);
-    assert(company.projects.define(DefineProject(by: ada, slug: "server", description: S("The server"))).merger_id.get == manu);
-    assert(collectExceptionMsg(company.projects.define(DefineProject(by: ada, slug: "server", merger: S("@ada")))) == "Only a manager can say who merges a project's pull requests.");
-    assert(collectExceptionMsg(company.projects.define(DefineProject(by: manu, slug: "server", merger: S("@ada")))) == "@ada may not merge pull requests: that takes an active manager.");
-    assert(company.tickets.renderProject("P:server").startsWith("P:server Server — green · lead @manu · merges @manu"));
-    assert(company.projects.define(DefineProject(by: manu, slug: "server", merger: S(""))).merger_id.isNull);
 
     // A change of health or status line tells the lead; other edits do not. Red is urgent.
     company.projects.define(DefineProject(by: manu, slug: "web", description: S("The web client")));

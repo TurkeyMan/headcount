@@ -23,6 +23,7 @@ enum SESSION_COOKIE = "headcount_session";
 enum SESSION_LIFETIME = 12.hours;
 private enum CLIENT_SESSION_LIFETIME = 1.hours; // a remembered client renews its session this often
 private enum SIGN_IN_WINDOW = 1.minutes;
+private enum ENDED_KEPT = 90.days;
 private enum STORE_ID = 0x48434155;
 
 /// A refusal with the HTTP status it should be answered with.
@@ -30,6 +31,7 @@ class SignInError : Exception
 {
     int status;
     long retryAfter; /// seconds, when the caller should wait
+    bool toldBefore; /// the caller knows that it should wait, and asks all the same
 
     this(string msg, int status = 400, long retryAfter = 0, string file = __FILE__, size_t line = __LINE__)
     {
@@ -119,14 +121,6 @@ struct Device
     bool remembered;
 }
 
-/// The ID a server is known by, and whether those signed in to its store were signed out to give it one.
-struct Installation
-{
-    string id;
-    bool renewed; /// the store was made for another place: the ID is new, and nobody is signed in any more
-    bool late; /// the store was in use before it had an ID: nobody is signed in any more
-}
-
 /// Who a request comes from, and by which credential: a session, or an access token.
 struct Principal
 {
@@ -198,6 +192,30 @@ private bool isSecret(string token, string prefix)
         && !token[prefix.length .. $].matchFirst(ctRegex!`^[A-Za-z0-9_-]{43}$`).empty;
 }
 
+/// The token an Authorization header shows; null when it shows none.
+string bearer(string authorization)
+{
+    import std.uni : icmp;
+
+    return authorization.length > 7 && !icmp(authorization[0 .. 7], "Bearer ") ? authorization[7 .. $] : null;
+}
+
+// Where a caller is, for counting its attempts. Whoever has one IPv6 address has a whole network of them.
+private string neighbourhood(string address)
+{
+    import std.algorithm : canFind;
+    import std.digest : toHexString;
+    import std.socket : Internet6Address;
+
+    if (!address.canFind(':') || address.canFind('.')) return address;
+    try
+    {
+        const network = new Internet6Address(address, 0).addr;
+        return network[0 .. 8].toHexString.idup;
+    }
+    catch (Exception) return address;
+}
+
 /// How long "remember me" keeps a device signed in, from a whole number of days. Zero turns it off.
 Duration rememberLifetime(string value = "30")
 {
@@ -211,10 +229,18 @@ Duration rememberLifetime(string value = "30")
 final class SignIn
 {
     private Database db;
-    private string file;
     private int checking;
     private SysTime[] attempts;
     private SysTime[][string] failures;
+    private Wait[string] waiting; // the addresses that guessed
+
+    // How an address that guessed is held off.
+    private static struct Wait
+    {
+        SysTime until, since;
+        int rounds; // how often it has guessed too often; each time it waits for longer
+        bool told;
+    }
 
     /// How a password is hashed. A server replaces this to do the slow work off its event loop.
     ubyte[] delegate(string password, const ubyte[] salt) hasher;
@@ -225,7 +251,6 @@ final class SignIn
 
         hasher = toDelegate(&passwordHash);
         makePrivate(path);
-        file = path;
         db = Database(path);
         scope (failure) db.close();
         db.run("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
@@ -237,8 +262,10 @@ final class SignIn
             db.run(import("signin-upgrade.sql"));
             if (db.execute("SELECT 1 FROM pragma_table_info('browser_sessions') WHERE name='remembered_until'").empty)
                 db.run("ALTER TABLE browser_sessions ADD COLUMN remembered_until TEXT");
+            if (db.execute("SELECT 1 FROM pragma_table_info('browser_sessions') WHERE name='replaced_hash'").empty)
+                db.run("ALTER TABLE browser_sessions ADD COLUMN replaced_hash TEXT");
+            db.run("CREATE INDEX IF NOT EXISTS browser_sessions_replaced ON browser_sessions(replaced_hash) WHERE replaced_hash IS NOT NULL");
             db.run(import("signin-refresh.sql"));
-            db.run(import("signin-installation.sql"));
         });
     }
 
@@ -247,8 +274,8 @@ final class SignIn
         db.close();
     }
 
-    /// Make a file that holds secrets, where there is none, and refuse one that is not a plain file only its owner can read.
-    static void makePrivate(string path, string what = "Serve auth database")
+    // The file holds password hashes: it must be a plain file only its owner can read.
+    private static void makePrivate(string path)
     {
         import std.file : exists, getLinkAttributes, attrIsFile;
 
@@ -276,81 +303,7 @@ final class SignIn
 
             open_ = (attributes & octal!77) != 0;
         }
-        if (!attrIsFile(attributes) || open_) throw new SignInError(what ~ " must be a regular private file (0600 on POSIX).");
-    }
-
-    /**
-     * The ID this server is known by, to those who sign in to it and to other servers.
-     *
-     * It is made once, and kept with the place it was made for: the machine, where that can be told, and the file.
-     * A store put back where it was is the same server. One found on another machine or in another file is a copy,
-     * and a copy is a server of its own: it gets a new ID, and every session, renewal and access token of the
-     * original ends in it. Its users and their passwords stay.
-     *
-     * A store that was in use before it had an ID may have been copied in that time, and nothing in it tells the
-     * copy from the original. So neither keeps what it had issued: sessions, renewals and access tokens end in a
-     * store the first time it is given an ID, once.
-     *
-     * A copy that keeps both the machine's ID and the path, as a cloned machine does, cannot be told from its
-     * original. Its operator says so: with `anew` the store is made a server of its own whatever its place.
-     */
-    Installation installation(string machine, bool anew = false)
-    {
-        import std.uuid : randomUUID;
-
-        auto mark = machine.length ? Nullable!string(digest("headcount on " ~ machine)) : Nullable!string.init;
-        const place = placeOf(file);
-        return transaction({
-            auto kept = db.execute("SELECT server_id,machine,place FROM installation WHERE singleton=1");
-            if (kept.empty)
-            {
-                const id = randomUUID().toString, at = clock.timestamp;
-                db.execute("INSERT INTO installation (singleton,server_id,machine,place,made_at) VALUES (1,?,?,?,?)", id, mark, place, at);
-                return Installation(id, false, signOut(at, "issued before the server had an ID, when a copy of it could not be told from it"));
-            }
-            const id = kept.front.peek!string(0), where = kept.front.peek!string(2);
-            const on = kept.front.peek!(Nullable!string)(1);
-            kept = ResultRange.init;
-            // A machine that cannot be told, now or when the ID was made, is not taken for another one.
-            if (!anew && where == place && (on.isNull || mark.isNull || on.get == mark.get))
-            {
-                if (on.isNull && !mark.isNull) db.execute("UPDATE installation SET machine=? WHERE singleton=1", mark);
-                return Installation(id);
-            }
-            const fresh = randomUUID().toString, at = clock.timestamp;
-            db.execute("UPDATE installation SET server_id=?, machine=?, place=?, made_at=? WHERE singleton=1", fresh, mark, place, at);
-            signOut(at, anew ? "issued before the server was made a new one by its operator" : "issued by the server this one is a copy of");
-            return Installation(fresh, true);
-        });
-    }
-
-    // End every session, with its renewal, and every access token. Says whether there was any.
-    private bool signOut(string at, string why)
-    {
-        db.execute("UPDATE browser_sessions SET revoked_at=? WHERE revoked_at IS NULL", at);
-        const sessions = db.changes;
-        long[2][] live;
-        foreach (row; db.execute("SELECT id,user_id FROM personal_access_tokens WHERE revoked_at IS NULL")) live ~= [row.peek!long(0), row.peek!long(1)];
-        foreach (token; live)
-        {
-            db.execute("UPDATE personal_access_tokens SET revoked_at=? WHERE id=?", at, token[0]);
-            audit(token[0], token[1], "revoked", Json(["reason": Json(why)]));
-        }
-        return sessions > 0 || live.length > 0;
-    }
-
-    // Where a store's file is, written one way however it was reached.
-    private static string placeOf(string path)
-    {
-        import std.path : absolutePath, buildNormalizedPath;
-
-        import headcount.company.context : realPath;
-
-        string full;
-        try full = realPath(path);
-        catch (Exception) full = buildNormalizedPath(absolutePath(path));
-        version (Windows) return full.toLower;
-        else return full;
+        if (!attrIsFile(attributes) || open_) throw new SignInError("Serve auth database must be a regular private file (0600 on POSIX).");
     }
 
     private T transaction(T)(scope T delegate() work)
@@ -468,11 +421,14 @@ final class SignIn
 
     /**
      * Check a login and password and issue a session; null when they do not match. Attempts are limited
-     * overall, per login and per address, and a wrong login costs as long as a wrong password.
+     * overall, per login and per address, and a wrong login costs as long as a wrong password. A few wrong
+     * passwords stop only the address they came from: strangers must not be able to keep somebody out by guessing.
+     * It is held off for a minute, and each time again for twice as long, up to an hour.
+     * Who asks to be remembered where nobody is gets a session like any other.
      */
     Nullable!Issued signIn(Credentials input, string device, string address, Duration remember)
     {
-        if (input.remember && remember == Duration.zero) throw new SignInError("Remember me is disabled", 403);
+        if (remember == Duration.zero) input.remember = false;
         const at = clock;
         bool recent(SysTime t) => at - t < SIGN_IN_WINDOW;
         attempts = attempts.filter!recent.array;
@@ -482,12 +438,21 @@ final class SignIn
             if (!failures[key].length) failures.remove(key);
         }
         const login = input.login.strip.toLower;
-        const loginKey = "login:" ~ login, addressKey = "address:" ~ address;
+        const loginKey = "login:" ~ login, whence = neighbourhood(address), addressKey = "address:" ~ whence;
+        foreach (key; waiting.keys)
+            if (at - waiting[key].since >= 1.days) waiting.remove(key);
+        if (auto wait = whence in waiting)
+            if (wait.until > at)
+            {
+                auto error = new SignInError("Too many sign-in attempts. Try again later.", 429, ((wait.until - at).total!"msecs" + 999) / 1000);
+                error.toldBefore = wait.told;
+                wait.told = true;
+                throw error;
+            }
         auto blockedUntil = SysTime.min;
         if (checking >= 2) blockedUntil = at + 1.seconds;
-        if (attempts.length >= 12) blockedUntil = max(blockedUntil, attempts[0] + SIGN_IN_WINDOW);
-        if (failures.get(loginKey, null).length >= 5) blockedUntil = max(blockedUntil, failures[loginKey][0] + SIGN_IN_WINDOW);
-        if (failures.get(addressKey, null).length >= 10) blockedUntil = max(blockedUntil, failures[addressKey][0] + SIGN_IN_WINDOW);
+        if (attempts.length >= 120) blockedUntil = max(blockedUntil, attempts[0] + SIGN_IN_WINDOW);
+        if (failures.get(loginKey, null).length >= 30) blockedUntil = max(blockedUntil, failures[loginKey][0] + SIGN_IN_WINDOW);
         if (blockedUntil > at)
             throw new SignInError("Too many sign-in attempts. Try again shortly.", 429, ((blockedUntil - at).total!"msecs" + 999) / 1000);
         attempts ~= at;
@@ -508,9 +473,18 @@ final class SignIn
         {
             failures[loginKey] ~= clock;
             failures[addressKey] ~= clock;
+            if (failures[addressKey].length >= 5)
+            {
+                failures.remove(addressKey);
+                auto wait = waiting.get(whence, Wait.init);
+                const now = clock;
+                waiting[whence] = Wait(now + min(1.minutes * (1 << min(wait.rounds, 6)), 1.hours), now, wait.rounds + 1);
+            }
             return Nullable!Issued.init;
         }
 
+        failures.remove(addressKey);
+        waiting.remove(whence);
         const client = input.mode == SignInMode.token;
         const token = secret(client ? "hc_sess_" : "");
         const signedIn = clock, created = signedIn.timestamp;
@@ -520,7 +494,8 @@ final class SignIn
         return transaction({
             // The password may have changed, or the user been stopped, while it was being checked.
             if (!exists("SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL AND password_hash=?", user, stored)) return Nullable!Issued.init;
-            db.execute("DELETE FROM browser_sessions WHERE COALESCE(remembered_until, expires_at)<=?", created);
+            // An ended session is kept for a while: a client that comes back with it is told so, and a stranger is not.
+            db.execute("DELETE FROM browser_sessions WHERE COALESCE(remembered_until, expires_at)<=?", (signedIn - ENDED_KEPT).timestamp);
             db.execute("INSERT INTO browser_sessions (token_hash,user_id,created_at,last_seen_at,expires_at,device,remembered_until) VALUES (?,?,?,?,?,?,?)",
                 digest(token), user, created, created, expires.timestamp, device.length > 200 ? device[0 .. 200] : device.length ? device : "", remembered);
             auto issued = Issued(token, expires.timestamp);
@@ -560,6 +535,14 @@ final class SignIn
         return Nullable!Principal(principal);
     }
 
+    /// Whether a token or a refresh credential is one this server once gave out, good or not.
+    bool everIssued(string token)
+    {
+        if (isSecret(token, "hc_sess_")) return exists("SELECT 1 FROM browser_sessions WHERE token_hash=?1 OR replaced_hash=?1", digest(token));
+        if (isSecret(token, "hc_pat_")) return exists("SELECT 1 FROM personal_access_tokens WHERE token_hash=?", digest(token));
+        return isSecret(token, "hc_ref_") && exists("SELECT 1 FROM session_refresh_credentials WHERE token_hash=?", digest(token));
+    }
+
     private string issueRefresh(long sessionId)
     {
         const token = secret("hc_ref_");
@@ -592,7 +575,7 @@ final class SignIn
             const replacement = secret("hc_sess_");
             const expires = min(parseTime(until).get, at + CLIENT_SESSION_LIFETIME).timestamp;
             db.execute("UPDATE session_refresh_credentials SET used_at=? WHERE token_hash=?", at.timestamp, hash);
-            db.execute("UPDATE browser_sessions SET token_hash=?,last_seen_at=?,expires_at=? WHERE id=?", digest(replacement), at.timestamp, expires, id);
+            db.execute("UPDATE browser_sessions SET replaced_hash=token_hash,token_hash=?,last_seen_at=?,expires_at=? WHERE id=?", digest(replacement), at.timestamp, expires, id);
             return Nullable!Issued(Issued(replacement, expires, Nullable!string(issueRefresh(id)), Nullable!string(until)));
         });
     }
@@ -789,7 +772,6 @@ unittest
     auto who = store.browser(cookie.token, true).get;
     assert(who.id == manu && who.is_server_admin && who.interactive && who.credential == "session:1" && who.reaches("anything"));
     assert(store.client(cookie.token).isNull && store.browser("x").isNull && store.accessToken(cookie.token).isNull);
-    assert(collectException!SignInError(store.signIn(Credentials("manu", "correct horse battery", SignInMode.cookie, true), "", "", Duration.zero)).status == 403);
 
     // A remembered client renews its session with a credential that works once; reuse signs the device out.
     const client = store.signIn(Credentials("bob", "correct horse battery", SignInMode.token, true), "cli", "2.2.2.2", 30.days).get;
@@ -813,15 +795,47 @@ unittest
     assert(store.revokeTokens(manu, manu) == 1 && store.accessToken(secret).isNull && store.revokeTokens(manu, manu) == 0);
     assert(store.db.execute("SELECT group_concat(action) FROM pat_audit").oneValue!string == "created,revoked");
 
-    // Stopping a user ends their sessions; five wrong passwords lock the login for a minute.
+    // Stopping a user ends their sessions; five wrong passwords stop their address, and nobody else.
     store.createUser(Registration("ann", Nullable!string.init, "Ann", "correct horse battery"), Nullable!(Grant[]).init);
     const ann = store.signIn(Credentials("ann", "correct horse battery"), "", "3.3.3.3", 30.days).get;
     store.setDisabled(store.users[0].id, true, manu);
     assert(store.browser(ann.token).isNull && store.signIn(Credentials("ann", "correct horse battery"), "", "3.3.3.3", 30.days).isNull);
     store.attempts = null;
     foreach (i; 0 .. 5) assert(store.signIn(Credentials("bob", "wrong password!"), "", "4.4.4.4", 30.days).isNull);
-    const blocked = collectException!SignInError(store.signIn(Credentials("bob", "correct horse battery"), "", "5.5.5.5", 30.days));
-    assert(blocked.status == 429 && blocked.retryAfter > 0 && blocked.retryAfter <= 60);
+    const blocked = collectException!SignInError(store.signIn(Credentials("bob", "correct horse battery"), "", "4.4.4.4", 30.days));
+    assert(blocked.status == 429 && blocked.retryAfter > 0 && blocked.retryAfter <= 60 && !blocked.toldBefore);
+    assert(collectException!SignInError(store.signIn(Credentials("ann", "correct horse battery"), "", "4.4.4.4", 30.days)).toldBefore);
+    // Each time it guesses again it waits for longer, up to an hour. A right password makes good.
+    foreach (minutes; [2, 4, 8, 16, 32, 60, 60])
+    {
+        store.waiting["4.4.4.4"].until = clock;
+        foreach (i; 0 .. 5) assert(store.signIn(Credentials("someone", "wrong password!"), "", "4.4.4.4", 30.days).isNull);
+        const wait = store.waiting["4.4.4.4"];
+        assert(!wait.told && wait.until - wait.since == minutes.minutes, minutes.to!string);
+        store.failures = null;
+    }
+    store.waiting["4.4.4.4"].until = clock;
+    assert(!store.signIn(Credentials("bob", "correct horse battery"), "", "4.4.4.4", 30.days).isNull && "4.4.4.4" !in store.waiting);
+    assert(!store.signIn(Credentials("bob", "correct horse battery"), "", "5.5.5.5", 30.days).isNull);
+    // One that has a whole IPv6 network is one address.
+    foreach (i; 0 .. 5) assert(store.signIn(Credentials("nobody-" ~ i.to!string, "wrong password!"), "", "2001:db8:1:2::" ~ i.to!string, 30.days).isNull);
+    assert(collectException!SignInError(store.signIn(Credentials("bob", "correct horse battery"), "", "2001:db8:1:2:ffff::1", 30.days)).status == 429);
+    assert(!store.signIn(Credentials("bob", "correct horse battery"), "", "2001:db8:1:3::1", 30.days).isNull);
+    // Many addresses guessing at one login together stop it for all.
+    store.attempts = null;
+    foreach (i; 0 .. 30) assert(store.signIn(Credentials("bob", "wrong password!"), "", "6.6.6." ~ i.to!string, 30.days).isNull);
+    assert(collectException!SignInError(store.signIn(Credentials("bob", "correct horse battery"), "", "7.7.7.7", 30.days)).status == 429);
+    // Where nobody is remembered, asking for it does no harm.
+    store.failures = null;
+    store.attempts = null;
+    const forNow = store.signIn(Credentials("bob", "correct horse battery", SignInMode.token, true), "", "5.5.5.5", Duration.zero).get;
+    assert(forNow.refresh_token.isNull && !store.client(forNow.token).isNull);
+
+    assert(bearer("bearer x") == "x" && bearer("Bearer ") is null && bearer("Basic x") is null && bearer(null) is null);
+
+    // What was given out here is known after it has ended, and nothing else is.
+    foreach (known; [forNow.token, client.token, renewed.token, client.refresh_token.get, renewed.refresh_token.get, secret]) assert(store.everIssued(known), known);
+    foreach (no; ["", "x", secret ~ "x", ann.token, "hc_sess_" ~ secret[7 .. $], "hc_pat_" ~ forNow.token[8 .. $]]) assert(!store.everIssued(no), no);
 
     // Cookies.
     assert(browserToken("a=1; headcount_session=abc; b=2") == "abc" && browserToken("headcount_session=a; headcount_session=b") is null && browserToken("") is null);
@@ -830,90 +844,7 @@ unittest
     assert(rememberLifetime("0") == Duration.zero && rememberLifetime() == 30.days && collectException(rememberLifetime("-1")) !is null);
 
     // Reopening keeps everything; a different SQLite application's file is refused.
-    auto cheap = store.hasher;
     store.close();
     store = new SignIn(path);
-    store.hasher = cheap;
     assert(store.users.length == 3);
-
-    // A store that was in use before servers had IDs, and a copy made of it in that time: nothing tells one from
-    // the other, so what was issued until then ends in both when each is given its ID. Passwords stay.
-    import std.file : copy;
-
-    void private_(string file)
-    {
-        version (Posix)
-        {
-            import std.conv : octal;
-            import std.file : setAttributes;
-
-            setAttributes(file, octal!600);
-        }
-    }
-
-    const before = store.signIn(Credentials("bob", "correct horse battery", SignInMode.token, true), "", "5.5.5.5", 30.days).get;
-    const browsing = store.signIn(Credentials("bob", "correct horse battery"), "", "5.5.5.5", 30.days).get;
-    long old;
-    const script = store.createToken(bob, NewAccessToken("old", TokenScope.read), old);
-    assert(!store.client(before.token).isNull && !store.browser(browsing.token).isNull && !store.accessToken(script).isNull);
-    const earlier = path ~ ".earlier";
-    store.close();
-    copy(path, earlier);
-    scope (exit) remove(earlier);
-    private_(earlier);
-    store = new SignIn(path);
-    store.hasher = cheap;
-    const first = store.installation("m1");
-    assert(first.id.length == 36 && !first.renewed && first.late);
-    auto legacy = new SignIn(earlier);
-    legacy.hasher = cheap;
-    const other = legacy.installation("m1");
-    assert(other.late && !other.renewed && other.id != first.id);
-    foreach (one; [store, legacy])
-    {
-        assert(one.client(before.token).isNull && one.refresh(before.refresh_token.get).isNull && one.browser(browsing.token).isNull && one.accessToken(script).isNull);
-        assert(one.db.execute("SELECT detail FROM pat_audit ORDER BY id DESC LIMIT 1").oneValue!string
-            == `{"reason":"issued before the server had an ID, when a copy of it could not be told from it"}`);
-        assert(!one.signIn(Credentials("bob", "correct horse battery"), "", "5.5.5.5", 30.days).isNull);
-    }
-    legacy.close();
-    // That happens once: what is issued from then on is kept. A store nobody had signed in to loses nothing.
-    const untouched = path ~ ".new";
-    auto blank = new SignIn(untouched);
-    scope (exit) remove(untouched);
-    assert(blank.installation("m1") == Installation(blank.installation("m1").id));
-    blank.close();
-
-    // The server's ID is made once and stays: over a restart, and on a machine that cannot be told from another.
-    assert(store.installation("m1") == Installation(first.id) && store.installation("") == Installation(first.id));
-    const signedIn = store.signIn(Credentials("bob", "correct horse battery", SignInMode.token, true), "", "5.5.5.5", 30.days).get;
-    long kept;
-    const access = store.createToken(bob, NewAccessToken("ci", TokenScope.read), kept);
-    store.close();
-    store = new SignIn(path);
-    assert(store.installation("m1") == Installation(first.id) && !store.client(signedIn.token).isNull && !store.accessToken(access).isNull);
-    // A copy of the store is another server: a new ID, and nothing the original issued works in it. Passwords stay.
-    const elsewhere = path ~ ".copy";
-    store.close();
-    copy(path, elsewhere);
-    scope (exit) remove(elsewhere);
-    private_(elsewhere);
-    auto copied = new SignIn(elsewhere);
-    copied.hasher = cheap;
-    const second = copied.installation("m1");
-    assert(second.renewed && second.id != first.id && copied.installation("m1") == Installation(second.id));
-    assert(copied.client(signedIn.token).isNull && copied.refresh(signedIn.refresh_token.get).isNull && copied.accessToken(access).isNull);
-    assert(copied.db.execute("SELECT detail FROM pat_audit ORDER BY id DESC LIMIT 1").oneValue!string == `{"reason":"issued by the server this one is a copy of"}`);
-    assert(!copied.signIn(Credentials("bob", "correct horse battery"), "", "5.5.5.5", 30.days).isNull);
-    copied.close();
-    // The original is untouched by it, and is a copy itself once it is found on another machine.
-    store = new SignIn(path);
-    assert(store.installation("m1") == Installation(first.id) && !store.client(signedIn.token).isNull);
-    const third = store.installation("m2");
-    assert(third.renewed && third.id != first.id && third.id != second.id && store.client(signedIn.token).isNull && store.installation("m2").id == third.id);
-    // Told by its operator that it is a copy all the same, it is a new server once more, and nobody stays signed in.
-    store.hasher = cheap;
-    const later = store.signIn(Credentials("bob", "correct horse battery", SignInMode.token, true), "", "5.5.5.5", 30.days).get;
-    const fourth = store.installation("m2", true);
-    assert(fourth.renewed && fourth.id != third.id && store.client(later.token).isNull && store.installation("m2") == Installation(fourth.id));
 }
