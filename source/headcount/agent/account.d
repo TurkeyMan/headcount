@@ -107,6 +107,7 @@ struct UsageWindow
     @optional string label;
     @optional Nullable!double used_pct;
     @optional Nullable!string resets_at;
+    @optional @embedNullable Nullable!double utilization; /// Claude's enforcement value, absent in older readings
 
     /// Whether this is a limit over seven days.
     bool weekly() const
@@ -213,6 +214,8 @@ struct UsageReading
     @optional QuotaGroup[] quota_groups;
     @optional @embedNullable Nullable!string paused_until, paused_reason; /// the longest hold, for readers that know only one
     @optional QuotaHold[] quota_holds;
+    // This additional limit constrains the retry, without changing ordinary model selection or plan estimates.
+    @optional @embedNullable Nullable!UsageWindow seven_day_oauth_apps;
     @optional bool retry_capacity; /// Claude supplied intact plan limits with paid extra usage explicitly off
     @optional @embedNullable Nullable!FailedProbe failed_probe;
 

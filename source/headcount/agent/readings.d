@@ -57,10 +57,14 @@ UsageReading claudeReading(const Json opened, const Json usage)
     const limits = at(usage, "rate_limits");
     void add(string label, const Json w, string key, long duration = 0)
     {
-        if (number(at(w, "utilization")).isNull) return;
+        const base = number(at(w, "utilization"));
+        if (base.isNull) return;
         const precise = number(at(w, "utilization_precise"));
-        r.windows ~= UsageWindow(Nullable!string("claude:" ~ key), duration ? Nullable!long(duration) : Nullable!long.init, label,
-            precise.isNull ? number(at(w, "utilization")) : precise, known(text(at(w, "resets_at"))));
+        // The display percentage can still be below 100 when Claude has blocked the account.
+        auto window = UsageWindow(Nullable!string("claude:" ~ key), duration ? Nullable!long(duration) : Nullable!long.init, label,
+            precise.isNull ? base : precise, known(text(at(w, "resets_at"))), base);
+        if (key == "seven_day_oauth_apps") r.seven_day_oauth_apps = window;
+        else r.windows ~= window;
     }
 
     if (limits.type == Json.Type.object)
@@ -69,6 +73,7 @@ UsageReading claudeReading(const Json opened, const Json usage)
         add("Weekly", at(limits, "seven_day"), "seven_day", WEEK_MS);
         add("Weekly, Opus", at(limits, "seven_day_opus"), "seven_day_opus", WEEK_MS);
         add("Weekly, Sonnet", at(limits, "seven_day_sonnet"), "seven_day_sonnet", WEEK_MS);
+        add("Weekly, OAuth apps", at(limits, "seven_day_oauth_apps"), "seven_day_oauth_apps", WEEK_MS);
         auto scoped = at(limits, "model_scoped");
         if (scoped.type == Json.Type.array)
             foreach (m; scoped) add(text(at(m, "display_name")), m, "model:" ~ (text(at(m, "model")).length ? text(at(m, "model")) : text(at(m, "display_name"))));
@@ -84,7 +89,7 @@ UsageReading claudeReading(const Json opened, const Json usage)
     {
         foreach (m; scopedRows)
             if (number(at(m, "utilization")).isNull) r.retry_capacity = false;
-        foreach (key; ["seven_day_opus", "seven_day_sonnet"])
+        foreach (key; ["seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps"])
         {
             const w = at(limits, key);
             if (w.type != Json.Type.undefined && w.type != Json.Type.null_ && number(at(w, "utilization")).isNull) r.retry_capacity = false;
