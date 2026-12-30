@@ -2450,6 +2450,78 @@ unittest
         assert(statusOf(bystander)["status"] == "ready" && asked[from .. $].count(primary) == 1 && asked[from .. $].count(ONE) == 1, asked[from .. $].to!string);
     }
 
+    // An old build accepted a review packet before checking every recorded pull request.
+    // Retain that packet and its actual pending event through later edits and a stale CI response.
+    testPosition(company, "reviewer", "Reviewer", PositionId.init, "worker");
+    const judge = company.org.hire(Hire(handle: "judge", kind: StaffKind.agent, position: "reviewer", manager: "manu")).id;
+    foreach (supersede; [true, false])
+    {
+        import headcount.company.coderefs : CodeTarget, CodeTargetPatch;
+        import headcount.company.reviews : Verdict, VerdictKind;
+        import headcount.company.tickets : TicketPatch;
+
+        const id = company.tickets.create(CreateTicket(by: manu, title: "Repair", assignee: "ada", project: "store"));
+        company.db.run("UPDATE tickets SET status='review' WHERE id=?", id);
+        CodeTarget code = {repo_url: Nullable!string("https://github.com/acme/app"), pr_url: Nullable!string(PR)};
+        const covered = company.codeRefs.add(id, ada, code);
+        code.pr_url = SECOND;
+        const measurement = company.codeRefs.add(id, ada, code);
+        const request = company.events.emit(Emit(type: "review.requested", entity: company.refer(id), actor: ada, summary: "Review"));
+        const checkId = company.db.insert("INSERT INTO items (owner_type,owner_id,kind,text,state,reviewer_id,created_by,created_at,updated_at) VALUES ('ticket',?,'check','Review','open',?,?,?,?)",
+            id, judge, ada, now(), now());
+        company.db.run("INSERT INTO review_rounds (request_event_id,ticket_id,round,requester_id,reviewer_id,item_id,source_id,packet_json,created_at) VALUES (?,?,3,?,?,?,'old',?,?)",
+            request, id, ada, judge, checkId, `{"heads":[{"pr":"` ~ PR ~ `","head":"` ~ HEAD ~ `"}]}`, now());
+        Verdict ok = {verdict: VerdictKind.pass, summary: "Good", report: "Checked the patch."};
+        const report = company.reviews.submit(judge, id, 3, "old", ok);
+        string statusOfPass() => company.reviews.get(id).signoff_status.get;
+        assert(statusOfPass().canFind("Unreviewed") && company.forgeWatch.waitingOn(id).isNull);
+        company.codeRefs.remove(id, ada, measurement.id, 1);
+        CodeTargetPatch correction;
+        correction.title = Change!string.set("Private description");
+        company.codeRefs.update(id, ada, covered.id, covered.version_, correction);
+        const revised = "ref " ~ covered.id.to!string ~ " revised";
+        const removed = "ref " ~ measurement.id.to!string ~ " removed";
+        void revise(string body) { company.tickets.update(id, ada, TicketPatch(result: Nullable!string(body))); }
+        revise("Private measurement");
+        const pending = company.forgeWatch.waitingOn(id).get;
+        assert(statusOfPass().canFind("result added") && statusOfPass().canFind(revised) && statusOfPass().canFind(removed));
+        assert(!statusOfPass().canFind("Private") && statusOfPass().canFind("Checklist comparison unavailable"));
+        assert(company.reviews.submit(judge, id, 3, "old", ok) == report);
+        bool acceptCI() => company.forgeWatch.checked(pending, true, Json.emptyArray);
+        if (supersede)
+        {
+            company.tickets.update(id, ada, TicketPatch(status: Nullable!TicketStatus(TicketStatus.inProgress)));
+            const previous = company.reviews.get(id, Nullable!long(3));
+            assert(previous.superseded && previous.outcome == report);
+            assert(previous.signoff_status.get.canFind("superseded") && previous.signoff_status.get.canFind("no longer waits"));
+            assert(!acceptCI() && company.reviews.signOff(id).isNull);
+            continue;
+        }
+        revise("Private result " ~ SECOND);
+        assert(!acceptCI());
+        revise("Private result " ~ PR);
+        const extra = company.codeRefs.add(id, ada, code);
+        assert(!acceptCI());
+        company.codeRefs.remove(id, ada, extra.id, 1);
+        company.db.run("UPDATE items SET state='open' WHERE id=?", checkId);
+        assert(!acceptCI() && statusOfPass().canFind("open items"));
+        company.db.run("UPDATE items SET state='done' WHERE id=?", checkId);
+        company.db.run("UPDATE tickets SET owner_id=? WHERE id=?", judge, id);
+        assert(!acceptCI() && statusOfPass().canFind("independent"));
+        company.db.run("UPDATE tickets SET owner_id=? WHERE id=?", manu, id);
+        company.db.run("INSERT INTO forge_account_ci_requirements VALUES (1,'501','other','github-actions')");
+        assert(!acceptCI());
+        company.db.run("DELETE FROM forge_account_ci_requirements WHERE repo_id='501' AND name='other'");
+        assert(acceptCI() && !acceptCI());
+        assert(statusOfPass().canFind("completed sign-off") && statusOfPass().canFind("result added") && !statusOfPass().canFind("Private"));
+        const audit = company.db.get(`SELECT json_extract(payload,'$.ci.reviewAudit') audit FROM events
+            WHERE entity_type='ticket' AND entity_id=? AND type='ticket.signed_off'`, id)["audit"].get!string;
+        assert(audit.canFind(revised) && audit.canFind(removed) && !audit.canFind("Private"));
+        assert(company.reviews.get(id).outcome == report);
+        foreach (kind; ["review.requested", "review.completed", "ticket.ci_pending", "ticket.signed_off"])
+            assert(company.db.get("SELECT COUNT(*) n FROM events WHERE entity_type='ticket' AND entity_id=? AND type=?", id, kind)["n"] == 1);
+    }
+
     // Once stopped it starts nothing.
     writes.comment(ada, session, PullComment(SECOND, "Never"));
     work.stop();
