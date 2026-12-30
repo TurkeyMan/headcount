@@ -329,6 +329,10 @@ final class DB
         ensureColumn("positions", "project_id", "INTEGER REFERENCES projects(id)"); // the role's project; NULL = company-wide
         ensureColumn("positions", "codex_sandbox", "TEXT"); // NULL inherits the host default
         ensureColumn("positions", "cross_company_send", "INTEGER NOT NULL DEFAULT 0 CHECK (cross_company_send IN (0,1))");
+        ensureColumn("peer_chats", "peer_server", "TEXT");
+        ensureColumn("peer_chats", "peer_uid", "TEXT");
+        ensureColumn("peer_chats", "legacy_closed", "INTEGER NOT NULL DEFAULT 0 CHECK (legacy_closed IN (0,1))");
+        ensureColumn("peer_chat_outbox", "refused", "TEXT");
         ensureColumn("positions", "exhaustion_migration", "TEXT"); // NULL/off: wait on an exhausted account; 'swap' or 'handover' moves queued work
         ensureColumn("staff", "model", "TEXT");
         ensureColumn("staff", "effort", "TEXT");
