@@ -247,8 +247,8 @@ final class SignIn
         db.close();
     }
 
-    // The file holds password hashes: it must be a plain file only its owner can read.
-    private static void makePrivate(string path)
+    /// Make a file that holds secrets, where there is none, and refuse one that is not a plain file only its owner can read.
+    static void makePrivate(string path, string what = "Serve auth database")
     {
         import std.file : exists, getLinkAttributes, attrIsFile;
 
@@ -276,7 +276,7 @@ final class SignIn
 
             open_ = (attributes & octal!77) != 0;
         }
-        if (!attrIsFile(attributes) || open_) throw new SignInError("Serve auth database must be a regular private file (0600 on POSIX).");
+        if (!attrIsFile(attributes) || open_) throw new SignInError(what ~ " must be a regular private file (0600 on POSIX).");
     }
 
     /**
@@ -290,8 +290,11 @@ final class SignIn
      * A store that was in use before it had an ID may have been copied in that time, and nothing in it tells the
      * copy from the original. So neither keeps what it had issued: sessions, renewals and access tokens end in a
      * store the first time it is given an ID, once.
+     *
+     * A copy that keeps both the machine's ID and the path, as a cloned machine does, cannot be told from its
+     * original. Its operator says so: with `anew` the store is made a server of its own whatever its place.
      */
-    Installation installation(string machine)
+    Installation installation(string machine, bool anew = false)
     {
         import std.uuid : randomUUID;
 
@@ -309,14 +312,14 @@ final class SignIn
             const on = kept.front.peek!(Nullable!string)(1);
             kept = ResultRange.init;
             // A machine that cannot be told, now or when the ID was made, is not taken for another one.
-            if (where == place && (on.isNull || mark.isNull || on.get == mark.get))
+            if (!anew && where == place && (on.isNull || mark.isNull || on.get == mark.get))
             {
                 if (on.isNull && !mark.isNull) db.execute("UPDATE installation SET machine=? WHERE singleton=1", mark);
                 return Installation(id);
             }
             const fresh = randomUUID().toString, at = clock.timestamp;
             db.execute("UPDATE installation SET server_id=?, machine=?, place=?, made_at=? WHERE singleton=1", fresh, mark, place, at);
-            signOut(at, "issued by the server this one is a copy of");
+            signOut(at, anew ? "issued before the server was made a new one by its operator" : "issued by the server this one is a copy of");
             return Installation(fresh, true);
         });
     }
@@ -908,4 +911,9 @@ unittest
     assert(store.installation("m1") == Installation(first.id) && !store.client(signedIn.token).isNull);
     const third = store.installation("m2");
     assert(third.renewed && third.id != first.id && third.id != second.id && store.client(signedIn.token).isNull && store.installation("m2").id == third.id);
+    // Told by its operator that it is a copy all the same, it is a new server once more, and nobody stays signed in.
+    store.hasher = cheap;
+    const later = store.signIn(Credentials("bob", "correct horse battery", SignInMode.token, true), "", "5.5.5.5", 30.days).get;
+    const fourth = store.installation("m2", true);
+    assert(fourth.renewed && fourth.id != third.id && store.client(later.token).isNull && store.installation("m2") == Installation(fourth.id));
 }
