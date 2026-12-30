@@ -345,7 +345,6 @@ final class PlanUse
 unittest
 {
     import core.atomic : atomicLoad, atomicOp, atomicStore;
-    import core.thread : Thread;
     import core.time : msecs;
     import std.math : isClose;
 
@@ -497,25 +496,46 @@ unittest
     settled(use);
     assert(estimate(f)["reason"] == "plans differ for one sign-in" && estimate(g)["usd"].type == Json.Type.null_);
 
-    // Readings that never come end the measurement in time, and keep their places until they do: no more than so many clients ever run.
+    // Let the first measurement expire without starting a client.
     auto slow = new PlanUse(company, mail, (string line) { logged ~= line; });
-    slow.patience = 50.msecs;
-    shared int running, most;
-    auto let = new Semaphore;
+    slow.patience = Duration.zero;
+    shared int unexpected;
     slow.read = (const Account, string[string], string) {
-        const n = atomicOp!"+="(running, 1);
-        if (n > atomicLoad(most)) atomicStore(most, n);
-        let.wait();
-        atomicOp!"-="(running, 1);
-        return WeeklyRead(null, "too late");
+        atomicOp!"+="(unexpected, 1);
+        return WeeklyRead(null, "unexpected");
     };
     p = join(slow);
+
+    // Fill every place for this sign-in before expiring a measurement. A deadline alone
+    // cannot tell us how many of its threads the scheduler has started.
+    auto places = slow.places[slow.byId[p].signIn];
+    auto entered = new Semaphore, let = new Semaphore, expired = new Semaphore;
+    scope (failure) foreach (slot; 0 .. AT_ONCE) let.notify();
+    auto blocked = new Measurement({
+        entered.notify();
+        let.wait();
+        return WeeklyRead(null, "too late");
+    }, places, 20.seconds, (WeeklyEvidence e) { expired.notify(); });
+    foreach (slot; 0 .. AT_ONCE) assert(entered.wait(20.seconds), "a reader never started");
+    synchronized (blocked.lock)
+    {
+        assert(!blocked.over && blocked.pending == AT_ONCE);
+        blocked.until = MonoTime.currTime;
+        blocked.moved.notifyAll();
+    }
+    assert(expired.wait(20.seconds), "the measurement did not time out");
+
+    // The last measurement must time out too. The clients still hold their places
+    // even though their measurement has already returned.
+    slow.patience = 50.msecs;
     const h = turn(10);
     slow.leave(p, Row(h));
     settled(slow);
-    assert(estimate(h)["status"] == "unestimated" && estimate(h)["reason"] == "missing" && atomicLoad(running) == AT_ONCE && atomicLoad(most) == AT_ONCE);
-    foreach (i; 0 .. 4 * READINGS) let.notify();
-    while (atomicLoad(running)) Thread.sleep(1.msecs);
+    assert(estimate(h)["status"] == "unestimated" && estimate(h)["reason"] == "missing");
+    assert(atomicLoad(unexpected) == 0 && !places.tryWait());
+    foreach (slot; 0 .. AT_ONCE) let.notify();
+    foreach (slot; 0 .. AT_ONCE) assert(places.wait(20.seconds), "a reader kept its place after returning");
+    foreach (slot; 0 .. AT_ONCE) places.notify();
 
     // What a host that stopped left open is given up at the next start. An API key has no plan to measure.
     p = join(use);
