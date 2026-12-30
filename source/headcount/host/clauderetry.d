@@ -13,7 +13,7 @@ import std.typecons : Nullable;
 import std.uuid : randomUUID;
 import vibe.data.json : Json, serializeToJsonString;
 
-import headcount.agent : Account, AccountKind, QuotaHold, UsageReading;
+import headcount.agent : Account, AccountKind, QuotaHold, UsageReading, UsageWindow;
 import headcount.company : Company;
 import headcount.company.events : Emit;
 import headcount.company.sessions : providerStop, switchState;
@@ -36,14 +36,17 @@ private void capacity(const UsageReading r, SysTime at)
         "Cannot verify the Claude sign-in, complete plan limits and disabled extra usage. Leave the holds in place.");
     string[] seen;
     bool fable;
-    foreach (w; r.windows)
+    void check(const UsageWindow w)
     {
         const key = w.key.get("");
-        require(key.length != 0 && key != "claude:extra_usage" && !seen.canFind(key) && !w.used.isNull && w.used.get < 100
+        require(!w.utilization.isNull, "Refresh Claude usage first. The stored reading lacks enforcement percentages.");
+        require(key.length != 0 && key != "claude:extra_usage" && !seen.canFind(key) && w.utilization.get >= 0 && w.utilization.get < 100
             && parseTime(w.resets_at.get("")).get(SysTime.min) > at, "A limit is missing, exhausted, duplicated or out of date.");
         seen ~= key;
         if (key == "claude:model:Fable" || key == "claude:model:fable" || key.startsWith("claude:model:claude-fable-")) fable = true;
     }
+    foreach (w; r.windows) check(w);
+    if (!r.seven_day_oauth_apps.isNull) check(r.seven_day_oauth_apps.get);
     require(fable && seen.canFind("claude:five_hour") && seen.canFind("claude:seven_day"),
         "Claude must report the five-hour, weekly and Fable limits before a retry.");
 }
@@ -109,7 +112,8 @@ final class ClaudeRetry
                     "The companies do not have the same active holds. Wait for sharing and check again.");
                 auto reading = other.usage.get(UsageReading.init);
                 capacity(reading, at);
-                p.readings ~= reading.checked_at ~ serializeToJsonString(reading.windows);
+                p.readings ~= reading.checked_at ~ serializeToJsonString(reading.windows)
+                    ~ (reading.seven_day_oauth_apps.isNull ? "" : serializeToJsonString(reading.seven_day_oauth_apps.get));
                 if (!p.identity.length) p.identity = reading.identity.get;
                 require(p.identity == reading.identity.get, "The companies disagree about the signed-in identity.");
                 foreach (h; p.holds)
@@ -276,6 +280,60 @@ unittest
         auto opened = parseJsonString(`{"account":{"email":"synthetic@example.invalid","subscriptionType":"max"},"models":[{"value":"claude-fable-5-2"}]}`);
         auto read = claudeReading(opened, limits);
         foreach (ref w; read.windows) w.resets_at = until;
+        if (scenario == "success")
+        {
+            // Round-trip through the same JSON the database retains.
+            UsageReading stored(Json data)
+            {
+                Account a;
+                a.usage_json = data.toString;
+                return a.usage.get;
+            }
+            Json sample() => parseJsonString(`{"rate_limits_available":true,"rate_limits":{
+                "five_hour":{"utilization":1},"seven_day":{"utilization":1},
+                "seven_day_opus":{"utilization":1},"seven_day_sonnet":{"utilization":1},
+                "model_scoped":[{"display_name":"Fable","utilization":1}],
+                "seven_day_oauth_apps":{"utilization":1},"extra_usage":{"is_enabled":false}}}`);
+            UsageReading measured(Json data)
+            {
+                auto rates = data["rate_limits"];
+                foreach (name; ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps"])
+                    if (rates[name].type == Json.Type.object && rates[name]["resets_at"].type == Json.Type.undefined)
+                        rates[name]["resets_at"] = until;
+                rates["model_scoped"][0]["resets_at"] = until;
+                return stored(parseJsonString(claudeReading(opened, data).toJson));
+            }
+            auto valid = measured(sample());
+            capacity(valid, Clock.currTime(UTC()));
+            assert(valid.seven_day_oauth_apps.get.utilization.get == 1 && valid.seven_day_oauth_apps.get.resets_at.get == until);
+            auto legacy = parseJsonString(read.toJson);
+            read.seven_day_oauth_apps = valid.seven_day_oauth_apps;
+            foreach (i; 0 .. legacy["windows"].length) legacy["windows"][i].remove("utilization");
+            auto previousReading = stored(legacy);
+            assert(previousReading.retry_capacity && collectExceptionMsg(capacity(previousReading, Clock.currTime(UTC()))).canFind("Refresh"));
+            foreach (key; ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "model_scoped", "seven_day_oauth_apps"])
+            {
+                auto data = sample();
+                auto row = data["rate_limits"][key];
+                if (key == "model_scoped") row = row[0];
+                row["utilization"] = 100;
+                row["utilization_precise"] = 99.9;
+                auto full = measured(data);
+                if (key == "five_hour") assert(full.windows[0].used.get == 99.9 && full.windows[0].utilization.get == 100);
+                assert(collectExceptionMsg(capacity(full, Clock.currTime(UTC()))).length, key);
+                row.remove("utilization");
+                assert(collectExceptionMsg(capacity(measured(data), Clock.currTime(UTC()))).length, key);
+            }
+            foreach (reset; [Json(null), Json("invalid"), Json((at - 1.hours).timestamp)])
+            {
+                auto data = sample();
+                data["rate_limits"]["seven_day_oauth_apps"]["resets_at"] = reset;
+                assert(collectExceptionMsg(capacity(measured(data), Clock.currTime(UTC()))).length);
+            }
+            auto missing = sample();
+            missing["rate_limits"].remove("five_hour");
+            assert(collectExceptionMsg(capacity(measured(missing), Clock.currTime(UTC()))).canFind("five-hour"));
+        }
         auto paid = limits;
         paid["rate_limits"]["extra_usage"]["is_enabled"] = true;
         assert(!claudeReading(opened, paid).retry_capacity);
@@ -362,6 +420,18 @@ unittest
         first.db.run("UPDATE sessions SET switch_json=? WHERE id=?", `{"provider_stop":{"message":"stop"}}`, ids[0]);
         assert(collectExceptionMsg(ask()).length);
         first.db.run("UPDATE sessions SET switch_json=NULL WHERE id=?", ids[0]);
+        if (scenario == "success")
+        {
+            // Keep the reading time and display figure fixed. Both enforcement values leave room.
+            const preview = ask()["confirm"].get!string;
+            auto revised = first.accounts.get(accounts[0]).usage.get;
+            assert(revised.seven_day_oauth_apps.get.utilization.get == 1);
+            revised.seven_day_oauth_apps.get.utilization = 2.0;
+            first.db.run("UPDATE accounts SET usage_json=? WHERE id=?", revised.toJson, accounts[0]);
+            assert(collectExceptionMsg(ask(preview)).canFind("changed"));
+            pass();
+            assert(!delivered.length);
+        }
         auto view = ask();
         assert(view["accounts"].length == 3 && view["holds"].length == 2);
         const old = view["confirm"].get!string;
