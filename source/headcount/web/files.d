@@ -95,12 +95,13 @@ Page page(WebFiles files, string server, string method, string target, string kn
     return tag == known ? Page(304, WebFile.init, tag) : Page(200, file.get, tag);
 }
 
-// Where an address leads that names no file: to the client, and one of a company to that company in it. So do the pages of the
-// client before this one. That client kept its place after a #, which a browser carries along unless it is given another.
+// Where an address leads that names no file: to the client. So do the pages of the client before this one, which kept its place
+// after a #. A browser carries that along when the new address has no # of its own, and `was` tells the client how to read it.
 private string entrance(string path)
 {
     auto company = path.matchFirst(ctRegex!`^c/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})(?:/|$)`);
-    if (!company.empty) return "/app/#/" ~ company[1];
+    if (!company.empty) return "/app/?was=/c/" ~ company[1] ~ "/";
+    if (!path.length || path == "index.html") return "/app/?was=/";
     const parts = path.split("/");
     const isFile = parts.length && parts[$ - 1].canFind('.') && !(parts.length == 1 && path.toLower.endsWith(".html"));
     return isFile ? null : "/app/#/";
@@ -204,13 +205,15 @@ unittest
     assert(app.status == 200 && cast(string) app.file.content == "<p>hi" && files.page(SERVER, "GET", "/app/?x=1", null) == app && files.page(SERVER, "HEAD", "/app/index.html?x=1", null) == app);
     assert(files.page(SERVER, "GET", "/app/", app.tag) == Page(304, WebFile.init, app.tag) && files.page(SERVER, "GET", "/assets/app.js", app.tag).status == 200);
     assert(files.page(SERVER, "GET", "/app?x=1", null) == Page(308, WebFile.init, null, "/app/"));
-    foreach (no; ["/missing.js", "/notes.txt", "/app/missing.html", "/../index.html", "/.env", "//x", "*", "", "http://x/index.html", "/api", "/api/auth/me", "/%61pi/auth/me"])
+    foreach (no; ["/missing.js", "/notes.txt", "/app/missing.html", "/../index.html", "/.env", "//x", "*", "", "http://x/index.html", "/api", "/api/auth/me", "/%61pi/auth/me", "/c/%0d%0ax/"])
         assert(files.page(SERVER, "GET", no, null) == Page(404), no);
-    // The client before this one may still be there. Its addresses lead to this one, and take the place of what they kept after the #.
+    // The client before this one may still be there. Its addresses lead to this one, which is told what they were where they may have kept a place after the #.
     foreach (name; ["index.html", "login.html", "serve-users.html"]) write(buildPath(dir, name), "<p>old");
-    foreach (way; ["/", "/?x=1", "/login", "/login?next=%2Fc%2Fmain%2F", "/account", "/index.html", "/login.html", "/serve-users.html", "/c", "/c/", "/c/a%20b", "/app/c/main", "/anything"])
+    foreach (way; ["/", "/?x=1", "/?was=/c/other/", "/index.html"]) assert(files.page(SERVER, "GET", way, null) == Page(302, WebFile.init, null, "/app/?was=/"), way);
+    foreach (way; ["/login", "/login?next=%2Fc%2Fmain%2F", "/account", "/login.html", "/serve-users.html", "/c", "/c/", "/c/a%20b", "/c/a%26b/", "/c/a%23b/", "/app/c/main", "/anything"])
         assert(files.page(SERVER, "GET", way, null) == Page(302, WebFile.init, null, "/app/#/"), way);
-    foreach (way; ["/c/my.co-1", "/c/my.co-1/", "/c/my.co-1/?x=1", "/c/my.co-1/assets/app.js"]) assert(files.page(SERVER, "GET", way, null) == Page(302, WebFile.init, null, "/app/#/my.co-1"), way);
+    foreach (way; ["/c/my.co-1", "/c/my.co-1/", "/c/my.co-1/?x=1", "/c/my.co-1/?was=/c/other/", "/c/my.co-1/assets/app.js"])
+        assert(files.page(SERVER, "GET", way, null) == Page(302, WebFile.init, null, "/app/?was=/c/my.co-1/"), way);
     assert(cast(string) files.page(SERVER, "GET", "/app/server.json", null).file.content == `{"address":"https://api.example"}` && files.page(null, "GET", "/app/server.json", null) == Page(404));
     foreach (method; ["POST", "PUT", "DELETE", "OPTIONS"]) assert(files.page(SERVER, method, "/", null) == Page(405));
 
