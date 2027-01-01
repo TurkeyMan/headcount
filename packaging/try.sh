@@ -20,15 +20,20 @@ grep -qx "Zstandard $(source_version zstd)" version.txt
 sqlite="$(source_version sqlite)" # 3XXYY00
 grep -qx "SQLite $((sqlite / 1000000)).$((sqlite / 10000 % 100)).$((sqlite / 100 % 100))" version.txt
 
-# It makes a company in its own folder, answers, and stops when it is asked to.
-coproc server { env -u HARNESS_HOME HARNESS_SERVE_HOME="$PWD/home" timeout 60 ./headcount serve --attached --port 0 2>&1; }
-pid=$server_PID
-exec {from}<&"${server[0]}" {to}>&"${server[1]}"
-while read -r line <&"$from"; do
-  echo "$line"
-  if [[ "$line" =~ answering\ at\ (http://[0-9.]+:[0-9]+) ]]; then break; fi
+# It makes a company in its own folder, answers, and stops when it is asked to. The one after it can have the same port at once.
+port=0
+for _ in first second; do
+  coproc server { env -u HARNESS_HOME HARNESS_SERVE_HOME="$PWD/home" timeout 60 ./headcount serve --attached --port "$port" 2>&1; }
+  pid=$server_PID
+  exec {from}<&"${server[0]}" {to}>&"${server[1]}"
+  while read -r line <&"$from"; do
+    echo "$line"
+    if [[ "$line" =~ answering\ at\ (http://[0-9.]+:([0-9]+)) ]]; then break; fi
+  done
+  port="${BASH_REMATCH[2]}"
+  curl -fsS "${BASH_REMATCH[1]}/api/auth/status"
+  echo
+  echo stop >&"$to"
+  wait "$pid"
+  exec {from}<&- {to}>&-
 done
-curl -fsS "${BASH_REMATCH[1]}/api/auth/status"
-echo
-echo stop >&"$to"
-wait "$pid"
