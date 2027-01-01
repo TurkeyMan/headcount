@@ -1257,9 +1257,9 @@ unittest
     import headcount.web.signin : Grant, Registration, SignIn;
 
     const dir = buildPath(tempDir, "headcount-late-save-" ~ randomUUID().toString);
-    mkdirRecurse(dir);
+    mkdirRecurse(buildPath(dir, "app"));
     scope (exit) rmdirRecurse(dir);
-    write(buildPath(dir, "index.html"), "<p>app");
+    write(buildPath(dir, "app", "index.html"), "<p>app");
     auto company = testCompany();
     scope (exit) company.db.close();
     const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id;
@@ -1692,9 +1692,9 @@ unittest
     }
 
     const dir = buildPath(tempDir, "headcount-check-now-" ~ randomUUID().toString);
-    mkdirRecurse(dir);
+    mkdirRecurse(buildPath(dir, "app"));
     scope (exit) rmdirRecurse(dir);
-    write(buildPath(dir, "index.html"), "<p>app");
+    write(buildPath(dir, "app", "index.html"), "<p>app");
     auto acme = testCompany(), bolt = testCompany();
     scope (exit) acme.close();
     scope (exit) bolt.close();
