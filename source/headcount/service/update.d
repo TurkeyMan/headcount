@@ -103,7 +103,8 @@ Release releaseFrom(string said)
         {
             const digest = text(asset, "digest");
             if (!text(asset, "name").endsWith(FOR_HERE) || !digest.startsWith("sha256:")) continue;
-            release.archive = text(asset, "browser_download_url");
+            // Not "browser_download_url": github.com answers that with a header too long for the HTTP client, which then gives up.
+            release.archive = text(asset, "url");
             release.sha256 = digest["sha256:".length .. $];
             return release;
         }
@@ -402,7 +403,8 @@ final class Updates
             string onward;
             int status;
             size_t length;
-            wire.stream(Ask("GET", from, ["User-Agent": "headcount"]), (const Answer head) {
+            // Without this "Accept" the API describes the file instead of sending it.
+            wire.stream(Ask("GET", from, ["User-Agent": "headcount", "Accept": "application/octet-stream"]), (const Answer head) {
                 status = head.status;
                 if (status >= 300 && status < 400) onward = head.header("location");
                 return status == 200;
@@ -626,10 +628,14 @@ unittest
 
     auto archive = pack(root, "#!/bin/sh\necho headcount 0.2.0\necho SQLite 3\n");
     string listed(string tag, string name, string sha) => `{"tag_name":"` ~ tag ~ `","published_at":"2026-12-24T00:00:00Z","html_url":"https://github.test/r","assets":[{"name":"notes.txt"},{"name":"`
-        ~ name ~ `","digest":"sha256:` ~ sha ~ `","browser_download_url":"https://github.test/get"}]}`;
+        ~ name ~ `","digest":"sha256:` ~ sha ~ `","url":"https://api.github.test/get","browser_download_url":"https://github.test/page"}]}`;
     Answer[string] web = [RELEASES ~ "latest": Answer(200, null, listed("v0.2.0", "headcount-0.2.0" ~ FOR_HERE, sum(archive))),
-        "https://github.test/get": Answer(302, ["location": "https://files.test/a"]), "https://files.test/a": Answer(200, null, archive)];
-    wire.answer = (Ask ask) => web.get(ask.url, Answer(404));
+        "https://api.github.test/get": Answer(302, ["location": "https://files.test/a"]), "https://files.test/a": Answer(200, null, archive)];
+    wire.answer = (Ask ask) {
+        // As the API does: it describes a file to whoever does not ask for its bytes.
+        if (ask.url == "https://api.github.test/get" && ask.headers.get("Accept", null) != "application/octet-stream") return Answer(200, null, "{}");
+        return web.get(ask.url, Answer(404));
+    };
 
     // Looking says what there is and changes nothing.
     updates.check();
@@ -675,9 +681,9 @@ unittest
     web[RELEASES ~ "latest"] = Answer(200, null, listed("v0.3.0", "headcount-0.3.0-another-system.zip", ""));
     assert(refused({ updates.check(); }) == "Version 0.3.0 has no archive for this system yet.");
     web[RELEASES ~ "latest"] = Answer(200, null, listed("v0.3.0", "headcount-0.3.0" ~ FOR_HERE, "00"));
-    web["https://github.test/get"] = Answer(302, ["location": "http://files.test/a"]);
+    web["https://api.github.test/get"] = Answer(302, ["location": "http://files.test/a"]);
     assert(refused({ updates.install(null); }).startsWith("The archive could not be fetched"));
-    web["https://github.test/get"] = Answer(500);
+    web["https://api.github.test/get"] = Answer(500);
     assert(refused({ updates.install(null); }) == "The archive could not be fetched: the answer was 500.");
     web = null;
     assert(refused({ updates.check(); }) == "No version has been released yet.");
@@ -706,9 +712,9 @@ unittest
     string tag = "v0.1.0", archive = "none", digest = "00";
     auto wire = new TestWire;
     wire.answer = (Ask ask) {
-        if (ask.url == "https://github.test/get") return Answer(200, null, archive);
+        if (ask.url == "https://api.github.test/get") return Answer(200, null, archive);
         ++looks;
-        return Answer(200, null, `{"tag_name":"` ~ tag ~ `","assets":[{"name":"headcount` ~ FOR_HERE ~ `","digest":"sha256:` ~ digest ~ `","browser_download_url":"https://github.test/get"}]}`);
+        return Answer(200, null, `{"tag_name":"` ~ tag ~ `","assets":[{"name":"headcount` ~ FOR_HERE ~ `","digest":"sha256:` ~ digest ~ `","url":"https://api.github.test/get"}]}`);
     };
     auto updates = new Updates(root, "0.1.0", wire);
     Json done()
@@ -786,10 +792,10 @@ unittest
     {
         updates = new Updates(root, running, wire);
         updates.automatic("install");
-        const before = wire.asked.count!(a => a.url == "https://github.test/get");
+        const before = wire.asked.count!(a => a.url == "https://api.github.test/get");
         updates.pass(now, true);
         done();
-        assert((wire.asked.count!(a => a.url == "https://github.test/get") > before) == fetches, tag ~ " on " ~ running);
+        assert((wire.asked.count!(a => a.url == "https://api.github.test/get") > before) == fetches, tag ~ " on " ~ running);
     }
 
     slots.next();
