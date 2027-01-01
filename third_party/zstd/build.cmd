@@ -1,10 +1,8 @@
 @echo off
 rem Download the pinned Zstandard release and build it into build\zstd.lib with MSVC.
 setlocal
-set "VERSION=1.5.7"
-set "URL=https://github.com/facebook/zstd/releases/download/v%VERSION%/zstd-%VERSION%.tar.gz"
-set "SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3"
 cd /d "%~dp0"
+for /f "tokens=1,* delims==" %%a in (pin.txt) do set "%%a=%%b"
 if exist build\zstd-%VERSION%.lib goto done
 if not exist build mkdir build
 cd build

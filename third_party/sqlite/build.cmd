@@ -1,10 +1,8 @@
 @echo off
 rem Download the pinned SQLite amalgamation and build it into build\sqlite3.lib with MSVC.
 setlocal
-set "VERSION=3550000"
-set "URL=https://www.sqlite.org/2026/sqlite-amalgamation-%VERSION%.zip"
-set "SHA256=c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
 cd /d "%~dp0"
+for /f "tokens=1,* delims==" %%a in (pin.txt) do set "%%a=%%b"
 if exist build\sqlite3-%VERSION%.lib goto done
 if not exist build mkdir build
 cd build
