@@ -73,7 +73,14 @@ jobs:
       - name: Check the SQL schema matches the Node store
         run: node --disable-warning=ExperimentalWarning tools/extract-schema.mjs --check
       - name: Run the tests
-        run: dub test
+        shell: bash
+        run: dub test 2>&1 | tee tests.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: ${{ matrix.name }}
+          path: tests.txt
+          if-no-files-found: ignore
       - name: Build the server
         run: dub build
 
@@ -158,6 +165,8 @@ jobs:
           pattern: "* archive"
           path: dist
           merge-multiple: true
+      - name: Try publishing it, with a stand-in for GitHub
+        run: packaging/try-release.sh
       - name: Install it and take it through updates
         shell: bash
         run: sudo python3 packaging/try-service.py 2>&1 | tee rehearsal.txt
@@ -166,3 +175,27 @@ jobs:
         with:
           name: Service rehearsal
           path: rehearsal.txt
+
+  # A version that has no release yet gets one when it reaches master.
+  release:
+    name: Release
+    if: github.event_name == 'push'
+    needs: [test, archive, service]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "* archive"
+          path: dist
+          merge-multiple: true
+      - name: Publish the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/release.sh

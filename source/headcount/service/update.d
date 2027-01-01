@@ -8,6 +8,8 @@
  */
 module headcount.service.update;
 
+import core.time : hours, minutes;
+import std.datetime.systime : SysTime;
 import std.file : exists;
 import std.path : buildPath;
 
@@ -15,8 +17,9 @@ import vibe.data.json : Json, parseJsonString;
 
 import headcount.background : background;
 import headcount.company.types : fail;
+import headcount.db : timestamp;
 import headcount.forge.http : Answer, Ask, Wire;
-import headcount.service.slots : clear, PROGRAM, Slots;
+import headcount.service.slots : clear, PROGRAM, replace, Slots;
 
 /// Where releases are looked for.
 enum RELEASES = "https://api.github.com/repos/TurkeyMan/headcount/releases/";
@@ -25,6 +28,19 @@ enum RELEASES = "https://api.github.com/repos/TurkeyMan/headcount/releases/";
 version (Windows) private enum FOR_HERE = "-windows-x64.zip";
 else version (AArch64) private enum FOR_HERE = "-linux-arm64.tar.gz";
 else private enum FOR_HERE = "-linux-x64.tar.gz";
+
+/// What the server does about new releases by itself: fetch them and restart into them, only look for them, or nothing.
+enum Automatic : string
+{
+    install = "install",
+    tell = "tell",
+    off = "off",
+}
+
+// How long after its start the server first looks for a release by itself, and how often from then on.
+private enum FIRST_LOOK = 5.minutes, LOOK_EVERY = 6.hours;
+// How long a version that is in place waits for a moment in which no agent works.
+private enum RESTART_WITHIN = 4.hours;
 
 /// The longest archive taken.
 enum LARGEST = 500 * 1024 * 1024;
@@ -102,6 +118,11 @@ final class Updates
     // Shared with the thread that works, under this object's lock.
     private string doing, trouble, checkedAt;
     private Release latest;
+    // What is done without being asked. Only the server's own thread uses these.
+    private Automatic mode = Automatic.tell;
+    private string[] declined; // the versions given up or gone back from: none of them is fetched again by itself
+    private SysTime lookAt, restartBy;
+    private string planned; // the version the server will restart into by itself
 
     /// `root` is where the service is installed, and `running` the version this server is.
     this(string root, string running, Wire wire)
@@ -109,6 +130,9 @@ final class Updates
         this.root = root;
         this.running = running;
         this.wire = wire;
+        recall();
+        // The service forgets which one it gave up as soon as it tries another.
+        decline(new Slots(root).rejected);
     }
 
     /// What there is to know, for the server's administrators.
@@ -133,7 +157,102 @@ final class Updates
             j["latest"] = latest.version_.length ? Json(["version": Json(latest.version_), "newer": Json(newer(latest.version_, running)),
                 "published_at": orNull(latest.publishedAt), "page": orNull(latest.page)]) : Json(null);
         }
+        j["automatic"] = cast(string) mode;
+        j["restart"] = planned.length && j["staged"] == planned ? Json(["version": Json(planned), "at_latest": Json(timestamp(restartBy))]) : Json(null);
         return j;
+    }
+
+    /// Choose what the server does about new releases by itself. A restart it had planned is called off unless it is to install them.
+    void automatic(string asked)
+    {
+        import std.algorithm : canFind;
+        import std.traits : EnumMembers;
+
+        if (![EnumMembers!Automatic].canFind!(m => m == asked)) fail("Choose install, tell or off.");
+        mode = cast(Automatic) asked;
+        if (mode != Automatic.install) planned = null;
+        remember();
+        // It looks at once, and not only when it would have next.
+        lookAt = SysTime(1);
+    }
+
+    /**
+     * Do what is due without being asked: look for a release, or fetch it. The server calls this every minute or so,
+     * and says whether an agent is in the middle of a turn. Returns the version to restart into now; null when
+     * there is none, or it can wait for the agents.
+     */
+    string pass(SysTime now, bool working)
+    {
+        if (mode == Automatic.off) return null;
+        if (lookAt == SysTime.init) lookAt = now + FIRST_LOOK;
+        auto slots = new Slots(root);
+        if (slots.trying) return null;
+        const staged = slots.waiting ? slots.versionOf(slots.waiting) : null;
+        bool busy;
+        synchronized (this) busy = doing.length != 0;
+        if (now >= lookAt && !busy)
+        {
+            lookAt = now + LOOK_EVERY;
+            // What is in place already, perhaps by somebody's choice, is not replaced.
+            if (mode == Automatic.install && !staged.length && !slots.troubled) fetchNewer(declined.idup);
+            else check();
+        }
+        if (mode != Automatic.install) return null;
+        if (staged != planned)
+        {
+            planned = staged;
+            restartBy = now + RESTART_WITHIN;
+        }
+        return planned.length && (!working || now >= restartBy) ? planned : null;
+    }
+
+    // Put the latest release in place if it is newer than this server and not one of those declined.
+    private void fetchNewer(immutable string[] declined)
+    {
+        import std.algorithm : canFind;
+
+        begin("Looking for a new version", {
+            const release = look(null);
+            if (!newer(release.version_, running) || declined.canFind(release.version_)) return;
+            synchronized (this) doing = "Fetching version " ~ release.version_;
+            const file = fetch(release);
+            scope (exit) forget(file);
+            put(file, release.sha256);
+        });
+    }
+
+    private string choices() const => buildPath(root, "versions", "automatic");
+
+    private void decline(string version_)
+    {
+        import std.algorithm : canFind;
+
+        if (!version_.length || declined.canFind(version_)) return;
+        declined ~= version_;
+        remember();
+    }
+
+    private void remember()
+    {
+        import std.algorithm : map;
+        import std.array : join;
+
+        replace(choices, "mode=" ~ mode ~ "\n" ~ declined.map!(v => "declined=" ~ v ~ "\n").join);
+    }
+
+    private void recall()
+    {
+        import std.algorithm : findSplit;
+        import std.file : readText;
+        import std.string : lineSplitter;
+
+        if (!choices.exists) return;
+        foreach (line; readText(choices).lineSplitter)
+        {
+            const parts = line.findSplit("=");
+            if (parts[0] == "declined") declined ~= parts[2];
+            else if (parts[0] == "mode" && (parts[2] == Automatic.install || parts[2] == Automatic.off)) mode = cast(Automatic) parts[2];
+        }
     }
 
     /// Look for the latest release.
@@ -178,6 +297,7 @@ final class Updates
         synchronized (this)
             if (doing.length) fail(doing ~ " is not finished yet.");
         new Slots(root).goBack();
+        decline(running);
     }
 
     /// Check an archive on this computer and put it in place. Returns its version. Waits until it is done.
@@ -250,7 +370,6 @@ final class Updates
     {
         import std.datetime.systime : Clock;
         import std.datetime.timezone : UTC;
-        import headcount.db : timestamp;
 
         const answer = wire.send(Ask("GET", RELEASES ~ (wanted.length ? "tags/v" ~ wanted : "latest"), ["User-Agent": "headcount", "Accept": "application/vnd.github+json"]));
         if (answer.status == 404) fail(wanted.length ? "There is no version " ~ wanted ~ "." : "No version has been released yet.");
@@ -433,36 +552,15 @@ void putBack(string from)
     remove(begun);
 }
 
-unittest
+version (unittest)
 {
-    assert(newer("0.2.0", "0.1.9") && newer("0.10.0", "0.9.9") && newer("1.0", "0.99.99") && newer("1.0.0", "1.0.0-rc1"));
-    assert(!newer("0.1.0", "0.1.0") && !newer("0.1.0", "0.1.1") && !newer("1.0.0-rc1", "1.0.0") && !newer("", "0.1.0"));
-}
-
-unittest
-{
-    import core.thread : Thread;
-    import core.time : msecs;
-    import std.algorithm : canFind, startsWith;
-    import std.digest : LetterCase, toHexString;
-    import std.digest.sha : sha256Of;
-    import std.exception : collectExceptionMsg;
-    import std.file : dirEntries, mkdirRecurse, read, readText, remove, SpanMode, write;
-    import std.range : walkLength;
-    import headcount.forge.http : TestWire;
-    import headcount.process : run;
-    import headcount.service.slots : testFolder;
-
-    const root = testFolder("update");
-    scope (exit) clear(root);
-    write(buildPath(root, PROGRAM), "first");
-    auto slots = new Slots(root);
-    slots.install([PROGRAM], "0.1.0");
-
     // An archive whose program says its version. A script does on POSIX; Windows runs only a real program by that name, so there
-    // the test ends at one that is none.
-    string pack(string script)
+    // the tests end at one that is none.
+    private string pack(string root, string script)
     {
+        import std.file : mkdirRecurse, read, write;
+        import headcount.process : run;
+
         const from = buildPath(root, "from");
         clear(from);
         mkdirRecurse(buildPath(from, "headcount"));
@@ -482,6 +580,37 @@ unittest
         return cast(string) read(file);
     }
 
+    private string sum(string of)
+    {
+        import std.digest : LetterCase, toHexString;
+        import std.digest.sha : sha256Of;
+
+        return sha256Of(of).toHexString!(LetterCase.lower).idup;
+    }
+}
+
+unittest
+{
+    assert(newer("0.2.0", "0.1.9") && newer("0.10.0", "0.9.9") && newer("1.0", "0.99.99") && newer("1.0.0", "1.0.0-rc1"));
+    assert(!newer("0.1.0", "0.1.0") && !newer("0.1.0", "0.1.1") && !newer("1.0.0-rc1", "1.0.0") && !newer("", "0.1.0"));
+}
+
+unittest
+{
+    import core.thread : Thread;
+    import core.time : msecs;
+    import std.algorithm : canFind, startsWith;
+    import std.exception : collectExceptionMsg;
+    import std.file : readText, write;
+    import headcount.forge.http : TestWire;
+    import headcount.service.slots : testFolder;
+
+    const root = testFolder("update");
+    scope (exit) clear(root);
+    write(buildPath(root, PROGRAM), "first");
+    auto slots = new Slots(root);
+    slots.install([PROGRAM], "0.1.0");
+
     auto wire = new TestWire;
     auto updates = new Updates(root, "0.1.0", wire);
     Json done()
@@ -495,8 +624,7 @@ unittest
         assert(0, "it is still at it");
     }
 
-    auto archive = pack("#!/bin/sh\necho headcount 0.2.0\necho SQLite 3\n");
-    string sum(string of) => sha256Of(of).toHexString!(LetterCase.lower).idup;
+    auto archive = pack(root, "#!/bin/sh\necho headcount 0.2.0\necho SQLite 3\n");
     string listed(string tag, string name, string sha) => `{"tag_name":"` ~ tag ~ `","published_at":"2026-12-24T00:00:00Z","html_url":"https://github.test/r","assets":[{"name":"notes.txt"},{"name":"`
         ~ name ~ `","digest":"sha256:` ~ sha ~ `","browser_download_url":"https://github.test/get"}]}`;
     Answer[string] web = [RELEASES ~ "latest": Answer(200, null, listed("v0.2.0", "headcount-0.2.0" ~ FOR_HERE, sum(archive))),
@@ -541,7 +669,7 @@ unittest
 
     assert(refused({ updates.take(archive, sum("another")); }).startsWith("The archive is not the one meant, or was damaged on the way"));
     assert(refused({ updates.take("not an archive", null); }).startsWith("The archive could not be unpacked"));
-    assert(refused({ updates.take(pack("neither a script nor a program"), null); }).length);
+    assert(refused({ updates.take(pack(root, "neither a script nor a program"), null); }).length);
     assert(refused({ updates.install("9.9.9"); }) == "There is no version 9.9.9.");
     assert(collectExceptionMsg(updates.install("../x")) == `There is no version "../x".`);
     web[RELEASES ~ "latest"] = Answer(200, null, listed("v0.3.0", "headcount-0.3.0-another-system.zip", ""));
@@ -553,6 +681,143 @@ unittest
     assert(refused({ updates.install(null); }) == "The archive could not be fetched: the answer was 500.");
     web = null;
     assert(refused({ updates.check(); }) == "No version has been released yet.");
+}
+
+// What the server does by itself.
+unittest
+{
+    import core.thread : Thread;
+    import core.time : msecs, seconds;
+    import std.algorithm : canFind, count;
+    import std.datetime.date : DateTime;
+    import std.datetime.timezone : UTC;
+    import std.exception : collectExceptionMsg;
+    import std.file : mkdirRecurse, read, write;
+    import headcount.forge.http : TestWire;
+    import headcount.service.slots : testFolder;
+
+    const root = testFolder("automatic");
+    scope (exit) clear(root);
+    write(buildPath(root, PROGRAM), "first");
+    auto slots = new Slots(root);
+    slots.install([PROGRAM], "0.1.0");
+
+    int looks;
+    string tag = "v0.1.0", archive = "none", digest = "00";
+    auto wire = new TestWire;
+    wire.answer = (Ask ask) {
+        if (ask.url == "https://github.test/get") return Answer(200, null, archive);
+        ++looks;
+        return Answer(200, null, `{"tag_name":"` ~ tag ~ `","assets":[{"name":"headcount` ~ FOR_HERE ~ `","digest":"sha256:` ~ digest ~ `","browser_download_url":"https://github.test/get"}]}`);
+    };
+    auto updates = new Updates(root, "0.1.0", wire);
+    Json done()
+    {
+        foreach (i; 0 .. 2000)
+        {
+            auto state = updates.state();
+            if (state["doing"].type == Json.Type.null_) return state;
+            Thread.sleep(5.msecs);
+        }
+        assert(0, "it is still at it");
+    }
+
+    // Unless told otherwise it only looks: a while after it started, and then every few hours.
+    auto now = SysTime(DateTime(2026, 1, 1), UTC());
+    assert(updates.state()["automatic"] == "tell" && updates.state()["restart"].type == Json.Type.null_);
+    assert(updates.pass(now, false) is null && !looks);
+    now += 5.minutes;
+    tag = "v0.2.0";
+    assert(updates.pass(now, false) is null);
+    assert(done()["latest"]["newer"] == true && looks == 1 && !slots.waiting);
+    updates.pass(now + 5.hours, false);
+    done();
+    assert(looks == 1);
+    now += 6.hours;
+    updates.pass(now, false);
+    done();
+    assert(looks == 2);
+
+    // Told to do nothing it does nothing, and a server started later knows what it was told.
+    assert(collectExceptionMsg(updates.automatic("always")) == "Choose install, tell or off.");
+    updates.automatic("off");
+    updates = new Updates(root, "0.1.0", wire);
+    assert(updates.state()["automatic"] == "off" && updates.pass(now + 48.hours, false) is null && looks == 2);
+
+    // Told to install, it fetches at once. What went wrong is kept until the next try.
+    updates.automatic("install");
+    assert(updates.pass(now, false) is null);
+    assert(done()["error"].get!string.canFind("not the one meant") && looks == 3);
+    updates.pass(now + 1.hours, false);
+    assert(done()["error"].type == Json.Type.string && looks == 3);
+
+    // A version in place waits until no agent works, but not for ever.
+    void stage(string version_)
+    {
+        const folder = buildPath(root, "staged");
+        mkdirRecurse(folder);
+        write(buildPath(folder, PROGRAM), "it");
+        slots.stage(folder, version_);
+    }
+
+    // Windows runs no script, so there it is not one that was fetched.
+    version (Windows) stage("0.2.0");
+    else
+    {
+        archive = pack(root, "#!/bin/sh\necho headcount 0.2.0\n");
+        digest = sum(archive);
+        now += 7.hours;
+        assert(updates.pass(now, false) is null);
+        const fetched = done();
+        assert(fetched["staged"] == "0.2.0" && fetched["error"].type == Json.Type.null_ && looks == 4 && cast(string) read(slots.program(2)) == "#!/bin/sh\necho headcount 0.2.0\n", fetched.toString);
+        digest = "00";
+    }
+    assert(updates.pass(now, true) is null);
+    auto state = updates.state();
+    assert(state["restart"]["version"] == "0.2.0" && state["restart"]["at_latest"] == timestamp(now + 4.hours), state.toString);
+    assert(updates.pass(now + 3.hours, true) is null && updates.pass(now + 3.hours, false) == "0.2.0" && updates.pass(now + 4.hours, true) == "0.2.0");
+    // Not now, after all: it stays in place, and the server is not restarted by itself.
+    updates.automatic("tell");
+    assert(updates.state()["restart"].type == Json.Type.null_ && updates.state()["staged"] == "0.2.0" && updates.pass(now + 5.hours, false) is null);
+    done();
+
+    // One that was given up is not fetched again, and neither is one somebody went back from. A later one is.
+    void looksWith(string running, bool fetches)
+    {
+        updates = new Updates(root, running, wire);
+        updates.automatic("install");
+        const before = wire.asked.count!(a => a.url == "https://github.test/get");
+        updates.pass(now, true);
+        done();
+        assert((wire.asked.count!(a => a.url == "https://github.test/get") > before) == fetches, tag ~ " on " ~ running);
+    }
+
+    slots.next();
+    slots.giveUp();
+    looksWith("0.1.0", false);
+    tag = "v0.3.0";
+    looksWith("0.1.0", true);
+    stage("0.3.0");
+    slots.next();
+    slots.accept(slots.waiting);
+    updates = new Updates(root, "0.3.0", wire);
+    updates.goBack();
+    slots.next();
+    slots.accept(slots.waiting);
+    looksWith("0.1.0", false);
+    tag = "v0.3.1";
+    looksWith("0.1.0", true);
+    // That holds for all of them, however many came after.
+    stage("0.3.1");
+    slots.next();
+    slots.giveUp();
+    foreach (declined; ["v0.3.1", "v0.3.0", "v0.2.0"])
+    {
+        tag = declined;
+        looksWith("0.1.0", false);
+    }
+    tag = "v0.3.2";
+    looksWith("0.1.0", true);
 }
 
 unittest
