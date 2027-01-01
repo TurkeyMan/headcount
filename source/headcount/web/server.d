@@ -30,7 +30,7 @@ import records = headcount.records;
 import takingIn = headcount.company.imports;
 import headcount.records : Records;
 import headcount.service.update : Updates;
-import headcount.web.files : page, staticPath, WebFile, WebFiles;
+import headcount.web.files : page, WebFiles;
 import headcount.web.signin;
 
 /// A request as the server sees it, independent of the HTTP library.
@@ -112,7 +112,6 @@ struct Route
     bool managersOnly; /// refused to all but a manager signed in at a browser, before its body is read
 }
 
-private enum AUTH_PAGE_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
 private enum ALREADY_SET_UP = "This server is already set up. Sign in instead.";
 private enum MAX_STREAMS = 64, MAX_STREAMS_EACH = 4;
 private enum LONGEST_REQUEST = 31_000_000; // a message with images, or an archive with a new version of this server
@@ -315,20 +314,7 @@ final class Web
         return Reply(status, "application/json; charset=utf-8", cast(const(ubyte)[]) body.toString);
     }
 
-    private static Reply html(int status, string body, string type = "text/html; charset=utf-8")
-    {
-        return Reply(status, type, cast(const(ubyte)[]) body);
-    }
-
-    private static Reply redirect(int status, string location)
-    {
-        auto reply = Reply(status);
-        reply.headers["Location"] = location;
-        return reply;
-    }
-
     private static Reply missingFile() => json(404, refusal("Web page or asset unavailable. Check the Serve web directory."));
-    private static Reply webFile(WebFile file) => Reply(200, file.type, file.content);
 
     // The origin this request was addressed to: the configured public one, or this machine by name or address.
     private string originOf(const Request req)
@@ -421,25 +407,21 @@ final class Web
         const mark = req.target.indexOf('?');
         const pathname = mark < 0 ? req.target : req.target[0 .. mark];
         const isApi = pathname == "/api" || pathname.startsWith("/api/");
-        const webPath = isApi ? Nullable!string.init : staticPath(req.target);
-        if (!isApi && webPath.isNull) return missingFile();
+        if (!isApi) return clientPage(req);
 
-        if (isApi)
+        headers["Vary"] = "Origin";
+        if (req.has("origin"))
         {
-            headers["Vary"] = "Origin";
-            if (req.has("origin"))
+            const source = req.header("origin");
+            const allowed = allowedOrigins.canFind(source);
+            if (!req.once("origin") || (source != origin && !allowed)) return json(403, refusal("Cross-origin request refused"));
+            if (allowed)
             {
-                const source = req.header("origin");
-                const allowed = allowedOrigins.canFind(source);
-                if (!req.once("origin") || (source != origin && !allowed)) return json(403, refusal("Cross-origin request refused"));
-                if (allowed)
-                {
-                    headers["Access-Control-Allow-Origin"] = source;
-                    headers["Access-Control-Expose-Headers"] = "Retry-After";
-                }
+                headers["Access-Control-Allow-Origin"] = source;
+                headers["Access-Control-Expose-Headers"] = "Retry-After";
             }
         }
-        return isApi && req.method == "OPTIONS" ? preflight(req) : answer(req, origin, pathname, isApi, webPath, credentialExchange);
+        return req.method == "OPTIONS" ? preflight(req) : answer(req, origin, pathname, credentialExchange);
     }
 
     private Reply preflight(const Request req)
@@ -460,16 +442,41 @@ final class Web
         return reply;
     }
 
-    private Reply answer(Request req, string origin, string pathname, bool isApi, Nullable!string webPath, out bool credentialExchange)
+    // The client's pages and files. They are the same for everybody, and the client asks for the sign-in itself.
+    private Reply clientPage(const Request req)
+    {
+        if (files.directory is null)
+        {
+            if (req.method != "GET" && req.method != "HEAD") return Reply(405);
+            if (req.target != "/") return missingFile();
+            auto note = Json.emptyObject;
+            note["ok"] = true;
+            note["web_ui"] = false;
+            note["message"] = "This server has no web client. Check the Serve web directory.";
+            return json(200, note);
+        }
+        const found = files.page(null, req.method, req.target, req.header("if-none-match"));
+        if (found.status == 404) return missingFile();
+        auto reply = found.status == 200 ? Reply(200, found.file.type, found.file.content) : Reply(found.status);
+        if (found.location.length) reply.headers["Location"] = found.location;
+        if (found.tag.length)
+        {
+            reply.headers["ETag"] = found.tag;
+            reply.headers["Cache-Control"] = "no-cache"; // kept, but asked about each time: an update shows at once
+        }
+        return reply;
+    }
+
+    private Reply answer(Request req, string origin, string pathname, out bool credentialExchange)
     {
         // Another server signs in as nobody: it shows a key of its pair with each request, or is refused.
         if (pathname.startsWith("/api/peer/")) return peer(req, pathname["/api/peer/".length .. $]);
         const serverApi = pathname == "/api/serve" || pathname.startsWith("/api/serve/");
         credentialExchange = req.method == "POST" && (pathname == "/api/auth/login" || pathname == "/api/auth/refresh" || pathname == "/api/auth/setup");
         const hasAuthorization = req.has("authorization");
-        auto actor = isApi ? caller(req, true) : browser(req, true);
+        auto actor = caller(req, true);
         const viaToken = !actor.isNull && !actor.get.interactive;
-        if (isApi && hasAuthorization && actor.isNull)
+        if (hasAuthorization && actor.isNull)
         {
             auto reply = json(401, refusal("Invalid access token"));
             reply.headers["WWW-Authenticate"] = `Bearer realm="Headcount", error="invalid_token"`;
@@ -486,36 +493,9 @@ final class Web
         const method = viaToken && req.method == "HEAD" ? "GET" : req.method;
         if (viaToken && actor.get.scope_ == TokenScope.read && method != "GET") return json(403, refusal("Read-only access token"));
 
-        // The root answers without a redirect even when signed out: a deployment probe relies on it.
-        if (req.method == "GET" && (pathname == "/login" || (pathname == "/" && actor.isNull)))
-        {
-            auto file = files.file("login.html");
-            if (file.isNull)
-            {
-                if (pathname != "/") return missingFile();
-                auto note = Json.emptyObject;
-                note["ok"] = true;
-                note["web_ui"] = false;
-                note["message"] = "Web sign-in page unavailable. Check the Serve web directory.";
-                return json(200, note);
-            }
-            import std.array : replace;
-
-            const first = store.hasUsers ? "" : "<p>Set up the first administrator from the Serve host with <code>headcount auth-bootstrap</code>.</p>";
-            auto reply = html(200, (cast(string) file.get.content).replace("<!--bootstrap-->", first));
-            reply.headers["Content-Security-Policy"] = AUTH_PAGE_POLICY;
-            return reply;
-        }
-        if (actor.isNull && !credentialExchange)
-        {
-            if (isApi || req.method != "GET") return json(401, refusal("Sign in required"));
-            import std.uri : encodeComponent;
-
-            const company = pathname.matchFirst(ctRegex!`^/c/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/?$`);
-            return redirect(303, "/login" ~ (company.empty ? "" : "?next=" ~ encodeComponent(pathname.endsWith("/") ? pathname : pathname ~ "/")));
-        }
+        if (actor.isNull && !credentialExchange) return json(401, refusal("Sign in required"));
         // A cookie rides along on requests a hostile page starts; anything that acts must come from our own pages.
-        if ((!isApi || !hasAuthorization) && !credentialExchange && (serverApi || req.has("origin") || req.method == "POST")
+        if (!hasAuthorization && !credentialExchange && (serverApi || req.has("origin") || req.method == "POST")
             && (req.header("origin") != origin || !req.once("origin")))
             return json(403, refusal("Cross-origin request refused"));
         // An archive is sent as it is. The page that sends it has shown its origin above.
@@ -558,60 +538,17 @@ final class Web
             return json(200, list);
         }
         auto scoped = pathname.matchFirst(ctRegex!`^/api/company/([a-zA-Z0-9._-]+)(/.*)?$`);
-        auto paged = pathname.matchFirst(ctRegex!`^/c/([a-zA-Z0-9._-]+)(/.*)?$`);
-        const selected = !scoped.empty ? scoped[1] : !paged.empty ? paged[1] : null;
+        const selected = scoped.empty ? null : scoped[1];
         auto chosen = selected is null ? mounts[0 .. 1] : mounts.filter!(m => m.id == selected).array;
         auto staff = chosen.length ? staffOf(who, chosen[0]) : Nullable!Staff.init;
-        if ((selected !is null && (!chosen.length || staff.isNull)) || (pathname.startsWith("/api/company/") && scoped.empty) || (pathname.startsWith("/c/") && paged.empty))
+        if ((selected !is null && (!chosen.length || staff.isNull)) || (pathname.startsWith("/api/company/") && scoped.empty))
             return json(404, refusal("Unknown company"));
         const path = scoped.empty ? pathname : "/api" ~ scoped[2];
         if (!scoped.empty && (path == "/api" || !path.matchFirst(ctRegex!`^/api/(?:companies|company-registry|auth|serve)(?:/|$)`).empty))
             return json(404, refusal("Not found"));
-        if (path == "/companies" || path.startsWith("/companies/")) return json(404, refusal("Not found"));
-
-        if ((req.method == "GET" || req.method == "HEAD") && !webPath.isNull)
-            return clientPage(who, pathname, webPath.get, paged.empty ? null : paged[1], !paged.empty && paged[2].length > 0, !staff.isNull);
         if (staff.isNull) return json(404, refusal("Unknown company"));
         if (req.method == "GET" && path == "/api/events") return events(req, who, chosen[0], staff.get.id);
         return companyRoute(req, method, path, who, chosen[0], staff.get.id);
-    }
-
-    // The client's pages and assets. Every company URL serves the same app; it reads its company from the address.
-    private Reply clientPage(const Principal who, string pathname, string webPath, string company, bool beyondRoot, bool member)
-    {
-        if (pathname == "/account")
-        {
-            auto file = files.file("serve-users.html");
-            if (file.isNull) return missingFile();
-            auto reply = webFile(file.get);
-            reply.headers["Content-Security-Policy"] = AUTH_PAGE_POLICY;
-            return reply;
-        }
-        import std.array : join;
-
-        const name = company is null ? webPath : webPath.split("/")[2 .. $].join("/");
-        if (name == "assets" || name.startsWith("assets/") || !name.matchFirst(ctRegex!`\.[^/]+$`).empty)
-        {
-            // The sign-in and account pages are served only through their own routes.
-            if (!name.matchFirst(ctRegex!(`(?:^|/)(?:login|serve-users)\.html$`, "i")).empty || (!member && name.toLower.endsWith(".html"))) return missingFile();
-            auto file = files.file(name);
-            return file.isNull ? missingFile() : webFile(file.get);
-        }
-        // A folder with a page of its own opens that.
-        if (company is null && member && name.length)
-        {
-            auto own = files.file(name ~ "/index.html");
-            if (!own.isNull) return pathname.endsWith("/") ? webFile(own.get) : redirect(308, pathname ~ "/");
-        }
-        if (company !is null && !beyondRoot) return redirect(308, "/c/" ~ company ~ "/");
-        if (!member)
-        {
-            auto first = visible(who);
-            if (first.length) return redirect(303, "/c/" ~ first[0].id ~ "/");
-            return html(403, `<!doctype html><meta charset="utf-8"><title>Company access</title><p>No company access. Ask a Serve administrator for a grant.</p><p><a href="/account">Account settings</a></p>`);
-        }
-        auto file = files.file("index.html");
-        return file.isNull ? missingFile() : webFile(file.get);
     }
 
     // What another server asks for a company it is paired with. Whatever is wrong, the refusal is the same.
@@ -1203,8 +1140,8 @@ unittest
 
     const dir = buildPath(realPath(tempDir), "headcount-setup-test-" ~ thisProcessID.to!string);
     scope (exit) if (exists(dir)) rmdirRecurse(dir);
-    mkdirRecurse(dir);
-    write(buildPath(dir, "index.html"), "<p>app");
+    mkdirRecurse(buildPath(dir, "app"));
+    write(buildPath(dir, "app", "index.html"), "<p>app");
     auto company = new Company(new DB(new CompanyContext(buildPath(dir, "company"))));
     scope (exit) company.close();
     auto store = new SignIn(buildPath(dir, "auth.db"));
@@ -1270,12 +1207,10 @@ unittest
         assert(collectExceptionMsg(exactOrigin(bad, "X")) == "X requires an exact HTTPS origin or an HTTP loopback origin.", bad);
 
     const dir = buildPath(tempDir, "headcount-web-test-" ~ thisProcessID.to!string);
-    mkdirRecurse(buildPath(dir, "assets"));
+    foreach (folder; ["app", "core"]) mkdirRecurse(buildPath(dir, folder));
     scope (exit) rmdirRecurse(dir);
-    write(buildPath(dir, "index.html"), "<p>app");
-    write(buildPath(dir, "login.html"), "<p>sign in<!--bootstrap-->");
-    write(buildPath(dir, "serve-users.html"), "<p>account");
-    write(buildPath(dir, "assets", "app.js"), "1");
+    write(buildPath(dir, "app", "index.html"), "<p>app");
+    write(buildPath(dir, "core", "api.js"), "1");
 
     auto company = testCompany();
     scope (exit) company.db.close();
@@ -1311,15 +1246,24 @@ unittest
     assert(web.serve(elsewhere).status == 400 && web.serve(testRequest("GET", "//x")).status == 400);
     assert(web.serve(testRequest("GET", "/../secret")).status == 404);
 
-    // Signed out: the sign-in page, a note to bootstrap, and nothing else.
-    auto front = web.serve(testRequest("GET", "/"));
-    assert(front.status == 200 && front.text == "<p>sign in<p>Set up the first administrator from the Serve host with <code>headcount auth-bootstrap</code>.</p>"
-        && front.headers["Content-Security-Policy"].length && front.headers["X-Frame-Options"] == "DENY");
+    // Signed out: the client, which asks for the sign-in itself, and nothing else. Other addresses lead to it.
+    auto front = web.serve(testRequest("GET", "/app/"));
+    assert(front.status == 200 && front.text == "<p>app" && front.type == "text/html; charset=utf-8" && front.headers["X-Frame-Options"] == "DENY" && front.headers["Cache-Control"] == "no-cache");
+    auto again = testRequest("GET", "/app/");
+    again.headers["if-none-match"] = [front.headers["ETag"]];
+    assert(web.serve(again).status == 304 && !web.serve(again).content.length);
+    assert(web.serve(testRequest("GET", "/core/api.js")).type == "text/javascript; charset=utf-8" && web.serve(testRequest("GET", "/core/none.js")).status == 404);
+    foreach (from, to; ["/": "/app/#/", "/login": "/app/#/", "/account": "/app/#/", "/c/main/": "/app/#/main"])
+    {
+        auto way = web.serve(testRequest("GET", from));
+        assert(way.status == 302 && way.headers["Location"] == to && way.headers["Cache-Control"] == "no-store", from);
+    }
+    assert(web.serve(testRequest("POST", "/", null, "{}")).status == 405);
     assert(reply(web.serve(testRequest("GET", "/api/auth/status")))["bootstrapped"] == false);
     assert(web.serve(testRequest("GET", "/api/companies")).status == 401);
-    auto toCompany = web.serve(testRequest("GET", "/c/main"));
-    assert(toCompany.status == 303 && toCompany.headers["Location"] == "/login?next=%2Fc%2Fmain%2F");
-    assert(web.serve(testRequest("GET", "/assets/app.js")).status == 303);
+    // Without a client the root says so, and the API is the same.
+    auto pageless = new Web(store, [Mount("main", "Main", company)], new WebFiles);
+    assert(reply(pageless.serve(testRequest("GET", "/")))["web_ui"] == false && pageless.serve(testRequest("GET", "/app/")).status == 404 && pageless.serve(testRequest("POST", "/", null, "{}")).status == 405 && pageless.serve(testRequest("GET", "/api/companies")).status == 401);
 
     // Signing in sets a cookie; a wrong password, a foreign origin and a non-JSON body are refused.
     store.createUser(Registration("manu", Nullable!string.init, "Manu", "correct horse battery"), Nullable!(Grant[])([Grant(0, "main", manu.value)]));
@@ -1337,13 +1281,10 @@ unittest
     auto me = reply(web.serve(testRequest("GET", "/api/auth/me", cookie)));
     assert(me["username"] == "manu" && me["is_server_admin"] == 1 && me["session_id"] == 1 && me["server"]["id"] == "s-2" && me["server"]["name"] == "PC");
 
-    // Signed in: companies, pages, assets, and the company's API by either address.
+    // Signed in: companies, the client as before, and the company's API by either address.
     assert(reply(web.serve(testRequest("GET", "/api/companies", cookie)))["companies"][0]["name"] == "Main");
-    assert(web.serve(testRequest("GET", "/", cookie)).text == "<p>app" && web.serve(testRequest("GET", "/c/main/", cookie)).text == "<p>app");
-    assert(web.serve(testRequest("GET", "/c/main", cookie)).headers["Location"] == "/c/main/");
-    assert(web.serve(testRequest("GET", "/c/main/assets/app.js", cookie)).type == "text/javascript; charset=utf-8");
-    assert(web.serve(testRequest("GET", "/login.html", cookie)).status == 404 && web.serve(testRequest("GET", "/account", cookie)).text == "<p>account");
-    assert(web.serve(testRequest("GET", "/c/other/", cookie)).status == 404 && web.serve(testRequest("GET", "/api/company/other/whoami", cookie)).status == 404);
+    assert(web.serve(testRequest("GET", "/app/", cookie)).text == "<p>app" && web.serve(testRequest("GET", "/", cookie)).headers["Location"] == "/app/#/");
+    assert(web.serve(testRequest("GET", "/api/company/other/whoami", cookie)).status == 404);
     auto self = reply(web.serve(testRequest("GET", "/api/whoami", cookie)));
     assert(self["handle"] == "manu" && self["write"] == true);
     assert(reply(web.serve(testRequest("GET", "/api/company/main/whoami", cookie)))["handle"] == "manu");
@@ -1419,7 +1360,7 @@ unittest
     assert(control("pause", `{"paused":false}`)["paused"].type == Json.Type.null_ && company.sessions.hold.isNull);
     assert(control("restart", `{"dry_run":true}`)["requested"] == false && !host.asked);
     assert(control("restart", `{"dry_run":false}`)["requested"] == true && host.asked && control("status")["restart_requested"] == true);
-    assert(web.serve(testRequest("GET", "/", bobCookie)).status == 403 && web.serve(testRequest("GET", "/api/whoami", bobCookie)).status == 404);
+    assert(web.serve(testRequest("GET", "/api/whoami", bobCookie)).status == 404);
 
     // It is updated from here only when its service runs it, and only by them.
     {
@@ -1571,9 +1512,9 @@ unittest
     // Nobody who is not signed in reaches anything, whatever is asked for and however. One route takes every path there is and
     // tells that it was reached, so that it does not matter which routes the server has.
     const dir = buildPath(tempDir, "headcount-closed-test-" ~ randomUUID().toString);
-    mkdirRecurse(buildPath(dir, "assets"));
+    mkdirRecurse(buildPath(dir, "app"));
     scope (exit) rmdirRecurse(dir);
-    foreach (name; ["index.html", "login.html", "serve-users.html", "assets/app.js"]) write(buildPath(dir, name), "SECRET " ~ name);
+    write(buildPath(dir, "app", "index.html"), "CLIENT");
     auto company = testCompany();
     scope (exit) company.db.close();
     const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id, bob = company.org.hire(Hire(handle: "bob", kind: StaffKind.human)).id;
@@ -1618,7 +1559,7 @@ unittest
         Shown("Bearer " ~ good ~ " "), Shown(good), Shown("Bearer hc_sess_" ~ "0".replicate(43)), Shown("Bearer hc_pat_" ~ "0".replicate(43)),
         Shown("Bearer " ~ ended, null, true), Shown("Bearer " ~ revoked, null, true), Shown("Bearer " ~ stopped, null, true), Shown("Bearer " ~ stoppedToken, null, true),
         Shown(null, endedCookie), Shown(null, stoppedCookie), Shown(null, good), Shown(null, "x")];
-    const paths = ["/", "/login", "/account", "/index.html", "/serve-users.html", "/assets/app.js", "/c/main", "/c/main/", "/c/main/assets/app.js", "/companies", "/favicon.ico", "/.env", "/wp-login.php",
+    const paths = ["/", "/login", "/account", "/app", "/app/", "/app/index.html", "/app/none.js", "/auth.db", "/c/main", "/c/main/", "/c/main/state", "/companies", "/favicon.ico", "/.env", "/wp-login.php",
         "/api", "/api/", "/api/state", "/api/companies", "/api/company-registry", "/api/company/main/state", "/api/company/main/", "/api/company/none/state", "/api/company/main/tool/staff_hire", "/api/events",
         "/api/company/main/events", "/api/attachment/A-1", "/api/serve", "/api/serve/admin", "/api/serve/admin/users", "/api/serve/admin/users/1/tokens", "/api/serve/status", "/api/serve/settings", "/api/serve/pause",
         "/api/serve/restart", "/api/serve/update", "/api/serve/update/install", "/api/serve/update/upload", "/api/serve/update/back", "/api/serve/update/automatic", "/api/auth/me", "/api/auth/sessions", "/api/auth/sessions/revoke",
@@ -1640,10 +1581,10 @@ unittest
                         auto reply = web.serve(req);
                         const what = method ~ " " ~ path ~ " to " ~ host ~ " by " ~ who.authorization ~ who.cookie ~ ": " ~ reply.status.to!string ~ " " ~ reply.text;
                         assert(reached is null && !("Set-Cookie" in reply.headers) && reply.stream is null, what);
-                        // The sign-in page is all there is to see, and that only here.
-                        const signInPage = openly && method == "GET" && (path == "/login" || path == "/");
-                        assert(!reply.text.canFind("SECRET") || (signInPage && reply.text.startsWith("SECRET login.html")), what);
-                        assert(reply.status >= 400 || signInPage || (openly && reply.status == 303 && reply.headers["Location"].startsWith("/login")), what);
+                        // The client is all there is to see, and that only here. Every other page leads to it.
+                        const page = openly && host != "elsewhere.example" && ["GET", "HEAD"].canFind(method) && !path.startsWith("/api");
+                        assert(!reply.text.canFind("SECRET") && (!reply.text.canFind("CLIENT") || (page && path.startsWith("/app/"))), what);
+                        assert(reply.status >= 400 || (page && (reply.status == 200 || reply.headers["Location"].startsWith("/app/"))), what);
                         if (openly) continue;
                         // At a public address a stranger is told nothing at all; only who once was signed in learns that this has ended.
                         const told = who.ours && host != "elsewhere.example" && path.startsWith("/api/") && !path.startsWith("/api/peer/");
@@ -1855,8 +1796,8 @@ unittest
     import headcount.web.api : companyRoutes;
 
     const dir = buildPath(tempDir, "headcount-pairs-web-test-" ~ thisProcessID.to!string);
-    mkdirRecurse(dir);
-    write(buildPath(dir, "index.html"), "<p>app");
+    mkdirRecurse(buildPath(dir, "app"));
+    write(buildPath(dir, "app", "index.html"), "<p>app");
     scope (exit) rmdirRecurse(dir);
     auto main = testCompany(), other = testCompany();
     scope (exit)
