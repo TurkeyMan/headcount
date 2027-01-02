@@ -15,6 +15,8 @@ def reads(f):
 def writes(f):
     try: open(f, "w").write("x"); return True
     except OSError: return False
+def commits(script):
+    r = subprocess.run(["sh", "-c", script], capture_output=True, text=True); return True if r.returncode == 0 else r.stderr.strip()
 def look():
     procs = [p for p in os.listdir("/proc") if p.isdigit()]
     return {"home": ME, "writes home": writes("made"), "homes": sorted(glob.glob(ROOT + "/serve/*/homes/*")), "databases": [os.path.join(d, f) for d, _, fs in os.walk(ROOT) for f in fs if f.endswith(".db")],
@@ -22,7 +24,8 @@ def look():
         "serve home write": writes(ROOT + "/serve/made"), "usr write": writes("/usr/made-by-trial"), "tmp write": writes("/var/tmp/" + os.path.basename(ROOT) + "-left"), "environs": sum(reads("/proc/" + p + "/environ") for p in procs if int(p) != os.getpid()),
         "git": subprocess.run(["sh", "-c", "git init -q repo && cd repo && git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m t"], capture_output=True).returncode == 0,
         "repository": os.path.exists(MIRROR), "repository's source": os.path.exists(ROOT + "/serve/acme/mirrors/.serve/acme/site.git/config"),
-        "worktree": subprocess.run(["sh", "-c", "git --git-dir=" + MIRROR + " worktree add -q --no-track -b b%%d tree origin/master && cd tree && grep -q one a.txt && echo two > b.txt && git add b.txt && git -c user.name=t -c user.email=t@example.invalid commit -q -m Two && git log -p | grep -q +one" %% os.getpid()], capture_output=True, text=True).returncode == 0 if os.path.exists(MIRROR) else None}
+        "worktree": commits("git --git-dir=" + MIRROR + " worktree add -q --no-track -b " + os.path.basename(ME) + " tree origin/master && cd tree && grep -q one a.txt && echo two > b.txt && git add b.txt && git -c user.name=t -c user.email=t@example.invalid commit -q -m Two && git log -p | grep -q +one") if os.path.exists(MIRROR) else None,
+        "same branch": commits("git --git-dir=" + MIRROR + " worktree add -q --no-track -b shared tree2 origin/master") if os.path.exists(MIRROR) else None}
 def work(m):
     say({"type": "user", "isReplay": True, "uuid": m["uuid"], "message": m["message"]}); say({"type": "system", "subtype": "init", "session_id": "s-%%d" %% os.getpid(), "model": "stand-in"})
     while not os.path.exists(os.path.join(ME, "go")): time.sleep(0.1)
@@ -115,6 +118,7 @@ try:
             check(word + "another agent's home", (r["homes"] == [r["home"]]) == on, r["homes"]); check(word + "the databases", (not [d for d in r["databases"] if "/signins/" not in d]) == on, r["databases"])
             check(word + "the settings file", r["conf"] != on); check(word + "the user's keys", r["key"] != on); check(word + "a folder it was not given", r["not granted"] != on)
         check("acme's agents commit in worktrees of its repository", first["worktree"] is True and wide["worktree"] is True, (first["worktree"], wide["worktree"]))
+        check("of two that want one branch, Git refuses the second", sorted(map(str, (first["same branch"], wide["same branch"])))[0] == "True" and "already exists" in str(first["same branch"]) + str(wide["same branch"]), (first["same branch"], wide["same branch"]))
         check("bolt's agent does not see that repository" if on else "bolt's agent sees that repository", reports("bolt")[0]["repository"] != on)
         check(("nobody sees" if on else "all see") + " the server's own copy of it", all(r["repository's source"] != on for r in (first, wide, reports("bolt")[0])))
         if part == "beside":
