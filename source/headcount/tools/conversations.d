@@ -31,10 +31,11 @@ struct ImageArg
 package ImageFile[] read(ref Caller c, const ImageArg[] images)
 {
     import std.base64 : Base64, Base64Exception;
-    import std.file : exists, getSize, isFile, readFile = read;
+    import std.file : exists, isFile;
     import std.format : format;
     import std.path : baseName;
     import std.regex : ctRegex, matchFirst, replaceAll, replaceFirst;
+    import headcount.beneath : openReal;
 
     if (images.length > IMAGES_PER_MESSAGE) fail("At most " ~ IMAGES_PER_MESSAGE.to!string ~ " images per message (got " ~ images.length.to!string ~ ").");
     ImageFile[] files;
@@ -50,8 +51,10 @@ package ImageFile[] read(ref Caller c, const ImageArg[] images)
             if (!file.length) fail(label ~ ": you can only attach files from your home or a work directory your tickets grant.");
             if (!file.exists) fail(label ~ ": no such file.");
             if (!file.isFile) fail(label ~ ": not a file.");
-            if (file.getSize > IMAGE_MAX_BYTES) fail(format("%s is %.1f MB; the limit is 5 MB per image.", label, file.getSize / 1_048_576.0));
-            files ~= ImageFile(x.name.isNull ? file.baseName : x.name.get, cast(immutable(ubyte)[]) readFile(file));
+            auto opened = openReal(file);
+            const size = opened.size;
+            if (size > IMAGE_MAX_BYTES) fail(format("%s is %.1f MB; the limit is 5 MB per image.", label, size / 1_048_576.0));
+            files ~= ImageFile(x.name.isNull ? file.baseName : x.name.get, size ? opened.rawRead(new ubyte[cast(size_t) size]).idup : null);
             continue;
         }
         const encoded = data.replaceFirst(ctRegex!`^data:[^,]*,`, "").replaceAll(ctRegex!`\s+`, "");
@@ -89,6 +92,13 @@ private ConversationId conversationIn(string reference, out Nullable!MessageId m
     if (m.empty) return ConversationId(parseId(reference));
     message = MessageId(m[2].to!long);
     return ConversationId(m[1].to!long);
+}
+
+// Where only a conversation can be meant, one of its messages stands for it.
+private ConversationId conversationOf(string reference)
+{
+    Nullable!MessageId message;
+    return conversationIn(reference, message);
 }
 
 // What a send to another company says: delivery is tried at once, and the caller is told when it has not gone through yet.
@@ -152,7 +162,7 @@ struct ConvPost
 @tool("conv_post", "Post a message to a conversation you are a member of, or answer once where you were @mentioned without being a member (you do not join). In a chat of two the other person is notified; in a group chat only the people you @mention and the author you are answering are woken (humans see everything). @handle mentions notify that person even if they are not a member. Posting to a concluded conversation reopens it. Peer chats accept participant text only. Mentions and references in remote messages are literal.")
 string convPost(ref Caller c, ConvPost a)
 {
-    const id = ConversationId(a.conversation.id);
+    const id = conversationOf(a.conversation.text);
     const peer = !c.company.peerChats.link(id, c.staff).isNull;
     if (peer && a.images.length) fail("Peer chats support text only.");
     const posted = c.company.conversations.post(id, c.staff, a.message, a.urgent, read(c, a.images), Nullable!StaffId.init, c.session);
@@ -164,9 +174,9 @@ string convPost(ref Caller c, ConvPost a)
 struct ConvRead
 {
     @doc("e.g. C-5, or C-5:812 for one post and its surroundings") RefArg conversation;
-    @doc("How many messages, 0-200: the latest, or the next page from before_id/after_id. Agents must give this unless they name a post.") Nullable!long limit;
+    @doc("How many messages, 0-200: the latest, or the next page from before_id/after_id; with a post named, those up to and including it. Agents must give this unless they name a post.") Nullable!long limit;
     Nullable!long before_id, after_id;
-    @doc("Message ID to centre on (same as C-5:812); must belong to this conversation. Not combinable with limit, before_id or after_id.") Nullable!long around_id;
+    @doc("Message ID to centre on (same as C-5:812); must belong to this conversation. Not combinable with before_id or after_id.") Nullable!long around_id;
     @doc("Centered read: older messages to include, 0-100 (default 0)") Nullable!long before;
     @doc("Centered read: newer messages to include, 0-100 (default 0)") Nullable!long after;
 }
@@ -216,7 +226,7 @@ struct ConvInvite
 @tool("conv_invite", "Bring more staff (agents or humans) into a conversation.")
 string convInvite(ref Caller c, ConvInvite a)
 {
-    const invited = c.company.conversations.invite(ConversationId(a.conversation.id), c.staff, a.members);
+    const invited = c.company.conversations.invite(conversationOf(a.conversation.text), c.staff, a.members);
     return "Invited " ~ (invited.length ? invited.join(", ") : "nobody new");
 }
 
@@ -230,7 +240,7 @@ struct ConvEdit
 @tool("conv_edit", "Retitle a conversation, revise its agenda, or set its tags so it can be found later.")
 string convEdit(ref Caller c, ConvEdit a)
 {
-    c.company.conversations.edit(ConversationId(a.conversation.id), a.title, a.agenda, a.tags);
+    c.company.conversations.edit(conversationOf(a.conversation.text), a.title, a.agenda, a.tags);
     return "Updated";
 }
 
@@ -243,7 +253,7 @@ struct ConvConclude
 @tool("conv_conclude", "Mark a conversation concluded and record its outcome: what was decided and what follows. The summary is what future searches will find, so make it stand on its own.")
 string convConclude(ref Caller c, ConvConclude a)
 {
-    c.company.conversations.conclude(ConversationId(a.conversation.id), c.staff, a.summary);
+    c.company.conversations.conclude(conversationOf(a.conversation.text), c.staff, a.summary);
     return "Concluded";
 }
 
@@ -301,15 +311,18 @@ unittest
     const second = read["messages"][0]["id"].get!long;
     auto one = tools.call(asAda, "conv_read", Json(["conversation": Json("C-1:" ~ second.to!string)])).value;
     assert(one["messages"].length == 1 && one["messages"][0]["body"] == "Yes." && one["window"].type == Json.Type.object);
+    auto upTo = tools.call(asAda, "conv_read", Json(["conversation": Json("C-1:" ~ second.to!string), "limit": Json(2)])).value["messages"];
+    assert(upTo.length == 2 && upTo[0]["body"] == "Shall I start?" && upTo[1]["body"] == "Yes.");
+    assert(collectExceptionMsg(text(asAda, "conv_read", Json(["conversation": Json("C-1:" ~ second.to!string), "limit": Json(2), "after": Json(1)]))).startsWith("around_id reads a window by itself"));
     assert(collectExceptionMsg(text(asAda, "conv_read", Json(["conversation": Json("C-1")])))
         == "Say how much of C-1 to read: name a post (C-1:<message id>, with before/after for context), or give limit (1-200) for the latest messages, or with before_id/after_id to page.");
     assert(collectExceptionMsg(text(asAda, "conv_read", Json(["conversation": Json("C-1:" ~ second.to!string), "around_id": Json(second + 1)])))
         == "C-1:" ~ second.to!string ~ " already names message " ~ second.to!string ~ "; around_id " ~ (second + 1).to!string ~ " conflicts with it. Give one anchor.");
     assert(tools.call(asManu, "conv_read", Json(["conversation": Json("C-1")])).value["messages"].length == 3);
 
-    // An image by its bytes; a path is for agent sessions.
+    // An image by its bytes; a path is for agent sessions. A post stands for its conversation.
     enum PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-    assert(text(asManu, "conv_post", Json(["conversation": Json("C-1"), "message": Json(""), "images": Json([Json(["name": Json("dot.png"), "data": Json("data:image/png;base64," ~ PNG)])])]))
+    assert(text(asManu, "conv_post", Json(["conversation": Json("C-1:" ~ second.to!string), "message": Json(""), "images": Json([Json(["name": Json("dot.png"), "data": Json("data:image/png;base64," ~ PNG)])])]))
         == "Posted with A-1");
     assert(collectExceptionMsg(text(asManu, "conv_post", Json(["conversation": Json("C-1"), "message": Json("x"), "images": Json([Json(["path": Json("a.png")])])])))
         == "a.png: attaching by path is for agent sessions; send the image as data.");
@@ -321,11 +334,12 @@ unittest
     // List, invite, edit, conclude.
     assert(tools.call(asAda, "conv_list", Json.emptyObject).value.length == 1 && tools.call(asAda, "conv_list", Json(["status": Json("concluded")])).value.length == 0);
     assert(collectExceptionMsg(text(asAda, "conv_list", Json(["kind": Json("party")]))) == "Bad arguments for conv_list: kind: Invalid option: expected one of \"chat\"|\"escalation\"|\"decision\"");
-    assert(text(asAda, "conv_invite", Json(["conversation": Json("C-1"), "members": Json([Json("bob")])])) == "Invited @bob");
+    const post = Json("C-1:" ~ second.to!string);
+    assert(text(asAda, "conv_invite", Json(["conversation": post, "members": Json([Json("bob")])])) == "Invited @bob");
     assert(text(asAda, "conv_invite", Json(["conversation": Json("C-1"), "members": Json([Json("bob")])])) == "Invited nobody new");
-    assert(text(asAda, "conv_edit", Json(["conversation": Json("C-1"), "title": Json("The store"), "tags": Json([Json("d")])])) == "Updated");
+    assert(text(asAda, "conv_edit", Json(["conversation": post, "title": Json("The store"), "tags": Json([Json("d")])])) == "Updated");
     assert(company.conversations.get(ConversationId(1)).title == "The store");
-    assert(text(asAda, "conv_conclude", Json(["conversation": Json("C-1"), "summary": Json("Started.")])) == "Concluded");
+    assert(text(asAda, "conv_conclude", Json(["conversation": post, "summary": Json("Started.")])) == "Concluded");
     assert(tools.call(asAda, "conv_list", Json(["status": Json("concluded")])).value.length == 1);
 
     // An escalation with no manager goes to the nearest person, as an urgent conversation of its own.
@@ -336,6 +350,18 @@ unittest
     // A mention of someone retired for good is pointed out.
     company.db.run("UPDATE staff SET status='retired', admin_retired_at='2026-12-01T00:00:00.000Z' WHERE handle='bob'");
     assert(text(asManu, "conv_post", Json(["conversation": Json("C-1"), "message": Json("@bob are you there?")])) == "Posted\n@bob is retired; ask a manager to reassign or revive.");
+
+    // Of a named post, as many are given as are asked for, up to the most of any page.
+    company.db.run("INSERT INTO conversations (id,kind,title,status,created_by,created_at,updated_at) SELECT 77,kind,'Long',status,created_by,created_at,updated_at FROM conversations WHERE id=1");
+    company.db.run("INSERT INTO messages (conversation_id,author_id,body,created_at) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<250) SELECT 77,?,'m'||i,'2026-01-01' FROM n", ada);
+    const last = "C-77:" ~ company.db.get("SELECT MAX(id) id FROM messages WHERE conversation_id=77")["id"].get!long.to!string;
+    foreach (n; [1, 101, 150, 200])
+    {
+        auto page = tools.call(asAda, "conv_read", Json(["conversation": Json(last), "limit": Json(n)])).value["messages"];
+        assert(page.length == n && page[n - 1]["body"] == "m250" && page[0]["body"] == "m" ~ (251 - n).to!string);
+    }
+    assert(tools.call(asAda, "conv_read", Json(["conversation": Json(last), "limit": Json(0)])).value["messages"].length == 0);
+    foreach (n; [-1, 201]) assert(collectExceptionMsg(text(asAda, "conv_read", Json(["conversation": Json(last), "limit": Json(n)]))) == "limit must be a whole number from 0 to 200.");
 }
 
 // Chats between two companies, on one server and on two, through the tools.
@@ -360,7 +386,7 @@ unittest
     import headcount.company.org : Hire;
     import headcount.db : now, tempDbPath, timestamp;
     import headcount.forge.http : Ask;
-    import headcount.pairs : Line, Pairs, Party;
+    import headcount.pairs : By, give, Line, OPERATIONS, Pairs, Party;
     import headcount.tools : allTools, Caller;
 
     // Companies, each with an agent called alex, a person and a bystander. Two of them may have one ID, on different servers.
@@ -378,7 +404,16 @@ unittest
         return c;
     }
 
-    // Servers, each keeping the pairs of its companies; and the line between them.
+    // Whoever manages each of them, and grants what another has just asked for.
+    const BOSS = By(1, "boss");
+    void granted(Pairs there, string uid)
+    {
+        const asked = there.list(uid)[$ - 1];
+        there.grant(uid, BOSS, asked.request, asked.terms, null);
+    }
+
+    bool repeat;
+    // Servers, each keeping the access its companies have; and the line between them.
     const kept = dirName(tempDbPath("peer-pairs"));
     auto clock = SysTime(DateTime(2026, 12, 29, 10, 0, 0), UTC());
     auto line = new Line;
@@ -390,6 +425,7 @@ unittest
         pairs.clock = () => clock;
         pairs.wire = line;
         pairs.address = address;
+        pairs.manages = (string uid, long staff) => staff == BOSS.staff;
         pairs.party = (string uid) {
             foreach (c; here)
                 if (c.uid == uid) return Party(id, uid, c.context.id, c.context.id);
@@ -454,11 +490,11 @@ unittest
     enum NOT_PAIRED = ". A manager of each company has to agree to it first.";
     assert(collectExceptionMsg(open(alpha, "@beta:alex")) == "Your company is not paired with one it calls beta" ~ NOT_PAIRED);
     // One company's manager asking is not both agreeing.
-    const invited = s.invite(alpha.uid, "boss", Party(null, beta.uid), null, null);
+    const first = s.ask(alpha.uid, BOSS, Party(null, beta.uid), OPERATIONS, OPERATIONS, null, repeat).request;
     assert(collectExceptionMsg(open(alpha, "@beta:alex")) == "Your company is not paired with one it calls beta" ~ NOT_PAIRED);
     assert(collectExceptionMsg(open(beta, "@alpha:alex")) == "Your company is not paired with one it calls alpha" ~ NOT_PAIRED);
     assert(count(alpha, "conversations") == 0 && count(beta, "conversations") == 1 && count(alpha, "peer_chat_outbox") == 0);
-    s.accept(beta.uid, "boss", invited.text, null);
+    granted(s, beta.uid);
 
     // Paired, the address must name a company this one is paired with, and not itself.
     assert(collectExceptionMsg(open(alpha, "@gamma:alex")) == "Your company is not paired with one it calls gamma" ~ NOT_PAIRED);
@@ -531,7 +567,7 @@ unittest
     // A message is written and waiting when beta's manager ends the pair. It stays where it is: nothing is delivered, and nobody is woken.
     queued(alpha, "Written before the end");
     const messagesB = count(beta, "messages"), noticesB = count(beta, "notices");
-    assert(s.end(beta.uid, invited.pair, "boss").state == "ended");
+    assert(s.end(beta.uid, BOSS, first).state == "ended");
     alpha.peerChats.drain();
     beta.peerChats.drain();
     assert(alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.held && count(beta, "messages") == messagesB && count(beta, "notices") == noticesB);
@@ -550,12 +586,12 @@ unittest
     s.close();
     s = server("S", null, [alpha, beta, gamma, delta]);
     alpha.peerChats.drain();
-    const again = s.invite(beta.uid, "boss", Party(null, alpha.uid), null, null);
+    const again = s.ask(beta.uid, BOSS, Party(null, alpha.uid), OPERATIONS, OPERATIONS, null, repeat).request;
     alpha.peerChats.drain();
     beta.peerChats.drain();
     assert(alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.held && count(beta, "messages") == messagesB && count(beta, "notices") == noticesB);
     // Both having agreed again, what waited goes, once.
-    s.accept(alpha.uid, "boss", again.text, null);
+    granted(s, alpha.uid);
     alpha.peerChats.drain();
     alpha.peerChats.drain();
     assert(alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered && count(beta, "messages") == messagesB + 1 && count(beta, "notices") == noticesB + 1
@@ -572,11 +608,10 @@ unittest
     const bossA = alpha.org.staff("boss").id;
     queued(alpha, "Never to arrive");
     assert(collectExceptionMsg(alpha.peerChats.drop("beta", "S", beta.uid, bossA)) == "These two companies are paired: what waits is on its way.");
-    s.end(alpha.uid, again.pair, "boss");
+    s.end(alpha.uid, BOSS, again);
     assert(alpha.peerChats.drop("beta", "S", beta.uid, bossA) == 1 && alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered);
     assert(lastNotice(alpha) == "@beta:alex was not sent the last message you wrote in C-1: the two companies were not paired, and @boss gave up what was waiting.");
-    const third = s.invite(alpha.uid, "boss", Party(null, beta.uid), null, null);
-    s.accept(beta.uid, "boss", third.text, null);
+    give(s, alpha.uid, s, beta.uid, BOSS);
     alpha.peerChats.drain();
     assert(count(beta, "messages") == before);
 
@@ -614,12 +649,11 @@ unittest
     // Two companies wrote to each other under the program that asked for no pair, and one message is still on its way.
     allow(gamma, true);
     allow(delta, true);
-    const early = s.invite(gamma.uid, "boss", Party(null, delta.uid), null, null);
-    s.accept(delta.uid, "boss", early.text, null);
+    const early = give(s, gamma.uid, s, delta.uid, BOSS);
     assert(open(gamma, "@delta:alex", "Old hello") == "Opened C-1" && post(delta, "alex", 1, "Old reply") == "Posted");
     const alexG = gamma.org.staff("alex").id;
     queued(gamma, "Old and still on its way");
-    s.end(gamma.uid, early.pair, "boss");
+    s.end(gamma.uid, BOSS, early);
     // As that program left them: each chat names the other company by its ID on this server, and by nothing else.
     foreach (c; [gamma, delta]) c.db.run("UPDATE peer_chats SET peer_server=NULL, peer_uid=NULL");
     s.close();
@@ -639,8 +673,7 @@ unittest
     assert(found.length == 1 && found[0].name == "delta" && found[0].server.get == "S" && found[0].company.get == delta.uid && !found[0].paired && found[0].chats == 1
         && found[0].waiting == 1);
     // Both agree: the chat goes on where it stopped, under the same names, and what was held arrives once.
-    const later = s.invite(delta.uid, "boss", Party(null, gamma.uid), null, null);
-    s.accept(gamma.uid, "boss", later.text, null);
+    give(s, delta.uid, s, gamma.uid, BOSS);
     gamma.peerChats.drain();
     gamma.peerChats.drain();
     assert(count(delta, "messages") == messagesD + 1 && count(delta, "notices") == noticesD + 1 && gamma.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered);
@@ -662,14 +695,13 @@ unittest
     allow(second, true);
     s.close();
     s = server("S", null, [alpha, beta, gamma, delta, eps, zeta]);
-    const once = s.invite(eps.uid, "boss", Party(null, zeta.uid), null, null);
-    s.accept(zeta.uid, "boss", once.text, null);
+    const once = give(s, eps.uid, s, zeta.uid, BOSS);
     assert(open(eps, "@zeta:alex", "Meant for the first Zeta") == "Opened C-1" && post(zeta, "alex", 1, "From the first Zeta") == "Posted");
     const alexE = eps.org.staff("alex").id;
     eps.peerChats.post(eps.peerChats.link(ConversationId(1)).get, alexE, "Still on its way to the first Zeta", false, SessionId.init);
     OpenConversation never = {by: alexE, members: ["@zeta:boss"], message: "A chat the first Zeta never had word of"};
     assert(eps.peerChats.open(never) == ConversationId(2));
-    s.end(eps.uid, once.pair, "boss");
+    s.end(eps.uid, BOSS, once);
     foreach (c; [eps, zeta]) c.db.run("UPDATE peer_chats SET peer_server=NULL, peer_uid=NULL");
     // Zeta is gone from the server, or goes by another ID now. Nobody holds the other end: the chats are tied to nobody.
     s.close();
@@ -683,8 +715,7 @@ unittest
     const priorMessages = count(zeta, "messages"), priorNotices = count(zeta, "notices"), priorReceipts = count(zeta, "peer_chat_received");
     s.close();
     s = server("S", null, [alpha, beta, gamma, delta, eps, zeta]);
-    const restored = s.invite(eps.uid, "boss", Party(null, zeta.uid), null, null);
-    s.accept(zeta.uid, "boss", restored.text, null);
+    const restored = give(s, eps.uid, s, zeta.uid, BOSS);
     s.close();
     s = server("S", null, [alpha, beta, gamma, delta, eps, zeta]);
     eps.peerChats.drain();
@@ -693,7 +724,7 @@ unittest
         && remounted.waiting.get == 1 && remounted.delivery.get == PeerDelivery.held && remounted.messages.length == 3);
     assert(collectExceptionMsg(post(eps, "alex", 1, "more")) == UNTIED && eps.peerChats.peers()[0].waiting == 2);
     assert(count(zeta, "messages") == priorMessages && count(zeta, "notices") == priorNotices && count(zeta, "peer_chat_received") == priorReceipts);
-    s.end(eps.uid, restored.pair, "boss");
+    s.end(eps.uid, BOSS, restored);
     // Another company has the ID zeta now. Its having the name makes it nobody's correspondent.
     s.close();
     s = server("S", null, [alpha, beta, gamma, delta, eps, second]);
@@ -701,8 +732,7 @@ unittest
     assert(eps.peerChats.peers().length == 1 && eps.peerChats.peers()[0].company.isNull && collectExceptionMsg(post(eps, "alex", 1, "more")) == UNTIED);
     // The two are paired, by both managers. What was written to the first Zeta does not go to this one: neither the message nor the chat that never began.
     const hadChats = count(second, "conversations"), hadMessages = count(second, "messages"), hadNotices = count(second, "notices");
-    const anew = s.invite(eps.uid, "boss", Party(null, second.uid), null, null);
-    s.accept(second.uid, "boss", anew.text, null);
+    give(s, eps.uid, s, second.uid, BOSS);
     eps.peerChats.drain();
     eps.peerChats.drain();
     second.peerChats.drain();
@@ -736,14 +766,16 @@ unittest
     const alexL = hl.org.staff("alex").id, alexP = hp.org.staff("alex").id;
     assert(alexL == alexP && hl.context.id == hp.context.id && hl.uid != hp.uid);
     assert(collectExceptionMsg(open(hp, "@linux:alex")).canFind("is not paired"));
-    // Invited and accepted is not yet paired: Linux's manager has still to confirm who accepted.
-    const offer = linux.invite(hl.uid, "boss", Party("P", hp.uid), "pc", null);
-    const mine = pcs.accept(hp.uid, "boss", offer.text, "linux");
+    // Asked for, with each side sure of the other, it is not yet given: Linux's manager has still to grant it.
+    const offer = pcs.ask(hp.uid, BOSS, Party("L", hl.uid), OPERATIONS, OPERATIONS, "linux", repeat).request;
+    linux.deliver(hl.uid, BOSS, pcs.carried(hp.uid, offer).record);
+    pcs.check(hp.uid, BOSS, offer, pcs.list(hp.uid)[$ - 1].terms, linux.carried(hl.uid, offer).record, "https://linux.example");
+    linux.check(hl.uid, BOSS, offer, linux.list(hl.uid)[$ - 1].terms, pcs.carried(hp.uid, offer).record, "");
     pcs.turn(hp.uid);
-    assert(mine.state == "unconfirmed" && collectExceptionMsg(open(hp, "@linux:alex")).canFind("is not paired") && collectExceptionMsg(open(hl, "@pc:alex")).canFind("is not paired"));
+    assert(linux.list(hl.uid)[0].checked && collectExceptionMsg(open(hp, "@linux:alex")).canFind("is not paired") && collectExceptionMsg(open(hl, "@pc:alex")).canFind("is not paired"));
     assert(count(hl, "conversations") == 1 && count(hp, "conversations") == 1);
-    assert(linux.confirm(hl.uid, offer.pair, mine.code, "boss").state == "active");
-    clock += 11.seconds;
+    assert(linux.grant(hl.uid, BOSS, offer, linux.list(hl.uid)[0].terms, "pc").state == "granted");
+    clock += 16.seconds;
     pcs.turn(hp.uid);
 
     // The PC, which does the connecting, delivers at once. Each calls the other by the name it gave the pair.
@@ -786,18 +818,16 @@ unittest
     allow(hp, true);
 
     // Linux's manager ends the pair. Linux sends nothing more at once. The PC learns of it when it next connects, and sends nothing of what it has.
-    assert(linux.end(hl.uid, offer.pair, "boss").state == "ended" && collectExceptionMsg(post(hl, "alex", 2, "more")) == APART);
+    assert(linux.end(hl.uid, BOSS, offer).state == "ended" && collectExceptionMsg(post(hl, "alex", 2, "more")) == APART);
     line.asked = null;
     assert(post(hp, "alex", 2, "PRIVATE after the end") == "Posted. Held: the two companies are not paired at present.");
     assert(line.asked.length == 1 && !line.asked[0].body.canFind("PRIVATE") && count(hl, "messages") == messagesL + 1 && count(hl, "notices") == noticesL + 1);
     assert(collectExceptionMsg(post(hp, "alex", 2, "more")) == APART);
-    // Paired anew, and confirmed, the chat goes on and what was held arrives once.
-    const offer2 = linux.invite(hl.uid, "boss", Party("P", hp.uid), "pc", null);
-    const mine2 = pcs.accept(hp.uid, "boss", offer2.text, "linux");
+    // Given anew, and asked for from the other side this time, the chat goes on and what was held arrives once.
     pcs.turn(hp.uid);
     assert(count(hl, "messages") == messagesL + 1 && hp.peerChats.delivery(ConversationId(2)) == PeerDelivery.held);
-    assert(linux.confirm(hl.uid, offer2.pair, mine2.code, "boss").state == "active");
-    clock += 11.seconds;
+    give(linux, hl.uid, pcs, hp.uid, BOSS, "pc", "linux");
+    clock += 16.seconds;
     pcs.turn(hp.uid);
     pcs.turn(hp.uid);
     assert(count(hl, "messages") == messagesL + 2 && count(hl, "notices") == noticesL + 2 && hp.peerChats.delivery(ConversationId(2)) == PeerDelivery.delivered);

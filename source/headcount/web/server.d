@@ -23,14 +23,17 @@ import vibe.core.core : TaskLocal;
 import vibe.data.json : Json, parseJsonString, serializeToJson;
 
 import headcount.company : Company;
-import headcount.company.founding : establish, Founding, unfounded;
+import headcount.company.founding : establish, finished, Founding, resume, unfinished, unfounded;
+import headcount.company.registry : Opened;
 import headcount.company.types : ChangedMeanwhile, HeadcountError, Staff, StaffId, StaffKind, StaffStatus;
-import headcount.pairs : PAIR, PAIR_REFUSED, Pairs, PeerAnswer, PROOF;
+import headcount.pairs : AccessRefused, PAIR, PAIR_REFUSED, Pairs, PeerAnswer, PROOF;
 import records = headcount.records;
 import takingIn = headcount.company.imports;
 import headcount.records : Records;
 import headcount.service.update : Updates;
-import headcount.web.files : page, staticPath, WebFile, WebFiles;
+import headcount.settings : LiveSettings;
+import headcount.signature : SIGNATURE_LENGTH;
+import headcount.web.files : page, WebFiles;
 import headcount.web.signin;
 
 /// A request as the server sees it, independent of the HTTP library.
@@ -59,6 +62,9 @@ final class Stream
     string credential;
     bool delegate() valid;
     bool ended;
+    string company; /// the permanent ID of the company it is for
+    bool delegate() managing; /// whether the person behind it manages that company, signed in at a browser
+    string[] news; /// events still to be written, each as it goes onto the stream
 }
 
 struct Reply
@@ -112,7 +118,6 @@ struct Route
     bool managersOnly; /// refused to all but a manager signed in at a browser, before its body is read
 }
 
-private enum AUTH_PAGE_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
 private enum ALREADY_SET_UP = "This server is already set up. Sign in instead.";
 private enum MAX_STREAMS = 64, MAX_STREAMS_EACH = 4;
 private enum LONGEST_REQUEST = 31_000_000; // a message with images, or an archive with a new version of this server
@@ -199,10 +204,13 @@ final class Web
     Duration remember;
     Updates updates; /// brings new versions of this server; null when no service runs it
     bool startsPaused; /// a company founded here has all its agents paused until someone resumes them
-    string[2][] settings; /// what the server runs with, for its administrators: each a name and a value
+    Opened delegate(const Founding) founds; /// founds a company and serves it from then on; null when only the one here can be founded
+    string noRoom = "This server can hold no other company."; /// why it can take in no more companies; null when it can
+    string[][] delegate() facts; /// what the server runs with, for its administrators: each a name and a value
+    LiveSettings settings; /// its settings, which administrators can change; null when it has none of its own
     string serverId; /// what this server is known by for good, wherever it is reached
     string serverName; /// what its people call it; may be changed, and may be the same as another server's
-    Pairs pairs; /// what other servers are answered from; null when no company here can be paired
+    Pairs pairs; /// the access companies here have to others, and what other servers are answered from; null when none is kept
     private Stream[] streams;
     private bool restarting;
 
@@ -213,6 +221,8 @@ final class Web
         this.files = files;
         this.port = port;
         remember = rememberLifetime();
+        // Stopped right after its first user was stored, a server had no time to note that its setup is over.
+        if (store.hasUsers) foreach (m; mounts) m.company.finished();
     }
 
     /// Answer a request. Never throws: every failure becomes a reply.
@@ -245,7 +255,7 @@ final class Web
         const path = mark < 0 ? req.target : req.target[0 .. mark];
         if (originOf(req) is null || !path.startsWith("/api/")) return silence;
         req.headers.remove("cookie");
-        // A server that a company here is paired with has a key and no sign-in. An answer signed in turn shows that the key was good; any other goes unsaid.
+        // A server with a company that has access to one here has a key and no sign-in. An answer signed in turn shows that the key was good; any other goes unsaid.
         if (path.startsWith("/api/peer/"))
         {
             auto reply = considered(req);
@@ -298,6 +308,12 @@ final class Web
             why["code"] = "VERSION_CHANGED";
             return json(409, why);
         }
+        catch (AccessRefused e)
+        {
+            auto why = refusal(e.msg);
+            why["code"] = e.code;
+            return json(400, why);
+        }
         catch (HeadcountError e) return json(400, refusal(e.msg));
         catch (Exception e)
         {
@@ -315,20 +331,7 @@ final class Web
         return Reply(status, "application/json; charset=utf-8", cast(const(ubyte)[]) body.toString);
     }
 
-    private static Reply html(int status, string body, string type = "text/html; charset=utf-8")
-    {
-        return Reply(status, type, cast(const(ubyte)[]) body);
-    }
-
-    private static Reply redirect(int status, string location)
-    {
-        auto reply = Reply(status);
-        reply.headers["Location"] = location;
-        return reply;
-    }
-
     private static Reply missingFile() => json(404, refusal("Web page or asset unavailable. Check the Serve web directory."));
-    private static Reply webFile(WebFile file) => Reply(200, file.type, file.content);
 
     // The origin this request was addressed to: the configured public one, or this machine by name or address.
     private string originOf(const Request req)
@@ -421,25 +424,21 @@ final class Web
         const mark = req.target.indexOf('?');
         const pathname = mark < 0 ? req.target : req.target[0 .. mark];
         const isApi = pathname == "/api" || pathname.startsWith("/api/");
-        const webPath = isApi ? Nullable!string.init : staticPath(req.target);
-        if (!isApi && webPath.isNull) return missingFile();
+        if (!isApi) return clientPage(req);
 
-        if (isApi)
+        headers["Vary"] = "Origin";
+        if (req.has("origin"))
         {
-            headers["Vary"] = "Origin";
-            if (req.has("origin"))
+            const source = req.header("origin");
+            const allowed = allowedOrigins.canFind(source);
+            if (!req.once("origin") || (source != origin && !allowed)) return json(403, refusal("Cross-origin request refused"));
+            if (allowed)
             {
-                const source = req.header("origin");
-                const allowed = allowedOrigins.canFind(source);
-                if (!req.once("origin") || (source != origin && !allowed)) return json(403, refusal("Cross-origin request refused"));
-                if (allowed)
-                {
-                    headers["Access-Control-Allow-Origin"] = source;
-                    headers["Access-Control-Expose-Headers"] = "Retry-After";
-                }
+                headers["Access-Control-Allow-Origin"] = source;
+                headers["Access-Control-Expose-Headers"] = "Retry-After";
             }
         }
-        return isApi && req.method == "OPTIONS" ? preflight(req) : answer(req, origin, pathname, isApi, webPath, credentialExchange);
+        return req.method == "OPTIONS" ? preflight(req) : answer(req, origin, pathname, credentialExchange);
     }
 
     private Reply preflight(const Request req)
@@ -460,16 +459,41 @@ final class Web
         return reply;
     }
 
-    private Reply answer(Request req, string origin, string pathname, bool isApi, Nullable!string webPath, out bool credentialExchange)
+    // The client's pages and files. They are the same for everybody, and the client asks for the sign-in itself.
+    private Reply clientPage(const Request req)
+    {
+        if (files.directory is null)
+        {
+            if (req.method != "GET" && req.method != "HEAD") return Reply(405);
+            if (req.target != "/") return missingFile();
+            auto note = Json.emptyObject;
+            note["ok"] = true;
+            note["web_ui"] = false;
+            note["message"] = "This server has no web client. Check the Serve web directory.";
+            return json(200, note);
+        }
+        const found = files.page(null, req.method, req.target, req.header("if-none-match"));
+        if (found.status == 404) return missingFile();
+        auto reply = found.status == 200 ? Reply(200, found.file.type, found.file.content) : Reply(found.status);
+        if (found.location.length) reply.headers["Location"] = found.location;
+        if (found.tag.length)
+        {
+            reply.headers["ETag"] = found.tag;
+            reply.headers["Cache-Control"] = "no-cache"; // kept, but asked about each time: an update shows at once
+        }
+        return reply;
+    }
+
+    private Reply answer(Request req, string origin, string pathname, out bool credentialExchange)
     {
         // Another server signs in as nobody: it shows a key of its pair with each request, or is refused.
         if (pathname.startsWith("/api/peer/")) return peer(req, pathname["/api/peer/".length .. $]);
         const serverApi = pathname == "/api/serve" || pathname.startsWith("/api/serve/");
         credentialExchange = req.method == "POST" && (pathname == "/api/auth/login" || pathname == "/api/auth/refresh" || pathname == "/api/auth/setup");
         const hasAuthorization = req.has("authorization");
-        auto actor = isApi ? caller(req, true) : browser(req, true);
+        auto actor = caller(req, true);
         const viaToken = !actor.isNull && !actor.get.interactive;
-        if (isApi && hasAuthorization && actor.isNull)
+        if (hasAuthorization && actor.isNull)
         {
             auto reply = json(401, refusal("Invalid access token"));
             reply.headers["WWW-Authenticate"] = `Bearer realm="Headcount", error="invalid_token"`;
@@ -486,36 +510,9 @@ final class Web
         const method = viaToken && req.method == "HEAD" ? "GET" : req.method;
         if (viaToken && actor.get.scope_ == TokenScope.read && method != "GET") return json(403, refusal("Read-only access token"));
 
-        // The root answers without a redirect even when signed out: a deployment probe relies on it.
-        if (req.method == "GET" && (pathname == "/login" || (pathname == "/" && actor.isNull)))
-        {
-            auto file = files.file("login.html");
-            if (file.isNull)
-            {
-                if (pathname != "/") return missingFile();
-                auto note = Json.emptyObject;
-                note["ok"] = true;
-                note["web_ui"] = false;
-                note["message"] = "Web sign-in page unavailable. Check the Serve web directory.";
-                return json(200, note);
-            }
-            import std.array : replace;
-
-            const first = store.hasUsers ? "" : "<p>Set up the first administrator from the Serve host with <code>headcount auth-bootstrap</code>.</p>";
-            auto reply = html(200, (cast(string) file.get.content).replace("<!--bootstrap-->", first));
-            reply.headers["Content-Security-Policy"] = AUTH_PAGE_POLICY;
-            return reply;
-        }
-        if (actor.isNull && !credentialExchange)
-        {
-            if (isApi || req.method != "GET") return json(401, refusal("Sign in required"));
-            import std.uri : encodeComponent;
-
-            const company = pathname.matchFirst(ctRegex!`^/c/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/?$`);
-            return redirect(303, "/login" ~ (company.empty ? "" : "?next=" ~ encodeComponent(pathname.endsWith("/") ? pathname : pathname ~ "/")));
-        }
+        if (actor.isNull && !credentialExchange) return json(401, refusal("Sign in required"));
         // A cookie rides along on requests a hostile page starts; anything that acts must come from our own pages.
-        if ((!isApi || !hasAuthorization) && !credentialExchange && (serverApi || req.has("origin") || req.method == "POST")
+        if (!hasAuthorization && !credentialExchange && (serverApi || req.has("origin") || req.method == "POST")
             && (req.header("origin") != origin || !req.once("origin")))
             return json(403, refusal("Cross-origin request refused"));
         // An archive is sent as it is. The page that sends it has shown its origin above.
@@ -558,69 +555,26 @@ final class Web
             return json(200, list);
         }
         auto scoped = pathname.matchFirst(ctRegex!`^/api/company/([a-zA-Z0-9._-]+)(/.*)?$`);
-        auto paged = pathname.matchFirst(ctRegex!`^/c/([a-zA-Z0-9._-]+)(/.*)?$`);
-        const selected = !scoped.empty ? scoped[1] : !paged.empty ? paged[1] : null;
+        const selected = scoped.empty ? null : scoped[1];
         auto chosen = selected is null ? mounts[0 .. 1] : mounts.filter!(m => m.id == selected).array;
         auto staff = chosen.length ? staffOf(who, chosen[0]) : Nullable!Staff.init;
-        if ((selected !is null && (!chosen.length || staff.isNull)) || (pathname.startsWith("/api/company/") && scoped.empty) || (pathname.startsWith("/c/") && paged.empty))
+        if ((selected !is null && (!chosen.length || staff.isNull)) || (pathname.startsWith("/api/company/") && scoped.empty))
             return json(404, refusal("Unknown company"));
         const path = scoped.empty ? pathname : "/api" ~ scoped[2];
         if (!scoped.empty && (path == "/api" || !path.matchFirst(ctRegex!`^/api/(?:companies|company-registry|auth|serve)(?:/|$)`).empty))
             return json(404, refusal("Not found"));
-        if (path == "/companies" || path.startsWith("/companies/")) return json(404, refusal("Not found"));
-
-        if ((req.method == "GET" || req.method == "HEAD") && !webPath.isNull)
-            return clientPage(who, pathname, webPath.get, paged.empty ? null : paged[1], !paged.empty && paged[2].length > 0, !staff.isNull);
         if (staff.isNull) return json(404, refusal("Unknown company"));
         if (req.method == "GET" && path == "/api/events") return events(req, who, chosen[0], staff.get.id);
         return companyRoute(req, method, path, who, chosen[0], staff.get.id);
     }
 
-    // The client's pages and assets. Every company URL serves the same app; it reads its company from the address.
-    private Reply clientPage(const Principal who, string pathname, string webPath, string company, bool beyondRoot, bool member)
-    {
-        if (pathname == "/account")
-        {
-            auto file = files.file("serve-users.html");
-            if (file.isNull) return missingFile();
-            auto reply = webFile(file.get);
-            reply.headers["Content-Security-Policy"] = AUTH_PAGE_POLICY;
-            return reply;
-        }
-        import std.array : join;
-
-        const name = company is null ? webPath : webPath.split("/")[2 .. $].join("/");
-        if (name == "assets" || name.startsWith("assets/") || !name.matchFirst(ctRegex!`\.[^/]+$`).empty)
-        {
-            // The sign-in and account pages are served only through their own routes.
-            if (!name.matchFirst(ctRegex!(`(?:^|/)(?:login|serve-users)\.html$`, "i")).empty || (!member && name.toLower.endsWith(".html"))) return missingFile();
-            auto file = files.file(name);
-            return file.isNull ? missingFile() : webFile(file.get);
-        }
-        // A folder with a page of its own opens that.
-        if (company is null && member && name.length)
-        {
-            auto own = files.file(name ~ "/index.html");
-            if (!own.isNull) return pathname.endsWith("/") ? webFile(own.get) : redirect(308, pathname ~ "/");
-        }
-        if (company !is null && !beyondRoot) return redirect(308, "/c/" ~ company ~ "/");
-        if (!member)
-        {
-            auto first = visible(who);
-            if (first.length) return redirect(303, "/c/" ~ first[0].id ~ "/");
-            return html(403, `<!doctype html><meta charset="utf-8"><title>Company access</title><p>No company access. Ask a Serve administrator for a grant.</p><p><a href="/account">Account settings</a></p>`);
-        }
-        auto file = files.file("index.html");
-        return file.isNull ? missingFile() : webFile(file.get);
-    }
-
-    // What another server asks for a company it is paired with. Whatever is wrong, the refusal is the same.
+    // What another server asks for a company it has access to. Whatever is wrong, the refusal is the same.
     private Reply peer(Request req, string what)
     {
         // Much is read only from a server that has just shown its key; from anyone else, a few lines.
         enum SHORT = 16 * 1024, LONGEST = 4 * 1024 * 1024;
         auto said = PeerAnswer(403, PAIR_REFUSED);
-        if (pairs !is null && req.method == "POST" && req.read !is null && req.header(PROOF.toLower).length == 64)
+        if (pairs !is null && req.method == "POST" && req.read !is null && req.header(PROOF.toLower).length == SIGNATURE_LENGTH)
         {
             string asked;
             try asked = req.read(what == "exchange" && pairs.expecting(req.header(PAIR.toLower)) ? LONGEST : SHORT);
@@ -743,10 +697,10 @@ final class Web
 
     // ── a user's own account ──
 
-    // Whether this caller may set the server up: it is new, and only somebody at this machine can have started it.
+    // Whether this caller may set the server up: it is new, or was stopped in the middle of its setup, and only somebody at this machine can have started it.
     private bool canSetUp(const Request req, string origin)
     {
-        return atThisMachine(req, origin) && mounts.length == 1 && !store.hasUsers && mounts[0].company.unfounded;
+        return atThisMachine(req, origin) && mounts.length == 1 && !store.hasUsers && (mounts[0].company.unfounded || !mounts[0].company.unfinished.isNull);
     }
 
     // Where a caller is. A public server is reached through a proxy on this machine, which adds to a list who it took the request from.
@@ -772,11 +726,14 @@ final class Web
         auto grants = [Grant.init];
         store.createUser(founder, Nullable!(Grant[])(grants), {
             if (store.hasUsers) throw new SignInError(ALREADY_SET_UP, 409);
-            const person = mounts[0].company.establish(Founding(company, founder.username, founder.display_name));
-            if (startsPaused) mounts[0].company.sessions.holdAll(person, true);
-            mounts[0] = Mount(mounts[0].company.context.id, company.strip, mounts[0].company);
-            grants[0] = Grant(0, mounts[0].id, person.value);
+            const founding = Founding(company, founder.username, founder.display_name, true);
+            auto here = mounts[0].company;
+            auto made = here.unfounded && founds !is null ? founds(founding) : Opened(here, company.strip, here.unfounded ? here.establish(founding) : here.resume(founding));
+            if (startsPaused) made.company.sessions.holdAll(made.operator, true);
+            mounts[0] = Mount(made.company.context.id, made.name, made.company);
+            grants[0] = Grant(0, mounts[0].id, made.operator.value);
         });
+        mounts[0].company.finished();
     }
 
     private Reply accountRoute(Request req, string path, string origin, Nullable!Principal actor)
@@ -968,6 +925,7 @@ final class Web
             }).array);
             view["grants"] = serializeToJson(store.grants);
             view["companies"] = named(mounts);
+            view["adds_companies"] = noRoom is null;
             return json(200, view);
         }
         if (method != "GET" && method != "POST") return json(404, refusal("Not found"));
@@ -999,6 +957,18 @@ final class Web
             result["revoked"] = store.revokeTokens(requireAdmin(req).id, field!long(input, "user_id"), field!long(input, "token_id", 0));
             sweep();
             return json(200, result);
+        case "/api/serve/admin/companies":
+            // Another company, with the administrator who asks for it as its first person.
+            auto input = strict(body(req, 16_384), "name", "handle");
+            const admin = requireAdmin(req);
+            if (noRoom !is null) throw new SignInError(noRoom, 409);
+            auto made = founds(Founding(field!string(input, "name"), field!string(input, "handle", admin.username), admin.display_name));
+            mounts ~= Mount(made.company.context.id, made.name, made.company);
+            store.setGrant(admin.id, made.company.context.id, Nullable!long(made.operator.value));
+            sweep();
+            auto added = named(mounts[$ - 1 .. $])[0];
+            added["staff_handle"] = made.company.org.staff(made.operator).handle;
+            return json(200, added);
         case "/api/serve/admin/grants":
             auto input = strict(body(req, 16_384), "user_id", "company_id", "staff_handle");
             requireAdmin(req);
@@ -1055,9 +1025,31 @@ final class Web
         case "/api/serve/update", "/api/serve/update/check", "/api/serve/update/install", "/api/serve/update/upload", "/api/serve/update/back", "/api/serve/update/automatic":
             return updateRoute(req, method, path["/api/serve/update".length .. $]);
         case "/api/serve/settings":
+            if (method == "POST")
+            {
+                auto wanted = strict(body(req, 65_536), "changes")["changes"];
+                // Without any this only answers: a browser says where a page came from when it posts, and not when it gets.
+                if (wanted.type == Json.Type.undefined) wanted = Json.emptyObject;
+                if (wanted.type != Json.Type.object) throw new SignInError("Give changes: each setting's key with its new value, or null to take it out.");
+                string[string] changes;
+                foreach (string key, value; wanted)
+                {
+                    if (value.type == Json.Type.null_) changes[key] = null;
+                    else if (value.type == Json.Type.string) changes[key] = value.get!string.length ? value.get!string : "";
+                    else if (value.type == Json.Type.int_ || value.type == Json.Type.bool_) changes[key] = value.toString;
+                    else throw new SignInError("\"" ~ key ~ "\" must be given as a text, a whole number, true, false or null.");
+                }
+                import headcount.config : ConfigError;
+
+                if (changes.length && settings is null) break;
+                if (changes.length) try settings.change(changes, admin.username);
+                catch (ConfigError e) throw new SignInError(e.msg);
+            }
             Json[] rows;
-            foreach (s; settings) rows ~= Json(["key": Json(s[0]), "observed": Json(s[1])]);
-            return json(200, Json(["rows": Json(rows)]));
+            if (facts !is null) foreach (s; facts()) rows ~= Json(["key": Json(s[0]), "observed": Json(s[1])]);
+            auto shown = settings is null ? Json.emptyObject : settings.view();
+            shown["rows"] = Json(rows);
+            return json(200, shown);
         case "/api/serve/pause":
             if (method != "POST") break;
             company.sessions.holdAll(answerable(admin), field!bool(strict(body(req, 16_384), "paused"), "paused"));
@@ -1142,11 +1134,23 @@ final class Web
             auto still = staffOf(current.get, mount);
             return !still.isNull && still.get.id == staff;
         };
+        stream.company = mount.company.uid;
+        stream.managing = () {
+            if (!who.interactive || !stream.valid()) return false;
+            return mount.company.org.canManage(mount.company.org.staff(staff));
+        };
         streams ~= stream;
         auto reply = Reply(200, "text/event-stream; charset=utf-8");
         reply.headers["X-Accel-Buffering"] = "no";
         reply.stream = stream;
         return reply;
+    }
+
+    /// Tell the managers of a company who have a page open that a request for access has changed: which one, and nothing of it.
+    void accessChanged(string company, string request)
+    {
+        foreach (stream; streams)
+            if (!stream.ended && stream.company == company && stream.managing()) stream.news ~= "event: access.changed\ndata: " ~ Json(["request": Json(request)]).toString ~ "\n\n";
     }
 
     /// End every event stream whose credential is no longer good. Called whenever sessions, tokens or grants change.
@@ -1199,12 +1203,13 @@ unittest
     import std.process : thisProcessID;
 
     import headcount.company.context : CompanyContext, realPath;
+    import headcount.company.org : Hire;
     import headcount.db : DB;
 
     const dir = buildPath(realPath(tempDir), "headcount-setup-test-" ~ thisProcessID.to!string);
     scope (exit) if (exists(dir)) rmdirRecurse(dir);
-    mkdirRecurse(dir);
-    write(buildPath(dir, "index.html"), "<p>app");
+    mkdirRecurse(buildPath(dir, "app"));
+    write(buildPath(dir, "app", "index.html"), "<p>app");
     auto company = new Company(new DB(new CompanyContext(buildPath(dir, "company"))));
     scope (exit) company.close();
     auto store = new SignIn(buildPath(dir, "auth.db"));
@@ -1251,6 +1256,87 @@ unittest
     assert(answer["server_id"] == "s-1" && reply(web.serve(mine))["companies"][0]["uid"] == list[0]["uid"]);
     assert(store.users.length == 1 && store.users[0].is_server_admin && !company.sessions.hold().isNull);
     assert(status["setup"] == false && status["bootstrapped"] == true && web.serve(ask()).status == 409);
+
+    // An administrator adds another company and is in it at once. A server that can hold no other says so.
+    Reply add(string input, string token = answer["token"].get!string)
+    {
+        auto req = testRequest("POST", "/api/serve/admin/companies", null, input);
+        if (token.length) req.headers["authorization"] = ["Bearer " ~ token];
+        return web.serve(req);
+    }
+
+    bool adds()
+    {
+        auto req = testRequest("POST", "/api/serve/admin", null, "{}");
+        req.headers["authorization"] = mine.headers["authorization"];
+        return reply(web.serve(req))["adds_companies"].get!bool;
+    }
+
+    assert(add(`{"name":"Bolt"}`, null).status == 401 && add(`{"name":"Bolt"}`).status == 409 && add(`{"name":"Bolt","home":"/etc"}`).status == 400 && !adds);
+    Company bolt;
+    scope (exit) if (bolt !is null) bolt.close();
+    web.founds = (const Founding given) {
+        assert(given == Founding("Bolt", "ada", "Ada Lovelace"));
+        bolt = new Company(new DB(new CompanyContext(buildPath(dir, "bolt"))));
+        const founder = bolt.establish(given);
+        return Opened(bolt, given.company, founder);
+    };
+    web.noRoom = null;
+    assert(adds);
+    const added = reply(add(`{"name":"Bolt"}`));
+    assert(added["id"] == "bolt" && added["name"] == "Bolt" && added["staff_handle"] == "ada", added.toString);
+    assert(reply(web.serve(mine))["companies"].length == 2);
+    auto there = testRequest("GET", "/api/company/bolt/state");
+    there.headers["authorization"] = mine.headers["authorization"];
+    assert(web.serve(there).status != 403 && web.serve(there).status != 401);
+
+    // A server that is stopped with its first company listed and no user stored can still be set up when it starts again.
+    import std.exception : collectExceptionMsg;
+    import headcount.company.registry : addCompany, openAll, readRegistry;
+
+    const place = buildPath(dir, "serve");
+    mkdirRecurse(place);
+    auto early = new SignIn(buildPath(place, "auth.db"));
+    early.hasher = store.hasher;
+    auto empty = new Company(new DB(new CompanyContext(buildPath(place, "company"))));
+    web = new Web(early, [Mount(empty.context.id, "Headcount", empty)], new WebFiles(dir));
+    web.founds = (const Founding given) {
+        addCompany(place, null, Founding("Acmee", given.handle, given.name, given.setsUp)).company.close();
+        throw new Exception("stopped");
+    };
+    collectExceptionMsg(web.serve(ask()));
+    assert(!early.hasUsers && buildPath(place, "companies.json").exists);
+    empty.close();
+    early.close();
+    auto late = new SignIn(buildPath(place, "auth.db"));
+    scope (exit) late.close();
+    late.hasher = store.hasher;
+    auto again = openAll(readRegistry(buildPath(place, "companies.json")));
+    auto cut = again[0].company;
+    scope (exit) cut.close();
+    const first = again[0].operator;
+    web = new Web(late, [Mount(cut.context.id, "Acmee", cut)], new WebFiles(dir));
+    web.founds = (const Founding) { assert(false); };
+    assert(status["setup"] == true);
+    auto done = web.serve(ask("correct horse battery", "adam", `,"mode":"token"`));
+    assert(done.status == 200 && status["setup"] == false && late.staffGrant(late.users[0].id, "acmee").get == first.value, done.text);
+    mine.headers["authorization"] = ["Bearer " ~ reply(done)["token"].get!string];
+    assert(reply(web.serve(mine))["companies"][0]["name"] == "Acme Ltd");
+
+    // Its setup is over with that. A company that is founded is nobody's to take, though its founder is alone there and the server has no users.
+    auto none = new SignIn(buildPath(dir, "none.db"));
+    scope (exit) none.close();
+    none.hasher = store.hasher;
+    web = new Web(none, [Mount(cut.context.id, "Acmee", cut)], new WebFiles(dir));
+    assert(status["setup"] == false && web.serve(ask()).status == 409 && !none.hasUsers && cut.org.staff(first).name == "Ada Lovelace");
+    // Nor is one whose setup was cut short, once somebody else is there.
+    auto other = new Company(new DB(new CompanyContext(buildPath(dir, "other"))));
+    scope (exit) other.close();
+    other.establish(Founding("Cog", "ada", "Ada", true));
+    web = new Web(none, [Mount(other.context.id, "Cog", other)], new WebFiles(dir));
+    assert(status["setup"] == true);
+    other.org.hire(Hire(handle: "bob", name: "Bob", kind: StaffKind.human, position: "director"));
+    assert(status["setup"] == false && web.serve(ask()).status == 409);
 }
 
 unittest
@@ -1270,12 +1356,10 @@ unittest
         assert(collectExceptionMsg(exactOrigin(bad, "X")) == "X requires an exact HTTPS origin or an HTTP loopback origin.", bad);
 
     const dir = buildPath(tempDir, "headcount-web-test-" ~ thisProcessID.to!string);
-    mkdirRecurse(buildPath(dir, "assets"));
+    foreach (folder; ["app", "core"]) mkdirRecurse(buildPath(dir, folder));
     scope (exit) rmdirRecurse(dir);
-    write(buildPath(dir, "index.html"), "<p>app");
-    write(buildPath(dir, "login.html"), "<p>sign in<!--bootstrap-->");
-    write(buildPath(dir, "serve-users.html"), "<p>account");
-    write(buildPath(dir, "assets", "app.js"), "1");
+    write(buildPath(dir, "app", "index.html"), "<p>app");
+    write(buildPath(dir, "core", "api.js"), "1");
 
     auto company = testCompany();
     scope (exit) company.db.close();
@@ -1311,15 +1395,24 @@ unittest
     assert(web.serve(elsewhere).status == 400 && web.serve(testRequest("GET", "//x")).status == 400);
     assert(web.serve(testRequest("GET", "/../secret")).status == 404);
 
-    // Signed out: the sign-in page, a note to bootstrap, and nothing else.
-    auto front = web.serve(testRequest("GET", "/"));
-    assert(front.status == 200 && front.text == "<p>sign in<p>Set up the first administrator from the Serve host with <code>headcount auth-bootstrap</code>.</p>"
-        && front.headers["Content-Security-Policy"].length && front.headers["X-Frame-Options"] == "DENY");
+    // Signed out: the client, which asks for the sign-in itself, and nothing else. Other addresses lead to it.
+    auto front = web.serve(testRequest("GET", "/app/"));
+    assert(front.status == 200 && front.text == "<p>app" && front.type == "text/html; charset=utf-8" && front.headers["X-Frame-Options"] == "DENY" && front.headers["Cache-Control"] == "no-cache");
+    auto again = testRequest("GET", "/app/");
+    again.headers["if-none-match"] = [front.headers["ETag"]];
+    assert(web.serve(again).status == 304 && !web.serve(again).content.length);
+    assert(web.serve(testRequest("GET", "/core/api.js")).type == "text/javascript; charset=utf-8" && web.serve(testRequest("GET", "/core/none.js")).status == 404);
+    foreach (from, to; ["/": "/app/#/", "/login": "/app/#/", "/account": "/app/#/", "/c/main/": "/app/#/main"])
+    {
+        auto way = web.serve(testRequest("GET", from));
+        assert(way.status == 302 && way.headers["Location"] == to && way.headers["Cache-Control"] == "no-store", from);
+    }
+    assert(web.serve(testRequest("POST", "/", null, "{}")).status == 405);
     assert(reply(web.serve(testRequest("GET", "/api/auth/status")))["bootstrapped"] == false);
     assert(web.serve(testRequest("GET", "/api/companies")).status == 401);
-    auto toCompany = web.serve(testRequest("GET", "/c/main"));
-    assert(toCompany.status == 303 && toCompany.headers["Location"] == "/login?next=%2Fc%2Fmain%2F");
-    assert(web.serve(testRequest("GET", "/assets/app.js")).status == 303);
+    // Without a client the root says so, and the API is the same.
+    auto pageless = new Web(store, [Mount("main", "Main", company)], new WebFiles);
+    assert(reply(pageless.serve(testRequest("GET", "/")))["web_ui"] == false && pageless.serve(testRequest("GET", "/app/")).status == 404 && pageless.serve(testRequest("POST", "/", null, "{}")).status == 405 && pageless.serve(testRequest("GET", "/api/companies")).status == 401);
 
     // Signing in sets a cookie; a wrong password, a foreign origin and a non-JSON body are refused.
     store.createUser(Registration("manu", Nullable!string.init, "Manu", "correct horse battery"), Nullable!(Grant[])([Grant(0, "main", manu.value)]));
@@ -1337,13 +1430,10 @@ unittest
     auto me = reply(web.serve(testRequest("GET", "/api/auth/me", cookie)));
     assert(me["username"] == "manu" && me["is_server_admin"] == 1 && me["session_id"] == 1 && me["server"]["id"] == "s-2" && me["server"]["name"] == "PC");
 
-    // Signed in: companies, pages, assets, and the company's API by either address.
+    // Signed in: companies, the client as before, and the company's API by either address.
     assert(reply(web.serve(testRequest("GET", "/api/companies", cookie)))["companies"][0]["name"] == "Main");
-    assert(web.serve(testRequest("GET", "/", cookie)).text == "<p>app" && web.serve(testRequest("GET", "/c/main/", cookie)).text == "<p>app");
-    assert(web.serve(testRequest("GET", "/c/main", cookie)).headers["Location"] == "/c/main/");
-    assert(web.serve(testRequest("GET", "/c/main/assets/app.js", cookie)).type == "text/javascript; charset=utf-8");
-    assert(web.serve(testRequest("GET", "/login.html", cookie)).status == 404 && web.serve(testRequest("GET", "/account", cookie)).text == "<p>account");
-    assert(web.serve(testRequest("GET", "/c/other/", cookie)).status == 404 && web.serve(testRequest("GET", "/api/company/other/whoami", cookie)).status == 404);
+    assert(web.serve(testRequest("GET", "/app/", cookie)).text == "<p>app" && web.serve(testRequest("GET", "/", cookie)).headers["Location"] == "/app/#/");
+    assert(web.serve(testRequest("GET", "/api/company/other/whoami", cookie)).status == 404);
     auto self = reply(web.serve(testRequest("GET", "/api/whoami", cookie)));
     assert(self["handle"] == "manu" && self["write"] == true);
     assert(reply(web.serve(testRequest("GET", "/api/company/main/whoami", cookie)))["handle"] == "manu");
@@ -1412,14 +1502,39 @@ unittest
     auto host = new Runs;
     company.host.running = host;
     scope (exit) company.host.running = null;
-    web.settings = [["Serve home", "D:\\serve"]];
+    web.facts = () => [["Serve home", "D:\\serve"]];
     assert(web.serve(testRequest("POST", "/api/serve/status", bobCookie, "{}")).status == 403);
     assert(control("status")["paused"].type == Json.Type.null_ && control("status")["restart_requested"] == false && control("settings")["rows"][0]["observed"] == "D:\\serve");
+    // Its settings are the administrators' to change, while it runs.
+    {
+        import std.file : exists, readText, remove, tempDir, write;
+        import std.path : buildPath;
+
+        const file = buildPath(tempDir, "headcount-web-settings.conf");
+        if (file.exists) remove(file);
+        scope (exit) if (file.exists) remove(file);
+        web.settings = new LiveSettings(file, null, null);
+        scope (exit) web.settings = null;
+        string model;
+        web.settings.on("model", (value) { return { model = value; }; });
+        const changed = control("settings", `{"changes":{"model":"haiku","max_agents":20,"port":4791}}`);
+        assert(model == "haiku" && readText(file).canFind("max_agents = 20\n") && changed["restart_needed"] == true && changed["rows"].length == 1 && changed["settings"].length > 20);
+        assert(control("settings", `{"changes":{"model":null,"port":null}}`)["restart_needed"] == false && model is null && readText(file) == "max_agents = 20\n");
+        // It is told without a change too, also what is wrong with the file.
+        write(file, "what\n");
+        foreach (asked; [`{}`, `{"changes":{}}`]) assert(control("settings", asked)["fault"].type == Json.Type.string);
+        write(file, "max_agents = 20\n");
+        assert(control("settings", `{}`)["fault"].type == Json.Type.undefined);
+        auto refused = web.serve(testRequest("POST", "/api/serve/settings", cookie, `{"changes":{"max_agents":"none"}}`));
+        assert(refused.status == 400 && reply(refused)["error"].get!string.startsWith(`"max_agents" must be a whole number`));
+        assert(web.serve(testRequest("POST", "/api/serve/settings", bobCookie, `{"changes":{"max_agents":1}}`)).status == 403 && readText(file) == "max_agents = 20\n");
+        assert(web.serve(testRequest("POST", "/api/serve/settings", cookie, `{"changes":[1]}`)).status == 400);
+    }
     assert(control("pause", `{"paused":true}`)["paused"]["paused_by"] == "manu" && !company.sessions.hold.isNull);
     assert(control("pause", `{"paused":false}`)["paused"].type == Json.Type.null_ && company.sessions.hold.isNull);
     assert(control("restart", `{"dry_run":true}`)["requested"] == false && !host.asked);
     assert(control("restart", `{"dry_run":false}`)["requested"] == true && host.asked && control("status")["restart_requested"] == true);
-    assert(web.serve(testRequest("GET", "/", bobCookie)).status == 403 && web.serve(testRequest("GET", "/api/whoami", bobCookie)).status == 404);
+    assert(web.serve(testRequest("GET", "/api/whoami", bobCookie)).status == 404);
 
     // It is updated from here only when its service runs it, and only by them.
     {
@@ -1571,9 +1686,9 @@ unittest
     // Nobody who is not signed in reaches anything, whatever is asked for and however. One route takes every path there is and
     // tells that it was reached, so that it does not matter which routes the server has.
     const dir = buildPath(tempDir, "headcount-closed-test-" ~ randomUUID().toString);
-    mkdirRecurse(buildPath(dir, "assets"));
+    mkdirRecurse(buildPath(dir, "app"));
     scope (exit) rmdirRecurse(dir);
-    foreach (name; ["index.html", "login.html", "serve-users.html", "assets/app.js"]) write(buildPath(dir, name), "SECRET " ~ name);
+    write(buildPath(dir, "app", "index.html"), "CLIENT");
     auto company = testCompany();
     scope (exit) company.db.close();
     const manu = company.org.hire(Hire(handle: "manu", kind: StaffKind.human)).id, bob = company.org.hire(Hire(handle: "bob", kind: StaffKind.human)).id;
@@ -1618,12 +1733,12 @@ unittest
         Shown("Bearer " ~ good ~ " "), Shown(good), Shown("Bearer hc_sess_" ~ "0".replicate(43)), Shown("Bearer hc_pat_" ~ "0".replicate(43)),
         Shown("Bearer " ~ ended, null, true), Shown("Bearer " ~ revoked, null, true), Shown("Bearer " ~ stopped, null, true), Shown("Bearer " ~ stoppedToken, null, true),
         Shown(null, endedCookie), Shown(null, stoppedCookie), Shown(null, good), Shown(null, "x")];
-    const paths = ["/", "/login", "/account", "/index.html", "/serve-users.html", "/assets/app.js", "/c/main", "/c/main/", "/c/main/assets/app.js", "/companies", "/favicon.ico", "/.env", "/wp-login.php",
+    const paths = ["/", "/login", "/account", "/app", "/app/", "/app/index.html", "/app/none.js", "/auth.db", "/c/main", "/c/main/", "/c/main/state", "/companies", "/favicon.ico", "/.env", "/wp-login.php",
         "/api", "/api/", "/api/state", "/api/companies", "/api/company-registry", "/api/company/main/state", "/api/company/main/", "/api/company/none/state", "/api/company/main/tool/staff_hire", "/api/events",
         "/api/company/main/events", "/api/attachment/A-1", "/api/serve", "/api/serve/admin", "/api/serve/admin/users", "/api/serve/admin/users/1/tokens", "/api/serve/status", "/api/serve/settings", "/api/serve/pause",
         "/api/serve/restart", "/api/serve/update", "/api/serve/update/install", "/api/serve/update/upload", "/api/serve/update/back", "/api/serve/update/automatic", "/api/auth/me", "/api/auth/sessions", "/api/auth/sessions/revoke",
         "/api/auth/tokens", "/api/auth/tokens/revoke", "/api/auth/logout", "/api/auth/setup", "/api/auth/status/", "/api/auth/login/", "/api/AUTH/login", "/api//state", "/api/../api/state", "/api/%2e%2e/state",
-        "/api/peer/accept", "/api/peer/hello", "/api/peer/exchange", "/api/state?token=" ~ good, "/api/state#x", "/api/state;x", "//api/state", "http://127.0.0.1:4780/api/state", "*", ""];
+        "/api/peer/prepare", "/api/peer/hello", "/api/peer/exchange", "/api/state?token=" ~ good, "/api/state#x", "/api/state;x", "//api/state", "http://127.0.0.1:4780/api/state", "*", ""];
     foreach (openly; [true, false])
     {
         if (!openly) web.publicOrigin = "https://hc.example.com";
@@ -1640,10 +1755,10 @@ unittest
                         auto reply = web.serve(req);
                         const what = method ~ " " ~ path ~ " to " ~ host ~ " by " ~ who.authorization ~ who.cookie ~ ": " ~ reply.status.to!string ~ " " ~ reply.text;
                         assert(reached is null && !("Set-Cookie" in reply.headers) && reply.stream is null, what);
-                        // The sign-in page is all there is to see, and that only here.
-                        const signInPage = openly && method == "GET" && (path == "/login" || path == "/");
-                        assert(!reply.text.canFind("SECRET") || (signInPage && reply.text.startsWith("SECRET login.html")), what);
-                        assert(reply.status >= 400 || signInPage || (openly && reply.status == 303 && reply.headers["Location"].startsWith("/login")), what);
+                        // The client is all there is to see, and that only here. Every other page leads to it.
+                        const page = openly && host != "elsewhere.example" && ["GET", "HEAD"].canFind(method) && !path.startsWith("/api");
+                        assert(!reply.text.canFind("SECRET") && (!reply.text.canFind("CLIENT") || (page && path.startsWith("/app/"))), what);
+                        assert(reply.status >= 400 || (page && (reply.status == 200 || reply.headers["Location"].startsWith("/app/"))), what);
                         if (openly) continue;
                         // At a public address a stranger is told nothing at all; only who once was signed in learns that this has ended.
                         const told = who.ours && host != "elsewhere.example" && path.startsWith("/api/") && !path.startsWith("/api/peer/");
@@ -1828,9 +1943,12 @@ auto listen(Web web, string address = "127.0.0.1")
             {
                 sleep(500.msecs);
                 if (stream.ended || !res.connected) break;
-                if (tick % 6) continue;
+                if (tick % 6 && !stream.news.length) continue;
                 if (!stream.valid()) break;
-                writer.write(": heartbeat\n\n");
+                auto news = stream.news;
+                stream.news = null;
+                foreach (line; news) writer.write(line);
+                if (!news.length) writer.write(": heartbeat\n\n");
                 writer.flush();
             }
         }
@@ -1841,7 +1959,7 @@ auto listen(Web web, string address = "127.0.0.1")
     });
 }
 
-// Whoever manages a company pairs it with another, signed in at a browser. Another server is answered only for a key.
+// Whoever manages a company asks for access to another and grants it, signed in at a browser. Another server is answered only for a key.
 unittest
 {
     import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
@@ -1849,14 +1967,18 @@ unittest
     import std.process : thisProcessID;
 
     import headcount.company : testCompany;
+    import headcount.company.events : InboxOptions;
     import headcount.company.org : Hire;
     import headcount.forge.http : Answer, Ask;
-    import headcount.pairs : Line, Party;
+    import headcount.pairs : By, give, Line, Party;
     import headcount.web.api : companyRoutes;
 
+    import std.array : replicate;
+
+    enum NO_PROOF = replicate("A", SIGNATURE_LENGTH); // it has the length of a signature, and is none
     const dir = buildPath(tempDir, "headcount-pairs-web-test-" ~ thisProcessID.to!string);
-    mkdirRecurse(dir);
-    write(buildPath(dir, "index.html"), "<p>app");
+    mkdirRecurse(buildPath(dir, "app"));
+    write(buildPath(dir, "app", "index.html"), "<p>app");
     scope (exit) rmdirRecurse(dir);
     auto main = testCompany(), other = testCompany();
     scope (exit)
@@ -1890,13 +2012,21 @@ unittest
     main.pairs = pairs;
     other.pairs = pairs;
     Json reply(Reply r) => parseJsonString(r.text);
+    pairs.manages = (string uid, long staff) {
+        auto c = uid == main.uid ? main : other;
+        return c.org.canManage(c.org.staff(StaffId(staff))) && store.reached(uid == main.uid ? "main" : "other", staff);
+    };
+    pairs.told = (string uid, string request, string type, string line, bool asked) {
+        (uid == main.uid ? main : other).events.access(request, type, line, asked);
+        web.accessChanged(uid, request);
+    };
 
-    // Nobody signed in sees a company's pairs; its manager does, signed in at a browser; the same person's access token does not.
-    assert(web.serve(testRequest("GET", "/api/company/main/pairs")).status == 401);
+    // Nobody signed in sees what access a company has; its manager does, signed in at a browser; the same person's access token does not.
+    assert(web.serve(testRequest("GET", "/api/company/main/access")).status == 401);
     auto signedIn = web.serve(testRequest("POST", "/api/auth/login", null, `{"login":"manu","password":"correct horse battery"}`));
     const cookie = signedIn.headers["Set-Cookie"]["headcount_session=".length .. $].split(";")[0];
-    auto none = reply(web.serve(testRequest("GET", "/api/company/main/pairs", cookie)));
-    assert(none["server"] == "s-9" && none["company"] == main.uid && none["operations"][0] == "chat" && none["pairs"].length == 0);
+    auto none = reply(web.serve(testRequest("GET", "/api/company/main/access", cookie)));
+    assert(none["server"] == "s-9" && none["company"] == main.uid && none["address"] == "https://here.example" && none["operations"][0] == "chat" && none["access"].length == 0);
     const token = reply(web.serve(testRequest("POST", "/api/auth/tokens", cookie, `{"label":"script","scope":"read_write"}`)))["token"].get!string;
     Request scripted(string method, string target, string body = null)
     {
@@ -1906,98 +2036,86 @@ unittest
         return req;
     }
 
-    const wanted = `{"company":"` ~ other.uid ~ `"}`;
-    assert(web.serve(scripted("GET", "/api/company/main/pairs")).status == 403);
-    assert(reply(web.serve(scripted("POST", "/api/company/main/pairs/invite", wanted)))["error"] == "Interactive sign-in as a company manager required");
+    enum CHAT = `"permissions":{"ours":["chat"],"theirs":["chat"]}`;
+    const wanted = `{"to":{"company":"` ~ other.uid ~ `"},` ~ CHAT ~ `}`;
+    assert(web.serve(scripted("GET", "/api/company/main/access")).status == 403);
+    assert(reply(web.serve(scripted("POST", "/api/company/main/access/ask", wanted)))["error"] == "Interactive sign-in as a company manager required");
 
-    // An invitation is for the company it names, and is taken up by whoever manages that one.
-    auto invited = reply(web.serve(testRequest("POST", "/api/company/main/pairs/invite", cookie, wanted)));
-    const invitation = invited["invitation"].get!string;
-    assert(invitation.startsWith("hc_pair_") && invited["pair"].get!string.length == 36 && invited["until"].type == Json.Type.string);
-    const taken = `{"invitation":"` ~ invitation ~ `","name":"main"}`;
-    assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/accept", cookie, taken)))["error"] == "This invitation is for another company.");
-    assert(web.serve(scripted("POST", "/api/company/other/pairs/accept", taken)).status == 403);
-    // Whoever manages the company it is for can see what it says before taking it up. It holds no secret, and an access token is not shown it.
-    auto glance = reply(web.serve(testRequest("POST", "/api/company/other/pairs/read", cookie, taken)))["invitation"];
-    assert(glance.length == 6 && glance["pair"] == invited["pair"] && glance["from"]["company"] == main.uid && glance["from"]["id"] == "main" && glance["from"]["title"] == "Main"
-        && glance["local"] == true && glance["until"] == invited["until"] && glance["operations"][0] == "chat");
-    assert(web.serve(scripted("POST", "/api/company/other/pairs/read", taken)).status == 403
-        && reply(web.serve(testRequest("GET", "/api/company/other/pairs", cookie)))["pairs"].length == 0);
-    // Whoever manages one company is nobody in the other: its pairs are not theirs to see, make, take up, confirm or end, however often they try.
+    // A page that the manager of the other company has open is told at once that something lies there, and their inbox says what.
+    auto page = web.serve(testRequest("GET", "/api/company/other/events", cookie)).stream;
+    auto asked = reply(web.serve(testRequest("POST", "/api/company/main/access/ask", cookie, wanted)));
+    const request = asked["access"]["request"].get!string, one = `{"request":"` ~ request ~ `"}`;
+    assert(request.length == 36 && asked["again"] == false && asked["access"]["state"] == "asked" && asked["access"]["missing"][0] == "grant" && asked["access"]["identity"] == "checked"
+        && asked["access"]["asked_by"] == "manu" && asked["access"]["code"].type == Json.Type.null_ && asked["access"]["peer"]["title"] == "Other");
+    assert(page.news == ["event: access.changed\ndata: " ~ one ~ "\n\n"]);
+    const notice = other.events.inbox(there)[0].toJson;
+    assert(notice["type"] == "access.asked" && notice["target"]["type"] == "access" && notice["target"]["id"] == request && notice["body"] == "Main asks for access to your company: chat.");
+    assert(reply(web.serve(testRequest("POST", "/api/company/main/access/ask", cookie, wanted)))["again"] == true);
+    // Every kind of thing that can be sent without saying anything is refused in words.
+    foreach (what; ["ask", "check", "grant", "refuse", "withdraw", "end", "text", "open"])
+        foreach (nothing; ["{}", "[]", `{"to":1,"request":2,"permissions":"chat"}`])
+            assert(web.serve(testRequest("POST", "/api/company/other/access/" ~ what, cookie, nothing)).status == 400, what);
+
+    // Whoever manages one company is nobody in the other: its access is not theirs to see, ask for, grant or end, however often they try.
     const hers = main.org.hire(Hire(handle: "mona", kind: StaffKind.human)).id;
     store.setGrant(store.createUser(Registration("mona", Nullable!string.init, "Mona", "correct horse battery")), "main", Nullable!long(hers.value));
     auto monaIn = web.serve(testRequest("POST", "/api/auth/login", null, `{"login":"mona","password":"correct horse battery"}`));
     const mona = monaIn.headers["Set-Cookie"]["headcount_session=".length .. $].split(";")[0];
+    auto lies = reply(web.serve(testRequest("GET", "/api/company/other/access", cookie)))["access"][0];
+    const granting = `{"request":"` ~ request ~ `","terms":"` ~ lies["terms"].get!string ~ `","name":"main"}`;
     foreach (attempt; 0 .. 2)
     {
-        assert(web.serve(testRequest("GET", "/api/company/other/pairs", mona)).status == 404);
-        foreach (what; ["invite", "read", "accept", "confirm", "end"])
-            assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/" ~ what, mona, taken)))["error"] == "Unknown company");
-        assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/accept", mona, taken)))["error"] == "This invitation is for another company.");
+        assert(web.serve(testRequest("GET", "/api/company/other/access", mona)).status == 404 && web.serve(testRequest("GET", "/api/company/other/access/" ~ request, mona)).status == 404);
+        foreach (what; ["ask", "deliver", "check", "grant", "refuse", "withdraw", "end", "text", "open", "drop"])
+        {
+            assert(reply(web.serve(testRequest("POST", "/api/company/other/access/" ~ what, mona, granting)))["error"] == "Unknown company");
+            assert(web.serve(scripted("POST", "/api/company/other/access/" ~ what, granting)).status == (what == "deliver" ? 400 : 403), what);
+        }
+        assert(reply(web.serve(testRequest("POST", "/api/company/main/access/grant", mona, granting)))["error"] == "Your company asked for this. The other one has to grant it.");
     }
-    assert(reply(web.serve(testRequest("GET", "/api/company/other/pairs", cookie)))["pairs"].length == 0);
-    auto made = reply(web.serve(testRequest("POST", "/api/company/other/pairs/accept", cookie, taken)))["pair"];
-    assert(made["state"] == "active" && made["name"] == "main" && made["local"] == true && made["peer"]["id"] == "main" && made["peer"]["company"] == main.uid);
-    // What a manager is shown of a pair holds no key.
-    auto shown = web.serve(testRequest("GET", "/api/company/main/pairs", cookie));
-    assert(reply(shown)["pairs"][0]["state"] == "active" && reply(shown)["pairs"][0]["name"] == "other" && reply(shown)["pairs"][0].length == 13
-        && reply(shown)["pairs"][0]["code"].type == Json.Type.null_ && reply(shown)["pairs"][0]["address"].type == Json.Type.null_);
-    // Two companies of one server are known to it, and need no confirming; nor can an access token confirm anything.
-    const ending = `{"pair":"` ~ invited["pair"].get!string ~ `"}`;
-    assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/confirm", cookie, ending)))["error"] == "No acceptance of that pair waits to be confirmed here.");
-    assert(web.serve(scripted("POST", "/api/company/main/pairs/confirm", ending)).status == 403);
-    // Once they are a pair it is no different: tried again by an access token, or by the other company's manager, it is refused as before.
-    assert(web.serve(scripted("POST", "/api/company/other/pairs/accept", taken)).status == 403);
-    assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/end", mona, ending)))["error"] == "Unknown company");
-    assert(reply(web.serve(testRequest("GET", "/api/company/main/pairs", cookie)))["pairs"][0]["state"] == "active");
+    assert(reply(web.serve(scripted("POST", "/api/company/other/access/deliver", "{}")))["code"] == "not_member" && reply(web.serve(scripted("GET", "/api/company/main/access/" ~ request)))["code"] == "not_member");
+    assert(lies["state"] == "asked" && lies["direction"] == "received" && lies["asked_by"].type == Json.Type.null_);
+    // Granted with what was shown, and with nothing else.
+    auto stale = reply(web.serve(testRequest("POST", "/api/company/other/access/grant", cookie, one)));
+    assert(stale["ok"] == false && stale["code"] == "changed");
+    auto made = reply(web.serve(testRequest("POST", "/api/company/other/access/grant", cookie, granting)))["access"];
+    // Once somebody has answered it, no manager's inbox says any more that it waits for them.
+    assert(!other.events.inbox(there).any!(n => n.access == request) && other.events.inbox(there, InboxOptions(include_read: true)).any!(n => n.access == request));
+    assert(made["state"] == "active" && made["name"] == "main" && made["local"] == true && made["peer"]["id"] == "main" && made["granted_by"] == "manu" && made["missing"].length == 0);
+    assert(reply(web.serve(testRequest("GET", "/api/company/main/access", cookie)))["access"][0]["state"] == "active" && main.events.inbox(here)[0].access == request);
 
     // Another server signs in as nobody and is answered only for a key; a sign-in is no key, and every refusal reads the same.
-    foreach (asked; [testRequest("POST", "/api/peer/hello", null, `{"pair":"` ~ invited["pair"].get!string ~ `","word":"x"}`),
-            testRequest("POST", "/api/peer/accept", cookie, `{"pair":"` ~ invited["pair"].get!string ~ `"}`), testRequest("POST", "/api/peer/exchange", null, "not json"),
+    foreach (ask; [testRequest("POST", "/api/peer/hello", null, one), testRequest("POST", "/api/peer/done", cookie, one), testRequest("POST", "/api/peer/exchange", null, "not json"),
             testRequest("POST", "/api/peer/nonsense", null, "{}"), testRequest("GET", "/api/peer/hello")])
     {
-        asked.headers["x-headcount-proof"] = ["00000000000000000000000000000000000000000000000000000000000000ff"];
-        auto refused = web.serve(asked);
+        ask.headers["x-headcount-proof"] = [NO_PROOF];
+        auto refused = web.serve(ask);
         assert(refused.status == 403 && refused.text == PAIR_REFUSED && "X-Headcount-Proof" !in refused.headers);
     }
 
     // Either side's manager ends it.
-    assert(web.serve(scripted("POST", "/api/company/other/pairs/end", ending)).status == 403);
-    assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/end", cookie, ending)))["pair"]["state"] == "ended");
-    assert(reply(web.serve(testRequest("GET", "/api/company/main/pairs", cookie)))["pairs"][0]["state"] == "ended");
-
-    // A pair with a company of another server is made, and confirmed, by the same people and nobody else: that is settled here, before anything is sent anywhere.
-    const far = `{"server":"s-far","company":"uid-far","name":"far"}`;
-    assert(web.serve(scripted("POST", "/api/company/main/pairs/invite", far)).status == 403);
-    assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/invite", mona, far)))["error"] == "Unknown company");
-    auto farther = reply(web.serve(testRequest("POST", "/api/company/main/pairs/invite", mona, far)));
-    assert(farther["invitation"].get!string.startsWith("hc_pair_"));
-    const confirming = `{"pair":"` ~ farther["pair"].get!string ~ `","code":"AAAA-BBBB-CCCC"}`;
-    foreach (attempt; 0 .. 2)
-    {
-        assert(web.serve(scripted("POST", "/api/company/main/pairs/confirm", confirming)).status == 403);
-        assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/confirm", mona, confirming)))["error"] == "Unknown company");
-        assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/confirm", mona, confirming)))["error"] == "No acceptance of that pair waits to be confirmed here.");
-    }
+    assert(reply(web.serve(testRequest("POST", "/api/company/other/access/end", cookie, one)))["access"]["state"] == "ended");
+    assert(reply(web.serve(testRequest("GET", "/api/company/main/access", cookie)))["access"][0]["state"] == "ended");
+    assert(reply(web.serve(testRequest("POST", "/api/company/other/access/grant", cookie, granting)))["code"] == "over");
 
     // A manager sees which companies the chats of theirs are with, by what IDs to pair with them and how much waits, and may give up what waits. Nobody else.
     const chat = main.db.insert("INSERT INTO conversations (title,kind,created_by,created_at,updated_at) VALUES ('Across','chat',?,'2026-12-29T00:00:00.000Z','2026-12-29T00:00:00.000Z')", here);
     main.db.run("INSERT INTO peer_chats (conversation_id,link,local_staff,peer_company,peer_staff,peer_handle,peer_server,peer_uid) VALUES (?,'link-1',?,'other',0,'manu','s-9',?)", chat, here, other.uid);
     main.db.run("INSERT INTO peer_chat_outbox (delivery,conversation_id,message_id,opening,urgent) VALUES ('d-1',?,NULL,1,0)", chat);
-    auto withOther = reply(web.serve(testRequest("GET", "/api/company/main/pairs", cookie)))["chats"];
+    auto withOther = reply(web.serve(testRequest("GET", "/api/company/main/access", cookie)))["chats"];
     assert(withOther.length == 1 && withOther[0].length == 8 && withOther[0]["certain"] == true && withOther[0]["name"] == "other" && withOther[0]["server"] == "s-9" && withOther[0]["company"] == other.uid
         && withOther[0]["paired"] == false && withOther[0]["chats"] == 1 && withOther[0]["waiting"] == 1 && withOther[0]["since"] == "2026-12-29T00:00:00.000Z");
     const giving = `{"name":"other","server":"s-9","company":"` ~ other.uid ~ `"}`;
     foreach (attempt; 0 .. 2)
     {
-        assert(web.serve(scripted("POST", "/api/company/main/pairs/drop", giving)).status == 403);
-        assert(reply(web.serve(testRequest("POST", "/api/company/other/pairs/drop", mona, giving)))["error"] == "Unknown company");
+        assert(web.serve(scripted("POST", "/api/company/main/access/drop", giving)).status == 403);
+        assert(reply(web.serve(testRequest("POST", "/api/company/other/access/drop", mona, giving)))["error"] == "Unknown company");
     }
-    assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/drop", cookie, giving)))["dropped"] == 1);
-    assert(reply(web.serve(testRequest("POST", "/api/company/main/pairs/drop", cookie, giving)))["dropped"] == 0);
-    assert(reply(web.serve(testRequest("GET", "/api/company/main/pairs", cookie)))["chats"][0]["waiting"] == 0);
+    assert(reply(web.serve(testRequest("POST", "/api/company/main/access/drop", cookie, giving)))["dropped"] == 1);
+    assert(reply(web.serve(testRequest("POST", "/api/company/main/access/drop", cookie, giving)))["dropped"] == 0);
+    assert(reply(web.serve(testRequest("GET", "/api/company/main/access", cookie)))["chats"][0]["waiting"] == 0);
 
-    // At a public address nobody is answered without a sign-in, but a server that shows the key of a pair is, from the invitation to what goes over it.
+    // At a public address nobody is answered without a sign-in, but a server that shows its key is, from the first greeting to what goes over it.
     web.publicOrigin = "https://here.example";
     Reply asks(string method, string url, string body, const string[string] with_)
     {
@@ -2012,7 +2130,7 @@ unittest
     auto line = new Line;
     line.instead = (Ask ask) {
         // The same from somebody without the key, with another, or asked in another way is met with silence.
-        string[string] wrong = [PROOF: "00000000000000000000000000000000000000000000000000000000000000ff"], signed = [PROOF: wrong[PROOF], "Authorization": "Bearer " ~ token];
+        string[string] wrong = [PROOF: NO_PROOF], signed = [PROOF: NO_PROOF, "Authorization": "Bearer " ~ token];
         assert(unheard(asks("POST", ask.url, ask.body, null)) && unheard(asks("POST", ask.url, ask.body, wrong)) && unheard(asks("POST", ask.url, ask.body, signed))
             && unheard(asks("GET", ask.url, null, ask.headers)) && unheard(asks("POST", ask.url, ask.body ~ " ", ask.headers)));
         auto said = asks("POST", ask.url, ask.body, ask.headers);
@@ -2023,11 +2141,17 @@ unittest
     auto distant = new Pairs(buildPath(dir, "distant.db"), "s-distant");
     scope (exit) distant.close();
     distant.wire = line;
+    distant.manages = (string uid, long staff) => staff == here.value;
     distant.party = (string uid) => uid == "uid-distant" ? Party("s-distant", uid, "distant", "Distant") : Party.init;
-    const offer = pairs.invite(main.uid, "manu", Party("s-distant", "uid-distant"), "distant", null);
-    const took = distant.accept("uid-distant", "dana", offer.text, "main");
-    assert(took.state == "unconfirmed" && pairs.confirm(main.uid, offer.pair, took.code, "manu").state == "active");
+    give(distant, "uid-distant", pairs, main.uid, By(here.value, "manu"), "main", "distant");
     distant.turn("uid-distant");
-    assert(line.asked.length == 3 && line.asked[1].url.endsWith("/api/peer/hello") && line.asked[2].url.endsWith("/api/peer/exchange"));
-    assert(distant.list("uid-distant")[0].state == "active" && !distant.list("uid-distant")[0].trouble.length);
+    string[] said;
+    foreach (ask; line.asked) said ~= ask.url["https://here.example/api/peer/".length .. $];
+    assert(said == ["hello", "prepare", "done", "hello", "exchange"]);
+    assert(distant.list("uid-distant")[0].state == "active" && !distant.list("uid-distant")[0].trouble.length && pairs.list(main.uid)[$ - 1].missing.length == 0);
+    // What another server reads of it there, signed in as somebody of that company, is the record, and whom it is about.
+    web.publicOrigin = null;
+    auto record = reply(web.serve(testRequest("GET", "/api/company/main/access/" ~ pairs.list(main.uid)[$ - 1].request, cookie)));
+    assert(record.length == 3 && record["record"].get!string.length < 8192 && record["self"]["address"] == "https://here.example" && record["other"]["server"] == "s-distant"
+        && record["other"]["address"].type == Json.Type.null_);
 }

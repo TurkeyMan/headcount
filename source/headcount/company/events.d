@@ -80,12 +80,14 @@ struct Notice
     string type;
     Ref origin; /// the conversation a collaboration request or a cross-company message came from; zero for none
     bool cross_company; /// it came from a chat with another company
+    string access; /// the request for access between companies that it is about; empty for none
 
     /// On the wire the origin, when there is one, is its kind's text and its row.
     Json toJson() const
     {
         auto notice = Json(["id": id.toJson, "urgent": Json(urgent), "body": Json(body), "created_at": Json(created_at), "read": Json(read), "type": Json(type)]);
         if (cross_company) notice["cross_company"] = Json(true);
+        if (access.length) notice["target"] = Json(["type": Json("access"), "id": Json(access)]);
         if (origin) notice["origin"] = Json(["type": Json(cast(string) origin.kind), "id": Json(origin.row)]);
         return notice;
     }
@@ -223,6 +225,20 @@ final class Events
             db.run("INSERT INTO notices (staff_id,event_id,urgent,body,created_at,broadcast_pending) VALUES (?,?,?,?,?,?)", id, eventId, atOnce, body, now(), wakes);
         }
         return eventId;
+    }
+
+    /**
+     * Tell the people who manage the company what has become of a request for access between it and another: a line, or
+     * nothing when `type` is empty. Agents cannot answer one, and are not told. Unless it is still `asked` of this
+     * company, what told them that it was counts as read.
+     */
+    void access(string request, string type, string line, bool asked)
+    {
+        if (!asked) db.run(`UPDATE notices SET read_at=? WHERE read_at IS NULL
+            AND event_id IN (SELECT id FROM events WHERE type='access.asked' AND json_extract(payload,'$.request')=?)`, now(), request);
+        if (!type.length) return;
+        auto managers = company.org.staffList().filter!(s => s.kind == StaffKind.human && s.status == StaffStatus.active && company.org.canManage(s)).map!(s => s.id).array;
+        if (managers.length) emit(Emit(type: type, entity: company.refer(managers[0]), summary: line, notify: managers, explicitOnly: true, payload: Json(["request": Json(request)])));
     }
 
     /// The latest events, optionally of a type; `*` in the type is a wildcard.
@@ -377,6 +393,7 @@ final class Events
             bool read;
             string type;
             Nullable!ConversationId conversation_origin, peer;
+            Nullable!string access;
         }
 
         P[] params = [P(staffId)];
@@ -384,7 +401,7 @@ final class Events
         params ~= P(opts.limit);
         return db.list!Row(`SELECT n.id, n.urgent, n.body, n.created_at, n.read_at IS NOT NULL AS read, e.type,
             CASE WHEN e.type='collaboration.requested' AND e.entity_type='conversation' THEN e.entity_id END AS conversation_origin,
-            pc.conversation_id AS peer
+            pc.conversation_id AS peer, CASE WHEN e.type LIKE 'access.%' THEN json_extract(e.payload,'$.request') END AS access
             FROM notices n JOIN events e ON e.id=n.event_id
             LEFT JOIN peer_chats pc ON e.entity_type='conversation' AND pc.conversation_id=e.entity_id
             WHERE n.staff_id=? ` ~ (opts.include_read ? "" : "AND n.read_at IS NULL") ~ `
@@ -392,7 +409,7 @@ final class Events
             ` ~ (opts.collaborations_only ? "AND e.type='collaboration.requested'" : "") ~ ` ORDER BY n.id DESC LIMIT ?`, params)
             .map!(r => Notice(r.id, r.urgent, r.body, r.created_at, r.read, r.type,
                 r.conversation_origin.get(ConversationId.init) > ConversationId.init ? company.refer(r.conversation_origin.get)
-                    : !r.peer.isNull ? company.refer(r.peer.get) : Ref.init, !r.peer.isNull))
+                    : !r.peer.isNull ? company.refer(r.peer.get) : Ref.init, !r.peer.isNull, r.access.get(null)))
             .array;
     }
 
@@ -710,6 +727,15 @@ unittest
     assert(collectExceptionMsg(company.events.markCollaborationRead(manu, NoticeId(5), NoticeId(4))) == "collaborations_only requires positive integer from_id and through_id, with from_id <= through_id.");
     company.events.markCollaborationRead(manu, NoticeId(1), asks[0].id);
     assert(company.events.inbox(manu, InboxOptions(collaborations_only: true)).length == 0);
+
+    // That another company asks for access is news until its request has been answered, by whoever it was. Nothing else becomes read with it.
+    company.events.markRead(manu);
+    foreach (request; ["r-1", "r-2"]) company.events.access(request, "access.asked", "Somebody asks.", true);
+    company.events.access("r-1", null, null, true);
+    assert(company.events.inbox(manu).length == 2);
+    company.events.access("r-1", "access.ended", "Somebody withdrew.", false);
+    company.events.access("r-1", null, null, false);
+    assert(company.events.inbox(manu).map!(n => n.type ~ " " ~ n.access).array == ["access.ended r-1", "access.asked r-2"]);
 
     company.events.unsubscribe(ada, company.events.subscriptions(ada)[0].id);
     assert(company.events.subscriptions(ada).length == 0);

@@ -5,7 +5,8 @@ targetType "executable"
 targetName "headcount"
 targetPath "bin"
 mainSourceFile "source/app.d"
-stringImportPaths "packaging" "sql" "src/startup" "source/headcount/testdata"
+# The guidance for agents: what is not in the first folder is in the second, which the Node server reads as well.
+stringImportPaths "packaging" "sql" "source/headcount/guidance" "src/startup" "source/headcount/testdata"
 
 dependency "vibe-d:http" version="~>0.10.0"
 dependency "d2sqlite3" version="~>1.0.0"

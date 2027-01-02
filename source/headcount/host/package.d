@@ -64,7 +64,7 @@ struct HostOptions
     McpServer tools; /// the tools its agents are served; a host given none runs no turns
     Duration idleSweep = 24.hours; /// how long a temporary worker's session sits without work before it is ended
     Duration nudgeEvery = 1.minutes; /// how often idle workers are looked at for a nudge
-    size_t maxConcurrent = 4; /// how many turns run at once
+    size_t maxConcurrent = 100; /// how many turns run at once: enough that only a small machine need set it
     Room room; /// the room its turns run in, when it shares one with other hosts; `maxConcurrent` is then the room's
     bool delegate() held; /// whether the server it runs inside has paused every company; never, when null
     SignIns signIns; /// what it shares with the other hosts of its server about the sign-ins they all use; null when it runs alone
@@ -318,6 +318,7 @@ final class HostLoop : Host
             if (turns.busy) log("[host] " ~ turns.busy.to!string ~ " turn(s) had not stopped when the host stood down");
             turns.mail.close();
         }
+        if (options.signIns !is null) options.signIns.leave(company);
         if (company.host.running is this) company.host.running = null;
         // It left cleanly only if nothing is still marked as running and all that was written is in the database itself.
         try

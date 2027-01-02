@@ -46,6 +46,14 @@ sudo systemctl enable --now headcount
 journalctl -u headcount -f
 ```
 
+Up to 100 agents work at once, in all companies together. On a small machine, say in `headcount.conf` how many it can bear,
+such as `max_agents = 20`. Agents above the limit wait for a place.
+
+The server takes up a change to the file within seconds, and no agent is stopped for it. An administrator can change most
+settings from the app too: it writes them to the file, and leaves your comments and the other lines as they are. What names
+programs or folders on the machine, or confines agents to theirs, is changed in the file only. A few settings, such as the
+ports, count from the next start.
+
 ## 3. Make the first sign-in, before the server is public
 
 A new server is set up only from the machine it runs on, and not at all once it has a public address. This founds the
@@ -78,7 +86,7 @@ From then on the server has no pages, and says nothing to anyone who is not sign
 - a well-formed sign-in, right or wrong. After five wrong ones an address is told once to wait, and then gets no answer
   until its wait is over: a minute at first, twice as long each time, up to an hour;
 - a browser asking whether a page listed in `allowed_origins` may sign in;
-- another server that shows the key of a pair made between a company there and one here.
+- another server with a company that has access to one here, which shows its key for that.
 
 Everything else gets a `404` with nothing in it, which the proxy turns into a dropped connection.
 
@@ -187,3 +195,24 @@ other data.
 The program in `/opt/headcount` itself only keeps the server running. Updates go into `versions` below it and leave it as
 it is, so that a failed one cannot keep the service from starting. To renew it as well, stop the service, unpack a newer
 archive over the folder as in step 1, and start the service.
+
+## Move companies here from another machine
+
+Companies that a server on another machine has, on Windows for instance, can be moved here whole:
+
+1. Stop the server there, and leave it stopped: the two must never run the same companies.
+2. Copy its serve home, with everything in it, to where `serve_home` points here, and give it to the server's user:
+   `sudo chown -R headcount: /home/headcount/companies`.
+3. With the service here still stopped, have the companies live in their new place, and then start it:
+
+```sh
+sudo -u headcount /opt/headcount/headcount settle
+sudo systemctl start headcount
+```
+
+It says what it did, and which granted folders were taken off their lists because they are not on this machine. Grant
+others where they are needed. It needs `git` for the agents' worktrees, and names those that git cannot work with: repair
+or remove them and run it again. It can also be run again when it was cut short.
+
+The agents' sign-ins do not come along: sign in to them as in step 1. The machine that was left keeps
+all it had, so going back is stopping this server and starting that one, without what was done here since.
