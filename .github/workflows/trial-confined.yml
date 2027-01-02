@@ -21,14 +21,14 @@ jobs:
         with:
           name: Linux archive
           path: built
-          run-id: 53303842704
+          run-id: 53305759484
           github-token: ${{ github.token }}
       - name: Look around as an agent
         run: |
           sudo apt-get install -y --no-install-recommends bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           (cd built && sha256sum -c *.sha256 && tar xzf *.tar.gz)
-          for part in beside; do timeout 90 python3 -I trial/confined.py built/headcount/headcount $part > $part.txt 2>&1 & done
+          for part in on off none beside; do timeout 90 python3 -I trial/confined.py built/headcount/headcount $part > $part.txt 2>&1 & done
           wait
-          for part in beside; do echo "#### $part"; cat $part.txt; done
-          for part in beside; do tail -1 $part.txt | grep -qx "all passed"; done
+          for part in on off none beside; do echo "#### $part"; cat $part.txt; done
+          for part in on off none beside; do tail -1 $part.txt | grep -qx "all passed"; done

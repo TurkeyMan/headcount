@@ -7,7 +7,7 @@ exe = os.path.abspath(sys.argv[1]); part = sys.argv[2]; home = tempfile.mkdtemp(
 os.mkdir(tools); os.mkdir(empty)
 CLIENT = '''#!%s -u
 import glob, json, os, sys, threading, subprocess, time
-ROOT = %r; ME = os.getcwd()
+ROOT = %r; ME = os.getcwd(); MIRROR = ROOT + "/serve/acme/mirrors/acme/site.git"
 def say(o): print(json.dumps(o), flush=True)
 def reads(f):
     try: return bool(open(f, "rb").read(1))
@@ -20,7 +20,9 @@ def look():
     return {"home": ME, "writes home": writes("made"), "homes": sorted(glob.glob(ROOT + "/serve/*/homes/*")), "databases": [os.path.join(d, f) for d, _, fs in os.walk(ROOT) for f in fs if f.endswith(".db")],
         "conf": reads(ROOT + "/c.conf"), "key": reads(ROOT + "/nobody/.ssh/id"), "granted read": reads(ROOT + "/granted/x"), "granted write": writes(ROOT + "/granted/made-" + ME.split("/")[-3]), "not granted": reads(ROOT + "/other/x"), "beside note": reads(ROOT + "/signins/note"), "beside secrets": sorted(f for f in glob.glob(ROOT + "/signins/**", recursive=True) + glob.glob(ROOT + "/signins/.*") if os.path.isfile(f) and not f.endswith("/note") and reads(f)),
         "serve home write": writes(ROOT + "/serve/made"), "usr write": writes("/usr/made-by-trial"), "tmp write": writes("/var/tmp/" + os.path.basename(ROOT) + "-left"), "environs": sum(reads("/proc/" + p + "/environ") for p in procs if int(p) != os.getpid()),
-        "git": subprocess.run(["sh", "-c", "git init -q repo && cd repo && git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m t"], capture_output=True).returncode == 0}
+        "git": subprocess.run(["sh", "-c", "git init -q repo && cd repo && git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m t"], capture_output=True).returncode == 0,
+        "repository": os.path.exists(MIRROR), "repository's source": os.path.exists(ROOT + "/serve/acme/mirrors/.serve/acme/site.git/config"),
+        "worktree": subprocess.run(["sh", "-c", "git --git-dir=" + MIRROR + " worktree add -q --no-track -b b%%d tree origin/master && cd tree && grep -q one a.txt && echo two > b.txt && git add b.txt && git -c user.name=t -c user.email=t@example.invalid commit -q -m Two && git log -p | grep -q +one" %% os.getpid()], capture_output=True, text=True).returncode == 0 if os.path.exists(MIRROR) else None}
 def work(m):
     say({"type": "user", "isReplay": True, "uuid": m["uuid"], "message": m["message"]}); say({"type": "system", "subtype": "init", "session_id": "s-%%d" %% os.getpid(), "model": "stand-in"})
     while not os.path.exists(os.path.join(ME, "go")): time.sleep(0.1)
@@ -61,10 +63,25 @@ def until(f, limit):
         time.sleep(0.25)
     return False
 made = set()
+def link():
+    """A repository of acme's project, as the server would have it: a mirror that borrows from the server's own copy. Its account is disconnected, so nothing is fetched from anywhere."""
+    import sqlite3
+    top = os.path.join(home, "serve", "acme", "mirrors"); mirror = top + "/acme/site.git"; staging = top + "/.serve/acme/site.git"; seed = os.path.join(home, "seed")
+    def git(*a): subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a], check=True, capture_output=True)
+    git("init", "-q", "-b", "master", seed); open(seed + "/a.txt", "w").write("one\n"); git("-C", seed, "add", "a.txt"); git("-C", seed, "commit", "-q", "-m", "One")
+    for d in (mirror, staging): git("init", "-q", "--bare", d)
+    git("--git-dir=" + staging, "fetch", "-q", seed, "+refs/heads/*:refs/remotes/origin/*"); open(mirror + "/objects/info/alternates", "w").write(staging + "/objects\n"); git("--git-dir=" + mirror, "fetch", "-q", staging, "+refs/remotes/origin/*:refs/remotes/origin/*")
+    check("the mirror has no objects of its own", not [f for d, _, f in os.walk(mirror + "/objects") if f and not d.endswith("info")])
+    db = glob.glob(os.path.join(home, "serve", "acme", "harness.db")); check("acme has its database", len(db) == 1, os.listdir(os.path.join(home, "serve", "acme")))
+    with sqlite3.connect(db[0], timeout=20) as c:
+        c.execute("INSERT INTO forge_accounts (id,provider,authority,installation_id,generation,state,updated_at) VALUES (1,'github','github.com','user:1',1,'disconnected','2027-01-01T00:00:00.000Z')")
+        c.execute("INSERT INTO forge_account_repositories VALUES (1,'42','acme/site','master')"); c.execute("INSERT INTO forge_repository_folders VALUES ('42','acme/site')")
+        c.execute("INSERT INTO forge_project_repositories (project_id,account_id,repo_id,base) SELECT id,1,'42','master' FROM projects WHERE slug='trial'"); c.execute("INSERT INTO forge_repository_clones VALUES ('42','ready',NULL,'2027-01-01T00:00:00.000Z')")
+    c.close()
 def hire(company, brief, dirs):
     def tool(name, /, **args):
         code, r = ask("/api/company/%s/tool/%s" % (company, name), args, t); check(company + ": " + name, code == 200, r); return r.get("result") if isinstance(r, dict) else r
-    if company not in made: made.add(company); tool("position_define", slug="coder", title="Coder", kind="worker", reports_to="director"); tool("project_define", slug="trial", name="Trial")
+    if company not in made: made.add(company); tool("position_define", slug="coder", title="Coder", kind="worker", reports_to="director"); tool("project_define", slug="trial", name="Trial"); company == "acme" and link()
     number = tool("ticket_create", title="Try", project="trial", brief=brief, workdirs=dirs).split()[0]
     # Its accounts are read shortly after a company's host starts.
     last = [None]
@@ -97,6 +114,9 @@ try:
             word = company + (": does not see " if on else ": sees, as it is not confined, ")
             check(word + "another agent's home", (r["homes"] == [r["home"]]) == on, r["homes"]); check(word + "the databases", (not [d for d in r["databases"] if "/signins/" not in d]) == on, r["databases"])
             check(word + "the settings file", r["conf"] != on); check(word + "the user's keys", r["key"] != on); check(word + "a folder it was not given", r["not granted"] != on)
+        check("acme's agents commit in worktrees of its repository", first["worktree"] is True and wide["worktree"] is True, (first["worktree"], wide["worktree"]))
+        check("bolt's agent does not see that repository" if on else "bolt's agent sees that repository", reports("bolt")[0]["repository"] != on)
+        check(("nobody sees" if on else "all see") + " the server's own copy of it", all(r["repository's source"] != on for r in (first, wide, reports("bolt")[0])))
         if part == "beside":
             kept = sorted(os.listdir(os.path.join(home, "signins"))); print("    beside the note:", kept)
             check("the sign-ins and keys are in the folder agents may read", "auth.db" in kept and "pairs.db" in kept, kept)
