@@ -1402,7 +1402,7 @@ unittest
     again.headers["if-none-match"] = [front.headers["ETag"]];
     assert(web.serve(again).status == 304 && !web.serve(again).content.length);
     assert(web.serve(testRequest("GET", "/core/api.js")).type == "text/javascript; charset=utf-8" && web.serve(testRequest("GET", "/core/none.js")).status == 404);
-    foreach (from, to; ["/": "/app/#/", "/login": "/app/#/", "/account": "/app/#/", "/c/main/": "/app/#/main"])
+    foreach (from, to; ["/": "/app/?was=/", "/login": "/app/#/", "/account": "/app/#/", "/c/main/": "/app/?was=/c/main/"])
     {
         auto way = web.serve(testRequest("GET", from));
         assert(way.status == 302 && way.headers["Location"] == to && way.headers["Cache-Control"] == "no-store", from);
@@ -1432,7 +1432,7 @@ unittest
 
     // Signed in: companies, the client as before, and the company's API by either address.
     assert(reply(web.serve(testRequest("GET", "/api/companies", cookie)))["companies"][0]["name"] == "Main");
-    assert(web.serve(testRequest("GET", "/app/", cookie)).text == "<p>app" && web.serve(testRequest("GET", "/", cookie)).headers["Location"] == "/app/#/");
+    assert(web.serve(testRequest("GET", "/app/", cookie)).text == "<p>app" && web.serve(testRequest("GET", "/", cookie)).headers["Location"] == "/app/?was=/");
     assert(web.serve(testRequest("GET", "/api/company/other/whoami", cookie)).status == 404);
     auto self = reply(web.serve(testRequest("GET", "/api/whoami", cookie)));
     assert(self["handle"] == "manu" && self["write"] == true);
