@@ -11,16 +11,8 @@ module headcount.beneath;
 
 import std.algorithm : any;
 import std.path : buildPath, isRooted, pathSplitter;
-import std.stdio : File;
 
-/// A path that cannot be taken: through a link, or out of its folder.
-final class NotBeneath : Exception
-{
-    this(string msg) @safe pure nothrow
-    {
-        super(msg);
-    }
-}
+public import headcount.realfile : NotBeneath, openReal;
 
 private void refuseOutside(string path)
 {
@@ -95,24 +87,53 @@ long copyBeneath(string from, string source, string to, string dest)
     }
 }
 
-/**
- * Open a file already known by its real name, to read it. Throws `NotBeneath` when that name has since come to
- * lead to another file, and when it is no ordinary file.
- */
-File openReal(string path)
+/// Write a file below a folder, in folders made where they are missing. What had its name is replaced. Throws `NotBeneath` when a link stands in the way.
+void writeBeneath(string folder, string path, const(char)[] text)
 {
+    refuseOutside(path);
     version (Posix)
     {
-        import core.sys.posix.fcntl : AT_FDCWD;
-
-        auto held = Held.open(AT_FDCWD, path);
-        if (!held.isFile || held.realName != path) throw new NotBeneath("No longer the file it was: " ~ path);
-        File file;
-        file.fdopen(held.fd, "rb");
-        held.fd = -1;
-        return file;
+        auto into = Held.folder(folder).follow(path.dirOf, true);
+        const name = path.lastOf;
+        unlinkat(into.fd, name.toStringz, 0);
+        auto file = Held.taken(openat(into.fd, name.toStringz, O_WRONLY | O_CREAT | O_EXCL | LINKLESS, octal!600), name);
+        file.write(cast(const(ubyte)[]) text);
     }
-    else return File(path, "rb");
+    else
+    {
+        import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+        import std.uuid : randomUUID;
+
+        const own = buildPath(tempDir, "headcount-" ~ randomUUID().toString);
+        mkdirRecurse(own);
+        scope (exit) rmdirRecurse(own);
+        write(buildPath(own, "file"), text);
+        copyBeneath(own, "file", folder, path);
+    }
+}
+
+/// Remove a file below a folder, if it is there. Throws `NotBeneath` when a link stands in the way.
+void removeBeneath(string folder, string path)
+{
+    refuseOutside(path);
+    version (Posix)
+    {
+        import std.exception : ErrnoException;
+
+        auto at = Held.folder(folder).follow(path.dirOf);
+        if (unlinkat(at.fd, path.lastOf.toStringz, 0) && errno != ENOENT) throw new ErrnoException("Could not remove " ~ path);
+    }
+    else
+    {
+        import std.file : exists, remove;
+        import std.path : dirName;
+        import headcount.agent.profile : canonical;
+        import headcount.company.vault : within;
+
+        const file = buildPath(folder, path);
+        if (!within(canonical(folder), canonical(file.dirName))) throw new NotBeneath("A link leads out of the folder: " ~ path);
+        if (file.exists) remove(file);
+    }
 }
 
 version (Posix)
@@ -225,15 +246,6 @@ version (Posix)
             }
         }
 
-        /// The name the system has for what is held.
-        string realName() const
-        {
-            import std.conv : to;
-            import std.file : readLink;
-
-            return readLink("/proc/self/fd/" ~ fd.to!string);
-        }
-
         /// The names a folder holds.
         string[] names()
         {
@@ -329,6 +341,14 @@ unittest
     assertThrown!NotBeneath(copyBeneath(home, buildPath(root, "secret"), kept, "x"));
     assertThrown!NotBeneath(copyBeneath(home, "report", kept, buildPath("..", "x")));
     assert(openReal(buildPath(root, "secret")).readln == "Not theirs.");
+    writeBeneath(kept, buildPath("made", "here", "x.txt"), "One.");
+    writeBeneath(kept, buildPath("made", "here", "x.txt"), "Two.");
+    assert(readText(buildPath(kept, "made", "here", "x.txt")) == "Two.");
+    assertThrown!NotBeneath(writeBeneath(kept, buildPath("..", "x"), "Three."));
+    removeBeneath(kept, buildPath("made", "here", "x.txt"));
+    removeBeneath(kept, buildPath("made", "here", "x.txt"));
+    assert(!exists(buildPath(kept, "made", "here", "x.txt")));
+    assertThrown!NotBeneath(removeBeneath(kept, buildPath("..", "secret")));
 
     version (Posix)
     {
@@ -345,6 +365,11 @@ unittest
         // One put where the copy is to go is replaced, and not written through.
         assert(copyBeneath(kept, "summary.md", home, buildPath("report", "link")) == 5 && readText(buildPath(root, "secret")) == "Not theirs.");
         assertThrown!NotBeneath(openReal(buildPath(home, "out", "secret")));
+        assertThrown!NotBeneath(writeBeneath(home, buildPath("out", "secret"), "Theirs."));
+        assertThrown!NotBeneath(removeBeneath(home, buildPath("out", "secret")));
+        symlink(buildPath(root, "secret"), buildPath(home, "left"));
+        writeBeneath(home, "left", "Theirs.");
+        assert(readText(buildPath(root, "secret")) == "Not theirs." && readText(buildPath(home, "left")) == "Theirs.");
     }
     else
     {

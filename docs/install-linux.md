@@ -34,7 +34,7 @@ sudo chown -R headcount:headcount /opt/headcount
 
 The user owns the folder because the server puts its own updates there.
 
-Install `git` and the agents' own programs, such as Claude Code, and sign in to them as this user:
+Install `git`, `bubblewrap` and the agents' own programs, such as Claude Code, and sign in to them as this user:
 `sudo -iu headcount`, then `claude`.
 
 ## 2. Start it
@@ -44,6 +44,29 @@ sudo cp /opt/headcount/headcount.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now headcount
 journalctl -u headcount -f
+```
+
+The server keeps each agent to its own folders with bubblewrap. An agent sees its home, the folders it was given, the
+repositories of its projects, the system's programs and the sign-in of its own client. It does not see other agents'
+homes, the databases or `headcount.conf`. What its client keeps, such as transcripts and settings, is in the agent's own
+home and not in `~/.claude`, `~/.codex` or `~/.gemini`. Two limits to that:
+
+- Agents on one account share its sign-in, and can read it. The server keeps it where each of them finds what another has
+  renewed: a folder `headcount` in `~/.claude` and `~/.codex`, to which Codex's `auth.json` is then a link.
+- Agents have the machine's network, so they reach what listens on it.
+
+To let every agent read something more, such as a shared toolchain, name it: `agent_readable = ["/opt/toolchain"]`. When
+bubblewrap is missing or does not work, no agent runs and the journal says why. Ubuntu 24.04 forbids it to ordinary users
+until `kernel.apparmor_restrict_unprivileged_userns` is 0. `agent_isolation = off` runs them without
+it; they can then read and change everything this user can, the databases and all sign-ins included.
+
+In a container, such as one of LXC, an agent may not be allowed a process list of its own, and would see in the container's
+what other programs were started with. The journal says so, and no agent runs until the container's list hides them. Have
+that done at each start of the server, with `sudo systemctl edit headcount`:
+
+```ini
+[Service]
+ExecStartPre=+/bin/mount -o remount,hidepid=invisible /proc
 ```
 
 Up to 100 agents work at once, in all companies together. On a small machine, say in `headcount.conf` how many it can bear,

@@ -148,6 +148,27 @@ final class Worktrees
         return Chosen(project, mine ? Nullable!TicketId(ticket.get.id) : Nullable!TicketId.init);
     }
 
+    /// The repositories a session may have worktrees of, by their IDs.
+    string[] repositories(const Session s)
+    {
+        import std.algorithm : canFind;
+
+        auto roles = s.position_id.isNull ? company.org.seatsOf(s.staff_id) : [company.org.position(s.position_id.get)];
+        const everywhere = roles.any!(r => r.project_id.isNull);
+        Nullable!ProjectId[] projects = roles.map!(r => r.project_id).array;
+        foreach (row; db.all("SELECT project_id FROM tickets WHERE assignee_id=? AND project_id IS NOT NULL AND status NOT IN ('done','cancelled')", s.staff_id))
+            projects ~= Nullable!ProjectId(ProjectId(row["project_id"].get!long));
+        string[] ids;
+        foreach (row; db.all("SELECT id FROM projects WHERE status='active'"))
+        {
+            const id = ProjectId(row["id"].get!long);
+            if (!everywhere && !projects.canFind!(p => !p.isNull && p.get == id)) continue;
+            foreach (link; company.forgeAccounts.links(id))
+                if (!ids.canFind(link["repo_id"].get!string)) ids ~= link["repo_id"].get!string;
+        }
+        return ids;
+    }
+
     private static struct Linked
     {
         long account;
@@ -424,6 +445,13 @@ unittest
     assert(trees.create(ada, session, WorktreeSource(repository: "web", ticket: Nullable!TicketId(ticket)), "web2")["operation"] == 2);
     assert(company.db.get("SELECT branch FROM managed_worktree_ops WHERE id=2")["branch"] == "ticket/T-1");
     assert(trees.status(1, ada)["status"] == "pending" && trees.status(1, ada)["op"] == "create" && collectExceptionMsg(trees.status(9, ada)) == "No such worktree operation.");
+
+    // The repositories of a session are those of its role's project and of its tickets'.
+    import std.algorithm : sort;
+    assert(trees.repositories(company.sessions.get(session)).sort.release == ["501", "502"]);
+    company.db.run("UPDATE projects SET status='complete' WHERE id=1");
+    assert(!trees.repositories(company.sessions.get(session)).length);
+    company.db.run("UPDATE projects SET status='active' WHERE id=1");
 
     // Once the host has made it, it is the caller's to fetch, list and remove by name.
     company.db.run("UPDATE managed_worktree_ops SET state='ready', result=? WHERE id=1", `{"path":"x","branch":"ada_b/app"}`);

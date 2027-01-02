@@ -76,6 +76,8 @@ immutable Setting[] SETTINGS = [
     Setting("codex_sandbox", "HARNESS_CODEX_SANDBOX", "the sandbox Codex agents run in", Takes.turn, Kind.choice, "confined", ["confined", "full"], inFileOnly: true),
     Setting("codex_windows_sandbox", "HARNESS_CODEX_WINDOWS_SANDBOX", "how Codex confines its agents on Windows", Takes.turn, Kind.choice, "unelevated", ["elevated", "unelevated"]),
     Setting("codex_network", "HARNESS_CODEX_NETWORK", "off removes network access from Codex agents", Takes.turn, Kind.choice, "on", ["on", "off"]),
+    Setting("agent_isolation", "HEADCOUNT_AGENT_ISOLATION", "off lets agents on Linux see all the server's user can, not only their own folders", Takes.restart, Kind.choice, "on", ["on", "off"], inFileOnly: true),
+    Setting("agent_readable", "HEADCOUNT_AGENT_READABLE", "files and folders every agent on Linux may read besides the system's, a JSON list of absolute paths", Takes.restart, inFileOnly: true),
     Setting("log_requests", "HEADCOUNT_LOG_REQUESTS", "true reports what each request cost", Takes.now, Kind.toggle, "false"),
     Setting("slow_sql_ms", "HEADCOUNT_SLOW_SQL_MS", "report each statement that takes this many milliseconds or more", Takes.now, Kind.number, null, null, 1, int.max),
 ];

@@ -1,6 +1,8 @@
 /// Long text files read a stretch of whole lines at a time, through one buffer.
 module headcount.linebuffer;
 
+import std.stdio : File;
+
 /**
  * Text that comes in pieces, handed on as whole lines.
  *
@@ -80,12 +82,13 @@ struct LineBuffer
  * Hand on the whole lines of a file between two places in it, a stretch at a time, until `take` returns false. Returns
  * where the last line handed on ends.
  */
-ulong eachStretch(string path, ulong from, ulong to, scope bool delegate(string lines) take)
+ulong eachStretch(string path, ulong from, ulong to, scope bool delegate(string lines) take) => eachStretch(File(path, "rb"), from, to, take);
+
+/// The same of a file that is open.
+ulong eachStretch(File file, ulong from, ulong to, scope bool delegate(string lines) take)
 {
     import std.algorithm : min;
-    import std.stdio : File;
 
-    auto file = File(path, "rb");
     file.seek(from);
     LineBuffer buffer;
     bool more = true;

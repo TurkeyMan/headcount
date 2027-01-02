@@ -1,10 +1,12 @@
 /// Claude Code as an agent backend.
 module headcount.agent.claude;
 
+import core.time : Duration;
 import std.datetime.systime : SysTime;
 import std.regex : ctRegex, matchFirst;
 import std.typecons : Nullable;
 
+import headcount.agent.sandbox : Sandbox, SHARED_FOLDER;
 import headcount.rawjson : Raw;
 import headcount.agent : Access, Account, AccountKind, AgentBackend, External, LiveTurn, RecordLine, Sending, TurnSink, TurnSpec, Turnlet, Enforcement, NetworkAccess, Turn, UsageReading, UsageWindow, Warmth, WarmthState, WEEK_MS, WeeklyLimits;
 
@@ -38,22 +40,47 @@ final class Claude : AgentBackend
     // Claude Code keeps a session as one file under the project named for its directory, with a folder beside it for its subagents.
     override UsageReading reading(const Account a, string[string] env, string cwd) const
     {
-        import headcount.agent.readings : readClaude;
-
+        import core.time : seconds;
+        import std.file : exists;
+        import std.path : buildPath;
+        import std.process : environment;
         import headcount.agent : profileDir;
+        import headcount.agent.profile : userHome;
+        import headcount.agent.readings : noReading, readClaude;
+        import headcount.agent.sandbox : agentsConfined, sandboxTrouble;
 
-        return readClaude(env, cwd, a.kind == AccountKind.profile ? profileDir(a) : null);
+        const named = a.kind == AccountKind.profile ? profileDir(a) : null, root = profileDir(a);
+        version (linux)
+            if (a.kind != AccountKind.apiKey && agentsConfined())
+            {
+                // What agents shared may still be there from when they could be confined.
+                if (auto why = sandboxTrouble()) return noReading(why);
+                if (!buildPath(root, SIGN_IN).exists) return readClaude(env, cwd, named);
+                const known = buildPath(named.length || environment.get("CLAUDE_CONFIG_DIR", "").length ? root : userHome, ".claude.json");
+                UsageReading read;
+                // Its client may find the sign-in expired just as an agent's does, and of two that renewed it at once one would lose it.
+                if (!whileLocked(meetingFolder(root), 20.seconds, { read = readApart(env.length ? env : environment.toAA, root, known); }))
+                    return noReading("An agent is renewing this account's sign-in. It is read again later.");
+                return read;
+            }
+        return readClaude(env, cwd, named);
     }
 
     override LiveTurn turn(TurnSpec spec, TurnSink sink) const
     {
         import headcount.agent.claudeturn : ClaudeRun;
 
+        if (spec.sight.confined)
+        {
+            const root = spec.profile.length ? spec.profile : defaultProfileDir, signsIn = !spec.env.get(keyVariable, "").length;
+            spec.profile = meetingPlace(root);
+            spec.sight.needs = (ref box) { seesProfile(box, root, signsIn); };
+        }
         return new ClaudeRun(spec, sink);
     }
 
     // Where Claude Code keeps the transcripts of sessions run in one directory.
-    private static string projectDir(string home, string profile)
+    package static string projectDir(string home, string profile)
     {
         import std.ascii : isAlphaNum;
         import std.path : buildPath;
@@ -510,6 +537,266 @@ final class Claude : AgentBackend
         return may.network.get(true) ? NetworkAccess(may.network, true, Enforcement.webTools, "Network on")
             : NetworkAccess(may.network, false, Enforcement.webTools, "Web tools off (" ~ may.whose ~ "); shell network not enforced on Claude");
     }
+}
+
+// The file a profile's sign-in is kept in.
+private enum SIGN_IN = ".credentials.json";
+
+/**
+ * Where every client that shares a profile's sign-in is shown its own profile. A client that renews the sign-in holds
+ * `<its profile>.lock` meanwhile, beside its profile. The folder around this one is the same for all of them, so each
+ * sees the others' lock, and goes on with what the first of them was given.
+ */
+private string meetingPlace(string root)
+{
+    import std.file : FileException, isSymlink, mkdirRecurse, remove;
+    import std.path : buildPath;
+
+    const place = buildPath(meetingFolder(root), "claude");
+    try
+        if (place.isSymlink) remove(place);
+    catch (FileException) {} // nothing is there
+    mkdirRecurse(place);
+    return place;
+}
+
+// The folder around it, which every client that shares the sign-in can write.
+private string meetingFolder(string root)
+{
+    import std.file : mkdirRecurse;
+    import std.path : buildPath;
+
+    const folder = buildPath(root, SHARED_FOLDER);
+    mkdirRecurse(folder);
+    return folder;
+}
+
+/**
+ * Do something while holding the lock that agents' clients hold when they renew the sign-in they share. The server holds
+ * it for a client of its own, which then needs to see nothing that agents can write but the sign-in. False, with nothing
+ * done, when it stays taken. Agents can put anything in the lock's place, and no call here follows a link there.
+ */
+version (linux) private bool whileLocked(string folder, Duration patience, scope void delegate() act)
+{
+    import core.atomic : atomicLoad, atomicStore;
+    import core.stdc.errno : EEXIST, errno;
+    import core.stdc.time : time;
+    import core.sys.posix.fcntl : AT_FDCWD, AT_SYMLINK_NOFOLLOW;
+    import core.sys.posix.sys.stat : lstat, mkdir, stat_t, utimensat, UTIME_NOW;
+    import core.sys.posix.time : timespec;
+    import core.sys.posix.unistd : rmdir;
+    import core.thread : Thread;
+    import core.time : MonoTime, msecs;
+    import std.exception : ErrnoException;
+    import std.path : buildPath;
+    import std.string : toStringz;
+
+    // The clients take one over that was not renewed for 10 seconds.
+    enum ABANDONED = 30;
+    const lock = buildPath(folder, "claude.lock").toStringz;
+    const until = MonoTime.currTime + patience;
+    stat_t mine, now;
+    while (mkdir(lock, 448)) // 0700
+    {
+        if (errno != EEXIST) throw new ErrnoException("Could not lock the sign-in of Claude Code");
+        if (!lstat(lock, &now) && time(null) - now.st_mtime > ABANDONED && !rmdir(lock)) continue;
+        if (MonoTime.currTime >= until) return false;
+        Thread.sleep(100.msecs);
+    }
+    lstat(lock, &mine);
+    shared bool done;
+    auto keeper = new Thread({
+        const timespec[2] times = [timespec(0, UTIME_NOW), timespec(0, UTIME_NOW)];
+        for (size_t n = 1; !atomicLoad(done); ++n)
+        {
+            Thread.sleep(50.msecs);
+            if (n % 60 == 0) utimensat(AT_FDCWD, lock, times, AT_SYMLINK_NOFOLLOW);
+        }
+    });
+    keeper.start();
+    scope (exit)
+    {
+        atomicStore(done, true);
+        keeper.join();
+        if (!lstat(lock, &now) && now.st_ino == mine.st_ino) rmdir(lock);
+    }
+    act();
+    return true;
+}
+
+// Ask about a profile's sign-in with a client that sees the sign-in, a profile of its own for this once, and nothing else of this user's.
+version (linux) private UsageReading readApart(string[string] env, string root, string known)
+{
+    import std.file : copy, exists, mkdir;
+    import std.path : buildPath;
+    import headcount.agent.readings : readClaude;
+    import headcount.agent.sandbox : apart;
+
+    const seat = ownSeat(), profile = buildPath(seat, "claude");
+    scope (exit) left(seat);
+    mkdir(profile);
+    if (known.exists) copy(known, buildPath(profile, ".claude.json"));
+    return readClaude(env, seat, profile, apart(["claude"], [seat], null, seat, env, (ref box) { box.opensAs(buildPath(root, SIGN_IN), buildPath(profile, SIGN_IN)); }));
+}
+
+// A folder nobody else can open, for the profile of a client the server runs itself.
+version (Posix) private string ownSeat()
+{
+    import core.sys.posix.stdlib : mkdtemp;
+    import std.exception : errnoEnforce;
+    import std.string : fromStringz;
+
+    auto name = "/tmp/headcount-claude-XXXXXX\0".dup;
+    errnoEnforce(mkdtemp(name.ptr) !is null, "Could not make a folder for Claude Code");
+    return name.ptr.fromStringz.idup;
+}
+
+// Nothing depends on it that such a folder is gone.
+version (Posix) private void left(string seat)
+{
+    import std.file : rmdirRecurse;
+
+    try rmdirRecurse(seat);
+    catch (Exception) {}
+}
+
+/**
+ * What a confined client sees of the profile it signs in from: the sign-in and nothing else. Its transcripts, settings
+ * and all it keeps are in a profile of its session's own, where the host finds them.
+ */
+private void seesProfile(ref Sandbox box, string root, bool signsIn)
+{
+    import std.file : exists;
+    import std.path : buildPath, dirName;
+
+    const place = meetingPlace(root), signIn = buildPath(root, SIGN_IN);
+    box.opens(place.dirName);
+    box.owns(place, "claude");
+    // A file that is mounted cannot be replaced. The client then writes the renewed sign-in into it, where every other client has it too.
+    if (signsIn && signIn.exists) box.opensAs(signIn, buildPath(place, SIGN_IN));
+}
+
+version (linux) unittest
+{
+    import std.conv : to;
+    import std.file : exists, mkdirRecurse, readText, rmdirRecurse, symlink, write;
+    import std.path : buildPath;
+    import std.string : strip;
+
+    import headcount.agent.sandbox : confined, ownProfile, sandboxTrouble, Sight;
+    import headcount.process : run, Start;
+
+    if (sandboxTrouble().length) return;
+    const top = "/var/tmp/headcount-claude-profiles";
+    if (top.exists) rmdirRecurse(top);
+    scope (exit) rmdirRecurse(top);
+    const user = buildPath(top, "user"), root = buildPath(user, ".claude"), place = meetingPlace(root), project = buildPath("projects", "-work");
+    mkdirRecurse(buildPath(root, project));
+    write(buildPath(root, SIGN_IN), "first");
+    write(buildPath(root, "settings.json"), "the user's");
+    write(buildPath(root, project, "another.jsonl"), "another's");
+    string[string] env = ["HOME": user, "PATH": "/usr/bin:/bin", "CLAUDE_CONFIG_DIR": place];
+    string does(string home, string script, bool signsIn = true)
+    {
+        mkdirRecurse(home);
+        auto sight = Sight(true, [home]);
+        sight.needs = (ref box) { seesProfile(box, root, signsIn); };
+        const got = run(confined(sight, home, home, env, ["sh", "-c", script]), Start(env: env, wholeEnv: true));
+        assert(!got.status, script ~ " said: " ~ got.output);
+        return got.output.strip;
+    }
+
+    // Two sessions that worked in one folder, on one profile: neither finds the other's transcript, nor anything of the user's.
+    const ada = buildPath(top, "S-1-ada"), bob = buildPath(top, "S-2-bob");
+    enum LOOK = "cd $CLAUDE_CONFIG_DIR && ls -A . projects/-work 2>/dev/null; ls -A ~/.claude";
+    does(ada, "cd $CLAUDE_CONFIG_DIR && mkdir -p projects/-work && echo ada > projects/-work/a.jsonl && echo hook > settings.json");
+    const seen = does(bob, LOOK);
+    assert(seen == ".:\n.credentials.json\nheadcount" || seen == ".credentials.json\nheadcount", seen);
+    assert(readText(buildPath(ownProfile(ada, "claude"), project, "a.jsonl")) == "ada\n" && readText(buildPath(root, "settings.json")) == "the user's");
+    // What one renews all have, and one that renews is seen by the others: the lock lies beside the profile.
+    does(ada, "echo second > $CLAUDE_CONFIG_DIR/.credentials.json; mkdir $CLAUDE_CONFIG_DIR.lock");
+    assert(does(bob, "cat $CLAUDE_CONFIG_DIR/.credentials.json; mkdir $CLAUDE_CONFIG_DIR.lock 2>/dev/null || echo held") == "second\nheld");
+    assert(readText(buildPath(root, SIGN_IN)) == "second\n");
+    // One that runs on a key does not see the sign-in.
+    assert(!does(bob, "cat $CLAUDE_CONFIG_DIR/.credentials.json", false).length);
+    // A link left where the sign-in goes does not lead out of the session's own.
+    does(ada, "true", false);
+    write(buildPath(top, "outside"), "untouched");
+    import std.file : remove;
+    remove(buildPath(ownProfile(ada, "claude"), SIGN_IN));
+    symlink(buildPath(top, "outside"), buildPath(ownProfile(ada, "claude"), SIGN_IN));
+    assert(does(ada, "echo third > $CLAUDE_CONFIG_DIR/.credentials.json; cat $CLAUDE_CONFIG_DIR/.credentials.json") == "third");
+    assert(readText(buildPath(top, "outside")) == "untouched" && readText(buildPath(root, SIGN_IN)) == "third\n");
+
+    // The server's own client sees the sign-in and a profile of its own, whatever agents put beside the lock. It is not led there, and what it writes is in the sign-in.
+    {
+        import core.time : hours, msecs;
+        import std.datetime.systime : Clock;
+        import std.file : isSymlink, rmdir, setAttributes, setTimes, timeLastModified;
+
+        const folder = meetingFolder(root), lock = place ~ ".lock", outside = buildPath(top, "elsewhere"), tools = buildPath(top, "tools");
+        mkdirRecurse(outside);
+        mkdirRecurse(tools);
+        write(buildPath(tools, "claude"), "#!/bin/sh\ncd $CLAUDE_CONFIG_DIR && { cat .credentials.json; for f in " ~ outside ~ " " ~ folder ~ " " ~ root ~ "/settings.json " ~ ada
+            ~ "; do test -e $f && echo sees $f; done; touch " ~ tools ~ "/made 2>/dev/null && echo writes; ls -A . ..; } > look; cat look > .credentials.json\n");
+        setAttributes(buildPath(tools, "claude"), 493); // 0755
+        write(buildPath(root, SIGN_IN), "fourth\n");
+        rmdir(lock);
+        rmdir(place);
+        symlink(outside, place);
+        auto hostEnv = ["HOME": user, "PATH": tools ~ ":/usr/bin:/bin"];
+        size_t read;
+        void reads()
+        {
+            ++read;
+            readApart(hostEnv, root, buildPath(user, ".claude.json"));
+        }
+
+        assert(whileLocked(folder, Duration.zero, &reads));
+        assert(readText(buildPath(root, SIGN_IN)) == "fourth\n.:\n.credentials.json\nlook\n\n..:\nclaude\n", readText(buildPath(root, SIGN_IN)));
+        assert(place.isSymlink && !buildPath(outside, SIGN_IN).exists && !lock.exists);
+        // A link there does not last: the next agent has a folder again.
+        assert(does(bob, "ls -d $CLAUDE_CONFIG_DIR") == place && !place.isSymlink);
+
+        // While the server holds the lock an agent does not get it, and the other way round. A link in its place is no lock to be had, and is left as it is.
+        assert(whileLocked(folder, Duration.zero, { assert(does(bob, "mkdir $CLAUDE_CONFIG_DIR.lock 2>/dev/null || echo held") == "held"); }) && !lock.exists);
+        does(ada, "mkdir $CLAUDE_CONFIG_DIR.lock");
+        assert(!whileLocked(folder, 200.msecs, &reads) && read == 1 && lock.exists);
+        setTimes(lock, Clock.currTime - 1.hours, Clock.currTime - 1.hours);
+        assert(whileLocked(folder, Duration.zero, {}) && !lock.exists);
+        const before = Clock.currTime - 2.hours;
+        setTimes(outside, before, before);
+        does(ada, "ln -s " ~ outside ~ " $CLAUDE_CONFIG_DIR.lock");
+        assert(!whileLocked(folder, 200.msecs, &reads) && lock.isSymlink && outside.exists && outside.timeLastModified == before);
+        remove(lock);
+    }
+
+    import headcount.agent : AgentBackend, agentBackend;
+
+    auto claude = agentBackend("claude");
+    // Where agents could be confined before, and after a start of the server cannot be, no client is run on what they shared.
+    {
+        import headcount.agent.sandbox : pretendedTrouble;
+
+        pretendedTrouble = "No sandbox today.";
+        scope (exit) pretendedTrouble = null;
+        Account shared_ = {name: "x", provider: "claude", kind: AccountKind.profile, value: root};
+        assert(claude.reading(shared_, env, top).error.get == pretendedTrouble);
+    }
+
+    // The host reads what the client wrote, and not what a link there leads to.
+    string[] taken(string file)
+    {
+        AgentBackend.Mark[string] read;
+        string[] all;
+        claude.capturedSince(file, read, (part) { foreach (e; part.entries) all ~= e.idup; });
+        return all;
+    }
+
+    write(buildPath(top, "private.jsonl"), "{\"uuid\":\"p\"}\n");
+    const own = buildPath(ownProfile(bob, "claude"), "projects");
+    does(bob, "cd $CLAUDE_CONFIG_DIR && mkdir -p projects/-work/t/subagents && echo '{\"uuid\":\"t\"}' > projects/-work/t.jsonl && ln -s " ~ top ~ "/private.jsonl projects/-work/l.jsonl && ln -s " ~ top ~ "/private.jsonl projects/-work/t/subagents/s.jsonl && ln -s " ~ top ~ " projects/out");
+    assert(taken(buildPath(own, "-work", "t.jsonl")) == [`{"uuid":"t"}`] && !taken(buildPath(own, "-work", "l.jsonl")).length && !taken(buildPath(own, "out", "private.jsonl")).length);
 }
 
 // A transcript is taken in as it grows: whole lines only, each once, and from the start when it is written anew.

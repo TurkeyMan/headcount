@@ -92,6 +92,13 @@ final class Workdirs
     string[] shared_;
     /// The homes of the other companies this server runs. Given by the server at startup, never by a request.
     string[] peerHomes;
+    /// Whether agents' processes are confined to their folders, so that a grant is what an agent can reach and not only what it is told.
+    bool confined;
+    /// Files and folders outside every company that confined agents may read. Given by the server's operator.
+    string[] readable;
+
+    /// The server's own files outside the folders above, which confined agents do not see.
+    string[] serverFiles;
 
     this(Company company)
     {
@@ -103,10 +110,23 @@ final class Workdirs
     /// Whether a folder may not be granted: it reaches a company's own data, or is a filesystem root.
     bool refused(string path)
     {
+        return isProtected(path, protected_());
+    }
+
+    /// Keep a file of the server's own from confined agents, wherever it is. In a folder of the server's they see nothing as it is.
+    void hide(string file)
+    {
+        const real_ = canonical(file), path = real_.length ? real_ : buildNormalizedPath(absolutePath(file));
+        if (!protected_().any!(home => within(home, path))) serverFiles ~= path;
+    }
+
+    /// The folders of this company, the others and the server, by their real names.
+    string[] protected_()
+    {
         string[] homes;
         if (db.context !is null) homes ~= db.context.home;
         homes ~= peerHomes;
-        return isProtected(path, homes.map!((home) { const real_ = canonical(home); return real_.length ? real_ : home; }).array);
+        return homes.map!((home) { const real_ = canonical(home); return real_.length ? real_ : home; }).array;
     }
 
     /// Of the folders a list holds, those that count now.
@@ -245,7 +265,24 @@ final class Workdirs
         string[] dirs;
         foreach (row; db.all("SELECT workdirs FROM tickets WHERE assignee_id=? AND status NOT IN ('done','cancelled')", staff))
             dirs ~= deserializeJson!(string[])(row["workdirs"].get!string);
-        return dirs;
+        // A ticket's list is not checked when it is saved, as the others are.
+        return confined ? dirs.filter!((dir) { const real_ = canonical(dir); return real_.length && !refused(real_); }).array : dirs;
+    }
+
+    /**
+     * Refuse folders on a ticket that whoever puts them there may not hand on: any agent can file a ticket and
+     * take it, so a confined one may name only folders it works in itself. `already` are those the ticket has.
+     */
+    void checkGrant(StaffId by, SessionId session, const string[] folders, const string[] already = null)
+    {
+        if (!confined || company.org.staff(by).kind == StaffKind.human) return;
+        foreach (folder; folders)
+        {
+            if (already.canFind(folder)) continue;
+            const real_ = canonical(folder);
+            if (!session || !real_.length || !mayWrite(company.sessions.get(session), real_))
+                fail("You can put only folders you work in yourself on a ticket, and " ~ folder ~ " is not one. Ask a human manager to add it.");
+        }
     }
 
     /**
@@ -364,4 +401,28 @@ unittest
     mkdirRecurse(own);
     assert(dirs.save(manu, WorkdirScope.worker, "ada", Json.emptyArray, Json(1)).version_ == 2 && !dirs.additional(s).length);
     assert(dirs.save(manu, WorkdirScope.session, id.to!string, Json([Json(own)]), Json(0)).available == [own] && dirs.additional(company.sessions.get(id)) == [own]);
+
+    // An agent whose processes are confined cannot widen that by a ticket of its own: it puts on one only what it has. A person may put anything.
+    auto take = (StaffId by, string folder) {
+        import headcount.company.tickets : TicketPatch;
+
+        TicketPatch p;
+        p.workdirs = [granted, folder];
+        return company.tickets.update(ticket, by, p, Nullable!(imported!"headcount.company.tickets".Signoff).init, by == ada ? id : SessionId.init);
+    };
+    const elsewhere = buildPath(root, "elsewhere");
+    mkdirRecurse(elsewhere);
+    take(ada, elsewhere);
+    dirs.confined = true;
+    assert(dirs.ofTickets(ada).canFind(elsewhere));
+    take(manu, own);
+    assert(collectExceptionMsg(take(ada, elsewhere)) == "You can put only folders you work in yourself on a ticket, and " ~ elsewhere ~ " is not one. Ask a human manager to add it.");
+    take(ada, buildPath(sessionHome));
+    // One that reaches a company's own data does not count, whoever put it there.
+    take(manu, home);
+    assert(!dirs.ofTickets(ada).canFind(home) && dirs.ofTickets(ada).canFind(granted) && !company.sessions.writablePath(id, buildPath(home, "harness.db")).length);
+
+    // Of the server's own files only those outside its folders have to be hidden one by one. One that is not there yet may come.
+    foreach (file; [buildPath(home, "auth.db"), buildPath(elsewhere, "auth.db"), buildPath(elsewhere, "auth.db-wal")]) dirs.hide(file);
+    assert(dirs.serverFiles == [buildPath(canonical(elsewhere), "auth.db"), buildPath(canonical(elsewhere), "auth.db-wal")]);
 }

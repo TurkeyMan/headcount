@@ -29,6 +29,7 @@ import headcount.company.events : BROADCAST_TYPE, Emit, PendingNotice;
 import headcount.company.sessions : switchState;
 import headcount.company.startup : StartupGuidanceError;
 import headcount.company.types;
+import headcount.agent.sandbox : ownFolder, ownProfile, Sight;
 import headcount.company.workdirs : Workspace;
 import headcount.db : DB, found, now;
 import headcount.host.claim : Claim, claim;
@@ -149,6 +150,7 @@ final class Turns
 
     // Where each backend session's client writes it, once the client has said.
     private string[string] transcripts;
+    private bool[string] brought; // what has been looked for in a session's other profile, by session, native session and profile
 
     private Live[SessionId] live;
     private string[SessionId] effortSaid;
@@ -162,6 +164,8 @@ final class Turns
 
     /// Told when a session's turn is over, however it ended.
     void delegate(SessionId session) ended;
+    /// Lets a confined session see the repositories its worktrees work in.
+    void delegate(const Session, ref Sight) showsMirrors;
     /// Whether a notice is aimed at the agent; for the record of why a turn runs.
     bool delegate(StaffId staff, const PendingNotice notice) addressed;
     /// Told why an agent's session could not start.
@@ -390,6 +394,11 @@ final class Turns
             // A session taken in from outside carries on where it was run, while that folder is its worker's.
             spec.cwd = company.workdirs.launchDir(s, c.home);
             spec.additionalDirs = w.additionalDirectories.dup;
+            if (company.workdirs.confined)
+            {
+                spec.sight = Sight(true, w.writable ~ spec.cwd, company.workdirs.readable.dup, company.workdirs.protected_ ~ company.workdirs.serverFiles);
+                if (showsMirrors !is null) showsMirrors(s, spec.sight);
+            }
             spec.guidance = company.startup.guidance(s, me, w);
             auto backend = agentBackend(s.runtime.get("claude"));
             const state = switchState(s);
@@ -786,7 +795,8 @@ final class Turns
         auto backend = agentBackend(s.runtime.get("claude"));
         if (backend is null) return null;
         if (auto said = native in transcripts) return *said;
-        const profile = s.account_id.isNull ? backend.defaultProfileDir() : profileDir(company.accounts.get(s.account_id.get));
+        const profile = company.workdirs.confined ? ownProfile(s.home_dir.get, backend.id)
+            : s.account_id.isNull ? backend.defaultProfileDir() : profileDir(company.accounts.get(s.account_id.get));
         auto files = backend.transcripts(native, s.launch_cwd.get(s.home_dir.get), profile).files;
         return files.length ? files[0] : null;
     }
@@ -837,35 +847,62 @@ final class Turns
         });
     }
 
-    // A session is resumed from what its client wrote. Where that file is not there, on another account's profile or
-    // after a history was written out for it, it is put there from the record.
+    // A session is resumed from what its client wrote. Where that file is not there, on another account's profile, in the
+    // one a confined session has for itself, or after a history was written out for it, it is put there from the record.
     private void restore(const Session s, const TurnSpec spec)
     {
         import std.file : exists, mkdirRecurse, write;
-        import std.path : buildPath, dirName, stripExtension;
+        import std.path : buildPath, dirName, relativePath, stripExtension;
+        import headcount.beneath : writeBeneath;
 
         if (!spec.resume.length) return;
         auto backend = agentBackend(s.runtime.get("claude"));
         if (backend is null) return;
-        const profile = spec.profile.length ? spec.profile : backend.defaultProfileDir();
+        const shared_ = spec.profile.length ? spec.profile : backend.defaultProfileDir(), own = ownProfile(spec.home, backend.id);
+        const confined = company.workdirs.confined;
+        if (confined) ownFolder(spec.home, backend.id);
+        const profile = confined ? own : shared_;
         const file = backend.resumeFile(spec.resume, spec.cwd, profile);
-        if (!file.length || file.exists) return;
+        if (!file.length) return bring(s, backend, spec, confined ? shared_ : own, profile);
+        if (file.exists) return;
         auto lines = company.records.lines(s.id.value).filter!(l => l.src == backend.id && l.nid == spec.resume).array;
-        const own = lines.filter!(l => !l.sub.length).map!(l => l.e.text).array;
-        if (!own.length) return;
-        mkdirRecurse(dirName(file));
-        write(file, own.join("\n") ~ "\n");
-        // Its subagents' transcripts lie beside it, each under its own name.
+        const written = lines.filter!(l => !l.sub.length).map!(l => l.e.text).array;
+        if (!written.length) return;
+        void put(string path, const string[] entries)
+        {
+            const text = entries.join("\n") ~ "\n";
+            if (confined) return writeBeneath(profile, path.relativePath(profile), text);
+            mkdirRecurse(dirName(path));
+            write(path, text);
+        }
+
+        // Its subagents' transcripts lie beside it, each under its own name. Its own comes last: where that is, the others are there too.
         string[][string] others;
         foreach (l; lines)
             if (l.sub.length) others[l.sub] ~= l.e.text;
-        foreach (sub, entries; others)
-        {
-            const path = buildPath(file.stripExtension, sub ~ ".jsonl");
-            mkdirRecurse(dirName(path));
-            write(path, entries.join("\n") ~ "\n");
-        }
+        foreach (sub, entries; others) put(buildPath(file.stripExtension, sub ~ ".jsonl"), entries);
+        put(file, written);
         note(s.id, "RESTORED the session's transcript from its record");
+    }
+
+    // A backend that is not given a transcript from the record finds the one its client wrote before the session was confined, or since:
+    // it is copied from the one profile to the other, with those of the sessions it was forked from, which it names and does not repeat.
+    private void bring(const Session s, const AgentBackend backend, const TurnSpec spec, string from, string to)
+    {
+        import std.file : exists;
+        import headcount.agent.codexforks : ForkHistoryError;
+        import headcount.beneath : NotBeneath;
+
+        const key = s.id.to!string ~ " " ~ spec.resume ~ " " ~ to;
+        if (key in brought) return;
+        if (from.exists)
+        {
+            try
+                if (backend.carry(spec.resume, from, to)) note(s.id, "COPIED the session's transcript to the profile it runs on now");
+            catch (ForkHistoryError e) return log("[S-" ~ s.id.to!string ~ "] its transcript is not whole in the profile it runs on now: " ~ e.msg);
+            catch (NotBeneath e) return log("[S-" ~ s.id.to!string ~ "] its transcript is not whole in the profile it runs on now: " ~ e.msg);
+        }
+        brought[key] = true;
     }
 
     private void finished(SessionId id, TurnResult r)
@@ -1307,6 +1344,96 @@ unittest
         assert(last.spec.model == "sonnet" && s.model.get == "sonnet" && chargedTo() == "haiku");
         assert(company.records.lines(first.value).count!(l => l.e["type"].str == "model_moved" && l.e["to"].str == "haiku") == nth);
         assert(company.db.get("SELECT COUNT(*) n FROM events WHERE type='session.model_moved' AND entity_id=?", first)["n"] == 1 + nth);
+    }
+
+    // A confined session's client has a profile of its own: what it wrote is taken from there, and what it is resumed from is put there.
+    {
+        import std.file : mkdirRecurse, readText, remove, write;
+        import std.path : dirName;
+
+        company.workdirs.confined = true;
+        scope (exit) company.workdirs.confined = false;
+        enum ENTRY = `{"type":"user","uuid":"c-1","message":{"role":"user","content":"Work apart."}}`;
+        string file, found_;
+        TurnResult played(Play p, bool writes)
+        {
+            file = agentBackend("claude").resumeFile("native-c", p.spec.cwd, ownProfile(p.spec.home, "claude"));
+            if (writes)
+            {
+                mkdirRecurse(file.dirName);
+                write(file, ENTRY ~ "\n");
+            }
+            else found_ = readText(file);
+            p.sink.started("native-c", "opus", null);
+            TurnResult r = {completed: true};
+            return r;
+        }
+
+        script = (Play p) => played(p, true);
+        const apart = queue("Work apart.");
+        turns.launch(apart);
+        serve();
+        assert(company.records.lines(apart.value).any!(l => l.src == "claude" && l.nid == "native-c" && l.e["uuid"].str == "c-1"));
+        remove(file);
+        script = (Play p) => played(p, false);
+        company.db.run("UPDATE sessions SET status='queued', prompt='Go on.' WHERE id=?", apart);
+        turns.launch(apart);
+        serve();
+        assert(found_ == ENTRY ~ "\n" && row(apart).error.isNull);
+
+        // Codex resumes from its own file alone, which follows its session into the profile it runs on, and back.
+        const codex = queue("Port it."), real2 = buildPath(root, "codex-profile"), at = buildPath("sessions", "2027", "01", "rollout-1-t-1.jsonl");
+        company.db.run("UPDATE sessions SET runtime='codex' WHERE id=?", codex);
+        enum THREAD = `{"type":"session_meta","payload":{"id":"t-1"}}` ~ "\n";
+        mkdirRecurse(buildPath(real2, at).dirName);
+        write(buildPath(real2, at), THREAD);
+        TurnSpec spec = {home: buildPath(root, "homes", "S-codex"), profile: real2, resume: "t-1"};
+        spec.cwd = spec.home;
+        turns.restore(row(codex), spec);
+        const own = buildPath(ownProfile(spec.home, "codex"), at);
+        assert(readText(own) == THREAD);
+        write(own, THREAD ~ "{}\n");
+        turns.restore(row(codex), spec);
+        assert(readText(own) == THREAD ~ "{}\n");
+        remove(buildPath(real2, at));
+        company.workdirs.confined = false;
+        turns.restore(row(codex), spec);
+        assert(readText(buildPath(real2, at)) == THREAD ~ "{}\n");
+
+        // A fork needs what it was forked from. Where that cannot be copied the fork is not there either, and the next turn copies both.
+        enum BEGUN = `{"type":"session_meta","ordinal":0,"payload":{"id":"t-2"}}` ~ "\n";
+        const forked = `{"type":"session_meta","ordinal":0,"payload":{"id":"t-3","history_mode":"paginated","history_base":{"thread_id":"t-2","end_ordinal_exclusive":1,"end_byte_offset":`
+            ~ BEGUN.length.to!string ~ "}}}\n{}\n";
+        const first_ = buildPath("sessions", "2027", "02", "rollout-2-t-2.jsonl"), fork = buildPath("sessions", "2027", "03", "rollout-3-t-3.jsonl"), mine = ownProfile(spec.home, "codex");
+        foreach (part; [first_, fork]) mkdirRecurse(buildPath(real2, part).dirName);
+        write(buildPath(real2, first_), BEGUN);
+        write(buildPath(real2, fork), forked);
+        company.workdirs.confined = true;
+        spec.resume = "t-3";
+        write(buildPath(mine, first_).dirName, "in the way");
+        try turns.restore(row(codex), spec);
+        catch (Exception) {}
+        assert(!buildPath(mine, fork).exists);
+        remove(buildPath(mine, first_).dirName);
+        turns.restore(row(codex), spec);
+        assert(readText(buildPath(mine, first_)) == BEGUN && readText(buildPath(mine, fork)) == forked);
+        // One that a stop cut short is copied again.
+        write(buildPath(mine, fork), forked[0 .. 9]);
+        turns.brought = null;
+        turns.restore(row(codex), spec);
+        assert(readText(buildPath(mine, fork)) == forked);
+        // One that does not fit what it was forked from there is looked at again on each turn, until it does.
+        write(buildPath(mine, first_), `{"type":"session_meta"}` ~ "\n");
+        turns.brought = null;
+        foreach (i; 0 .. 2)
+        {
+            turns.restore(row(codex), spec);
+            assert(!turns.brought.length);
+        }
+        remove(buildPath(mine, first_));
+        turns.restore(row(codex), spec);
+        assert(readText(buildPath(mine, first_)) == BEGUN && turns.brought.length == 1);
+        company.db.run("UPDATE sessions SET status='done' WHERE id IN (?,?)", apart, codex);
     }
 
     // A backend that cannot take the turn fails the session, which keeps what it was given.
