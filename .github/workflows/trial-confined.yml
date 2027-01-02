@@ -1,34 +1,35 @@
-name: Trial of confined agents
+name: How clients save a renewed sign-in
 
 on:
   push:
-    branches: [walter/trial-confined]
+    branches: [walter/trial-renewal]
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
-  confined:
-    name: What confined agents see
+  renewal:
+    name: ${{ matrix.client }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - client: claude
+            package: "@anthropic-ai/claude-code"
+          - client: codex
+            package: "@openai/codex"
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: Linux archive
-          path: built
-          run-id: 53305759484
-          github-token: ${{ github.token }}
-      - name: Look around as an agent
+      - name: Renew an invented sign-in
         run: |
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          (cd built && sha256sum -c *.sha256 && tar xzf *.tar.gz)
-          for part in on off none beside; do timeout 90 python3 -I trial/confined.py built/headcount/headcount $part > $part.txt 2>&1 & done
-          wait
-          for part in on off none beside; do echo "#### $part"; cat $part.txt; done
-          for part in on off none beside; do tail -1 $part.txt | grep -qx "all passed"; done
+          sudo apt-get install -y --no-install-recommends bubblewrap strace
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 kernel.yama.ptrace_scope=0
+          npm install --prefix "$RUNNER_TEMP/client" '${{ matrix.package }}'
+          export PATH="$RUNNER_TEMP/client/node_modules/.bin:$PATH"
+          ${{ matrix.client }} --version
+          printf '127.0.0.1 api.anthropic.com platform.claude.com console.anthropic.com claude.ai auth.openai.com chatgpt.com api.openai.com\n' | sudo tee -a /etc/hosts
+          unshare -rn python3 -I trial/renewal.py ${{ matrix.client }}
