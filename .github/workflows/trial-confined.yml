@@ -13,6 +13,10 @@ jobs:
     name: What confined agents see
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [whole, container]
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
@@ -21,14 +25,23 @@ jobs:
         with:
           name: Linux archive
           path: built
-          run-id: 53305759484
+          run-id: 53318590213
           github-token: ${{ github.token }}
       - name: Look around as an agent
         run: |
           sudo apt-get install -y --no-install-recommends bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           (cd built && sha256sum -c *.sha256 && tar xzf *.tar.gz)
-          for part in on off none beside; do timeout 90 python3 -I trial/confined.py built/headcount/headcount $part > $part.txt 2>&1 & done
-          wait
-          for part in on off none beside; do echo "#### $part"; cat $part.txt; done
-          for part in on off none beside; do tail -1 $part.txt | grep -qx "all passed"; done
+          parts() {
+            for part in "$@"; do timeout 90 python3 -I trial/confined.py built/headcount/headcount $part > $part.txt 2>&1 & done
+            wait
+            for part in "$@"; do echo "#### $part"; cat $part.txt; done
+            for part in "$@"; do tail -1 $part.txt | grep -qx "all passed" || return 1; done
+          }
+          if [ ${{ matrix.machine }} = whole ]; then parts on off none beside; exit; fi
+          # As in a container: something is mounted over a part of /proc, so the system lets no namespace have one of its own.
+          sudo mount --bind /etc/hostname /proc/uptime
+          if bwrap --unshare-pid --ro-bind / / --proc /proc true; then echo 'this is not as in a container'; exit 1; fi
+          parts seen
+          sudo mount -o remount,hidepid=invisible /proc
+          parts on beside
