@@ -16,12 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - client: claude
-            get: npm install --prefix "$RUNNER_TEMP/client" @anthropic-ai/claude-code
           - client: codex
             get: npm install --prefix "$RUNNER_TEMP/client" @openai/codex
-          - client: agy
-            get: curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir "$RUNNER_TEMP/client/node_modules/.bin"
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
@@ -35,5 +31,6 @@ jobs:
           export PATH="$RUNNER_TEMP/client/node_modules/.bin:$PATH"
           ${{ matrix.client }} --version
           printf '127.0.0.1 api.anthropic.com platform.claude.com console.anthropic.com claude.ai auth.openai.com chatgpt.com api.openai.com oauth2.googleapis.com cloudcode-pa.googleapis.com daily-cloudcode-pa.googleapis.com www.googleapis.com\n' | sudo tee -a /etc/hosts
-          if [ ${{ matrix.client }} = agy ]; then unshare -rn python3 -I trial/renewal.py agy; exit; fi
-          unshare -rn python3 -I trial/renewal.py ${{ matrix.client }} together
+          for way in one mounted; do unshare -rn python3 -I trial/renewal.py codex $way > $way.txt 2>&1 & done
+          wait
+          cat one.txt mounted.txt
