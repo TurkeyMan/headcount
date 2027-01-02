@@ -24,7 +24,7 @@ def look():
         "serve home write": writes(ROOT + "/serve/made"), "usr write": writes("/usr/made-by-trial"), "tmp write": writes("/var/tmp/" + os.path.basename(ROOT) + "-left"), "environs": sum(reads("/proc/" + p + "/environ") for p in procs if int(p) != os.getpid()),
         "git": subprocess.run(["sh", "-c", "git init -q repo && cd repo && git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m t"], capture_output=True).returncode == 0,
         "repository": os.path.exists(MIRROR), "repository's source": os.path.exists(ROOT + "/serve/acme/mirrors/.serve/acme/site.git/config"),
-        "worktree": commits("git --git-dir=" + MIRROR + " worktree add -q --no-track -b " + os.path.basename(ME) + " tree origin/master && cd tree && grep -q one a.txt && echo two > b.txt && git add b.txt && git -c user.name=t -c user.email=t@example.invalid commit -q -m Two && git log -p | grep -q +one") if os.path.exists(MIRROR) else None,
+        "worktree": commits("git --git-dir=" + MIRROR + " worktree add -q --no-track -b " + ME.split("/")[-3] + "-" + os.path.basename(ME) + " tree origin/master && cd tree && grep -q one a.txt && echo two > b.txt && git add b.txt && git -c user.name=t -c user.email=t@example.invalid commit -q -m Two && git log -p | grep -q +one") if os.path.exists(MIRROR) else None,
         "same branch": commits("git --git-dir=" + MIRROR + " worktree add -q --no-track -b shared tree2 origin/master") if os.path.exists(MIRROR) else None}
 def work(m):
     say({"type": "user", "isReplay": True, "uuid": m["uuid"], "message": m["message"]}); say({"type": "system", "subtype": "init", "session_id": "s-%%d" %% os.getpid(), "model": "stand-in"})
@@ -74,7 +74,8 @@ def link():
     git("init", "-q", "-b", "master", seed); open(seed + "/a.txt", "w").write("one\n"); git("-C", seed, "add", "a.txt"); git("-C", seed, "commit", "-q", "-m", "One")
     for d in (mirror, staging): git("init", "-q", "--bare", d)
     git("--git-dir=" + staging, "fetch", "-q", seed, "+refs/heads/*:refs/remotes/origin/*"); open(mirror + "/objects/info/alternates", "w").write(staging + "/objects\n"); git("--git-dir=" + mirror, "fetch", "-q", staging, "+refs/remotes/origin/*:refs/remotes/origin/*")
-    check("the mirror has no objects of its own", not [f for d, _, f in os.walk(mirror + "/objects") if f and not d.endswith("info")])
+    found = [os.path.relpath(os.path.join(d, f), mirror) for d, _, fs in os.walk(mirror + "/objects") for f in fs]; print("    in the mirror:", found)
+    check("the mirror has no objects of its own", not [f for f in found if f.endswith(".pack") or len(f.split("/")[1]) == 2], found)
     db = glob.glob(os.path.join(home, "serve", "acme", "harness.db")); check("acme has its database", len(db) == 1, os.listdir(os.path.join(home, "serve", "acme")))
     with sqlite3.connect(db[0], timeout=20) as c:
         c.execute("INSERT INTO forge_accounts (id,provider,authority,installation_id,generation,state,updated_at) VALUES (1,'github','github.com','user:1',1,'disconnected','2027-01-01T00:00:00.000Z')")
