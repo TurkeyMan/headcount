@@ -1,0 +1,34 @@
+name: Trial of confined agents
+
+on:
+  push:
+    branches: [walter/trial-confined]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  confined:
+    name: What confined agents see
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Linux archive
+          path: built
+          run-id: 53304126025
+          github-token: ${{ github.token }}
+      - name: Look around as an agent
+        run: |
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          (cd built && sha256sum -c *.sha256 && tar xzf *.tar.gz)
+          for part in on off none beside; do timeout 90 python3 -I trial/confined.py built/headcount/headcount $part > $part.txt 2>&1 & done
+          wait
+          for part in on off none beside; do echo "#### $part"; cat $part.txt; done
+          for part in on off none beside; do tail -1 $part.txt | grep -qx "all passed"; done

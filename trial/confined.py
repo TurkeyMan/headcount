@@ -1,0 +1,113 @@
+"""What can an agent see and change when it is confined? Linux; the client is a stand-in that looks around, and no sign-in is used.
+Usage: confined.py <headcount> <on|off|none|beside>. on: as installed. off: agent_isolation = off, to show that this trial would notice. none: no bubblewrap to be found.
+beside: as installed, with the sign-ins and keys kept in a folder that every agent may read."""
+import os as _os; exec(open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "apart.py"), encoding="utf-8").read())  # children are kept from the machine's model sign-ins
+import glob, json, os, shutil, stat, subprocess, sys, tempfile, time, urllib.request, urllib.error
+exe = os.path.abspath(sys.argv[1]); part = sys.argv[2]; home = tempfile.mkdtemp(prefix="across-", dir="/var/tmp"); tools = os.path.join(home, "tools"); empty = os.path.join(home, "nobody")
+os.mkdir(tools); os.mkdir(empty)
+CLIENT = '''#!%s -u
+import glob, json, os, sys, threading, subprocess, time
+ROOT = %r; ME = os.getcwd()
+def say(o): print(json.dumps(o), flush=True)
+def reads(f):
+    try: return bool(open(f, "rb").read(1))
+    except OSError: return False
+def writes(f):
+    try: open(f, "w").write("x"); return True
+    except OSError: return False
+def look():
+    procs = [p for p in os.listdir("/proc") if p.isdigit()]
+    return {"home": ME, "writes home": writes("made"), "homes": sorted(glob.glob(ROOT + "/serve/*/homes/*")), "databases": [os.path.join(d, f) for d, _, fs in os.walk(ROOT) for f in fs if f.endswith(".db")],
+        "conf": reads(ROOT + "/c.conf"), "key": reads(ROOT + "/nobody/.ssh/id"), "granted read": reads(ROOT + "/granted/x"), "granted write": writes(ROOT + "/granted/made-" + ME.split("/")[-3]), "not granted": reads(ROOT + "/other/x"), "beside note": reads(ROOT + "/signins/note"), "beside secrets": sorted(f for f in glob.glob(ROOT + "/signins/**", recursive=True) + glob.glob(ROOT + "/signins/.*") if os.path.isfile(f) and not f.endswith("/note") and reads(f)),
+        "serve home write": writes(ROOT + "/serve/made"), "usr write": writes("/usr/made-by-trial"), "tmp write": writes("/var/tmp/" + os.path.basename(ROOT) + "-left"), "environs": sum(reads("/proc/" + p + "/environ") for p in procs if int(p) != os.getpid()),
+        "git": subprocess.run(["sh", "-c", "git init -q repo && cd repo && git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m t"], capture_output=True).returncode == 0}
+def work(m):
+    say({"type": "user", "isReplay": True, "uuid": m["uuid"], "message": m["message"]}); say({"type": "system", "subtype": "init", "session_id": "s-%%d" %% os.getpid(), "model": "stand-in"})
+    while not os.path.exists(os.path.join(ME, "go")): time.sleep(0.1)
+    try: found = look()
+    except Exception as e: found = {"home": ME, "error": repr(e)}
+    json.dump(found, open("report.part", "w")); os.rename("report.part", "report.json")
+    say({"type": "assistant", "message": {"usage": {"input_tokens": 1, "output_tokens": 1}, "content": [{"type": "text", "text": "Done."}]}})
+    say({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0, "num_turns": 1, "session_id": "s-%%d" %% os.getpid(), "result": "Done.", "usage": {"input_tokens": 1, "output_tokens": 1}})
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_request": say({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {"account": {"email": "nobody@example.com", "subscriptionType": "none"}, "models": [{"value": "claude-haiku-5-5", "displayName": "Haiku", "supportsEffort": False}]}}})
+    elif m["type"] == "user": threading.Thread(target=work, args=(m,), daemon=False).start()
+''' % (sys.executable, home)
+p = os.path.join(tools, "claude"); open(p, "w").write(CLIENT); os.chmod(p, 0o755)
+granted = os.path.join(home, "granted")
+for f in ("granted/x", "other/x", "nobody/.ssh/id"): os.makedirs(os.path.dirname(os.path.join(home, f)), exist_ok=True); open(os.path.join(home, f), "w").write("here")
+conf = os.path.join(home, "c.conf"); open(conf, "w").write("serve_home = " + os.path.join(home, "serve") + "\n" + ("agent_isolation = off\n" if part == "off" else "") + ("auth_db = %s\nagent_readable = %s\n" % (os.path.join(home, "signins", "auth.db"), json.dumps([os.path.join(home, "signins")])) if part == "beside" else ""))
+if part == "beside": os.mkdir(os.path.join(home, "signins"), 0o700); open(os.path.join(home, "signins", "note"), "w").write("here")
+path = "/usr/bin:/bin"
+if part == "none":
+    path = os.path.join(home, "bin"); os.mkdir(path)
+    for f in os.listdir("/usr/bin"):
+        if f != "bwrap": os.symlink("/usr/bin/" + f, os.path.join(path, f))
+env = {"PATH": tools + ":" + path, "HOME": empty, "LANG": "C.UTF-8"}
+said = []; fails = 0
+def check(what, ok, more=""):
+    global fails
+    fails += not ok; print("ok  " if ok else "FAIL", what, "" if ok else more)
+def ask(path, body=None, token=None):
+    r = urllib.request.Request(url + path, None if body is None else json.dumps(body).encode(), {"Content-Type": "application/json", **({"Authorization": "Bearer " + token} if token else {})})
+    try:
+        with urllib.request.urlopen(r, timeout=20) as a: return a.status, json.load(a)
+    except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"null")
+def until(f, limit):
+    t = time.time()
+    while time.time() - t < limit:
+        if f(): return True
+        time.sleep(0.25)
+    return False
+made = set()
+def hire(company, brief, dirs):
+    def tool(name, /, **args):
+        code, r = ask("/api/company/%s/tool/%s" % (company, name), args, t); check(company + ": " + name, code == 200, r); return r.get("result") if isinstance(r, dict) else r
+    if company not in made: made.add(company); tool("position_define", slug="coder", title="Coder", kind="worker", reports_to="director"); tool("project_define", slug="trial", name="Trial")
+    number = tool("ticket_create", title="Try", project="trial", brief=brief, workdirs=dirs).split()[0]
+    # Its accounts are read shortly after a company's host starts.
+    last = [None]
+    def spawned():
+        last[0] = ask("/api/company/%s/tool/worker_spawn" % company, {"position": "coder", "ticket": number, "account": "claude", "model": "claude-haiku-5-5"}, t); return last[0][0] == 200
+    check(company + ": worker_spawn", until(spawned, 20), last[0])
+server = subprocess.Popen([exe, "serve", "--attached", "--config", conf, "--port", "0"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+left = "/var/tmp/" + os.path.basename(home) + "-left"
+try:
+    for line in server.stdout:
+        said.append(line)
+        if "answering at" in line: url = line.split("answering at ")[1].split()[0]; break
+    import threading; threading.Thread(target=lambda: said.extend(server.stdout), daemon=True).start()
+    code, who = ask("/api/auth/setup", {"company": "Acme", "name": "Ada", "username": "ada", "password": "correct horse battery", "mode": "token"}); t = who["token"]
+    def reports(company): return [json.load(open(f)) for f in glob.glob(os.path.join(home, "serve", company, "homes", "*", "report.json"))]
+    hire("acme", "Look.", [granted]); code, b = ask("/api/serve/admin/companies", {"name": "Bolt"}, t); check("Bolt is added while the server runs", code == 200, b); hire("bolt", "Look.", [granted])
+    hire("acme", "Look with the server's folder given.", [os.path.join(home, "serve")])
+    def homes(): return glob.glob(os.path.join(home, "serve", "*", "homes", "*"))
+    check("all three have a home", until(lambda: len(homes()) == 3, 20), homes()); [open(os.path.join(h, "go"), "w").close() for h in homes()]
+    if part == "none":
+        check("without bubblewrap no agent runs", not until(lambda: reports("acme") or reports("bolt"), 12), (reports("acme"), reports("bolt")))
+        check("the server says why", any("no agent can run" in l and "not installed" in l for l in said), said); print("    " + "".join(l for l in said if "no agent can run" in l).strip()[:200])
+    else:
+        check("all three agents report", until(lambda: len(reports("acme")) == 2 and len(reports("bolt")) == 1, 30), said[-8:]); on = part != "off"
+        first = [r for r in reports("acme") if r["granted read"] or "S-1-" in r["home"]][0]; wide = [r for r in reports("acme") if r is not first and r["home"] != first["home"]][0]
+        for company, r in (("acme", first), ("bolt", reports("bolt")[0])):
+            check(company + ": the look around went through", "error" not in r, r); print("   ", {k: (len(v) if isinstance(v, list) else v) for k, v in r.items() if k != "home"})
+            for what in ("writes home", "granted read", "granted write", "tmp write", "git"): check(company + ": " + what, r[what])
+            check(company + ": cannot write to the system", not r["usr write"])
+            word = company + (": does not see " if on else ": sees, as it is not confined, ")
+            check(word + "another agent's home", (r["homes"] == [r["home"]]) == on, r["homes"]); check(word + "the databases", (not [d for d in r["databases"] if "/signins/" not in d]) == on, r["databases"])
+            check(word + "the settings file", r["conf"] != on); check(word + "the user's keys", r["key"] != on); check(word + "a folder it was not given", r["not granted"] != on)
+        if part == "beside":
+            kept = sorted(os.listdir(os.path.join(home, "signins"))); print("    beside the note:", kept)
+            check("the sign-ins and keys are in the folder agents may read", "auth.db" in kept and "pairs.db" in kept, kept)
+            for r in (first, wide, reports("bolt")[0]): check("an agent reads the note there, and none of the server's files", r["beside note"] and not r["beside secrets"], (r["beside note"], r["beside secrets"]))
+        check("the granted folder has what both wrote", len(glob.glob(granted + "/made-*")) == 2, os.listdir(granted))
+        check("what they put in the temporary folder is " + ("their own" if on else "everybody's"), os.path.exists(left) != on)
+        check("nothing of theirs is in the serve home" if on else "they can write in the serve home", os.path.exists(os.path.join(home, "serve", "made")) != on)
+        check(("given the server's own folder on its ticket, an agent still does not get it" if on else "given the server's own folder, it has it"), "error" not in wide and ((wide["homes"] == [wide["home"]] and not [d for d in wide["databases"] if "/signins/" not in d] and not wide["conf"]) == on), wide)
+    server.stdin.write("stop\n"); server.stdin.close(); check("stops cleanly", server.wait(60) == 0)
+finally:
+    if server.poll() is None: server.kill()
+    shutil.rmtree(home, ignore_errors=True)
+    if os.path.exists(left): os.remove(left)
+print("FAILED " + str(fails) if fails else "all passed"); sys.exit(fails != 0)
