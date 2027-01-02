@@ -29,7 +29,7 @@ import headcount.company.sessions : providerStop;
 import headcount.company.tickets : Blocker, TicketPage, TicketQuery;
 import headcount.company.types;
 import headcount.db : enumOf, isSafeInteger, now;
-import headcount.pairs : OPERATIONS, Pair, Pairs, Party;
+import headcount.pairs : Access, AccessRefused, By, OPERATIONS, Pairs, Party;
 import headcount.tools : allTools, Caller;
 import headcount.web.server : Call, FileReply, Route;
 import headcount.wire : toWire;
@@ -77,33 +77,46 @@ private void managersOnly(ref Call call, string what)
     if (!call.company.org.canManage(call.company.org.staff(call.staff))) fail("Only a manager can " ~ what);
 }
 
+// Somebody of the company signed in at a browser: no agent, and no access token.
+private void membersOnly(ref Call call)
+{
+    if (!call.principal.interactive) throw new AccessRefused("not_member", "Interactive sign-in required");
+}
+
+private By byOf(ref Call call) => By(call.staff.value, call.company.org.staff(call.staff).handle);
+
+// A text field of what was sent; empty when there is none.
+private string textOr(const Json body, string key)
+{
+    if (body.type != Json.Type.object || body[key].type != Json.Type.string) return "";
+    return body[key].get!string;
+}
+
 private Pairs pairsOf(ref Call call)
 {
-    if (call.company.pairs is null) fail("This server keeps no pairs of companies.");
+    if (call.company.pairs is null) fail("This server keeps no access between companies.");
     return call.company.pairs;
 }
 
-// One side of a pair as its company's managers see it. Its keys are never part of that.
-private Json pairJson(const Pair p)
+// A request for access as the managers of one of the two companies see it. Keys are never part of that.
+private Json accessJson(const Access a, long waiting)
 {
-    Json[] allowed;
-    foreach (o; p.operations) allowed ~= Json(o);
-    auto j = Json.emptyObject;
-    j["pair"] = p.pair;
-    j["name"] = p.name;
-    j["state"] = p.state;
-    j["operations"] = Json(allowed);
-    j["peer"] = Json(["server": Json(p.peer.server), "company": Json(p.peer.company), "id": Json(p.peer.id), "title": Json(p.peer.title)]);
-    j["local"] = p.local;
-    j["dials"] = p.dials;
-    j["address"] = p.address.length ? Json(p.address) : Json(null);
-    j["made_at"] = p.made_at;
-    j["accepted_at"] = p.accepted_at.isNull ? Json(null) : Json(p.accepted_at.get);
-    j["ended_at"] = p.ended_at.isNull ? Json(null) : Json(p.ended_at.get);
-    j["trouble"] = p.trouble.length ? Json(p.trouble) : Json(null);
-    // Not a key: what the manager who accepted tells the one who invited, who enters it to confirm the pair.
-    j["code"] = p.code.length ? Json(p.code) : Json(null);
-    return j;
+    static Json or(string s) => s.length ? Json(s) : Json(null);
+    return Json(["request": Json(a.request), "direction": Json(a.direction), "state": Json(a.state), "name": or(a.name), "local": Json(a.local),
+        "peer": Json(["server": Json(a.peer.server), "company": Json(a.peer.company), "id": or(a.peer.id), "title": or(a.peer.title), "address": or(a.address)]),
+        "identity": Json(a.checked ? "checked" : "claimed"), "permissions": Json(["ours": toWire(a.ours), "theirs": toWire(a.theirs)]),
+        "made_at": Json(a.made_at), "deadline": Json(a.deadline), "active_at": or(a.active_at), "ended_at": or(a.ended_at),
+        "asked_by": or(a.asked_by), "granted_by": or(a.granted_by), "ended_by": or(a.ended_by), "missing": toWire(a.missing),
+        "code": or(a.code), "code_until": or(a.code_until), "terms": or(a.terms), "crossed": or(a.crossed), "waiting": Json(waiting), "trouble": or(a.trouble)]);
+}
+
+// The messages written here that wait to go to the other company.
+private long waitingFor(ref Call call, const Access a)
+{
+    long n;
+    foreach (p; call.company.peerChats.peers())
+        if (!p.server.isNull && !p.company.isNull && p.server.get == a.peer.server && p.company.get == a.peer.company) n += p.waiting;
+    return n;
 }
 
 private Json done()
@@ -935,50 +948,73 @@ Route[] companyRoutes()
             done["folder"] = folder;
             return done;
         }),
-        // The companies this one is paired with. Whoever manages it, signed in at a browser, makes and ends pairs: an
-        // agent cannot, nor can an access token.
-        Route("GET", cast(Regex!char) ctRegex!`^/api/pairs$`, (ref Call call) {
+        // Access between this company and others. Whoever manages it, signed in at a browser, asks, checks, grants and
+        // ends: an agent cannot, nor can an access token.
+        Route("GET", cast(Regex!char) ctRegex!`^/api/access$`, (ref Call call) {
             auto pairs = pairsOf(call);
-            const us = call.company.uid;
-            Json[] list, kinds;
-            foreach (p; pairs.list(us)) list ~= pairJson(p);
-            foreach (o; OPERATIONS) kinds ~= Json(o);
-            // The other companies this one has chats with, paired or not, and how much waits to go to each: never whose chats or what is in them.
+            const us = call.company.uid, address = pairs.ownAddress;
+            Json[] list;
+            foreach (a; pairs.list(us)) list ~= accessJson(a, waitingFor(call, a));
+            // The other companies this one has chats with, with access to them or not, and how much waits to go to each: never whose chats or what is in them.
             Json[] chats;
             foreach (p; call.company.peerChats.peers())
-                // Certain: the server knows which company those chats are with, and what waits goes to it once the two are paired. Of the rest nothing ever goes.
+                // Certain: the server knows which company those chats are with, and what waits goes to it once there is access. Of the rest nothing ever goes.
                 chats ~= Json(["name": Json(p.name), "server": p.server.isNull ? Json(null) : Json(p.server.get), "company": p.company.isNull ? Json(null) : Json(p.company.get),
                     "certain": Json(!p.server.isNull && !p.company.isNull), "paired": Json(p.paired), "chats": Json(p.chats), "waiting": Json(p.waiting), "since": p.since.isNull ? Json(null) : Json(p.since.get)]);
-            return Json(["server": Json(pairs.serverId), "company": Json(us), "operations": Json(kinds), "pairs": Json(list), "chats": Json(chats)]);
+            return Json(["server": Json(pairs.serverId), "company": Json(us), "address": address.length ? Json(address) : Json(null), "operations": toWire(OPERATIONS.dup),
+                "access": Json(list), "chats": Json(chats)]);
         }, 0, null, true),
-        Route("POST", cast(Regex!char) ctRegex!`^/api/pairs/(invite|read|accept|confirm|end|drop)$`, (ref Call call) {
+        // What one of the company's people carries to the other server, or reads for a check there. None of it is secret.
+        reading(ctRegex!`^/api/access/([0-9a-f-]{36})$`, (ref Call call) {
+            membersOnly(call);
+            const c = pairsOf(call).carried(call.company.uid, call.captures[0]);
+            static Json side(const Party p, string address)
+                => Json(["server": Json(p.server), "company": Json(p.company), "address": address.length ? Json(address) : Json(null)]);
+            return Json(["record": Json(c.record), "self": side(c.self, c.selfAddress), "other": side(c.other, c.otherAddress)]);
+        }),
+        // Whoever belongs to the company may lay another one's request before it. That allows nothing.
+        Route("POST", cast(Regex!char) ctRegex!`^/api/access/deliver$`, (ref Call call) {
+            membersOnly(call);
+            return Json(["delivered": Json(pairsOf(call).deliver(call.company.uid, byOf(call), textOr(call.body, "record")))]);
+        }, 16_384),
+        Route("POST", cast(Regex!char) ctRegex!`^/api/access/(ask|check|grant|refuse|withdraw|end|text|open|drop)$`, (ref Call call) {
             auto pairs = pairsOf(call);
-            const us = call.company.uid, by = call.company.org.staff(call.staff).handle;
-            auto b = call.body;
-            if (b.type != Json.Type.object) fail("Say what to do with the pair.");
-            string said(string key) => b[key].type == Json.Type.string ? b[key].get!string : null;
-            if (call.captures[0] == "invite")
+            const us = call.company.uid, by = byOf(call), request = textOr(call.body, "request");
+            Json entry(const Access a) => Json(["access": accessJson(a, waitingFor(call, a))]);
+            string[] wanted(string which)
             {
-                string[] wanted;
-                if (b["operations"].type == Json.Type.array)
-                    foreach (o; b["operations"]) wanted ~= o.type == Json.Type.string ? o.get!string : "";
-                const made = pairs.invite(us, by, Party(said("server"), said("company")), said("name"), wanted);
-                return Json(["pair": Json(made.pair), "invitation": Json(made.text), "until": Json(made.until)]);
+                string[] words;
+                if (call.body.type != Json.Type.object || call.body["permissions"].type != Json.Type.object) return words;
+                const list = call.body["permissions"][which];
+                if (list.type == Json.Type.array)
+                    foreach (i; 0 .. list.length) words ~= list[i].type == Json.Type.string ? list[i].get!string : "";
+                return words;
             }
-            if (call.captures[0] == "read")
+
+            bool again;
+            const code = textOr(call.body, "code");
+            switch (call.captures[0])
             {
-                // What an invitation says, before it is taken up. Nothing is asked of the server that made it.
-                const offer = pairs.read(us, said("invitation"));
-                Json[] kinds;
-                foreach (o; offer.operations) kinds ~= Json(o);
-                return Json(["invitation": Json(["pair": Json(offer.pair), "from": Json(["server": Json(offer.from.server), "company": Json(offer.from.company),
-                    "id": Json(offer.from.id), "title": Json(offer.from.title)]), "address": Json(offer.address), "until": Json(offer.until), "operations": Json(kinds),
-                    "local": Json(offer.local)])]);
+            case "ask":
+                {
+                    if (call.body.type != Json.Type.object) fail("Say which company to ask, and for what.");
+                    const made = pairs.ask(us, by, Party(textOr(call.body["to"], "server"), textOr(call.body["to"], "company")), wanted("ours"), wanted("theirs"), textOr(call.body, "name"), again);
+                    return Json(["access": accessJson(made, waitingFor(call, made)), "again": Json(again)]);
+                }
+            case "check":
+                return entry(code.length ? pairs.checkCode(us, by, request, textOr(call.body, "terms"), code)
+                    : pairs.check(us, by, request, textOr(call.body, "terms"), textOr(call.body, "record"), textOr(call.body, "address")));
+            case "grant":
+                return entry(pairs.grant(us, by, request, textOr(call.body, "terms"), textOr(call.body, "name")));
+            case "text":
+                return Json(["text": Json(pairs.text(us, by, request))]);
+            case "open":
+                return entry(pairs.open(us, by, textOr(call.body, "text")));
+            case "drop":
+                return Json(["dropped": Json(call.company.peerChats.drop(textOr(call.body, "name"), textOr(call.body, "server"), textOr(call.body, "company"), call.staff))]);
+            default:
+                return entry(pairs.end(us, by, request));
             }
-            if (call.captures[0] == "accept") return Json(["pair": pairJson(pairs.accept(us, by, said("invitation"), said("name")))]);
-            if (call.captures[0] == "confirm") return Json(["pair": pairJson(pairs.confirm(us, said("pair"), said("code"), by))]);
-            if (call.captures[0] == "drop") return Json(["dropped": Json(call.company.peerChats.drop(said("name"), said("server"), said("company"), call.staff))]);
-            return Json(["pair": pairJson(pairs.end(us, said("pair"), by))]);
         }, 16_384, null, true),
         reading(ctRegex!`^/api/forge/accounts$`, (ref Call call) {
             managersOnly(call, "administer forge accounts");

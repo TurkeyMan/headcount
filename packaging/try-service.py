@@ -4,7 +4,7 @@
 For a computer that is thrown away afterwards: it makes a user and a service, and needs to be root. What stands in for
 newer versions is the same program behind a script that says another version and, where it is to fail, does so.
 """
-import glob, hashlib, json, os, shutil, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import glob, hashlib, http.server, json, os, shutil, sqlite3, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
 PLACE, HOME, URL = "/opt/headcount", "/home/headcount/companies", "http://127.0.0.1:4781"
 DATA, PAIRS = HOME + "/acme/harness.db", HOME + "/pairs.db"
@@ -59,8 +59,8 @@ def far(path, body=None):
 
 
 def state():
-    """The pairs of each side: which they are and how they stand. None when a side does not say."""
-    return [pairs and [(pair["pair"], pair["state"]) for pair in pairs["pairs"]] for pairs in (ask("/api/pairs"), far("/api/pairs"))]
+    """The access of each side: by which request, and how it stands. None when a side does not say."""
+    return [told and [(one["request"], one["state"]) for one in told["access"]] for told in (ask("/api/access"), far("/api/access"))]
 
 
 def chats(number, words):
@@ -100,6 +100,36 @@ def rows(statement):
         return db.execute(statement).fetchall()
 
 
+class Door(http.server.BaseHTTPRequestHandler):
+    """What stands before the other server as a reverse proxy does: it speaks TLS, and passes on what it is asked."""
+
+    def do_POST(self):
+        if self.headers["Host"] != "far.test:4783":
+            return self.send_error(421)
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        headers = {name: value for name, value in self.headers.items() if name.lower() not in ("connection", "accept-encoding", "content-length")}
+        try:
+            with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:4782" + self.path, body, headers), timeout=10) as answer:
+                status, said, proof = answer.status, answer.read(), answer.headers.get("X-Headcount-Proof")
+        except OSError:
+            status, said, proof = 502, b"", None
+        self.send_response(status)
+        if proof:
+            self.send_header("X-Headcount-Proof", proof)
+        self.send_header("Content-Length", str(len(said)))
+        self.end_headers()
+        self.wfile.write(said)
+
+    def log_message(self, *what):
+        pass
+
+
+def elsewhere(public=None):
+    """Start the other server, reached by its people on this machine and, once it has a public address, by other servers there."""
+    return subprocess.Popen([os.path.abspath("fresh/headcount/headcount"), "serve", "--attached", "--port", "4782"], cwd=AWAY,
+        env=os.environ | {"HARNESS_SERVE_HOME": AWAY + "/home"} | ({"HARNESS_PUBLIC_ORIGIN": public} if public else {}), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def service():
     return run("systemctl", "show", "headcount", "-p", "MainPID", "--value")
 
@@ -109,6 +139,21 @@ archive, = glob.glob("dist/headcount-*-linux-x64.tar.gz")
 shutil.rmtree("fresh", ignore_errors=True)
 os.mkdir("fresh")
 run("tar", "-C", "fresh", "-xzf", archive)
+
+# The other server has a name of its own, and a certificate that this computer trusts. Servers connect to public addresses
+# only, so it gets one. That address is nobody's in particular, and here it leads no further than this computer.
+FAR, PUBLIC, AWAY = "http://127.0.0.1:4782", "https://far.test:4783", tempfile.mkdtemp()
+run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=far.test", "-addext", "subjectAltName=DNS:far.test",
+    "-keyout", AWAY + "/key.pem", "-out", "/usr/local/share/ca-certificates/far-test.crt")
+run("update-ca-certificates")
+with open("/etc/hosts", "a") as hosts:
+    hosts.write("\n192.31.196.1 far.test\n")
+run("ip", "address", "add", "192.31.196.1/32", "dev", "lo")
+door = http.server.ThreadingHTTPServer(("192.31.196.1", 4783), Door)
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain("/usr/local/share/ca-certificates/far-test.crt", AWAY + "/key.pem")
+door.socket = tls.wrap_socket(door.socket, server_side=True)
+threading.Thread(target=door.serve_forever, daemon=True).start()
 
 # Installed as the instructions say.
 run("useradd", "--create-home", "--shell", "/bin/bash", "headcount")
@@ -124,18 +169,26 @@ until(lambda: ask("/api/auth/status"), "it answers")
 token = ask("/api/auth/setup", {"company": "Acme", "name": "Ada", "username": "ada", "password": "correct horse battery", "mode": "token"})["token"]
 check(serves(), "a company is made and its owner signed in")
 
-# A company on another server is paired with this one, and their owners chat. That server does the connecting.
-FAR, elsewhere = "http://127.0.0.1:4782", tempfile.mkdtemp()
-other = subprocess.Popen([os.path.abspath("fresh/headcount/headcount"), "serve", "--attached", "--port", "4782"], cwd=elsewhere, env=os.environ | {"HARNESS_SERVE_HOME": elsewhere + "/home"},
-    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# This company asks one on another server for access, which is granted there, and their owners chat. Only the other server can be reached, so this one connects.
+other = elsewhere()
 until(lambda: ask("/api/auth/status", url=FAR), "another server answers")
 owner = ask("/api/auth/setup", {"company": "Bell", "name": "Bob", "username": "bob", "password": "correct horse battery", "mode": "token"}, FAR)["token"]
-theirs = far("/api/pairs")
-invited = ask("/api/pairs/invite", {"server": theirs["server"], "company": theirs["company"], "name": "bell"})
-taken = far("/api/pairs/accept", {"invitation": invited["invitation"], "name": "acme"})["pair"]
-ask("/api/pairs/confirm", {"pair": taken["pair"], "code": taken["code"]})
-paired = [[(taken["pair"], "active")]] * 2
-until(lambda: state() == paired, "a company there is paired with the one here")
+other.stdin.close()
+other.wait(60)
+other = elsewhere(PUBLIC)
+until(lambda: far("/api/access"), "started again, it has an address that others reach")
+theirs = far("/api/access")
+asked = ask("/api/access/ask", {"to": {"server": theirs["server"], "company": theirs["company"]}, "permissions": {"ours": ["chat"], "theirs": ["chat"]}, "name": "bell"})["access"]
+request = asked["request"]
+far("/api/access/deliver", {"record": ask("/api/access/" + request)["record"]})
+here, there = ask("/api/access/" + request), far("/api/access/" + request)
+check(there["self"]["address"] == PUBLIC and here["self"]["address"] is None, "only the other server has an address")
+ask("/api/access/check", {"request": request, "terms": asked["terms"], "record": there["record"], "address": PUBLIC})
+lies = far("/api/access/check", {"request": request, "terms": far("/api/access")["access"][0]["terms"], "record": here["record"], "address": ""})["access"]
+check(state() == [[(request, "asked")]] * 2, "asked for and checked, nothing is granted yet")
+far("/api/access/grant", {"request": request, "terms": lies["terms"], "name": "acme"})
+paired = [[(request, "active")]] * 2
+until(lambda: state() == paired, "granted there, it is in use on both sides")
 far("/api/tool/conv_open", {"members": ["@acme:ada"], "title": "Across", "message": "One"})
 until(lambda: chats(1, ["One"]), "their owners chat")
 
@@ -152,7 +205,7 @@ update("0.3.0", f"""python3 -c "import sqlite3; db = sqlite3.connect('{DATA}'); 
 until(lambda: said("gave up version 0.3.0: back to version 0.2.0") and serves(), "0.3.0 is given up, and 0.2.0 serves")
 check(rows("SELECT count(*) FROM later") == [(3,)] and not said("the databases are again"), "what 0.3.0 wrote is still there")
 
-# One that ruins the data and the keys of the pair: the version before it cannot run on that, and the copies are put back. A folder is in the way at
+# One that ruins the data and the keys of that access: the version before it cannot run on that, and the copies are put back. A folder is in the way at
 # first. No server runs until that is done, also when the service is started again.
 os.mkdir(DATA + ".new")
 update("0.4.0", f"""echo ruined >'{DATA}'; echo ruined >'{PAIRS}'; exit 1""")
@@ -169,7 +222,7 @@ until(lambda: said("the databases are again as they were before the update") == 
 check(rows("SELECT count(*) FROM later") == [(3,)], "they hold what they did when 0.4.0 came")
 kept = [name for data in (DATA, PAIRS) for name in glob.glob(data + ".replaced-*") if not name.endswith(("-wal", "-shm"))]
 check(len(kept) == 2 and all(open(name).read() == "ruined\n" for name in kept), "what was ruined is kept beside them")
-until(lambda: state() == paired, "the pair is the one that was made before, and in use")
+until(lambda: state() == paired, "the access is what was granted before, and in use")
 far("/api/tool/conv_post", {"conversation": "C-1", "message": "Two"})
 until(lambda: chats(1, ["One", "Two"]), "the other server's messages arrive with the key it has")
 ask("/api/tool/conv_post", {"conversation": "C-1", "message": "Three"})

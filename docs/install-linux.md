@@ -86,7 +86,7 @@ From then on the server has no pages, and says nothing to anyone who is not sign
 - a well-formed sign-in, right or wrong. After five wrong ones an address is told once to wait, and then gets no answer
   until its wait is over: a minute at first, twice as long each time, up to an hour;
 - a browser asking whether a page listed in `allowed_origins` may sign in;
-- another server that shows the key of a pair made between a company there and one here.
+- another server with a company that has access to one here, which shows its key for that.
 
 Everything else gets a `404` with nothing in it, which the proxy turns into a dropped connection.
 

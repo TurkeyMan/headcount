@@ -495,6 +495,10 @@ final class SignIn
         return list;
     }
 
+    /// Whether anybody can sign in as that person of a company.
+    bool reached(string company, long staff)
+        => exists("SELECT 1 FROM user_company_grants g JOIN users u ON u.id=g.user_id WHERE g.company_id=? AND g.staff_id=? AND u.disabled_at IS NULL", company, staff);
+
     /// The person a user acts as in a company, if any.
     Nullable!long staffGrant(long user, string company)
     {
@@ -844,6 +848,7 @@ unittest
     assert(collectExceptionMsg(store.createUser(Registration("Manu", Nullable!string.init, "Manu", "short"))) == "A password is 12 to 256 characters.");
     const manu = store.createUser(Registration(" Manu ", Nullable!string("M@Example.com"), "Manu", "correct horse battery"), Nullable!(Grant[])([Grant(0, "main", 7)]));
     assert(store.users == [User(manu, "manu", Nullable!string("m@example.com"), "Manu", true)] && store.staffGrant(manu, "main").get == 7);
+    assert(store.reached("main", 7) && !store.reached("main", 8) && !store.reached("other", 7));
     assert(collectExceptionMsg(store.createUser(Registration("x", Nullable!string.init, "X", "correct horse battery"), Nullable!(Grant[])([]))) == "The first Serve user already exists.");
     assert(collectException!SignInError(store.createUser(Registration("manu", Nullable!string.init, "M", "correct horse battery"))).status == 409);
     const bob = store.createUser(Registration("bob", Nullable!string.init, "Bob", "correct horse battery"));

@@ -29,7 +29,7 @@ enum USAGE = "usage: headcount <command>
   new-server [--config <file>] [--auth-db <file>]
                             make the stopped server here a server of its own, for a copy that could not tell it was
                             one: it gets a new server ID, everyone signs in again and access tokens are made anew,
-                            and the pairs its companies had with others are forgotten here
+                            and the access its companies had to others is forgotten here
   service [--log <file>] [serve's flags...]
                             keep the server of this installation running: start it again when it fails, and try an update
                             that was put in place, going back to the version before when it does not work; it writes to
@@ -277,9 +277,9 @@ private int run(string[] args)
         auto store = new SignIn(authPath(serveHome, authDb));
         scope (exit) store.close();
         const made = store.installation(machineId(), true);
-        // The pairs of the server this was are no pairs of this one's.
+        // The access that companies of the server this was had to others is none of this one's.
         new Pairs(buildPath(dirName(authPath(serveHome, authDb)), "pairs.db"), made.id).close();
-        writeln("This is now a server of its own, with the ID ", made.id, ". Everyone signs in again and access tokens are made anew. The pairs its companies had with others are forgotten here: end them on the other side and make them again.");
+        writeln("This is now a server of its own, with the ID ", made.id, ". Everyone signs in again and access tokens are made anew. The access its companies had to others is forgotten here: end it on the other side and ask for it again.");
         return 0;
     case "serve":
         import std.conv : to;
@@ -445,6 +445,25 @@ private int run(string[] args)
                 foreach (c; companies)
                     if (c.company.uid == uid) return Party(web.serverId, uid, c.company.context.id, c.name);
                 return Party.init;
+            };
+            // Whoever gave leave for something has to be somebody who could still give it: in the company, managing it, and able to sign in.
+            pairs.manages = (string uid, long staff) {
+                foreach (c; companies)
+                    if (c.company.uid == uid)
+                    {
+                        try
+                        {
+                            const who = c.company.org.staff(StaffId(staff));
+                            return who.kind == StaffKind.human && who.status == StaffStatus.active && c.company.org.canManage(who) && web.store.reached(c.company.context.id, staff);
+                        }
+                        catch (HeadcountError) return false;
+                    }
+                return false;
+            };
+            pairs.told = (string uid, string request, string type, string line, bool asked) {
+                foreach (c; companies)
+                    if (c.company.uid == uid) c.company.events.access(request, type, line, asked);
+                web.accessChanged(uid, request);
             };
             // Another server may be slow or away: asking it keeps neither a company's host nor a request waiting.
             pairs.aside = (void delegate() work) {

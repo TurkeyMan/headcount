@@ -386,7 +386,7 @@ unittest
     import headcount.company.org : Hire;
     import headcount.db : now, tempDbPath, timestamp;
     import headcount.forge.http : Ask;
-    import headcount.pairs : Line, Pairs, Party;
+    import headcount.pairs : By, give, Line, OPERATIONS, Pairs, Party;
     import headcount.tools : allTools, Caller;
 
     // Companies, each with an agent called alex, a person and a bystander. Two of them may have one ID, on different servers.
@@ -404,7 +404,16 @@ unittest
         return c;
     }
 
-    // Servers, each keeping the pairs of its companies; and the line between them.
+    // Whoever manages each of them, and grants what another has just asked for.
+    const BOSS = By(1, "boss");
+    void granted(Pairs there, string uid)
+    {
+        const asked = there.list(uid)[$ - 1];
+        there.grant(uid, BOSS, asked.request, asked.terms, null);
+    }
+
+    bool repeat;
+    // Servers, each keeping the access its companies have; and the line between them.
     const kept = dirName(tempDbPath("peer-pairs"));
     auto clock = SysTime(DateTime(2026, 12, 29, 10, 0, 0), UTC());
     auto line = new Line;
@@ -416,6 +425,7 @@ unittest
         pairs.clock = () => clock;
         pairs.wire = line;
         pairs.address = address;
+        pairs.manages = (string uid, long staff) => staff == BOSS.staff;
         pairs.party = (string uid) {
             foreach (c; here)
                 if (c.uid == uid) return Party(id, uid, c.context.id, c.context.id);
@@ -480,11 +490,11 @@ unittest
     enum NOT_PAIRED = ". A manager of each company has to agree to it first.";
     assert(collectExceptionMsg(open(alpha, "@beta:alex")) == "Your company is not paired with one it calls beta" ~ NOT_PAIRED);
     // One company's manager asking is not both agreeing.
-    const invited = s.invite(alpha.uid, "boss", Party(null, beta.uid), null, null);
+    const first = s.ask(alpha.uid, BOSS, Party(null, beta.uid), OPERATIONS, OPERATIONS, null, repeat).request;
     assert(collectExceptionMsg(open(alpha, "@beta:alex")) == "Your company is not paired with one it calls beta" ~ NOT_PAIRED);
     assert(collectExceptionMsg(open(beta, "@alpha:alex")) == "Your company is not paired with one it calls alpha" ~ NOT_PAIRED);
     assert(count(alpha, "conversations") == 0 && count(beta, "conversations") == 1 && count(alpha, "peer_chat_outbox") == 0);
-    s.accept(beta.uid, "boss", invited.text, null);
+    granted(s, beta.uid);
 
     // Paired, the address must name a company this one is paired with, and not itself.
     assert(collectExceptionMsg(open(alpha, "@gamma:alex")) == "Your company is not paired with one it calls gamma" ~ NOT_PAIRED);
@@ -557,7 +567,7 @@ unittest
     // A message is written and waiting when beta's manager ends the pair. It stays where it is: nothing is delivered, and nobody is woken.
     queued(alpha, "Written before the end");
     const messagesB = count(beta, "messages"), noticesB = count(beta, "notices");
-    assert(s.end(beta.uid, invited.pair, "boss").state == "ended");
+    assert(s.end(beta.uid, BOSS, first).state == "ended");
     alpha.peerChats.drain();
     beta.peerChats.drain();
     assert(alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.held && count(beta, "messages") == messagesB && count(beta, "notices") == noticesB);
@@ -576,12 +586,12 @@ unittest
     s.close();
     s = server("S", null, [alpha, beta, gamma, delta]);
     alpha.peerChats.drain();
-    const again = s.invite(beta.uid, "boss", Party(null, alpha.uid), null, null);
+    const again = s.ask(beta.uid, BOSS, Party(null, alpha.uid), OPERATIONS, OPERATIONS, null, repeat).request;
     alpha.peerChats.drain();
     beta.peerChats.drain();
     assert(alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.held && count(beta, "messages") == messagesB && count(beta, "notices") == noticesB);
     // Both having agreed again, what waited goes, once.
-    s.accept(alpha.uid, "boss", again.text, null);
+    granted(s, alpha.uid);
     alpha.peerChats.drain();
     alpha.peerChats.drain();
     assert(alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered && count(beta, "messages") == messagesB + 1 && count(beta, "notices") == noticesB + 1
@@ -598,11 +608,10 @@ unittest
     const bossA = alpha.org.staff("boss").id;
     queued(alpha, "Never to arrive");
     assert(collectExceptionMsg(alpha.peerChats.drop("beta", "S", beta.uid, bossA)) == "These two companies are paired: what waits is on its way.");
-    s.end(alpha.uid, again.pair, "boss");
+    s.end(alpha.uid, BOSS, again);
     assert(alpha.peerChats.drop("beta", "S", beta.uid, bossA) == 1 && alpha.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered);
     assert(lastNotice(alpha) == "@beta:alex was not sent the last message you wrote in C-1: the two companies were not paired, and @boss gave up what was waiting.");
-    const third = s.invite(alpha.uid, "boss", Party(null, beta.uid), null, null);
-    s.accept(beta.uid, "boss", third.text, null);
+    give(s, alpha.uid, s, beta.uid, BOSS);
     alpha.peerChats.drain();
     assert(count(beta, "messages") == before);
 
@@ -640,12 +649,11 @@ unittest
     // Two companies wrote to each other under the program that asked for no pair, and one message is still on its way.
     allow(gamma, true);
     allow(delta, true);
-    const early = s.invite(gamma.uid, "boss", Party(null, delta.uid), null, null);
-    s.accept(delta.uid, "boss", early.text, null);
+    const early = give(s, gamma.uid, s, delta.uid, BOSS);
     assert(open(gamma, "@delta:alex", "Old hello") == "Opened C-1" && post(delta, "alex", 1, "Old reply") == "Posted");
     const alexG = gamma.org.staff("alex").id;
     queued(gamma, "Old and still on its way");
-    s.end(gamma.uid, early.pair, "boss");
+    s.end(gamma.uid, BOSS, early);
     // As that program left them: each chat names the other company by its ID on this server, and by nothing else.
     foreach (c; [gamma, delta]) c.db.run("UPDATE peer_chats SET peer_server=NULL, peer_uid=NULL");
     s.close();
@@ -665,8 +673,7 @@ unittest
     assert(found.length == 1 && found[0].name == "delta" && found[0].server.get == "S" && found[0].company.get == delta.uid && !found[0].paired && found[0].chats == 1
         && found[0].waiting == 1);
     // Both agree: the chat goes on where it stopped, under the same names, and what was held arrives once.
-    const later = s.invite(delta.uid, "boss", Party(null, gamma.uid), null, null);
-    s.accept(gamma.uid, "boss", later.text, null);
+    give(s, delta.uid, s, gamma.uid, BOSS);
     gamma.peerChats.drain();
     gamma.peerChats.drain();
     assert(count(delta, "messages") == messagesD + 1 && count(delta, "notices") == noticesD + 1 && gamma.peerChats.delivery(ConversationId(1)) == PeerDelivery.delivered);
@@ -688,14 +695,13 @@ unittest
     allow(second, true);
     s.close();
     s = server("S", null, [alpha, beta, gamma, delta, eps, zeta]);
-    const once = s.invite(eps.uid, "boss", Party(null, zeta.uid), null, null);
-    s.accept(zeta.uid, "boss", once.text, null);
+    const once = give(s, eps.uid, s, zeta.uid, BOSS);
     assert(open(eps, "@zeta:alex", "Meant for the first Zeta") == "Opened C-1" && post(zeta, "alex", 1, "From the first Zeta") == "Posted");
     const alexE = eps.org.staff("alex").id;
     eps.peerChats.post(eps.peerChats.link(ConversationId(1)).get, alexE, "Still on its way to the first Zeta", false, SessionId.init);
     OpenConversation never = {by: alexE, members: ["@zeta:boss"], message: "A chat the first Zeta never had word of"};
     assert(eps.peerChats.open(never) == ConversationId(2));
-    s.end(eps.uid, once.pair, "boss");
+    s.end(eps.uid, BOSS, once);
     foreach (c; [eps, zeta]) c.db.run("UPDATE peer_chats SET peer_server=NULL, peer_uid=NULL");
     // Zeta is gone from the server, or goes by another ID now. Nobody holds the other end: the chats are tied to nobody.
     s.close();
@@ -709,8 +715,7 @@ unittest
     const priorMessages = count(zeta, "messages"), priorNotices = count(zeta, "notices"), priorReceipts = count(zeta, "peer_chat_received");
     s.close();
     s = server("S", null, [alpha, beta, gamma, delta, eps, zeta]);
-    const restored = s.invite(eps.uid, "boss", Party(null, zeta.uid), null, null);
-    s.accept(zeta.uid, "boss", restored.text, null);
+    const restored = give(s, eps.uid, s, zeta.uid, BOSS);
     s.close();
     s = server("S", null, [alpha, beta, gamma, delta, eps, zeta]);
     eps.peerChats.drain();
@@ -719,7 +724,7 @@ unittest
         && remounted.waiting.get == 1 && remounted.delivery.get == PeerDelivery.held && remounted.messages.length == 3);
     assert(collectExceptionMsg(post(eps, "alex", 1, "more")) == UNTIED && eps.peerChats.peers()[0].waiting == 2);
     assert(count(zeta, "messages") == priorMessages && count(zeta, "notices") == priorNotices && count(zeta, "peer_chat_received") == priorReceipts);
-    s.end(eps.uid, restored.pair, "boss");
+    s.end(eps.uid, BOSS, restored);
     // Another company has the ID zeta now. Its having the name makes it nobody's correspondent.
     s.close();
     s = server("S", null, [alpha, beta, gamma, delta, eps, second]);
@@ -727,8 +732,7 @@ unittest
     assert(eps.peerChats.peers().length == 1 && eps.peerChats.peers()[0].company.isNull && collectExceptionMsg(post(eps, "alex", 1, "more")) == UNTIED);
     // The two are paired, by both managers. What was written to the first Zeta does not go to this one: neither the message nor the chat that never began.
     const hadChats = count(second, "conversations"), hadMessages = count(second, "messages"), hadNotices = count(second, "notices");
-    const anew = s.invite(eps.uid, "boss", Party(null, second.uid), null, null);
-    s.accept(second.uid, "boss", anew.text, null);
+    give(s, eps.uid, s, second.uid, BOSS);
     eps.peerChats.drain();
     eps.peerChats.drain();
     second.peerChats.drain();
@@ -762,14 +766,16 @@ unittest
     const alexL = hl.org.staff("alex").id, alexP = hp.org.staff("alex").id;
     assert(alexL == alexP && hl.context.id == hp.context.id && hl.uid != hp.uid);
     assert(collectExceptionMsg(open(hp, "@linux:alex")).canFind("is not paired"));
-    // Invited and accepted is not yet paired: Linux's manager has still to confirm who accepted.
-    const offer = linux.invite(hl.uid, "boss", Party("P", hp.uid), "pc", null);
-    const mine = pcs.accept(hp.uid, "boss", offer.text, "linux");
+    // Asked for, with each side sure of the other, it is not yet given: Linux's manager has still to grant it.
+    const offer = pcs.ask(hp.uid, BOSS, Party("L", hl.uid), OPERATIONS, OPERATIONS, "linux", repeat).request;
+    linux.deliver(hl.uid, BOSS, pcs.carried(hp.uid, offer).record);
+    pcs.check(hp.uid, BOSS, offer, pcs.list(hp.uid)[$ - 1].terms, linux.carried(hl.uid, offer).record, "https://linux.example");
+    linux.check(hl.uid, BOSS, offer, linux.list(hl.uid)[$ - 1].terms, pcs.carried(hp.uid, offer).record, "");
     pcs.turn(hp.uid);
-    assert(mine.state == "unconfirmed" && collectExceptionMsg(open(hp, "@linux:alex")).canFind("is not paired") && collectExceptionMsg(open(hl, "@pc:alex")).canFind("is not paired"));
+    assert(linux.list(hl.uid)[0].checked && collectExceptionMsg(open(hp, "@linux:alex")).canFind("is not paired") && collectExceptionMsg(open(hl, "@pc:alex")).canFind("is not paired"));
     assert(count(hl, "conversations") == 1 && count(hp, "conversations") == 1);
-    assert(linux.confirm(hl.uid, offer.pair, mine.code, "boss").state == "active");
-    clock += 11.seconds;
+    assert(linux.grant(hl.uid, BOSS, offer, linux.list(hl.uid)[0].terms, "pc").state == "granted");
+    clock += 16.seconds;
     pcs.turn(hp.uid);
 
     // The PC, which does the connecting, delivers at once. Each calls the other by the name it gave the pair.
@@ -812,18 +818,16 @@ unittest
     allow(hp, true);
 
     // Linux's manager ends the pair. Linux sends nothing more at once. The PC learns of it when it next connects, and sends nothing of what it has.
-    assert(linux.end(hl.uid, offer.pair, "boss").state == "ended" && collectExceptionMsg(post(hl, "alex", 2, "more")) == APART);
+    assert(linux.end(hl.uid, BOSS, offer).state == "ended" && collectExceptionMsg(post(hl, "alex", 2, "more")) == APART);
     line.asked = null;
     assert(post(hp, "alex", 2, "PRIVATE after the end") == "Posted. Held: the two companies are not paired at present.");
     assert(line.asked.length == 1 && !line.asked[0].body.canFind("PRIVATE") && count(hl, "messages") == messagesL + 1 && count(hl, "notices") == noticesL + 1);
     assert(collectExceptionMsg(post(hp, "alex", 2, "more")) == APART);
-    // Paired anew, and confirmed, the chat goes on and what was held arrives once.
-    const offer2 = linux.invite(hl.uid, "boss", Party("P", hp.uid), "pc", null);
-    const mine2 = pcs.accept(hp.uid, "boss", offer2.text, "linux");
+    // Given anew, and asked for from the other side this time, the chat goes on and what was held arrives once.
     pcs.turn(hp.uid);
     assert(count(hl, "messages") == messagesL + 1 && hp.peerChats.delivery(ConversationId(2)) == PeerDelivery.held);
-    assert(linux.confirm(hl.uid, offer2.pair, mine2.code, "boss").state == "active");
-    clock += 11.seconds;
+    give(linux, hl.uid, pcs, hp.uid, BOSS, "pc", "linux");
+    clock += 16.seconds;
     pcs.turn(hp.uid);
     pcs.turn(hp.uid);
     assert(count(hl, "messages") == messagesL + 2 && count(hl, "notices") == noticesL + 2 && hp.peerChats.delivery(ConversationId(2)) == PeerDelivery.delivered);

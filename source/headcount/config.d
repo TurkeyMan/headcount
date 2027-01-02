@@ -61,7 +61,7 @@ immutable Setting[] SETTINGS = [
     Setting("web_dir", "HARNESS_WEB_DIR", "the folder the web client is served from", Takes.restart, inFileOnly: true),
     Setting("web_port", "", "serve the web client on this port by itself, and no pages on the other", Takes.restart, Kind.number, null, null, 1, ushort.max),
     Setting("allowed_origins", "HARNESS_ALLOWED_ORIGINS", "other origins whose pages may call the API, comma-separated and exact", Takes.now),
-    Setting("public_origin", "HARNESS_PUBLIC_ORIGIN", "the https origin people reach the server by from elsewhere; it then serves no pages and answers only who signs in, and the servers it is paired with", Takes.restart),
+    Setting("public_origin", "HARNESS_PUBLIC_ORIGIN", "the https origin people reach the server by from elsewhere; it then serves no pages and answers only who signs in, and servers whose companies have access here", Takes.restart),
     Setting("server_name", "HARNESS_SERVER_NAME", "what people call this server, to tell it from others they use", Takes.now),
     Setting("remember_days", "HARNESS_REMEMBER_DAYS", "how many days a remembered sign-in lasts, from the next sign-in on", Takes.now, Kind.number, "30", null, 0, 9_999_999),
     Setting("auth_db", "HARNESS_AUTH_DB", "the sign-in database, when not auth.db in the serve home", Takes.restart, inFileOnly: true),
