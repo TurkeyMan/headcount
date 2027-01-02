@@ -1,0 +1,37 @@
+name: Trial of old links
+
+on:
+  pull_request:
+    branches: [master]
+    paths: ["trial/**", ".github/workflows/trial-links.yml"]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  links:
+    name: Old links in a real browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+          repository: TurkeyMan/headcount-web
+          ref: a429de6a385a400c94ca33468b38ee53ada525cc
+          path: web
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Linux archive
+          path: built
+          run-id: 53303648462
+          github-token: ${{ github.token }}
+      - name: Follow old links
+        run: |
+          python3 -m venv venv && venv/bin/pip install -q playwright==1.49.1
+          (cd built && zip -q0 ../built.zip *) && mkdir scratch
+          APART_AT=$PWD/scratch venv/bin/python -I trial/oldlinks.py "$PWD/built.zip" "$PWD/web/src/web" "$PWD/scratch"
