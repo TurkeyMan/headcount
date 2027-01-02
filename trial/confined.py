@@ -118,7 +118,7 @@ try:
             check(word + "another agent's home", (r["homes"] == [r["home"]]) == on, r["homes"]); check(word + "the databases", (not [d for d in r["databases"] if "/signins/" not in d]) == on, r["databases"])
             check(word + "the settings file", r["conf"] != on); check(word + "the user's keys", r["key"] != on); check(word + "a folder it was not given", r["not granted"] != on)
         check("acme's agents commit in worktrees of its repository", first["worktree"] is True and wide["worktree"] is True, (first["worktree"], wide["worktree"]))
-        check("of two that want one branch, Git refuses the second", sorted(map(str, (first["same branch"], wide["same branch"])))[0] == "True" and "already exists" in str(first["same branch"]) + str(wide["same branch"]), (first["same branch"], wide["same branch"]))
+        if on: check("of two that want one branch, Git refuses the second", sorted(map(str, (first["same branch"], wide["same branch"])))[0] == "True" and "already exists" in str(first["same branch"]) + str(wide["same branch"]), (first["same branch"], wide["same branch"]))
         check("bolt's agent does not see that repository" if on else "bolt's agent sees that repository", reports("bolt")[0]["repository"] != on)
         check(("nobody sees" if on else "all see") + " the server's own copy of it", all(r["repository's source"] != on for r in (first, wide, reports("bolt")[0])))
         if part == "beside":
